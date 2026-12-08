@@ -42,7 +42,7 @@ case "$*" in
   *"actions/runs?"*)
     cat "$WORK/runs-page1.json"; echo "RUNS-PAGE2" >>"$GH_LOG"; cat "$WORK/runs-page2.json" ;;
   *"-X PATCH"*) ;;
-  *pulls/*) echo "$FAKE_STATE" ;;
+  *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
 EOF
@@ -118,6 +118,7 @@ run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak
 run_case "path that sanitizing would empty" 0 1 "$closes" "$(printf '%0200d' 0 | tr 0 '`')/AGENTS.md\n"
 run_case "300 files, the compare limit" 0 1 "$closes" "$(for i in $(seq 1 300); do printf 'cl/f%d.go\\n' "$i"; done)"
 run_case "compare API failure" 1 0 "" '' FAKE_COMPARE_FAIL=1
+run_case "pull request state API failure" 1 0 "" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
 run_case "already closed: only cleanup" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed
 expect_not "already closed: only cleanup" 'pr comment'
 run_case "comment failure is not fatal" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1

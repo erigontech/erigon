@@ -43,7 +43,8 @@ esac
 # Check the commit of this event, not the live head: its runs use its workflow
 # files, and a later push must not hide what it changed.
 gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" >"$tmp/compare.json"
-if [ "$(jq '.files | length' "$tmp/compare.json")" -ge "$COMPARE_FILE_LIMIT" ]; then
+file_count=$(jq '.files | length' "$tmp/compare.json")
+if [ "$file_count" -ge "$COMPARE_FILE_LIMIT" ]; then
   echo "($COMPARE_FILE_LIMIT or more changed files, too many to check)" >"$tmp/hits.txt"
 else
   jq -r '.files[] | .filename, (.previous_filename // empty)' "$tmp/compare.json" >"$tmp/files.txt"
@@ -55,8 +56,10 @@ if [ ! -s "$tmp/hits.txt" ]; then
   exit 0
 fi
 
+# A separate assignment, so that a failed request stops the script.
+state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
 closed_now=false
-if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .state)" = open ]; then
+if [ "$state" = open ]; then
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
   closed_now=true
 fi
