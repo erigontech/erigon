@@ -274,18 +274,32 @@ available though every supplier holds a part of it; a supplier that can never
 reproduce the early part is excluded from supplying it by construction, no
 matter how much history it holds.
 
-So one of the two must hold, and which one is a decision for the agreement, not
-for a producer:
+**Backward compatibility of the swarm is a prerequisite, not a choice.** An
+individual node may decline to reproduce an earlier era - it then serves what
+it downloaded, or does not serve that part of the set at all. The swarm may not
+decline, because if every node declines the early history stops being servable
+the moment the last holder leaves.
 
-1. the writer can target the era a name is published in, so a from-scratch node
-   reproduces the published bytes and can serve them; or
-2. an earlier-era name is formally not locally reproducible - the manifest says
-   so, a node does not claim it from a local build, and the self-check reads a
-   mismatch there as "wrong era", never as divergence.
+That distinction matters because of what is missing on the write side: with no
+V0 writer, **old-era bytes are unregenerable**. The only source of a V0 file is
+a surviving copy. A node holding the full chain cannot rebuild one, so the
+swarm's backward compatibility today rests entirely on replication. Erasure
+coding and the DA layer (§8) raise the durability of copies; they do not restore
+the ability to regenerate, so they cannot substitute for it.
 
-Either way the era belongs in the entry (§6.1) and must be checked, because
-today a node silently advertises bytes it produced in an era the manifest did
-not name.
+So the requirement is:
+
+- The swarm retains the ability to serve every published era. Where that
+  ability comes from regeneration, a writer for that era must exist and be
+  kept working. Where it comes only from replication, the set is one unlucky
+  loss from a permanent hole, and the manifest should make that visible rather
+  than leave it implicit.
+- A node may still opt out of reproducing an era. It then does not claim those
+  names from a local build, and the self-check reads a mismatch there as "wrong
+  era", never as divergence.
+- Either way the era belongs in the entry (§6.1) and must be checked, because
+  today a node silently advertises bytes it produced in an era the manifest did
+  not name.
 
 ## 7. Chain anchors — is it the right data?
 
