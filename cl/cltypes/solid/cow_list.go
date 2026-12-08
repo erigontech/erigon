@@ -107,6 +107,7 @@ func progressiveCowLayout(limit int) cowLayout {
 // share.
 type cowList struct {
 	layout cowLayout
+	extra  int // element bytes beyond ValidatorSize, so the zero value holds pre-PQ records
 	l      int
 
 	chunks  []cowSlot
@@ -125,6 +126,8 @@ func (l *cowList) init(c int) {
 	l.owner.Store(new(cowOwner))
 }
 
+func (l *cowList) elemSize() int { return ValidatorSize + l.extra }
+
 func (l *cowList) limit() int { return int(l.layout.limitLeaves) }
 
 func (l *cowList) locate(e int) (chunk, offset int) {
@@ -134,23 +137,23 @@ func (l *cowList) locate(e int) (chunk, offset int) {
 
 func (l *cowList) elem(e int) []byte {
 	ci, off := l.locate(e)
-	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(l.chunks[ci].dataBase()), off*ValidatorSize)), ValidatorSize)
+	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(l.chunks[ci].dataBase()), off*l.elemSize())), l.elemSize())
 }
 
-func chunkLeafFn(ch *cowChunk) func(int, []byte) {
+func chunkLeafFn(ch *cowChunk, size int) func(int, []byte) {
 	return func(idx int, out []byte) {
-		validatorLeaf(ch.data[idx*ValidatorSize:(idx+1)*ValidatorSize], out)
+		validatorLeaf(ch.data[idx*size:(idx+1)*size], out)
 	}
 }
 
-func (c *cowChunk) clone(owner *cowOwner) *cowChunk {
+func (c *cowChunk) clone(owner *cowOwner, size int) *cowChunk {
 	n := &cowChunk{owner: owner, data: slices.Clone(c.data)}
 	c.hashMu.Lock()
 	defer c.hashMu.Unlock()
 	if c.tree != nil {
 		n.tree = new(merkle_tree.MerkleTree)
 		c.tree.CopyInto(n.tree)
-		n.tree.SetComputeLeafFn(chunkLeafFn(n))
+		n.tree.SetComputeLeafFn(chunkLeafFn(n, size))
 	}
 	return n
 }
@@ -164,7 +167,7 @@ func (l *cowList) privateChunk(ci int) *cowChunk {
 	defer l.cloneMu.Unlock()
 	ch = l.chunks[ci].Load()
 	if owner := l.owner.Load(); ch.owner != owner {
-		ch = ch.clone(owner)
+		ch = ch.clone(owner, l.elemSize())
 		l.chunks[ci].Store(ch)
 	}
 	return ch
@@ -182,7 +185,7 @@ func (l *cowList) write(e int) []byte {
 	ci, off := l.locate(e)
 	ch := l.privateChunk(ci)
 	l.markDirty(ch, off)
-	return ch.data[off*ValidatorSize : (off+1)*ValidatorSize]
+	return ch.data[off*l.elemSize() : (off+1)*l.elemSize()]
 }
 
 func (l *cowList) append(elem []byte) {
@@ -190,7 +193,7 @@ func (l *cowList) append(elem []byte) {
 	var ch *cowChunk
 	if ci == len(l.chunks) {
 		l.chunks = append(l.chunks, cowSlot{})
-		ch = &cowChunk{owner: l.owner.Load(), data: make([]byte, l.layout.chunkLeaves()*ValidatorSize)}
+		ch = &cowChunk{owner: l.owner.Load(), data: make([]byte, l.layout.chunkLeaves()*l.elemSize())}
 		l.chunks[ci].Store(ch)
 	} else {
 		ch = l.privateChunk(ci)
@@ -198,13 +201,13 @@ func (l *cowList) append(elem []byte) {
 			ch.tree.AppendLeaf()
 		}
 	}
-	copy(ch.data[off*ValidatorSize:(off+1)*ValidatorSize], elem)
+	copy(ch.data[off*l.elemSize():(off+1)*l.elemSize()], elem)
 	l.markDirty(ch, off)
 	l.l++
 }
 
 func (l *cowList) readInto(dst []byte, from int) {
-	const size = ValidatorSize
+	size := l.elemSize()
 	for len(dst) > 0 && from < l.l {
 		ci, off := l.locate(from)
 		n := min(l.layout.chunkLeaves()-off, len(dst)/size, l.l-from)
@@ -215,14 +218,14 @@ func (l *cowList) readInto(dst []byte, from int) {
 }
 
 func (l *cowList) encode(dst []byte) []byte {
-	size := l.l * ValidatorSize
+	size := l.l * l.elemSize()
 	dst = slices.Grow(dst, size)
 	l.readInto(dst[len(dst):len(dst)+size], 0)
 	return dst[:len(dst)+size]
 }
 
 func (l *cowList) writeTo(w io.Writer) error {
-	const size = ValidatorSize
+	size := l.elemSize()
 	for from := 0; from < l.l; {
 		ci, off := l.locate(from)
 		n := min(l.layout.chunkLeaves()-off, l.l-from)
@@ -235,7 +238,7 @@ func (l *cowList) writeTo(w io.Writer) error {
 }
 
 func (l *cowList) build(layout cowLayout, n int, read func(dst []byte, from int)) []cowSlot {
-	per, size := layout.chunkLeaves(), ValidatorSize
+	per, size := layout.chunkLeaves(), l.elemSize()
 	count := 0
 	if n > 0 {
 		count = (n + layout.shift + per - 1) / per
@@ -261,7 +264,7 @@ func (l *cowList) reset(n int, read func(dst []byte, from int)) {
 }
 
 func (l *cowList) decode(buf []byte) {
-	l.reset(len(buf)/ValidatorSize, func(dst []byte, from int) { copy(dst, buf[from*ValidatorSize:]) })
+	l.reset(len(buf)/l.elemSize(), func(dst []byte, from int) { copy(dst, buf[from*l.elemSize():]) })
 }
 
 // decodeFrom reads n validators from r and keeps l unchanged unless every read and slashed byte is valid.
@@ -273,9 +276,9 @@ func (l *cowList) decodeFrom(r io.Reader, n int) (err error) {
 		if _, err = io.ReadFull(r, dst); err != nil {
 			return
 		}
-		for i := 88; i < len(dst); i += ValidatorSize {
+		for i := l.elemSize() - validatorTailSize + 40; i < len(dst); i += l.elemSize() {
 			if dst[i] > 1 {
-				err = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/ValidatorSize, dst[i])
+				err = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/l.elemSize(), dst[i])
 				return
 			}
 		}
@@ -323,7 +326,7 @@ func (l *cowList) copyTo(dst *cowList) {
 		dst.chunks = dst.chunks[:n]
 	}
 	copy(dst.chunks, l.chunks)
-	dst.layout, dst.l = l.layout, l.l
+	dst.layout, dst.extra, dst.l = l.layout, l.extra, l.l
 
 	l.hashMu.Lock()
 	dst.copyTop(l)
@@ -336,7 +339,7 @@ func (l *cowList) copyTo(dst *cowList) {
 // shareChunks replaces l's full chunks that equal ref's chunk at the same index
 // with ref's chunk, and returns how many chunks are shared.
 func (l *cowList) shareChunks(ref *cowList) int {
-	if l.layout != ref.layout {
+	if l.layout != ref.layout || l.extra != ref.extra {
 		return 0
 	}
 	shared := 0
@@ -359,7 +362,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 	if ch.rootValid.Load() {
 		return
 	}
-	const size = ValidatorSize
+	size := l.elemSize()
 	switch {
 	case l.layout.progressive() && ci == 0:
 		l.fillHead(ch)
@@ -370,7 +373,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 			per := l.layout.chunkLeaves()
 			limit := uint64(per)
 			ch.tree = new(merkle_tree.MerkleTree)
-			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch), &limit)
+			ch.tree.Initialize(min(per, l.l+l.layout.shift-ci*per), l.layout.h, chunkLeafFn(ch, size), &limit)
 		}
 		ch.root = ch.tree.ComputeRoot()
 	}
@@ -378,7 +381,7 @@ func (l *cowList) fillRoot(ci int, ch *cowChunk) {
 }
 
 func (l *cowList) fillHead(ch *cowChunk) {
-	const size = ValidatorSize
+	size := l.elemSize()
 	n := min(l.l, progressiveHeadLeaves)
 	var leaves [progressiveHeadLeaves * 32]byte
 	for i := range n {

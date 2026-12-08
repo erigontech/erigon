@@ -72,6 +72,7 @@ func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
 }
 
 func (v *ValidatorSet) Append(val Validator) {
+	v.checkRecord(val)
 	v.list.append(val)
 	if v.phase0Data != nil {
 		v.phase0Data = append(v.phase0Data, Phase0Data{})
@@ -103,7 +104,7 @@ func (v *ValidatorSet) ClearPhase0Data() {
 
 func (v *ValidatorSet) Clone() clonable.Clonable {
 	clone := NewValidatorSet(v.list.limit())
-	clone.list.layout = v.list.layout
+	clone.list.layout, clone.list.extra = v.list.layout, v.list.extra
 	return clone
 }
 
@@ -121,10 +122,10 @@ func (v *ValidatorSet) checkEncodedLen(n int) error {
 	if n < 0 {
 		return fmt.Errorf("negative validator set length %d", n)
 	}
-	if n%ValidatorSize > 0 {
+	if n%v.list.elemSize() > 0 {
 		return ssz.ErrBufferNotRounded
 	}
-	if l := n / ValidatorSize; l > v.list.limit() {
+	if l := n / v.list.elemSize(); l > v.list.limit() {
 		return fmt.Errorf("validator set length exceeds limit: %d > %d", l, v.list.limit())
 	}
 	return nil
@@ -149,7 +150,7 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int) error {
 	if err := v.checkEncodedLen(n); err != nil {
 		return err
 	}
-	if err := v.list.decodeFrom(r, n/ValidatorSize); err != nil {
+	if err := v.list.decodeFrom(r, n/v.list.elemSize()); err != nil {
 		return err
 	}
 	v.resetDerived()
@@ -169,7 +170,7 @@ func (v *ValidatorSet) EncodingSizeSSZ() int {
 	if v == nil {
 		return 0
 	}
-	return v.list.l * ValidatorSize
+	return v.list.l * v.list.elemSize()
 }
 
 func (*ValidatorSet) Static() bool {
@@ -210,7 +211,7 @@ func (v *ValidatorSet) hashWithLength() ([32]byte, error) {
 // Unlike CopyTo it does not wait for v's hashing, and v copies a chunk before its next write to it.
 func (v *ValidatorSet) SharingSnapshot() *ValidatorSet {
 	s := &ValidatorSet{}
-	s.list.layout, s.list.l = v.list.layout, v.list.l
+	s.list.layout, s.list.extra, s.list.l = v.list.layout, v.list.extra, v.list.l
 	s.list.chunks = make([]cowSlot, len(v.list.chunks))
 	copy(s.list.chunks, v.list.chunks)
 	s.list.owner.Store(new(cowOwner))
@@ -226,16 +227,17 @@ func (v *ValidatorSet) ShareChunks(ref *ValidatorSet) int {
 
 // SamePubkeys reports whether validators [0, k) have the same public keys in v and ref.
 func (v *ValidatorSet) SamePubkeys(ref *ValidatorSet, k int) bool {
-	if k > v.list.l || k > ref.list.l {
+	if k > v.list.l || k > ref.list.l || v.list.extra != ref.list.extra {
 		return false
 	}
 	sameLayout := v.list.layout == ref.list.layout
+	n := pubkeySize(v.list.elemSize())
 	for i := 0; i < k; {
 		ci, off := v.list.locate(i)
 		count := min(v.list.layout.chunkLeaves()-off, k-i)
 		if !sameLayout || v.list.chunks[ci].Load() != ref.list.chunks[ci].Load() {
 			for j := i; j < i+count; j++ {
-				if !bytes.Equal(v.list.elem(j)[:48], ref.list.elem(j)[:48]) {
+				if !bytes.Equal(v.list.elem(j)[:n], ref.list.elem(j)[:n]) {
 					return false
 				}
 			}
@@ -252,10 +254,32 @@ func (v *ValidatorSet) SetProgressiveHashing(enabled bool) {
 	v.list.setProgressive(enabled)
 }
 
+func (v *ValidatorSet) checkRecord(val Validator) {
+	if len(val) != v.list.elemSize() {
+		panic(fmt.Sprintf("ValidatorSet: record of %d bytes in a set of %d-byte records", len(val), v.list.elemSize()))
+	}
+}
+
+// SetPQLayout selects the PQ validator record. Changing the record drops the validators.
+func (v *ValidatorSet) SetPQLayout(enabled bool) {
+	if v == nil {
+		return
+	}
+	extra := 0
+	if enabled {
+		extra = ValidatorSizePQ - ValidatorSize
+	}
+	if extra != v.list.extra {
+		v.Clear()
+		v.list.extra = extra
+	}
+}
+
 func (v *ValidatorSet) Set(idx int, val Validator) {
 	if uint(idx) >= uint(v.list.l) {
 		panic("ValidatorSet -- Set: out of bounds")
 	}
+	v.checkRecord(val)
 	copy(v.list.write(idx), val)
 }
 
@@ -313,7 +337,7 @@ func (v *ValidatorSet) All(from, to int) iter.Seq2[int, ValidatorView] {
 		panic("ValidatorSet -- All: out of bounds")
 	}
 	return func(yield func(int, ValidatorView) bool) {
-		const size = ValidatorSize
+		size := v.list.elemSize()
 		for i := from; i < to; {
 			ci, off := v.list.locate(i)
 			count := min(v.list.layout.chunkLeaves()-off, to-i)

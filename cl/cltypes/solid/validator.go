@@ -27,17 +27,14 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-// PublicKey 48
-// WithdrawalCredentials 32
-// EffectiveBalance 8
-// Slashed 1
-// ActivationEligibilityEpoch 8
-// ActivationEpoch 8
-// ExitEpoch 8
-// WithdrawableEpoch 8
-//
-// total: 121
-const ValidatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
+// A validator record is the public key, then (from PQ) the VRF root, then the
+// fields from WithdrawalCredentials on, which end every record at the same
+// distance from its end.
+const (
+	validatorTailSize = 32 + 8 + 1 + 8 + 8 + 8 + 8
+	ValidatorSize     = 48 + validatorTailSize
+	ValidatorSizePQ   = 32 + 32 + validatorTailSize
+)
 
 // The Validator type represents an Ethereum 2.0 validator.
 // It is stored as a flat buffer, which is a serialized representation of the struct.
@@ -68,9 +65,19 @@ func (v ValidatorView) PublicKey() [48]byte {
 	return Validator(v.b).PublicKey()
 }
 
-// PublicKeyBytes aliases the registry: callers must not write to it, and it is valid only until the state is next written.
+// PublicKeyBytes returns the public key field as stored: 48 bytes before PQ, 32 from PQ.
+// It aliases the registry: callers must not write to it, and it is valid only until the state is next written.
 func (v ValidatorView) PublicKeyBytes() []byte {
-	return v.b[:48:48]
+	n := pubkeySize(len(v.b))
+	return v.b[:n:n]
+}
+
+func (v ValidatorView) XMSSPublicKey() [32]byte {
+	return Validator(v.b).XMSSPublicKey()
+}
+
+func (v ValidatorView) VrfRoot() common.Hash {
+	return Validator(v.b).VrfRoot()
 }
 
 func (v ValidatorView) WithdrawalCredentials() common.Hash {
@@ -117,6 +124,10 @@ func NewValidator() Validator {
 	return make([]byte, ValidatorSize)
 }
 
+func NewValidatorPQ() Validator {
+	return make([]byte, ValidatorSizePQ)
+}
+
 // NewValidatorFromParameters creates a new Validator object from the provided parameters.
 // It is represented as a flat buffer.
 func NewValidatorFromParameters(
@@ -146,15 +157,43 @@ func (v Validator) CopyTo(dst Validator) {
 }
 
 func (v Validator) HashSSZ() ([32]byte, error) {
-	hashBuffer := make([]byte, 8*32)
+	hashBuffer := make([]byte, v.hashLeaves()*32)
 	if err := v.CopyHashBufferTo(hashBuffer); err != nil {
 		return [32]byte{}, err
 	}
-	hashBuffer = hashBuffer[:(8 * 32)]
 	if err := merkle_tree.MerkleRootFromFlatLeaves(hashBuffer, hashBuffer); err != nil {
 		return [32]byte{}, err
 	}
 	return common.BytesToHash(hashBuffer[:length.Hash]), nil
+}
+
+// hashLeaves is the leaf count of the container's merkle tree: 8 fields before PQ, 9 padded to 16 from PQ.
+func (v Validator) hashLeaves() int {
+	if len(v) == ValidatorSizePQ {
+		return 16
+	}
+	return 8
+}
+
+// CopyHashBufferTo writes the hashLeaves() field chunks of v to o.
+func (v Validator) CopyHashBufferTo(o []byte) error {
+	clear(o[:v.hashLeaves()*32])
+	if len(v) == ValidatorSizePQ {
+		copy(o[:64], v[:64])
+	} else {
+		copy(o[:64], v[:48])
+		if err := merkle_tree.InPlaceRoot(o[:64]); err != nil {
+			return err
+		}
+	}
+	t, c := v.tail(), (len(v)-validatorTailSize)/32*32
+	copy(o[c:c+32], v[t:t+32])
+	copy(o[c+32:c+40], v[t+32:t+40])
+	o[c+64] = v[t+40]
+	for i := range 4 {
+		copy(o[c+96+i*32:c+104+i*32], v[t+41+i*8:t+49+i*8])
+	}
+	return nil
 }
 
 func (v Validator) EncodeSSZ(dst []byte) ([]byte, error) {
@@ -170,100 +209,133 @@ func (v Validator) DecodeSSZ(buf []byte, _ int) error {
 }
 
 func (v Validator) Clone() clonable.Clonable {
+	if len(v) == ValidatorSizePQ {
+		return NewValidatorPQ()
+	}
 	return NewValidator()
 }
 
 func (v Validator) EncodingSizeSSZ() int {
-	return 121
+	if len(v) == ValidatorSizePQ {
+		return ValidatorSizePQ
+	}
+	return ValidatorSize
 }
 
+func pubkeySize(recordSize int) int {
+	return recordSize - validatorTailSize - vrfRootSize(recordSize)
+}
+
+func vrfRootSize(recordSize int) int {
+	if recordSize == ValidatorSizePQ {
+		return 32
+	}
+	return 0
+}
+
+// tail is the offset of WithdrawalCredentials.
+func (v Validator) tail() int {
+	return len(v) - validatorTailSize
+}
+
+// PublicKey returns the 48-byte public key. From PQ it is the XMSS key after 16 zero bytes, the form that
+// execution requests use.
 func (v Validator) PublicKey() (o [48]byte) {
-	copy(o[:], v[:48])
+	n := pubkeySize(len(v))
+	copy(o[48-n:], v[:n])
+	return
+}
+
+func (v Validator) XMSSPublicKey() (o [32]byte) {
+	copy(o[:], v[:32])
+	return
+}
+
+func (v Validator) VrfRoot() (o common.Hash) {
+	copy(o[:], v[32:32+vrfRootSize(len(v))])
 	return
 }
 
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
-	copy(o[:], v[48:80])
+	t := v.tail()
+	copy(o[:], v[t:t+32])
 	return
 }
 
 func (v Validator) EffectiveBalance() uint64 {
-	return binary.LittleEndian.Uint64(v[80:88])
+	t := v.tail()
+	return binary.LittleEndian.Uint64(v[t+32 : t+40])
 }
 
 func (v Validator) Slashed() bool {
-	return v[88] != 0
+	return v[v.tail()+40] != 0
 }
 
 func (v Validator) ActivationEligibilityEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[89:97])
+	t := v.tail()
+	return binary.LittleEndian.Uint64(v[t+41 : t+49])
 }
 
 func (v Validator) ActivationEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[97:105])
+	t := v.tail()
+	return binary.LittleEndian.Uint64(v[t+49 : t+57])
 }
 
 func (v Validator) ExitEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[105:113])
+	t := v.tail()
+	return binary.LittleEndian.Uint64(v[t+57 : t+65])
 }
 
 func (v Validator) WithdrawableEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[113:121])
+	t := v.tail()
+	return binary.LittleEndian.Uint64(v[t+65 : t+73])
 }
 
-func (v Validator) CopyHashBufferTo(o []byte) error {
-	for i := range 64 {
-		o[i] = 0
-	}
-	copy(o[:64], v[:48])
-	err := merkle_tree.InPlaceRoot(o[:64])
-	if err != nil {
-		return err
-	}
-	copy(o[32:64], v[48:80])
-	copy(o[64:96], v[80:88])
-	o[96] = v[88]
-	copy(o[128:160], v[89:97])
-	copy(o[160:192], v[97:105])
-	copy(o[192:224], v[105:113])
-	copy(o[224:256], v[113:121])
-	return nil
-}
-
+// SetPublicKey takes the key in the form that PublicKey returns.
 func (v Validator) SetPublicKey(o [48]byte) {
-	copy(v[:48], o[:])
+	n := pubkeySize(len(v))
+	copy(v[:n], o[48-n:])
+}
+
+func (v Validator) SetVrfRoot(o common.Hash) {
+	copy(v[32:32+vrfRootSize(len(v))], o[:])
 }
 
 func (v Validator) SetWithdrawalCredentials(o common.Hash) {
-	copy(v[48:80], o[:])
+	t := v.tail()
+	copy(v[t:t+32], o[:])
 }
 
 func (v Validator) SetEffectiveBalance(i uint64) {
-	binary.LittleEndian.PutUint64(v[80:88], i)
+	t := v.tail()
+	binary.LittleEndian.PutUint64(v[t+32:t+40], i)
 }
 
 func (v Validator) SetSlashed(b bool) {
+	v[v.tail()+40] = 0
 	if b {
-		v[88] = 1
-		return
+		v[v.tail()+40] = 1
 	}
-	v[88] = 0
 }
 
 func (v Validator) SetActivationEligibilityEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[89:97], i)
+	t := v.tail()
+	binary.LittleEndian.PutUint64(v[t+41:t+49], i)
 }
 
 func (v Validator) SetActivationEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[97:105], i)
+	t := v.tail()
+	binary.LittleEndian.PutUint64(v[t+49:t+57], i)
 }
 
 func (v Validator) SetExitEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[105:113], i)
+	t := v.tail()
+	binary.LittleEndian.PutUint64(v[t+57:t+65], i)
 }
 
 func (v Validator) SetWithdrawableEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[113:121], i)
+	t := v.tail()
+	binary.LittleEndian.PutUint64(v[t+65:t+73], i)
 }
 
 // Active returns if validator is active for given epoch

@@ -267,16 +267,16 @@ func TestValidatorSetParallelFanOutIsBoundedByDirtyChunks(t *testing.T) {
 
 func TestValidatorRootMatchesSerialReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	var chunks [8][32]byte
-	for range 1_000 {
-		validator := make(Validator, ValidatorSize)
+	var chunks [16][32]byte
+	for i := range 1_000 {
+		validator := make(Validator, []int{ValidatorSize, ValidatorSizePQ}[i%2])
 		_, err := rng.Read(validator)
 		require.NoError(t, err)
 
-		var hashBuffer [8 * 32]byte
-		require.NoError(t, validator.CopyHashBufferTo(hashBuffer[:]))
+		hashBuffer := make([]byte, validator.hashLeaves()*32)
+		require.NoError(t, validator.CopyHashBufferTo(hashBuffer))
 		var want [32]byte
-		require.NoError(t, merkle_tree.MerkleRootFromFlatLeaves(hashBuffer[:], want[:]))
+		require.NoError(t, merkle_tree.MerkleRootFromFlatLeaves(hashBuffer, want[:]))
 
 		var got [32]byte
 		validatorRoot(validator, got[:], &chunks)
