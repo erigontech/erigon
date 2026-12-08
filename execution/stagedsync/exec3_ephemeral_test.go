@@ -165,7 +165,7 @@ func (r *ephemeralReplay) execSeeded(tx kv.TemporalRwTx, doms *execctx.SharedDom
 	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent, bal: seedBAL}
 	out, err := ExecV3(r.ctx, r.cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
 	if err == nil && out.verdict != nil {
-		err = out.verdict.err
+		err = out.verdict.Err
 	}
 	return err
 }

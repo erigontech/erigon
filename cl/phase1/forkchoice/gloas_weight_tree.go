@@ -84,7 +84,7 @@ func (t *gloasWeightTree) update(validatorIndex uint64) {
 		return
 	}
 	vi := int(validatorIndex)
-	if vi >= t.state.validatorSetSize || vi >= len(t.state.balances) {
+	if validatorIndex >= uint64(t.state.validatorSetSize) || validatorIndex >= uint64(len(t.state.balances)) {
 		return
 	}
 	t.applied = growGloasContributions(t.applied, vi+1)
@@ -222,7 +222,7 @@ func (t *gloasWeightTree) addValidatorContribution(validatorIndex uint64, cs *ch
 
 func (t *gloasWeightTree) removeAppliedContribution(validatorIndex uint64) {
 	vi := int(validatorIndex)
-	if vi >= len(t.applied) || !t.applied[vi].set {
+	if validatorIndex >= uint64(len(t.applied)) || !t.applied[vi].set {
 		return
 	}
 	if t.applied[vi].direct {

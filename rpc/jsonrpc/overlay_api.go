@@ -33,10 +33,12 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
+	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -219,6 +221,17 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		// Intrinsic gas is charged on the message data before the EVM applies the initcode override.
 		msg.SetData(code)
 	}
+	if creationTx.Type() != types.FrameTxType {
+		// The gas bailout skips the sender's upfront fee, which the constructor can observe, so charge
+		// it before the RPC allowance replaces the gas limit. Frame transactions pay their own fees.
+		gasFee, blobFee, err := protocol.UpfrontFees(msg, blockCtx.BlobBaseFee)
+		if err != nil {
+			return nil, err
+		}
+		if err := statedb.SubBalance(msg.From(), u256.Add(gasFee, blobFee), tracing.BalanceDecreaseGasBuy); err != nil {
+			return nil, err
+		}
+	}
 	api.applyGasBudget(msg)
 	txCtx := protocol.NewEVMTxContext(msg)
 	ct := OverlayCreateTracer{contractAddress: accounts.InternAddress(address), statedb: statedb}
@@ -231,6 +244,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		OnInitCodeOverrideError: ct.onInitCodeOverrideError,
 	})
 
+	// The message is never finalized.
+	statedb.SetNoOrigins()
 	_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, true /* gasBailout */, api.engine())
 	if err != nil {
 		return nil, cmp.Or(ct.err, err)

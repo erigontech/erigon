@@ -598,7 +598,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	dirs := datadir.New(r.Datadir)
-	if _, _, err := cliutils.SetCommitmentV3FromDatadir(ctx, dirs, log.Root(), nil); err != nil {
+	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -633,6 +633,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return fmt.Errorf("opening chaindata for EL payload reads: %w", err)
 	}
 	defer chainDB.Close()
+	if err := dbstate.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 	erigonDBSettings, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), false)
 	if err != nil {
 		return err

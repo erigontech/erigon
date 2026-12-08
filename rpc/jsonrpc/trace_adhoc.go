@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 
 	"github.com/holiman/uint256"
@@ -78,7 +80,8 @@ type TraceCallParam struct {
 	txHash               *common.Hash
 	traceTypes           []string
 
-	// Converted as ethapi.CallArgs converts them for eth_call.
+	// Converted as ethapi.CallArgs converts them for eth_call, except that ToMessage rejects
+	// an empty BlobVersionedHashes list, which eth_call passes to execution.
 	Nonce               *hexutil.Uint64           `json:"nonce"`
 	ChainID             *hexutil.U256             `json:"chainId"`
 	BlobVersionedHashes []common.Hash             `json:"blobVersionedHashes"`
@@ -112,7 +115,10 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		return json.Unmarshal(data, (*config.TraceConfig)(c))
+		if err := checkKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+			return err
+		}
+		return (*DebugTraceCallConfig)(c).UnmarshalJSON(data)
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
@@ -236,14 +242,17 @@ func (args *TraceCallParam) toCallArgs() ethapi.CallArgs {
 // and a call with no gas price is not repriced to the base fee. Unlike eth_call, blob fields
 // without a blob hash are rejected as invalid params at every fork.
 func (args *TraceCallParam) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*types.Message, error) {
-	if (args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil) && len(args.BlobVersionedHashes) == 0 {
-		return nil, &rpc.InvalidParamsError{Message: types.ErrBlobTxnEmptyBlobs.Error()}
+	if args.BlobVersionedHashes == nil && args.MaxFeePerBlobGas != nil {
+		return nil, &callValidationError{err: ethapi.ErrBlobFeeCapWithoutBlobHashes, code: rpc.ErrCodeInvalidParams}
+	}
+	if args.BlobVersionedHashes != nil && len(args.BlobVersionedHashes) == 0 {
+		return nil, &callValidationError{err: types.ErrBlobTxnEmptyBlobs, code: rpc.ErrCodeInvalidParams}
 	}
 	callArgs := args.toCallArgs()
 	return callArgs.ToMessage(globalGasCap, baseFee)
 }
 
-// callValidationError is a call rejected before execution, with the code eth_simulateV1 gives it.
+// callValidationError is a call rejected before execution, with the error code it is reported with.
 type callValidationError struct {
 	err  error
 	code int
@@ -252,6 +261,16 @@ type callValidationError struct {
 func (e *callValidationError) Error() string  { return e.err.Error() }
 func (e *callValidationError) ErrorCode() int { return e.code }
 func (e *callValidationError) Unwrap() error  { return e.err }
+
+// callItemError reports the zero-based index of the failing trace_callMany item in error.data.
+type callItemError struct {
+	err   error
+	index int
+}
+
+func (e *callItemError) Error() string  { return e.err.Error() }
+func (e *callItemError) ErrorData() any { return map[string]int{"index": e.index} }
+func (e *callItemError) Unwrap() error  { return e.err }
 
 // callError gives a call that fails validation the error code eth_simulateV1 gives it, and
 // returns any other error unchanged.
@@ -1571,7 +1590,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	}
 	for i := range callParams {
 		if err := ethapi.CheckChainID(callParams[i].ChainID, chainConfig.ChainID); err != nil {
-			return nil, fmt.Errorf("call %d: %w", i, err)
+			return nil, &callItemError{fmt.Errorf("call %d: %w", i, err), i}
 		}
 	}
 	var baseFee *uint256.Int
@@ -1609,13 +1628,13 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 		args := &callParams[i]
 		msgs[i], err = args.ToMessage(api.gasCap, baseFee)
 		if err != nil {
-			return nil, fmt.Errorf("convert callParam to msg: %w", err)
+			return nil, &callItemError{fmt.Errorf("convert callParam to msg: %w", err), i}
 		}
 		msgs[i].SetSkipExecutionGasCap(true)
 
 		txns[i], err = args.ToTransaction(api.gasCap, baseFee)
 		if err != nil {
-			return nil, fmt.Errorf("convert callParam to txn: %w", err)
+			return nil, &callItemError{fmt.Errorf("convert callParam to txn: %w", err), i}
 		}
 	}
 
@@ -1772,7 +1791,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			if tracer != nil {
 				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 			}
-			return nil, nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
+			return nil, nil, &callItemError{fmt.Errorf("first run for txIndex %d error: %w", txIndex, err), txIndex}
 		}
 
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {

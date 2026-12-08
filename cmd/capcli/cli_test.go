@@ -52,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -907,4 +908,34 @@ func TestRetrieveHistoricalStateSelectsTheCommitmentTrieOfTheDatadir(t *testing.
 	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
 	require.Error(t, err)
 	require.False(t, statecfg.ExperimentalCommitmentV3, "retrieve-historical-state kept the v3 trie on a datadir with legacy commitment files, err: %v", err)
+}
+
+func TestRetrieveHistoricalStateRefusesChaindataOfTheOtherTrie(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+	}))
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
+	}
+	var checkpointHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkpointHit.Store(true)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	prevURLs := clparams.ConfigurableCheckpointsURLs
+	clparams.ConfigurableCheckpointsURLs = []string{srv.URL}
+	t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = prevURLs })
+
+	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
+	require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
+	require.False(t, checkpointHit.Load())
 }

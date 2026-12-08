@@ -216,7 +216,7 @@ var contextPool = sync.Pool{
 	},
 }
 
-func (evm *EVM) getCallContext(contract Contract, input []byte, gas mdgas.MdGas) *CallContext {
+func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas) *CallContext {
 	ctx := evm.spareFrame
 	evm.spareFrame = nil
 	if ctx == nil {
@@ -233,7 +233,11 @@ func (evm *EVM) getCallContext(contract Contract, input []byte, gas mdgas.MdGas)
 	ctx.newAccountCharged = false
 	ctx.addressWordsSet = [addressWordCount]bool{}
 	ctx.input = input
-	ctx.Contract = contract
+	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
+	ctx.Contract = *contract
+	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
+		ctx.Contract.analysis = prevAnalysis
+	}
 	return ctx
 }
 
@@ -259,7 +263,8 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedKey = accounts.NilKey
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
-	ctx.Contract = Contract{}
+	// Keep the code hash and its JUMPDEST analysis: a frame that calls the same code again reuses them.
+	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
 	if evm.depth > 1 && evm.spareFrame == nil {
 		evm.spareFrame = ctx
 		return
@@ -543,9 +548,9 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
 	if debug || trace || dbg.TraceDynamicGas {
-		return evm.runTraced(contract, gas, input, readOnly, debug, trace)
+		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
 	}
-	return evm.run(contract, gas, input, readOnly, false, false)
+	return evm.run(&contract, gas, input, readOnly, false, false)
 }
 
 // anyTrace is true here; execution/vm/vmgen sets it to false in run.
@@ -553,7 +558,7 @@ const anyTrace = true
 
 // runTraced is Run's loop with the tracing code. execution/vm/vmgen generates
 // run in vm_run_gen.go from it, with anyTrace false and the fast-path switch.
-func (evm *EVM) runTraced(contract Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil

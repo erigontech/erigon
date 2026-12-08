@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -1351,4 +1352,15 @@ func TestGetHeadNodeReturnsCachedSnapshot(t *testing.T) {
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusFull}, head)
+}
+
+func TestGloasWeightTreeIgnoresValidatorIndexPastInt(t *testing.T) {
+	tree := &gloasWeightTree{
+		state:   &checkpointState{validatorSetSize: 2, balances: make([]uint64, 2)},
+		applied: make([]gloasVoteContribution, 2),
+	}
+	for _, index := range []uint64{1 << 63, math.MaxUint64} {
+		require.NotPanics(t, func() { tree.update(index) })
+		require.NotPanics(t, func() { tree.removeAppliedContribution(index) })
+	}
 }

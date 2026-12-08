@@ -302,11 +302,6 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
 
-	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
 	if msg.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
 		log.Warn("invalid column sidecar length", "blockRoot", blockRoot, "columnIndex", msg.Index, "columnLen", msg.Column.Len())
@@ -341,17 +336,19 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return ErrIgnore
 	}
 
+	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
+	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
+	// verified and then ignored without a score penalty.
+	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
+	if !ok {
+		return ErrIgnore
+	}
+
 	// [REJECT] The proposer signature is valid
 	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, msg.SignedBlockHeader); err != nil {
 		return fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
 	} else if !pass {
 		return errors.New("invalid proposer signature for data column sidecar")
-	}
-
-	// [IGNORE] The sidecar's block's parent has been seen
-	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
-	if !ok {
-		return ErrIgnore
 	}
 
 	// [REJECT] The sidecar is from a higher slot than parent
@@ -385,6 +382,13 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		if blockHeader.ProposerIndex != expectedProposer {
 			return fmt.Errorf("data column sidecar proposer index %d does not match expected proposer %d", blockHeader.ProposerIndex, expectedProposer)
 		}
+	}
+
+	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
+	// comes later, so that a failed lookup does not mark the sidecar as seen.
+	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
 	}
 
 	// Claim the tuple atomically: columns built from EL blobs may have claimed it during validation.
