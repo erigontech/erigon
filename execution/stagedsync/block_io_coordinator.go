@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/types"
 )
 
 // blockIO holds a block's pooled IO components after the blockExecutor that
@@ -50,9 +49,7 @@ func (c *ioCoordinator) handOff(blockNum uint64, slots []taskSlot, vm *state.Ver
 
 // applied recycles a block's read-sets (apply is their only consumer, and the BAL
 // goroutine has joined), and frees the write side if commitment already finished.
-// recycleLogs recycles the block's published log copies too, which is only safe
-// when no receipt cache retained them.
-func (c *ioCoordinator) applied(blockNum uint64, recycleLogs bool) {
+func (c *ioCoordinator) applied(blockNum uint64) {
 	if c == nil {
 		return
 	}
@@ -64,9 +61,6 @@ func (c *ioCoordinator) applied(blockNum uint64, recycleLogs bool) {
 	}
 	b.applied = true
 	c.recycleReadsLocked(b)
-	if recycleLogs {
-		c.recycleLogsLocked(b)
-	}
 	c.freeIfDoneLocked(blockNum, b)
 }
 
@@ -123,15 +117,6 @@ func (c *ioCoordinator) recycleReadsLocked(b *blockIO) {
 	for i := range b.slots {
 		state.RecycleReadSet(b.slots[i].reads)
 		b.slots[i].reads = nil
-	}
-}
-
-func (c *ioCoordinator) recycleLogsLocked(b *blockIO) {
-	for i := range b.slots {
-		if r := b.slots[i].finalized; r != nil && r.TxResult != nil {
-			types.RecycleLogs(r.LogsBuf)
-			r.LogsBuf = nil
-		}
 	}
 }
 

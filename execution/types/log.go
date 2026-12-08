@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -166,61 +165,6 @@ func (logs Logs) Copy() Logs {
 		out[i] = dst
 	}
 	return out
-}
-
-// LogsBuf holds the shared backing a pooled logs copy writes into, so the copy
-// can be reclaimed once nothing references it.
-type LogsBuf struct {
-	out     Logs
-	backing []Log
-	topics  []common.Hash
-	data    []byte
-}
-
-var logsBufPool = sync.Pool{New: func() any { return &LogsBuf{} }}
-
-// CopyPooled is Copy drawing its backing from a pool. The returned LogsBuf must be
-// handed to RecycleLogs once nothing references the copy; until then it is owned by
-// the caller and must not be recycled while a retained reader (a receipt cache) holds it.
-func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
-	if logs == nil {
-		return nil, nil
-	}
-	var totalTopics, totalData int
-	for _, l := range logs {
-		if l == nil {
-			continue
-		}
-		totalTopics += len(l.Topics)
-		totalData += len(l.Data)
-	}
-	b := logsBufPool.Get().(*LogsBuf)
-	b.topics = slices.Grow(b.topics[:0], totalTopics)[:totalTopics]
-	b.data = slices.Grow(b.data[:0], totalData)[:totalData]
-	b.backing = slices.Grow(b.backing[:0], len(logs))[:len(logs)]
-	b.out = slices.Grow(b.out[:0], len(logs))[:len(logs)]
-	topics, data := b.topics, b.data
-	for i, l := range logs {
-		if l == nil {
-			b.out[i] = nil
-			continue
-		}
-		dst := &b.backing[i]
-		nt, nd := len(l.Topics), len(l.Data)
-		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
-		topics, data = topics[nt:], data[nd:]
-		l.CopyTo(dst)
-		b.out[i] = dst
-	}
-	return b.out, b
-}
-
-// RecycleLogs returns a pooled logs copy's backing to the pool.
-func RecycleLogs(b *LogsBuf) {
-	if b == nil {
-		return
-	}
-	logsBufPool.Put(b)
 }
 
 // StampedLog copies the log with the block's timestamp filled in, so a reply carries it without

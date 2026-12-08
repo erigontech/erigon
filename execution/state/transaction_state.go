@@ -603,24 +603,12 @@ func (ts *TransactionState) AddLog(log *types.Log) {
 // arena reuses the entry.
 func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
 	logs := ts.logs.forTx(txIndex).Copy()
-	setLogTxFields(logs, txnHash, blockHash, blockNumber)
-	return logs
-}
-
-// GetLogsPooled is GetLogs drawing the copy from a pool; the returned LogsBuf
-// must be recycled once nothing references the logs.
-func (ts *TransactionState) GetLogsPooled(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) (types.Logs, *types.LogsBuf) {
-	logs, buf := ts.logs.forTx(txIndex).CopyPooled()
-	setLogTxFields(logs, txnHash, blockHash, blockNumber)
-	return logs, buf
-}
-
-func setLogTxFields(logs types.Logs, txnHash, blockHash common.Hash, blockNumber uint64) {
 	for _, l := range logs {
 		l.TxHash = txnHash
 		l.BlockHash = blockHash
 		l.BlockNumber = hexutil.Uint64(blockNumber)
 	}
+	return logs
 }
 
 // GetRawLogs - is like GetLogs, but allow postpone calculation of `txn.Hash()`.
