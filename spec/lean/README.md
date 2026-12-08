@@ -153,10 +153,18 @@ under the proofs.
 ## Vocabulary
 
 [`VOCABULARY.md`](VOCABULARY.md) fixes the terms that carry more than one
-meaning. Writing it found three collisions: **canonical** and **binding** clash
-with established Ethereum usage, and **retire** means opposite things in the set
-lifecycle (destroy a superseded set) and in Erigon's code (`BlockRetire`,
+meaning. Writing it found two genuine collisions — **binding** with
+established Ethereum usage, and **retire**, which means opposite things in the
+set lifecycle (destroy a superseded set) and in Erigon's code (`BlockRetire`,
 `retire blocks` — produce snapshot files).
+
+**canonical** turned out not to be a collision. It means *adopted by majority
+vote*, and the archival work has two majorities: validators decide which chain
+is canonical, and the issuer roster decides which packaging of that chain's
+history is canonical. The same idea at two layers, which is why the archive's
+answer is subordinate to the chain's — and why "adopted" is a settled state
+rather than a running count, so canonical is the latch and a tally needs other
+words.
 
 ## What is deliberately not modelled
 

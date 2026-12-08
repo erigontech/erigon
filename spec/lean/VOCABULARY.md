@@ -9,14 +9,16 @@ The format is adapted from
 which is CC0. The content is ours: their table disambiguates their ambiguities,
 and listing theirs here would not help a reader of this spec.
 
-Writing the table found three collisions. Two are with established Ethereum
-usage, and one is inside Erigon itself.
+Writing the table found two genuine collisions — **binding** with established
+Ethereum usage, and **retire** inside Erigon itself — and one term,
+**canonical**, that is not a collision so much as a general word that must say
+what it ranges over. See [the two majorities](#the-two-majorities).
 
 ## Terms this spec fixes
 
 | Term | What this spec means | Qualify when necessary |
 | --- | --- | --- |
-| **canonical** | The quorum-agreed binding for a coordinate: a latched belief, subordinate to consensus | **Collides with ecosystem usage**, where canonical is the only encoding a decoder accepts (RLP, SSZ). Write "canonical encoding" for that. And never use it for a current tally — a binding **has quorum**; a coordinate **is canonical**. A binding can be canonical while its tally sits below the floor |
+| **canonical** | **Adopted by majority vote.** The word is general, so always say *what* was adopted and *by which population*: the canonical **chain** is adopted by consensus; a canonical **binding** is adopted by the issuer roster | Never use it for a current tally — a binding **has quorum**, a coordinate **is canonical**. A binding can be canonical while its tally sits below the floor, because adoption is remembered and a tally is not. A third, unrelated sense is the canonical **encoding** of RLP or SSZ, the only form a decoder accepts; that one is worth keeping away from the others |
 | **binding** | A coordinate together with the hash of a packaging of it | **Collides with ecosystem usage**: a language binding, or the binding property of a commitment scheme. Write "the bindings" for the former and "binding property" for the latter |
 | **retire** | In the set lifecycle: begin destroying a superseded set | **Collides inside Erigon**, where `BlockRetire` and `[snapshots] retire blocks` mean *produce* block snapshot files. Opposite senses. Write "retire a set" for destruction and "dump" or "produce" for the Erigon path |
 | **set** | A primary, the accessors built from its bytes, and the metainfo that hashes them, as one unit with one identity | Write "file set" where a mathematical set could be read |
@@ -31,12 +33,28 @@ usage, and one is inside Erigon itself.
 | **soundness** | The trust gaps `SOUNDNESS.md` lists | Also the soundness of Lean's kernel, which is gap C1. Refer to a gap by its identifier |
 | **fork** | A protocol upgrade, or a branch of the chain consensus abandoned | A roster change is *described as* the equivalent of a fork; it is not one. Say "roster change" |
 
-## Why the collisions matter
+## The two majorities
 
-**canonical** was already the subject of a recorded contradiction: the settled
-answers used it for both a current tally and a latched belief. Fixing the word
-is most of fixing the contradiction, and the model now keeps `Ledger` and `View`
-apart so the two cannot be confused in a proof.
+Canonical means adopted by majority vote, and the archival work has two
+majorities, one above the other:
+
+| | Population | Decides |
+| --- | --- | --- |
+| Chain | validators, through consensus | which chain is canonical |
+| Archive | the issuer roster | which **packaging** of that chain's history is canonical |
+
+They are the same idea at two layers, which is why the archive's answer is
+**subordinate** to the chain's. When consensus changes its mind, the blocks a
+coordinate covers can stop being part of the canonical chain, and the archive's
+answer for that coordinate must go with them — that is demotion, and it is why
+the latch is deliberately not monotonic. A roster majority cannot outvote a
+validator majority about what the chain is; it only decides how the agreed
+chain's history is packaged and named.
+
+That reading also settles the recorded contradiction rather than merely
+renaming it. "Adopted" is a settled state, not a running count — so canonical
+is the latched belief, and the instantaneous tally needs the other words. The
+model keeps `Ledger` and `View` apart so a proof cannot confuse them.
 
 **retire** is the one to watch in code review. A reader who knows the set
 lifecycle will read `retire blocks` as destruction when it means production,
