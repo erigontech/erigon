@@ -1463,8 +1463,9 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
 	// transactions and leave others queued behind the missing nonce.
 	if !unwinding && !isLocal {
-		evicted := view.bySender[txn.SenderID]
-		if slots := p.all.count(txn.SenderID) - evicted.count; uint64(slots) > p.cfg.AccountSlots && !p.stillPooled(txn, evicted) {
+		penalty := view.bySender[txn.SenderID]
+		slots := p.all.count(txn.SenderID) - penalty.count
+		if uint64(slots) > p.cfg.AccountSlots && !penalty.retains(p.byHash[string(txn.IDHash[:])]) {
 			if txn.Traced {
 				p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
 			}
@@ -1500,9 +1501,9 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		if blocksECDSATxns {
 			return txpoolcfg.InvalidSender, nil
 		}
-		evicted := view.bySender[txn.SenderID]
-		if existing := p.all.get(txn.SenderID, txn.Nonce); existing == nil || evicted.contains(existing) {
-			if p.all.count(txn.SenderID) > evicted.count {
+		penalty := view.bySender[txn.SenderID]
+		if !penalty.retains(p.all.get(txn.SenderID, txn.Nonce)) {
+			if p.all.count(txn.SenderID) > penalty.count {
 				return txpoolcfg.DelegatedTxnLimit, nil
 			}
 			if txn.Nonce != senderNonce {
@@ -1536,17 +1537,11 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, view *admissionView
 	return p.blobLimitReason(txn, isLocal, view)
 }
 
-// A copy needs no extra slots while its original stays pooled. If an earlier
-// penalty would evict that entry, the sender's slot limits apply to the copy.
-func (p *TxPool) stillPooled(txn *TxnSlot, evicted senderPenalty) bool {
-	pooled := p.byHash[string(txn.IDHash[:])]
-	return pooled != nil && !evicted.contains(pooled)
-}
-
 func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool, view *admissionView) txpoolcfg.DiscardReason {
-	evicted := view.bySender[txn.SenderID]
-	added := p.addedBlobs(txn, evicted)
-	if blobs := p.all.blobCount(txn.SenderID) - evicted.blobs + added; !isLocal && blobs > p.cfg.BlobSlots && !p.stillPooled(txn, evicted) {
+	penalty := view.bySender[txn.SenderID]
+	added := p.addedBlobs(txn, penalty)
+	blobs := p.all.blobCount(txn.SenderID) - penalty.blobs + added
+	if !isLocal && blobs > p.cfg.BlobSlots && !penalty.retains(p.byHash[string(txn.IDHash[:])]) {
 		if txn.Traced {
 			p.logger.Info(fmt.Sprintf("TX TRACING: sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
 		}
@@ -1564,9 +1559,9 @@ func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool, view *admissionView
 
 // addedBlobs counts only the extra blobs in a replacement. If a sender penalty
 // will remove the matching transaction first, all of the incoming blobs are new.
-func (p *TxPool) addedBlobs(txn *TxnSlot, evicted senderPenalty) uint64 {
+func (p *TxPool) addedBlobs(txn *TxnSlot, penalty senderPenalty) uint64 {
 	blobs := uint64(len(txn.GetBlobHashes()))
-	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil && !evicted.contains(found) {
+	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); penalty.retains(found) {
 		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
 	}
 	return blobs
@@ -1961,15 +1956,15 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 	if reason, _ := p.discardReasonsLRU.Peek(string(txn.IDHash[:])); reason != txpoolcfg.NonceTooDistant {
 		return nil
 	}
-	evicted := view.bySender[txn.SenderID]
-	if p.hasParkedLegacyFrame(txn.SenderID) && !evicted.contains(p.all.senderIDFrameTxn[txn.SenderID]) {
+	penalty := view.bySender[txn.SenderID]
+	if p.hasParkedLegacyFrame(txn.SenderID) && penalty.retains(p.all.senderIDFrameTxn[txn.SenderID]) {
 		return nil
 	}
 	nonce, _, _, err := p.senders.info(view.state, txn.SenderID)
 	if err != nil || txn.Nonce <= nonce {
 		return err
 	}
-	senderSlots := uint64(p.all.count(txn.SenderID) - evicted.count)
+	senderSlots := uint64(p.all.count(txn.SenderID) - penalty.count)
 	if view.partial && len(batch.txns) > 1 && senderSlots > p.cfg.AccountSlots {
 		// Until the penalties are final, another input can still evict these
 		// predecessors. Prepare the blob only if it qualifies without them.
@@ -2081,9 +2076,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			}
 		}
 		if a.reason == txpoolcfg.Spammer {
-			before := len(view.evicted)
-			view.planSenderPenalty(p, a.txn.SenderID, i)
-			a.plannedEviction = len(view.evicted) > before
+			a.plannedEviction = view.planSenderPenalty(p, a.txn.SenderID, i)
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
@@ -2181,16 +2174,19 @@ type senderPenalty struct {
 	blobs  uint64
 }
 
-func (s senderPenalty) contains(mt *metaTxn) bool {
-	return s.lowest != nil && !SortByNonceLess(mt, s.lowest)
+// retains reports whether an entry for this sender survives the planned evictions.
+// A remote copy is exempt from sender slot limits only while its original stays pooled.
+func (s senderPenalty) retains(mt *metaTxn) bool {
+	return mt != nil && (s.lowest == nil || SortByNonceLess(mt, s.lowest))
 }
 
-func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64, inputIndex int) {
+func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64, inputIndex int) bool {
 	removed := v.bySender[senderID]
-	count := (p.all.count(senderID) - removed.count) / 2
-	if count == 0 {
-		return
+	remaining := (p.all.count(senderID) - removed.count) / 2
+	if remaining == 0 {
+		return false
 	}
+	previousCount := removed.count
 	p.all.descendBelow(senderID, removed.lowest, func(mt *metaTxn) bool {
 		if mt.subPool&IsLocal != 0 {
 			return false
@@ -2201,16 +2197,17 @@ func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64, inputIndex
 		removed.blobs += blobs
 		v.evicted = append(v.evicted, senderEviction{inputIndex: inputIndex, entry: mt})
 		v.evictedBlobs += blobs
-		count--
-		return count > 0
+		remaining--
+		return remaining > 0
 	})
-	if removed.lowest == nil {
-		return
+	if removed.count == previousCount {
+		return false
 	}
 	if v.bySender == nil {
 		v.bySender = make(map[uint64]senderPenalty)
 	}
 	v.bySender[senderID] = removed
+	return true
 }
 
 const localAdmissionTimeout = 30 * time.Second

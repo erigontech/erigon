@@ -3991,7 +3991,7 @@ func newTestSetCodeWithAuthorization(t *testing.T, chainID uint256.Int, nonce ui
 	return encodeRemoteTxn(t, slot), AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
 }
 
-func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) {
+func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) []*TxnSlot {
 	t.Helper()
 	txns := make([]*TxnSlot, count)
 	for nonce := range count {
@@ -3999,6 +3999,7 @@ func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, cou
 	}
 	reasons := submitRemoteTxns(t, pool, sender, txns...)
 	require.Equal(t, slices.Repeat([]txpoolcfg.DiscardReason{txpoolcfg.Success}, len(txns)), reasons)
+	return txns
 }
 
 func TestRemoteSenderPenaltyFollowsBatchOrder(t *testing.T) {
@@ -4144,14 +4145,11 @@ func TestRemoteSpammerKeepsLocalTransactions(t *testing.T) {
 func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	pool.cfg.AccountSlots = 2
-	highest := newTestSenderTxnSlot(t, sender, 2)
-	reasons := submitRemoteTxns(t, pool, sender,
-		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	highest := seedRemoteNonceChain(t, pool, sender, 3)[2]
 
 	// A later penalty can evict the original without changing the result for an earlier copy.
 	resubmitted := *highest
-	reasons = submitRemoteTxns(t, pool, sender, &resubmitted, newTestSenderTxnSlot(t, sender, 3))
+	reasons := submitRemoteTxns(t, pool, sender, &resubmitted, newTestSenderTxnSlot(t, sender, 3))
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the earlier copy must stay evicted")
 }
@@ -4224,9 +4222,7 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 		t.Run(interruption, func(t *testing.T) {
 			ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 			pool.cfg.AccountSlots = 2
-			highest := newTestSenderTxnSlot(t, sender, 2)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success},
-				submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest))
+			highest := seedRemoteNonceChain(t, pool, sender, 3)[2]
 
 			// The first input's penalty would free a slot for SetCode. The state
 			// view can change while signer recovery runs outside the lock.
