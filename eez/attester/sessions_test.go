@@ -19,6 +19,7 @@ package attester
 import (
 	"context"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -246,13 +247,13 @@ func TestFencedBlockIsDropped(t *testing.T) {
 	})
 }
 
-// anchored is a session anchored at block 10 with n blocks above it, each of a
-// byte and a witness item.
-func anchored(n int) *session {
-	parent := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
-	s := &session{anchorNumber: 10, anchorHash: parent.Hash(), anchorRoot: parent.Root()}
+// anchored is a session anchored at block at with n blocks above it, each of
+// a byte and a witness item.
+func anchored(at uint64, n int) *session {
+	parent := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(at)}, nil)
+	s := &session{anchorNumber: at, anchorHash: parent.Hash(), anchorRoot: parent.Root()}
 	for i := 1; i <= n; i++ {
-		b := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(uint64(10 + i)), ParentHash: parent.Hash(), Root: common.Hash{byte(i)}}, nil)
+		b := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(at + uint64(i)), ParentHash: parent.Hash(), Root: common.Hash{byte(i)}}, nil)
 		s.blocks = append(s.blocks, held{checked: &checked{block: b}, size: 1, items: 1})
 		parent = b
 	}
@@ -262,7 +263,7 @@ func anchored(n int) *session {
 // TestRewindChargesReplacements: blocks a rewind replaces are unproved, even
 // where they replace proved ones.
 func TestRewindChargesReplacements(t *testing.T) {
-	s := anchored(6)
+	s := anchored(10, 6)
 	s.promote(11, 16)
 	require.Equal(t, uint64(17), s.unproved())
 	h, ok := s.find(s.at(13).block.Hash())
@@ -283,7 +284,7 @@ func TestRewindChargesReplacements(t *testing.T) {
 // unproved ones, within one window's limits, and its parent is the block
 // before it.
 func TestFinalizedRangeFitsAWindow(t *testing.T) {
-	s := anchored(6)
+	s := anchored(10, 6)
 	limits := DefaultLimits
 	limits.Blocks = 4
 	s.promote(11, 13)
@@ -330,4 +331,27 @@ func TestPanicLeavesTheServiceUp(t *testing.T) {
 	r, err := s.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, r.GetReady(), "%v", r)
+}
+
+// TestLastBlockHasNoChild: a session through block 2^64-1 finalizes it and
+// refuses a block after it.
+func TestLastBlockHasNoChild(t *testing.T) {
+	s := anchored(math.MaxUint64-1, 1)
+	window, pre, err := s.window(math.MaxUint64, math.MaxUint64, DefaultLimits)
+	require.NoError(t, err)
+	require.Len(t, window, 1)
+	require.Equal(t, s.anchorHash, pre)
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	svc := newService(t, w, DefaultLimits)
+	a := streamOf(t, svc, "")
+	s.id = common.Hash{1}
+	svc.locked(func() {
+		require.True(t, svc.hold(s))
+		a.sess, a.epoch = s, s.attach(a)
+	})
+	f := w.block(s.id[:], a.epoch, 2, 0)
+	f.GetBlock().GetData().Number = 0
+	r, _ := a.handle(t.Context(), f)
+	require.Equal(t, int32(codes.FailedPrecondition), r.GetRejected().GetCode(), "%v", r)
+	require.Equal(t, uint64(math.MaxUint64), r.GetRejected().GetValidatedThrough())
 }

@@ -458,17 +458,19 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	n := w.GetNumber()
 	s, sess := a.svc, a.sess
 	var (
-		tip              uint64
-		tipHash, tipRoot common.Hash
-		prev             held
-		repeated         bool
-		used             usage
+		tip               uint64
+		tipHash, tipRoot  common.Hash
+		prev              held
+		repeated, extends bool
+		used              usage
 	)
 	s.locked(func() {
 		tip, tipHash, tipRoot = sess.tip()
+		// No block follows 2^64-1.
+		extends = tip < math.MaxUint64 && n == tip+1
 		if repeated = n > sess.anchorNumber && n <= tip; repeated {
 			prev = *sess.at(n)
-		} else if n == tip+1 {
+		} else if extends {
 			used = sess.usage(sess.unproved(), tip)
 		}
 	})
@@ -480,7 +482,7 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 			return a.validated(f, prev.checked)
 		}
 		return a.reject(f, true, refuse(codes.InvalidArgument, "block %d contradicts the validated one", n))
-	case n != tip+1:
+	case !extends:
 		return a.reject(f, true, refuse(codes.FailedPrecondition, "block %d does not extend the validated prefix at %d", n, tip))
 	}
 	h := held{frame: w, size: uint64(proto.Size(w)), items: uint64(len(w.Witness.State) + len(w.Witness.Codes) + len(w.Witness.Keys) + len(w.Witness.Headers))}

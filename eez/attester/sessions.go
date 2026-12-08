@@ -73,11 +73,16 @@ func (s *session) tip() (uint64, common.Hash, common.Hash) {
 // at is validated block n, above the anchor.
 func (s *session) at(n uint64) *held { return &s.blocks[n-s.anchorNumber-1] }
 
+// span is the validated blocks from..to, from above the anchor and to at
+// most the tip, by position: a block number wraps past 2^64-1.
+func (s *session) span(from, to uint64) []held {
+	return s.blocks[from-s.anchorNumber-1 : to-s.anchorNumber]
+}
+
 // usage is what the validated blocks from..to take.
 func (s *session) usage(from, to uint64) usage {
 	var u usage
-	for n := from; n <= to; n++ {
-		h := s.at(n)
+	for _, h := range s.span(from, to) {
 		u.blocks, u.bytes, u.items = u.blocks+1, u.bytes+h.size, u.items+h.items
 	}
 	return u
@@ -99,9 +104,10 @@ func (s *session) window(from, to uint64, l Limits) ([]*checked, common.Hash, er
 	if u := s.usage(from, to); u.blocks > l.Blocks || u.bytes > l.Bytes || u.items > l.WitnessItems {
 		return nil, common.Hash{}, refuse(codes.ResourceExhausted, "range %d..%d exceeds a window: %d blocks, %d bytes, %d witness items", from, to, l.Blocks, l.Bytes, l.WitnessItems)
 	}
-	window := make([]*checked, 0, to-from+1)
-	for n := from; n <= to; n++ {
-		window = append(window, s.at(n).checked)
+	span := s.span(from, to)
+	window := make([]*checked, len(span))
+	for i := range span {
+		window[i] = span[i].checked
 	}
 	pre := s.anchorHash
 	if from > s.anchorNumber+1 {
