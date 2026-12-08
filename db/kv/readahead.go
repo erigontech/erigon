@@ -37,6 +37,20 @@ type DBWithDistributionSupport interface {
 	DistributeCursors(table string, from []byte, n int) ([][]byte, error)
 }
 
+// KeyPrefetcher reads into the page cache, in batches, the pages that a Put of each pair into table would read from
+// disk. keys are sorted; vals is nil or holds each key's value, which a DupSort table needs to find the value's page.
+type KeyPrefetcher interface {
+	PrefetchKeys(ctx context.Context, table string, keys, vals [][]byte) error
+}
+
+// PrefetchKeys runs tx's KeyPrefetcher, if it has one.
+func PrefetchKeys(ctx context.Context, tx Tx, table string, keys, vals [][]byte) error {
+	if p, ok := tx.(KeyPrefetcher); ok {
+		return p.PrefetchKeys(ctx, table, keys, vals)
+	}
+	return nil
+}
+
 // WarmupChunkSize is the target byte size of each count-balanced chunk that
 // ReadAhead prefetches, and that chunked range-delete callers split a table
 // into. One definition keeps both boundary sets aligned.

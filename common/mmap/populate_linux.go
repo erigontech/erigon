@@ -211,6 +211,22 @@ func ReadPages(ctx context.Context, pages []uintptr) error {
 			byFd[m.fd] = append(byFd[m.fd], int64(p-m.start))
 		}
 	}
+	return readBatches(ctx, byFd)
+}
+
+// ReadFilePages is ReadPages for pages given as offsets in file fd, for files this package does not map.
+func ReadFilePages(ctx context.Context, fd int, offsets []int64) error {
+	if len(offsets) == 0 || !BatchPrefetch {
+		return nil
+	}
+	batchRingsOnce.Do(initBatchRings)
+	if batchRings == nil {
+		return nil
+	}
+	return readBatches(ctx, map[int][]int64{fd: offsets})
+}
+
+func readBatches(ctx context.Context, byFd map[int][]int64) error {
 	var wg sync.WaitGroup
 	var errOnce sync.Once
 	var firstErr error

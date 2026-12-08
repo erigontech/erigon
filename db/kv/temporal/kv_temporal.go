@@ -473,6 +473,10 @@ func (tx *RwTx) LockDBInRam() error {
 	return nil
 }
 
+func (tx *RwTx) PrefetchKeys(ctx context.Context, table string, keys, vals [][]byte) error {
+	return kv.PrefetchKeys(ctx, tx.RwTx, table, keys, vals)
+}
+
 func (tx *RwTx) Debug() kv.TemporalDebugTx {
 	return tx
 }

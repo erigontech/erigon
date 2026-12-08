@@ -480,16 +480,24 @@ func (w *historyBufferedWriter) flush(ctx context.Context, tx kv.RwTx, keep *kee
 		return err
 	}
 	if w.historyVals != nil {
-		load := loadFunc
-		if w.largeValues && keep != nil {
-			load = keep.load
-		}
-		if err := w.historyVals.Load(tx, w.historyValsTable, load, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		if err := w.loadVals(ctx, tx, keep); err != nil {
 			return err
 		}
 	}
 	w.close()
 	return nil
+}
+
+func (w *historyBufferedWriter) loadVals(ctx context.Context, tx kv.RwTx, keep *keepRetainedHistory) error {
+	if w.largeValues && keep != nil {
+		return w.historyVals.Load(tx, w.historyValsTable, keep.load, etl.TransformArgs{Quit: ctx.Done()})
+	}
+	c, err := tx.RwCursor(w.historyValsTable)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return w.ii.loadPrefetched(ctx, tx, w.historyVals, w.historyValsTable, c.Put)
 }
 
 type keepRetainedHistory struct {

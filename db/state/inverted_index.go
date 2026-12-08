@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -341,8 +340,7 @@ func (iit *InvertedIndexRoTx) NewWriter(db kv.RoDB) *InvertedIndexBufferedWriter
 
 type InvertedIndexBufferedWriter struct {
 	index, indexKeys  *etl.Collector
-	prefetcher        *invertedIndexPrefetcher
-	prefetchBatchSize uint64
+	prefetchBatchSize int
 
 	discard      bool
 	filenameBase string
@@ -407,41 +405,38 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 	}
 	defer c.Close()
 	chunks := &iiChunkWriter{c: c}
-	if err := w.loadIndex(ctx, chunks); err != nil {
+	if err := w.loadPrefetched(ctx, tx, w.index, w.indexTable, chunks.add); err != nil {
 		return err
 	}
 	return chunks.flush()
 }
 
-func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiChunkWriter) error {
-	add := func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error { return chunks.add(k, v) }
-	if w.prefetcher == nil {
-		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
-	}
-	if err := w.prefetcher.open(ctx); err != nil {
-		w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
-	}
-	defer w.prefetcher.close()
-	pairs := make([][2][]byte, 0, w.prefetchBatchSize)
+// loadPrefetched passes the collector's sorted pairs to put in batches. Before each batch it prefetches the pages that
+// writing the batch's keys into table reads, so that the writes do not wait on page faults one by one.
+func (w *InvertedIndexBufferedWriter) loadPrefetched(ctx context.Context, tx kv.RwTx, collector *etl.Collector, table string, put func(k, v []byte) error) error {
+	var keys, vals, probeKeys, probeVals [][]byte
 	flush := func() error {
-		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
-			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
+		if err := kv.PrefetchKeys(ctx, tx, table, probeKeys, probeVals); err != nil {
+			w.logger.Warn("flush prefetch failed", "table", table, "err", err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, pair := range pairs {
-			if err := chunks.add(pair[0], pair[1]); err != nil {
+		for i, k := range keys {
+			if err := put(k, vals[i]); err != nil {
 				return err
 			}
 		}
-		pairs = pairs[:0]
+		keys, vals, probeKeys, probeVals = keys[:0], vals[:0], probeKeys[:0], probeVals[:0]
 		return nil
 	}
-	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		pairs = append(pairs, [2][]byte{k, v})
-		if uint64(len(pairs)) >= w.prefetchBatchSize {
+	if err := collector.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+		// The writes to one key read its pages once, at its first and smallest value.
+		if len(keys) == 0 || !bytes.Equal(k, keys[len(keys)-1]) {
+			probeKeys, probeVals = append(probeKeys, k), append(probeVals, v)
+		}
+		keys, vals = append(keys, k), append(vals, v)
+		if len(keys) >= w.prefetchBatchSize {
 			return flush()
 		}
 		return nil
@@ -487,14 +482,8 @@ func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool)
 	if iit.ii.stepSize != iit.stepSize {
 		panic(fmt.Sprintf("assert: %d %d", iit.ii.stepSize, iit.stepSize))
 	}
-	var prefetcher *invertedIndexPrefetcher
-	if !discard && db != nil && dbg.EnvBool("INV_IDX_PREFETCH", true) {
-		workers := dbg.EnvUint("INV_IDX_PREFETCH_WORKERS", uint64(runtime.GOMAXPROCS(0)))
-		prefetcher = newInvertedIndexPrefetcher(db, iit.ii.ValuesTable, workers)
-	}
 	w := &InvertedIndexBufferedWriter{
-		prefetcher:        prefetcher,
-		prefetchBatchSize: dbg.EnvUint("INV_IDX_PREFETCH_BATCH_SIZE", 65536),
+		prefetchBatchSize: int(dbg.EnvUint("INV_IDX_PREFETCH_BATCH_SIZE", 65536)),
 		name:              iit.name,
 		discard:           discard,
 		filenameBase:      iit.ii.FilenameBase,

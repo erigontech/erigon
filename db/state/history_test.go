@@ -2558,3 +2558,52 @@ func TestHistoryValueAtRejectsAKeyMissingFromItsPage(t *testing.T) {
 	_, _, err := hc.historyValueAt([]byte("not in the file"), iiSeekResult{txNum: txNum}, txNum)
 	require.ErrorContains(t, err, "page of")
 }
+
+type prefetchRecordTx struct {
+	kv.RwTx
+	prefetched map[string][]string
+}
+
+func (tx *prefetchRecordTx) PrefetchKeys(_ context.Context, table string, keys, _ [][]byte) error {
+	for _, k := range keys {
+		tx.prefetched[table] = append(tx.prefetched[table], string(k))
+	}
+	return nil
+}
+
+func TestHistoryFlushPrefetchesValues(t *testing.T) {
+	for _, largeValues := range []bool{false, true} {
+		t.Run(fmt.Sprintf("largeValues=%t", largeValues), func(t *testing.T) {
+			db, h := testDbAndHistory(t, largeValues)
+			tx := mdbxtest.BeginRw(t, db)
+			hc := h.beginForTests()
+			defer hc.Close()
+			w := hc.NewWriter(db)
+			defer w.close()
+			for txNum := uint64(1); txNum <= 3; txNum++ {
+				for _, k := range []string{"b", "a", "c"} {
+					require.NoError(t, w.AddPrevValue([]byte(k), txNum, []byte(fmt.Sprintf("%s%d", k, txNum))))
+				}
+			}
+			rec := &prefetchRecordTx{RwTx: tx, prefetched: map[string][]string{}}
+			require.NoError(t, w.Flush(t.Context(), rec))
+
+			var written []string
+			require.NoError(t, tx.ForEach(h.ValuesTable, nil, func(k, v []byte) error {
+				written = append(written, fmt.Sprintf("%x:%x", k, v))
+				return nil
+			}))
+			require.Len(t, written, 9)
+			want := []string{"a", "b", "c"}
+			if largeValues { // the key carries the txNum, so every pair has its own key
+				want = nil
+				for _, k := range []string{"a", "b", "c"} {
+					for txNum := uint64(1); txNum <= 3; txNum++ {
+						want = append(want, k+string(binary.BigEndian.AppendUint64(nil, txNum)))
+					}
+				}
+			}
+			require.Equal(t, want, rec.prefetched[h.ValuesTable])
+		})
+	}
+}

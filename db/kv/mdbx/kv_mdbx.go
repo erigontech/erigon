@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mmap"
 	_ "github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -1055,6 +1056,72 @@ func (tx *MdbxTx) WarmupDB(force bool) error {
 	}
 	return tx.tx.EnvWarmup(mdbx.WarmupDefault, time.Hour)
 }
+// prefetchSampleEvery picks the pairs that PrefetchKeys probes first: when none of them is cold, the batch is skipped.
+const prefetchSampleEvery = 32
+
+// prefetchMaxRounds bounds the rounds of PrefetchKeys: a round reads one more level of every cold path, and the
+// deepest path (the main tree plus the first leaf and the value of a nested DupSort tree) is far shorter.
+const prefetchMaxRounds = 16
+
+// PrefetchKeys implements kv.KeyPrefetcher with io_uring batch reads, so it does nothing without mmap.BatchPrefetch.
+// Each round reads the first cold page of every path that is still cold, one tree level deeper than the round before.
+// It does not change keys or vals.
+func (tx *MdbxTx) PrefetchKeys(ctx context.Context, table string, keys, vals [][]byte) error {
+	if !mmap.BatchPrefetch || len(keys) == 0 {
+		return nil
+	}
+	cfg, ok := tx.db.buckets[table]
+	if !ok {
+		return fmt.Errorf("table %s not found", table)
+	}
+	fd, err := tx.db.env.FD()
+	if err != nil {
+		return err
+	}
+	var c mdbx.Cursor
+	if err := c.Open(tx.tx, mdbx.DBI(cfg.DBI)); err != nil {
+		return err
+	}
+	defer c.Close()
+
+	var sampleKeys, sampleVals [][]byte
+	for i := 0; i < len(keys); i += prefetchSampleEvery {
+		sampleKeys = append(sampleKeys, keys[i])
+		if vals != nil {
+			sampleVals = append(sampleVals, vals[i])
+		}
+	}
+	pgnos, items, err := c.ColdPages(sampleKeys, sampleVals, nil, nil)
+	if err != nil || len(pgnos) == 0 {
+		return err
+	}
+
+	pageSize := int64(tx.db.opts.pageSize.Bytes())
+	var offsets []int64
+	for range prefetchMaxRounds {
+		if pgnos, items, err = c.ColdPages(keys, vals, pgnos[:0], items[:0]); err != nil || len(pgnos) == 0 {
+			return err
+		}
+		slices.Sort(pgnos)
+		offsets = offsets[:0]
+		for _, p := range slices.Compact(pgnos) {
+			offsets = append(offsets, int64(p)*pageSize)
+		}
+		if err := mmap.ReadFilePages(ctx, int(fd), offsets); err != nil {
+			return err
+		}
+		var coldKeys, coldVals [][]byte
+		for _, item := range slices.Compact(items) {
+			coldKeys = append(coldKeys, keys[item])
+			if vals != nil {
+				coldVals = append(coldVals, vals[item])
+			}
+		}
+		keys, vals = coldKeys, coldVals
+	}
+	return nil
+}
+
 func (tx *MdbxTx) LockDBInRam() error     { return tx.tx.EnvWarmup(mdbx.WarmupLock, time.Hour) }
 func (tx *MdbxTx) UnlockDBFromRam() error { return tx.tx.EnvWarmup(mdbx.WarmupRelease, time.Hour) }
 
