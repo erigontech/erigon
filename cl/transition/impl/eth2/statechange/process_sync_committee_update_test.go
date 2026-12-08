@@ -35,6 +35,7 @@ func TestProcessSyncCommittee(t *testing.T) {
 	copy(pk[:], pkBytes)
 	validatorNum := 10_000
 	s := state.New(&clparams.MainnetBeaconConfig)
+	s.SetVersion(clparams.AltairVersion)
 	currentCommittee := &solid.SyncCommittee{}
 	nextCommittee := &solid.SyncCommittee{}
 	for i := range validatorNum {

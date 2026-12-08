@@ -25,6 +25,9 @@ import (
 // ProcessSyncCommitteeUpdate implements processing for the sync committee update. unfortunately there is no easy way to test it.
 func ProcessSyncCommitteeUpdate(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessSyncCommitteeUpdateTime).End()
+	if !s.Version().HasSyncCommittee() {
+		return nil
+	}
 	if (state.Epoch(s)+1)%s.BeaconConfig().EpochsPerSyncCommitteePeriod != 0 {
 		return nil
 	}

@@ -78,6 +78,11 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
 }
 
+func TestProcessSyncAggregateIgnoredBeforeAltair(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, transition.DefaultMachine.ProcessSyncAggregate(s, nil))
+}
+
 func TestProcessAttestationsRequiresAnAttesterPerCommittee(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
