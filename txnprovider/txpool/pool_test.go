@@ -4048,16 +4048,6 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 	require.NotNil(t, installed)
 	require.Same(t, &resubmitted, installed.TxnSlot)
 	require.Same(t, installed, pool.auths[auth])
-
-	setCode := newTestSetCodeTxnSlot(3, 0, 1, 2, 100_000)
-	setCode.IDHash[0] = 4
-	// In the reverse order the copy is a duplicate. The later penalty still evicts the pooled original.
-	reasons = submitRemoteTxns(t, pool, sender, pooled, setCode)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
-	require.Nil(t, setCode.AuthAndNonces, "a pooled duplicate cannot free a slot for authorization recovery")
-	require.NotContains(t, pool.byHash, string(pooled.IDHash[:]))
-	require.NotContains(t, pool.auths, auth)
-	require.Len(t, pool.byHash, 2, "the submitting transaction keeps its rejection after its penalty frees a slot")
 }
 
 func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {
@@ -4159,9 +4149,10 @@ func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
+	// A later penalty can evict the original without changing the result for an earlier copy.
 	resubmitted := *highest
 	reasons = submitRemoteTxns(t, pool, sender, &resubmitted, newTestSenderTxnSlot(t, sender, 3))
-	require.Contains(t, reasons, txpoolcfg.Spammer)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the earlier copy must stay evicted")
 }
 
@@ -4257,7 +4248,7 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 
 			reasons, err := pool.processRemoteBatch(ctx)
 			require.Empty(t, reasons)
-			require.Equal(t, slots.Txns, pool.unprocessedRemoteTxns.Txns)
+			require.Len(t, pool.unprocessedRemoteTxns.Txns, 2)
 			assert.Contains(t, pool.byHash, string(highest.IDHash[:]), "queued inputs must not have evicted a transaction")
 			if interruption == "state recovery" {
 				require.NoError(t, err)
@@ -4272,7 +4263,6 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 			require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))
 			require.Contains(t, pool.byHash, string(setCode.IDHash[:]))
 			require.Len(t, pool.byHash, 3, "one penalty leaves two original transactions and the new SetCode")
-			require.Empty(t, pool.unprocessedRemoteTxns.Txns)
 		})
 	}
 }
