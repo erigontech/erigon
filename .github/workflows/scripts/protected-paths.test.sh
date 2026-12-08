@@ -65,6 +65,7 @@ case "$*" in
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
   *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
   *"/force-cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
+  *"pulls -f head="*) [ -n "${FAKE_SAME_BRANCH_FAIL:-}" ] && exit 1; echo "${FAKE_SAME_BRANCH_PRS:-0}" ;;
   *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
@@ -116,6 +117,7 @@ run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
 
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
 expect "workflow change" 'compare/base\.\.\.head'
+expect "workflow change" 'pulls -f head=erigontech:feature -f state=open'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
@@ -145,11 +147,15 @@ expect_not "close failure" 'pr comment'
 run_case "comment failure is not fatal" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
 run_case "runs listing failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_RUNS_FAIL=1
 expect "runs listing failure after the comment" '^cc @erigontech/notifications$'
+run_case "branch lookup failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_SAME_BRANCH_FAIL=1
 run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
 run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
 
 run_case "already closed: only cleanup" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed
 expect_not "already closed: only cleanup" 'pr comment'
+# A fork that copies the branch name and commit of an open pull request of this
+# repository: review-event runs 105 and 109 could be that pull request's, so they stay.
+run_case "branch name of an open same-repository pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' FAKE_SAME_BRANCH_PRS=1
 run_case "no notification team" 0 1 "$closes" '.github/workflows/probe.yml\n' NOTIFICATION_TEAM=
 expect_not "no notification team" '^cc '
 

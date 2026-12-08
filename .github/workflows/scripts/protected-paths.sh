@@ -85,13 +85,21 @@ fi
 # Runs of a fork pull request are not linked to it, so they are matched by commit
 # and by event: pull_request runs by head repository id (a fork can be renamed);
 # review-event runs, which also use the fork's workflows, have this repository as
-# head repository, so by the fork's branch name. pull_request_target runs, this job
-# included, use the base branch's workflows and are left alone.
+# head repository, so by the fork's branch name. When an open pull request of this
+# repository has the same branch name, its review-event runs look the same, so
+# they are left alone. pull_request_target runs, this job included, use the base
+# branch's workflows and are left alone.
+same_branch_prs=$(gh api -X GET "repos/$REPO/pulls" -f head="${REPO%%/*}:$HEAD_REF" -f state=open --jq length)
+review_runs=true
+if [ "$same_branch_prs" -ne 0 ]; then
+  review_runs=false
+  echo "::warning::an open pull request of $REPO uses the branch name $HEAD_REF, so review-event runs are left alone"
+fi
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
-jq -r --arg repo_id "$HEAD_REPO_ID" --arg ref "$HEAD_REF" '.workflow_runs[]
+jq -r --arg repo_id "$HEAD_REPO_ID" --arg ref "$HEAD_REF" --argjson review_runs "$review_runs" '.workflow_runs[]
   | select((.event == "pull_request" and (.head_repository.id | tostring) == $repo_id)
-      or ((.event == "pull_request_review" or .event == "pull_request_review_comment")
+      or ($review_runs and (.event == "pull_request_review" or .event == "pull_request_review_comment")
         and .head_branch == $ref))
   | "\(.id) \(.status) \(.conclusion)"' "$tmp/runs.json" >"$tmp/runs.txt"
 failed=0
