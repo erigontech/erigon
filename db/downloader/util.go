@@ -155,7 +155,7 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 }
 
 // BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
-// and v2) when dbg.DownloaderHybridTorrents is set and fName is not nested.
+// and v2) when dbg.DownloaderHybridTorrents is set.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
 	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
 }
