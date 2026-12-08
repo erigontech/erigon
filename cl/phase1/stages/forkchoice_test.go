@@ -1243,6 +1243,7 @@ func TestPayloadAttributesStageOwnershipAtGloas(t *testing.T) {
 			headState.SetVersion(test.headVersion)
 			require.NoError(t, headState.SetSlot(test.headSlot))
 			emitter := beaconevents.NewEventEmitter()
+			defer emitter.TrackPayloadAttributesSubscriber()()
 			events := make(chan *beaconevents.EventStream, 1)
 			subscription := emitter.State().Subscribe(events)
 			defer subscription.Unsubscribe()
@@ -1313,6 +1314,11 @@ func TestPayloadAttributesReadTheStateAtTheProposalSlot(t *testing.T) {
 		ethClock:  eth_clock.NewEthereumClock(0, common.Hash{}, &config),
 		emitter:   emitter,
 	}
+	// Without a payload_attributes subscriber, nothing is computed or sent.
+	require.NoError(t, emitNextPaylodAttributesEvent(cfg, headSlot, common.Hash{}, headState))
+	require.Empty(t, events)
+
+	defer emitter.TrackPayloadAttributesSubscriber()()
 	require.NoError(t, emitNextPaylodAttributesEvent(cfg, headSlot, common.Hash{}, headState))
 	require.Len(t, events, 1)
 	attributes := (<-events).Data.(*beaconevents.PayloadAttributesData).Data.PayloadAttributes

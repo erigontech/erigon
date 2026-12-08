@@ -348,6 +348,10 @@ func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beac
 }
 
 func emitNextPaylodAttributesEvent(cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) error {
+	// Without a payload_attributes subscriber the event goes nowhere, so the state copy is skipped.
+	if !cfg.emitter.HasPayloadAttributesSubscribers() {
+		return nil
+	}
 	nextSlot := headSlot + 1
 	epoch := cfg.ethClock.GetEpochAtSlot(nextSlot)
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
