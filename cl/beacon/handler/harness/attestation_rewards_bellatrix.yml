@@ -22,6 +22,16 @@ tests:
       path: /eth/v1/beacon/rewards/attestations/{{.Vars.justified_epoch}}
       body:
         data: ["1","4"]
+  - name: unknown and repeated validators
+    expect:
+      file: "attestations_2"
+      fs: td
+    actual:
+      handler: i
+      method: post
+      path: /eth/v1/beacon/rewards/attestations/{{.Vars.justified_epoch}}
+      body:
+        data: ["4","1","4","99999999","18446744073709551615"]
   - name: not found
     actual:
       handler: i
