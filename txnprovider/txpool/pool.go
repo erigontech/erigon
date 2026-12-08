@@ -774,6 +774,24 @@ func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
 	return readTxnRlp(tx, hash, slot, raw)
 }
 
+// GetRlpBySenderAndNonce returns the wire bytes of the transaction of sender that uses the account nonce, or nil.
+func (p *TxPool) GetRlpBySenderAndNonce(tx kv.Tx, sender common.Address, nonce uint64) ([]byte, error) {
+	var slot *TxnSlot
+	var raw []byte
+	p.lock.Lock()
+	if senderID, ok := p.senders.getID(sender); ok {
+		if mt := p.all.get(senderID, nonce); mt != nil {
+			slot = mt.TxnSlot
+			raw = slot.Rlp
+		}
+	}
+	p.lock.Unlock()
+	if slot == nil {
+		return nil, nil
+	}
+	return readTxnRlp(tx, slot.IDHash[:], slot, raw)
+}
+
 // readTxnRlp returns caller-owned wire bytes. Capture raw with slot under the pool lock
 // because a flush can clear slot.Rlp as soon as the caller unlocks. The captured bytes
 // stay valid for copying, and the database read and encoding can run outside the lock.

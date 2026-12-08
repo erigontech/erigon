@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -36,10 +37,54 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	}
 	defer tx.Rollback()
 
+	txn, _, _, err := api.txnBySenderAndNonce(ctx, tx, addr, nonce)
+	if err != nil || txn == nil {
+		return nil, err
+	}
+	txHash := txn.Hash()
+	return &txHash, nil
+}
+
+// txnBySenderAndNonce returns the mined transaction that addr sent with nonce, and its block and index; txn is nil
+// when there is none, which includes a nonce consumed by an EIP-7702 authorization or by a contract creation.
+func (api *BaseAPI) txnBySenderAndNonce(ctx context.Context, tx kv.TemporalTx, addr common.Address, nonce uint64) (types.Transaction, uint64, int, error) {
 	var acc accounts.Account
+	// The history scan below only stops at a later nonce, so a nonce not used yet ends here instead.
+	latest, _, err := tx.GetLatest(kv.AccountsDomain, addr[:], kv.GetLatestOptions{})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if len(latest) == 0 {
+		return nil, 0, 0, nil
+	}
+	if err := accounts.DeserialiseV3(&acc, latest); err != nil {
+		return nil, 0, 0, err
+	}
+	if acc.Nonce <= nonce {
+		return nil, 0, 0, nil
+	}
+	// The account history kept starts here: a nonce the account had already used by then can't be looked up.
+	start, err := tx.Debug().HistoryStartFrom(kv.AccountsDomain)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if start > 0 {
+		v, _, err := tx.GetAsOf(kv.AccountsDomain, addr[:], start)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if len(v) > 0 {
+			if err := accounts.DeserialiseV3(&acc, v); err != nil {
+				return nil, 0, 0, err
+			}
+			if acc.Nonce > nonce {
+				return nil, 0, 0, fmt.Errorf("%w: account history starts at txNum %d", state.ErrPruned, start)
+			}
+		}
+	}
 	it, err := tx.IndexRange(kv.AccountsHistoryIdx, addr[:], -1, -1, order.Asc, kv.Unlim)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	defer it.Close()
 
@@ -47,7 +92,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	for i := 0; it.HasNext(); i++ {
 		txnID, err := it.Next()
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 
 		if i%4096 != 0 { // probe history periodically, not on every change
@@ -58,12 +103,12 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)
 		if err != nil {
 			log.Error("Unexpected error, couldn't find changeset", "txNum", i, "addr", addr)
-			return nil, err
+			return nil, 0, 0, err
 		}
 		if !ok {
 			err = fmt.Errorf("couldn't find history txnID=%v addr=%v", txnID, addr)
 			log.Error("[rpc] Unexpected error", "err", err)
-			return nil, err
+			return nil, 0, 0, err
 		}
 
 		if len(v) == 0 { // creation, but maybe not our Incarnation
@@ -72,7 +117,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 		}
 
 		if err := accounts.DeserialiseV3(&acc, v); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		// Desired nonce was found in this chunk
 		if acc.Nonce > nonce {
@@ -122,58 +167,57 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	})
 
 	if searchErr != nil {
-		return nil, searchErr
+		return nil, 0, 0, searchErr
 	}
 	if nonceTxnID == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	bn, ok, err := api._txNumReader.FindBlockNum(ctx, tx, nonceTxnID)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block not found by txnID=%d", nonceTxnID)
+		return nil, 0, 0, fmt.Errorf("block not found by txnID=%d", nonceTxnID)
 	}
 	minTxNum, err := api._txNumReader.Min(ctx, tx, bn)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	txIndex := int(nonceTxnID) - int(minTxNum) - 1 /* system-tx */
 	if txIndex == -1 {
 		txIndex = (idx + int(prevTxnID)) - int(minTxNum) - 1
 	}
 	if err := api.checkPruneBlocks(ctx, tx, bn); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, bn, txIndex)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if !ok {
 		log.Warn("[rpc] txn is nil", "blockNum", bn, "txIndex", txIndex)
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	if txn.GetNonce() != nonce {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	header, err := api._blockReader.HeaderByNumber(ctx, tx, bn)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if header == nil {
-		return nil, fmt.Errorf("header not found for block %d", bn)
+		return nil, 0, 0, fmt.Errorf("header not found for block %d", bn)
 	}
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	sender, err := txn.Sender(*types.MakeSigner(chainConfig, bn, header.Time))
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if sender.Value() != addr {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
-	txHash := txn.Hash()
-	return &txHash, nil
+	return txn, bn, txIndex, nil
 }
