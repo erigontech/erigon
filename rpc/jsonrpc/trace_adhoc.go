@@ -534,7 +534,7 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		action.CreationMethod = strings.ToLower(typ.String())
 		action.Gas = hexutil.U256(*uint256.NewInt(gas.Execution))
 		if ot.isAmsterdam {
-			action.StateGas = (*hexutil.Uint64)(&gas.State)
+			action.StateGas = new(hexutil.Uint64(gas.State))
 		}
 		action.Init = bytes.Clone(input)
 		action.Value = hexutil.U256(*value)
@@ -562,6 +562,9 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		action.From = from.Value()
 		action.To = to.Value()
 		action.Gas = hexutil.U256(*uint256.NewInt(gas.Execution))
+		if ot.isAmsterdam {
+			action.StateGas = new(hexutil.Uint64(gas.State))
+		}
 		action.Input = bytes.Clone(input)
 		action.Value = hexutil.U256(*value)
 		trace.Action = &action
