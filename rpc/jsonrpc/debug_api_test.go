@@ -2987,6 +2987,80 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 	}
 }
 
+// intermediateRootsTransferChain returns a chain of two blocks with two transfers each, with commitment history.
+func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), Alloc: types.GenesisAlloc{
+		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
+	chain, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		for j := range 2 {
+			txn := types.NewTransaction(block.TxNonce(testAddr), common.Address{0xe0, byte(i), byte(j)}, uint256.NewInt(1), 21_000, uint256.NewInt(1_000_000_000_000), nil)
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), testKey)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	return m, chain
+}
+
+func TestIntermediateRootsRejectsTxNumBoundsNotMatchingBody(t *testing.T) {
+	m, chain := intermediateRootsTransferChain(t)
+	block := chain.Blocks[1]
+	// Moving the parent's last txNum by one moves this block's first txNum, so the bounds hold one transaction less.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		parentMax, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, block.NumberU64()-1)
+		if err != nil {
+			return err
+		}
+		return tx.Put(kv.MaxTxNum, hexutil.EncodeTs(block.NumberU64()-1), hexutil.EncodeTs(parentMax+1))
+	}))
+	_, err := newDebugApiForTest(m).IntermediateRoots(t.Context(), block.Hash(), nil)
+	require.ErrorContains(t, err, "txNum bounds")
+}
+
+// TestIntermediateRootsReturnsCallerCancellation cancels the caller while the only transaction runs about 80 ms of
+// pairing checks, far below the EVM timeout.
+func TestIntermediateRootsReturnsCallerCancellation(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
+		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
+	pair := common.FromHex("0x" + strings.Repeat("0", 63) + "1" + strings.Repeat("0", 63) + "2" +
+		"198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2" +
+		"1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed" +
+		"090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b" +
+		"12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
+	chain, err := m.GenerateChain(1, func(_ int, block *blockgen.BlockGen) {
+		txn := types.NewTransaction(0, common.BytesToAddress([]byte{8}), uint256.NewInt(0), 16_000_000, uint256.NewInt(1_000_000_000_000), bytes.Repeat(pair, 400))
+		signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), testKey)
+		require.NoError(t, err)
+		block.AddTx(signed)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	api := newDebugApiForTest(m)
+	api.evmCallTimeout = time.Hour
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(10*time.Millisecond, cancel)
+	_, err = api.IntermediateRoots(ctx, chain.TopBlock.Hash(), nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestIntermediateRootsPrunedCommitmentHistory(t *testing.T) {
 	runCommitmentV3Tests(t, testIntermediateRootsPrunedCommitmentHistory)
 }

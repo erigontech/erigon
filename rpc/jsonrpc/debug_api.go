@@ -945,9 +945,12 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	if err := api.checkPruneHistory(ctx, tx, blockNum); err != nil {
 		return nil, err
 	}
-	minTxNum, err := api._txNumReader.Min(ctx, tx, blockNum)
+	minTxNum, maxTxNum, ok, err := api.readBlockTxNumBounds(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: transaction bounds are unavailable for block %d", state.ErrPruned, blockNum)
 	}
 	commitmentStart, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
 	if err != nil {
@@ -963,6 +966,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	}
 	if block == nil {
 		return nil, fmt.Errorf("block %d not found", blockNum)
+	}
+	if txCount := maxTxNum - minTxNum - 1; txCount != uint64(len(block.Transactions())) {
+		return nil, fmt.Errorf("block %d has %d transactions, its txNum bounds hold %d", blockNum, len(block.Transactions()), txCount)
 	}
 	if len(block.Transactions()) == 0 {
 		return []common.Hash{}, nil
@@ -1039,7 +1045,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 				return err
 			}
 			if evm.Cancelled() {
-				return fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+				return ctx.Err()
 			}
 			return ethapi.FinalizeCallTxTo(cur, chainRules, &written)
 		}(); err != nil {
