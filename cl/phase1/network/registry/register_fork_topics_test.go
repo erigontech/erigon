@@ -75,6 +75,12 @@ func topicTestDigestAt(epoch uint64) common.Bytes4 {
 
 func newForkTopicsHarness(t *testing.T, startSlot uint64, subscribeAll bool) *forkTopicsHarness {
 	t.Helper()
+	return newForkTopicsHarnessFrom(t, clparams.ElectraVersion, startSlot, subscribeAll)
+}
+
+// newForkTopicsHarnessFrom maps the digest before the Fulu epoch to firstVersion.
+func newForkTopicsHarnessFrom(t *testing.T, firstVersion clparams.StateVersion, startSlot uint64, subscribeAll bool) *forkTopicsHarness {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SecondsPerSlot = 1
@@ -108,7 +114,7 @@ func newForkTopicsHarness(t *testing.T, startSlot uint64, subscribeAll bool) *fo
 	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
 		return topicTestDigestAt(slot.Load() / topicTestSlots), nil
 	}).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(topicTestElectraDigest).Return(clparams.ElectraVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(topicTestElectraDigest).Return(firstVersion, nil).AnyTimes()
 	clock.EXPECT().StateVersionByForkDigest(topicTestFuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
 	clock.EXPECT().StateVersionByForkDigest(topicTestGloasDigest).Return(clparams.GloasVersion, nil).AnyTimes()
 
@@ -236,6 +242,29 @@ func TestForkDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 		require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
 		require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
 	})
+}
+
+func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
+	for _, tc := range []struct {
+		version                         clparams.StateVersion
+		syncCommittee, blsChange, blobs bool
+	}{
+		{clparams.Phase0Version, false, false, false},
+		{clparams.AltairVersion, true, false, false},
+		{clparams.BellatrixVersion, true, false, false},
+		{clparams.CapellaVersion, true, true, false},
+		{clparams.DenebVersion, true, true, true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			h := newForkTopicsHarnessFrom(t, tc.version, (topicTestFuluEpoch-5)*topicTestSlots, true)
+			names := h.topicNames(topicTestElectraDigest)
+			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommitteeContributionAndProof))
+			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommittee(0)))
+			require.Equal(t, tc.blsChange, slices.Contains(names, clgossip.TopicNameBlsToExecutionChange))
+			require.Equal(t, tc.blobs, countPrefix(names, "blob_sidecar_") > 0)
+			require.Contains(t, names, clgossip.TopicNameBeaconBlock)
+		})
+	}
 }
 
 func TestNewForkTopicsKeepRequestedExpiry(t *testing.T) {
