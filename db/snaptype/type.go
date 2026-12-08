@@ -223,6 +223,7 @@ type Type interface {
 	Indexes() []Index
 	HasIndexFiles(info FileInfo, dirEntries []string, logger log.Logger) bool
 	BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error
+	BuildIndexesWithSalt(ctx context.Context, info FileInfo, salt uint32, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error
 	ExtractRange(ctx context.Context, info FileInfo, rangeExtractor RangeExtractor, indexBuilder IndexBuilder, firstKeyGetter FirstKeyGetter, db kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, hashResolver BlockHashResolver) (uint64, error)
 
 	RangeExtractor() RangeExtractor
@@ -392,6 +393,13 @@ func (s SnapType) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder 
 		}
 	}
 
+	return s.BuildIndexesWithSalt(ctx, info, salt, indexBuilder, chainConfig, tmpDir, p, lvl, logger)
+}
+
+// BuildIndexesWithSalt takes the salt instead of reading it from the file's
+// own directory, so a producer can build a generation somewhere the datadir's
+// salt file does not live - staging it before it is promoted, say.
+func (s SnapType) BuildIndexesWithSalt(ctx context.Context, info FileInfo, salt uint32, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
 	if indexBuilder == nil {
 		indexBuilder = s.indexBuilder
 	}
@@ -514,6 +522,10 @@ func (e Enum) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder Inde
 	return e.Type().BuildIndexes(ctx, info, indexBuilder, chainConfig, tmpDir, p, lvl, logger)
 }
 
+func (e Enum) BuildIndexesWithSalt(ctx context.Context, info FileInfo, salt uint32, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
+	return e.Type().BuildIndexesWithSalt(ctx, info, salt, indexBuilder, chainConfig, tmpDir, p, lvl, logger)
+}
+
 func ParseEnum(s string) (Enum, bool) {
 	s = strings.ToLower(s)
 	if t, ok := namedTypes[s]; ok {
@@ -523,6 +535,12 @@ func ParseEnum(s string) (Enum, bool) {
 }
 
 // Idx - iterate over segment and building .idx file
+// buildIndexSaltRetryLimit bounds the collision retry. A collision between two
+// distinct keys clears on a fresh salt, so a handful of attempts is generous;
+// byte-identical keys collide under every salt, and retrying those forever
+// turns a file holding duplicate keys into a silent hang rather than a fault.
+const buildIndexSaltRetryLimit = 8
+
 func BuildIndex(ctx context.Context, info FileInfo, indexVersion version.Versions, cfg recsplit.RecSplitArgs, lvl log.Lvl, p *background.Progress, walker func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error, logger log.Logger) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -569,7 +587,7 @@ func BuildIndex(ctx context.Context, info FileInfo, indexVersion version.Version
 
 	defer d.MadvSequential().DisableReadAhead()
 
-	for {
+	for attempt := 0; ; attempt++ {
 		rs.SetProgress(p)
 		g := d.MakeGetter()
 		var i, offset, nextPos uint64
@@ -592,6 +610,10 @@ func BuildIndex(ctx context.Context, info FileInfo, indexVersion version.Version
 
 		if err = rs.Build(ctx); err != nil {
 			if errors.Is(err, recsplit.ErrCollision) {
+				if attempt >= buildIndexSaltRetryLimit {
+					return fmt.Errorf("%s: %d salt retries all collided: %w; the file holds duplicate keys, which no salt resolves",
+						info.Name(), attempt+1, err)
+				}
 				logger.Info("Building recsplit. Collision happened. It's ok. Restarting with another salt...", "err", err)
 				if err := rs.ResetNextSalt(); err != nil {
 					return err
@@ -633,7 +655,7 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 
 	defer d.MadvSequential().DisableReadAhead()
 
-	for {
+	for attempt := 0; ; attempt++ {
 		rs.SetProgress(p)
 		g := d.MakeGetter()
 		var i, offset, nextPos uint64
@@ -656,6 +678,10 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 
 		if err = rs.Build(ctx); err != nil {
 			if errors.Is(err, recsplit.ErrCollision) {
+				if attempt >= buildIndexSaltRetryLimit {
+					return fmt.Errorf("%s: %d salt retries all collided: %w; the file holds duplicate keys, which no salt resolves",
+						info.Name(), attempt+1, err)
+				}
 				logger.Info("Building recsplit. Collision happened. It's ok. Restarting with another salt...", "err", err)
 				if err := rs.ResetNextSalt(); err != nil {
 					return err
