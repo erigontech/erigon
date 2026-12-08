@@ -1607,14 +1607,7 @@ func (sd *SharedDomains) getCodeSize(tx kv.TemporalTx, view cache.ReadView, addr
 		}
 	}
 
-	if f := codeByHash(); f != nil && len(fillHash) == length.Hash {
-		if size, ok := f.size(fillHash); ok {
-			view.FillCodeSize(fillHash, size, txNum)
-			return size, true, nil
-		}
-	}
-
-	size, found, answered, err := sd.getLatestValSize(kv.CodeDomain, tx, addr, view)
+	size, found, answered, err := sd.getLatestValSize(kv.CodeDomain, tx, addr, view, fillHash)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1646,7 +1639,7 @@ func (sd *SharedDomains) uncommittedCodeInMem(addr []byte) bool {
 	return ok
 }
 
-func (sd *SharedDomains) getLatestValSize(domain kv.Domain, tx kv.TemporalTx, k []byte, view cache.ReadView) (size int, found bool, answered bool, err error) {
+func (sd *SharedDomains) getLatestValSize(domain kv.Domain, tx kv.TemporalTx, k []byte, view cache.ReadView, codeHash []byte) (size int, found bool, answered bool, err error) {
 	v, _, maxStep, ok := sd.latestFromMem(domain, k)
 	if ok {
 		return len(v), true, true, nil
@@ -1658,6 +1651,11 @@ func (sd *SharedDomains) getLatestValSize(domain kv.Domain, tx kv.TemporalTx, k 
 	}
 	if maxStep != kv.NoStepBound {
 		return 0, false, false, nil
+	}
+	if f := codeByHash(); f != nil && domain == kv.CodeDomain && len(codeHash) == length.Hash {
+		if size, ok := f.size(codeHash); ok {
+			return size, true, true, nil
+		}
 	}
 	size, found, err = tx.GetLatestValSize(domain, k)
 	return size, found, true, err
