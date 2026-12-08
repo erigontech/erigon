@@ -128,8 +128,8 @@ func (f *callFrame) processOutput(output []byte, err error) {
 }
 
 // outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte on success or a
-// revert, eight on a revert whose frame also keeps the reason decoded from it, which the result holds escaped, and
-// nothing on any other failure, whose frame keeps no output.
+// revert, eight on a revert with the Error(string) or Panic(uint256) selector, whose frame can also keep the reason
+// decoded from it, which the result holds escaped, and nothing on any other failure, whose frame keeps no output.
 func outputSize(output []byte, err error) int {
 	switch {
 	case err == nil:
