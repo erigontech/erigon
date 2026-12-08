@@ -561,25 +561,27 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 
 func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
 	fx := newResumeBALFixture(t)
-	lastTx := len(fx.block.Transactions()) - 1
-	sender := accounts.InternAddress(fx.senders[lastTx])
+	retryingTx := len(fx.block.Transactions()) - 1
+	writerTx := retryingTx - 1
+	afterWriter := resumePoint(writerTx + 1)
+	sender := accounts.InternAddress(fx.senders[writerTx])
 	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1} {
-		for _, mismatch := range []bool{false, true} {
-			t.Run(fmt.Sprintf("resume=%d/mismatch=%t", point, mismatch), func(t *testing.T) {
+		for _, changeNonce := range []bool{false, true} {
+			t.Run(fmt.Sprintf("resume=%d/changeNonce=%t", point, changeNonce), func(t *testing.T) {
 				var finishedRetries bool
 				poolOnResult = func(r *exec.TxResult) {
-					if mismatch && r.TxIndex == lastTx {
+					if changeNonce && r.TxIndex == writerTx {
 						if nonce, ok := r.TxOut.GetNonce(sender); ok {
 							nonce.Val++
 						}
 					}
-					if !r.IsBlockEnd() {
+					if r.TxIndex != retryingTx {
 						return
 					}
 					// Once named retries run out, the worker waits for its predecessor
 					// to commit. Request one more retry against that committed prefix.
 					if int(r.Incarnation) < poolNamedReruns+2 {
-						r.Dep = lastTx
+						r.Dep = writerTx
 					} else {
 						finishedRetries = true
 					}
@@ -588,13 +590,13 @@ func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
 
 				verdict, err := fx.exec(t, fx.block, point)
 				require.NoError(t, err)
-				if mismatch {
+				if changeNonce && point < afterWriter {
 					require.NotNil(t, verdict)
 					require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
-					require.False(t, finishedRetries, "the worker must reject the nonce mismatch before block-end validation")
+					require.False(t, finishedRetries, "the nonce mismatch must stop tx %d during its retries", retryingTx)
 				} else {
 					require.Nil(t, verdict)
-					require.True(t, finishedRetries, "the block-end task must finish its retry")
+					require.True(t, finishedRetries, "tx %d must finish its retries", retryingTx)
 				}
 			})
 		}
