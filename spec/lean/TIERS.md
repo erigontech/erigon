@@ -409,13 +409,22 @@ canonical for which range. What that buys:
 Two limits, and the first is the reason the user's phrasing says *recent*
 history:
 
-- **The state window is bounded.** `RECENT_ROOT_LENGTH` is 8192 with a usable
-  window of 8191 slots — roughly 27 hours at twelve seconds. A cheap state
-  lookup reaches only that far back, so the contract is not the permanent
-  catalogue. The *series* of anchors does persist, because the writes are
-  transactions and live in chain history; reconstructing old anchors therefore
-  needs block history rather than current state. That is a trade the archive is
-  already making everywhere else.
+- **Two different windows, and they are easy to conflate.** The ring is indexed
+  by slot, not by write: the contract computes `i = S mod RECENT_ROOT_LENGTH`,
+  so it rolls **per slot**. That gives a *frame-referenceable* window of 8191
+  slots, about 27 hours at twelve seconds — the EIP's purpose, since a frame
+  transaction verifies a recent root. But an entry is only overwritten when the
+  **same source** writes again at a colliding index, so a sparse writer's
+  entries survive in storage far longer than the referenceable window. At
+  Erigon's archive cadence on hoodi — roughly 10,400 blocks per step, about 35
+  hours — consecutive writes land about 2,200 indices apart, so collisions are
+  rare and the array accumulates many old entries that are readable from state
+  yet no longer frame-referenceable.
+
+  Neither window is a dependable permanent record: the first is too short, and
+  the second depends on an accident of arithmetic. That is the argument for
+  chaining the anchors, below — the live entry is an entry point, and the chain
+  of commitments is what actually carries the series.
 - **It is a Draft, and it requires EIP-8141 frames and EIP-7843.** Any plan
   resting on it inherits their schedule.
 
@@ -512,9 +521,12 @@ about itself is not evidence.
 
 Two conditions the link imposes:
 
-- **Anchors must be written often enough to stay walkable.** A gap in the chain
-  is a break in verifiability, not merely a missing decision, because the walk
-  backwards stops there.
+- **Every archive write must be anchored; the cadence is not a time interval.**
+  Churn here is archive write times, not blocks: one anchor per set produced,
+  which on hoodi is roughly every 35 hours and on a busier chain far more often.
+  So completeness is **per event**, not per interval — a quiet archive writing
+  nothing anchors nothing, and that is correct. What breaks verifiability is a
+  *skipped* write, because the walk backwards stops at the gap.
 - **The tail is subject to reorg, like everything else.** The current entry can
   change, so the newest part of the series inherits the same subordination to
   consensus as the canonical answers it records.
