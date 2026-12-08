@@ -60,10 +60,12 @@ import (
 
 // A BlockTest checks handling of entire blocks.
 type BlockTest struct {
-	json                  btJSON
-	br                    dbservices.FullBlockReader
-	ExperimentalBAL       bool
-	ExecWorkers           int
+	json            btJSON
+	br              dbservices.FullBlockReader
+	ExperimentalBAL bool
+	ExecWorkers     int
+	// NodeDefaults makes RunCLI and RunCLIWith use the node's batch size, prune mode and state-cache budget.
+	NodeDefaults          bool
 	ExecutionPathReporter func(ethconfig.BlockExecutionPath)
 	wrapBlockReader       func(dbservices.FullBlockReader) dbservices.FullBlockReader
 	// Rejections lists the blocks the last run rejected, in fixture order.
@@ -294,7 +296,6 @@ func (bt *BlockTest) Run(t *testing.T) error {
 
 // newTester builds the ExecModuleTester for this block test. tb may be nil for
 // CLI usage, in which case the caller owns the tester's lifecycle and MUST Close it.
-// nodeDefaults uses the node's batch size, prune mode and state-cache budget.
 func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletester.ExecModuleTester, error) {
 	config, err := bt.json.Config.ChainConfig(bt.json.Network)
 	if err != nil {
@@ -424,13 +425,18 @@ func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, err
 }
 
 // RunCLI executes the test without requiring a testing.T context, suitable for CLI usage.
-// A last block that becomes the head is validated as newPayload does, without a forkchoice commit.
+// A PoS last block that becomes the head is validated as newPayload does, without a forkchoice commit.
+// PoW and genesis heads, and a head that validation reports as too far away, go through the forkchoice commit.
 func (bt *BlockTest) RunCLI() error {
-	m, err := bt.newTester(nil, true)
+	m, err := bt.newTester(nil, bt.NodeDefaults)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
+	return bt.runCLI(m)
+}
+
+func (bt *BlockTest) runCLI(m *execmoduletester.ExecModuleTester) error {
 	last := len(bt.json.Blocks) - 1
 	if last < 0 || !bt.headIsPoSBlock(last) {
 		return bt.runChecks(m)
@@ -450,7 +456,9 @@ func (bt *BlockTest) headIsPoSBlock(i int) bool {
 	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero()) && h.Number != nil && !h.Number.IsZero()
 }
 
-// validateInView validates block i and checks the post-state in the view of its executed state.
+// validateInView validates block i as newPayload does. With post-state assertions it checks them in a view of
+// the block's executed state; without them it uses ValidateChain and opens no view. A too-far-away head goes
+// through the forkchoice commit and is checked in the committed database.
 func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int, validBlocks []btBlock) error {
 	b := bt.json.Blocks[i]
 	cb, err := bt.prepareBlock(i, b)
@@ -511,7 +519,10 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	switch result.ValidationStatus {
 	case execmodule.ExecutionStatusSuccess:
 	case execmodule.ExecutionStatusTooFarAway:
-		return bt.commitHead(m, cb, reject, validBlocks)
+		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+			return reject(err)
+		}
+		return bt.validateCommitted(m, validBlocks)
 	default:
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
 	}
@@ -554,18 +565,10 @@ func (bt *BlockTest) validateStoredHeaders(m *execmoduletester.ExecModuleTester,
 	return bt.validateImportedHeaders(tx, parent, validBlocks, m)
 }
 
-// commitHead imports cb through the forkchoice path and checks the committed state.
-func (bt *BlockTest) commitHead(m *execmoduletester.ExecModuleTester, cb *types.Block, reject func(error) error, validBlocks []btBlock) error {
-	if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
-		return reject(err)
-	}
-	return bt.validateCommitted(m, validBlocks)
-}
-
 // RunCLIWith is RunCLI with deliver importing the chain in place of the
 // test's blocks.
 func (bt *BlockTest) RunCLIWith(deliver func(m *execmoduletester.ExecModuleTester) error) error {
-	m, err := bt.newTester(nil, true)
+	m, err := bt.newTester(nil, bt.NodeDefaults)
 	if err != nil {
 		return err
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -73,22 +74,32 @@ func TestBlockTestChecksDecodedHeadHash(t *testing.T) {
 	require.ErrorContains(t, err, "hash")
 }
 
-func setWrongTransactionsRoot(t *testing.T, fixture, block map[string]any) {
+// setHeaderField re-encodes the block after set changes its header, and stores the value set returns
+// under key in the fixture's header.
+func setHeaderField(t *testing.T, fixture, block map[string]any, key string, set func(*types.Header) common.Hash) {
 	t.Helper()
 	raw, err := hexutil.Decode(block["rlp"].(string))
 	require.NoError(t, err)
 	var b types.Block
 	require.NoError(t, rlp.DecodeBytes(raw, &b))
 	h := b.HeaderNoCopy()
-	h.TxHash = common.HexToHash("0x22")
+	value := set(h)
 	raw, err = rlp.EncodeToBytes(&b)
 	require.NoError(t, err)
 	hash := h.Hash().Hex()
 	block["rlp"] = hexutil.Encode(raw)
 	header := block["blockHeader"].(map[string]any)
-	header["transactionsTrie"] = h.TxHash.Hex()
+	header[key] = value.Hex()
 	header["hash"] = hash
 	fixture["lastblockhash"] = hash
+}
+
+func setWrongTransactionsRoot(t *testing.T, fixture, block map[string]any) {
+	t.Helper()
+	setHeaderField(t, fixture, block, "transactionsTrie", func(h *types.Header) common.Hash {
+		h.TxHash = common.HexToHash("0x22")
+		return h.TxHash
+	})
 }
 
 func TestBlockTestChecksFinalTransactionsRoot(t *testing.T) {
@@ -124,20 +135,10 @@ func TestBlockTestAcceptsGenesisAsOnlyBlock(t *testing.T) {
 
 func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
 	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
-		raw, err := hexutil.Decode(block["rlp"].(string))
-		require.NoError(t, err)
-		var b types.Block
-		require.NoError(t, rlp.DecodeBytes(raw, &b))
-		h := b.HeaderNoCopy()
-		h.Root = common.HexToHash("0x33")
-		raw, err = rlp.EncodeToBytes(&b)
-		require.NoError(t, err)
-		hash := h.Hash().Hex()
-		block["rlp"] = hexutil.Encode(raw)
-		header := block["blockHeader"].(map[string]any)
-		header["stateRoot"] = h.Root.Hex()
-		header["hash"] = hash
-		fixture["lastblockhash"] = hash
+		setHeaderField(t, fixture, block, "stateRoot", func(h *types.Header) common.Hash {
+			h.Root = common.HexToHash("0x33")
+			return h.Root
+		})
 		delete(fixture, "postState")
 	})
 	require.ErrorContains(t, err, "insertion into chain failed")
@@ -261,4 +262,35 @@ func TestBlockTestViewPathRejectsParentState(t *testing.T) {
 		fixture["postState"] = fixture["pre"]
 	})
 	require.ErrorContains(t, err, "post state validation failed")
+}
+
+func TestBlockTestViewPathKeepsCommittedHeadAtParent(t *testing.T) {
+	for name, edit := range map[string]func(fixture, block map[string]any){
+		"post-state":    func(fixture, block map[string]any) {},
+		"no post-state": func(fixture, block map[string]any) { delete(fixture, "postState") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bt := loadEditedBlockTest(t, edit)
+			m, err := bt.newTester(t, false)
+			require.NoError(t, err)
+			require.NoError(t, bt.runCLI(m))
+			tx, err := m.DB.BeginRo(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			head := bt.json.Blocks[len(bt.json.Blocks)-1].BlockHeader
+			require.Equal(t, head.ParentHash, rawdb.ReadHeadBlockHash(tx))
+		})
+	}
+}
+
+func TestExecModuleTesterCloseReleasesRetainedFork(t *testing.T) {
+	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {})
+	m, err := bt.newTester(nil, false)
+	require.NoError(t, err)
+	require.NoError(t, bt.runCLI(m))
+	_, _, sd := m.ForkValidator.ExtendingFork()
+	require.NotNil(t, sd, "validation retains the fork")
+	m.Close()
+	_, _, sd = m.ForkValidator.ExtendingFork()
+	require.Nil(t, sd)
 }
