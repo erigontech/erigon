@@ -40,7 +40,7 @@ that has not been confirmed by grep, and should be treated as a question.
 | **roster** (agreed population) | — | **absent** | `issuers` is filled by whoever has been `Observe`d, so the denominator is **discovered, not agreed** |
 | roster change as a protocol act | — | **absent** | nothing enacts, bounds or records a population change |
 | canonical (latched, adopted) | `CanonicalView.promoted` | **full** | monotonic within a chain, persisted |
-| demotion, subordinate to consensus | `Demote`, `DemoteByRewindPredicate`, one caller on `CanonicalHeadRewound` | **partial** | **block axis only**; the predicate returns false for state-domain files, whose step ranges need a step-to-block binding |
+| demotion, subordinate to consensus | `Demote`, `DemoteByRewindPredicate`, one caller on `CanonicalHeadRewound` | **partial** | **block axis only**. The predicate returns false for state-domain files, whose step ranges need a step-to-block binding — and more deeply, a state coordinate does not name the chain that produced it, so the binding alone would not make the orphaned generation distinguishable by name |
 | no tiebreak on a split vote | `promoted` requires the floor; no ordering consulted | **full** | |
 | retirement rule (old set goes when the new has quorum) | — | **absent** | recorded as residual in the 2026-11-16 answers; now stated in `Quorum.lean` |
 | availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
