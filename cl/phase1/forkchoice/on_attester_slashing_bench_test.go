@@ -70,7 +70,7 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 // BenchmarkAttesterSlashingFinishUnchangedHead measures finishAttesterSlashing when the
 // head was not republished after verification, so it reuses the verified signing inputs
 // instead of copying both key lists again. The state and the index set are at the Electra
-// limits, where the saved copy is the one the review measured at about 12 MiB per call.
+// limits, where the saved copy is about 12 MiB per call.
 func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	store, s, slashing := signedAttesterSlashingLargeFixture(b)
 	require.NoError(b, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
@@ -79,8 +79,12 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	var inputs *slashingSigningInputs
 	require.NoError(b, store.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
 		var err error
-		inputs, err = store.prepareSlashingInputsLocked(s, slashing, intersection, headVersion)
-		return err
+		inputs, err = store.prepareSlashingInputsLocked(s, slashing, intersection)
+		if err != nil {
+			return err
+		}
+		inputs.headVersion = headVersion
+		return nil
 	}))
 	require.NoError(b, inputs.verify(slashing))
 	key := pool.ComputeKeyForAttesterSlashing(slashing)

@@ -174,6 +174,25 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	}
 }
 
+func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	headRoot := common.Hash{1}
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
+	intersection, err := attesterSlashingIntersection(slashing)
+	require.NoError(t, err)
+	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.NoError(t, inputs.verify(slashing))
+
+	// The republish keeps the signing inputs equal but changes the head publication, so
+	// only a repeated BLS pass would see the corrupted signature.
+	slashing.Attestation_1.Signature = slashing.Attestation_2.Signature
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
+	require.NoError(t, store.finishAttesterSlashing(slashing, intersection, inputs))
+	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+}
+
 func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
 	store, s, slashing := signedAttesterSlashingFixture(t)
 	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
