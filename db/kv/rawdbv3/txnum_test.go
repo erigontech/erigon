@@ -338,19 +338,17 @@ func TestTxNums2BlockNumsFrom(t *testing.T) {
 }
 
 func TestFindBlockNumAllocsDoNotGrowWithBlocks(t *testing.T) {
-	allocs := func(blocks uint64) float64 {
-		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), datadir.New(t.TempDir()).Chaindata).MustOpen()
-		t.Cleanup(db.Close)
-		tx, err := db.BeginRw(t.Context())
+	allocs := func(blocks int) float64 {
+		db, spans := newTxNumsDB(t, blocks)
+		tx, err := db.BeginRo(t.Context())
 		require.NoError(t, err)
 		defer tx.Rollback()
-		for b := range blocks {
-			require.NoError(t, TxNums.Append(tx, b, b*10+9))
-		}
+		want := uint64(blocks / 2)
+		txNum := spans[want].min
 		return testing.AllocsPerRun(10, func() {
-			n, ok, err := TxNums.FindBlockNum(t.Context(), tx, blocks*5)
-			if err != nil || !ok || n != blocks/2 {
-				t.Fatalf("FindBlockNum(%d) = %d, %t, %v; want %d", blocks*5, n, ok, err, blocks/2)
+			n, ok, err := TxNums.FindBlockNum(t.Context(), tx, txNum)
+			if err != nil || !ok || n != want {
+				t.Fatalf("FindBlockNum(%d) = %d, %t, %v; want %d", txNum, n, ok, err, want)
 			}
 		})
 	}
