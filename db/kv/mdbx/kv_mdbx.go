@@ -1056,6 +1056,7 @@ func (tx *MdbxTx) WarmupDB(force bool) error {
 	}
 	return tx.tx.EnvWarmup(mdbx.WarmupDefault, time.Hour)
 }
+
 // prefetchSampleEvery picks the pairs that PrefetchKeys probes first: when none of them is cold, the batch is skipped.
 const prefetchSampleEvery = 32
 

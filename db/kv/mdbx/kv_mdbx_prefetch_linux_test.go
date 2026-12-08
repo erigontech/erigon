@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	mdbxgo "github.com/erigontech/mdbx-go/mdbx"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
@@ -43,7 +44,8 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 
 	dir := t.TempDir()
 	open := func() kv.RwDB {
-		return mdbx.New(dbcfg.ChainDB, log.New()).Path(dir).MapSize(256 * datasize.MB).
+		// Readahead would fill the page cache on its own and hide the faults.
+		return mdbx.New(dbcfg.ChainDB, log.New()).Path(dir).MapSize(256 * datasize.MB).AddFlags(mdbxgo.NoReadahead).
 			WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 				return kv.TableCfg{"plain": {}, "dup": {Flags: kv.DupSort}}
 			}).MustOpen()
@@ -81,6 +83,7 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 	f, err := os.Open(filepath.Join(dir, "mdbx.dat"))
 	require.NoError(t, err)
 	defer f.Close()
+	require.NoError(t, f.Sync()) // only clean pages leave the page cache
 	require.NoError(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED))
 
 	db = open()
