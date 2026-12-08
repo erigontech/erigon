@@ -1,0 +1,75 @@
+// Package pqcrypto verifies the post-quantum signatures, proofs and VRF reveals of the PQ fork.
+package pqcrypto
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	leanpq "leanvm.org/go"
+)
+
+const (
+	PubkeyLength    = 32
+	SignatureLength = len(leanpq.XmssSignature{})
+	VRFProofLength  = len(leanpq.VrfProof{})
+)
+
+var (
+	ErrInvalidSignature = errors.New("invalid XMSS signature")
+	ErrInvalidProof     = errors.New("invalid STARK proof")
+	ErrInvalidVRFProof  = errors.New("invalid VRF proof")
+)
+
+// Statement is the spec XMSSAggregateStatement without its leaf index, which a proof does not commit to.
+type Statement struct {
+	Pubkeys [][PubkeyLength]byte
+	Message [32]byte
+}
+
+// VerifyXMSS is the spec xmss_verify. leanVM verifies at the leaf the signature names, so the leaf is checked here.
+func VerifyXMSS(pubkey [PubkeyLength]byte, leafIndex uint64, message [32]byte, sig []byte) error {
+	if len(sig) != SignatureLength {
+		return fmt.Errorf("%w: length %d, want %d", ErrInvalidSignature, len(sig), SignatureLength)
+	}
+	if signedLeaf := uint64(binary.LittleEndian.Uint32(sig)); signedLeaf != leafIndex {
+		return fmt.Errorf("%w: signed at leaf %d, want %d", ErrInvalidSignature, signedLeaf, leafIndex)
+	}
+	if err := leanpq.XmssVerify(pubkey, message, leanpq.XmssSignature(sig)); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSignature, err)
+	}
+	return nil
+}
+
+// VerifyAggregates is the spec stark_verify_aggregates. No statements and an empty proof are valid.
+func VerifyAggregates(statements []Statement, proof []byte) error {
+	var claims []leanpq.Claim
+	for _, s := range statements {
+		for _, pubkey := range s.Pubkeys {
+			claims = append(claims, leanpq.Claim{PublicKey: pubkey, Message: s.Message})
+		}
+	}
+	if len(claims) == 0 || len(proof) == 0 {
+		if len(claims) == len(proof) {
+			return nil
+		}
+		return fmt.Errorf("%w: %d claims, proof of %d bytes", ErrInvalidProof, len(claims), len(proof))
+	}
+	aggregate, err := leanpq.AggregateFromBytes(proof, claims, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidProof, err)
+	}
+	aggregate.Close()
+	return nil
+}
+
+// VerifyVRF is the spec is_valid_vrf_proof against the validator's vrf_root.
+func VerifyVRF(root [32]byte, slot uint64, proof []byte) error {
+	if len(proof) != VRFProofLength {
+		return fmt.Errorf("%w: length %d, want %d", ErrInvalidVRFProof, len(proof), VRFProofLength)
+	}
+	if err := leanpq.VrfVerify(root, slot, leanpq.VrfProof(proof)); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidVRFProof, err)
+	}
+	return nil
+}
