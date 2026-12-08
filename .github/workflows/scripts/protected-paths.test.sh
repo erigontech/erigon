@@ -13,21 +13,23 @@ fail=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Runs at the head commit: the fork's own (id 42), the base repository's and
-# another fork's, on two pages.
+# Runs of the fork (id 42), the base repository and another fork, on two pages.
+# Run 105 comes from a review comment; run 106 is at another commit.
 cat >"$work/runs-page1.json" <<'EOF'
 {"workflow_runs":[
- {"id":101,"status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":102,"status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":103,"status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
+ {"id":101,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":102,"head_sha":"head","event":"pull_request","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":103,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
 ]}
 EOF
 cat >"$work/runs-page2.json" <<'EOF'
 {"workflow_runs":[
- {"id":104,"status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":201,"status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":202,"status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":301,"status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
+ {"id":105,"head_sha":"head","event":"pull_request_review_comment","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":106,"head_sha":"old","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":104,"head_sha":"head","event":"pull_request","status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":201,"head_sha":"head","event":"pull_request","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":202,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":301,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
 ]}
 EOF
 
@@ -47,7 +49,13 @@ case "$*" in
     # Cleanup must not start while pages are still read, so the list must not
     # be streamed into the loop.
     [ -p /dev/stdout ] && echo "RUNS-PIPED" >>"$GH_LOG"
-    cat "$WORK/runs-page1.json" "$WORK/runs-page2.json" ;;
+    # Apply the query's head_sha and event filters, as the API does.
+    sha=$(sed -nE 's/.*[?&]head_sha=([^&]*).*/\1/p' <<<"$*")
+    event=$(sed -nE 's/.*[?&]event=([^&]*).*/\1/p' <<<"$*")
+    for page in "$WORK/runs-page1.json" "$WORK/runs-page2.json"; do
+      jq -c --arg sha "$sha" --arg event "$event" '.workflow_runs |= map(select(
+        ($sha == "" or .head_sha == $sha) and ($event == "" or .event == $event)))' "$page"
+    done ;;
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
   *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
   *"/force-cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
@@ -95,7 +103,7 @@ expect_not() {
   if grep -qE -- "$2" "$(logfile "$1")"; then not_ok "$1: log has $2"; else ok "$1: log lacks $2"; fi
 }
 
-closes="101 102 104"
+closes="101 102 105 104"
 
 run_case "author with write access" 0 0 "" '.github/workflows/x.yml\n' FAKE_PERM=write
 run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
@@ -104,8 +112,7 @@ run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n
 expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
-expect_not "workflow change" 'runs/(103|201|202|301)'
-# A plain cancel lets jobs with `if: always()` run on.
+expect_not "workflow change" 'runs/(103|106|201|202|301)'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/104/force-cancel$'
 expect_not "workflow change" 'RUNS-PIPED'
@@ -148,15 +155,22 @@ else
   not_ok "long paths: want 20 cut lines"
 fi
 
-# The workflow must run on every event that can start runs of a closed pull
-# request, and only for pull requests from forks.
-for type in opened reopened synchronize edited closed; do
-  if grep -qxE "      - $type" "$workflow"; then ok "workflow: runs on $type"; else not_ok "workflow: does not run on $type"; fi
-done
-if grep -qxF '    if: github.event.pull_request.head.repo.full_name != github.repository' "$workflow"; then
-  ok "workflow: job condition is the fork check only"
+# The workflow must run with a base-branch token on every event that can start
+# runs of a closed pull request, and only for pull requests from forks.
+want_on='on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+      - closed'
+got_on=$(sed -n '/^on:/,/^[^ o]/p' "$workflow" | sed -e 's/ *#.*//' -e '/^[^ o]/d' -e '/^$/d')
+if [ "$got_on" = "$want_on" ]; then ok "workflow: triggers"; else not_ok "workflow: triggers are"$'\n'"$got_on"; fi
+if [ "$(grep -E '^ *(- )?if:' "$workflow")" = '    if: github.event.pull_request.head.repo.full_name != github.repository' ]; then
+  ok "workflow: the only condition is the job's fork check"
 else
-  not_ok "workflow: job condition is not the fork check only"
+  not_ok "workflow: conditions other than the job's fork check"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

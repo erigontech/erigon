@@ -80,10 +80,11 @@ fi
 
 # Remove runs that wait for approval, so nobody approves them later, and cancel
 # runs that already started. A plain cancel lets jobs with `if: always()` run on,
-# and the fork controls its workflows, so runs are force-cancelled. Runs of a fork pull request are not linked to it,
-# so they are matched by head repository id (a fork can be renamed) and commit.
-# All pages are read first: deleting runs shifts the later pages.
-gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
+# and the fork controls its workflows, so runs are force-cancelled. Runs of a fork
+# pull request are not linked to it, so they are matched by head repository id (a
+# fork can be renamed) and commit, for every event: review events also run the
+# fork's workflows. All pages are read first: deleting runs shifts the later pages.
+gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
 jq -r --arg repo_id "$HEAD_REPO_ID" \
   '.workflow_runs[] | select((.head_repository.id | tostring) == $repo_id) | "\(.id) \(.status) \(.conclusion)"' \
