@@ -1,6 +1,7 @@
 // codehashscan measures and builds a code domain keyed by codeHash.
 // Usage: codehashscan <mode: dedup|all|build> <out.kv> <tmpdir> <workers> <code .kv files...>
 // build writes out.kv sorted by codeHash plus its .bt index, as read with CODE_BY_HASH_DIR.
+// codehashscan kvi <in.kv> <tmpdir> <workers> writes the .kvi hash index of a built file next to it.
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/etl"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -25,6 +27,10 @@ func main() {
 	workers, _ := strconv.Atoi(os.Args[4])
 	files := os.Args[5:]
 	logger := log.New()
+	if mode == "kvi" {
+		buildKvi(out, tmp, workers, logger)
+		return
+	}
 	cfg := statecfg.DomainCompressCfg
 	cfg.Workers = workers
 	comp, err := seg.NewCompressor(context.Background(), "codehashscan", out, tmp, cfg, log.LvlInfo, logger)
@@ -101,6 +107,43 @@ func main() {
 	}
 	fmt.Printf("RESULT mode=%s files=%d in=%d pairs=%d empty=%d keyB=%d valB=%d unique=%d uniqB=%d out=%d took=%s\n",
 		mode, len(files), inSize, pairs, empty, keyBytes, valBytes, len(seen), uniqBytes, st.Size(), time.Since(start))
+}
+
+func buildKvi(kvPath, tmp string, workers int, logger log.Logger) {
+	d, err := seg.NewDecompressor(kvPath)
+	check(err)
+	defer d.Close()
+	rs, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		Version:            recsplit.ExistenceFilterVersion,
+		LessFalsePositives: true,
+		KeyCount:           d.Count() / 2,
+		BucketSize:         recsplit.DefaultBucketSize,
+		LeafSize:           recsplit.DefaultLeafSize,
+		TmpDir:             tmp,
+		IndexFile:          strings.TrimSuffix(kvPath, ".kv") + ".kvi",
+		Workers:            workers,
+	}, logger)
+	check(err)
+	defer rs.Close()
+	r := seg.NewReader(d.MakeGetter(), seg.CompressVals)
+	for {
+		r.Reset(0)
+		var k []byte
+		var pos uint64
+		for r.HasNext() {
+			k, _ = r.Next(k[:0])
+			check(rs.AddKey(k, pos))
+			pos, _ = r.Skip()
+		}
+		if err = rs.Build(context.Background()); err == nil {
+			break
+		}
+		if !rs.Collision() {
+			panic(err)
+		}
+		check(rs.ResetNextSalt())
+	}
+	fmt.Printf("RESULT mode=kvi keys=%d\n", d.Count()/2)
 }
 
 func check(err error) {
