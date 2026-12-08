@@ -47,8 +47,8 @@ func BenchmarkVerifyKzgCommitmentsAgainstTransactions(b *testing.B) {
 	}
 }
 
-func benchmarkKzgCommitmentFixture(b *testing.B, txCount, blobCount int) (*clparams.BeaconChainConfig, *cltypes.BeaconBlock) {
-	b.Helper()
+func benchmarkKzgCommitmentFixture(tb testing.TB, txCount, blobCount int) (*clparams.BeaconChainConfig, *cltypes.BeaconBlock) {
+	tb.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewBeaconBlock(cfg, clparams.DenebVersion)
 
@@ -57,7 +57,7 @@ func benchmarkKzgCommitmentFixture(b *testing.B, txCount, blobCount int) (*clpar
 		var commitment cltypes.KZGCommitment
 		_, _ = rand.Read(commitment[:])
 		vh, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(commitment))
-		require.NoError(b, err)
+		require.NoError(tb, err)
 		blobHashes[i] = vh
 		block.Body.BlobKzgCommitments.Append(&commitment)
 	}
@@ -79,7 +79,7 @@ func benchmarkKzgCommitmentFixture(b *testing.B, txCount, blobCount int) (*clpar
 		}
 	}
 	raw, err := types.MarshalTransactionsBinary(transactions)
-	require.NoError(b, err)
+	require.NoError(tb, err)
 	block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(raw)
 	block.Body.ExecutionPayload.BlobGasUsed = uint64(blobCount) * params.GasPerBlob
 
