@@ -437,10 +437,18 @@ is. Which makes **roll-ups the place to adopt it first**:
   nothing but discipline about the key derivation.
 
 The honest limit: **a root anchored on a roll-up inherits that roll-up's
-security, not L1's.** That is sufficient for experimentation and for archiving
-that roll-up's own history, and weaker as an anchor for L1 history. Where the
-anchor is written is therefore part of what it attests, not an implementation
-detail.
+security, not L1's** — there is no L1 security yet. That is sufficient for
+experimentation and for archiving that roll-up's own history, and weaker as an
+anchor for L1 history. Where the anchor is written is therefore part of what it
+attests, not an implementation detail.
+
+The one encouraging part: **the anchor does not have to move to gain strength.**
+A roll-up settles to L1, so the same entry becomes as strong as that settlement
+once the archive actually verifies it — a later and separable step, with its own
+delay depending on the proof system. So the experiment does not have to be
+redone somewhere else to become trustworthy; it has to be *checked* further
+down. Until that step exists, the claim is "anchored on this roll-up", and the
+spec should say so rather than "anchored on chain".
 
 And the staging follows from it. Build the local mechanisms now — tally
 enforcement of one vote per issuer, signed vote bundles for portability — so a
