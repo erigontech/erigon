@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -78,9 +79,45 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
 }
 
+type syncAggregateRecorder struct {
+	machine.BlockProcessor
+	called bool
+}
+
+func (p *syncAggregateRecorder) ProcessSyncAggregate(abstract.BeaconState, *cltypes.SyncAggregate) error {
+	p.called = true
+	return nil
+}
+
 func TestProcessSyncAggregateIgnoredBeforeAltair(t *testing.T) {
-	s := state.New(&clparams.MainnetBeaconConfig)
-	require.NoError(t, transition.DefaultMachine.ProcessSyncAggregate(s, nil))
+	cfg := &clparams.MainnetBeaconConfig
+	s := state.New(cfg)
+	var publicKey [48]byte
+	var withdrawalCredentials [32]byte
+	validator := solid.NewValidatorFromParameters(
+		publicKey,
+		withdrawalCredentials,
+		cfg.MaxEffectiveBalance,
+		false,
+		0,
+		0,
+		cfg.FarFutureEpoch,
+		cfg.FarFutureEpoch,
+	)
+	require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
+	require.NoError(t, s.SetSlot(1))
+
+	block := cltypes.NewBeaconBlock(cfg, clparams.Phase0Version)
+	block.Slot = s.Slot()
+	block.ProposerIndex = 0
+	latestHeader := s.LatestBlockHeader()
+	parentRoot, err := (&latestHeader).HashSSZ()
+	require.NoError(t, err)
+	block.ParentRoot = parentRoot
+	processor := &syncAggregateRecorder{BlockProcessor: transition.DefaultMachine}
+
+	require.NoError(t, machine.ProcessBlockWithSignatureValidation(processor, s, block, false))
+	require.False(t, processor.called)
 }
 
 func TestProcessAttestationsRequiresAnAttesterPerCommittee(t *testing.T) {

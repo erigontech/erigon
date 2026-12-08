@@ -246,28 +246,30 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	if err != nil {
 		return nil, fmt.Errorf("failed to read inactivity scores: %w", err)
 	}
-	// Sync
-	syncCommitteeSlot := r.cfg.RoundSlotToSyncCommitteePeriod(slot)
-	currentSyncCommittee, err := state_accessors.ReadCurrentSyncCommittee(kvGetter, syncCommitteeSlot)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read current sync committee: %w", err)
-	}
-	if currentSyncCommittee == nil {
-		currentSyncCommittee = r.genesisState.CurrentSyncCommittee()
-	}
+	if ret.Version().HasSyncCommittee() {
+		// Sync
+		syncCommitteeSlot := r.cfg.RoundSlotToSyncCommitteePeriod(slot)
+		currentSyncCommittee, err := state_accessors.ReadCurrentSyncCommittee(kvGetter, syncCommitteeSlot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read current sync committee: %w", err)
+		}
+		if currentSyncCommittee == nil {
+			currentSyncCommittee = r.genesisState.CurrentSyncCommittee()
+		}
 
-	nextSyncCommittee, err := state_accessors.ReadNextSyncCommittee(kvGetter, syncCommitteeSlot)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read next sync committee: %w", err)
-	}
-	if nextSyncCommittee == nil {
-		nextSyncCommittee = r.genesisState.NextSyncCommittee()
-	}
-	if err := ret.SetCurrentSyncCommittee(currentSyncCommittee); err != nil {
-		return nil, fmt.Errorf("failed to set current sync committee: %w", err)
-	}
-	if err := ret.SetNextSyncCommittee(nextSyncCommittee); err != nil {
-		return nil, fmt.Errorf("failed to set next sync committee: %w", err)
+		nextSyncCommittee, err := state_accessors.ReadNextSyncCommittee(kvGetter, syncCommitteeSlot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read next sync committee: %w", err)
+		}
+		if nextSyncCommittee == nil {
+			nextSyncCommittee = r.genesisState.NextSyncCommittee()
+		}
+		if err := ret.SetCurrentSyncCommittee(currentSyncCommittee); err != nil {
+			return nil, fmt.Errorf("failed to set current sync committee: %w", err)
+		}
+		if err := ret.SetNextSyncCommittee(nextSyncCommittee); err != nil {
+			return nil, fmt.Errorf("failed to set next sync committee: %w", err)
+		}
 	}
 	// Execution
 	if ret.Version() < clparams.BellatrixVersion {

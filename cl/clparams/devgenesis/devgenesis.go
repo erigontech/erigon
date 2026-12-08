@@ -193,7 +193,8 @@ func BuildGenesisState(
 			return nil, nil, fmt.Errorf("set next sync committee: %w", err)
 		}
 
-		// Initialize epoch participation flags and inactivity scores.
+	}
+	if version >= clparams.AltairVersion {
 		beaconState.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetInactivityScores(make([]uint64, validatorCount))

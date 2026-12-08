@@ -17,41 +17,67 @@
 package statechange_test
 
 import (
-	"encoding/binary"
 	"testing"
 
-	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
-	"github.com/erigontech/erigon/common"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/stretchr/testify/require"
+	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/common"
 )
 
-func TestProcessSyncCommittee(t *testing.T) {
-	pkBytes := common.Hex2Bytes("88c141df77cd9d8d7a71a75c826c41a9c9f03c6ee1b180f3e7852f6a280099ded351b58d66e653af8e42816a4d8f532e")
-	var pk [48]byte
-	copy(pk[:], pkBytes)
-	validatorNum := 10_000
-	s := state.New(&clparams.MainnetBeaconConfig)
-	s.SetVersion(clparams.AltairVersion)
-	currentCommittee := &solid.SyncCommittee{}
-	nextCommittee := &solid.SyncCommittee{}
-	for i := range validatorNum {
-		var pubKey [48]byte
-		binary.BigEndian.PutUint64(pubKey[:], uint64(i))
-		v := solid.NewValidator()
-		v.SetExitEpoch(clparams.MainnetBeaconConfig.FarFutureEpoch)
-		v.SetPublicKey(pk)
-		v.SetEffectiveBalance(2000000000)
-		require.NoError(t, s.AddValidator(v, 2000000000))
+func syncCommittee(size int, value byte) *solid.SyncCommittee {
+	committee := make([]common.Bytes48, size)
+	for i := range committee {
+		committee[i][0] = value
 	}
-	require.NoError(t, s.SetCurrentSyncCommittee(currentCommittee))
-	require.NoError(t, s.SetNextSyncCommittee(nextCommittee))
-	prevNextSyncCommittee := s.NextSyncCommittee()
+	return solid.NewSyncCommitteeFromParameters(committee, common.Bytes48{value})
+}
+
+func syncCommitteeState(t *testing.T, version clparams.StateVersion) *state.CachingBeaconState {
+	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
+	const validatorCount = 512
+	var publicKey [48]byte
+	copy(publicKey[:], common.Hex2Bytes("88c141df77cd9d8d7a71a75c826c41a9c9f03c6ee1b180f3e7852f6a280099ded351b58d66e653af8e42816a4d8f532e"))
+	s := state.New(cfg)
+	s.SetVersion(version)
+	for range validatorCount {
+		validator := solid.NewValidator()
+		validator.SetPublicKey(publicKey)
+		validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		validator.SetActivationEpoch(0)
+		validator.SetExitEpoch(cfg.FarFutureEpoch)
+		validator.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
+	}
+	if version >= clparams.AltairVersion {
+		s.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
+		s.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
+		s.SetInactivityScores(make([]uint64, validatorCount))
+	}
+	require.NoError(t, s.SetCurrentSyncCommittee(syncCommittee(int(cfg.SyncCommitteeSize), 1)))
+	require.NoError(t, s.SetNextSyncCommittee(syncCommittee(int(cfg.SyncCommitteeSize), 2)))
 	require.NoError(t, s.SetSlot(8160))
-	require.NoError(t, statechange.ProcessSyncCommitteeUpdate(s))
-	require.Equal(t, s.CurrentSyncCommittee(), prevNextSyncCommittee)
-	require.NotEqual(t, s.NextSyncCommittee(), prevNextSyncCommittee)
+	return s
+}
+
+func TestProcessSyncCommittee(t *testing.T) {
+	s := syncCommitteeState(t, clparams.AltairVersion)
+	previousNext := s.NextSyncCommittee().Copy()
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, 8192))
+	require.Equal(t, previousNext, s.CurrentSyncCommittee())
+	require.NotEqual(t, previousNext, s.NextSyncCommittee())
+}
+
+func TestProcessSyncCommitteeIgnoredBeforeAltair(t *testing.T) {
+	s := syncCommitteeState(t, clparams.Phase0Version)
+	previousCurrent := s.CurrentSyncCommittee().Copy()
+	previousNext := s.NextSyncCommittee().Copy()
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, 8192))
+	require.Equal(t, previousCurrent, s.CurrentSyncCommittee())
+	require.Equal(t, previousNext, s.NextSyncCommittee())
 }

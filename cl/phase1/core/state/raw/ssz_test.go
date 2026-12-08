@@ -18,6 +18,7 @@ package raw
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -85,6 +86,22 @@ var allVersions = []struct {
 	{clparams.ElectraVersion, "Electra"},
 	{clparams.FuluVersion, "Fulu"},
 	{clparams.GloasVersion, "Gloas"},
+}
+
+func TestBeaconStateJSONSyncCommitteeFieldsFollowCapability(t *testing.T) {
+	for _, tc := range allVersions {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, err := json.Marshal(newTestState(tc.version))
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &fields))
+
+			_, hasCurrent := fields["current_sync_committee"]
+			_, hasNext := fields["next_sync_committee"]
+			require.Equal(t, tc.version.HasSyncCommittee(), hasCurrent)
+			require.Equal(t, tc.version.HasSyncCommittee(), hasNext)
+		})
+	}
 }
 
 // TestBeaconStateEncodingSizeSSZ verifies that EncodingSizeSSZ() matches the actual
