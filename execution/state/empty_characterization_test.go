@@ -353,21 +353,26 @@ func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
 			_, _ = ts.GetCodeHash(addr)
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			addr := getAddress(40)
-			account := accounts.NewAccount()
-			tc.set(&account)
-			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-			ts := emptyCharIBS(reader, NewVersionMap(nil), 3)
-			tc.reads(ts, addr)
+		for _, deferCredits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", tc.name, deferCredits), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				tc.set(&account)
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ts := emptyCharIBS(reader, NewVersionMap(nil), 3)
+				if deferCredits {
+					ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+				}
+				tc.reads(ts, addr)
 
-			_, ok := ts.emptyFromWarmReads(addr)
-			require.False(t, ok, "the recorded reads cannot decide")
-			empty, err := ts.Empty(addr)
-			require.NoError(t, err)
-			require.False(t, empty)
-		})
+				_, ok := ts.emptyFromWarmReads(addr)
+				require.False(t, ok, "the recorded reads cannot decide")
+				empty, err := ts.Empty(addr)
+				require.NoError(t, err)
+				require.False(t, empty)
+			})
+		}
 	}
 }
 
