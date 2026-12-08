@@ -36,8 +36,37 @@ const (
 	maxValidatorsPerCommittee  = 2048
 	aggregationBitsSizeDeneb   = maxValidatorsPerCommittee
 	aggregationBitsSizeElectra = clparams.MaxSupportedCommitteesPerSlot * maxValidatorsPerCommittee
-	committeeBitsBytesElectra  = (clparams.MaxSupportedCommitteesPerSlot + 7) / 8
 )
+
+var pqAttestationActiveFields = []bool{true, true, false, true}
+
+// maxCommitteesPerSlot returns the CommitteeBits width of version in cfg, or 0 without one.
+func maxCommitteesPerSlot(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) int {
+	switch {
+	case cfg == nil:
+		return 0
+	case version >= clparams.PQVersion && cfg.MaxCommitteesPerSlotPQ == 0:
+		return maxCommitteesPerSlotMainnet(version)
+	case version >= clparams.PQVersion:
+		return int(cfg.MaxCommitteesPerSlotPQ)
+	default:
+		return int(cfg.MaxCommitteesPerSlot)
+	}
+}
+
+func maxCommitteesPerSlotMainnet(version clparams.StateVersion) int {
+	if version >= clparams.PQVersion {
+		return int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlotPQ)
+	}
+	return clparams.MaxSupportedCommitteesPerSlot
+}
+
+func (a *Attestation) signatureSize() int {
+	if a.version >= clparams.PQVersion {
+		return 0
+	}
+	return length.Bytes96
+}
 
 var errCommitteeBitsTooWide = errors.New("committee bits wider than the mainnet preset")
 
@@ -71,7 +100,7 @@ func (a *Attestation) SetBeaconConfig(cfg *clparams.BeaconChainConfig) {
 	if a == nil || cfg == nil || a.AggregationBits == nil || a.CommitteeBits == nil {
 		return
 	}
-	a.AggregationBits.SetLimit(int(cfg.MaxCommitteesPerSlot) * maxValidatorsPerCommittee)
+	a.AggregationBits.SetLimit(maxCommitteesPerSlot(cfg, a.version) * maxValidatorsPerCommittee)
 }
 
 func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
@@ -80,7 +109,7 @@ func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version
 	}
 	aggregationBitsLimit := maxValidatorsPerCommittee
 	if version >= clparams.ElectraVersion {
-		aggregationBitsLimit = int(cfg.MaxCommitteesPerSlot) * maxValidatorsPerCommittee
+		aggregationBitsLimit = maxCommitteesPerSlot(cfg, version) * maxValidatorsPerCommittee
 	}
 	if a.AggregationBits.Bits() > aggregationBitsLimit {
 		return fmt.Errorf("aggregation bits length exceeds limit: %d > %d", a.AggregationBits.Bits(), aggregationBitsLimit)
@@ -95,7 +124,7 @@ func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version
 	if a.CommitteeBits == nil {
 		return errors.New("missing committee bits after Electra")
 	}
-	if err := a.CommitteeBits.ValidateSize(int(cfg.MaxCommitteesPerSlot)); err != nil {
+	if err := a.CommitteeBits.ValidateSize(maxCommitteesPerSlot(cfg, version)); err != nil {
 		return fmt.Errorf("invalid committee bits: %w", err)
 	}
 	return nil
@@ -121,7 +150,7 @@ func (a *Attestation) Copy() *Attestation {
 func (a *Attestation) EncodingSizeSSZ() (size int) {
 	if a.CommitteeBits != nil {
 		// Electra case
-		return 4 + AttestationDataSize + length.Bytes96 +
+		return 4 + AttestationDataSize + a.signatureSize() +
 			a.CommitteeBits.EncodingSizeSSZ() +
 			a.AggregationBits.EncodingSizeSSZ()
 	}
@@ -155,13 +184,12 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 	clversion := clparams.StateVersion(version)
 	a.version = clversion
 	if clversion.AfterOrEqual(clparams.ElectraVersion) {
-		// The CommitteeBits size depends on MAX_COMMITTEES_PER_SLOT which differs between
-		// mainnet (64) and the minimal preset (4). Without a config, infer the CommitteeBits
-		// byte count from the SSZ offset table, bounded by the mainnet width so a corrupt
-		// offset cannot size the allocation.
-		// Layout: [4-byte offset][AttestationData][Signature][CommitteeBits][AggregationBits]
-		const electraFixedHeaderSize = 4 + AttestationDataSize + length.Bytes96
-		if len(buf) < electraFixedHeaderSize+1 {
+		// The CommitteeBits size depends on a preset value. Without a config, infer the
+		// CommitteeBits byte count from the SSZ offset table, bounded by the mainnet width
+		// so a corrupt offset cannot size the allocation.
+		// Layout: [4-byte offset][AttestationData][Signature, before PQ][CommitteeBits][AggregationBits]
+		fixedHeaderSize := 4 + AttestationDataSize + a.signatureSize()
+		if len(buf) < fixedHeaderSize+1 {
 			return ssz.ErrLowBufferSize
 		}
 		aggrBitsOffsetUint32 := binary.LittleEndian.Uint32(buf[:4])
@@ -169,31 +197,36 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 			return ssz.ErrBadOffset
 		}
 		aggrBitsOffset := int(aggrBitsOffsetUint32)
-		committeeBitsBytes := aggrBitsOffset - electraFixedHeaderSize
+		committeeBitsBytes := aggrBitsOffset - fixedHeaderSize
 		if committeeBitsBytes <= 0 {
 			return ssz.ErrLowBufferSize
 		}
 		committeeBitsLimit := committeeBitsBytes * 8
-		if cfg != nil && cfg.MaxCommitteesPerSlot > 0 {
-			committeeBitsLimit = int(cfg.MaxCommitteesPerSlot)
+		committees := maxCommitteesPerSlot(cfg, clversion)
+		if committees > 0 {
+			committeeBitsLimit = committees
 			expectedBytes := (committeeBitsLimit + 7) / 8
 			if committeeBitsBytes != expectedBytes {
 				return fmt.Errorf("invalid committee bits byte length: %d != %d", committeeBitsBytes, expectedBytes)
 			}
-		} else if committeeBitsBytes > committeeBitsBytesElectra {
+		} else if committeeBitsBytes > (maxCommitteesPerSlotMainnet(clversion)+7)/8 {
 			return errCommitteeBitsTooWide
 		}
-		aggrBitsLimit := aggregationBitsSizeElectra
-		if cfg != nil && cfg.MaxCommitteesPerSlot > 0 {
-			aggrBitsLimit = int(cfg.MaxCommitteesPerSlot) * maxValidatorsPerCommittee
+		aggrBitsLimit := maxCommitteesPerSlotMainnet(clversion) * maxValidatorsPerCommittee
+		if committees > 0 {
+			aggrBitsLimit = committees * maxValidatorsPerCommittee
 		}
 		a.AggregationBits = NewBitList(0, aggrBitsLimit)
 		a.Data = &AttestationData{}
 		a.CommitteeBits = NewBitVector(committeeBitsLimit)
-		if strict {
-			return ssz2.UnmarshalSSZStrict(buf, version, a.AggregationBits, a.Data, a.Signature[:], a.CommitteeBits)
+		schema := []any{a.AggregationBits, a.Data, a.Signature[:], a.CommitteeBits}
+		if clversion >= clparams.PQVersion {
+			schema = []any{a.AggregationBits, a.Data, a.CommitteeBits}
 		}
-		return ssz2.UnmarshalSSZ(buf, version, a.AggregationBits, a.Data, a.Signature[:], a.CommitteeBits)
+		if strict {
+			return ssz2.UnmarshalSSZStrict(buf, version, schema...)
+		}
+		return ssz2.UnmarshalSSZ(buf, version, schema...)
 	}
 
 	// Deneb case
@@ -210,6 +243,9 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 
 // EncodeSSZ encodes the Attestation instance into the provided buffer.
 func (a *Attestation) EncodeSSZ(dst []byte) ([]byte, error) {
+	if a.version >= clparams.PQVersion {
+		return ssz2.MarshalSSZ(dst, a.AggregationBits, a.Data, a.CommitteeBits)
+	}
 	if a.CommitteeBits != nil {
 		// Electra case
 		return ssz2.MarshalSSZ(dst, a.AggregationBits, a.Data, a.Signature[:], a.CommitteeBits)
@@ -233,6 +269,9 @@ func (a *Attestation) HashSSZProgressive() ([32]byte, error) {
 	aggregationBitsRoot, err := a.AggregationBits.HashSSZProgressive()
 	if err != nil {
 		return [32]byte{}, err
+	}
+	if a.version >= clparams.PQVersion {
+		return merkle_tree.ProgressiveContainerRoot(pqAttestationActiveFields, aggregationBitsRoot[:], a.Data, a.CommitteeBits)
 	}
 	if a.CommitteeBits != nil {
 		return merkle_tree.ProgressiveContainerRootAll(aggregationBitsRoot[:], a.Data, a.Signature[:], a.CommitteeBits)

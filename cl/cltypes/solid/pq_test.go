@@ -1,0 +1,139 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package solid
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
+)
+
+// Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
+const (
+	pqAttestationSSZ  = "0x8600000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08008204"
+	pqAttestationRoot = "0x633f99c2edd7ed1ad791258dcccb3ee3b41b0885ebe4b010b7aadd6679520abf"
+)
+
+func TestAttestationPQSSZ(t *testing.T) {
+	enc := hexutil.MustDecode(pqAttestationSSZ)
+	mainnet := clparams.MainnetBeaconConfig
+	for name, cfg := range map[string]*clparams.BeaconChainConfig{"no config": nil, "mainnet": &mainnet} {
+		t.Run(name, func(t *testing.T) {
+			a := &Attestation{}
+			require.NoError(t, a.DecodeSSZStrictWithConfig(enc, int(clparams.PQVersion), cfg))
+			require.Equal(t, 16, a.CommitteeBits.BitCap())
+			require.Equal(t, []int{3}, a.CommitteeBits.GetOnIndices())
+			require.Equal(t, 10, a.AggregationBits.Bits())
+			require.Equal(t, uint64(9), a.Data.Slot)
+			require.Equal(t, len(enc), a.EncodingSizeSSZ())
+
+			out, err := a.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, enc, out)
+
+			root, err := a.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(root))
+
+			require.NoError(t, a.ValidateForConfig(&mainnet, clparams.PQVersion))
+			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(mustHash(t, a.Copy())))
+		})
+	}
+}
+
+func TestAttestationPQRejectsGloasCommitteeBitsWidth(t *testing.T) {
+	enc := hexutil.MustDecode(pqAttestationSSZ)
+	mainnet := clparams.MainnetBeaconConfig
+	a := &Attestation{}
+	require.NoError(t, a.DecodeSSZWithConfig(enc, int(clparams.PQVersion), &mainnet))
+	a.CommitteeBits = NewBitVector(int(mainnet.MaxCommitteesPerSlot))
+	require.Error(t, a.ValidateForConfig(&mainnet, clparams.PQVersion))
+}
+
+func mustHash(t *testing.T, o interface{ HashSSZ() ([32]byte, error) }) [32]byte {
+	t.Helper()
+	root, err := o.HashSSZ()
+	require.NoError(t, err)
+	return root
+}
+
+type pqStaticSSZ interface {
+	EncodeSSZ([]byte) ([]byte, error)
+	DecodeSSZ([]byte, int) error
+	EncodingSizeSSZ() int
+	HashSSZ() ([32]byte, error)
+	Clone() clonable.Clonable
+	Static() bool
+}
+
+func TestPQRequestAndPreregistrationSSZ(t *testing.T) {
+	tests := []struct {
+		name string
+		obj  pqStaticSSZ
+		ssz  string
+		root string
+	}{
+		{
+			name: "ValidatorPreregistrationRequest",
+			obj:  &ValidatorPreregistrationRequest{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+			root: "0x73e7269985e74af073315bc97dc9fdd31c7f2e5adeedd34de4ced983c5fdffcd",
+		},
+		{
+			name: "BuilderPreregistrationRequest",
+			obj:  &BuilderPreregistrationRequest{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+			root: "0x20a7ec84684f7fe124cb3727d049734ab0b7da2f52fcafbcef989ecfd91e870b",
+		},
+		{
+			name: "ValidatorPreregistration",
+			obj:  &ValidatorPreregistration{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f600900040000000000",
+			root: "0x07fd0300741aff217a12e70186ab4e16dc694ac9800e9fc24cbd58059909ef20",
+		},
+		{
+			name: "BuilderPreregistration",
+			obj:  &BuilderPreregistration{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f400900040000000000",
+			root: "0x7b9221c63cd8306c0fe07fbdd35041d837e2a77af5217ee763b1539dade09425",
+		},
+		{
+			name: "VoluntaryExitRequest",
+			obj:  &VoluntaryExitRequest{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+			root: "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc := hexutil.MustDecode(tt.ssz)
+			require.True(t, tt.obj.Static())
+			require.Equal(t, len(enc), tt.obj.EncodingSizeSSZ())
+			require.NoError(t, tt.obj.DecodeSSZ(enc, int(clparams.PQVersion)))
+			out, err := tt.obj.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, enc, out)
+			require.Equal(t, common.HexToHash(tt.root), common.Hash(mustHash(t, tt.obj)))
+			require.Error(t, tt.obj.Clone().(pqStaticSSZ).DecodeSSZ(enc[1:], int(clparams.PQVersion)))
+		})
+	}
+}

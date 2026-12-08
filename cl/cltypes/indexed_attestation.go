@@ -45,10 +45,23 @@ func indexedAttestationLimit(version clparams.StateVersion, cfg *clparams.Beacon
 			committees = int(cfg.MaxCommitteesPerSlot)
 		}
 	}
+	if version >= clparams.PQVersion {
+		committees = int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlotPQ)
+		if cfg != nil && cfg.MaxCommitteesPerSlotPQ > 0 {
+			committees = int(cfg.MaxCommitteesPerSlotPQ)
+		}
+	}
 	if version >= clparams.ElectraVersion {
 		return validators * committees
 	}
 	return validators
+}
+
+func newAttestationProof(cfg *clparams.BeaconChainConfig) *solid.ByteListSSZ {
+	if cfg != nil && cfg.MaxStarkProofSize > 0 {
+		return solid.NewByteListSSZ(cfg.MaxStarkProofSize)
+	}
+	return solid.NewByteListSSZ(clparams.MainnetBeaconConfig.MaxStarkProofSize)
 }
 
 /*
@@ -58,6 +71,7 @@ type IndexedAttestation struct {
 	AttestingIndices *solid.RawUint64List   `json:"attesting_indices"`
 	Data             *solid.AttestationData `json:"data"`
 	Signature        common.Bytes96         `json:"signature"`
+	Proof            *solid.ByteListSSZ     `json:"proof,omitempty"` // replaces Signature from PQ
 	version          clparams.StateVersion
 }
 
@@ -68,11 +82,15 @@ func NewIndexedAttestation(version clparams.StateVersion) *IndexedAttestation {
 // NewIndexedAttestationWithConfig creates a new IndexedAttestation with preset-aware limits.
 // If cfg is nil, mainnet defaults are used.
 func NewIndexedAttestationWithConfig(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *IndexedAttestation {
-	return &IndexedAttestation{
+	i := &IndexedAttestation{
 		AttestingIndices: solid.NewRawUint64List(indexedAttestationLimit(version, cfg), nil),
 		Data:             &solid.AttestationData{},
 		version:          version,
 	}
+	if version >= clparams.PQVersion {
+		i.Proof = newAttestationProof(cfg)
+	}
+	return i
 }
 
 func (i *IndexedAttestation) SetVersion(v clparams.StateVersion) {
@@ -84,6 +102,9 @@ func (i *IndexedAttestation) SetVersion(v clparams.StateVersion) {
 func (i *IndexedAttestation) SetVersionWithConfig(v clparams.StateVersion, cfg *clparams.BeaconChainConfig) {
 	i.version = v
 	i.AttestingIndices.SetCap(indexedAttestationLimit(v, cfg))
+	if v >= clparams.PQVersion && i.Proof == nil {
+		i.Proof = newAttestationProof(cfg)
+	}
 }
 
 func (i *IndexedAttestation) Static() bool {
@@ -95,10 +116,20 @@ func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 		AttestingIndices json.RawMessage        `json:"attesting_indices"`
 		Data             *solid.AttestationData `json:"data"`
 		Signature        common.Bytes96         `json:"signature"`
+		Proof            json.RawMessage        `json:"proof"`
 	}
 	tmp.Data = &solid.AttestationData{}
 	if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
+	}
+	proof := i.Proof
+	if len(tmp.Proof) > 0 && string(tmp.Proof) != "null" {
+		if proof == nil {
+			proof = newAttestationProof(nil)
+		}
+		if err := json.Unmarshal(tmp.Proof, proof); err != nil {
+			return err
+		}
 	}
 
 	limit, enforceLimit := attestingIndicesLimit, false
@@ -115,6 +146,7 @@ func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 	i.AttestingIndices = solid.NewRawUint64List(limit, indices)
 	i.Data = tmp.Data
 	i.Signature = tmp.Signature
+	i.Proof = proof
 	return nil
 }
 
@@ -149,6 +181,9 @@ func decodeAttestingIndices(raw json.RawMessage, limit int, enforceLimit bool) (
 }
 
 func (i *IndexedAttestation) EncodeSSZ(buf []byte) (dst []byte, err error) {
+	if i.version >= clparams.PQVersion {
+		return ssz2.MarshalSSZ(buf, i.AttestingIndices, i.Data, i.Proof)
+	}
 	return ssz2.MarshalSSZ(buf, i.AttestingIndices, i.Data, i.Signature[:])
 }
 
@@ -176,6 +211,13 @@ func (i *IndexedAttestation) decodeSSZWithConfig(buf []byte, version int, cfg *c
 	i.Data = &solid.AttestationData{}
 	i.AttestingIndices = solid.NewRawUint64List(indexedAttestationLimit(i.version, cfg), nil)
 
+	if i.version >= clparams.PQVersion {
+		i.Proof = newAttestationProof(cfg)
+		if strict {
+			return ssz2.UnmarshalSSZStrict(buf, version, i.AttestingIndices, i.Data, i.Proof)
+		}
+		return ssz2.UnmarshalSSZ(buf, version, i.AttestingIndices, i.Data, i.Proof)
+	}
 	if strict {
 		return ssz2.UnmarshalSSZStrict(buf, version, i.AttestingIndices, i.Data, i.Signature[:])
 	}
@@ -184,6 +226,9 @@ func (i *IndexedAttestation) decodeSSZWithConfig(buf []byte, version int, cfg *c
 
 // EncodingSizeSSZ returns the ssz encoded size in bytes for the IndexedAttestation object
 func (i *IndexedAttestation) EncodingSizeSSZ() int {
+	if i.version >= clparams.PQVersion {
+		return 4 + solid.AttestationDataSize + 4 + i.AttestingIndices.EncodingSizeSSZ() + i.Proof.EncodingSizeSSZ()
+	}
 	return 228 + i.AttestingIndices.EncodingSizeSSZ()
 }
 
@@ -199,6 +244,9 @@ func (i *IndexedAttestation) HashSSZProgressive() ([32]byte, error) {
 	indices, err := i.AttestingIndices.HashSSZProgressive()
 	if err != nil {
 		return [32]byte{}, err
+	}
+	if i.version >= clparams.PQVersion {
+		return merkle_tree.ProgressiveContainerRootAll(indices[:], i.Data, i.Proof)
 	}
 	return merkle_tree.ProgressiveContainerRootAll(indices[:], i.Data, i.Signature[:])
 }
