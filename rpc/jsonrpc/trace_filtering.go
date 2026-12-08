@@ -488,8 +488,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	// The result array opens on the first exported trace so that an error
 	// before it yields an error-only response instead of "result" plus "error".
 	first := true
-	// One budget bounds what the request holds at once: the traces of the transaction being traced and, where the
-	// answer is held until it is complete, every trace already written.
+	// Where the answer is held until it is complete, the traces already written count too.
 	budget := newTraceBudget(ctx, api.traceLimit)
 	_, _, _, buffered := rpc.BufferedAnswer(ctx)
 	var written int64

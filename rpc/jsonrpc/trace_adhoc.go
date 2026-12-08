@@ -348,29 +348,20 @@ const traceFrameSize = 320
 // vmTraceOpSize is the encoded size of a vmTrace operation without its stack values, memory and storage write.
 const vmTraceOpSize = 120
 
-// stateDiffAccountSize is the most a stateDiff account takes encoded without its code and storage: its address and a
-// change of its balance, code and nonce.
+// stateDiffAccountSize is the most a stateDiff account takes encoded without its code and storage.
 const stateDiffAccountSize = 336
 
 // stateDiffSlotSize is the most a changed storage slot of a stateDiff takes encoded.
 const stateDiffSlotSize = 227
 
-// traceBudget bounds the traces that one request holds in memory at once to --rpc.trace.limit bytes, counted about as
-// the result encodes them: traceFrameSize for every call frame, two bytes for every level of its trace address,
-// vmTraceOpSize for every vmTrace operation, the hex of every input, output, code, memory copy, stack value and storage
-// write they keep, and the stateDiff of each transaction once it is built (StateDiff.keptBytes). The count can be above
-// the answer: vmTraceOpSize is above most operations, and a request without the trace type still builds the call frames
-// it then drops. Many cheap calls can pass the same large memory area, return into the same large window or run the
-// same large code, so gas does not bound these copies. The transactions of a block can be traced in parallel, so their
-// tracers share it. A request in a batch reserves what it keeps in the bytes the batch holds, which also count the
-// answers of its trace calls, so the whole batch stays within the limit while its requests run at once; once one of
-// them passes it, the batch is refused (rpc.BufferedAnswer). A nil budget has no limit.
+// traceBudget bounds the traces one request holds in memory to --rpc.trace.limit bytes, counted about as the result
+// encodes them; gas does not bound them, since many cheap calls can copy the same large memory or code. The requests of
+// a batch count together with its trace answers (rpc.BufferedAnswer). A nil budget has no limit.
 type traceBudget struct {
-	used     atomic.Int64
-	limit    int64
-	held     *atomic.Int64 // Bytes the request's batch holds (rpc.BufferedAnswer); nil outside a batch
-	reserved *atomic.Int64 // The part of held the request reserved
-	refused  *atomic.Value // The batch's refusal, set once a reserve in the batch failed, since held can fall again
+	used           atomic.Int64
+	limit          int64
+	held, reserved *atomic.Int64 // The bytes the batch holds and this request's part of them; nil outside a batch
+	refused        *atomic.Value // Set once a reserve in the batch fails, since held can fall again
 }
 
 // newTraceBudget returns a budget of limit bytes for the request of ctx, or nil when limit is 0.
@@ -382,12 +373,8 @@ func newTraceBudget(ctx context.Context, limit int) *traceBudget {
 	return &traceBudget{limit: int64(limit), held: held, reserved: reserved, refused: refused}
 }
 
-// acquireTraceSlot waits until fewer than --rpc.trace.concurrency trace requests run, then takes a slot for this
-// one. A request takes its slot before it opens the database and keeps it until its answer is written
-// (rpc.TakeUntilAnswered), so the slots also bound the answers being encoded and written; the calls of a batch share
-// one slot. A client that does not read its answer keeps the slot until the write times out, so a request waits for a
-// slot no longer than --rpc.evmtimeout, the time an EVM call may run, and then fails as the server overloaded. A direct
-// Go call gives the slot back with release when it returns.
+// acquireTraceSlot takes one of the --rpc.trace.concurrency slots until the answer is written. A client that does not
+// read its answer keeps its slot, so it waits no longer than --rpc.evmtimeout and then fails as the server overloaded.
 func (api *BaseAPI) acquireTraceSlot(ctx context.Context) (release func(), err error) {
 	release, err = rpc.TakeUntilAnswered(ctx, api.traceSlots, api.evmCallTimeout)
 	if errors.Is(err, rpc.ErrTokenTimeout) {
@@ -397,9 +384,8 @@ func (api *BaseAPI) acquireTraceSlot(ctx context.Context) (release func(), err e
 	return release, err
 }
 
-// reserve adds the n bytes a trace is about to keep and reports whether the request still fits within the limit.
-// Once it fails, it fails for every later call. In a batch it adds them to the batch's bytes instead, unless they would
-// pass the limit; then it adds nothing and refuses the batch, so it fails for every request of the batch.
+// reserve counts n more bytes and reports whether the request still fits; once it fails, it fails for good, in a batch
+// for every request of it.
 func (b *traceBudget) reserve(n int) bool {
 	switch {
 	case b == nil:
@@ -465,7 +451,7 @@ func (t *ParityTrace) keptBytes() int {
 // OeTracer is an OpenEthereum-style tracer
 type OeTracer struct {
 	r            *TraceCallResult
-	budget       *traceBudget // Shared by the tracers of one request; once it is exceeded the tracer keeps nothing more
+	budget       *traceBudget // Shared by the tracers of one request
 	traceAddr    []int
 	traceStack   []*ParityTrace
 	precompile   bool // Whether the last CaptureStart was called with `precompile = true`
@@ -1141,7 +1127,7 @@ func (ot *OeTracer) Stop(err error) {}
 // Implements execution/state/StateWriter to provide state diffs
 type StateDiff struct {
 	sdMap  map[accounts.Address]*StateDiffAccount
-	budget *traceBudget // Counts the diff once CompareStates has built it; nil has no limit
+	budget *traceBudget // Counts the diff once CompareStates has built it
 }
 
 func (sd *StateDiff) UpdateAccountData(address accounts.Address, original, account *accounts.Account) error {
@@ -1333,8 +1319,7 @@ func (sd *StateDiff) CompareStates(initialTs, ts *state.TransactionState) error 
 	return nil
 }
 
-// keptBytes counts the diff as the tracers count what they keep: stateDiffAccountSize for every account,
-// stateDiffSlotSize for every storage slot, and two bytes for every byte of code it shows.
+// keptBytes counts the diff at least at its encoded size.
 func (sd *StateDiff) keptBytes() int {
 	n := 0
 	for _, account := range sd.sdMap {
