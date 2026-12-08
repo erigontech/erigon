@@ -312,18 +312,19 @@ func TakeUntilAnswered(ctx context.Context, sem chan struct{}, wait time.Duratio
 	if sem == nil {
 		return func() {}, nil
 	}
-	held, _ := ctx.Value(heldKey{}).(*heldToken)
-	if held != nil {
-		held.mu.Lock()
-		defer held.mu.Unlock()
-		if held.sem != nil {
-			return func() {}, nil
-		}
+	held, ok := ctx.Value(heldKey{}).(*heldToken)
+	if !ok {
+		held = new(heldToken)
+	}
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if held.sem != nil {
+		return func() {}, nil
 	}
 	select {
 	case sem <- struct{}{}:
 	default:
-		if held != nil && held.waitedOut {
+		if held.waitedOut {
 			return nil, ErrTokenTimeout
 		}
 		timer := time.NewTimer(wait)
@@ -331,18 +332,16 @@ func TakeUntilAnswered(ctx context.Context, sem chan struct{}, wait time.Duratio
 		select {
 		case sem <- struct{}{}:
 		case <-timer.C:
-			if held != nil {
-				held.waitedOut = true
-			}
+			held.waitedOut = true
 			return nil, ErrTokenTimeout
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	if held == nil {
-		return func() { <-sem }, nil
-	}
 	held.sem = sem
+	if !ok {
+		return held.release, nil
+	}
 	return func() {}, nil
 }
 
