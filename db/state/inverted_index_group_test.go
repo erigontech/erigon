@@ -189,17 +189,12 @@ func dumpIITables(t *testing.T, db kv.RoDB) []string {
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		for _, name := range []string{"logaddrs", "logtopics", "tracesfrom", "tracesto"} {
 			for _, table := range iiStreamTables[name] {
-				c, err := tx.CursorDupSort(table)
-				if err != nil {
+				if err := tx.ForEach(table, nil, func(k, v []byte) error {
+					rows = append(rows, fmt.Sprintf("%s %x %x", table, k, v))
+					return nil
+				}); err != nil {
 					return err
 				}
-				for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
-					if err != nil {
-						return err
-					}
-					rows = append(rows, fmt.Sprintf("%s %x %x", table, k, v))
-				}
-				c.Close()
 			}
 		}
 		return nil
