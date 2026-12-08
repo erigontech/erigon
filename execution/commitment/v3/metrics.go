@@ -19,6 +19,8 @@ package v3
 import (
 	"bytes"
 	"context"
+	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +30,10 @@ import (
 
 // Probe counters for the commit-phase split; read and reset by the np-phase log.
 var ProbeBranchNs, ProbeBranchN, ProbePartNs, ProbePhasesNs, ProbeApplyNs, ProbeStorNs, ProbeReadyWaitNs, ProbeLoadRootNs, ProbePlanNs, ProbeStorTailWaitNs, ProbeTailNs, ProbeStorSetupNs, ProbeStorTaskN, ProbeStorTaskSumNs, ProbeStorTaskMaxNs, ProbeStorWorkers atomic.Int64
+
+var probeFanOutMin, probeStorWorkers = envInt("V3P_FANOUT"), envInt("V3P_STORW")
+
+func envInt(k string) int { n, _ := strconv.Atoi(os.Getenv(k)); return n }
 
 type meterCounts struct{ readBytes, branchLoads, writeBytes, writes atomic.Uint64 }
 

@@ -120,6 +120,12 @@ func storageWorkerCount(workers, procs, maxWorkers int) int {
 }
 
 func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, accounts []accountEntry, workers, storageWorkersMax, fanOutMin int) ([32]byte, deltaParts, error) {
+	if n := probeFanOutMin; n > 0 {
+		fanOutMin = n
+	}
+	if n := probeStorWorkers; n > 0 {
+		storageWorkersMax = n
+	}
 	accountWorkers := workers
 	if workers <= 0 {
 		accountWorkers = min(runtime.GOMAXPROCS(0), accountPlaneFanout)
