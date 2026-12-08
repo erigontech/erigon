@@ -1260,11 +1260,13 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 			continue
 		}
 		t := bc.NewTask(txNum, txIndex)
-		sysTx, err := systemTxFlag(pe.cfg.engine, bc.Txs, txIndex, t.BlockHeader())
-		if err != nil {
-			return err
+		if txIndex >= 0 && txIndex < txCount {
+			sysTx, err := pe.cfg.engine.IsSystemTransaction(bc.Txs[txIndex], t.BlockHeader())
+			if err != nil {
+				return err
+			}
+			t.SetSystemTx(sysTx)
 		}
-		t.SetSystemTx(sysTx)
 		t.Index = i
 		t.Trace = dbg.TraceTx(execRequest.blockNum, txIndex)
 

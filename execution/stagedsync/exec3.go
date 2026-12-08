@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/receipts"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -116,16 +115,6 @@ func storageFanOutMin(initialCycle bool) int {
 
 func shouldWaitForReadAhead(isValidatingBlocks bool) bool {
 	return dbg.ReadAheadWait && isValidatingBlocks
-}
-
-// systemTxFlag reports whether the body tx at txIndex is a consensus system
-// transaction (Parlia). Non-body indices and engines without in-block system
-// transactions return false.
-func systemTxFlag(engine rules.Engine, txs types.Transactions, txIndex int, header *types.Header) (bool, error) {
-	if txIndex < 0 || txIndex >= len(txs) {
-		return false, nil
-	}
-	return engine.IsSystemTransaction(txs[txIndex], header)
 }
 
 // execRange is the resolved block/txNum window the executor runs over. The
