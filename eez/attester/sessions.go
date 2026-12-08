@@ -123,13 +123,16 @@ func (s *session) find(hash common.Hash) (uint64, bool) {
 	return 0, false
 }
 
-// truncate drops the blocks after n, the anchor or a validated block; their
-// replacements are unproved (control-RPC SPEC §5).
-func (s *session) truncate(n uint64) {
+// rewind drops the blocks after n, the anchor or a validated block, at a
+// fresh epoch, which it returns; their replacements are unproved
+// (control-RPC SPEC §4, §5).
+func (s *session) rewind(n uint64) uint64 {
 	k := n - s.anchorNumber
 	clear(s.blocks[k:])
 	s.blocks = s.blocks[:k]
 	s.proved = min(s.proved, n)
+	s.epoch++
+	return s.epoch
 }
 
 // promote makes from-1, the predecessor of the finalized range from..to,

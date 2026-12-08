@@ -28,6 +28,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -267,11 +268,11 @@ func TestRewindChargesReplacements(t *testing.T) {
 	h, ok := s.find(s.at(13).block.Hash())
 	require.True(t, ok)
 	require.Equal(t, uint64(13), h)
-	s.truncate(13)
+	s.rewind(13)
 	require.Equal(t, uint64(14), s.unproved())
 	_, _, root := s.tip()
 	require.Equal(t, common.Hash{3}, root)
-	s.truncate(10)
+	s.rewind(10)
 	require.Empty(t, s.blocks)
 	require.Equal(t, uint64(11), s.unproved())
 	_, ok = s.find(common.Hash{0xff})
@@ -300,4 +301,33 @@ func TestFinalizedRangeFitsAWindow(t *testing.T) {
 	require.Equal(t, codes.OutOfRange, refusalOf(err).code, "%v", err)
 	_, _, err = s.window(13, 17, limits)
 	require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
+}
+
+// TestPanicLeavesTheServiceUp: a stream whose operation panics ends, and
+// leaves the attester to the other streams.
+func TestPanicLeavesTheServiceUp(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	svc := newService(t, w, DefaultLimits)
+	client := dialProver(t, listenUnder(t, svc, DefaultAdmission))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := client.ProveStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	// A block held without its execution: reading the session's tip panics.
+	svc.locked(func() {
+		sess := svc.sessions[common.BytesToHash(ready.SessionId)]
+		sess.blocks = append(sess.blocks, held{})
+	})
+	require.NoError(t, s.Send(w.block(ready.SessionId, 1, 2, 0)))
+	_, err = s.Recv()
+	require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+	s, err = client.ProveStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	r, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, r.GetReady(), "%v", r)
 }

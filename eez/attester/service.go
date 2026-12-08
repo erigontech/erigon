@@ -296,16 +296,36 @@ type attachment struct {
 	progress int
 }
 
+// locked runs fn with s.mu held, released however fn ends: run recovers a
+// stream's panic, which must leave the lock to the other streams.
+func (s *Service) locked(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn()
+}
+
+// bound runs fn locked, unless another stream fenced the stream's binding.
+func (a *attachment) bound(fn func() error) (err error) {
+	a.svc.locked(func() {
+		if a.sess.live != a {
+			err = fenced()
+			return
+		}
+		err = fn()
+	})
+	return err
+}
+
 // detach retains the session of a stream that ends bound to it.
 func (a *attachment) detach() {
 	if a.sess == nil {
 		return
 	}
-	a.svc.mu.Lock()
-	defer a.svc.mu.Unlock()
-	if a.sess.live == a {
-		a.svc.retain(a.sess)
-	}
+	a.svc.locked(func() {
+		if a.sess.live == a {
+			a.svc.retain(a.sess)
+		}
+	})
 }
 
 // handle answers f, ctx being the operation's; done ends the stream.
@@ -338,8 +358,8 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 	if !a.owns(f) {
 		return a.reject(f, false, foreign(f, "not this stream's session")), false
 	}
-	if !a.attached() {
-		return a.reject(f, false, fenced()), false
+	if err := a.bound(func() error { return nil }); err != nil {
+		return a.reject(f, false, err), false
 	}
 	switch k := f.GetKind().(type) {
 	case *provepb.ClientFrame_Block:
@@ -358,13 +378,6 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 // owns reports whether f names the stream's binding.
 func (a *attachment) owns(f *provepb.ClientFrame) bool {
 	return a.sess != nil && bytes.Equal(f.GetSessionId(), a.sess.id[:]) && f.GetEpoch() == a.epoch
-}
-
-// attached reports whether no other stream fenced the stream's binding.
-func (a *attachment) attached() bool {
-	a.svc.mu.Lock()
-	defer a.svc.mu.Unlock()
-	return a.sess.live == a
 }
 
 // foreign refuses f, an operation outside the stream's session:
@@ -396,13 +409,14 @@ func (a *attachment) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.Se
 		return a.reject(f, false, refuse(codes.Internal, "session id: %w", err))
 	}
 	s := a.svc
-	s.mu.Lock()
-	if !s.hold(sess) {
-		s.mu.Unlock()
+	s.locked(func() {
+		if s.hold(sess) {
+			a.sess, a.epoch = sess, sess.attach(a)
+		}
+	})
+	if a.sess == nil {
 		return a.reject(f, false, expect(codes.ResourceExhausted, "%d sessions, each bound to a stream", s.limits.Sessions))
 	}
-	a.sess, a.epoch = sess, sess.attach(a)
-	s.mu.Unlock()
 	a.progress++
 	s.logger.Debug("[eez] session begun", "event", "eez.proof_signer.session_begun", "client", a.client.name(), "session", sess.id, "anchor", b.GetAnchorNumber())
 	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: b.GetAnchorNumber(), ValidatedHash: b.GetAnchorHash()}})
@@ -414,18 +428,22 @@ func (a *attachment) resume(f *provepb.ClientFrame) *provepb.ServerFrame {
 	if len(f.GetSessionId()) != length.Hash || f.GetEpoch() != 0 {
 		return a.reject(f, false, malformed("Resume names a session, at epoch zero"))
 	}
-	s := a.svc
-	s.mu.Lock()
-	sess := s.sessions[common.BytesToHash(f.GetSessionId())]
-	if sess == nil || sess.owner != a.client.owner() {
-		s.mu.Unlock()
+	var (
+		s    = a.svc
+		tip  uint64
+		hash common.Hash
+	)
+	s.locked(func() {
+		if sess := s.sessions[common.BytesToHash(f.GetSessionId())]; sess != nil && sess.owner == a.client.owner() {
+			a.sess, a.epoch = sess, sess.attach(a)
+			tip, hash, _ = sess.tip()
+		}
+	})
+	if a.sess == nil {
 		return a.reject(f, false, expect(codes.NotFound, "no session %x", f.GetSessionId()))
 	}
-	a.sess, a.epoch = sess, sess.attach(a)
-	tip, hash, _ := sess.tip()
-	s.mu.Unlock()
 	a.progress++
-	s.logger.Debug("[eez] session resumed", "event", "eez.proof_signer.session_resumed", "client", a.client.name(), "session", sess.id, "epoch", a.epoch, "tip", tip)
+	s.logger.Debug("[eez] session resumed", "event", "eez.proof_signer.session_resumed", "client", a.client.name(), "session", a.sess.id, "epoch", a.epoch, "tip", tip)
 	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: tip, ValidatedHash: hash[:]}})
 }
 
@@ -439,19 +457,21 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	}
 	n := w.GetNumber()
 	s, sess := a.svc, a.sess
-	s.mu.Lock()
-	tip, tipHash, tipRoot := sess.tip()
 	var (
-		prev     held
-		repeated = n > sess.anchorNumber && n <= tip
-		used     usage
+		tip              uint64
+		tipHash, tipRoot common.Hash
+		prev             held
+		repeated         bool
+		used             usage
 	)
-	if repeated {
-		prev = *sess.at(n)
-	} else if n == tip+1 {
-		used = sess.usage(sess.unproved(), tip)
-	}
-	s.mu.Unlock()
+	s.locked(func() {
+		tip, tipHash, tipRoot = sess.tip()
+		if repeated = n > sess.anchorNumber && n <= tip; repeated {
+			prev = *sess.at(n)
+		} else if n == tip+1 {
+			used = sess.usage(sess.unproved(), tip)
+		}
+	})
 	switch {
 	case repeated:
 		// An exact duplicate is idempotent; anything else at a validated
@@ -484,14 +504,13 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 		return a.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
 	}
 	h.checked = c
-	s.mu.Lock()
-	if sess.live != a {
-		s.mu.Unlock()
-		return a.reject(f, false, fenced())
-	}
 	// Only the bound stream extends the session: its tip is still c's parent.
-	sess.blocks = append(sess.blocks, h)
-	s.mu.Unlock()
+	if err := a.bound(func() error {
+		sess.blocks = append(sess.blocks, h)
+		return nil
+	}); err != nil {
+		return a.reject(f, true, err)
+	}
 	a.progress++
 	s.metrics.validated.Inc()
 	s.logger.Debug("[eez] block validated", "event", "eez.proof_signer.block_validated", "number", n, "hash", c.block.Hash())
@@ -506,34 +525,29 @@ func (a *attachment) rewind(f *provepb.ClientFrame, r *provepb.Rewind) *provepb.
 	}
 	ancestor := common.BytesToHash(r.GetAncestorHash())
 	s, sess := a.svc, a.sess
-	s.mu.Lock()
-	n, ok := sess.find(ancestor)
-	switch {
-	case sess.live != a:
-		s.mu.Unlock()
-		return a.reject(f, false, fenced())
-	case !ok:
-		s.mu.Unlock()
-		return a.reject(f, true, expect(codes.FailedPrecondition, "%x is neither the anchor nor a validated block", ancestor))
+	var n uint64
+	if err := a.bound(func() error {
+		var ok bool
+		if n, ok = sess.find(ancestor); !ok {
+			return expect(codes.FailedPrecondition, "%x is neither the anchor nor a validated block", ancestor)
+		}
+		a.epoch = sess.rewind(n)
+		return nil
+	}); err != nil {
+		return a.reject(f, true, err)
 	}
-	sess.truncate(n)
-	sess.epoch++
-	a.epoch = sess.epoch
-	s.mu.Unlock()
 	s.logger.Debug("[eez] session rewound", "event", "eez.proof_signer.session_rewound", "client", a.client.name(), "session", sess.id, "epoch", a.epoch, "to", n)
 	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: n, ValidatedHash: ancestor[:]}})
 }
 
 // cancel retires the session and ends the stream (control-RPC SPEC §4).
 func (a *attachment) cancel(f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
-	s := a.svc
-	s.mu.Lock()
-	if a.sess.live != a {
-		s.mu.Unlock()
-		return a.reject(f, false, fenced()), false
+	if err := a.bound(func() error {
+		a.svc.retire(a.sess, "eez.proof_signer.session_cancelled")
+		return nil
+	}); err != nil {
+		return a.reject(f, true, err), false
 	}
-	s.retire(a.sess, "eez.proof_signer.session_cancelled")
-	s.mu.Unlock()
 	return a.reply(f, &provepb.ServerFrame_Cancelled{Cancelled: &provepb.Cancelled{}}), true
 }
 
@@ -557,10 +571,12 @@ func (a *attachment) finalize(ctx context.Context, f *provepb.ClientFrame, fin *
 	if err != nil {
 		return a.reject(f, true, at("post_batch_calldata", err)), false
 	}
-	s, sess := a.svc, a.sess
-	s.mu.Lock()
-	window, pre, err := sess.window(from, to, s.limits)
-	s.mu.Unlock()
+	var (
+		s, sess = a.svc, a.sess
+		window  []*checked
+		pre     common.Hash
+	)
+	s.locked(func() { window, pre, err = sess.window(from, to, s.limits) })
 	if err != nil {
 		return a.reject(f, true, err), false
 	}
@@ -573,20 +589,18 @@ func (a *attachment) finalize(ctx context.Context, f *provepb.ClientFrame, fin *
 	}
 	// Only the bound stream signs: a fenced one's finalization is
 	// superseded.
-	s.mu.Lock()
-	if sess.live != a {
-		s.mu.Unlock()
-		return a.reject(f, false, fenced()), false
-	}
 	var sig []byte
-	if s.signer != nil {
-		if sig, err = s.signer.sign(hash); err != nil {
-			s.mu.Unlock()
-			return a.reject(f, true, refuse(codes.Internal, "signing: %w", err)), false
+	if err := a.bound(func() (err error) {
+		if s.signer != nil {
+			if sig, err = s.signer.sign(hash); err != nil {
+				return refuse(codes.Internal, "signing: %w", err)
+			}
 		}
+		sess.promote(from, to)
+		return nil
+	}); err != nil {
+		return a.reject(f, true, err), false
 	}
-	sess.promote(from, to)
-	s.mu.Unlock()
 	if sig == nil {
 		s.metrics.valid.Inc()
 		s.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", from, "to", to, "hash", hash)
@@ -650,13 +664,13 @@ func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *prov
 	}
 	out := &provepb.ServerFrame{RequestId: f.GetRequestId(), Kind: &provepb.ServerFrame_Rejected{Rejected: r}}
 	if bound && a.sess != nil {
-		a.svc.mu.Lock()
-		if a.sess.live == a {
-			tip, hash, _ := a.sess.tip()
-			out.SessionId, out.Epoch = bytes.Clone(a.sess.id[:]), a.epoch
-			r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
-		}
-		a.svc.mu.Unlock()
+		a.svc.locked(func() {
+			if a.sess.live == a {
+				tip, hash, _ := a.sess.tip()
+				out.SessionId, out.Epoch = bytes.Clone(a.sess.id[:]), a.epoch
+				r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
+			}
+		})
 	}
 	logf := a.svc.logger.Debug
 	if !rf.expected {

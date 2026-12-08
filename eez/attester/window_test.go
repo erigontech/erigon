@@ -173,6 +173,11 @@ func (w *window) begin(t *testing.T) *provepb.ClientFrame {
 	}}}
 }
 
+// block is the Block of w's block i in session id at epoch.
+func (w *window) block(id []byte, epoch, request uint64, i int) *provepb.ClientFrame {
+	return &provepb.ClientFrame{SessionId: id, Epoch: epoch, RequestId: request, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
+}
+
 // finalize is the Finalize of live window w in session id, its posting
 // context at time.
 func (w *window) finalize(id []byte, request, time uint64) *provepb.ClientFrame {
