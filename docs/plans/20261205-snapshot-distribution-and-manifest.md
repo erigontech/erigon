@@ -202,6 +202,53 @@ The profile is per entry, not per manifest: a set can hold files written by
 different producers, so a single manifest-wide value would be wrong for some
 members.
 
+### 6.2 Constraints the distribution depends on
+
+Reproducing a file from its content is what lets a node check an advertised
+root it did not download, and what lets any node other than the original
+producer serve a name. Three things determine the bytes, and all three must be
+**observable and agreed** rather than settled in code by whoever touches it
+next.
+
+**1. The container format.** A file's first byte is its format version
+(`FileCompressionFormatV0 = 0`, `V1 = 1`), with V1 carrying a feature-flag byte
+after it. A current binary writes V1, so it cannot reproduce a V0 file at all -
+not under any settings. Measured on hoodi: the deep-history 100,000-block
+transactions files are V0 and are reproduced by neither profile in the tree
+(152,455,190 against 128,635,484 and 131,312,220; 161,151,080 against
+123,355,270 and 124,722,596), while the 10,000-block files are V1 and reproduce
+exactly under the merge profile (33,372,847 and 40,544,469, both to the byte).
+A V0 file is therefore **download-only** for a current node, and that is a
+property of the file, not a fault.
+
+**2. Whether the words are compressed, and under which profile, keyed by size
+class.** Recent files are not compressed; compression happens when merging. The
+rule must be stated as a function of the range length the name carries, so that
+whoever writes a given name writes the same bytes. Keying it to the producer
+instead - as `dumpRange` and the merger did until `seg.Encoding` - means the
+bytes follow the route taken, which the name does not record.
+
+**3. The accessor salt.** Minted once at the origin of a chain's snapshots and
+distributed with them, so it is a per-chain constant. An accessor is a function
+of its primary's bytes and that salt.
+
+What follows for the system:
+
+- Each of the three is recorded in the manifest entry (§6.1) and so is **agreed
+  under the same quorum as the rest of it**. A change to a profile is a new
+  named profile the agreement adopts, with the file version bumped; it is not a
+  constant a developer edits in place, because editing it silently changes
+  every file produced afterwards and breaks reproduction against everything
+  produced before.
+- Each is **observable**: the container version from the file's own first byte,
+  the profile and salt from the entry. A node can therefore say whether a given
+  name is one it can reproduce, one it can only verify by download, or one
+  whose parameters disagree with the agreement - which is a fault.
+- The published set is legitimately heterogeneous across format eras. The
+  manifest has to carry that, because "my binary cannot reproduce this file" is
+  a normal and permanent state for old history, and must not read as a
+  divergence.
+
 ## 7. Chain anchors — is it the right data?
 
 A root proves the bytes are the ones named. It does not prove they are the right chain data.
