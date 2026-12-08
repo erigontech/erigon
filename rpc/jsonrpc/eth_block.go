@@ -235,7 +235,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 			return head, nil
 		}
 		if latest || number == rpc.LatestBlockNumber {
@@ -265,8 +265,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 // fillHeadBlock builds and caches the head block once for all the concurrent queries that miss it.
 func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
 	v, err, _ := api.headBlockFill.Do(fmt.Sprintf("%x-%t", hash, fullTx), func() (any, error) {
-		cache := api.headBlockCache(fullTx)
-		if head := cache.Load(); head != nil && *head.Hash == hash {
+		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 			return head, nil
 		}
 		// Callers that share the fill must not fail because the first one was cancelled.
@@ -282,7 +281,7 @@ func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash co
 		if err := response.PreEncode(); err != nil {
 			return nil, err
 		}
-		publishHeadBlock(cache, response, blockNum)
+		publishHeadBlock(api.headBlockCache(fullTx), response, blockNum)
 		return response, nil
 	})
 	if errors.As(err, &rpc.BlockNotFoundErr{}) {
@@ -308,7 +307,7 @@ func publishHeadBlock(cache *atomic.Pointer[ethapi.RPCBlock], head *ethapi.RPCBl
 	}
 }
 
-// headBlockCache holds the latest block as eth_getBlockByNumber and eth_getBlockByHash return it,
+// headBlockCache holds the head block as eth_getBlockByNumber and eth_getBlockByHash return it,
 // already encoded: clients polling the head repeat the same query until the next block. It is
 // matched by hash, as the result for a block hash never changes, and is filled only by queries by
 // number that resolve to the head, so blocks below the head do not replace it.
@@ -317,6 +316,13 @@ func (api *APIImpl) headBlockCache(fullTx bool) *atomic.Pointer[ethapi.RPCBlock]
 		return &api.headBlockFull
 	}
 	return &api.headBlockHashes
+}
+
+func (api *APIImpl) cachedHeadBlock(fullTx bool, hash common.Hash) *ethapi.RPCBlock {
+	if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+		return head
+	}
+	return nil
 }
 
 func (api *BaseAPI) marshalBlock(ctx context.Context, tx kv.TemporalTx, block *types.Block, fullTx, useReceipts bool) (*ethapi.RPCBlock, error) {
@@ -414,7 +420,7 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	if err != nil {
 		return nil, err
 	}
-	if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+	if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 		return head, nil
 	}
 
