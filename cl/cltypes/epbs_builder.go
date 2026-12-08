@@ -17,6 +17,7 @@
 package cltypes
 
 import (
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -35,7 +36,8 @@ var (
 	_ ssz2.SizedObjectSSZ = (*BuilderPendingPayment)(nil)
 )
 
-// Builder represents a builder in the consensus layer.
+// Builder represents a builder in the consensus layer. From PQ the pubkey is a 32-byte XMSS key, held in
+// Pubkey[16:] after 16 zero bytes, the form validator records use.
 type Builder struct {
 	Pubkey            common.Bytes48 `json:"pubkey"`
 	Version           uint8          `json:"version,string"`
@@ -43,10 +45,28 @@ type Builder struct {
 	Balance           uint64         `json:"balance,string"`
 	DepositEpoch      uint64         `json:"deposit_epoch,string"`
 	WithdrawableEpoch uint64         `json:"withdrawable_epoch,string"`
+
+	pq bool
+}
+
+const builderTailSize = 1 + length.Addr + 8 + 8 + 8
+
+func BuilderEncodingSize(version clparams.StateVersion) int {
+	if version >= clparams.PQVersion {
+		return length.Hash + builderTailSize
+	}
+	return length.Bytes48 + builderTailSize
+}
+
+func (b *Builder) pubkey() []byte {
+	if b.pq {
+		return b.Pubkey[16:]
+	}
+	return b.Pubkey[:]
 }
 
 func (b *Builder) EncodingSizeSSZ() int {
-	return length.Bytes48 + 1 + length.Addr + 8 + 8 + 8
+	return len(b.pubkey()) + builderTailSize
 }
 
 func (b *Builder) Static() bool {
@@ -54,12 +74,14 @@ func (b *Builder) Static() bool {
 }
 
 func (b *Builder) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, b.Pubkey[:], []byte{b.Version}, b.ExecutionAddress[:], b.Balance, b.DepositEpoch, b.WithdrawableEpoch)
+	return ssz2.MarshalSSZ(buf, b.pubkey(), []byte{b.Version}, b.ExecutionAddress[:], b.Balance, b.DepositEpoch, b.WithdrawableEpoch)
 }
 
 func (b *Builder) DecodeSSZ(buf []byte, version int) error {
+	b.pq = version >= int(clparams.PQVersion)
+	b.Pubkey = common.Bytes48{}
 	versionBuf := make([]byte, 1)
-	if err := ssz2.UnmarshalSSZ(buf, version, b.Pubkey[:], versionBuf, b.ExecutionAddress[:], &b.Balance, &b.DepositEpoch, &b.WithdrawableEpoch); err != nil {
+	if err := ssz2.UnmarshalSSZ(buf, version, b.pubkey(), versionBuf, b.ExecutionAddress[:], &b.Balance, &b.DepositEpoch, &b.WithdrawableEpoch); err != nil {
 		return err
 	}
 	b.Version = versionBuf[0]
@@ -71,7 +93,7 @@ func (b *Builder) Clone() clonable.Clonable {
 }
 
 func (b *Builder) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(b.Pubkey[:], uint64(b.Version), b.ExecutionAddress[:], b.Balance, b.DepositEpoch, b.WithdrawableEpoch)
+	return merkle_tree.HashTreeRoot(b.pubkey(), uint64(b.Version), b.ExecutionAddress[:], b.Balance, b.DepositEpoch, b.WithdrawableEpoch)
 }
 
 // BuilderPendingWithdrawal represents a pending withdrawal for a builder.

@@ -1,0 +1,142 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package raw
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/common"
+)
+
+func newTestPQState(t *testing.T) *BeaconState {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	s := New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	s.slot = 77
+	s.latestBlockHash = common.HexToHash("0x33")
+	for i := range 3 {
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetVrfRoot(common.Hash{0: byte(i + 1)})
+		v.SetEffectiveBalance(32_000_000_000)
+		s.validators.Append(v)
+		s.balances.Append(32_000_000_000 + uint64(i))
+		s.inactivityScores.Append(uint64(i))
+		s.previousEpochParticipation.Append(1)
+		s.currentEpochParticipation.Append(2)
+	}
+	builder := &cltypes.Builder{}
+	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.PQVersion)-32)...)
+	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.PQVersion)))
+	s.builders.Append(builder)
+	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}, ExpirySlot: 300})
+	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{3}, ExpirySlot: 400})
+	s.aggregationCommitteeWindow.Set(5, &solid.AggregationCommittees{Committees: [][]uint64{{1, 2}, {}}})
+	return s
+}
+
+func hashOf(t *testing.T, f func() ([32]byte, error)) []byte {
+	t.Helper()
+	root, err := f()
+	require.NoError(t, err)
+	return root[:]
+}
+
+// pqStateRoot hashes the PQ container from its field objects, independent of the state's leaf cache.
+func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
+	t.Helper()
+	active := make([]bool, 51)
+	for i := range active {
+		active[i] = i != 22 && i != 23 && i != 46 && i != 47
+	}
+	fields := []any{
+		s.genesisTime, s.genesisValidatorsRoot[:], s.slot, s.fork, s.latestBlockHeader, s.blockRoots, s.stateRoots, s.historicalRoots,
+		s.eth1Data, s.eth1DataVotes, s.eth1DepositIndex,
+		hashOf(t, s.validators.HashSSZProgressive), hashOf(t, func() ([32]byte, error) { return hashUint64ListProgressive(s.balances) }),
+		s.randaoMixes, s.slashings,
+		hashOf(t, s.previousEpochParticipation.HashSSZProgressive), hashOf(t, s.currentEpochParticipation.HashSSZProgressive),
+		hashOf(t, s.justificationBits.HashSSZ), &s.previousJustifiedCheckpoint, &s.currentJustifiedCheckpoint, &s.finalizedCheckpoint,
+		hashOf(t, func() ([32]byte, error) { return hashUint64ListProgressive(s.inactivityScores) }),
+		s.latestBlockHash[:], s.nextWithdrawalIndex, s.nextWithdrawalValidatorIndex, s.historicalSummaries,
+		s.depositRequestsStartIndex, s.depositBalanceToConsume, s.exitBalanceToConsume, s.earliestExitEpoch,
+		s.consolidationBalanceToConsume, s.earliestConsolidationEpoch,
+		hashOf(t, func() ([32]byte, error) { return s.pendingDeposits.HashSSZProgressive(nil) }),
+		hashOf(t, func() ([32]byte, error) { return s.pendingPartialWithdrawals.HashSSZProgressive(nil) }),
+		hashOf(t, func() ([32]byte, error) { return s.pendingConsolidations.HashSSZProgressive(nil) }),
+		s.proposerLookahead,
+		hashOf(t, func() ([32]byte, error) { return s.builders.HashSSZProgressive(nil) }),
+		s.nextWithdrawalBuilderIndex, s.executionPayloadAvailability, s.builderPendingPayments,
+		hashOf(t, func() ([32]byte, error) { return s.builderPendingWithdrawals.HashSSZProgressive(nil) }),
+		s.latestExecutionPayloadBid,
+		hashOf(t, func() ([32]byte, error) { return s.payloadExpectedWithdrawals.HashSSZProgressive(nil) }),
+		s.ptcWindow,
+		hashOf(t, func() ([32]byte, error) { return s.validatorPreregistrations.HashSSZProgressive(nil) }),
+		hashOf(t, func() ([32]byte, error) { return s.builderPreregistrations.HashSSZProgressive(nil) }),
+		s.aggregationCommitteeWindow,
+	}
+	root, err := merkle_tree.ProgressiveContainerRoot(active, fields...)
+	require.NoError(t, err)
+	return root
+}
+
+func TestBeaconStatePQSSZ(t *testing.T) {
+	s := newTestPQState(t)
+	root, err := s.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, pqStateRoot(t, s), root)
+
+	enc, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, len(enc), s.EncodingSizeSSZ())
+
+	cfg := clparams.MainnetBeaconConfig
+	decoded := New(&cfg)
+	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.Equal(t, 3, decoded.validators.Length())
+	require.Equal(t, common.Hash{0: 3}, decoded.validators.Get(2).VrfRoot())
+	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpirySlot)
+	require.Equal(t, [][]uint64{{1, 2}, {}}, decoded.aggregationCommitteeWindow.Get(5).Committees)
+	decodedRoot, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, root, decodedRoot)
+	reenc, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, reenc)
+
+	streamed := New(&cfg)
+	require.NoError(t, streamed.DecodeCanonicalSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)))
+	var out bytes.Buffer
+	require.NoError(t, streamed.EncodeSSZTo(&out))
+	require.Equal(t, enc, out.Bytes())
+
+	cpy, err := decoded.Copy()
+	require.NoError(t, err)
+	cpyRoot, err := cpy.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, root, cpyRoot)
+
+	cpy.aggregationCommitteeWindow.Get(5).Committees[0][0] = 99
+	require.Equal(t, uint64(1), decoded.aggregationCommitteeWindow.Get(5).Committees[0][0])
+}

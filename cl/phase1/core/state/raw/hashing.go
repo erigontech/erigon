@@ -27,6 +27,18 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
+var pqStateActiveFields = func() []bool {
+	active := make([]bool, StateLeafSizePQ)
+	for i := range active {
+		active[i] = true
+	}
+	active[CurrentSyncCommitteeLeafIndex] = false
+	active[NextSyncCommitteeLeafIndex] = false
+	active[46] = false
+	active[47] = false
+	return active
+}()
+
 type progressiveUint64List interface {
 	HashSSZProgressive() ([32]byte, error)
 	SetProgressiveHashing(bool)
@@ -61,6 +73,15 @@ func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 	}
 	if b.Version() >= clparams.FuluVersion {
 		endIndex = StateLeafSizeFulu * 32
+	}
+	if b.Version() >= clparams.PQVersion {
+		var schema []any
+		for i, active := range pqStateActiveFields {
+			if active {
+				schema = append(schema, b.leaves[i*32:(i+1)*32])
+			}
+		}
+		return merkle_tree.ProgressiveContainerRoot(pqStateActiveFields, schema...)
 	}
 	if b.Version() >= clparams.GloasVersion {
 		schema := make([]any, StateLeafSizeGloas)
@@ -301,8 +322,10 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		} else {
 			beaconStateHasher.add(InactivityScoresLeafIndex, b.inactivityScores)
 		}
-		beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
-		beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		if b.version < clparams.PQVersion {
+			beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
+			beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -353,6 +376,12 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(LatestExecutionPayloadBidLeafIndex, b.latestExecutionPayloadBid)
 		beaconStateHasher.addHash(PayloadExpectedWithdrawalsLeafIndex, func() ([32]byte, error) { return b.payloadExpectedWithdrawals.HashSSZProgressive(nil) })
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
+	}
+
+	if b.version >= clparams.PQVersion {
+		beaconStateHasher.addHash(ValidatorPreregistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPreregistrations.HashSSZProgressive(nil) })
+		beaconStateHasher.addHash(BuilderPreregistrationsLeafIndex, func() ([32]byte, error) { return b.builderPreregistrations.HashSSZProgressive(nil) })
+		beaconStateHasher.add(AggregationCommitteeWindowLeafIndex, b.aggregationCommitteeWindow)
 	}
 
 	return beaconStateHasher.run()

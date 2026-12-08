@@ -103,6 +103,11 @@ type BeaconState struct {
 	payloadExpectedWithdrawals   *solid.ListSSZ[*cltypes.Withdrawal]               // List[Withdrawal, MAX_WITHDRAWALS_PER_PAYLOAD]
 	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]           // Vector[Vector[uint64, PTC_SIZE], (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH]
 
+	// PQ
+	validatorPreregistrations  *solid.ListSSZ[*solid.ValidatorPreregistration]
+	builderPreregistrations    *solid.ListSSZ[*solid.BuilderPreregistration]
+	aggregationCommitteeWindow *solid.VectorSSZ[*solid.AggregationCommittees] // Vector[AggregationCommittees, (MIN_SEED_LOOKAHEAD + 2) * SLOTS_PER_EPOCH]
+
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.
 	touchedLeaves []atomic.Uint32 // Maps each leaf to whether they were touched or not.
@@ -154,8 +159,15 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		payloadExpectedWithdrawals:   solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ()),
 		ptcWindow:                    solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSize)),
 	}
+	state.allocatePQFields()
 	state.init()
 	return state
+}
+
+func (b *BeaconState) allocatePQFields() {
+	b.validatorPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.ValidatorPreregistration](clparams.PreregistrationsLimit, new(solid.ValidatorPreregistration).EncodingSizeSSZ())
+	b.builderPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.BuilderPreregistration](clparams.PreregistrationsLimit, new(solid.BuilderPreregistration).EncodingSizeSSZ())
+	b.aggregationCommitteeWindow = solid.NewAggregationCommitteeWindow(int((b.beaconConfig.MinSeedLookahead + 2) * b.beaconConfig.SlotsPerEpoch))
 }
 
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
@@ -234,6 +246,13 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		obj["latest_block_hash"] = b.latestBlockHash
 		obj["payload_expected_withdrawals"] = b.payloadExpectedWithdrawals
 		obj["ptc_window"] = b.ptcWindow
+	}
+	if b.version >= clparams.PQVersion {
+		delete(obj, "current_sync_committee")
+		delete(obj, "next_sync_committee")
+		obj["validator_preregistrations"] = b.validatorPreregistrations
+		obj["builder_preregistrations"] = b.builderPreregistrations
+		obj["aggregation_committee_window"] = b.aggregationCommitteeWindow
 	}
 	return json.Marshal(obj)
 }

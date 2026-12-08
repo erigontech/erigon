@@ -8,6 +8,7 @@ const (
 	MaxSupportedValidatorsPerCommittee = (math.MaxInt - 31) / 8 / MaxSupportedCommitteesPerSlot
 	AttestationSubnetExtraBits         = uint64(0)
 	XMSSSignatureSize                  = 2404
+	PreregistrationsLimit              = 1 << 19
 
 	// non-configurable constants
 	// For Gloas

@@ -41,6 +41,12 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 			PendingConsolidationsLeafIndex,
 		)
 	}
+	// The PQ validator and builder records have another size, so crossing the PQ fork drops both registries.
+	if (b.version < clparams.PQVersion) != (version < clparams.PQVersion) {
+		b.validators.SetPQLayout(version >= clparams.PQVersion)
+		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), cltypes.BuilderEncodingSize(version))
+		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex)
+	}
 	b.version = version
 }
 

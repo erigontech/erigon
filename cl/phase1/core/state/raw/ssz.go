@@ -98,7 +98,9 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	size += 40 // finalized_checkpoint
 
 	if b.version >= clparams.AltairVersion {
-		size += 4                                     // inactivity_scores offset (List, variable)
+		size += 4 // inactivity_scores offset (List, variable)
+	}
+	if b.version >= clparams.AltairVersion && b.version < clparams.PQVersion {
 		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
 		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
 	}
@@ -145,6 +147,12 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
+	if b.version >= clparams.PQVersion {
+		size += 4 // validator_preregistrations offset
+		size += 4 // builder_preregistrations offset
+		size += 4 // aggregation_committee_window offset
+	}
+
 	return size
 }
 
@@ -163,7 +171,10 @@ func (b *BeaconState) getSchema() []any {
 			&b.finalizedCheckpoint)
 	}
 	s = append(s, b.previousEpochParticipation, b.currentEpochParticipation, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
-		&b.finalizedCheckpoint, b.inactivityScores, b.currentSyncCommittee, b.nextSyncCommittee)
+		&b.finalizedCheckpoint, b.inactivityScores)
+	if b.version < clparams.PQVersion {
+		s = append(s, b.currentSyncCommittee, b.nextSyncCommittee)
+	}
 	if b.version >= clparams.BellatrixVersion {
 		// Position 24: pre-Gloas holds latestExecutionPayloadHeader; Gloas replaces it with latestBlockHash (consensus-specs #5113)
 		if b.version >= clparams.GloasVersion {
@@ -185,6 +196,9 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.GloasVersion {
 		s = append(s, b.builders, &b.nextWithdrawalBuilderIndex, b.executionPayloadAvailability, b.builderPendingPayments, b.builderPendingWithdrawals, b.latestExecutionPayloadBid, b.payloadExpectedWithdrawals, b.ptcWindow)
+	}
+	if b.version >= clparams.PQVersion {
+		s = append(s, b.validatorPreregistrations, b.builderPreregistrations, b.aggregationCommitteeWindow)
 	}
 	return s
 }
@@ -208,7 +222,7 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 	}
 	if version >= int(clparams.GloasVersion) {
 		b.latestExecutionPayloadBid = &cltypes.ExecutionPayloadBid{}
-		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), new(cltypes.Builder).EncodingSizeSSZ())
+		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), cltypes.BuilderEncodingSize(b.version))
 		b.nextWithdrawalBuilderIndex = 0
 		b.executionPayloadAvailability = solid.NewBitVector(int(b.beaconConfig.SlotsPerHistoricalRoot))
 		b.builderPendingPayments = solid.NewVectorSSZ[*cltypes.BuilderPendingPayment](int(2 * b.beaconConfig.SlotsPerEpoch))
@@ -217,6 +231,10 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
+	if version >= int(clparams.PQVersion) {
+		b.allocatePQFields()
+	}
+	b.validators.SetPQLayout(b.version >= clparams.PQVersion)
 	b.validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	return nil
 }
@@ -293,6 +311,11 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.builderPendingWithdrawals.EncodingSizeSSZ()
 		size += b.latestExecutionPayloadBid.EncodingSizeSSZ()
 		size += b.payloadExpectedWithdrawals.EncodingSizeSSZ()
+	}
+	if b.version >= clparams.PQVersion {
+		size += b.validatorPreregistrations.EncodingSizeSSZ()
+		size += b.builderPreregistrations.EncodingSizeSSZ()
+		size += b.aggregationCommitteeWindow.EncodingSizeSSZ()
 	}
 	return
 }
