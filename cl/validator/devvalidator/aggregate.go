@@ -18,7 +18,7 @@ func buildAggregateAttestation(
 	validatorPosition, committeeLength uint64,
 	cfg *clparams.BeaconChainConfig,
 ) (*solid.Attestation, error) {
-	return single.ToAttestation(int(validatorPosition), int(committeeLength), int(cfg.MaxCommitteesPerSlot), cfg)
+	return single.ToAttestation(int(validatorPosition), int(committeeLength), cfg)
 }
 
 // submitAggregateAndProof builds and submits a signed aggregate-and-proof for

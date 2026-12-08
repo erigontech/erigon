@@ -199,10 +199,12 @@ type PayloadAttestationMessage struct {
 	ValidatorIndex uint64                  `json:"validator_index,string"`
 	Data           *PayloadAttestationData `json:"data"`
 	Signature      common.Bytes96          `json:"signature"`
+	XMSSSignature  []byte                  `json:"-"` // replaces Signature from PQ
+	version        clparams.StateVersion
 }
 
 func (p *PayloadAttestationMessage) EncodingSizeSSZ() int {
-	return 8 + p.Data.EncodingSizeSSZ() + length.Bytes96
+	return 8 + p.Data.EncodingSizeSSZ() + solid.SignatureSize(p.version)
 }
 
 func (p *PayloadAttestationMessage) Static() bool {
@@ -210,21 +212,31 @@ func (p *PayloadAttestationMessage) Static() bool {
 }
 
 func (p *PayloadAttestationMessage) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, p.ValidatorIndex, p.Data, p.Signature[:])
+	sig, err := solid.EncodeSignatureField(p.version, &p.Signature, p.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(buf, p.ValidatorIndex, p.Data, sig)
 }
 
 func (p *PayloadAttestationMessage) DecodeSSZ(buf []byte, version int) error {
+	p.version = clparams.StateVersion(version)
 	p.Data = new(PayloadAttestationData)
-	return ssz2.UnmarshalSSZ(buf, version, &p.ValidatorIndex, p.Data, p.Signature[:])
+	return ssz2.UnmarshalSSZ(buf, version, &p.ValidatorIndex, p.Data, solid.DecodeSignatureField(p.version, &p.Signature, &p.XMSSSignature))
 }
 
 func (p *PayloadAttestationMessage) DecodeSSZStrict(buf []byte, version int) error {
+	p.version = clparams.StateVersion(version)
 	p.Data = new(PayloadAttestationData)
-	return ssz2.UnmarshalSSZStrict(buf, version, &p.ValidatorIndex, p.Data, p.Signature[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, &p.ValidatorIndex, p.Data, solid.DecodeSignatureField(p.version, &p.Signature, &p.XMSSSignature))
 }
 
 func (p *PayloadAttestationMessage) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(p.ValidatorIndex, p.Data, p.Signature[:])
+	sig, err := solid.EncodeSignatureField(p.version, &p.Signature, p.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(p.ValidatorIndex, p.Data, sig)
 }
 
 func (p *PayloadAttestationMessage) Clone() clonable.Clonable {
@@ -232,6 +244,8 @@ func (p *PayloadAttestationMessage) Clone() clonable.Clonable {
 		ValidatorIndex: p.ValidatorIndex,
 		Data:           p.Data.Clone().(*PayloadAttestationData),
 		Signature:      p.Signature,
+		XMSSSignature:  bytes.Clone(p.XMSSSignature),
+		version:        p.version,
 	}
 }
 

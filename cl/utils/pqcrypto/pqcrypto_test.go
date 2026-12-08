@@ -7,6 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/sha3"
 	leanpq "leanvm.org/go"
+
+	"github.com/erigontech/erigon/cl/clparams"
 )
 
 type signer struct {
@@ -29,6 +31,10 @@ func (s signer) sign(t *testing.T, message [32]byte, leafIndex uint32) leanpq.Xm
 	sig, err := s.key.Sign(message, leafIndex)
 	require.NoError(t, err)
 	return sig
+}
+
+func TestSignatureLengthMatchesSSZ(t *testing.T) {
+	require.Equal(t, clparams.XMSSSignatureSize, SignatureLength)
 }
 
 func TestVerifyXMSS(t *testing.T) {

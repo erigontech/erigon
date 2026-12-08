@@ -40,7 +40,7 @@ func TestSingleAttestationToAttestationRejectsOutOfRangeCommitteeIndex(t *testin
 		Data:           &AttestationData{},
 	}
 
-	_, err := single.ToAttestation(0, 8, int(cfg.MaxCommitteesPerSlot), &cfg)
+	_, err := single.ToAttestation(0, 8, &cfg)
 	require.Error(t, err)
 }
 
@@ -58,7 +58,7 @@ func TestSingleAttestationToAttestationRejectsOutOfRangeMemberIndex(t *testing.T
 	}
 
 	for _, memberIndex := range []int{-1, 8, 64} {
-		_, err := single.ToAttestation(memberIndex, 8, int(cfg.MaxCommitteesPerSlot), &cfg)
+		_, err := single.ToAttestation(memberIndex, 8, &cfg)
 		require.Error(t, err, "member index %d", memberIndex)
 	}
 }
@@ -72,7 +72,7 @@ func TestSingleAttestationToAttestationSetsCommitteeBit(t *testing.T) {
 		Data:           &AttestationData{},
 	}
 
-	att, err := single.ToAttestation(0, 8, int(cfg.MaxCommitteesPerSlot), &cfg)
+	att, err := single.ToAttestation(0, 8, &cfg)
 	require.NoError(t, err)
 	require.True(t, att.CommitteeBits.GetBitAt(2))
 }

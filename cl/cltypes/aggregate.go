@@ -39,11 +39,15 @@ type AggregateAndProof struct {
 	AggregatorIndex uint64             `json:"aggregator_index,string"`
 	Aggregate       *solid.Attestation `json:"aggregate"`
 	SelectionProof  common.Bytes96     `json:"selection_proof"`
+	Proof           *solid.ByteListSSZ `json:"proof,omitempty"` // replaces SelectionProof from PQ
 	version         clparams.StateVersion
 }
 
 func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
 	a.version = version
+	if version >= clparams.PQVersion && a.Proof == nil {
+		a.Proof = newAttestationProof(nil)
+	}
 	if a.Aggregate != nil {
 		a.Aggregate.SetVersion(version)
 	}
@@ -83,6 +87,9 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 }
 
 func (a *AggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
+	if a.version >= clparams.PQVersion {
+		return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.Proof)
+	}
 	return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
@@ -93,21 +100,32 @@ func (a *AggregateAndProof) Static() bool {
 func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 	a.version = clparams.StateVersion(version)
 	a.Aggregate = new(solid.Attestation)
+	if a.version >= clparams.PQVersion {
+		a.Proof = newAttestationProof(nil)
+		return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.Proof)
+	}
 	return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
 func (a *AggregateAndProof) EncodingSizeSSZ() int {
+	if a.version >= clparams.PQVersion {
+		return 8 + 4 + a.Aggregate.EncodingSizeSSZ() + 4 + a.Proof.EncodingSizeSSZ()
+	}
 	return 108 + a.Aggregate.EncodingSizeSSZ()
 }
 
 func (a *AggregateAndProof) HashSSZ() ([32]byte, error) {
+	if a.version >= clparams.PQVersion {
+		return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.Proof)
+	}
 	return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
 type SignedAggregateAndProof struct {
-	Message   *AggregateAndProof `json:"message"`
-	Signature common.Bytes96     `json:"signature"`
-	version   clparams.StateVersion
+	Message       *AggregateAndProof `json:"message"`
+	Signature     common.Bytes96     `json:"signature"`
+	XMSSSignature []byte             `json:"-"` // replaces Signature from PQ
+	version       clparams.StateVersion
 }
 
 func (a *SignedAggregateAndProof) SetVersion(version clparams.StateVersion) {
@@ -149,21 +167,29 @@ func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
 }
 
 func (a *SignedAggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(dst, a.Message, a.Signature[:])
+	sig, err := solid.EncodeSignatureField(a.version, &a.Signature, a.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(dst, a.Message, sig)
 }
 
 func (a *SignedAggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 	a.version = clparams.StateVersion(version)
 	a.Message = new(AggregateAndProof)
-	return ssz2.UnmarshalSSZ(buf, version, a.Message, a.Signature[:])
+	return ssz2.UnmarshalSSZ(buf, version, a.Message, solid.DecodeSignatureField(a.version, &a.Signature, &a.XMSSSignature))
 }
 
 func (a *SignedAggregateAndProof) EncodingSizeSSZ() int {
-	return signedDynamicSize(a.Message.EncodingSizeSSZ())
+	return 4 + a.Message.EncodingSizeSSZ() + solid.SignatureSize(a.version)
 }
 
 func (a *SignedAggregateAndProof) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(a.Message, a.Signature[:])
+	sig, err := solid.EncodeSignatureField(a.version, &a.Signature, a.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(a.Message, sig)
 }
 
 // Default mainnet sync committee bits size in bytes (512 / 8).

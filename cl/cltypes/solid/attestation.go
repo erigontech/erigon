@@ -335,28 +335,72 @@ type SingleAttestation struct {
 	AttesterIndex  uint64           `json:"attester_index,string"`
 	Data           *AttestationData `json:"data"`
 	Signature      common.Bytes96   `json:"signature"`
+	XMSSSignature  []byte           `json:"-"` // replaces Signature from PQ
+	version        clparams.StateVersion
+}
+
+var errXMSSSignatureSize = fmt.Errorf("XMSS signature must be %d bytes", clparams.XMSSSignatureSize)
+
+// EncodeSignatureField returns the SSZ signature field of a container that has a BLS
+// signature before PQ and an XMSS signature from PQ.
+func EncodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xmss []byte) ([]byte, error) {
+	if version < clparams.PQVersion {
+		return bls[:], nil
+	}
+	if len(xmss) != clparams.XMSSSignatureSize {
+		return nil, errXMSSSignatureSize
+	}
+	return xmss, nil
+}
+
+// DecodeSignatureField is EncodeSignatureField for decoding: from PQ it allocates *xmss.
+func DecodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xmss *[]byte) []byte {
+	if version < clparams.PQVersion {
+		return bls[:]
+	}
+	*xmss = make([]byte, clparams.XMSSSignatureSize)
+	return *xmss
+}
+
+// SignatureSize returns the SSZ size of a validator signature in version.
+func SignatureSize(version clparams.StateVersion) int {
+	if version >= clparams.PQVersion {
+		return clparams.XMSSSignatureSize
+	}
+	return length.Bytes96
 }
 
 func (s *SingleAttestation) EncodeSSZ(dst []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(dst, &s.CommitteeIndex, &s.AttesterIndex, s.Data, s.Signature[:])
+	sig, err := EncodeSignatureField(s.version, &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(dst, &s.CommitteeIndex, &s.AttesterIndex, s.Data, sig)
 }
 
 func (s *SingleAttestation) DecodeSSZ(buf []byte, version int) error {
+	s.version = clparams.StateVersion(version)
 	s.Data = &AttestationData{}
-	return ssz2.UnmarshalSSZ(buf, version, &s.CommitteeIndex, &s.AttesterIndex, s.Data, s.Signature[:])
+	sig := DecodeSignatureField(s.version, &s.Signature, &s.XMSSSignature)
+	return ssz2.UnmarshalSSZ(buf, version, &s.CommitteeIndex, &s.AttesterIndex, s.Data, sig)
 }
 
 func (s *SingleAttestation) EncodingSizeSSZ() (size int) {
-	return 8 + 8 + AttestationDataSize + length.Bytes96
+	return 8 + 8 + AttestationDataSize + SignatureSize(s.version)
 }
 
 func (s *SingleAttestation) HashSSZ() (o [32]byte, err error) {
-	return merkle_tree.HashTreeRoot(&s.CommitteeIndex, &s.AttesterIndex, s.Data, s.Signature[:])
+	sig, err := EncodeSignatureField(s.version, &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return o, err
+	}
+	return merkle_tree.HashTreeRoot(&s.CommitteeIndex, &s.AttesterIndex, s.Data, sig)
 }
 
 func (s *SingleAttestation) Clone() clonable.Clonable {
 	return &SingleAttestation{
-		Data: &AttestationData{},
+		Data:    &AttestationData{},
+		version: s.version,
 	}
 }
 
@@ -364,7 +408,16 @@ func (s *SingleAttestation) Static() bool {
 	return true
 }
 
-func (s *SingleAttestation) ToAttestation(memberIndexInCommittee int, committeeLen int, maxCommittees int, cfg *clparams.BeaconChainConfig) (*Attestation, error) {
+func (s *SingleAttestation) ToAttestation(memberIndexInCommittee int, committeeLen int, cfg *clparams.BeaconChainConfig) (*Attestation, error) {
+	versionKnown := cfg != nil && cfg.SlotsPerEpoch > 0 && s.Data != nil
+	version := clparams.ElectraVersion
+	if versionKnown {
+		version = cfg.GetCurrentStateVersion(s.Data.Slot / cfg.SlotsPerEpoch)
+	}
+	maxCommittees := maxCommitteesPerSlot(cfg, version)
+	if maxCommittees == 0 {
+		maxCommittees = maxCommitteesPerSlotMainnet(version)
+	}
 	committeeBits := NewBitVector(maxCommittees)
 	if err := committeeBits.SetBitAt(int(s.CommitteeIndex), true); err != nil {
 		return nil, fmt.Errorf("committee index out of range: %w", err)
@@ -376,19 +429,15 @@ func (s *SingleAttestation) ToAttestation(memberIndexInCommittee int, committeeL
 	bytes := make([]byte, committeeLen/8+1)
 	bytes[memberIndexInCommittee/8] |= 1 << (memberIndexInCommittee % 8)
 	bytes[committeeLen/8] |= 1 << (committeeLen % 8)
-	aggrBitsLimit := aggregationBitsSizeElectra
-	if cfg != nil && cfg.MaxCommitteesPerSlot > 0 {
-		aggrBitsLimit = int(cfg.MaxCommitteesPerSlot) * maxValidatorsPerCommittee
-	}
-	aggregationBits := BitlistFromBytes(bytes, aggrBitsLimit)
+	aggregationBits := BitlistFromBytes(bytes, maxCommittees*maxValidatorsPerCommittee)
 	attestation := &Attestation{
 		AggregationBits: aggregationBits,
 		Data:            s.Data,
 		Signature:       s.Signature,
 		CommitteeBits:   committeeBits,
 	}
-	if cfg != nil && cfg.SlotsPerEpoch > 0 && s.Data != nil {
-		attestation.SetVersion(cfg.GetCurrentStateVersion(s.Data.Slot / cfg.SlotsPerEpoch))
+	if versionKnown {
+		attestation.SetVersion(version)
 	}
 	return attestation, nil
 }

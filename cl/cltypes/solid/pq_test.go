@@ -17,6 +17,9 @@
 package solid
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -136,4 +139,54 @@ func TestPQRequestAndPreregistrationSSZ(t *testing.T) {
 			require.Error(t, tt.obj.Clone().(pqStaticSSZ).DecodeSSZ(enc[1:], int(clparams.PQVersion)))
 		})
 	}
+}
+
+func pqFill(n int, start byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = start + byte(i)
+	}
+	return b
+}
+
+func TestSingleAttestationPQSSZ(t *testing.T) {
+	data := hexutil.MustDecode(pqAttestationSSZ)[4 : 4+AttestationDataSize]
+	enc := binary.LittleEndian.AppendUint64(nil, 5)
+	enc = binary.LittleEndian.AppendUint64(enc, 1234)
+	enc = append(append(enc, data...), pqFill(clparams.XMSSSignatureSize, 0x90)...)
+	require.Equal(t, "098ebd79046d9be7e580527bb1f95b3db78baeba1b3dac55aa7f0227577a2700", fmt.Sprintf("%x", sha256.Sum256(enc)))
+
+	s := &SingleAttestation{}
+	require.NoError(t, s.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.Equal(t, uint64(5), s.CommitteeIndex)
+	require.Equal(t, uint64(1234), s.AttesterIndex)
+	require.Equal(t, uint64(9), s.Data.Slot)
+	require.Equal(t, len(enc), s.EncodingSizeSSZ())
+	out, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, out)
+	require.Equal(t, common.HexToHash("0x7926bab81180c4bffd0c69459a1210832811ef65fa31c2d8d3e4361c7661abca"), common.Hash(mustHash(t, s)))
+
+	require.Error(t, s.Clone().(*SingleAttestation).DecodeSSZ(enc[:len(enc)-1], int(clparams.PQVersion)))
+
+	s.XMSSSignature = s.XMSSSignature[1:]
+	_, err = s.EncodeSSZ(nil)
+	require.Error(t, err)
+}
+
+func TestSingleAttestationToAttestationPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	single := &SingleAttestation{CommitteeIndex: 15, Data: &AttestationData{}}
+
+	att, err := single.ToAttestation(3, 8, &cfg)
+	require.NoError(t, err)
+	require.Equal(t, int(cfg.MaxCommitteesPerSlotPQ), att.CommitteeBits.BitCap())
+	require.True(t, att.CommitteeBits.GetBitAt(15))
+	require.NoError(t, att.ValidateForConfig(&cfg, clparams.PQVersion))
+
+	single.CommitteeIndex = 16
+	_, err = single.ToAttestation(3, 8, &cfg)
+	require.Error(t, err)
 }

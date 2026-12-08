@@ -449,7 +449,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			return fmt.Errorf("attester is not a member of the committee. attester index %d committeeIndex %v", att.SingleAttestation.AttesterIndex, committeeIndex)
 		}
 		vIndex = att.SingleAttestation.AttesterIndex
-		attestation, err = att.SingleAttestation.ToAttestation(memIndexInCommittee, len(committee), int(s.beaconCfg.MaxCommitteesPerSlot), s.beaconCfg)
+		attestation, err = att.SingleAttestation.ToAttestation(memIndexInCommittee, len(committee), s.beaconCfg)
 		if err != nil {
 			return fmt.Errorf("invalid committee index: %w", err)
 		}
