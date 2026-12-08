@@ -320,7 +320,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`create` actions) State gas available to the creation. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |
