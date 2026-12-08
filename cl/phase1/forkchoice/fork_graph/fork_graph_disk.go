@@ -274,6 +274,15 @@ func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.C
 	f.nextEpochState = state
 }
 
+func (f *forkGraphDisk) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	f.addPruneMu.Lock()
+	defer f.addPruneMu.Unlock()
+	if f.nextEpochState == nil || f.nextEpochParentRoot != parentRoot || f.nextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.nextEpochState)
+}
+
 func recordNextEpochStateOutcome(outcome string, slot uint64) {
 	nextEpochStateOutcomes.WithLabelValues(outcome).Inc()
 	log.Debug("Precomputed epoch state", "outcome", outcome, "slot", slot)
