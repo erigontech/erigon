@@ -37,6 +37,8 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 )
 
@@ -79,4 +81,20 @@ func lookup(name string, ctx *tracers.Context, cfg json.RawMessage) (*tracers.Tr
 		return ctor(ctx, cfg)
 	}
 	return nil, errors.New("no tracer found")
+}
+
+// maxTraceBytes bounds the size of what a tracer keeps for one transaction, counted as its result encodes it.
+const maxTraceBytes = int(64 * datasize.MB)
+
+var errTraceLimit = errors.New("trace exceeds the size limit")
+
+// reserveTraceBytes adds n bytes a trace is about to grow by to its size. When the size would pass maxTraceBytes it
+// adds nothing, stops the tracer with errTraceLimit and returns false.
+func reserveTraceBytes(size *int, n int, stop func(error)) bool {
+	if *size+n > maxTraceBytes {
+		stop(errTraceLimit)
+		return false
+	}
+	*size += n
+	return true
 }

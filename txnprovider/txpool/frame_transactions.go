@@ -763,7 +763,7 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			p.releaseFrame(mt.TxnSlot)
 			mt.TxnSlot.frameValidation = validation
 			p.reserveFrame(mt.TxnSlot)
-			p.queued.Add(mt, "frame revalidated", p.logger)
+			p.addQueued(mt, "frame revalidated")
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
 			// Blob fees change the sender's fee classification even when another account pays.
 			if frame.UsesLegacyNonce() || frame.GetBlobGas() != 0 {

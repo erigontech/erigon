@@ -117,7 +117,7 @@ func newTestSetCodeTxnSlot(nonce uint64, senderID uint64, tip, feeCap uint64, ga
 
 var testDelegation = accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
 
-func newTestPool(t *testing.T, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
+func newTestPool(t testing.TB, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
 	t.Helper()
 
 	chainConfig := chain.AllProtocolChanges

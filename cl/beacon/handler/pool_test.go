@@ -33,13 +33,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -51,8 +54,11 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -696,6 +702,186 @@ func TestPoolBlsToExecutionChainges(t *testing.T) {
 	require.Equal(t, msg[1], out.Data[1])
 }
 
+func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetCapellaRandom()
+	keys := make([]*bls.PrivateKey, 2)
+	pubkeys := make([]common.Bytes48, len(keys))
+	for i := range keys {
+		var err error
+		keys[i], err = bls.GenerateKey()
+		require.NoError(t, err)
+		copy(pubkeys[i][:], bls.CompressPublicKey(keys[i].PublicKey()))
+		hashed := crypto.Sha256(pubkeys[i][:])
+		credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+		copy(credentials[1:], hashed[1:])
+		st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(i, credentials)
+	}
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	sign := func(key *bls.PrivateKey, change *cltypes.BLSToExecutionChange) common.Bytes96 {
+		root, err := fork.ComputeSigningRoot(change, domain)
+		require.NoError(t, err)
+		return common.Bytes96(key.Sign(root[:]).Bytes())
+	}
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkeys[0], To: common.Address{0xab}}
+	pooled := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: sign(keys[0], message)}
+	pooledSSZ, err := pooled.EncodeSSZ(nil)
+	require.NoError(t, err)
+	otherAddress := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkeys[0], To: common.Address{0xcd}}
+	post := func(t *testing.T, handler *ApiHandler, change *cltypes.SignedBLSToExecutionChange) int {
+		body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	for _, tc := range []struct {
+		name          string
+		submission    *cltypes.SignedBLSToExecutionChange
+		wantStatus    int
+		wantPublished [][]byte
+	}{
+		{
+			name:          "valid duplicate",
+			submission:    pooled,
+			wantStatus:    http.StatusOK,
+			wantPublished: [][]byte{pooledSSZ},
+		},
+		{
+			name:       "second valid change for a pooled validator",
+			submission: &cltypes.SignedBLSToExecutionChange{Message: otherAddress, Signature: sign(keys[0], otherAddress)},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "wrong signature for a seen validator",
+			submission: &cltypes.SignedBLSToExecutionChange{Message: message, Signature: sign(keys[1], message)},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "pooled signature on another validator's change",
+			submission: &cltypes.SignedBLSToExecutionChange{
+				Message:   &cltypes.BLSToExecutionChange{ValidatorIndex: 1, From: pubkeys[1], To: message.To},
+				Signature: pooled.Signature,
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+			require.NoError(t, syncedData.OnHeadState(st))
+			verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+			opPool := pool.NewOperationsPool(&cfg)
+			var published [][]byte
+			ctrl := gomock.NewController(t)
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentEpoch().Return(cfg.CapellaForkEpoch).AnyTimes()
+			gossipManager := gossip_mock.NewMockGossip(ctrl)
+			gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameBlsToExecutionChange, gomock.Any()).DoAndReturn(func(_ context.Context, _ string, data []byte) error {
+				published = append(published, data)
+				return nil
+			}).AnyTimes()
+			handler := &ApiHandler{
+				operationsPool:              opPool,
+				blsToExecutionChangeService: services.NewBLSToExecutionChangeService(opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, clock, verifier),
+				gossipManager:               gossipManager,
+			}
+			require.Equal(t, http.StatusOK, post(t, handler, pooled))
+			require.Equal(t, [][]byte{pooledSSZ}, published)
+			published = nil
+
+			require.Equal(t, tc.wantStatus, post(t, handler, tc.submission))
+			require.Equal(t, tc.wantPublished, published)
+			require.Equal(t, []*cltypes.SignedBLSToExecutionChange{pooled}, opPool.BLSToExecutionChangesPool.Raw())
+		})
+	}
+}
+
+func TestPoolBlsToExecutionChangesWithBellatrixHead(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	hashed := crypto.Sha256(pubkey[:])
+	credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+	copy(credentials[1:], hashed[1:])
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(0, credentials)
+
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkey, To: common.Address{0xab}}
+	root, err := fork.ComputeSigningRoot(message, domain)
+	require.NoError(t, err)
+	change := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	encoded, err := change.EncodeSSZ(nil)
+	require.NoError(t, err)
+	invalid := *change
+	invalid.Signature = common.Bytes96{}
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+
+	for _, tc := range []struct {
+		name       string
+		epoch      uint64
+		submission *cltypes.SignedBLSToExecutionChange
+		wantStatus int
+	}{
+		{name: "before Capella", epoch: cfg.CapellaForkEpoch - 1, submission: change, wantStatus: http.StatusBadRequest},
+		{name: "at Capella", epoch: cfg.CapellaForkEpoch, submission: change, wantStatus: http.StatusOK},
+		{name: "invalid signature at Capella", epoch: cfg.CapellaForkEpoch, submission: &invalid, wantStatus: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentEpoch().Return(tc.epoch)
+			gossipManager := gossip_mock.NewMockGossip(ctrl)
+			var wantChanges []*cltypes.SignedBLSToExecutionChange
+			if tc.wantStatus == http.StatusOK {
+				gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameBlsToExecutionChange, encoded).Return(nil)
+				wantChanges = []*cltypes.SignedBLSToExecutionChange{change}
+			}
+			opPool := pool.NewOperationsPool(&cfg)
+			verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+			handler := &ApiHandler{
+				operationsPool:              opPool,
+				blsToExecutionChangeService: services.NewBLSToExecutionChangeService(opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, clock, verifier),
+				gossipManager:               gossipManager,
+			}
+
+			body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{tc.submission})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+			require.Equal(t, tc.wantStatus, recorder.Code)
+			require.ElementsMatch(t, wantChanges, opPool.BLSToExecutionChangesPool.Raw())
+		})
+	}
+}
+
+func TestPoolBlsToExecutionChangesStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	change := &cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}}
+	body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change, change})
+	require.NoError(t, err)
+
+	service := services_mock.NewMockBLSToExecutionChangeService(gomock.NewController(t))
+	service.EXPECT().ProcessMessage(ctx, nil, &services.SignedBLSToExecutionChangeForGossip{
+		SignedBLSToExecutionChange: change,
+		ImmediateVerification:      true,
+	}).DoAndReturn(func(context.Context, *uint64, *services.SignedBLSToExecutionChangeForGossip) error {
+		cancel()
+		return services.ErrInvalidBlsSignature
+	}).Times(1)
+	handler := &ApiHandler{blsToExecutionChangeService: service}
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body))
+	handler.PostEthV1BeaconPoolBlsToExecutionChanges(httptest.NewRecorder(), request)
+}
+
 func TestPoolAggregatesAndProofs(t *testing.T) {
 	msg := []*cltypes.SignedAggregateAndProof{
 		{
@@ -784,7 +970,6 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.Attestation{{
 		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxValidatorsPerCommittee)),
@@ -795,17 +980,18 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, subnetID *uint64, msg *services.AttestationForGossip) error {
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
 			require.NotNil(t, msg.TopicForkDigest)
 			require.Equal(t, messageDigest, *msg.TopicForkDigest)
+			msg.SubnetID = 7
 			return nil
 		},
 	).Times(1)
 	gossipManager.EXPECT().PublishToForkDigest(
 		gomock.Any(),
 		messageDigest,
-		gomock.Any(),
+		clgossip.TopicNameBeaconAttestation(7),
 		gomock.Any(),
 	).Return(nil).Times(1)
 	handler := &ApiHandler{
@@ -847,7 +1033,6 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.SingleAttestation{{
 		Data: &solid.AttestationData{
@@ -857,10 +1042,11 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, subnetID *uint64, msg *services.AttestationForGossip) error {
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
 			require.NotNil(t, msg.TopicForkDigest)
 			require.Equal(t, messageDigest, *msg.TopicForkDigest)
+			msg.SubnetID = 7
 			return nil
 		},
 	).Times(1)
@@ -868,7 +1054,7 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	gossipManager.EXPECT().PublishToForkDigest(
 		gomock.Any(),
 		messageDigest,
-		gomock.Any(),
+		clgossip.TopicNameBeaconAttestation(7),
 		gomock.Any(),
 	).Return(publishErr).Times(1)
 	handler := &ApiHandler{
@@ -1981,16 +2167,20 @@ func TestPoolAttestationsWaitForUnseenBlock(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			attestationService := services_mock.NewMockAttestationService(ctrl)
 			gomock.InOrder(
-				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
 					func(context.Context, *uint64, *services.AttestationForGossip) error {
 						time.AfterFunc(100*time.Millisecond, func() { store.arrived.Store(true) })
 						return blockNotSeen
 					}),
-				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
+						msg.SubnetID = 4
+						return nil
+					}),
 			)
 			handler.attestationService = attestationService
 			mockGossip := gossip_mock.NewMockGossip(ctrl)
-			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), clgossip.TopicNameBeaconAttestation(4), gomock.Any()).Return(nil).Times(1)
 			handler.gossipManager = mockGossip
 
 			recorder := servePoolAttestations(t, handler, tt)
