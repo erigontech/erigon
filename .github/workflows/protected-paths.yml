@@ -36,18 +36,19 @@ jobs:
           # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
           NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
           # One extended regular expression per line, matched case-insensitively.
+          # Directories match their own path too, so a symlink with that name counts.
           PROTECTED: |-
-            ^\.github/
+            ^\.github(/|$)
             (^|/)agents\.md$
             (^|/)claude\.md$
             (^|/)gemini\.md$
-            ^\.claude/
-            ^\.codex/
-            ^\.cursor/
+            ^\.claude(/|$)
+            ^\.codex(/|$)
+            ^\.cursor(/|$)
             ^\.cursorrules$
-            ^\.gemini/
-            ^\.vscode/
-            ^\.devcontainer/
+            ^\.gemini(/|$)
+            ^\.vscode(/|$)
+            ^\.devcontainer(/|$)
             ^\.mcp\.json$
             (^|/)CODEOWNERS$
             ^SECURITY\.md$
@@ -65,13 +66,15 @@ jobs:
 
           # The files API lists at most 3000 files, so a larger PR counts as protected.
           if [ "$CHANGED_FILES" -gt 3000 ]; then
-            hits="(more than 3000 changed files)"
+            echo "(more than 3000 changed files)" > "$RUNNER_TEMP/hits.txt"
           else
             gh api "repos/$REPO/pulls/$PR/files" --paginate \
               --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
-            hits=$(grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" | sort -u | head -n 20 | cut -c 1-200 | tr -d '`' || true)
+            # grep exits with 1 when nothing matches and with 2 on an error.
+            { grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" || [ $? -eq 1 ]; } \
+              | sort -u > "$RUNNER_TEMP/hits.txt"
           fi
-          if [ -z "$hits" ]; then
+          if [ ! -s "$RUNNER_TEMP/hits.txt" ]; then
             echo "No protected paths changed"
             exit 0
           fi
@@ -82,7 +85,8 @@ jobs:
           # and cancel runs that already started. Runs of a fork pull request are
           # not linked to it, so they are matched by head repository and commit.
           gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request" --paginate \
-            --jq '.workflow_runs[] | select(.head_repository.full_name == env.HEAD_REPO) | "\(.id) \(.status) \(.conclusion)"' \
+          | jq -r --arg repo "$HEAD_REPO" \
+              '.workflow_runs[] | select(.head_repository.full_name == $repo) | "\(.id) \(.status) \(.conclusion)"' \
           | while read -r id status conclusion; do
               if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
                 gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
@@ -94,7 +98,8 @@ jobs:
           {
             echo "This pull request changes files that only team members may change:"
             echo
-            while IFS= read -r f; do echo "- \`$f\`"; done <<<"$hits"
+            head -n 20 "$RUNNER_TEMP/hits.txt" | cut -c 1-200 | tr '`' "'" \
+              | while IFS= read -r f; do echo "- \`$f\`"; done
             echo
             echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
             if [ -n "$NOTIFICATION_TEAM" ]; then
