@@ -9,12 +9,15 @@ on:
       - opened
       - reopened
       - synchronize
+      - edited
 
 permissions: {}
 
 jobs:
   close:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event.pull_request.head.repo.full_name != github.repository
+      && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -28,6 +31,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
           NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
@@ -65,12 +69,27 @@ jobs:
           else
             gh api "repos/$REPO/pulls/$PR/files" --paginate \
               --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
-            hits=$(grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" | sort -u | head -n 20 | tr -d '`' || true)
+            hits=$(grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" | sort -u | head -n 20 | cut -c 1-200 | tr -d '`' || true)
           fi
           if [ -z "$hits" ]; then
             echo "No protected paths changed"
             exit 0
           fi
+
+          gh pr close "$PR" --repo "$REPO"
+
+          # Remove runs that wait for approval, so nobody approves them later,
+          # and cancel runs that already started. Runs of a fork pull request are
+          # not linked to it, so they are matched by head repository and commit.
+          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request" --paginate \
+            --jq '.workflow_runs[] | select(.head_repository.full_name == env.HEAD_REPO) | "\(.id) \(.status) \(.conclusion)"' \
+          | while read -r id status conclusion; do
+              if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
+                gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
+              elif [ "$status" != completed ]; then
+                gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
+              fi
+            done
 
           {
             echo "This pull request changes files that only team members may change:"
@@ -83,17 +102,5 @@ jobs:
               echo "cc @${NOTIFICATION_TEAM#@}"
             fi
           } > "$RUNNER_TEMP/comment.md"
-          gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md"
-          gh pr close "$PR" --repo "$REPO"
-
-          # Remove runs that wait for approval, so nobody approves them later,
-          # and cancel runs that already started.
-          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request" --paginate \
-            --jq '.workflow_runs[] | "\(.id) \(.status) \(.conclusion)"' \
-          | while read -r id status conclusion; do
-              if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
-                gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
-              elif [ "$status" != completed ]; then
-                gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
-              fi
-            done
+          gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md" \
+            || echo "::warning::could not comment on pull request $PR"
