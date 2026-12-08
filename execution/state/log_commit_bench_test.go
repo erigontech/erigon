@@ -61,7 +61,7 @@ func BenchmarkTxLogsWorker(b *testing.B) {
 					lp := ts.AllocLog(common.Address{1}, 3, 64)
 					lp.Topics[0] = common.Hash{2}
 				}
-				_ = ts.GetLogs(i%200, common.Hash{3}, 1, common.Hash{4})
+				_ = ts.GetRawLogs(i % 200)
 				ts.Reset()
 			}
 		})

@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -2292,5 +2294,103 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 			be.committedFrontier.Store(90)
 			require.Equal(t, 99, be.dispatchLimit(4))
 		})
+	}
+}
+
+func TestResumedLoglessReceiptUsesLegacyPrefixLogCount(t *testing.T) {
+	assert := assert.New(t)
+	saved := statecfg.Schema
+	statecfg.Schema.ReceiptDomain.FileVersion.DataKV = version.V1_0_standart
+	statecfg.EnableHistoricalRCache()
+	t.Cleanup(func() { statecfg.Schema = saved })
+	db := newResumeTestDB(t)
+
+	config := chain.TestChainBerlinConfig
+	tx0 := signSelfSendTx(t, 0, 0, 1, 21000, config, 0)
+	tx1 := signSelfSendTx(t, 1, 0, 1, 21000, config, 0)
+
+	// Fund the sender at txNum 0 and store tx0's receipt values at txNum 1,
+	// simulating a batch that committed mid-block after tx0.
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		acc := accounts.NewAccount()
+		acc.Balance = *uint256.NewInt(1_000_000_000)
+		if err := putter.DomainPut(kv.AccountsDomain, senderIsCoinbaseKey.rawAddress[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		if err := rawtemporaldb.AppendReceiptMetadata(putter, 0, 21000, 0, 1); err != nil {
+			return err
+		}
+		var writer rawtemporaldb.ReceiptWriter
+		if err := writer.Append(putter, &types.Receipt{Status: 1, CumulativeGasUsed: 21000, Logs: types.Logs{{Address: common.Address{1}}}}, 1); err != nil {
+			return err
+		}
+		return writer.Append(putter, nil, 2)
+	})
+
+	bc := &exec.BlockContext{
+		Header: &types.Header{
+			Number:   *uint256.NewInt(1),
+			GasLimit: 10_000_000,
+		},
+		Config: config,
+		Txs:    []types.Transaction{tx0, tx1},
+	}
+	txTask := &exec.TxTask{
+		BlockContext: bc,
+		TxNum:        2,
+		TxIndex:      1,
+	}
+
+	pe, roTx := newResumeTestExec(t, db, config)
+	require.True(t, rawtemporaldb.ReceiptStoresFirstLogIdx(roTx))
+
+	gasPool := new(protocol.GasPool).AddGas(10_000_000)
+
+	be := newBlockExec(1, common.Hash{}, gasPool, nil, discardConsumers(4), false, nil)
+	txTask.Index = 0
+	// Block-end anchor task (TxIndex == len(Txs)). The finalize step anchors on
+	// the last task, and a block-end task's versionMap index is exempt from the
+	// per-tx seal, so the coinbase-reward flush lands on an unsealed cell.
+	// Production's task generator always appends it (for txIndex := -1; txIndex <=
+	// len(txs)); without it here, finalize reuses the sealed last-tx index.
+	endTask := &exec.TxTask{
+		BlockContext: bc,
+		TxNum:        3,
+		TxIndex:      2,
+		Index:        1,
+	}
+	endVersion := *endTask
+	endVersion.Incarnation = 1
+	be.tasks = []*exec.TxTask{txTask, endTask}
+	be.results = []*execResult{nil, {TxResult: &exec.TxResult{TxTask: &endVersion}}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: &endVersion}}
+	be.execTasks.setInProgress(0)
+	be.execTasks.setComplete(1)
+	be.validateTasks.setComplete(1)
+	be.publishTasks.setComplete(1)
+
+	tVersion := *txTask
+	tVersion.Incarnation = 1
+
+	txResult := &exec.TxResult{
+		TxTask: &tVersion,
+		ExecutionResult: evmtypes.ExecutionResult{
+			ReceiptGasUsed: 10000,
+		},
+	}
+
+	res, err := be.nextResult(context.Background(), pe, txResult, roTx)
+	assert.NoError(err)
+	assert.NotNil(res)
+
+	assert.True(res.isPartial)
+	assert.True(res.receiptsComplete)
+	if assert.Len(res.Receipts, 2) {
+		assert.Equal(uint(0), res.Receipts[0].TransactionIndex)
+		assert.Equal(uint64(21000), res.Receipts[0].CumulativeGasUsed)
+		assert.Equal(uint(1), res.Receipts[1].TransactionIndex)
+		assert.Equal(uint64(31000), res.Receipts[1].CumulativeGasUsed)
+		require.Len(t, res.Receipts[0].Logs, 1)
+		assert.Equal(uint32(1), res.Receipts[1].FirstLogIndexWithinBlock)
 	}
 }

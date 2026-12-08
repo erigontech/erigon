@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
@@ -388,14 +387,20 @@ func TestPublishedReceiptIsNotWritten(t *testing.T) {
 	require.Same(t, finalized, published.receipt)
 	want := published.receipt.Copy()
 
-	header := types.CopyHeader(tasks[0].Header)
+	header := tasks[0].Header
 	header.GasUsed = 21_000
 	header.Bloom = finalized.Bloom
 	header.ReceiptHash = types.DeriveSha(types.Receipts{finalized})
 	var readers errgroup.Group
 	readers.Go(func() error { return rlp.Encode(io.Discard, (*types.ReceiptForStorage)(published.receipt)) })
 	readers.Go(func() error { published.receipt.Copy(); return nil })
-	require.NoError(t, rules.DefaultBlockPostValidation(header, header.GasUsed, 0, true, true, types.Receipts{finalized}, txs, log.New()))
+	endTask := *be.tasks[1]
+	endTask.Incarnation = 1
+	be.execTasks.setInProgress(1)
+	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: &endTask}, rwTx)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NoError(t, res.Err)
 	require.NoError(t, readers.Wait())
 	require.Equal(t, want, published.receipt.Copy())
 }
