@@ -147,7 +147,7 @@ type TxPool struct {
 	pending                 *PendingPool
 	baseFee                 *SubPool
 	queued                  *SubPool
-	sendersToRecheck        map[uint64]uint64
+	sendersToRefreshAt      map[uint64]uint64
 	lastAnnouncedVersion    uint64
 	minedBlobTxnsByBlock    map[uint64][]*metaTxn            // (blockNum => slice): cache of recently mined blobs
 	minedBlobTxnsByHash     map[string]*metaTxn              // (hash => mt): map of recently mined blobs
@@ -264,7 +264,7 @@ func New(
 		pending:                 NewPendingSubPool(PendingSubPool, cfg.PendingSubPoolLimit),
 		baseFee:                 NewSubPool(BaseFeeSubPool, cfg.BaseFeeSubPoolLimit),
 		queued:                  NewSubPool(QueuedSubPool, cfg.QueuedSubPoolLimit),
-		sendersToRecheck:        make(map[uint64]uint64),
+		sendersToRefreshAt:      make(map[uint64]uint64),
 		newPendingTxns:          newTxns,
 		_stateCache:             cache,
 		senders:                 newSendersBatch(tracedSenders),
@@ -2447,7 +2447,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			sendersToRefresh[senderID] = 0
 		}
 	} else {
-		maps.Copy(sendersToRefresh, p.sendersToRecheck)
+		maps.Copy(sendersToRefresh, p.sendersToRefreshAt)
 	}
 
 	for senderID := range sendersWithActivity {
@@ -2465,13 +2465,13 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			return announcements, err
 		}
 	}
-	maps.DeleteFunc(p.sendersToRecheck, func(_ uint64, requiredVersion uint64) bool {
+	maps.DeleteFunc(p.sendersToRefreshAt, func(_ uint64, requiredVersion uint64) bool {
 		return requiredVersion <= stateVersion
 	})
 	if stateVersion < stateChanges.StateVersionId {
 		for senderID := range sendersWithActivity {
 			if p.all.hasTxns(senderID) {
-				p.sendersToRecheck[senderID] = max(p.sendersToRecheck[senderID], stateChanges.StateVersionId)
+				p.sendersToRefreshAt[senderID] = max(p.sendersToRefreshAt[senderID], stateChanges.StateVersionId)
 			}
 		}
 	}
@@ -2630,7 +2630,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
 	p.queued.Add(mt, reason, p.logger)
 	id := mt.TxnSlot.SenderID
-	p.sendersToRecheck[id] = max(p.sendersToRecheck[id], p.lastAnnouncedVersion)
+	p.sendersToRefreshAt[id] = max(p.sendersToRefreshAt[id], p.lastAnnouncedVersion)
 }
 
 // discardLocked removes the entry from the pool indexes and queues its database
@@ -2646,7 +2646,7 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
 	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
-		delete(p.sendersToRecheck, mt.TxnSlot.SenderID)
+		delete(p.sendersToRefreshAt, mt.TxnSlot.SenderID)
 	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
