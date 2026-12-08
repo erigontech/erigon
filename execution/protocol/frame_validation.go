@@ -423,7 +423,10 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	stack := scope.StackData()
 	banned := false
 	switch vm.OpCode(op) {
-	case vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.DIFFICULTY, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.SETCODEFROM, vm.BALANCE, vm.SELFBALANCE:
+	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
+		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
+		vm.BALANCE, vm.SELFBALANCE,
+		vm.INVALID, vm.SELFDESTRUCT, vm.SETCODEFROM:
 		banned = true
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]

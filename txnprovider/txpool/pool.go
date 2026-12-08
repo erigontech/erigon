@@ -3598,8 +3598,8 @@ func (p *TxPool) fromDB(ctx context.Context) error {
 		// wait, release this reader before retrying; simulation opens its own reads.
 		err := p.poolDB.View(ctx, func(tx kv.Tx) error {
 			return p.withLockedState(ctx, nil, func(cacheView kvcache.CacheView) error {
-				err := p.fromDBLocked(tx, cacheView, &frames.parked)
-				frames.generation, frames.blockHash = p.stateGeneration, p.stateBlockHash
+				var err error
+				frames, err = p.fromDBLocked(tx, cacheView)
 				return err
 			})
 		})
@@ -3621,15 +3621,15 @@ func (p *TxPool) fromDB(ctx context.Context) error {
 	return nil
 }
 
-func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*metaTxn) error {
+func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameRevalidationBatch, error) {
 	it, err := tx.Range(kv.RecentLocalTransaction, nil, nil, order.Asc, kv.Unlim)
 	if err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 	for it.HasNext() {
 		_, v, err := it.Next()
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		p.isLocalLRU.Add(string(v), struct{}{})
 	}
@@ -3640,12 +3640,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*
 
 	it, err = tx.Range(kv.PoolTransaction, nil, nil, order.Asc, kv.Unlim)
 	if err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 	for it.HasNext() {
 		key, v, err := it.Next()
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		addr, txnRlp := *(*[20]byte)(v[:20]), bytes.Clone(v[20:])
 		txn := &TxnSlot{}
@@ -3670,7 +3670,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
-	*parked = p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
+	parked := p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}
@@ -3681,7 +3681,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*
 
 		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, &view, false)
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		if reason == txpoolcfg.Success && txn.TxType() == BlobTxnType {
 			reason = p.validateBlobSidecar(txn, cells)
@@ -3696,7 +3696,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*
 	}
 
 	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 
 	// Restore persisted dormancy state. On the first run after this feature was introduced
@@ -3722,7 +3722,11 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView, parked *[]*
 		return true
 	})
 
-	return nil
+	return frameRevalidationBatch{
+		generation: p.stateGeneration,
+		blockHash:  p.stateBlockHash,
+		parked:     parked,
+	}, nil
 }
 
 // nolint

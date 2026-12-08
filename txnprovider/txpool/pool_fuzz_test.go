@@ -566,8 +566,8 @@ func FuzzOnNewBlocks(f *testing.F) {
 
 		p2.senders = pool.senders // senders are not persisted
 		err = p2.withLockedState(ctx, nil, func(cacheView kvcache.CacheView) error {
-			var parked []*metaTxn
-			return p2.fromDBLocked(tx, cacheView, &parked)
+			_, restoreErr := p2.fromDBLocked(tx, cacheView)
+			return restoreErr
 		})
 		require.NoError(err)
 		for _, txn := range p2.byHash {

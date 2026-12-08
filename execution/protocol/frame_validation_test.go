@@ -99,7 +99,7 @@ func TestFrameValidationKeyedNonceDependency(t *testing.T) {
 	require.True(t, sequence.IsZero(), "validation must not consume the key")
 }
 
-func TestFrameValidationRejectsRecentRootPrefix(t *testing.T) {
+func TestRecentRootPrefixBlockExecutionAndPoolAdmission(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	verifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
 	state := evm.TransactionState()
@@ -107,8 +107,9 @@ func TestFrameValidationRejectsRecentRootPrefix(t *testing.T) {
 	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
 	require.NoError(t, state.SetCode(accounts.InternAddress(verifier), readSlot, tracing.CodeChangeUnspecified))
 	require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	oneRootReference := make([]byte, 72)
 	tx.Frames = []types.Frame{
-		{Mode: types.FrameVerify, Target: &verifier, Data: make([]byte, 72), Limits: mdgas.MdGas{Execution: 20_000}},
+		{Mode: types.FrameVerify, Target: &verifier, Data: oneRootReference, Limits: mdgas.MdGas{Execution: 20_000}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 	}
 	result, err := applyFrameTest(t, evm, tx)

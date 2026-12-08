@@ -2374,11 +2374,12 @@ func TestFramePoolReloadDeletesRecentRootTransaction(t *testing.T) {
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.err = status.Error(codes.Unavailable, "validation backend unavailable")
 	recentRootVerifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+	oneRootReference := make([]byte, 72)
 	tx := &types.FrameTransaction{
 		ChainID:       pool.chainID,
 		SenderAddress: sender,
 		Frames: []types.Frame{
-			{Mode: types.FrameVerify, Target: &recentRootVerifier, Data: make([]byte, 72), Limits: mdgas.MdGas{Execution: 20_000}},
+			{Mode: types.FrameVerify, Target: &recentRootVerifier, Data: oneRootReference, Limits: mdgas.MdGas{Execution: 20_000}},
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
 		},
 		Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
