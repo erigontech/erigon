@@ -497,10 +497,10 @@ func TestBlobHistoryDownloaderFinalDurabilityCheckUsesFreshContextPerCandidate(t
 	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
 	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, root common.Hash) (uint32, error) {
+			reads[root]++
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			reads[root]++
 			if root == completeRoot && reads[root] >= 3 {
 				return 1, nil
 			}
