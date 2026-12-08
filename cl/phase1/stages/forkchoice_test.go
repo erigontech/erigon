@@ -1291,6 +1291,9 @@ func TestPayloadAttributesReadTheStateAtTheProposalSlot(t *testing.T) {
 	for i := range int(config.EpochsPerHistoricalVector) {
 		require.NoError(t, headState.SetRandaoMixAt(i, common.Hash{0xd4, byte(i), byte(i >> 8)}))
 	}
+	// A pending partial withdrawal becomes withdrawable at epoch 4, the epoch of the proposal slot.
+	pendingPartial := solid.PendingPartialWithdrawal{ValidatorIndex: 5, Amount: 250_000_000, WithdrawableEpoch: 4}
+	headState.AppendPendingPartialWithdrawal(&pendingPartial)
 	// The head is at the last slot of epoch 3, so the proposal slot starts epoch 4.
 	headSlot := 4*config.SlotsPerEpoch - 1
 	require.NoError(t, headState.SetSlot(headSlot))
@@ -1302,8 +1305,13 @@ func TestPayloadAttributesReadTheStateAtTheProposalSlot(t *testing.T) {
 	require.NoError(t, err)
 	stale, err := state.GetExpectedWithdrawals(headState, 4)
 	require.NoError(t, err)
+	// Only the state at epoch 4 takes the pending partial withdrawal.
+	require.Equal(t, uint64(1), want.ProcessedPartialWithdrawalsCount)
+	require.Zero(t, stale.ProcessedPartialWithdrawalsCount)
+	require.Equal(t, pendingPartial.ValidatorIndex, want.Withdrawals[0].Validator)
+	require.Equal(t, pendingPartial.Amount, want.Withdrawals[0].Amount)
 	// Epoch processing changes the balances, so the head state alone gives other amounts.
-	require.NotEqual(t, want.Withdrawals[0].Amount, stale.Withdrawals[0].Amount)
+	require.NotEqual(t, want.Withdrawals[1].Amount, stale.Withdrawals[0].Amount)
 
 	emitter := beaconevents.NewEventEmitter()
 	events := make(chan *beaconevents.EventStream, 1)
