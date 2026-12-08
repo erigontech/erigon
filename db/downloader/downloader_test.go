@@ -1357,8 +1357,10 @@ func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
 	d, _, name, path := newLocalSnapshotTest(t)
 	markInitialDownloadComplete(t, d)
 
+	defaultPieceSize := downloadercfg.PieceSize
+	downloadercfg.PieceSize = 16 << 20
+	t.Cleanup(func() { downloadercfg.PieceSize = defaultPieceSize })
 	const publishedPieceLength = 2 << 20
-	require.NotEqual(int64(publishedPieceLength), downloadercfg.PieceSize)
 	published, err := newMetaInfoFromFile(path, name, publishedPieceLength)
 	require.NoError(err)
 	var body bytes.Buffer
@@ -1380,6 +1382,38 @@ func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
 	d.lock.RUnlock()
 	require.True(registered)
 	require.Equal(published.HashInfoBytes(), tor.InfoHash())
+}
+
+// A webseed that stalls after the headers must not block seeding of a kept snapshot.
+func TestKeptLocalSnapshotSeedsWhenWebseedStalls(t *testing.T) {
+	require := require.New(t)
+	d, _, name, _ := newLocalSnapshotTest(t)
+	markInitialDownloadComplete(t, d)
+
+	defaultTimeout := webseedMetainfoTimeout
+	webseedMetainfoTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { webseedMetainfoTimeout = defaultTimeout })
+	stall := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(stall)
+	d.cfg.WebSeedUrls = []string{srv.URL + "/"}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(d.testStartSingleDownloadAndWait(ctx, snaptype.Hex2InfoHash("aa"), name))
+
+	d.lock.RLock()
+	_, registered := d.torrentsByName[name]
+	d.lock.RUnlock()
+	require.True(registered)
 }
 
 // A bencode dict without an "info" key parses cleanly, so only SetInfoBytes rejects it --

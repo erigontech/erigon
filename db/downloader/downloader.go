@@ -1302,13 +1302,19 @@ func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, preverif
 
 // A kept copy of a preverified file reproduces the preverified infohash only if its metainfo is
 // built with the piece length the file was published with, which the webseeds' metainfo gives.
+// Bounds each lookup: the metainfo client has no overall timeout, and a stalled body would hold up
+// seeding of the kept snapshot.
+var webseedMetainfoTimeout = time.Minute
+
 func (d *Downloader) keptSnapshotPieceLength(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash) (int64, error) {
 	exists, err := d.torrentFS.Exists(name)
 	if err != nil || exists {
 		return downloadercfg.PieceSize, err
 	}
 	for base := range d.webSeedUrlStrs() {
-		mi, err := GetMetainfoFromWebseed(ctx, base, name, d.metainfoHttpClient, io.Discard)
+		fetchCtx, cancel := context.WithTimeout(ctx, webseedMetainfoTimeout)
+		mi, err := GetMetainfoFromWebseed(fetchCtx, base, name, d.metainfoHttpClient, io.Discard)
+		cancel()
 		if err != nil || mi.HashInfoBytes() != preverifiedInfoHash {
 			d.log(log.LvlDebug, "no published metainfo on webseed", "err", err, "name", name, "webseed", base)
 			continue
