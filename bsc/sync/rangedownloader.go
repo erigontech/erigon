@@ -50,7 +50,7 @@ type insertFunc func(ctx context.Context, blocks []*types.Block) error
 
 // commitFunc makes head canonical and executes up to it. It returns a
 // *badBlockError when execution rejects a block.
-type commitFunc func(ctx context.Context, head *types.Block) error
+type commitFunc func(ctx context.Context, head *types.Header) error
 
 // badBlockError reports that execution rejected an inserted block; lastValid is
 // the canonical head that execution kept.
@@ -142,9 +142,18 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 		// rewinds to the start of the failed range for retry.
 		var assembled []*types.Block
 		advanceTo := f // past the whole batch, unless a gap rewinds it
+		commitNow := false
 		for i, r := range batch {
 			blocks := blockBatches[i]
 			if len(blocks) == 0 {
+				advanceTo = r.from
+				break
+			}
+			// Either peer can be at fault when a range does not link to uncommitted
+			// blocks, so execute those first and retry the range against the result.
+			if len(uncommitted) > 0 && blocks[0].ParentHash() != prev.Hash() {
+				logger.Debug("[bsc] range does not link to uncommitted blocks, committing them first", "from", r.from, "to", r.to, "peer", peers[i])
+				commitNow = true
 				advanceTo = r.from
 				break
 			}
@@ -160,16 +169,21 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 		}
 		nextFrom = advanceTo
 
-		if len(assembled) == 0 {
+		if len(assembled) > 0 {
+			if err := insert(ctx, assembled); err != nil {
+				return err
+			}
+			done += uint64(len(assembled))
+			logger.Info("[bsc] downloaded blocks",
+				"to", assembled[len(assembled)-1].NumberU64(),
+				"workers", len(batch), "peers", len(peers),
+				"blk/s", uint64(float64(done)/time.Since(fetchStart).Seconds()))
+		}
+		if len(uncommitted) == 0 {
 			continue
 		}
-
-		if err := insert(ctx, assembled); err != nil {
-			return err
-		}
-		last := assembled[len(assembled)-1]
-		if last.NumberU64()-lastFcu >= fcuInterval || last.NumberU64() >= to {
-			err := commit(ctx, last)
+		if head := prev.Number.Uint64(); commitNow || head-lastFcu >= fcuInterval || head >= to {
+			err := commit(ctx, prev)
 			if bad, ok := errors.AsType[*badBlockError](err); ok {
 				lastFcu = bad.lastValid.Number.Uint64()
 				badNum := lastFcu + 1
@@ -187,15 +201,9 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 			if err != nil {
 				return err
 			}
-			lastFcu = last.NumberU64()
+			lastFcu = head
 			uncommitted = nil
 		}
-
-		done += uint64(len(assembled))
-		logger.Info("[bsc] downloaded blocks",
-			"to", assembled[len(assembled)-1].NumberU64(),
-			"workers", len(batch), "peers", len(peers),
-			"blk/s", uint64(float64(done)/time.Since(fetchStart).Seconds()))
 	}
 	return nil
 }

@@ -91,7 +91,7 @@ func runParallel(ctx context.Context, logger log.Logger, cfg Config) error {
 		logger.Info("[bsc] reached target", "block", head)
 		return nil
 	}
-	commit := func(ctx context.Context, head *types.Block) error { return commitHead(ctx, logger, cfg.ChainRW, head) }
+	commit := func(ctx context.Context, head *types.Header) error { return commitHead(ctx, logger, cfg.ChainRW, head) }
 	if err := downloadRanges(ctx, logger, cfg.Svc, head+1, cfg.TargetBlock, parent, cfg.FcuInterval, cfg.ChainRW.InsertBlocks, commit); err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ type forkChoiceUpdater interface {
 
 // commitHead advances the canonical head via the exec module, retrying while the
 // module is busy (e.g. startup snapshot catch-up holding the semaphore).
-func commitHead(ctx context.Context, logger log.Logger, chain forkChoiceUpdater, head *types.Block) error {
+func commitHead(ctx context.Context, logger log.Logger, chain forkChoiceUpdater, head *types.Header) error {
 	for {
 		status, valErr, latestValid, err := chain.UpdateForkChoice(ctx, head.Hash(), common.Hash{}, common.Hash{})
 		if err != nil {
@@ -130,7 +130,7 @@ func commitHead(ctx context.Context, logger log.Logger, chain forkChoiceUpdater,
 			if valErr != nil {
 				msg = *valErr
 			}
-			logger.Error("[bsc] forkchoice rejected head", "block", head.NumberU64(), "hash", head.Hash(), "status", status, "err", msg)
+			logger.Error("[bsc] forkchoice rejected head", "block", head.Number.Uint64(), "hash", head.Hash(), "status", status, "err", msg)
 			return errors.New("forkchoice rejected head: " + status.String())
 		}
 	}

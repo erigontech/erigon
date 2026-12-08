@@ -19,8 +19,8 @@ package bscsync
 import (
 	"context"
 	"slices"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -47,15 +47,12 @@ func makeChain(base []*types.Block, n int, extra string) []*types.Block {
 }
 
 type fakeRangeService struct {
-	mu        sync.Mutex
 	peers     []*p2p.PeerId
 	chains    map[p2p.PeerId][]*types.Block
 	penalized []*p2p.PeerId
 }
 
 func (s *fakeRangeService) ListPeersMayHaveBlockNum(uint64) []*p2p.PeerId {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var out []*p2p.PeerId
 	for _, p := range s.peers {
 		if !slices.Contains(s.penalized, p) {
@@ -85,8 +82,6 @@ func (s *fakeRangeService) FetchBodies(_ context.Context, headers []*types.Heade
 }
 
 func (s *fakeRangeService) Penalize(_ context.Context, peerId *p2p.PeerId) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.penalized = append(s.penalized, peerId)
 	return nil
 }
@@ -104,7 +99,7 @@ func (e *fakeExecutor) insert(_ context.Context, blocks []*types.Block) error {
 	return nil
 }
 
-func (e *fakeExecutor) commit(context.Context, *types.Block) error {
+func (e *fakeExecutor) commit(context.Context, *types.Header) error {
 	pending := e.pending
 	e.pending = nil
 	for _, b := range pending {
@@ -116,40 +111,38 @@ func (e *fakeExecutor) commit(context.Context, *types.Block) error {
 	return nil
 }
 
-func TestDownloadRanges_BadBlockPenalizesPeerAndRefetches(t *testing.T) {
+func TestDownloadRanges_PenalizesOnlyPeerAtFault(t *testing.T) {
 	t.Parallel()
-	good := makeChain(nil, 10, "")
-	bad := makeChain(good[:5], 10, "fork")
-	badPeer, goodPeer := p2p.PeerIdFromUint64(1), p2p.PeerIdFromUint64(2)
-	svc := &fakeRangeService{
-		peers:  []*p2p.PeerId{badPeer, goodPeer},
-		chains: map[p2p.PeerId][]*types.Block{*badPeer: bad, *goodPeer: good},
+	n := 2 * rangeSize
+	good := makeChain(nil, n, "")
+	tests := []struct {
+		name        string
+		badChain    []*types.Block
+		fcuInterval uint64
+	}{
+		{"bad block", makeChain(good[:5], n, "fork"), 1},
+		{"unlinked range", makeChain(nil, n, "other genesis"), 1},
+		{"fork range before honest range", makeChain(good[:1], n, "fork"), uint64(n)},
 	}
-	exec := &fakeExecutor{valid: good, head: good[0].Header()}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			badPeer, goodPeer := p2p.PeerIdFromUint64(1), p2p.PeerIdFromUint64(2)
+			svc := &fakeRangeService{
+				peers:  []*p2p.PeerId{badPeer, goodPeer},
+				chains: map[p2p.PeerId][]*types.Block{*badPeer: tt.badChain, *goodPeer: good},
+			}
+			exec := &fakeExecutor{valid: good, head: good[0].Header()}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
 
-	err := downloadRanges(t.Context(), log.New(), svc, 1, 10, good[0].Header(), 1, exec.insert, exec.commit)
+			err := downloadRanges(ctx, log.New(), svc, 1, uint64(n), good[0].Header(), tt.fcuInterval, exec.insert, exec.commit)
 
-	require.NoError(t, err)
-	require.Equal(t, []*p2p.PeerId{badPeer}, svc.penalized)
-	require.Equal(t, good[10].Hash(), exec.head.Hash())
-}
-
-func TestDownloadRanges_UnlinkedRangePenalizesPeer(t *testing.T) {
-	t.Parallel()
-	good := makeChain(nil, 10, "")
-	unlinked := makeChain(nil, 10, "other genesis")
-	badPeer, goodPeer := p2p.PeerIdFromUint64(1), p2p.PeerIdFromUint64(2)
-	svc := &fakeRangeService{
-		peers:  []*p2p.PeerId{badPeer, goodPeer},
-		chains: map[p2p.PeerId][]*types.Block{*badPeer: unlinked, *goodPeer: good},
+			require.NoError(t, err)
+			require.Equal(t, []*p2p.PeerId{badPeer}, svc.penalized)
+			require.Equal(t, good[n].Hash(), exec.head.Hash())
+		})
 	}
-	exec := &fakeExecutor{valid: good, head: good[0].Header()}
-
-	err := downloadRanges(t.Context(), log.New(), svc, 1, 10, good[0].Header(), 1, exec.insert, exec.commit)
-
-	require.NoError(t, err)
-	require.Equal(t, []*p2p.PeerId{badPeer}, svc.penalized)
-	require.Equal(t, good[10].Hash(), exec.head.Hash())
 }
 
 type fakeForkChoice struct {
@@ -174,7 +167,7 @@ func TestCommitHead_BadBlockReportsLastValidHeader(t *testing.T) {
 	lastValid := chain[1].Header()
 	fc := &fakeForkChoice{status: execmodule.ExecutionStatusBadBlock, lastValid: lastValid}
 
-	err := commitHead(t.Context(), log.New(), fc, chain[3])
+	err := commitHead(t.Context(), log.New(), fc, chain[3].Header())
 
 	var bad *badBlockError
 	require.ErrorAs(t, err, &bad)
