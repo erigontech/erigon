@@ -173,9 +173,19 @@ path instead of in an offline command - a producer writes
 `<name>.unverified`, the checks run, and the rename to the final name is the
 confirmation. `publish` in the model is that rename.
 
-Whatever suffix is used must also be invisible to the scanners that build the
-visible-file set, so a part is never a candidate member; the downloader's
-`.part` already has that property and `.unverified` has to be given it.
+**The invariant: a visible file is a verified file.** The suffix has to be
+invisible to the scanners that build the visible-file set, so a part is never a
+candidate member - the downloader's `.part` already has that property and
+`.unverified` must be given it.
+
+Stating it that way is worth more than the safety it buys. `recalcVisibleFiles`
+is dense - aligned minimax, dependency presence, `stoppedBy` labels, holes -
+and a reader currently has to work out for themselves whether a half-written
+file could enter the set. Once visibility presupposes verification, the first
+rule is trivial and everything after it operates only over verified
+candidates, so none of that complexity is load-bearing for safety any more.
+It decides *which* verified files are visible, not whether an unfinished one
+might be.
 
 This is a mechanism, not a new requirement - R4 to R6 already say it. It is
 listed here because the gap analysis's answer to ownership was "wire the
