@@ -374,3 +374,20 @@ func TestIsPostMerge(t *testing.T) {
 	assert.False(t, shanghai.IsPostMerge(0, 999))
 	assert.True(t, shanghai.IsPostMerge(0, 1000))
 }
+
+func TestCheckCompatibleParliaForkBlocks(t *testing.T) {
+	forks := []string{"RamanujanBlock", "NielsBlock", "MirrorSyncBlock", "BrunoBlock", "EulerBlock", "GibbsBlock", "NanoBlock",
+		"MoranBlock", "PlanckBlock", "LubanBlock", "PlatoBlock", "HertzBlock", "HertzfixBlock"}
+	withFork := func(name string, block uint64) *Config {
+		cfg := &Config{}
+		reflect.ValueOf(cfg).Elem().FieldByName(name).Set(reflect.ValueOf(&block))
+		return cfg
+	}
+	for _, name := range forks {
+		t.Run(name, func(t *testing.T) {
+			err := withFork(name, 1_010_000).CheckCompatible(withFork(name, 1_009_999), 1_010_005, 0)
+			require.NotNil(t, err)
+			require.Equal(t, uint64(1_009_998), err.RewindTo)
+		})
+	}
+}

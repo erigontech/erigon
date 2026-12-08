@@ -824,8 +824,37 @@ func (c *Config) checkCompatibleBlocks(newcfg *Config, head uint64) *ConfigCompa
 	if incompatible(c.MergeNetsplitBlock, newcfg.MergeNetsplitBlock, head) {
 		return newCompatError("Merge netsplit block", c.MergeNetsplitBlock, newcfg.MergeNetsplitBlock)
 	}
+	newParlia := newcfg.parliaForkBlocks()
+	for i, f := range c.parliaForkBlocks() {
+		if incompatible(f.block, newParlia[i].block, head) {
+			return newCompatError(f.what, f.block, newParlia[i].block)
+		}
+	}
 
 	return nil
+}
+
+type forkBlock struct {
+	what  string
+	block *uint64
+}
+
+func (c *Config) parliaForkBlocks() []forkBlock {
+	return []forkBlock{
+		{"Ramanujan fork block", c.RamanujanBlock},
+		{"Niels fork block", c.NielsBlock},
+		{"MirrorSync fork block", c.MirrorSyncBlock},
+		{"Bruno fork block", c.BrunoBlock},
+		{"Euler fork block", c.EulerBlock},
+		{"Gibbs fork block", c.GibbsBlock},
+		{"Nano fork block", c.NanoBlock},
+		{"Moran fork block", c.MoranBlock},
+		{"Planck fork block", c.PlanckBlock},
+		{"Luban fork block", c.LubanBlock},
+		{"Plato fork block", c.PlatoBlock},
+		{"Hertz fork block", c.HertzBlock},
+		{"Hertzfix fork block", c.HertzfixBlock},
+	}
 }
 
 // checkCompatibleTimestamps compares the post-merge forks, which are scheduled by
