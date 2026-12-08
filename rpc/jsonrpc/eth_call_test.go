@@ -1669,8 +1669,8 @@ func TestGetProofStorageKeyEncoding(t *testing.T) {
 	}
 }
 
-// Odd-length keys are read as if left-padded with a zero digit; every other input decodes,
-// or fails, exactly as it does for []hexutil.Bytes.
+// Odd-length keys are read as if left-padded with a zero digit, and a key of more than 32 bytes
+// is rejected; every other input decodes, or fails, exactly as it does for []hexutil.Bytes.
 func TestStorageKeysUnmarshalJSON(t *testing.T) {
 	t.Parallel()
 
@@ -1695,6 +1695,15 @@ func TestStorageKeysUnmarshalJSON(t *testing.T) {
 			var got StorageKeys
 			require.NoError(t, json.Unmarshal([]byte(tt.input), &got))
 			require.Equal(t, tt.want, got)
+		})
+	}
+
+	// Not first: a check of the first key alone would accept these lists.
+	for _, input := range []string{`["0x04","0x` + strings.Repeat("0", 64) + `1"]`, `["0x04","0x` + strings.Repeat("00", 33) + `"]`} {
+		t.Run("error too long "+input, func(t *testing.T) {
+			t.Parallel()
+			var got StorageKeys
+			require.EqualError(t, json.Unmarshal([]byte(input), &got), "storage key too long (max 32 bytes, got 33)")
 		})
 	}
 
@@ -1833,15 +1842,6 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 
 	t.Run("too many keys", func(t *testing.T) {
 		proof, err := api.GetProof(ctx, contractAddr, make([]hexutil.Bytes, maxGetProofKeys+1), head)
-		require.Nil(t, proof)
-		var customErr *rpc.CustomError
-		require.ErrorAs(t, err, &customErr)
-		require.Equal(t, rpc.ErrCodeInvalidParams, customErr.ErrorCode())
-	})
-
-	t.Run("key longer than 32 bytes is rejected", func(t *testing.T) {
-		// Not first: a guard that only checked storageKeys[0] would pass this request.
-		proof, err := api.GetProof(ctx, contractAddr, []hexutil.Bytes{key(4), make(hexutil.Bytes, 33)}, head)
 		require.Nil(t, proof)
 		var customErr *rpc.CustomError
 		require.ErrorAs(t, err, &customErr)

@@ -25,7 +25,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -170,11 +169,6 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		totalSlots += len(keys)
 		if totalSlots > maxGetStorageSlots {
 			return nil, clientLimitExceededError(fmt.Sprintf("too many slots (max %d)", maxGetStorageSlots))
-		}
-		for _, key := range keys {
-			if len(key) > length.Hash {
-				return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("storage key too long (max %d bytes, got %d)", length.Hash, len(key))}
-			}
 		}
 	}
 	if totalSlots == 0 {
