@@ -385,8 +385,7 @@ func TestFrameValidationAtBogotaActivation(t *testing.T) {
 	result, err := server.FrameValidation(t.Context(), &remoteproto.FrameValidationRequest{Transaction: encoded.Bytes()})
 	require.NoError(t, err)
 	require.True(t, result.Valid, "admission must use active fork rules before the first post-fork block")
-	require.Len(t, result.ProxyDependencies, 1)
-	require.Equal(t, gointerfaces.ConvertAddressToH160(proxy), result.ProxyDependencies[0])
+	require.Contains(t, result.Dependencies, gointerfaces.ConvertAddressToH160(proxy))
 }
 
 func TestFrameValidationExpectedHead(t *testing.T) {

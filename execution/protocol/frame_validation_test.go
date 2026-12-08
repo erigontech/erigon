@@ -145,18 +145,17 @@ func TestFrameValidationSetCodeFrom(t *testing.T) {
 		name       string
 		helperCode []byte
 		wantErr    bool
-		proxy      bool
 	}{
-		{"mutable helper", []byte{byte(vm.STOP), byte(vm.SETCODEFROM)}, true, false},
-		{"push immediate", []byte{byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
-		{"dupn immediate", []byte{byte(vm.DUPN), byte(vm.SETCODEFROM)}, false, false},
-		{"swapn immediate", []byte{byte(vm.SWAPN), byte(vm.SETCODEFROM)}, false, false},
-		{"exchange immediate", []byte{byte(vm.EXCHANGE), byte(vm.DELEGATECALL)}, false, false},
-		{"push data after dupn", []byte{byte(vm.DUPN), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
-		{"push data after swapn", []byte{byte(vm.SWAPN), byte(vm.PUSH1), byte(vm.CALLCODE)}, false, false},
-		{"push data after exchange", []byte{byte(vm.EXCHANGE), byte(vm.PUSH1), byte(vm.DELEGATECALL)}, false, false},
-		{"proxy helper", []byte{byte(vm.STOP), byte(vm.DELEGATECALL)}, false, true},
-		{"mutable proxy helper", []byte{byte(vm.DELEGATECALL), byte(vm.SETCODEFROM)}, true, false},
+		{"mutable helper", []byte{byte(vm.STOP), byte(vm.SETCODEFROM)}, true},
+		{"push immediate", []byte{byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false},
+		{"dupn immediate", []byte{byte(vm.DUPN), byte(vm.SETCODEFROM)}, false},
+		{"swapn immediate", []byte{byte(vm.SWAPN), byte(vm.SETCODEFROM)}, false},
+		{"exchange immediate", []byte{byte(vm.EXCHANGE), byte(vm.SETCODEFROM)}, false},
+		{"push data after dupn", []byte{byte(vm.DUPN), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false},
+		{"push data after swapn", []byte{byte(vm.SWAPN), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false},
+		{"push data after exchange", []byte{byte(vm.EXCHANGE), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false},
+		{"proxy helper", []byte{byte(vm.STOP), byte(vm.DELEGATECALL)}, false},
+		{"mutable proxy helper", []byte{byte(vm.DELEGATECALL), byte(vm.SETCODEFROM)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
@@ -172,24 +171,42 @@ func TestFrameValidationSetCodeFrom(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Contains(t, result.Dependencies, helper)
-				if tc.proxy {
-					require.Equal(t, []common.Address{helper}, result.ProxyDependencies)
-				} else {
-					require.Empty(t, result.ProxyDependencies)
-				}
 			}
 		})
 	}
 }
 
-func TestFrameValidationSenderCodeIsNotProxyDependency(t *testing.T) {
-	evm, tx := frameTestEnv(t)
-	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
-	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
-	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
-	result, err := ValidateFrameTransaction(evm, tx)
-	require.NoError(t, err)
-	require.Empty(t, result.ProxyDependencies)
+func TestFrameValidationChecksCodeReachedByDelegateCall(t *testing.T) {
+	helper := common.HexToAddress("0x2000")
+	library := common.HexToAddress("0x3000")
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		wantErr bool
+	}{
+		{"fixed library", []byte{byte(vm.STOP)}, false},
+		{"mutable library", []byte{byte(vm.STOP), byte(vm.SETCODEFROM)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			senderCode := program.New().Call(nil, helper, 0, 0, 0, 0, 0).Op(vm.POP).
+				Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+			helperCode := program.New().DelegateCall(nil, library, 0, 0, 0, 0).Op(vm.POP, vm.STOP)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), senderCode.Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(helper), helperCode.Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(library), tc.code, tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 60_000}}}
+			result, err := ValidateFrameTransaction(evm, tx)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "mutable validation target")
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, result.Dependencies, helper)
+			require.Contains(t, result.Dependencies, library)
+		})
+	}
 }
 
 func TestFrameValidationEcrecoverDependency(t *testing.T) {
@@ -476,7 +493,7 @@ func TestFrameValidationRejectsSetCodeFromAttempt(t *testing.T) {
 	require.ErrorContains(t, err, "opcode SETCODEFROM is not allowed in frame validation")
 }
 
-func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
+func TestFrameValidationTracksSenderDelegationTarget(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
 	delegate := common.HexToAddress("0x2000")
@@ -487,5 +504,5 @@ func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
-	require.Equal(t, []common.Address{delegate}, result.ProxyDependencies)
+	require.Contains(t, result.Dependencies, delegate)
 }
