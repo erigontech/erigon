@@ -126,6 +126,51 @@ familiar discipline.
   in the cold tier globally, against what this node currently holds. Keeping
   them apart is why a node's offer cannot decide what is canonical.
 
+## Availability is a different axis from canonicity
+
+Once the coldest tier is something you read from, "is this available?" becomes a
+real question, and it is not the question the quorum answers. Three questions
+get conflated, and the tiers separate them:
+
+| Question | Answered by | Scope |
+| --- | --- | --- |
+| Does this exist? | the catalogue, by quorum | the whole chain |
+| Do I hold it? | residency, this node's own disk | one node |
+| Can anyone serve it? | **availability**, derived from the offers | the population |
+
+Canonicity and availability are **independent**. A binding that cleared the
+floor and is served by nobody is canonical and unavailable. A binding served by
+every node that never cleared the floor is available and not canonical. Neither
+combination is a contradiction, and a spec that uses one word for both will
+describe a reachable state as impossible.
+
+Three consequences for the state work being built on these concepts.
+
+**Availability is derived, never asserted.** It is a function of the offers, so
+no node can declare a coordinate available — it can only declare that *it*
+serves it. That is the same discipline as the offer not conferring quorum, one
+step out.
+
+**It needs a floor, and the floor has the roster's problem.** "Available" is not
+"at least one server" for an archive that intends to survive; it is some
+replication count. Counting *reachable* servers makes availability a function of
+your vantage point, exactly as counting *observed* issuers made the quorum
+denominator a function of who you had met. The lesson transfers: the population
+you measure against is agreed or configured, and reachability is evidence about
+it rather than the definition of it.
+
+**Sampling is blocked by the same missing commitment as the remote read.**
+Availability sampling — asking several nodes for pieces and inferring that a
+whole file is retrievable — proves something only if a piece can be tied to the
+file it claims to come from. A whole file has an infohash; a range of one has
+nothing. So partial availability has the same gap as a canonical sub-file read,
+and closing it once closes both.
+
+A pruning mode makes this concrete: a node keeping only recent state offers only
+a window, so the availability of old state is a property of **who keeps the
+tail**, not of the protocol. The protocol can state the floor; only the
+population can meet it.
+
 ## The warning the tier reading carries
 
 A storage hierarchy is usually **transparent**: a reader asks for a value and
