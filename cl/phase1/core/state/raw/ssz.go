@@ -192,6 +192,7 @@ func (b *BeaconState) getSchema() []any {
 // prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
 func (b *BeaconState) prepareDecode(length, version int) error {
 	b.version = clparams.StateVersion(version)
+	b.invalidateTargetBalances()
 	if length < int(b.baseOffsetSSZ()) {
 		return fmt.Errorf("[BeaconState] err: %w", ssz.ErrLowBufferSize)
 	}
