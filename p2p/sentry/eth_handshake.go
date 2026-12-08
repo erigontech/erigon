@@ -46,8 +46,8 @@ func readAndValidatePeerStatus[T StatusPacket](
 	if msg.Code != eth.StatusMsg {
 		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("first msg has code %x (!= %x)", msg.Code, eth.StatusMsg), "readAndValidatePeerStatus wrong code")
 	}
-	if msg.Size > eth.ProtocolMaxMsgSize {
-		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize), "readAndValidatePeerStatus too large")
+	if len(msg.Data) > eth.ProtocolMaxMsgSize {
+		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize), "readAndValidatePeerStatus too large")
 	}
 
 	var reply T

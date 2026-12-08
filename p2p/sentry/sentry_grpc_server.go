@@ -449,11 +449,11 @@ func runPeer(
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
 
-	// prev is the previous iteration's message; its pooled payload buffer is
-	// released at the top of the next iteration, once we are certainly done with
-	// it (its bytes were already cloned into whatever was forwarded). This covers
-	// every continue/fall-through path with a single release point.
+	// prev is the previous iteration's message. Its bytes are cloned into
+	// whatever was forwarded, so it is released once the next iteration starts
+	// or the loop returns.
 	var prev p2p.Msg
+	defer func() { prev.Release() }()
 	for {
 		prev.Release()
 		if !peerPrinted {
@@ -475,8 +475,8 @@ func runPeer(
 		}
 		prev = msg
 
-		if msg.Size > eth.ProtocolMaxMsgSize {
-			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize))
+		if len(msg.Data) > eth.ProtocolMaxMsgSize {
+			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize))
 		}
 
 		if protocol >= direct.ETH69 && (msg.Code == eth.NewBlockHashesMsg || msg.Code == eth.NewBlockMsg) {
@@ -552,8 +552,8 @@ func runPeer(
 			send(eth.ToProto[protocol][msg.Code], peerID, b)
 			//log.Info(fmt.Sprintf("[%s] ReceiptsMsg", peerID))
 		case eth.NewBlockHashesMsg:
-			if msg.Size > maxNewBlockHashesBytes {
-				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", msg.Size, maxNewBlockHashesBytes))
+			if len(msg.Data) > maxNewBlockHashesBytes {
+				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", len(msg.Data), maxNewBlockHashesBytes))
 			}
 			if !newBlockHashesLimiter.Allow() {
 				return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, "sentry.runPeer: NewBlockHashes rate limit exceeded")
@@ -966,7 +966,7 @@ func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode ui
 		default:
 		}
 
-		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Size: uint32(len(data)), Data: data})
+		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})
 		if err != nil {
 			ss.removePeer(peerInfo.ID(), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
 		} else if ttl > 0 {

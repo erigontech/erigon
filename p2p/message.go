@@ -41,14 +41,13 @@ import (
 // Release it once done so the buffer can be recycled.
 type Msg struct {
 	Code       uint64
-	Size       uint32 // == len(Data); kept for the wire-metering fields and existing callers
 	Data       []byte
 	ReceivedAt time.Time
 
-	pooled    bool   // Data is owned by readMsgPool and must be returned via Release
-	meterCap  Cap    // Protocol name and version for egress metering
-	meterCode uint64 // Message within protocol for egress metering
-	meterSize uint32 // Compressed message size for ingress metering
+	buf       *[]byte // readMsgPool entry that backs Data; nil if Data is not pooled
+	meterCap  Cap     // Protocol name and version for egress metering
+	meterCode uint64  // Message within protocol for egress metering
+	meterSize uint32  // Compressed message size for ingress metering
 }
 
 // Decode parses the RLP content of a message into
@@ -57,13 +56,13 @@ type Msg struct {
 // For the decoding rules, please see package rlp.
 func (msg Msg) Decode(val any) error {
 	if err := rlp.DecodeBytes(msg.Data, val); err != nil {
-		return NewPeerError(PeerErrorInvalidMessage, DiscProtocolError, err, fmt.Sprintf("(code %x) (size %d)", msg.Code, msg.Size))
+		return NewPeerError(PeerErrorInvalidMessage, DiscProtocolError, err, fmt.Sprintf("(code %x) (size %d)", msg.Code, len(msg.Data)))
 	}
 	return nil
 }
 
 func (msg Msg) String() string {
-	return fmt.Sprintf("msg #%v (%v bytes)", msg.Code, msg.Size)
+	return fmt.Sprintf("msg #%v (%v bytes)", msg.Code, len(msg.Data))
 }
 
 // Release returns a pooled inbound payload buffer to the pool once the message
@@ -71,10 +70,13 @@ func (msg Msg) String() string {
 // a given Msg value; the final consumer of an inbound message must call it
 // exactly once (intermediate hops that pass the message on must not).
 func (msg *Msg) Release() {
-	if msg.pooled && msg.Data != nil {
-		readMsgPool.Put(msg.Data)
-		msg.Data = nil
+	if msg.buf == nil {
+		return
 	}
+	if cap(*msg.buf) <= maxPooledMsgCap {
+		readMsgPool.Put(msg.buf)
+	}
+	msg.buf, msg.Data = nil, nil
 }
 
 func (msg Msg) Time() time.Time {
@@ -109,7 +111,7 @@ func Send(w MsgWriter, msgcode uint64, data any) error {
 	if err != nil {
 		return err
 	}
-	return w.WriteMsg(Msg{Code: msgcode, Size: uint32(len(enc)), Data: enc})
+	return w.WriteMsg(Msg{Code: msgcode, Data: enc})
 }
 
 // SendItems writes an RLP with the given code and data elements.
@@ -151,11 +153,11 @@ type MsgPipeRW struct {
 	closed  *atomic.Bool
 }
 
-// WriteMsg sends a message on the pipe. The payload travels by value with the
-// Msg, so the unbuffered channel hand-off is the only synchronization needed:
-// it returns once the receiver has taken the message.
+// WriteMsg sends a copy of the message payload on the pipe. It returns once
+// the receiver has taken the message, so the sender may reuse its buffer.
 func (p *MsgPipeRW) WriteMsg(msg Msg) error {
 	if !p.closed.Load() {
+		msg.Data, msg.buf = bytes.Clone(msg.Data), nil
 		select {
 		case p.w <- msg:
 			return nil
@@ -197,19 +199,19 @@ func ExpectMsg(r MsgReader, code uint64, content any) error {
 	if err != nil {
 		return err
 	}
+	defer msg.Release()
 	if msg.Code != code {
 		return fmt.Errorf("message code mismatch: got %d, expected %d", msg.Code, code)
 	}
 	if content == nil {
-		msg.Release()
 		return nil
 	}
 	contentEnc, err := rlp.EncodeToBytes(content)
 	if err != nil {
 		panic("content encode error: " + err.Error())
 	}
-	if int(msg.Size) != len(contentEnc) {
-		return fmt.Errorf("message size mismatch: got %d, want %d", msg.Size, len(contentEnc))
+	if len(msg.Data) != len(contentEnc) {
+		return fmt.Errorf("message size mismatch: got %d, want %d", len(msg.Data), len(contentEnc))
 	}
 	if !bytes.Equal(msg.Data, contentEnc) {
 		return fmt.Errorf("message payload mismatch:\ngot:  %x\nwant: %x", msg.Data, contentEnc)
@@ -249,12 +251,13 @@ func (ev *msgEventer) ReadMsg() (Msg, error) {
 	if err != nil {
 		return msg, err
 	}
+	size := uint32(len(msg.Data))
 	ev.feed.Send(&PeerEvent{
 		Type:          PeerEventTypeMsgRecv,
 		Peer:          ev.peerID,
 		Protocol:      ev.Protocol,
 		MsgCode:       &msg.Code,
-		MsgSize:       &msg.Size,
+		MsgSize:       &size,
 		LocalAddress:  ev.localAddress,
 		RemoteAddress: ev.remoteAddress,
 	})
@@ -268,12 +271,13 @@ func (ev *msgEventer) WriteMsg(msg Msg) error {
 	if err != nil {
 		return err
 	}
+	size := uint32(len(msg.Data))
 	ev.feed.Send(&PeerEvent{
 		Type:          PeerEventTypeMsgSend,
 		Peer:          ev.peerID,
 		Protocol:      ev.Protocol,
 		MsgCode:       &msg.Code,
-		MsgSize:       &msg.Size,
+		MsgSize:       &size,
 		LocalAddress:  ev.localAddress,
 		RemoteAddress: ev.remoteAddress,
 	})

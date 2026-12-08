@@ -17,84 +17,47 @@
 package p2p
 
 import (
-	"bytes"
-	"runtime"
-	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestMsgReleaseRecyclesPooledBuffer(t *testing.T) {
-	// An inbound (pooled) message's buffer returns to the pool on Release and is
-	// reused by the next Get; a second Release is a no-op (Data is cleared).
-	buf := readMsgPool.Get(512)
-	msg := Msg{Size: 512, Data: buf, pooled: true}
+	data := make([]byte, 512)
+	// sync.Pool may drop a Put (it does so on purpose under the race detector),
+	// so one of several released buffers must come back.
+	for range 20 {
+		buf := pooledCopy(data)
+		msg := Msg{Data: *buf, buf: buf}
+		msg.Release()
+		require.Nil(t, msg.Data, "Release clears Data")
+		msg.Release() // idempotent
+		if got := readMsgPool.Get().(*[]byte); got == buf {
+			return
+		}
+	}
+	t.Fatal("a released buffer is never reused")
+}
+
+func TestMsgReleaseDropsOversizedBuffer(t *testing.T) {
+	buf := pooledCopy(make([]byte, maxPooledMsgCap+1))
+	msg := Msg{Data: *buf, buf: buf}
 	msg.Release()
-	require.Nil(t, msg.Data, "Release clears Data")
-	msg.Release() // idempotent
-	reused := readMsgPool.Get(512)
-	require.Equal(t, &buf[:1][0], &reused[:1][0], "released buffer is reused by the next Get")
+	require.NotSame(t, buf, readMsgPool.Get().(*[]byte))
 }
 
 func TestMsgReleaseNonPooledIsNoop(t *testing.T) {
-	// An outbound message (pooled=false) must never be returned to the pool.
-	data := []byte{1, 2, 3}
-	msg := Msg{Size: 3, Data: data}
+	msg := Msg{Data: []byte{1, 2, 3}}
 	msg.Release()
 	require.Equal(t, []byte{1, 2, 3}, msg.Data, "non-pooled Data is untouched by Release")
 }
 
 func TestReadMsgCopyPooledIsZeroAlloc(t *testing.T) {
 	data := make([]byte, 512)
-	readMsgPool.Put(readMsgPool.Get(512)) // warm the floor
-	allocs := testing.AllocsPerRun(10000, func() {
-		buf := readMsgPool.Get(len(data))
-		copy(buf, data)
-		msg := Msg{Size: uint32(len(data)), Data: buf, pooled: true}
-		sink := msg.Data
-		runtime.KeepAlive(sink)
+	allocs := testing.AllocsPerRun(1000, func() {
+		buf := pooledCopy(data)
+		msg := Msg{Data: *buf, buf: buf}
 		msg.Release()
 	})
 	require.Zero(t, allocs, "the steady inbound copy path must not allocate")
-}
-
-var benchSizes = []int{512, 128 * 1024}
-
-func BenchmarkReadMsgCopyFresh(b *testing.B) {
-	for _, n := range benchSizes {
-		b.Run(sizeName(n), func(b *testing.B) {
-			data := make([]byte, n)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				buf := bytes.Clone(data)
-				runtime.KeepAlive(buf)
-			}
-		})
-	}
-}
-
-func BenchmarkReadMsgCopyPooled(b *testing.B) {
-	for _, n := range benchSizes {
-		b.Run(sizeName(n), func(b *testing.B) {
-			data := make([]byte, n)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				buf := readMsgPool.Get(len(data))
-				copy(buf, data)
-				msg := Msg{Size: uint32(len(data)), Data: buf, pooled: true}
-				runtime.KeepAlive(msg.Data)
-				msg.Release()
-			}
-		})
-	}
-}
-
-func sizeName(n int) string {
-	if n >= 1024 {
-		return strconv.Itoa(n/1024) + "KB"
-	}
-	return strconv.Itoa(n) + "B"
 }

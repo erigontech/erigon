@@ -86,3 +86,21 @@ func TestMsgPipeConcurrentClose(t *testing.T) {
 		go rw1.Close()
 	}
 }
+
+func TestMsgPipeReceiverOwnsPayload(t *testing.T) {
+	rw1, rw2 := MsgPipe()
+	defer rw1.Close()
+	got := make(chan Msg, 1)
+	go func() {
+		msg, _ := rw2.ReadMsg()
+		got <- msg
+	}()
+	data := []byte{1, 2, 3}
+	if err := rw1.WriteMsg(Msg{Code: 1, Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	data[0] = 0xff // the sender may reuse its buffer once WriteMsg returns
+	if msg := <-got; msg.Data[0] != 1 {
+		t.Fatalf("the receiver sees the sender's later write: %x", msg.Data)
+	}
+}

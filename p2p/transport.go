@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/bitutil"
-	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/rlpx"
 )
@@ -71,27 +70,30 @@ func (t *rlpxTransport) ReadMsg() (Msg, error) {
 	if err == nil {
 		// Protocol messages are dispatched to subprotocol handlers asynchronously,
 		// but package rlpx may reuse the returned 'data' buffer on the next call to
-		// Read, so the payload must be copied off it. The copy destination comes
-		// from a cycling pool and is returned by the message's final consumer via
-		// Msg.Release, so the steady message rate does not allocate.
-		buf := readMsgPool.Get(len(data))
-		copy(buf, data)
+		// Read. Copy the message data to a pooled buffer that Msg.Release returns.
+		buf := pooledCopy(data)
 		msg = Msg{
 			ReceivedAt: time.Now(),
 			Code:       code,
-			Size:       uint32(len(buf)),
 			meterSize:  uint32(wireSize),
-			Data:       buf,
-			pooled:     true,
+			Data:       *buf,
+			buf:        buf,
 		}
 	}
 	return msg, err
 }
 
-// readMsgPool recycles ReadMsg payload buffers. Floor sized for the steady
-// per-connection message rate; larger block/body messages live in the
-// GC-reclaimable reservoir rather than pinning memory.
-var readMsgPool = pool.NewCycling(256, 64*1024, 16*1024*1024)
+// readMsgPool recycles ReadMsg payload buffers. Msg.Release drops a buffer
+// above maxPooledMsgCap, so one large message does not stay pooled.
+var readMsgPool = sync.Pool{New: func() any { return new([]byte) }}
+
+const maxPooledMsgCap = 16 << 20
+
+func pooledCopy(data []byte) *[]byte {
+	buf := readMsgPool.Get().(*[]byte)
+	*buf = append((*buf)[:0], data...)
+	return buf
+}
 
 func (t *rlpxTransport) WriteMsg(msg Msg) error {
 	t.wmu.Lock()
@@ -166,7 +168,8 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	if err != nil {
 		return nil, err
 	}
-	if msg.Size > baseProtocolMaxMsgSize {
+	defer msg.Release()
+	if len(msg.Data) > baseProtocolMaxMsgSize {
 		return nil, errors.New("message too big")
 	}
 	if msg.Code == discMsg {

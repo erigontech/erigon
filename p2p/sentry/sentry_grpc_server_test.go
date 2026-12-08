@@ -87,7 +87,6 @@ func (m *MockMsgReadWriter) ReadMsg() (p2p.Msg, error) {
 
 	return p2p.Msg{
 		Code: code,
-		Size: uint32(len(payloadBytes)),
 		Data: payloadBytes,
 	}, nil
 }
@@ -168,7 +167,7 @@ func TestHandShake69_ETH69ToETH69(t *testing.T) {
 	}
 	sentry2StatusBytes, err := rlp.EncodeToBytes(sentry2EthStatus)
 	require.NoError(err)
-	err = sentry2RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Size: uint32(len(sentry2StatusBytes)), Data: sentry2StatusBytes})
+	err = sentry2RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Data: sentry2StatusBytes})
 	require.NoError(err)
 	sentry1RW.WriteToReadBuffer(sentry2RW.ReadAllWritten())
 
@@ -184,7 +183,7 @@ func TestHandShake69_ETH69ToETH69(t *testing.T) {
 	}
 	sentry1StatusBytes, err := rlp.EncodeToBytes(sentry1EthStatus)
 	require.NoError(err)
-	err = sentry1RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Size: uint32(len(sentry1StatusBytes)), Data: sentry1StatusBytes})
+	err = sentry1RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Data: sentry1StatusBytes})
 	require.NoError(err)
 	sentry2RW.WriteToReadBuffer(sentry1RW.ReadAllWritten())
 
@@ -253,7 +252,7 @@ func TestHandShake69_ETH69ToETH68(t *testing.T) {
 	}
 	sentry2StatusBytes, err := rlp.EncodeToBytes(sentry2EthStatus)
 	require.NoError(err)
-	err = sentry2RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Size: uint32(len(sentry2StatusBytes)), Data: sentry2StatusBytes})
+	err = sentry2RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Data: sentry2StatusBytes})
 	require.NoError(err)
 	sentry1RW.WriteToReadBuffer(sentry2RW.ReadAllWritten())
 
@@ -269,7 +268,7 @@ func TestHandShake69_ETH69ToETH68(t *testing.T) {
 	}
 	sentry1StatusBytes, err := rlp.EncodeToBytes(sentry1EthStatus)
 	require.NoError(err)
-	err = sentry1RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Size: uint32(len(sentry1StatusBytes)), Data: sentry1StatusBytes})
+	err = sentry1RW.WriteMsg(p2p.Msg{Code: eth.StatusMsg, Data: sentry1StatusBytes})
 	require.NoError(err)
 	sentry2RW.WriteToReadBuffer(sentry1RW.ReadAllWritten())
 
@@ -686,7 +685,6 @@ func freshNewBlockHashesMsg(t *testing.T, entries int) p2p.Msg {
 	require.NoError(t, err)
 	return p2p.Msg{
 		Code: eth.NewBlockHashesMsg,
-		Size: uint32(len(b)),
 		Data: b,
 	}
 }
@@ -709,7 +707,6 @@ func TestRunPeer_OversizedNewBlockHashesKicksPeer(t *testing.T) {
 	oversize := make([]byte, maxNewBlockHashesBytes+1)
 	rw.readCh <- p2p.Msg{
 		Code: eth.NewBlockHashesMsg,
-		Size: uint32(len(oversize)),
 		Data: oversize,
 	}
 
@@ -750,7 +747,7 @@ func TestRunPeer_TooManyNewBlockHashesEntriesKicksPeer(t *testing.T) {
 	hasSubscribers := func(msgId sentryproto.MessageId) bool { return true }
 
 	msg := freshNewBlockHashesMsg(t, maxBlockHashesPerMsg+1)
-	require.LessOrEqual(t, int(msg.Size), maxNewBlockHashesBytes, "packet must pass the byte cap to exercise the entry cap")
+	require.LessOrEqual(t, len(msg.Data), maxNewBlockHashesBytes, "packet must pass the byte cap to exercise the entry cap")
 	rw.readCh <- msg
 
 	peerCap := p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}
@@ -860,7 +857,7 @@ func TestRunPeer_NewBlockFloodKicksPeer(t *testing.T) {
 			rw := NewMockMsgReadWriter()
 			for range 40 {
 				require.NoError(t, rw.WriteMsg(p2p.Msg{
-					Code: eth.NewBlockMsg, Size: 1, Data: []byte{0xc0},
+					Code: eth.NewBlockMsg, Data: []byte{0xc0},
 				}))
 			}
 			rw.WriteToReadBuffer(rw.ReadAllWritten())
@@ -886,7 +883,7 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 	rw := NewMockMsgReadWriter()
 	for range 40 {
 		require.NoError(t, rw.WriteMsg(p2p.Msg{
-			Code: eth.BlockRangeUpdateMsg, Size: 1, Data: []byte{0xc0},
+			Code: eth.BlockRangeUpdateMsg, Data: []byte{0xc0},
 		}))
 	}
 	rw.WriteToReadBuffer(rw.ReadAllWritten())
@@ -1747,7 +1744,6 @@ func TestRunPeer_InvalidMessageCodeKicksPeer(t *testing.T) {
 			payload := []byte{0xc0}
 			rw.readCh <- p2p.Msg{
 				Code: tt.code,
-				Size: uint32(len(payload)),
 				Data: payload,
 			}
 
@@ -1785,7 +1781,7 @@ func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
 				t.Parallel()
 				peerInfo, peerID := newTestPeerInfoWithEth(t)
 				rw := NewMockMsgReadWriter()
-				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: code, Size: 1, Data: []byte{0xc0}}))
+				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: code, Data: []byte{0xc0}}))
 				rw.WriteToReadBuffer(rw.ReadAllWritten())
 				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: version}, rw, peerInfo,
 					func(sentryproto.MessageId, [64]byte, []byte) {}, func(sentryproto.MessageId) bool { return false }, log.Root())
