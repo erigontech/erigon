@@ -147,12 +147,30 @@ func IsStateFileV2(name string) bool {
 	return StateFileRegex.MatchString(name)
 }
 
+// PartSuffix marks a member of a set that is still being established: present
+// on disk, belonging to nothing readable, and promoted by rename once the
+// group verifies. It is the local producers' namespace; the torrent client has
+// its own ".part", swept by other code.
+const PartSuffix = ".unverified"
+
+// IsPartName reports whether a name is a part rather than a member.
+func IsPartName(fileName string) bool {
+	return strings.HasSuffix(fileName, PartSuffix)
+}
+
 func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bool) {
 	res.Path = filepath.Join(dir, fileName)
 	res.Ext = filepath.Ext(fileName)
 	res.name = fileName
 
 	fileName = filepath.Base(fileName)
+
+	// A part is nothing the rest of the system may see. Refused here rather
+	// than left to each caller's extension filter, which is how one reaches a
+	// visible set.
+	if IsPartName(fileName) {
+		return res, false, false
+	}
 
 	if isSaltFile(fileName) {
 		typeString := "salt"
