@@ -1,17 +1,10 @@
 module github.com/erigontech/erigon
 
-go 1.26.8
+go 1.27.0
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
 replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
-
-require (
-	github.com/erigontech/evmone_precompiles v0.26.0
-	github.com/erigontech/fastkeccak v1.1.1
-	github.com/erigontech/mdbx-go v0.43.1
-	github.com/erigontech/secp256k1 v1.4.1
-)
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -44,6 +37,10 @@ require (
 	github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
+	github.com/erigontech/evmone_precompiles v0.26.0
+	github.com/erigontech/fastkeccak v1.1.1
+	github.com/erigontech/mdbx-go v0.43.1
+	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
 	github.com/go-chi/chi/v5 v5.5.0

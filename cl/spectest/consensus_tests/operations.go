@@ -304,7 +304,7 @@ func operationVoluntaryExitHandler(t *testing.T, root fs.FS, c spectest.TestCase
 	if preState.Version() >= clparams.GloasVersion && state.IsBuilderIndex(voluntaryExit.ValidatorIndex) {
 		builderIndex := state.ConvertValidatorIndexToBuilderIndex(voluntaryExit.ValidatorIndex)
 		builders := preState.GetBuilders()
-		if builders == nil || int(builderIndex) >= builders.Len() {
+		if builders == nil || builderIndex >= uint64(builders.Len()) {
 			if expectedError {
 				return nil
 			}

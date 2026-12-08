@@ -1473,20 +1473,83 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
 }
 
-// relayHeaderWithValueForTest serves a valid signed relay header with the given value.
-func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
+// relayHeaderForTest serves a relay header with the given value and stores it in header when header is not nil.
+func relayHeaderForTest(t *testing.T, header **builder.ExecutionHeader, value string, corrupt bool) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
 	return func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
-		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
-		header.Data.Message.Value = value
-		signBuilderHeaderForTest(t, postState, header)
+		h := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+		h.Data.Message.Value = value
+		signBuilderHeaderForTest(t, postState, h)
+		if corrupt {
+			h.Data.Signature[0] ^= 0x01
+		}
+		if header != nil {
+			*header = h
+		}
 		builderClient := relayClient(ctrl)
-		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(h, nil)
 		handler.builderClient = builderClient
 	}
 }
 
+// localCollectionFailsForTest makes every collection of the local payload fail with err.
+func localCollectionFailsForTest(err error) func(*execution_client.MockExecutionEngine, []byte, *cltypes.Eth1Block) {
+	return func(engine *execution_client.MockExecutionEngine, payloadID []byte, _ *cltypes.Eth1Block) {
+		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(payloadID, nil)
+		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
+			Return(nil, nil, nil, nil, err).MinTimes(1)
+	}
+}
+
+// forkchoiceUpdateBusyForTest makes the forkchoice update of the local payload fail as the direct execution client
+// does when the execution module stays busy: after 30 attempts with 5.11 s of backoff in total.
+func forkchoiceUpdateBusyForTest(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+			time.Sleep(5110 * time.Millisecond)
+			return nil, chainreader.ErrExecutionBusy
+		})
+}
+
+// relayFallbackCutoffForTest is the relay fallback cutoff of the mainnet test handler before Gloas: the 4 s attestation
+// deadline less half of its 1 s publication margin.
+const relayFallbackCutoffForTest = 3500 * time.Millisecond
+
+// Before Gloas, a valid relay bid makes the block when the execution module is busy, in the forkchoice update or for
+// the whole collection window, before the relay fallback cutoff. A busy forkchoice update fails only after its
+// retries, so it leaves time for the relay only for a request made before the slot start. The bid value does not
+// matter: the alternative is a missed slot.
+func TestProductionUsesTheRelayBidWhenTheLocalPayloadIsBusy(t *testing.T) {
+	busy := localCollectionFailsForTest(chainreader.ErrExecutionBusy)
+	for _, test := range []struct {
+		name        string
+		value       string
+		slotAge     time.Duration
+		configureEL func(*execution_client.MockExecutionEngine, []byte, *cltypes.Eth1Block)
+	}{
+		{"busy collection", "1000000", 0, busy},
+		{"busy collection, value 0", "0", 0, busy},
+		{"busy collection just before the cutoff", "1000000", relayFallbackCutoffForTest - time.Millisecond, busy},
+		{"busy forkchoice update, request 2 s before the slot", "1000000", -2 * time.Second, forkchoiceUpdateBusyForTest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var header *builder.ExecutionHeader
+				r, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), test.slotAge, 100,
+					test.configureEL, relayHeaderForTest(t, &header, test.value, false))
+				block := r.block
+
+				require.NoError(t, err)
+				require.True(t, block.IsBlinded())
+				require.Equal(t, header.Data.Message.Header, block.BlindedBeaconBody.ExecutionPayload)
+				require.Equal(t, test.value, block.ExecutionValue.String())
+			})
+		})
+	}
+}
+
 func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
+	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderForTest(t, nil, "1000000", false))
 
 	require.True(t, r.block.IsBlinded())
 	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
@@ -1496,7 +1559,7 @@ func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testi
 
 // The minimum build time counts from the forkchoice update's return, when the builder starts.
 func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
+	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderForTest(t, nil, "1000000", false))
 
 	require.True(t, r.block.IsBlinded())
 	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
@@ -1513,13 +1576,86 @@ func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
 		{name: "zero boost factor", value: "1000000", boostFactor: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
+			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderForTest(t, nil, tc.value, false))
 
 			require.False(t, r.block.IsBlinded())
 			window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
 			require.False(t, r.collectedAt.Before(window.firstGetAt))
 		})
 	}
+}
+
+func TestProductionFailsWhenTheLocalPayloadIsMissingAndNoRelayBidCanBeUsed(t *testing.T) {
+	busy := localCollectionFailsForTest(chainreader.ErrExecutionBusy)
+	for _, test := range []struct {
+		name          string
+		boostFactor   uint64
+		corrupt       bool
+		slotAge       time.Duration
+		configureEL   func(*execution_client.MockExecutionEngine, []byte, *cltypes.Eth1Block)
+		forkChoice    func(*forkchoice_mock.ForkChoiceStorageMock)
+		expectedError string
+	}{
+		// A builder boost factor of 0 asks for the local payload only.
+		{"boost factor 0", 0, false, 0, busy, nil, chainreader.ErrExecutionBusy.Error()},
+		{"invalid bid signature", 100, true, 0, busy, nil, chainreader.ErrExecutionBusy.Error()},
+		// The relay bid needs a head whose payload the EL validated: not an optimistic head, not an invalidated one,
+		// and not one imported without NewPayload.
+		{"optimistic head", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
+			f.PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusNotValidated
+		}, chainreader.ErrExecutionBusy.Error()},
+		{"invalidated head", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
+			f.PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusInvalidated
+		}, chainreader.ErrExecutionBusy.Error()},
+		{"head imported without NewPayload", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
+			delete(f.PayloadStatusByRootMap, productionTestBaseBlockRoot)
+		}, chainreader.ErrExecutionBusy.Error()},
+		{"cutoff reached", 100, false, relayFallbackCutoffForTest, busy, nil, chainreader.ErrExecutionBusy.Error()},
+		{"busy forkchoice update, request at the slot start", 100, false, 0, forkchoiceUpdateBusyForTest, nil, chainreader.ErrExecutionBusy.Error()},
+		{"EL syncing", 100, false, 0, func(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
+			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(nil, nil)
+		}, nil, "no payload ID"},
+		{
+			"invalid EL response", 100, false, 0, localCollectionFailsForTest(execution_client.ErrInvalidGetPayloadResponse), nil,
+			execution_client.ErrInvalidGetPayloadResponse.Error(),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relay := relayHeaderForTest(t, nil, "1000000", test.corrupt)
+				_, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), test.slotAge, test.boostFactor, test.configureEL,
+					func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+						relay(ctrl, handler, postState, targetSlot, parentHash)
+						if test.forkChoice != nil {
+							test.forkChoice(handler.forkchoiceStore.(*forkchoice_mock.ForkChoiceStorageMock))
+						}
+					})
+				require.ErrorContains(t, err, test.expectedError)
+			})
+		})
+	}
+}
+
+// A request that its caller canceled gets no block, even with a valid relay bid.
+func TestProductionDoesNotUseTheRelayBidForACanceledRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r, err := produceBlockWithBuilderAndLocalResult(t, ctx, 0, 100,
+			func(engine *execution_client.MockExecutionEngine, payloadID []byte, _ *cltypes.Eth1Block) {
+				engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(payloadID, nil)
+				engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
+					DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+						cancel()
+						return nil, nil, nil, nil, chainreader.ErrExecutionBusy
+					}).MinTimes(1)
+			},
+			relayHeaderForTest(t, nil, "1000000", false))
+		require.Nil(t, r.block)
+		require.ErrorIs(t, err, chainreader.ErrExecutionBusy)
+	})
 }
 
 func TestBuilderBidCanWin(t *testing.T) {
@@ -1563,6 +1699,46 @@ func produceBlockWithBuilderAt(
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) builderProductionForTest {
 	t.Helper()
+	var r builderProductionForTest
+	configureEL := func(engine *execution_client.MockExecutionEngine, payloadID []byte, payload *cltypes.Eth1Block) {
+		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+				if fcuDelay > 0 {
+					select {
+					case <-winningBidReadyFromContext(ctx):
+					case <-time.After(5 * time.Second):
+						t.Error("the winning builder bid did not arrive during the forkchoice update")
+					}
+					time.Sleep(fcuDelay)
+				}
+				r.fcuReturnedAt = time.Now()
+				return payloadID, nil
+			})
+		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
+			DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+				r.collectedAt = time.Now()
+				return payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil
+			})
+	}
+	produced, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), slotAge, boostFactor, configureEL, configureBuilder)
+	require.NoError(t, err)
+	r.block, r.slotStart = produced.block, produced.slotStart
+	return r
+}
+
+var productionTestBaseBlockRoot = common.Hash{0x41}
+
+// produceBlockWithBuilderAndLocalResult produces a block for a slot that started slotAge before production. Its local
+// payload is set up by configureEL with a payload that carries the expected withdrawals.
+func produceBlockWithBuilderAndLocalResult(
+	t *testing.T,
+	ctx context.Context,
+	slotAge time.Duration,
+	boostFactor uint64,
+	configureEL func(engine *execution_client.MockExecutionEngine, payloadID []byte, payload *cltypes.Eth1Block),
+	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
+) (builderProductionForTest, error) {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
 	configuredState := state.New(handler.beaconChainCfg)
@@ -1575,52 +1751,35 @@ func produceBlockWithBuilderAt(
 	require.NoError(t, err)
 	validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x42})
 	require.True(t, handler.routerCfg.Builder)
+	// The EL validated the base block's payload.
+	handler.forkchoiceStore.(*forkchoice_mock.ForkChoiceStorageMock).PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusValidated
 	configureBuilder(ctrl, handler, postState, targetSlot, postState.LatestExecutionPayloadHeader().BlockHash)
 
-	var r builderProductionForTest
 	payloadID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, handler.beaconChainCfg)
 	expected, err := state.GetExpectedWithdrawals(postState, state.Epoch(postState))
 	require.NoError(t, err)
 	payload.Withdrawals = solid.NewStaticListSSZFromList(expected.Withdrawals, int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
-			if fcuDelay > 0 {
-				select {
-				case <-winningBidReadyFromContext(ctx):
-				case <-time.After(5 * time.Second):
-					t.Error("the winning builder bid did not arrive during the forkchoice update")
-				}
-				time.Sleep(fcuDelay)
-			}
-			r.fcuReturnedAt = time.Now()
-			return payloadID, nil
-		})
-	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
-		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
-			r.collectedAt = time.Now()
-			return payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil
-		})
+	configureEL(engine, payloadID, payload)
 	handler.engine = engine
 
-	r.slotStart = time.Now().Add(-slotAge)
+	r := builderProductionForTest{slotStart: time.Now().Add(-slotAge)}
 	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetSlotTime(targetSlot).Return(r.slotStart)
+	clock.EXPECT().GetSlotTime(targetSlot).Return(r.slotStart).AnyTimes()
 	handler.ethClock = clock
 
 	r.block, err = handler.produceBlock(
-		t.Context(),
+		ctx,
 		boostFactor,
 		baseBlockSlot,
-		common.Hash{0x41},
+		productionTestBaseBlockRoot,
 		postState,
 		targetSlot,
 		common.Bytes96{},
 		common.Hash{},
 	)
-	require.NoError(t, err)
-	return r
+	return r, err
 }
 
 func validBuilderHeaderForTest(
@@ -4338,11 +4497,22 @@ func TestProduceBeaconBodyRejectsInvalidFuluCellProofLength(t *testing.T) {
 			t.Run(fmt.Sprintf("%s proof length %d", proofIndex.name, proofLength), func(t *testing.T) {
 				body, err := produceFuluBodyWithProofLength(t, proofIndex.index, proofLength)
 
-				require.Nil(t, body)
+				requireRejectedPayloadNotInBody(t, body)
 				require.ErrorContains(t, err, "invalid proof length")
 			})
 		}
 	}
+}
+
+// requireRejectedPayloadNotInBody checks that a failed collection returns the consensus part of the body without
+// the payload it rejected: the body keeps its empty placeholder, which has neither withdrawals nor transactions, and
+// no blob commitments.
+func requireRejectedPayloadNotInBody(t *testing.T, body *cltypes.BeaconBody) {
+	t.Helper()
+	require.NotNil(t, body)
+	require.Nil(t, body.ExecutionPayload.Withdrawals)
+	require.Nil(t, body.ExecutionPayload.Transactions)
+	require.Zero(t, body.BlobKzgCommitments.Len())
 }
 
 func TestProduceBeaconBodyAcceptsExactFuluCellProofLength(t *testing.T) {
@@ -4350,6 +4520,30 @@ func TestProduceBeaconBodyAcceptsExactFuluCellProofLength(t *testing.T) {
 
 	require.NoError(t, err)
 	require.NotNil(t, body)
+}
+
+func TestProduceBeaconBodyDropsTheCommitmentsOfARejectedBundle(t *testing.T) {
+	bundle := &engine_types.BlobsBundle{
+		Blobs:       []hexutil.Bytes{make([]byte, cltypes.BYTES_PER_BLOB), make([]byte, cltypes.BYTES_PER_BLOB)},
+		Commitments: []hexutil.Bytes{make([]byte, length.Bytes48), make([]byte, length.Bytes48-1)},
+		Proofs:      []hexutil.Bytes{make([]byte, length.Bytes48), make([]byte, length.Bytes48)},
+	}
+
+	body, err := produceBodyWithBundle(t, clparams.ElectraVersion, bundle)
+
+	requireRejectedPayloadNotInBody(t, body)
+	require.ErrorContains(t, err, "invalid commitment length")
+}
+
+func TestProduceBeaconBodyDropsTheRequestsOfARejectedPayload(t *testing.T) {
+	deposit := append([]byte{byte(clparams.MainnetBeaconConfig.DepositRequestType)}, make([]byte, new(solid.DepositRequest).EncodingSizeSSZ())...)
+	requests := &typesproto.RequestsBundle{Requests: [][]byte{deposit}}
+
+	body, _, err := produceBodyWithNilWithdrawals(t, clparams.ElectraVersion, requests)
+
+	require.ErrorContains(t, err, "missing withdrawals")
+	requireRejectedPayloadNotInBody(t, body)
+	require.Zero(t, body.ExecutionRequests.Deposits.Len())
 }
 
 func TestProduceBeaconBodyPreservesPreFuluValidationOrder(t *testing.T) {
@@ -4361,7 +4555,7 @@ func TestProduceBeaconBodyPreservesPreFuluValidationOrder(t *testing.T) {
 
 	body, err := produceBodyWithBundle(t, clparams.ElectraVersion, bundle)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorContains(t, err, "invalid commitment length")
 }
 
@@ -4461,12 +4655,12 @@ func TestProduceBeaconBodyRejectsMissingBlobsBundleAtDeneb(t *testing.T) {
 		common.Bytes96{0xc0}, common.Hash{},
 	)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorIs(t, err, execution_client.ErrInvalidGetPayloadResponse)
 	require.ErrorContains(t, err, "missing blobs bundle")
 }
 
-func produceBodyWithNilWithdrawals(t *testing.T, version clparams.StateVersion) (*cltypes.BeaconBody, *tests.MockBlockReader, error) {
+func produceBodyWithNilWithdrawals(t *testing.T, version clparams.StateVersion, requests *typesproto.RequestsBundle) (*cltypes.BeaconBody, *tests.MockBlockReader, error) {
 	t.Helper()
 	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, version, log.Root(), true)
 	reader := h.blockReader.(*tests.MockBlockReader)
@@ -4479,7 +4673,7 @@ func produceBodyWithNilWithdrawals(t *testing.T, version clparams.StateVersion) 
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, version).
-		Return(payload, &engine_types.BlobsBundle{}, nil, nil, nil)
+		Return(payload, &engine_types.BlobsBundle{}, requests, nil, nil)
 	h.engine = engine
 
 	baseBlock := blocks[len(blocks)-1].Block
@@ -4507,16 +4701,16 @@ func TestCacheExecutionBodyUsesBlockHash(t *testing.T) {
 }
 
 func TestProduceBeaconBodyRejectsMissingWithdrawalsAtCapella(t *testing.T) {
-	body, reader, err := produceBodyWithNilWithdrawals(t, clparams.CapellaVersion)
+	body, reader, err := produceBodyWithNilWithdrawals(t, clparams.CapellaVersion, nil)
 
-	require.Nil(t, body)
+	requireRejectedPayloadNotInBody(t, body)
 	require.ErrorIs(t, err, execution_client.ErrInvalidGetPayloadResponse)
 	require.ErrorContains(t, err, "missing withdrawals")
 	require.Empty(t, reader.CachedBodies)
 }
 
 func TestProduceBeaconBodyAcceptsMissingWithdrawalsBeforeCapella(t *testing.T) {
-	body, _, err := produceBodyWithNilWithdrawals(t, clparams.BellatrixVersion)
+	body, _, err := produceBodyWithNilWithdrawals(t, clparams.BellatrixVersion, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, body)

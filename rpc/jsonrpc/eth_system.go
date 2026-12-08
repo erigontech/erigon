@@ -419,7 +419,7 @@ func (api *APIImpl) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.U256, er
 type feeHistoryResult struct {
 	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
 	Reward           [][]hexutil.U256 `json:"reward,omitempty"`
-	BaseFee          []hexutil.U256   `json:"baseFeePerGas,omitempty"`
+	BaseFee          []hexutil.U256   `json:"baseFeePerGas"`
 	GasUsedRatio     []float64        `json:"gasUsedRatio"`
 	BlobBaseFee      []hexutil.U256   `json:"baseFeePerBlobGas,omitempty"`
 	BlobGasUsedRatio []float64        `json:"blobGasUsedRatio,omitempty"`
@@ -441,10 +441,8 @@ func (r *feeHistoryResult) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		s.Field("reward")
 		jsonstream.ArrayValue(s, r.Reward, writeU256s)
 	}
-	if len(r.BaseFee) > 0 {
-		s.Field("baseFeePerGas")
-		writeU256s(s, &r.BaseFee)
-	}
+	s.Field("baseFeePerGas")
+	writeU256s(s, &r.BaseFee)
 	s.Field("gasUsedRatio")
 	jsonstream.ArrayValue(s, r.GasUsedRatio, writeJSONFloat)
 	if len(r.BlobBaseFee) > 0 {
@@ -498,9 +496,14 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	defer tx.Rollback()
 	oracle := api.newGasOracle(tx)
 
-	oldest, reward, baseFee, gasUsed, blobBaseFee, blobGasUsedRatio, err := oracle.FeeHistory(ctx, int(blockCount), lastBlock, rewardPercentiles)
+	oldest, reward, baseFee, gasUsed, blobBaseFee, blobGasUsedRatio, err := oracle.FeeHistory(ctx, int(min(uint64(blockCount), math.MaxInt)), lastBlock, rewardPercentiles)
 	if err != nil {
 		return nil, err
+	}
+	// The spec requires baseFeePerGas and gasUsedRatio, so a range with no blocks
+	// returns empty arrays instead of omitting them or returning null.
+	if gasUsed == nil {
+		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
 		OldestBlock:      (*hexutil.Big)(oldest),
