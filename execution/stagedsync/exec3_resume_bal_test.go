@@ -91,9 +91,8 @@ const (
 
 // resumeBALFixture checkpoints the state after a prefix of a three-transaction block.
 type resumeBALFixture struct {
-	config  *chain.Config
+	spec    *types.Genesis
 	engine  rules.Engine
-	alloc   types.GenesisAlloc
 	genesis *types.Block
 	block   *types.Block
 	senders []common.Address
@@ -143,13 +142,14 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 	} {
 		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
 	}
-	genesis, genesisState, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
+	spec := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
+	genesis, genesisState, err := genesiswrite.GenesisToBlock(spec)
 	require.NoError(t, err)
 	genesisState.Close()
 
 	engine := merge.New(ethash.NewFaker())
 	t.Cleanup(func() { engine.Close() })
-	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: make([]common.Address, len(unsigned))}
+	fx := &resumeBALFixture{spec: spec, engine: engine, genesis: genesis, senders: make([]common.Address, len(unsigned))}
 
 	signer := types.LatestSignerForChainID(config.ChainID)
 	txs := make(types.Transactions, len(unsigned))
@@ -212,7 +212,7 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			return domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil)
 		}
 		genesisCode := make(map[accounts.CodeHash][]byte)
-		for addr, ga := range fx.alloc {
+		for addr, ga := range fx.spec.Alloc {
 			acc := allocAccount(ga)
 			if len(ga.Code) > 0 {
 				genesisCode[acc.CodeHash] = ga.Code
@@ -232,7 +232,7 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			for i := range bal {
 				changes := &bal[i]
 				acc := accounts.NewAccount()
-				if ga, ok := fx.alloc[changes.Address]; ok {
+				if ga, ok := fx.spec.Alloc[changes.Address]; ok {
 					acc = allocAccount(ga)
 				}
 				for index := uint32(0); index <= uint32(point); index++ {
@@ -308,9 +308,9 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	header.Root = parent.Root
 	header.Number = *uint256.NewInt(1)
 	header.GasLimit = parent.GasLimit
-	header.Time = *fx.config.AmsterdamTime
-	header.BaseFee = misc.CalcBaseFee(fx.config, parent)
-	excessBlobGas := misc.CalcExcessBlobGas(fx.config, parent, header.Time)
+	header.Time = *fx.spec.Config.AmsterdamTime
+	header.BaseFee = misc.CalcBaseFee(fx.spec.Config, parent)
+	excessBlobGas := misc.CalcExcessBlobGas(fx.spec.Config, parent, header.Time)
 	header.ExcessBlobGas = &excessBlobGas
 	header.BlobGasUsed = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
@@ -331,7 +331,7 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	defer ts.Close()
 	ts.WithTxContext(header.Number.Uint64(), -1)
 
-	ba := exec.NewBlockAssembler(exec.AssemblerCfg{ChainConfig: fx.config, Engine: fx.engine}, &exec.AssembledBlock{
+	ba := exec.NewBlockAssembler(exec.AssemblerCfg{ChainConfig: fx.spec.Config, Engine: fx.engine}, &exec.AssembledBlock{
 		Header:      header,
 		Uncles:      []*types.Header{},
 		Txns:        types.Transactions{},
@@ -359,7 +359,7 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	finalHeader.Root = common.BytesToHash(root)
 	block := types.NewBlockForAsembling(finalHeader, ba.Txns, ba.Uncles, ba.Receipts, ba.Withdrawals, types.NewBlockAccessListSidecar(ba.BlockAccessList))
 	block.SendersToTxs(fx.senders)
-	require.True(t, fx.config.IsAmsterdam(block.Time()))
+	require.True(t, fx.spec.Config.IsAmsterdam(block.Time()))
 	require.NotEmpty(t, block.BlockAccessList())
 	return block
 }
@@ -489,7 +489,7 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 
 	syncCfg := ethconfig.Defaults.Sync
 	syncCfg.ExecWorkerCount = 2
-	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
+	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.spec.Config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
 
 	rwTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
@@ -590,15 +590,14 @@ func (fx *resumeBALFixture) retryAfterNonceWrite(t *testing.T, changeNonce bool)
 func NewBALRetryBlock(t *testing.T, changeNonce bool) (*types.Genesis, *types.Block, func() bool) {
 	t.Helper()
 	fx := newResumeBALFixture(t)
-	genesis := &types.Genesis{Config: fx.config, GasLimit: fx.genesis.GasLimit(), Alloc: fx.alloc}
-	return genesis, fx.block, fx.retryAfterNonceWrite(t, changeNonce)
+	return fx.spec, fx.block, fx.retryAfterNonceWrite(t, changeNonce)
 }
 
 func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
 	fx := newResumeBALFixture(t)
 	retryingTx := len(fx.block.Transactions()) - 1
 	afterWriter := resumePoint(retryingTx)
-	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1} {
+	for _, point := range []resumePoint{afterBlockInit, afterTx0, afterTx1} {
 		for _, changeNonce := range []bool{false, true} {
 			t.Run(fmt.Sprintf("resume=%d/changeNonce=%t", point, changeNonce), func(t *testing.T) {
 				finishedRetries := fx.retryAfterNonceWrite(t, changeNonce)

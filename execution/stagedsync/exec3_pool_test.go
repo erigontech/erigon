@@ -370,10 +370,7 @@ func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {
 	hash := list.Hash()
 	reader.Header.BlockAccessListHash = &hash
 	v := state.Version{TxIndex: 2}
-	writes := &state.WriteSet{}
-	write := &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: v}, Val: 3}
-	writes.SetNonce(addr, write)
-	be.blockIO.RecordWrites(v, writes)
+	be.blockIO.RecordWrites(v, newWS().nonce(addr, v, 3).build())
 
 	be.tasks[0].TxIndex = -1
 	err := be.checkCommittedBALNonces(reader)
@@ -381,7 +378,7 @@ func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {
 	require.ErrorContains(t, err, "block access list mismatch: block initialization does not set the nonce")
 	be.tasks[0].TxIndex = 2
 	require.NoError(t, be.checkCommittedBALNonces(reader), "only the resumed and finalized transaction has writes")
-	write.Val = 1
+	be.blockIO.RecordWrites(v, newWS().nonce(addr, v, 1).build())
 	require.ErrorIs(t, be.checkCommittedBALNonces(reader), types.ErrInvalidBlockAccessList)
 	reader.Header.BlockAccessListHash = &common.Hash{}
 	require.NoError(t, be.checkCommittedBALNonces(reader), "a sidecar that differs from the header cannot establish block invalidity")
