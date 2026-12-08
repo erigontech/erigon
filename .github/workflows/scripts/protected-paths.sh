@@ -3,7 +3,7 @@
 # CI, agent instructions or security files, and remove its workflow runs that
 # wait for approval. Reads the pull request only through the API.
 #
-# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP,
+# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, HEAD_REF, RUNNER_TEMP,
 # NOTIFICATION_TEAM (optional, e.g. "erigontech/<team>").
 # Test: bash .github/workflows/scripts/protected-paths.test.sh
 set -euo pipefail
@@ -80,15 +80,20 @@ fi
 
 # Remove runs that wait for approval, so nobody approves them later, and cancel
 # runs that already started. A plain cancel lets jobs with `if: always()` run on,
-# and the fork controls its workflows, so runs are force-cancelled. Runs of a fork
-# pull request are not linked to it, so they are matched by head repository id (a
-# fork can be renamed) and commit, for every event: review events also run the
-# fork's workflows. All pages are read first: deleting runs shifts the later pages.
+# and the fork controls its workflows, so runs are force-cancelled. All pages are
+# read first: deleting runs shifts the later pages.
+# Runs of a fork pull request are not linked to it, so they are matched by commit
+# and by event: pull_request runs by head repository id (a fork can be renamed);
+# review-event runs, which also use the fork's workflows, have this repository as
+# head repository, so by the fork's branch name. pull_request_target runs, this job
+# included, use the base branch's workflows and are left alone.
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
-jq -r --arg repo_id "$HEAD_REPO_ID" \
-  '.workflow_runs[] | select((.head_repository.id | tostring) == $repo_id) | "\(.id) \(.status) \(.conclusion)"' \
-  "$tmp/runs.json" >"$tmp/runs.txt"
+jq -r --arg repo_id "$HEAD_REPO_ID" --arg ref "$HEAD_REF" '.workflow_runs[]
+  | select((.event == "pull_request" and (.head_repository.id | tostring) == $repo_id)
+      or ((.event == "pull_request_review" or .event == "pull_request_review_comment")
+        and .head_branch == $ref))
+  | "\(.id) \(.status) \(.conclusion)"' "$tmp/runs.json" >"$tmp/runs.txt"
 failed=0
 while read -r id status conclusion <&3; do
   if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then

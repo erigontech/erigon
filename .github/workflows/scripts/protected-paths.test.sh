@@ -13,23 +13,29 @@ fail=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Runs of the fork (id 42), the base repository and another fork, on two pages.
-# Run 105 comes from a review comment; run 106 is at another commit.
+# Runs at commit "head" unless noted, on two pages. The fork (id 42) is the head
+# repository of its pull_request and pull_request_target runs; its review-event
+# runs have the base repository (id 1) and the fork's branch instead. 106 is at
+# another commit, 107 is this job's own run, 108 belongs to a same-repository
+# branch, and 201/202/301 to other pull requests.
 cat >"$work/runs-page1.json" <<'EOF'
 {"workflow_runs":[
- {"id":101,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":102,"head_sha":"head","event":"pull_request","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":103,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
+ {"id":101,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":102,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":103,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
 ]}
 EOF
 cat >"$work/runs-page2.json" <<'EOF'
 {"workflow_runs":[
- {"id":105,"head_sha":"head","event":"pull_request_review_comment","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":106,"head_sha":"old","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":104,"head_sha":"head","event":"pull_request","status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":201,"head_sha":"head","event":"pull_request","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":202,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":301,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
+ {"id":105,"head_sha":"head","event":"pull_request_review_comment","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":106,"head_sha":"old","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":107,"head_sha":"head","event":"pull_request_target","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":108,"head_sha":"head","event":"pull_request_review","head_branch":"other","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":109,"head_sha":"head","event":"pull_request_review","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":104,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":201,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":202,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":301,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
 ]}
 EOF
 
@@ -79,7 +85,7 @@ run_case() {
   log=$(logfile "$name")
   : >"$log"
   out=$(env PATH="$work/bin:$PATH" WORK="$work" GH_LOG="$log" RUNNER_TEMP="$(mktemp -d "$work/tmp.XXXX")" \
-    REPO=erigontech/erigon PR=7 AUTHOR=someone BASE_SHA=base HEAD_SHA=head HEAD_REPO_ID=42 \
+    REPO=erigontech/erigon PR=7 AUTHOR=someone BASE_SHA=base HEAD_SHA=head HEAD_REPO_ID=42 HEAD_REF=feature \
     NOTIFICATION_TEAM=erigontech/notifications FAKE_PERM=read FAKE_STATE=open FAKE_FILES="$files" \
     "$@" bash "$script" 2>&1)
   rc=$?
@@ -103,7 +109,7 @@ expect_not() {
   if grep -qE -- "$2" "$(logfile "$1")"; then not_ok "$1: log has $2"; else ok "$1: log lacks $2"; fi
 }
 
-closes="101 102 105 104"
+closes="101 102 105 109 104"
 
 run_case "author with write access" 0 0 "" '.github/workflows/x.yml\n' FAKE_PERM=write
 run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
@@ -112,9 +118,9 @@ run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n
 expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
-expect_not "workflow change" 'runs/(103|106|201|202|301)'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/104/force-cancel$'
+expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/109/force-cancel$'
 expect_not "workflow change" 'RUNS-PIPED'
 
 # Every protected name, in a sub-directory, so that removing a pattern or making
@@ -155,8 +161,8 @@ else
   not_ok "long paths: want 20 cut lines"
 fi
 
-# The workflow must run with a base-branch token on every event that can start
-# runs of a closed pull request, and only for pull requests from forks.
+# The workflow must run with a base-branch token on each pull request event type
+# that can start runs of a closed pull request, and only for pull requests from forks.
 want_on='on:
   pull_request_target:
     types:
@@ -172,6 +178,11 @@ if [ "$(grep -E '^ *(- )?if:' "$workflow")" = '    if: github.event.pull_request
 else
   not_ok "workflow: conditions other than the job's fork check"
 fi
+
+# Every input of the script, except the runner's own RUNNER_TEMP, comes from the step env.
+for var in $(sed -n 's/^# Inputs (env): //p' "$script" | tr -d ',' | tr ' ' '\n' | grep -vx RUNNER_TEMP); do
+  if grep -qE "^ +$var: " "$workflow"; then ok "workflow: sets $var"; else not_ok "workflow: does not set $var"; fi
+done
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
