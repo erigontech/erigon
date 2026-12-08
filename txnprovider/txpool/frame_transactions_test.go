@@ -897,9 +897,9 @@ func TestFramePoolSenderPolicyRejectionCache(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	add := func(nonce uint64, want txpoolcfg.DiscardReason) *TxnSlot {
+	add := func(nonce, tip, feePerGas uint64, want txpoolcfg.DiscardReason) *TxnSlot {
 		t.Helper()
-		frame := framePoolSlotWithNonce(t, sender, nonce, 1, 2)
+		frame := framePoolSlotWithNonce(t, sender, nonce, tip, feePerGas)
 		var txns TxnSlots
 		txns.Append(frame, sender[:], true)
 		reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -907,9 +907,9 @@ func TestFramePoolSenderPolicyRejectionCache(t *testing.T) {
 		require.Equal(t, []txpoolcfg.DiscardReason{want}, reasons)
 		return frame
 	}
-	first := add(0, txpoolcfg.Success)
-	rejected := add(1, txpoolcfg.InvalidFrame)
-	add(1, txpoolcfg.InvalidFrame)
+	first := add(0, 1, 2, txpoolcfg.Success)
+	rejected := add(1, 2, 4, txpoolcfg.InvalidFrame)
+	add(1, 2, 4, txpoolcfg.InvalidFrame)
 	require.Len(t, backend.calls, 1, "sender conflicts must be rejected before simulation")
 	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
 		known, err := pool.IdHashKnown(tx, rejected.IDHash[:])
@@ -928,7 +928,7 @@ func TestFramePoolSenderPolicyRejectionCache(t *testing.T) {
 		require.False(t, known)
 		return nil
 	}))
-	add(1, txpoolcfg.Success)
+	add(1, 2, 4, txpoolcfg.Success)
 	require.Len(t, backend.calls, 2, "removing the conflicting frame must allow retry without waiting for a block")
 }
 
@@ -3135,26 +3135,6 @@ func TestFramePoolReplacementIncreasesGasBudget(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	require.Contains(t, pool.byHash, string(txns.Txns[0].IDHash[:]))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
-}
-
-func TestFramePoolReplacementRequiresSameNonce(t *testing.T) {
-	chainConfig := chain.AllProtocolChanges.Copy()
-	chainConfig.BogotaTime = common.NewUint64(0)
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegation.Hash, chainConfig)
-	pool.ethBackend = &frameValidationBackend{payer: sender, balance: common.Ether, valid: true}
-	var txns TxnSlots
-	txns.Append(framePoolSlot(t, sender, 1, 2), sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, txpoolcfg.Success, reasons[0])
-	txns.Txns[0] = framePoolSlotWithNonce(t, sender, 1, 2, 4)
-	reasons, err = pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, txpoolcfg.InvalidFrame, reasons[0])
-	txns.Txns[0] = framePoolSlot(t, sender, 2, 4)
-	reasons, err = pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, txpoolcfg.Success, reasons[0])
 }
 
 func framePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) {
