@@ -208,7 +208,7 @@ func TestOnAttestationUsesTargetShuffling(t *testing.T) {
 			}
 			store := newAttestationTestStore(t, fixture.cfg, headState, fixture.headRoot, fixture.attestationSlot, graph)
 			if test.headEpochOffset > 0 {
-				store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
+				store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
 			}
 			attestation := &solid.Attestation{
 				AggregationBits: aggregationBits(fixture.committeeSize(t, test.targetRoot), int(fixture.cfg.MaxValidatorsPerCommittee), fixture.committeePosition),
@@ -337,11 +337,11 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds)
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
 	headerCalls, blockCalls := graph.forkGraphCalls()
-	require.Zero(t, headerCalls)
+	require.Equal(t, 1, headerCalls)
 	require.Zero(t, blockCalls)
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds - 1)
@@ -426,8 +426,8 @@ func TestTargetBeaconCommitteeWaitersShareInFlightBuild(t *testing.T) {
 
 func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	fixture := newTargetShufflingFixture(t)
-	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
-	targetSlot := fixture.targetEpoch * fixture.cfg.SlotsPerEpoch
+	exactAgeTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 4, Root: fixture.targetRoot}
+	olderTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
 
 	for _, test := range []struct {
 		name      string
@@ -438,14 +438,14 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	}{
 		{
 			name:      "older than four epochs",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch + 1,
+			target:    olderTarget,
+			slot:      (fixture.targetEpoch + 5) * fixture.cfg.SlotsPerEpoch,
 			finalized: true,
 		},
 		{
 			name:      "exactly four epochs old",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch,
+			target:    exactAgeTarget,
+			slot:      (fixture.targetEpoch + 4) * fixture.cfg.SlotsPerEpoch,
 			wantRead:  true,
 			finalized: true,
 		},
@@ -470,9 +470,32 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+			require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 			require.Empty(t, graph.stateRoots())
 		})
 	}
+}
+
+func TestTargetBeaconCommitteeRejectsOverHorizonAcrossCacheWarmup(t *testing.T) {
+	fixture := newTargetShufflingFixture(t)
+	graph := fixture.forkGraph(false)
+	graph.states[fixture.targetRoot] = fixture.targetState
+	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
+	target := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
+
+	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+
+	_, err = store.getCheckpointState(target)
+	require.NoError(t, err)
+
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+	// A warm cache changes neither the status nor the error class of the refusal.
+	_, err = store.ResolveTargetCommittees(target, nil)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 }
 
 func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
@@ -624,7 +647,7 @@ func TestOnAttestationRandaoMixWrapUsesTargetState(t *testing.T) {
 	}
 	linkHeadersToBlocks(graph)
 	store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
-	store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
 	targetCommittee, err := targetState.GetBeaconCommitee(attestationSlot, committeeIndex)
 	require.NoError(t, err)
 	attestation := &solid.Attestation{
@@ -863,7 +886,7 @@ func newAttestationTestStore(
 	}
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	store.gloasWeightTree = newGloasWeightTree(store)
-	store.timeMs.Store((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
 	store.SetSynced(true)
 	return store
 }
