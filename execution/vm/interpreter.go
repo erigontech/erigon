@@ -113,7 +113,6 @@ type CallContext struct {
 	Contract        Contract
 	create          createGasPreparation
 	adoption        accounts.Code
-	writeAdoption   bool
 	slots           frameSlots
 	callee          calleeMemo
 	Stack           Stack

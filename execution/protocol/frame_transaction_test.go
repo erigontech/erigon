@@ -964,3 +964,72 @@ func TestFrameTransactionOpcodeStateFailureIsFatal(t *testing.T) {
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, readErr)
 }
+
+// setCodeFromFrameEnv returns a frame transaction environment with an adopter at 0x2000 and the code it
+// adopts at 0x5000, which stores 1 in slot 0.
+func setCodeFromFrameEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction, common.Address, []byte, []byte) {
+	t.Helper()
+	evm, tx := frameTestEnv(t)
+	ibs := evm.TransactionState()
+	adopter := common.HexToAddress("0x2000")
+	source := common.HexToAddress("0x5000")
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	adopted := program.New().Sstore(0, 1).Bytes()
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(source), adopted, tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetNonce(accounts.InternAddress(source), 1, tracing.NonceChangeUnspecified))
+	code := program.New().Push(source).Op(vm.SETCODEFROM, vm.POP, vm.STOP).Bytes()
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(adopter), code, tracing.CodeChangeUnspecified))
+	return evm, tx, adopter, code, adopted
+}
+
+// Each frame of a frame transaction is a top-level frame: its end writes the adoption, and the next frame
+// runs the adopted code.
+func TestFrameTransactionSetCodeFromNextFrameRunsAdoptedCode(t *testing.T) {
+	t.Parallel()
+	evm, tx, adopter, _, adopted := setCodeFromFrameEnv(t)
+	ibs := evm.TransactionState()
+	budget := mdgas.MdGas{Execution: 30_000, State: params.StateGasPerStorageSet}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameSender, Target: &adopter, Limits: budget},
+		{Mode: types.FrameSender, Target: &adopter, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	got, err := ibs.GetCode(accounts.InternAddress(adopter))
+	require.NoError(t, err)
+	require.Equal(t, adopted, got)
+	stored, err := ibs.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stored.Uint64(), "the second frame ran the adopted code")
+}
+
+// An adoption written at the end of a frame in an atomic batch is rolled back with the batch.
+func TestFrameTransactionSetCodeFromAtomicBatchRollback(t *testing.T) {
+	t.Parallel()
+	evm, tx, adopter, code, _ := setCodeFromFrameEnv(t)
+	ibs := evm.TransactionState()
+	failure := common.HexToAddress("0x3000")
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(failure), []byte{0x5f, 0x5f, 0xfd}, tracing.CodeChangeUnspecified))
+	budget := mdgas.MdGas{Execution: 30_000, State: params.StateGasPerStorageSet}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameSender, Flags: types.FrameAtomicBatch, Target: &adopter, Limits: budget},
+		{Mode: types.FrameSender, Flags: types.FrameAtomicBatch, Target: &adopter, Limits: budget},
+		{Mode: types.FrameSender, Target: &failure, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+	require.Equal(t, []uint64{1, 1, 1, 0}, []uint64{
+		result.FrameReceipts[0].Status, result.FrameReceipts[1].Status,
+		result.FrameReceipts[2].Status, result.FrameReceipts[3].Status,
+	})
+	got, err := ibs.GetCode(accounts.InternAddress(adopter))
+	require.NoError(t, err)
+	require.Equal(t, code, got, "the rollback restored the original code")
+	stored, err := ibs.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.True(t, stored.IsZero(), "the rollback discarded the adopted code's write")
+}

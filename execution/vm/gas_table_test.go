@@ -1103,8 +1103,8 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 	})
 }
 
-// The callee adopts other code in the first CALL and its original code in the second, which removes
-// the code write. No tracer is set, so only the gas function decides whether the memo is reused.
+// Repeated calls see the same code until the top-level frame returns. Once a frame
+// restores the original code, the callee can be cached again.
 func TestRepeatedCallRunsAdoptedAndRestoredCode(t *testing.T) {
 	t.Parallel()
 	cfg := chain.AllProtocolChanges.Copy()
@@ -1144,14 +1144,22 @@ func TestRepeatedCallRunsAdoptedAndRestoredCode(t *testing.T) {
 	})
 	defer s.Close()
 	evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vm.Config{})
-	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
-	require.NoError(t, err)
-	require.True(t, s.ReusesCallee(callee), "restoring the original code must remove the code write")
+	run := func(target accounts.Address, input []byte) {
+		t.Helper()
+		_, _, _, err := evm.Call(accounts.ZeroAddress, target, input, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	}
 	slot := func(n byte) uint64 {
 		v, err := s.GetState(callee, accounts.InternKey(common.Hash{31: n}))
 		require.NoError(t, err)
 		return v.Uint64()
 	}
-	require.Equal(t, uint64(2), slot(1), "the first and the third CALL run the original code")
-	require.Equal(t, uint64(1), slot(2), "the second CALL runs the adopted code")
+
+	run(callee, []byte{1})
+	require.False(t, s.ReusesCallee(callee), "installing the adopted code must invalidate the cached callee")
+	run(caller, nil)
+	require.Equal(t, uint64(3), slot(2), "all three nested calls run the adopted code before the original is restored")
+	require.True(t, s.ReusesCallee(callee), "restoring the original code must remove the code write")
+	run(caller, nil)
+	require.Equal(t, uint64(4), slot(1), "the initial call and all three calls after restoration run the original code")
 }

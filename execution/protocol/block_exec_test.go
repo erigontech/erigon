@@ -30,11 +30,13 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 // A system call runs in the block's environment: only the caller is SYSTEM_ADDRESS, COINBASE stays the fee recipient.
@@ -63,6 +65,52 @@ func TestSysCallContractSeesBlockCoinbase(t *testing.T) {
 	var want uint256.Int
 	want.SetBytes(coinbase[:])
 	require.Equal(t, want.Hex(), got.Hex())
+}
+
+func TestSystemCallsShareCreatedAccountsAndCommitAdoptionsPerCall(t *testing.T) {
+	t.Parallel()
+	cfg := chain.TestChainOsakaConfig.Copy()
+	cfg.AmsterdamTime, cfg.BogotaTime = common.NewUint64(0), common.NewUint64(0)
+	header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(7), ParentBeaconBlockRoot: new(common.Hash)}
+	ts := state.New(state.NewNoopReader()).WithTxContext(1, -1)
+	defer ts.Close()
+
+	template := common.HexToAddress("0xa000")
+	firstAdopter := common.HexToAddress("0xa001")
+	secondAdopter := common.HexToAddress("0xa002")
+	runtime := []byte{byte(vm.STOP)}
+	initcode := program.New().ReturnData(runtime).Bytes()
+	child := types.CreateAddress2(params.BeaconRootsAddress.Value(), common.Hash{}, accounts.NewCode(initcode).Hash)
+
+	// The first system call creates a source and calls a helper that adopts existing code.
+	first := program.New().Create2(initcode, 0).Op(vm.POP).
+		Call(nil, firstAdopter, 0, 0, 0, 0, 0).Op(vm.POP)
+	// The second observes the first adoption, then tries to adopt the newly created source.
+	second := program.New().Push(firstAdopter).Op(vm.EXTCODEHASH, vm.PUSH0, vm.SSTORE).
+		Call(nil, secondAdopter, 0, 0, 0, 0, 0).Op(vm.POP)
+	for addr, code := range map[common.Address][]byte{
+		params.BeaconRootsAddress.Value():    first.Bytes(),
+		params.HistoryStorageAddress.Value(): second.Bytes(),
+		template:                             runtime,
+		firstAdopter:                         program.New().Push(template).Op(vm.SETCODEFROM, vm.STOP).Bytes(),
+		secondAdopter:                        program.New().Push(child).Op(vm.SETCODEFROM).Push(1).Op(vm.ADD, vm.PUSH0, vm.SSTORE).Bytes(),
+	} {
+		require.NoError(t, ts.SetCode(accounts.InternAddress(addr), code, tracing.CodeChangeUnspecified))
+	}
+	engine := merge.New(ethash.NewFaker())
+	require.NoError(t, InitializeBlockExecution(engine, nil, header, cfg, ts, log.New(), nil))
+	blockContext := NewEVMBlockContext(header, nil, engine, accounts.NilAddress, cfg)
+	writes, err := ts.FinalizedWrites(blockContext.Rules(cfg))
+	require.NoError(t, err)
+	deployed, ok := writes.GetCode(accounts.InternAddress(child))
+	require.True(t, ok)
+	require.Equal(t, runtime, deployed.Val.Bytes)
+	observedHash, ok := writes.GetStorage(params.HistoryStorageAddress, accounts.ZeroKey)
+	require.True(t, ok)
+	require.Equal(t, accounts.NewCode(runtime).Hash.Value(), common.Hash(observedHash.Val.Bytes32()))
+	result, ok := writes.GetStorage(accounts.InternAddress(secondAdopter), accounts.ZeroKey)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), result.Val.Uint64(), "the helper ran and SETCODEFROM returned zero")
 }
 
 func TestGetHashFnWithoutHeaderReader(t *testing.T) {

@@ -48,6 +48,11 @@ var (
 	ErrInvalidCode              = errors.New("invalid code")
 	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
 
+	// ErrCodeChangeInDelegatedContext means that the executing code cannot adopt for this account.
+	ErrCodeChangeInDelegatedContext = errors.New("code change in delegated context")
+	// ErrCodeAdoptionWithReturnData means that initcode adopted code and returned nonempty output.
+	ErrCodeAdoptionWithReturnData = errors.New("code adoption with return data")
+
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")
@@ -172,6 +177,8 @@ const (
 	VMErrorInvalidSubroutineEntry
 	VMErrorInvalidRetsub
 	VMErrorReturnStackExceeded
+	VMErrorCodeCodeChangeInDelegatedContext
+	VMErrorCodeCodeAdoptionWithReturnData
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -185,6 +192,9 @@ func vmErrorCodeFromErr(err error) int {
 		// write protection from a dynamic gas function as "%w: %w" over ErrOutOfGas,
 		// so both match and write protection must take precedence.
 		return VMErrorCodeWriteProtection
+	case errors.Is(err, ErrCodeChangeInDelegatedContext):
+		// Checked before ErrOutOfGas for the same reason: SETCODEFROM halts from its dynamic gas function.
+		return VMErrorCodeCodeChangeInDelegatedContext
 	case errors.Is(err, ErrOutOfGas):
 		return VMErrorCodeOutOfGas
 	case errors.Is(err, ErrCodeStoreOutOfGas):
@@ -207,6 +217,8 @@ func vmErrorCodeFromErr(err error) int {
 		return VMErrorCodeGasUintOverflow
 	case errors.Is(err, ErrInvalidCode):
 		return VMErrorCodeInvalidCode
+	case errors.Is(err, ErrCodeAdoptionWithReturnData):
+		return VMErrorCodeCodeAdoptionWithReturnData
 	case errors.Is(err, ErrNonceUintOverflow):
 		return VMErrorCodeNonceUintOverflow
 	case errors.Is(err, ErrInvalidSubroutineEntry):

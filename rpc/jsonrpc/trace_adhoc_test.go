@@ -3919,3 +3919,18 @@ func TestTraceCallConfigAcceptsKnownTracerConfigMember(t *testing.T) {
 		require.True(t, cfg.IncludePrecompiles, in)
 	}
 }
+
+// The interpreter wraps the SETCODEFROM own-code halt (EIP-8298) in vm.ErrOutOfGas, as it wraps every error of a
+// dynamic gas function. The label keeps the own-code halt.
+func TestOeTracerCodeChangeInDelegatedContextLabel(t *testing.T) {
+	result := &TraceCallResult{}
+	hooks := (&OeTracer{r: result}).Tracer().Hooks
+	halt := fmt.Errorf("%w: %w", vm.ErrOutOfGas, vm.ErrCodeChangeInDelegatedContext)
+	hooks.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 1000}, uint256.Int{}, nil)
+	hooks.EmitEnter(1, byte(vm.DELEGATECALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 900}, uint256.Int{}, nil)
+	hooks.EmitExit(1, nil, mdgas.MdGasUsage{Execution: 900}, halt, false)
+	hooks.EmitExit(0, nil, mdgas.MdGasUsage{Execution: 1000}, nil, false)
+	require.Len(t, result.Trace, 2)
+	require.Equal(t, "code change in delegated context", result.Trace[1].Error)
+	require.Nil(t, result.Trace[1].Result)
+}

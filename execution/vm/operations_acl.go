@@ -29,11 +29,13 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// gasSetCodeFrom checks each account access charge before reading that account.
-// It saves a valid source for opSetCodeFrom even when the destination already has the same code.
+// gasSetCodeFrom checks each account access charge before reading that account (EIP-8298).
+// It saves a valid source for opSetCodeFrom, which records its code as pending.
 func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
 	if evm.readOnly {
 		return mdgas.MdGasCost{}, ErrWriteProtection
@@ -45,15 +47,27 @@ func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint6
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract():
 		return mdgas.MdGasCost{}, ErrWriteProtection
 	}
-	source := scope.peekAddress(evm)
 	ts := evm.TransactionState()
+	// Check the executing code before charging for or warming the source.
+	current, err := ts.GetCodeHash(scope.Address())
+	if err != nil {
+		return mdgas.MdGasCost{}, err
+	}
+	own, err := runsOwnCode(ts, scope, current)
+	if err != nil {
+		return mdgas.MdGasCost{}, err
+	}
+	if !own {
+		return mdgas.MdGasCost{}, ErrCodeChangeInDelegatedContext
+	}
+	source := scope.peekAddress(evm)
 	tracer := evm.Config().Tracer
 	cost := mdgas.MdGasCost{Execution: codeAccessGas(ts, source, tracer)}
 	if available.Execution < cost.Execution {
 		return cost, ErrOutOfGas
 	}
 	recordCodeAccess(ts, source, tracer)
-	scope.adoption, scope.writeAdoption = accounts.Code{}, false
+	scope.adoption = accounts.Code{}
 	code, err := ts.ResolveCode(source, false)
 	if err != nil {
 		return cost, err
@@ -65,16 +79,36 @@ func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint6
 	if available.Execution < cost.Execution {
 		return cost, ErrOutOfGas
 	}
-	current, err := ts.GetCodeHash(scope.Address())
-	if err != nil {
-		return cost, err
-	}
 	scope.adoption = code
-	scope.writeAdoption = current != code.Hash
-	if scope.writeAdoption {
+	// A second adoption pays for a write only if it changes the pending hash.
+	replaced := current
+	if pending, ok := ts.PendingCode(scope.Address()); ok {
+		replaced = pending.Hash
+	}
+	if replaced != code.Hash {
 		cost.Execution += params.AccountWriteCostEIP8038
 	}
 	return cost, nil
+}
+
+// EIP-8298 permits SETCODEFROM in the account's creation frame, its deployed code,
+// or the code named by its EIP-7702 delegation. Deployed code is identified by hash,
+// so a call through a different address that holds the same code also qualifies.
+func runsOwnCode(ts *state.TransactionState, scope *CallContext, current accounts.CodeHash) (bool, error) {
+	if current.IsEmpty() {
+		return scope.Contract.creation, nil
+	}
+	expected := current
+	code, err := ts.GetCode(scope.Address())
+	if err != nil {
+		return false, err
+	}
+	if delegate, ok := types.ParseDelegation(code); ok {
+		if expected, err = ts.GetCodeHash(delegate); err != nil {
+			return false, err
+		}
+	}
+	return scope.Contract.CodeHash == expected, nil
 }
 
 func makeGasSStoreFunc(clearingRefund uint64) gasFunc {

@@ -59,7 +59,8 @@ func testCtx() *vmContext {
 func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *chain.Config, contractCode []byte) (json.RawMessage, error) {
 	//c := vm.NewJumpDestCache(16)
 	var (
-		env             = vm.NewEVM(vmctx.blockCtx, vmctx.txCtx, state.New(state.NewNoopReader()), chaincfg, vm.Config{Tracer: tracer.Hooks})
+		ts              = state.New(state.NewNoopReader())
+		env             = vm.NewEVM(vmctx.blockCtx, vmctx.txCtx, ts, chaincfg, vm.Config{Tracer: tracer.Hooks})
 		gasLimit uint64 = 31000
 		startGas        = mdgas.MdGas{Execution: 10000}
 		value           = uint256.Int{}
@@ -68,6 +69,11 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *chain.Config, 
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x1, 0x0}
 	if contractCode != nil {
 		contract.Code = contractCode
+	}
+	contract.CodeHash = accounts.NewCode(contract.Code).Hash
+	// The executing account holds the code, as it would after a call.
+	if err := ts.SetCode(contract.Address(), contract.Code, tracing.CodeChangeUnspecified); err != nil {
+		return nil, err
 	}
 
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, gasLimit, nil, nil), contract.Caller())

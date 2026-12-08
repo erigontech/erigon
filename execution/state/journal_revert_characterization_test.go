@@ -250,6 +250,33 @@ func TestJournalRevert_FrameTransient(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, key), "revert restores transient storage after a frame reset")
 }
 
+// A SETCODEFROM recording replaces the pending code of an account (EIP-8298).
+// Reverting it restores the earlier pending code, or removes the entry when there was none.
+func TestJournalRevert_PendingCode(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xfa, 0x05})
+	first := accounts.NewCode([]byte{0x00})
+	second := accounts.NewCode([]byte{0x5b, 0x00})
+	ts := revertIBS(&emptyReader{})
+
+	outer := ts.PushSnapshot()
+	ts.SetPendingCode(addr, first)
+	inner := ts.PushSnapshot()
+	ts.SetPendingCode(addr, second)
+	got, ok := ts.PendingCode(addr)
+	require.True(t, ok)
+	require.Equal(t, second.Hash, got.Hash)
+
+	ts.RevertToSnapshot(inner, nil)
+	got, ok = ts.PendingCode(addr)
+	require.True(t, ok)
+	require.Equal(t, first.Hash, got.Hash, "revert restores the earlier pending code")
+
+	ts.RevertToSnapshot(outer, nil)
+	_, ok = ts.PendingCode(addr)
+	require.False(t, ok, "revert removes a pending code that did not exist before")
+}
+
 // A storage charge records the frame that owns the refund. Reverting the owner
 // change has two branches: a freshly installed owner (no prior owner) is removed,
 // and an owner that overwrote an earlier frame's is restored to that earlier frame
@@ -426,6 +453,7 @@ var journalKindRevertCoverage = map[entryKind]string{
 	kindFrameStateGas:        "TestJournalRevert_FrameStateGas",
 	kindFrameTransient:       "TestJournalRevert_FrameTransient",
 	kindFrameStorageOwner:    "TestJournalRevert_FrameStorageOwner",
+	kindPendingCode:          "TestJournalRevert_PendingCode",
 }
 
 func TestJournalRevertCoverageComplete(t *testing.T) {

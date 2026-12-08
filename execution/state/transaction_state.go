@@ -154,6 +154,9 @@ type TransactionState struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// Code hashes recorded by SETCODEFROM (EIP-8298) and not yet written.
+	pendingCode map[accounts.Address]accounts.Code
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal      *journal
@@ -1476,10 +1479,14 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 	return ts.setCode(addr, canonical, reason)
 }
 
-// AdoptCode keeps the source's hash and copies its bytecode because the write
-// can outlive the database transaction that supplied the bytes. Writes and undo
-// entries share one copy per hash, even when different accounts adopt the code.
+// AdoptCode writes bytecode that is already deployed, keeping an owned copy for the write set.
 func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
+	return ts.setCode(addr, ts.ownAdoptedCode(code), tracing.CodeChangeAdoption)
+}
+
+// Pending and committed adoptions can outlive the read that supplied the bytecode.
+// The journal keeps one copy per hash for the transaction.
+func (ts *TransactionState) ownAdoptedCode(code accounts.Code) accounts.Code {
 	j := ts.journal
 	if j.adoptedCode == nil {
 		j.adoptedCode = make(map[accounts.CodeHash][]byte)
@@ -1490,7 +1497,65 @@ func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code)
 		j.adoptedCode[code.Hash] = owned
 	}
 	code.Bytes = owned
+	return code
+}
+
+// PendingCode returns the code that SETCODEFROM (EIP-8298) recorded for addr and has not yet written.
+func (ts *TransactionState) PendingCode(addr accounts.Address) (accounts.Code, bool) {
+	code, ok := ts.pendingCode[addr]
+	return code, ok
+}
+
+// SetPendingCode records code as the pending code of addr, replacing any earlier one.
+// A revert of the enclosing frame restores the earlier pending code.
+func (ts *TransactionState) SetPendingCode(addr accounts.Address, code accounts.Code) {
+	if ts.pendingCode == nil {
+		ts.pendingCode = make(map[accounts.Address]accounts.Code)
+	}
+	prev, had := ts.pendingCode[addr]
+	if had && prev.Hash == code.Hash {
+		return
+	}
+	ts.journal.pendingCodeChange(addr, prev, had)
+	ts.pendingCode[addr] = ts.ownAdoptedCode(code)
+}
+
+// CommitPendingCode writes the pending code of addr, if any, and clears it.
+// It writes nothing when the account already holds that code hash.
+func (ts *TransactionState) CommitPendingCode(addr accounts.Address) error {
+	code, ok := ts.pendingCode[addr]
+	if !ok {
+		return nil
+	}
+	current, err := ts.GetCodeHash(addr)
+	if err != nil {
+		return err
+	}
+	ts.journal.pendingCodeChange(addr, code, true)
+	delete(ts.pendingCode, addr)
+	if current == code.Hash {
+		return nil
+	}
 	return ts.setCode(addr, code, tracing.CodeChangeAdoption)
+}
+
+// CommitAllPendingCode writes every pending code, as the end of a successful top-level frame does.
+// Accounts are written in address order, so the journal and the tracer see a deterministic order.
+func (ts *TransactionState) CommitAllPendingCode() error {
+	if len(ts.pendingCode) == 0 {
+		return nil
+	}
+	addrs := make([]accounts.Address, 0, len(ts.pendingCode))
+	for addr := range ts.pendingCode {
+		addrs = append(addrs, addr)
+	}
+	slices.SortFunc(addrs, accounts.Address.Cmp)
+	for _, addr := range addrs {
+		if err := ts.CommitPendingCode(addr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ts *TransactionState) setCode(addr accounts.Address, canonical accounts.Code, reason tracing.CodeChangeReason) error {
@@ -2446,6 +2511,7 @@ func (ts *TransactionState) StampReceipt(receipt *types.Receipt) {
 
 func (ts *TransactionState) clearJournalAndRefund() {
 	ts.journal.Reset()
+	ts.pendingCode = nil
 	ts.revisions.reset()
 	ts.refund = uint64(0)
 }

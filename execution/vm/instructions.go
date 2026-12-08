@@ -1452,9 +1452,7 @@ func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		return pc, nil, nil
 	}
 	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
-	}
+	evm.TransactionState().SetPendingCode(scope.Address(), scope.adoption)
 	return pc, nil, nil
 }
 

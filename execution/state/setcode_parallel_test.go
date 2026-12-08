@@ -375,11 +375,12 @@ func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
 
 	code, err := ts.ResolveCode(source, false)
 	require.NoError(t, err)
-	require.NoError(t, ts.AdoptCode(adopter, code))
+	ts.SetPendingCode(adopter, code)
+	clear(reader.code) // The pending hash must keep the bytes read when it was recorded.
+	require.NoError(t, ts.CommitPendingCode(adopter))
 	writes, err := ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	clear(reader.code) // The reader can reuse these bytes once its transaction closes.
 	write, ok := writes.GetCode(adopter)
 	require.True(t, ok)
 	require.Equal(t, want, write.Val)
@@ -394,7 +395,8 @@ func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
 	ts.WithTxContext(1, 0)
 	adopt := func(addr accounts.Address, code accounts.Code) *byte {
 		t.Helper()
-		require.NoError(t, ts.AdoptCode(addr, code))
+		ts.SetPendingCode(addr, code)
+		require.NoError(t, ts.CommitPendingCode(addr))
 		stored, err := ts.GetCode(addr)
 		require.NoError(t, err)
 		require.Equal(t, code.Bytes, stored)
