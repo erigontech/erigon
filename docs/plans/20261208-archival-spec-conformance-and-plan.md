@@ -109,6 +109,45 @@ then the `chain.toml` comparison cannot distinguish a real divergence from an
 assembly difference, which is the sense in which its "retire bug" message
 misleads.
 
+## 4a. Parts until confirmed — the mechanism already in the tree
+
+R4 and R5 say a set becomes readable in one step and is destroyed in one step.
+The downloader already implements that, and does it by naming: the torrent
+client is given `UsePartFiles` (`db/downloader/downloader.go:2664`), so it
+writes `<name>.part` and renames to the final name on completion. A reader
+never sees a partial file under a real name, and a part cannot be mistaken for
+the artefact.
+
+The local producers do not. `dumpRange` passes `f.Path` - the final `.seg`
+name - straight to `seg.NewCompressor`, and on failure calls
+`RemoveFile(f.Path)`. Index builders do the same: the destination is derived
+from the primary's own directory (`db/snaptype/type.go:557`,
+`db/snaptype2/block_types.go:257`), so an accessor is written over whatever
+sits at that name. Partial artefacts are therefore created under real names and
+cleaned up afterwards, rather than never existing.
+
+**The model to follow is the torrent one: every constituent is a part until the
+set is confirmed.** That is the same statement as `establishing(by, gen)`
+holding members until `finish`, so the spec state would be expressed by the
+filesystem rather than tracked beside it. What it buys, beyond atomicity:
+
+- A verifying rebuild is just a part that is never confirmed. No copy of the
+  primary, and no way to clobber the accessor being checked - which is what
+  makes the offset-level conformance check affordable instead of slow.
+- Two producers racing one coordinate collide at confirmation, where ownership
+  is already decided, instead of in the bytes of a live file. That is the shape
+  of 2026-12-08's panic: retire wrote a canonical `.seg` name while the
+  downloader owned it, and a reader got one producer's primary beside the
+  other's accessor.
+- Destruction gets the same handle: a set being destroyed is no longer at its
+  real name, so R6 (nothing may create a member of a set being destroyed)
+  stops needing a guard per producer.
+
+This is a mechanism, not a new requirement - R4 to R6 already say it. It is
+listed here because the gap analysis's answer to ownership was "wire the
+verbs", and the verbs are cheaper to wire against parts than against live
+names.
+
 ## 5. The one thing the spec does not settle
 
 Both `Builder` and `Downloader` hold `Establish`, `Add`, `Publish` and
