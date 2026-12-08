@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -190,6 +191,22 @@ func TestOverlayGetLogsStateOverrideWithoutRules(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
 	require.Equal(t, controlTarget, logs[0].Address)
+}
+
+func TestOverlayGetLogsRejectsInvalidPrecompileMove(t *testing.T) {
+	failedTarget := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	target := common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	revertCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT)}
+	logCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
+	setup := newOverlayGetLogsTestSetup(t, map[common.Address][]byte{failedTarget: revertCode, target: logCode}, failedTarget, 100_000, target)
+
+	moveTo := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	_, err := setup.api.GetLogs(setup.m.Ctx, filters.FilterCriteria{
+		FromBlock: setup.blockNumber,
+		ToBlock:   setup.blockNumber,
+		Addresses: []common.Address{target},
+	}, &ethapi.StateOverrides{accounts.InternAddress(target): {MovePrecompileTo: &moveTo}}, setup.rules)
+	require.ErrorContains(t, err, "is not a precompile")
 }
 
 // Raising an out-of-gas transaction's limit to the RPC cap would make it
@@ -672,7 +689,7 @@ func insertConstructorTx(t *testing.T, m *execmoduletester.ExecModuleTester, txn
 func deployedCode(t *testing.T, m *execmoduletester.ExecModuleTester, address common.Address) hexutil.Bytes {
 	t.Helper()
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	code, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetCode(m.Ctx, address, &latest)
+	code, err := ethGetCode(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil), m.Ctx, address, &latest)
 	require.NoError(t, err)
 	return code
 }
@@ -1163,7 +1180,7 @@ func TestCallConstructorRejectsLookupOfAnotherPosition(t *testing.T) {
 			binary.BigEndian.PutUint64(entry[:8], block.NumberU64())
 			binary.BigEndian.PutUint64(entry[8:], txNum)
 			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-				return tx.Put(kv.TxLookup, creationHash[:], entry)
+				return tx.Put(kv.TxLookup, rawdb.TxLookupKey(block.NumberU64(), creationHash), entry)
 			}))
 			_, err := api.CallConstructor(ctx, types.CreateAddress(testAddr, 0), replacement)
 			require.EqualError(t, err, "could not find txn hash")

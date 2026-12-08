@@ -82,6 +82,11 @@ type randaoDelta struct {
 	delta common.Hash
 }
 
+type stallObservation struct {
+	clockSlot   uint64
+	highestSeen uint64
+}
+
 type finalityCheckpoints struct {
 	finalizedCheckpoint         solid.Checkpoint
 	currentJustifiedCheckpoint  solid.Checkpoint
@@ -103,9 +108,11 @@ type pendingEnvelopeRetryBooking struct {
 }
 
 type ForkChoiceStore struct {
+	fastConfirmation       *fastConfirmationTracker
 	timeMs                 atomic.Uint64
 	highestSeen            atomic.Uint64
 	highestSeenRoot        atomic.Value // common.Hash
+	stallObservation       atomic.Pointer[stallObservation]
 	blocksProcessing       atomic.Int64
 	blockImportPrepareHook func()
 	blockImportsInFlight   map[common.Hash]chan struct{}
@@ -666,6 +673,24 @@ func (f *ForkChoiceStore) HighestSeen() uint64 {
 	return f.highestSeen.Load()
 }
 
+func HeadSlotReady(highestSeen, currentSlot uint64) bool {
+	return highestSeen+8 >= currentSlot
+}
+
+func (f *ForkChoiceStore) StallObserved(currentSlot uint64) bool {
+	observation := f.stallObservation.Load()
+	return observation != nil && f.highestSeen.Load() <= observation.highestSeen &&
+		currentSlot < observation.clockSlot+f.beaconCfg.SlotsPerEpoch
+}
+
+func (f *ForkChoiceStore) MarkStallObserved(clockSlot, highestSeen uint64) {
+	f.stallObservation.Store(&stallObservation{clockSlot: clockSlot, highestSeen: highestSeen})
+}
+
+func (f *ForkChoiceStore) ClearStallObserved() {
+	f.stallObservation.Store(nil)
+}
+
 // HasImportedDescendantAfter reports whether a block imported on top of root, on a branch that
 // passes get_head's justification and finalization filter and that an invalidation did not cut
 // off, is past slot. A correct head has no such descendant, since get_head walks down to a leaf,
@@ -831,6 +856,10 @@ func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 func (f *ForkChoiceStore) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.finalizedExecutionHashLocked(eth2Root)
+}
+
+func (f *ForkChoiceStore) finalizedExecutionHashLocked(eth2Root common.Hash) common.Hash {
 	if bid := f.executionPayloadBid(eth2Root); bid != nil {
 		return bid.ParentBlockHash
 	}
@@ -1215,6 +1244,10 @@ func (f *ForkChoiceStore) IsPayloadVerified(blockRoot common.Hash) bool {
 		return false
 	}
 	return f.forkGraph.HasEnvelope(blockRoot) && !f.payloadExecutionHashInvalidated(blockRoot)
+}
+
+func (f *ForkChoiceStore) fullPayloadInvalid(root common.Hash) bool {
+	return f.IsEnvelopeRejected(root) || f.forkGraph.IsBlockInvalid(root) || f.payloadExecutionHashInvalidated(root)
 }
 
 func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash) bool {

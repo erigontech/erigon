@@ -2302,6 +2302,10 @@ func (g *getFinalizedExecutionHashForkGraph) CommitChainSegment(*fork_graph.Chai
 func (g *getFinalizedExecutionHashForkGraph) SetNextEpochState(common.Hash, *state.CachingBeaconState) {
 }
 
+func (g *getFinalizedExecutionHashForkGraph) ViewNextEpochState(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error) {
+	return false, nil
+}
+
 func (g *getFinalizedExecutionHashForkGraph) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool) {
 	g.getStateMu.Lock()
 	g.getHeaderCalls++

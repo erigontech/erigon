@@ -85,6 +85,7 @@ type Antiquary struct {
 	// set to nil
 	currentState        *state.CachingBeaconState
 	balances32          []byte
+	rawBuf              []byte
 	stateScannedThrough uint64
 	// maxSlotsPerCommit bounds how many slots the antiquary accumulates into one
 	// mdbx transaction. A very large commit overflows libmdbx's gc_fill_returned
@@ -526,6 +527,11 @@ func (s *Antiquary) removeBlockOverlaps() {
 func (s *Antiquary) NotifyBackfilled() {
 	// we set up the range for [lowestRawSlot, finalized]
 	s.backfilled.Store(true) // this is the lowest slot not in snapshots
+}
+
+// Backfilled reports whether NotifyBackfilled has been called.
+func (s *Antiquary) Backfilled() bool {
+	return s.backfilled.Load()
 }
 
 func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
