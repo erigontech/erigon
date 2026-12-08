@@ -52,19 +52,16 @@ const DefaultPieceSize = 16 << 20
 
 // PieceSize is the piece length used for new metainfo. Override it with DOWNLOADER_PIECE_SIZE. A
 // different piece length gives a different infohash for the same file.
-var PieceSize = func() int64 {
-	size, err := pieceSizeFromEnv()
-	panicif.Err(err)
-	return size
-}()
+var PieceSize = pieceSizeFromEnv()
 
-// BEP 52 requires a power of two of at least 16 KiB.
-func pieceSizeFromEnv() (int64, error) {
+// BEP 52 requires a power of two of at least 16 KiB. libtorrent refuses to create pieces over
+// 128 MiB, and other clients may not load them.
+func pieceSizeFromEnv() int64 {
 	size := int64(dbg.EnvDataSize("DOWNLOADER_PIECE_SIZE", DefaultPieceSize))
-	if size < 16<<10 || size&(size-1) != 0 {
-		return 0, fmt.Errorf("DOWNLOADER_PIECE_SIZE must be a power of two of at least 16KB, got %d bytes", size)
+	if size < 16<<10 || size > 128<<20 || size&(size-1) != 0 {
+		panic(fmt.Sprintf("DOWNLOADER_PIECE_SIZE must be a power of two from 16KB to 128MB, got %d bytes", size))
 	}
-	return size, nil
+	return size
 }
 
 // DefaultNetworkChunkSize - how much data request per 1 network call to peer.
