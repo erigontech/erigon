@@ -263,6 +263,37 @@ func TestProcessAndStoreBlockSkipsUnchangedFinalizedSlotWrite(t *testing.T) {
 	require.Equal(t, 2, db.updates)
 }
 
+func TestProcessAndStoreBlockWritesFinalizedSlotReadInWriteTx(t *testing.T) {
+	store := mock_services.NewForkChoiceStorageMock(t)
+	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot
+	db := &blockDBError{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+	service := &blockService{db: db, forkchoiceStore: store}
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 1
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.RwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, common.Hash(root), block.Block.Slot)
+	}))
+
+	advanced := uint64(blockServiceFinalizedWriteTestSlot + 32)
+	db.beforeUpdate = func() { store.FinalizedSlotVal = advanced }
+	_, err = service.processAndStoreBlock(t.Context(), block, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, db.updates)
+
+	var stored uint64
+	require.NoError(t, db.RwDB.View(t.Context(), func(tx kv.Tx) error {
+		stored, err = beacon_indicies.ReadHighestFinalized(tx)
+		return err
+	}))
+	require.Equal(t, advanced, stored)
+
+	_, err = service.processAndStoreBlock(t.Context(), block, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, db.updates)
+}
+
 func TestPendingGossipRetriesAcceptedScheduledBlockAfterExpiry(t *testing.T) {
 	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
 	service := api.(*blockService)

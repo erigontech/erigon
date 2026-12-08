@@ -1328,9 +1328,10 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		b.emitter.NotifyBlockIndicesChanged()
 	}
 
-	finalizedSlot := b.forkchoiceStore.FinalizedSlot()
-	if b.lastFinalizedSlotWritten.Load() != int64(finalizedSlot) {
+	if b.lastFinalizedSlotWritten.Load() != int64(b.forkchoiceStore.FinalizedSlot()) {
+		var finalizedSlot uint64
 		err := b.db.Update(ctx, func(tx kv.RwTx) error {
+			finalizedSlot = b.forkchoiceStore.FinalizedSlot()
 			return beacon_indicies.WriteHighestFinalized(tx, finalizedSlot)
 		})
 		if err != nil && !isCallerCancellation(ctx, err) {
