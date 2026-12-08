@@ -204,6 +204,17 @@ members.
 
 ### 6.2 Constraints the distribution depends on
 
+**These constraints are the difference between a private and a public
+archive.** A private archive only has to be self-consistent: one operator, one
+copy, and writing the newest format is unambiguously right. A public archive
+requires independent suppliers to produce byte-identical artefacts for the same
+name, because that is what lets any of them verify, substitute or replace any
+other. Every constraint below is a consequence of that, which is why none of
+them can be settled by whoever is editing the producer - a locally
+self-justified choice can silently return a stretch of history to private
+status, where only its original holder can supply the bytes and no one else can
+produce them.
+
 Reproducing a file from its content is what lets a node check an advertised
 root it did not download, and what lets any node other than the original
 producer serve a name. Three things determine the bytes, and all three must be
