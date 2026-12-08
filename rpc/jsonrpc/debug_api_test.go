@@ -972,7 +972,7 @@ func TestUnpricedBlobsIgnoreBlobBaseFeeOverride(t *testing.T) {
 
 	require.Equal(t, zeroWord, callDebugTraceCall(t, c.debugAPI(), args, overrides))
 
-	result, err := newTestEthAPIWithFilters(t, c.m).Call(context.Background(), args, nil, nil, overrides)
+	result, err := ethCall(newTestEthAPIWithFilters(t, c.m), context.Background(), args, nil, nil, overrides)
 	require.NoError(t, err)
 	require.Equal(t, zeroWord, result.String())
 }
@@ -1384,6 +1384,13 @@ func TestAccountRange(t *testing.T) {
 		n := rpc.BlockNumber(1)
 		_, err := api.AccountRange(m.Ctx, rpc.BlockNumberOrHash{BlockNumber: &n}, key21, 10, true, true, nil)
 		require.ErrorContains(t, err, "at most 20 bytes")
+	})
+	t.Run("byte array element out of range returns error", func(t *testing.T) {
+		n := rpc.BlockNumber(1)
+		for _, b := range []float64{0x53 + 256, -1, 83.5} {
+			_, err := api.AccountRange(m.Ctx, rpc.BlockNumberOrHash{BlockNumber: &n}, []any{b, float64(0x7e)}, 10, true, true, nil)
+			require.ErrorContains(t, err, "invalid byte value", "element %v", b)
+		}
 	})
 }
 

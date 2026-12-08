@@ -292,6 +292,21 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	return head.root, head.slot, true
 }
 
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	if !s.enabled {
+		return false
+	}
+	selected := s.selectedHead.Load()
+	if testHookAfterSelectedHeadLoad != nil {
+		testHookAfterSelectedHeadLoad()
+	}
+	published := s.stateHead.Load()
+	current := s.selectedHead.Load()
+	return selected != nil && published != nil && current != nil && selected.root == published.root && current.root == selected.root
+}
+
+var testHookAfterSelectedHeadLoad func()
+
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 	s.accessLock.RLock()
 	defer s.accessLock.RUnlock()
