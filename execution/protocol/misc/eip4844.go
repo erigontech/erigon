@@ -164,19 +164,11 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 }
 
 func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
-	if expectedBlobHashes == nil {
-		return ErrNilBlobHashes
-	}
 	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
 	for _, txn := range *transactions {
-		for _, h := range txn.GetBlobHashes() {
-			if h[0] != kzg.BlobCommitmentVersionKZG {
-				return ErrInvalidVersionedHash
-			}
-			actualBlobHashes = append(actualBlobHashes, h)
-		}
+		actualBlobHashes = append(actualBlobHashes, txn.GetBlobHashes()...)
 	}
-	return validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
+	return ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
 }
 
 func ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes, actualBlobHashes []common.Hash) error {
@@ -188,10 +180,6 @@ func ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expec
 			return ErrInvalidVersionedHash
 		}
 	}
-	return validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
-}
-
-func validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes, actualBlobHashes []common.Hash) error {
 	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
 		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
 		return ErrMaxBlobGasUsed
