@@ -359,7 +359,7 @@ func (v *frameValidationTracer) beforeFrame() error {
 	ctx := v.evm.FrameContext
 	f := &ctx.Transaction.Frames[ctx.Index]
 	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
-	if f.Mode == types.FrameProof && types.FrameVerifierGas(target.Value()) != 0 {
+	if f.Mode == types.FrameProof && v.evm.IsProtocolVerifier(target) {
 		return nil
 	}
 	if ctx.Index == v.recentRootFrame {

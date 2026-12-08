@@ -20,6 +20,8 @@ import (
 	"errors"
 	"math"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -129,19 +131,28 @@ func opHasClaim(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) 
 	return pc, nil, nil
 }
 
+func frameDataAt(frames []types.Frame, index *uint256.Int) ([]byte, error) {
+	i, overflow := index.Uint64WithOverflow()
+	if overflow || i >= uint64(len(frames)) || frames[i].Mode == types.FrameProof {
+		return nil, ErrFrameParameter
+	}
+	return frames[i].Data, nil
+}
+
 func opFrameDataLoad(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	ctx := evm.FrameContext
 	if ctx == nil {
 		return pc, nil, ErrFrameContext
 	}
 	offset, index := call.Stack.pop1Peek1()
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) || ctx.Transaction.Frames[index.Uint64()].Mode == types.FrameProof {
-		return pc, nil, ErrFrameParameter
+	data, err := frameDataAt(ctx.Transaction.Frames, index)
+	if err != nil {
+		return pc, nil, err
 	}
 	if off, overflow := offset.Uint64WithOverflow(); overflow {
 		index.Clear()
 	} else {
-		index.SetBytes(getData(ctx.Transaction.Frames[index.Uint64()].Data, off, 32))
+		index.SetBytes(getData(data, off, 32))
 	}
 	return pc, nil, nil
 }
@@ -151,11 +162,10 @@ func opFrameDataCopy(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, er
 	if ctx == nil {
 		return pc, nil, ErrFrameContext
 	}
-	index := call.Stack.back(3)
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) || ctx.Transaction.Frames[index.Uint64()].Mode == types.FrameProof {
-		return pc, nil, ErrFrameParameter
+	data, err := frameDataAt(ctx.Transaction.Frames, call.Stack.back(3))
+	if err != nil {
+		return pc, nil, err
 	}
-	data := ctx.Transaction.Frames[index.Uint64()].Data
 	memOffset, dataOffset, length := call.Stack.pop3()
 	call.Stack.drop()
 	offset, overflow := dataOffset.Uint64WithOverflow()

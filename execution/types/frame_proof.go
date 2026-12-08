@@ -20,6 +20,7 @@ import (
 	"crypto/elliptic"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -82,9 +83,20 @@ func FrameVerifierGas(verifier common.Address) uint64 {
 	return 0
 }
 
+// Contract witnesses can change the transaction ID while the inputs to native verification stay the same.
+type nativeProofKey struct {
+	claim       FrameClaim
+	witnessHash common.Hash
+}
+
 func (tx *FrameTransaction) validateProtocolProofs() error {
-	var signingHash, id common.Hash
-	checked := false
+	var cached []nativeProofKey
+	if previous := tx.verifiedProofs.Load(); previous != nil {
+		cached = *previous
+	}
+	var signingHash common.Hash
+	var updated []nativeProofKey
+	matched := 0
 	for i := range tx.Frames {
 		f := &tx.Frames[i]
 		if f.Mode != FrameProof {
@@ -97,27 +109,33 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Limits.Execution < params.WarmStorageReadCostEIP2929+cost {
 			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
-		if !checked {
-			signingHash = tx.SigningHash(nil)
-			// Recompute the ID because replacing proof bytes can leave the signing hash unchanged.
-			id = tx.transactionHash(signingHash)
-			if cached := tx.verifiedProofs.Load(); cached != nil && *cached == id {
-				return nil
-			}
-			checked = true
-		}
 		claim := f.Claim(tx.SenderAddress, signingHash)
-		if !claim.verify(f.Data[64:]) {
+		if claim.Message == (common.Hash{}) {
+			signingHash = tx.SigningHash(nil)
+			claim.Message = signingHash
+		}
+		witness := f.Data[64:]
+		key := nativeProofKey{claim, crypto.Keccak256Hash(witness)}
+		if updated == nil && matched < len(cached) && cached[matched] == key {
+			matched++
+			continue
+		}
+		if !claim.verify(witness) {
 			return fmt.Errorf("verification frame %d failed: invalid native proof", i)
 		}
+		if updated == nil {
+			// Concurrent validation can still read the old cache. Keep its matching prefix in the replacement.
+			updated = slices.Clone(cached[:matched])
+		}
+		updated = append(updated, key)
 	}
-	if checked {
-		tx.verifiedProofs.Store(&id)
+	if updated != nil {
+		tx.verifiedProofs.Store(new(updated))
 	}
 	return nil
 }
 
-func (claim *FrameClaim) verify(proof []byte) bool {
+func (claim FrameClaim) verify(proof []byte) bool {
 	switch claim.Verifier {
 	case FrameSecp256k1Verifier:
 		if len(proof) != 65 {

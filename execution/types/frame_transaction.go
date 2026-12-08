@@ -154,7 +154,7 @@ type FrameTransaction struct {
 	Frames              []Frame
 	Fees                FrameFees
 	BlobVersionedHashes []common.Hash
-	verifiedProofs      atomic.Pointer[common.Hash] `rlp:"-"`
+	verifiedProofs      atomic.Pointer[[]nativeProofKey] `rlp:"-"`
 }
 
 // FrameNonceKeys reserves the RLP field for keyed nonces. Its only valid value is an empty list.
@@ -466,12 +466,7 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}
-	hash := tx.transactionHash(tx.SigningHash(nil))
-	tx.hash.Store(&hash)
-	return hash
-}
-
-func (tx *FrameTransaction) transactionHash(signingHash common.Hash) common.Hash {
+	signingHash := tx.SigningHash(nil)
 	var digests []byte
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -480,7 +475,9 @@ func (tx *FrameTransaction) transactionHash(signingHash common.Hash) common.Hash
 			digests = append(digests, digest[:]...)
 		}
 	}
-	return prefixedRlpHash(FrameTxType, [2]common.Hash{signingHash, crypto.Keccak256Hash(digests)})
+	hash := prefixedRlpHash(FrameTxType, [2]common.Hash{signingHash, crypto.Keccak256Hash(digests)})
+	tx.hash.Store(&hash)
+	return hash
 }
 
 func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {

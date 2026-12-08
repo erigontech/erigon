@@ -346,6 +346,45 @@ func TestFrameTransactionExplicitSignatureMutation(t *testing.T) {
 	}
 }
 
+func TestFrameTransactionNativeProofCache(t *testing.T) {
+	explicitProof := func(verifier common.Address) Frame {
+		tx, _ := signedFrameTransaction(t, verifier, nil)
+		message := tx.SigningHash(nil)
+		copy(tx.Frames[0].Data[32:64], message[:])
+		return tx.Frames[0]
+	}
+	contractProof := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
+	tx := &FrameTransaction{Frames: []Frame{explicitProof(FrameSecp256k1Verifier), contractProof}}
+	require.NoError(t, tx.Validate())
+	allocs := testing.AllocsPerRun(100, func() {
+		tx.Frames[1].Data[64]++
+		if err := tx.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs, "a contract witness change should reuse the verified native proof")
+
+	tx.Frames = append(tx.Frames, explicitProof(FrameP256Verifier))
+	require.NoError(t, tx.Validate())
+	last := &tx.Frames[2]
+	last.Limits.Execution--
+	require.ErrorContains(t, tx.Validate(), "verification frame 2 failed: insufficient execution gas")
+	last.Limits.Execution++
+	last.Data[64] ^= 1
+	require.ErrorContains(t, tx.Validate(), "verification frame 2 failed: invalid native proof")
+}
+
+func TestFrameTransactionContractProofValidationNoAllocations(t *testing.T) {
+	frame := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
+	tx := &FrameTransaction{Frames: []Frame{frame}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := tx.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
+}
+
 func TestMalformedProofFrames(t *testing.T) {
 	valid := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
 	for name, change := range map[string]func(*FrameTransaction){

@@ -163,7 +163,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}
 		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
 		// AsMessage has already checked native proofs. Contract proofs need the current code.
-		if types.FrameVerifierGas(claim.Verifier) == 0 {
+		if !evm.IsProtocolVerifier(target) {
 			// Contract proofs dispatch after the private entry charge. The verifier is always cold.
 			gas := frame.Limits
 			cost := coldAccountAccessCost(evm.chainRules)
@@ -224,7 +224,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			return nil, 0, ErrOutOfGas
 		}
 	}
-	if types.FrameVerifierGas(target.Value()) != 0 {
+	if evm.IsProtocolVerifier(target) {
 		return nil, 0, ErrProtocolVerifierCall
 	}
 	_, precompile := evm.precompile(target)
