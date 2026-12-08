@@ -2560,8 +2560,16 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		// only if the whole file sits at or below it, so a list with none of those is empty because
 		// of where the cap fell, not because of a gap below it. Forward execution after a deep
 		// unwind builds index files that span the state's frontier, which is exactly that case.
-		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, label string) {
-			if scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.endTxNum }) > toTxNum {
+		// admits reports whether a file's dependents are still there; one whose dependent was
+		// retired can never be visible, so the cap admitting it says nothing about readability.
+		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, admits func(startTxNum, endTxNum uint64) bool, label string) {
+			capAdmits := func(f *FilesItem) uint64 {
+				if admits != nil && !admits(f.startTxNum, f.endTxNum) {
+					return math.MaxUint64
+				}
+				return f.endTxNum
+			}
+			if scanOnDisk(dirty, capAdmits) > toTxNum {
 				// Nothing the cap admits: the list is behind the cap, not holed below it.
 				return
 			}
@@ -2605,8 +2613,15 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lowerToFirstFile(d.dirtyFiles, next.d[id].files, label)
 			}
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
-				lowerRetired(d.History.dirtyFiles, next.dh[id], label+":history")
-				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files, label+":idx")
+				lowerRetired(d.History.dirtyFiles, next.dh[id], nil, label+":history")
+				// An index file whose history is gone is retired territory only while some history
+				// is left; an index nothing backs at all cannot be read, so the cap admitting it
+				// does say the list is unreadable.
+				idxAdmits := d.InvertedIndex.dependentsPresent()
+				if d.History.dirtyFiles.Len() == 0 {
+					idxAdmits = nil
+				}
+				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files, idxAdmits, label+":idx")
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -2615,7 +2630,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
-				lowerRetired(ii.dirtyFiles, next.iis[id].files, ii.FilenameBase)
+				lowerRetired(ii.dirtyFiles, next.iis[id].files, ii.dependentsPresent(), ii.FilenameBase)
 			}
 		}
 		return next, lowestEnd, lowestBy

@@ -830,3 +830,25 @@ func TestVisibleFilesAligned_IndexThatOnlyEndsEarlyDoesNotCut(t *testing.T) {
 		require.EqualValues(t, alignStepSize, ii.files.EndTxNum(), "index %s", ii.name)
 	}
 }
+
+// An index keeps a step whose history has already been retired, so the index file the cap
+// admits can never be visible: the dependency checker rejects it because its history partner
+// is gone. That is the same lag as having nothing at the cap, not an unreadable list — and
+// reading it as unreadable collapses every list to zero and makes all file-resident state
+// disappear.
+func TestVisibleFilesAligned_IndexWhoseHistoryWasRetiredDoesNotCut(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	// a hole in a standalone index drops the cap to the end of the first step
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {2, 3}})
+	// accounts history retired its oldest step; the index still holds it
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapHistory, "v1.0-accounts.0-1.v")))
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors, "v2.0-accounts.0-1.vi")))
+	require.NoError(t, agg.OpenFolder(db))
+
+	requireVisibleEnd(t, agg, alignStepSize)
+}
