@@ -1835,31 +1835,6 @@ func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	return created
 }
 
-// Used for EIP-6780
-func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
-	if !ts.createdThisTx(addr) {
-		return false, nil
-	}
-	code, err := ts.GetCode(addr)
-	if err != nil {
-		return false, err
-	}
-	_, delegated := types.ParseDelegation(code)
-	return !delegated, nil
-}
-
-// createdThisTx reports whether this transaction created the account: create
-// is the only writer of an AddressPath cell, and reverting a creation drops or
-// restores that write, so an own address write under a journal-dirty address is
-// exactly the newly-created signal.
-func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
-	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
-		return false
-	}
-	_, ok := ts.writes.GetAddress(addr)
-	return ok
-}
-
 // SetTransientState sets transient storage for a given account. It
 // adds the change to the journal so that it can be rolled back
 // to its previous value if there is a revert.
