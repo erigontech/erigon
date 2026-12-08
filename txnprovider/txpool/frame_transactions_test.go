@@ -3436,10 +3436,22 @@ func TestFramePoolCanonicalPaymaster(t *testing.T) {
 }
 
 func TestFramePoolCanonicalPaymasterRevalidation(t *testing.T) {
-	for name, change := range map[string]func(*frameValidationBackend, uint64){
-		"withdrawal requested": func(b *frameValidationBackend, fee uint64) { b.withdrawal = 2 * fee },
-		"balance fell":         func(b *frameValidationBackend, fee uint64) { b.balance = fee },
-		"code replaced":        func(b *frameValidationBackend, _ uint64) { b.canonical = false },
+	payerData := func(balance uint64) []byte {
+		return accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(balance), CodeHash: accounts.EmptyCodeHash})
+	}
+	for name, change := range map[string]func(*frameValidationBackend, *remoteproto.AccountChange, uint64){
+		"withdrawal requested": func(b *frameValidationBackend, c *remoteproto.AccountChange, fee uint64) {
+			b.withdrawal = 2 * fee
+			c.StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(common.Hash{31: 1})}}
+		},
+		"balance fell": func(b *frameValidationBackend, c *remoteproto.AccountChange, fee uint64) {
+			b.balance = fee
+			c.Data = payerData(fee)
+		},
+		"code replaced": func(b *frameValidationBackend, c *remoteproto.AccountChange, _ uint64) {
+			b.canonical = false
+			c.Action, c.Code = remoteproto.Action_UPSERT_CODE, []byte{0}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, pool, backend, add := canonicalPaymasterPoolEnv(t)
@@ -3449,12 +3461,14 @@ func TestFramePoolCanonicalPaymasterRevalidation(t *testing.T) {
 				_, reason := add(sender)
 				require.Equal(t, txpoolcfg.Success, reason)
 			}
-			change(backend, fee)
-			block := newBlockChangeForAccounts(common.Hash{1}, 0)
-			block.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-				Action:  remoteproto.Action_STORAGE,
+			payerChange := &remoteproto.AccountChange{
+				Action:  remoteproto.Action_UPSERT,
 				Address: gointerfaces.ConvertAddressToH160(backend.payer),
-			}}
+				Data:    payerData(3 * fee),
+			}
+			change(backend, payerChange, fee)
+			block := newBlockChangeForAccounts(common.Hash{1}, 0)
+			block.ChangeBatch[0].Changes = []*remoteproto.AccountChange{payerChange}
 			require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			require.Len(t, pool.all.senderIDFrameTxn, 1)
 			reservation := frameReservation{cost: *uint256.NewInt(fee)}
