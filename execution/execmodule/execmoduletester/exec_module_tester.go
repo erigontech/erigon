@@ -163,11 +163,17 @@ func (emt *ExecModuleTester) Close() {
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
+	if emt.ExecModule != nil {
+		emt.ExecModule.Drain()
+	}
 	if emt.Engine != nil {
 		emt.Engine.Close()
 	}
 	if emt.BlockSnapshots != nil {
 		emt.BlockSnapshots.Close()
+	}
+	if emt.ForkValidator != nil {
+		emt.ForkValidator.ClearWithUnwind()
 	}
 	if emt.DB != nil {
 		emt.DB.Close()
@@ -453,7 +459,15 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+// WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
+func WithDefaultStateCacheBudget() Option {
+	return func(opts *options) {
+		opts.defaultStateCacheBudget = true
+	}
+}
+
 type options struct {
+	defaultStateCacheBudget  bool
 	executionPathReporter    func(ethconfig.BlockExecutionPath)
 	stepSize                 *uint64
 	e2RetireStep             *uint64
@@ -571,7 +585,9 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	cfg.BatchSize = 5 * datasize.MB
 	// One module per test, many at once: the production budget would let each
 	// claim the whole shared envelope.
-	cfg.StateCacheBudget = 1 * datasize.MB
+	if !opt.defaultStateCacheBudget {
+		cfg.StateCacheBudget = 1 * datasize.MB
+	}
 	cfg.Sync.ParallelStateFlushing = opt.parallelStateFlushing
 	cfg.TxPool.Disable = !withTxPool
 	cfg.Dirs = dirs
@@ -952,17 +968,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 }
 
 func (emt *ExecModuleTester) waitForTxPoolStartup(timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(emt.Ctx, timeout)
-	defer cancel()
-	for !emt.TxPool.Started() {
-		if err := common.Sleep(ctx, time.Millisecond); err != nil {
-			err = fmt.Errorf("transaction pool did not finish startup: %w", err)
-			if emt.tb == nil {
-				emt.Close()
-				panic(err)
-			}
-			emt.tb.Fatal(err)
+	if err := txpoolwait.WaitForStartup(emt.Ctx, emt.TxPool, timeout); err != nil {
+		if emt.tb == nil {
+			emt.Close()
+			panic(err)
 		}
+		emt.tb.Fatal(err)
 	}
 }
 

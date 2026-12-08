@@ -566,5 +566,8 @@ func GetNextSyncCommitteeIndices(b *CachingBeaconState) ([]uint64, error) {
 	seed := shuffling.GetSeed(mix, epoch, conf.DomainSyncCommittee)
 
 	indices := b.GetActiveValidatorsIndices(epoch)
+	if len(indices) == 0 {
+		return nil, fmt.Errorf("cannot compute next sync committee: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
 	return shuffling.ComputeBalanceWeightedSelection(b.BeaconState, indices, seed, conf.SyncCommitteeSize, true)
 }

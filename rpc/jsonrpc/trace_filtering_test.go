@@ -783,12 +783,14 @@ func TestCallBlockRewardSystemCallParentHash(t *testing.T) {
 type blockHashRewardEngine struct {
 	protocolrules.Engine
 	contract accounts.Address
+	header   *types.Header
 	result   []byte
 	called   bool
 }
 
-func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, _ *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
+func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, header *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
 	e.called = true
+	e.header = header
 	e.result, _ = syscall(e.contract, nil)
 	return nil, nil
 }
@@ -818,6 +820,77 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	// Returns TIMESTAMP, NUMBER and COINBASE as three 32-byte words.
+	code := []byte{
+		byte(vm.TIMESTAMP), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.NUMBER), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.COINBASE), byte(vm.PUSH1), 64, byte(vm.MSTORE),
+		byte(vm.PUSH1), 96, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[2]
+	overrideTime := block.Time() + 12345
+	overrideNumber := block.NumberU64() + 100
+	overrideCoinbase := common.HexToAddress("0xfee")
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{
+			Time:         newUint64(overrideTime),
+			Number:       newBig(overrideNumber),
+			FeeRecipient: &overrideCoinbase,
+		},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, engine.result, 96)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result[:32]), "reward call TIMESTAMP")
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideNumber)), common.BytesToHash(engine.result[32:64]), "reward call NUMBER")
+	require.Equal(t, overrideCoinbase, common.BytesToAddress(engine.result[64:]), "reward call COINBASE")
+
+	require.NotNil(t, engine.header)
+	require.Equal(t, block.Hash(), engine.header.Hash(), "CalculateRewards gets the canonical header")
+}
+
+func TestTraceBlockRewardBlockHashUnderNumberOverride(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	const canonicalParent, overrideNumber = 2, 103
+	// Returns BLOCKHASH(canonicalParent) and BLOCKHASH(overrideNumber-1).
+	code := []byte{
+		byte(vm.PUSH1), canonicalParent, byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), overrideNumber - 1, byte(vm.BLOCKHASH), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.PUSH1), 64, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	block := generated.Blocks[2]
+	require.Equal(t, uint64(canonicalParent+1), block.NumberU64())
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Number: newBig(overrideNumber)},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, engine.result, 64)
+	require.Equal(t, block.ParentHash(), common.BytesToHash(engine.result[:32]), "real parent at its canonical height")
+	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result[32:]), "no block at the synthetic parent height")
 }
 
 // rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
@@ -1081,4 +1154,20 @@ func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
 	require.Len(t, engine.result, 32)
 	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result),
 		"reward must see empty storage when the override skips the conditional writes")
+}
+
+func TestTraceFilterRejectsUnknownTracerConfigMemberWithoutTxs(t *testing.T) {
+	m := execmoduletester.New(t)
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	api := newTraceApiForTest(m)
+	from, to := rpc.BlockNumber(1), rpc.BlockNumber(3)
+	tracerConfig := json.RawMessage(`{"includePrecompile":true}`)
+	stream := jsonstream.New(nil)
+	err = api.Filter(m.Ctx, TraceFilterRequest{FromBlock: &from, ToBlock: &to}, &config.TraceConfig{TracerConfig: &tracerConfig}, stream)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	require.Empty(t, stream.Buffer())
 }
