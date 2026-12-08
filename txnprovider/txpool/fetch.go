@@ -1473,7 +1473,6 @@ func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.
 func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 	changes := f.pendingTxnChanges
 	var newChanges []txnChange
-	var newIndexes []int
 	var hashes Hashes
 	for _, change := range req.ChangeBatch {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
@@ -1493,7 +1492,6 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 			}
 			newChanges = append(newChanges, parsed)
 			hashes = append(hashes, parsed.txn.IDHash[:]...)
-			newIndexes = append(newIndexes, i)
 		}
 	}
 
@@ -1504,10 +1502,7 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				change.sender = addr.Value()
 				change.txn.Txn.SetSender(addr)
 			} else if err := f.stateChangesParseCtx.recoverSender(change.txn.Txn, change.sender[:]); err != nil {
-				if !errors.Is(err, context.Canceled) {
-					txnType := change.txn.Txn.Type()
-					f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", txnType, "index", newIndexes[i], "err", err)
-				}
+				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
 				continue
 			}
 			changes = append(changes, *change)
