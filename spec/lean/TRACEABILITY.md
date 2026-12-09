@@ -132,11 +132,18 @@ wide, ended by a lapsing lease rather than by anyone's judgement.
 | `Residency.available` | — | — | — | `unimplemented` |
 | `Residency.quorum_does_not_imply_availability` | — | — | — | `unimplemented` |
 
-Two gaps, and the first one surprised me: **nothing computes availability.**
-`Holders` answers per piece, which is `pieceResident`; nobody quantifies it over
-every piece of a binding, so no code can say whether an artefact is actually
-whole in the swarm. That is the question a consumer most wants answered and the
-reason the module exists.
+Two gaps, and `available` is **blocked rather than overlooked**. `AVAILABILITY.md`
+measures availability as coverage of the catalogue by the offers, and coverage
+only means something against a catalogue that does not depend on holdings.
+Today `CanonicalValidator` votes the advertisement itself
+(`view.Observe(issuer, ChainTomlV2ToCanonicalItems(adv), now)`), so the
+catalogue *is* the union of the offers: coverage would be total by construction
+and `available` would return true forever.
+
+The prerequisite is separating what a peer attests from what it serves. The
+residency document is the place to put the second; the cutover of the first has
+not happened. Until it does, implementing `available` yields a metric that
+cannot go down — which is why this row stays `unimplemented` on purpose.
 
 Worth recording how both rows got here: the first draft of this section claimed
 `Holders` implemented `available` and that the lapsed-lease rule was
