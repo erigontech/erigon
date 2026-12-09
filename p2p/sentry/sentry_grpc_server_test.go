@@ -725,7 +725,7 @@ func TestRunPeer_OversizedNewBlockHashesKicksPeer(t *testing.T) {
 	peerCap := p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}
 	errCh := make(chan *p2p.PeerError, 1)
 	go func() {
-		errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, logger)
+		errCh <- runPeer(t.Context(), peerID, peerCap, false, rw, peerInfo, send, hasSubscribers, logger)
 	}()
 
 	select {
@@ -765,7 +765,7 @@ func TestRunPeer_TooManyNewBlockHashesEntriesKicksPeer(t *testing.T) {
 	peerCap := p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}
 	errCh := make(chan *p2p.PeerError, 1)
 	go func() {
-		errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, logger)
+		errCh <- runPeer(t.Context(), peerID, peerCap, false, rw, peerInfo, send, hasSubscribers, logger)
 	}()
 
 	select {
@@ -799,7 +799,7 @@ func TestRunPeer_NewBlockHashesFloodKicksPeer(t *testing.T) {
 	peerCap := p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}
 	errCh := make(chan *p2p.PeerError, 1)
 	go func() {
-		errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, logger)
+		errCh <- runPeer(t.Context(), peerID, peerCap, false, rw, peerInfo, send, hasSubscribers, logger)
 	}()
 
 	assertKicked := func(peerErr *p2p.PeerError) {
@@ -844,7 +844,7 @@ func TestRunPeer_NormalNewBlockHashesForwarded(t *testing.T) {
 	peerCap := p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}
 	errCh := make(chan *p2p.PeerError, 1)
 	go func() {
-		errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, logger)
+		errCh <- runPeer(t.Context(), peerID, peerCap, false, rw, peerInfo, send, hasSubscribers, logger)
 	}()
 
 	for range want {
@@ -874,7 +874,7 @@ func TestRunPeer_NewBlockFloodKicksPeer(t *testing.T) {
 			}
 			rw.WriteToReadBuffer(rw.ReadAllWritten())
 			forwarded := 0
-			peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68},
+			peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH68}, false,
 				rw, peerInfo, func(sentryproto.MessageId, [64]byte, []byte) { forwarded++ },
 				func(sentryproto.MessageId) bool { return subscribers }, log.Root())
 			require.NotNil(t, peerErr)
@@ -900,7 +900,7 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 	}
 	rw.WriteToReadBuffer(rw.ReadAllWritten())
 	forwarded := 0
-	peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+	peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, false,
 		rw, peerInfo, func(sentryproto.MessageId, [64]byte, []byte) { forwarded++ },
 		func(sentryproto.MessageId) bool { return true }, log.Root())
 	require.NotNil(t, peerErr)
@@ -947,7 +947,7 @@ func TestRunPeer_SequentialGetBlockHeaders(t *testing.T) {
 			}))
 		}
 		go func() {
-			done <- runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+			done <- runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, false,
 				server, peerInfo, send, func(sentryproto.MessageId) bool { return true }, log.Root())
 			_ = server.Close()
 		}()
@@ -990,7 +990,7 @@ func TestRunPeer_GetBlockHeadersFloodThrottled(t *testing.T) {
 						assert.Equal(t, 100*time.Millisecond, time.Since(started))
 					}
 				}
-				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, false,
 					rw, peerInfo, send, func(sentryproto.MessageId) bool { return subscribers }, log.Root())
 				require.NotNil(t, peerErr)
 				require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code)
@@ -1023,13 +1023,13 @@ func TestRunPeer_GetBlockHeadersBurstPreservesOtherPeerRequests(t *testing.T) {
 			rw := newGetBlockHeadersReadWriter(t, requests)
 			if i == 1 {
 				go func() {
-					done <- runPeer(ctx, peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+					done <- runPeer(ctx, peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, false,
 						rw, peerInfo, ss.send, ss.hasSubscribers, log.Root())
 				}()
 				synctest.Wait()
 				continue
 			}
-			peerErr := runPeer(ctx, peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+			peerErr := runPeer(ctx, peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, false,
 				rw, peerInfo, ss.send, ss.hasSubscribers, log.Root())
 			require.NotNil(t, peerErr)
 			require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code)
@@ -1728,57 +1728,49 @@ func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
 	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
 }
 
-func TestRunPeer_InvalidMessageCodeKicksPeer(t *testing.T) {
+func TestRunPeer_InvalidAndAllowedMessageCodes(t *testing.T) {
 	t.Parallel()
 
+	newBlock := []sentryproto.MessageId{sentryproto.MessageId_NEW_BLOCK_66}
+	newBlockHashes := []sentryproto.MessageId{sentryproto.MessageId_NEW_BLOCK_HASHES_66}
 	tests := []struct {
-		name    string
-		version uint
-		code    uint64
+		name                    string
+		version                 uint
+		code                    uint64
+		allowBlockAnnouncements bool
+		forwarded               []sentryproto.MessageId // nil when the peer is kicked
 	}{
 		{name: "unassigned code on eth/68", version: direct.ETH68, code: 0x0b},
 		{name: "NewBlock on eth/69", version: direct.ETH69, code: eth.NewBlockMsg},
 		{name: "NewBlockHashes on eth/69", version: direct.ETH69, code: eth.NewBlockHashesMsg},
 		{name: "NewBlock on eth/71", version: direct.ETH71, code: eth.NewBlockMsg},
+		{name: "allowed NewBlock on eth/69", version: direct.ETH69, code: eth.NewBlockMsg, allowBlockAnnouncements: true, forwarded: newBlock},
+		{name: "allowed NewBlockHashes on eth/69", version: direct.ETH69, code: eth.NewBlockHashesMsg, allowBlockAnnouncements: true, forwarded: newBlockHashes},
+		{name: "allowed NewBlock on eth/70", version: direct.ETH70, code: eth.NewBlockMsg, allowBlockAnnouncements: true, forwarded: newBlock},
+		{name: "allowed NewBlockHashes on eth/70", version: direct.ETH70, code: eth.NewBlockHashesMsg, allowBlockAnnouncements: true, forwarded: newBlockHashes},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			peerInfo, peerID := newTestPeerInfoWithEth(t)
-			rw := NewRLPReadWriter()
-			t.Cleanup(rw.Close)
+			rw := NewMockMsgReadWriter()
+			require.NoError(t, rw.WriteMsg(p2p.Msg{Code: tt.code, Size: 1, Payload: bytes.NewReader([]byte{0xc0})}))
+			rw.WriteToReadBuffer(rw.ReadAllWritten())
 
-			sendCh := make(chan struct{}, 1)
-			send := func(msgId sentryproto.MessageId, peerID [64]byte, b []byte) { sendCh <- struct{}{} }
-			hasSubscribers := func(msgId sentryproto.MessageId) bool { return true }
+			var forwarded []sentryproto.MessageId
+			send := func(msgId sentryproto.MessageId, _ [64]byte, _ []byte) { forwarded = append(forwarded, msgId) }
+			peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: tt.version}, tt.allowBlockAnnouncements, rw, peerInfo,
+				send, func(sentryproto.MessageId) bool { return true }, log.Root())
 
-			payload := []byte{0xc0}
-			rw.readCh <- p2p.Msg{
-				Code:    tt.code,
-				Size:    uint32(len(payload)),
-				Payload: io.NopCloser(bytes.NewReader(payload)),
+			require.NotNil(t, peerErr)
+			if tt.forwarded == nil {
+				require.Equal(t, p2p.PeerErrorInvalidMessage, peerErr.Code, peerErr.Error())
+			} else {
+				require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code, peerErr.Error())
+				require.ErrorIs(t, peerErr.Err, io.EOF)
 			}
-
-			peerCap := p2p.Cap{Name: eth.ProtocolName, Version: tt.version}
-			errCh := make(chan *p2p.PeerError, 1)
-			go func() {
-				errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, log.Root())
-			}()
-
-			select {
-			case peerErr := <-errCh:
-				require.NotNil(t, peerErr)
-				assert.Equal(t, p2p.PeerErrorInvalidMessage, peerErr.Code)
-			case <-time.After(5 * time.Second):
-				t.Fatal("runPeer did not disconnect the peer")
-			}
-
-			select {
-			case <-sendCh:
-				t.Fatal("message with an invalid code must not be forwarded to subscribers")
-			default:
-			}
+			require.Equal(t, tt.forwarded, forwarded)
 		})
 	}
 }
@@ -1796,12 +1788,87 @@ func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
 				rw := NewMockMsgReadWriter()
 				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: code, Size: 1, Payload: bytes.NewReader([]byte{0xc0})}))
 				rw.WriteToReadBuffer(rw.ReadAllWritten())
-				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: version}, rw, peerInfo,
+				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: version}, false, rw, peerInfo,
 					func(sentryproto.MessageId, [64]byte, []byte) {}, func(sentryproto.MessageId) bool { return false }, log.Root())
 				require.NotNil(t, peerErr)
 				require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code, peerErr.Error())
 				require.ErrorIs(t, peerErr.Err, io.EOF)
 			})
 		}
+	}
+}
+
+// TestHandShakeBsc70 pins BSC's eth/70 status layout, which keeps TD on top of
+// the eth/69 block-range fields and so round-trips through neither
+// StatusPacket nor StatusPacket69.
+func TestHandShakeBsc70(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	ctx := t.Context()
+
+	const chapelNetworkID = 97
+	sentry1RW := NewRLPReadWriter()
+	sentry1Status := createDummyStatusData(
+		chapelNetworkID, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100,
+	)
+	sentry2RW := NewRLPReadWriter()
+	sentry2Status := createDummyStatusData(
+		chapelNetworkID, common.HexToHash("0x222"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100,
+	)
+
+	var wg sync.WaitGroup
+
+	var reply1 *eth.StatusPacketBsc70
+	var peerErr1 *p2p.PeerError
+	wg.Go(func() {
+		reply1, peerErr1 = handShake[eth.StatusPacketBsc70](ctx, sentry1Status, sentry1RW, direct.ETH70, direct.ETH70, encodeStatusPacketBsc70, compatStatusPacketBsc70, handshakeTimeout)
+	})
+
+	var reply2 *eth.StatusPacketBsc70
+	var peerErr2 *p2p.PeerError
+	wg.Go(func() {
+		reply2, peerErr2 = handShake[eth.StatusPacketBsc70](ctx, sentry2Status, sentry2RW, direct.ETH70, direct.ETH70, encodeStatusPacketBsc70, compatStatusPacketBsc70, handshakeTimeout)
+	})
+
+	go func() {
+		for {
+			select {
+			case msg := <-sentry1RW.writeCh:
+				sentry2RW.readCh <- msg
+			case msg := <-sentry2RW.writeCh:
+				sentry1RW.readCh <- msg
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	assert.Nil(peerErr1)
+	require.NotNil(reply1)
+	assert.Equal(sentry2Status.BestHash, gointerfaces.ConvertHashToH256(reply1.LatestBlockHash))
+	assert.Equal(uint64(1), reply1.EarliestBlock)
+	assert.Equal(uint64(100), reply1.LatestBlock)
+	// TD is what makes this layout BSC-specific: eth/69 and later dropped it.
+	require.NotNil(reply1.TD)
+	assert.Equal(uint64(100), reply1.TD.Uint64())
+
+	assert.Nil(peerErr2)
+	require.NotNil(reply2)
+	assert.Equal(sentry1Status.BestHash, gointerfaces.ConvertHashToH256(reply2.LatestBlockHash))
+	require.NotNil(reply2.TD)
+	assert.Equal(uint64(100), reply2.TD.Uint64())
+}
+
+func TestIsBscNetwork(t *testing.T) {
+	t.Parallel()
+	for _, id := range []uint64{56, 97, 714} {
+		assert.True(t, isBscNetwork(id), "network %d should be BSC", id)
+	}
+	for _, id := range []uint64{1, 11155111, 100, 137} {
+		assert.False(t, isBscNetwork(id), "network %d should not be BSC", id)
 	}
 }

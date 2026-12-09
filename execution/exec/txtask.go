@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -51,6 +52,7 @@ type TxResult struct {
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
 	Operational bool
 	Coinbase    accounts.Address
+	FeePolicy   evmtypes.FeePolicy
 	TxIn        state.ReadSet
 	TxOut       *state.WriteSet
 
@@ -194,6 +196,8 @@ type TxTask struct {
 	TxIndex int // -1 for block initialisation
 
 	Trace bool
+
+	isSystemTx bool // consensus system transaction (Parlia): runs outside the block gas pool
 
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
@@ -412,6 +416,10 @@ func (t *TxTask) IsBlockEnd() bool {
 	return t.TxIndex == len(t.Txs)
 }
 
+func (t *TxTask) IsSystemTx() bool { return t.isSystemTx }
+
+func (t *TxTask) SetSystemTx(v bool) { t.isSystemTx = v }
+
 func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
@@ -530,8 +538,13 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
 		}
 	default:
+		if t.isSystemTx {
+			result = *t.executeSystemTx(engine, evm, ts)
+			break
+		}
 
 		result.Coinbase = evm.Context.Coinbase
+		result.FeePolicy = evm.Context.FeePolicy
 
 		// MA applytx
 		result.ExecutionResult, result.Err = func() (evmtypes.ExecutionResult, error) {
@@ -601,6 +614,52 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// — a scheduler verdict, not an execution error.
 		result.Dep = ts.DepTxIndex()
 	}
+
+	return &result
+}
+
+// executeSystemTx runs a consensus system transaction as a free call: no gas
+// pool, no intrinsic gas, and the engine owns the surrounding state effect.
+func (t *TxTask) executeSystemTx(engine rules.Engine, evm *vm.EVM, ts *state.TransactionState) *TxResult {
+	var result TxResult
+
+	msg, err := t.TxMessage()
+	if err != nil {
+		result.Err = err
+		return &result
+	}
+	from := msg.From()
+
+	if err = engine.ApplySystemTx(t.Tx(), ts, t.Header); err != nil {
+		result.Err = err
+		return &result
+	}
+
+	nonce, err := ts.GetNonce(from)
+	if err != nil {
+		result.Err = err
+		return &result
+	}
+	if err = ts.SetNonce(from, nonce+1, tracing.NonceChangeEoACall); err != nil {
+		result.Err = err
+		return &result
+	}
+
+	rules := t.Rules()
+	if rules.IsCancun {
+		ts.Prepare(rules, from, evm.Context.Coinbase, msg.To(), vm.ActivePrecompiles(rules), msg.AccessList())
+	}
+
+	_, _, gasUsed, err := evm.Call(from, msg.To(), msg.Data(), mdgas.MdGas{Execution: msg.Gas()}, *msg.Value(), false)
+	if err != nil {
+		// A reverted system tx is a consensus violation: reject the block.
+		result.Err = err
+		return &result
+	}
+	result.ExecutionResult.ReceiptGasUsed = gasUsed.Total()
+	result.ExecutionResult.BlockExecutionGasUsed = gasUsed.Total()
+
+	result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
 
 	return &result
 }

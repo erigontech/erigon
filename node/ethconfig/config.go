@@ -316,6 +316,10 @@ type Sync struct {
 
 	SlowBlockThreshold *time.Duration
 
+	// TargetBlock bounds the block-download driver: sync stops once the head
+	// reaches it. 0 = no bound.
+	TargetBlock uint64
+
 	BlockDownload p2pcfg.BlockDownload
 
 	// ExecutionPathReporter, when set, is told how each executed block runs.

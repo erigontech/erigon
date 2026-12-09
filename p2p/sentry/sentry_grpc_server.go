@@ -56,6 +56,8 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 	"github.com/erigontech/erigon/p2p/sentry/libsentry"
+
+	_ "github.com/erigontech/erigon/bsc/chain" // Register BSC chains
 )
 
 const (
@@ -425,6 +427,7 @@ func runPeer(
 	ctx context.Context,
 	peerID [64]byte,
 	cap p2p.Cap,
+	allowBlockAnnouncements bool,
 	rw p2p.MsgReadWriter,
 	peerInfo *PeerInfo,
 	send func(msgId sentryproto.MessageId, peerID [64]byte, b []byte),
@@ -474,7 +477,7 @@ func runPeer(
 			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize))
 		}
 
-		if protocol >= direct.ETH69 && (msg.Code == eth.NewBlockHashesMsg || msg.Code == eth.NewBlockMsg) {
+		if protocol >= direct.ETH69 && !allowBlockAnnouncements && (msg.Code == eth.NewBlockHashesMsg || msg.Code == eth.NewBlockMsg) {
 			msg.Discard()
 			return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: deprecated block announcement (code %d) on eth/%d", msg.Code, protocol))
 		}
@@ -732,7 +735,16 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 			}
 
 			var minBlock, latestBlock uint64
-			if protocol >= direct.ETH69 {
+			switch {
+			case protocol == direct.ETH70 && isBscNetwork(status.NetworkId):
+				statusPacketBsc70, err := handShake[eth.StatusPacketBsc70](ctx, status, rw, protocol, protocol, encodeStatusPacketBsc70, compatStatusPacketBsc70, handshakeTimeout)
+				if err != nil {
+					return err
+				}
+
+				minBlock = statusPacketBsc70.EarliestBlock
+				latestBlock = statusPacketBsc70.LatestBlock
+			case protocol >= direct.ETH69:
 				statusPacket69, err := handShake[eth.StatusPacket69](ctx, status, rw, protocol, protocol, encodeStatusPacket69, compatStatusPacket69, handshakeTimeout)
 				if err != nil {
 					return err
@@ -740,7 +752,7 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 
 				minBlock = statusPacket69.MinimumBlock
 				latestBlock = statusPacket69.LatestBlock
-			} else {
+			default:
 				statusPacket, err := handShake[eth.StatusPacket](ctx, status, rw, protocol, protocol, encodeStatusPacket, compatStatusPacket, handshakeTimeout)
 				if err != nil {
 					return err
@@ -781,6 +793,7 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 				ctx,
 				peerID,
 				cap,
+				isBscNetwork(status.NetworkId),
 				rw,
 				peerInfo,
 				ss.send,

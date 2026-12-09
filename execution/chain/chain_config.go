@@ -101,6 +101,37 @@ type Config struct {
 	BalancerTime            *uint64                          `json:"balancerTime,omitempty"`
 	BalancerRewriteBytecode map[common.Address]hexutil.Bytes `json:"balancerRewriteBytecode,omitempty"`
 
+	// BSC (Parlia) hard forks. Kept as plain *uint64 on the core config so that
+	// forkid gathers them by reflection and they unmarshal straight from the
+	// chapel/bsc chainspec. Engine-specific state (validator set, block interval,
+	// system-contract upgrades) lives in the Parlia snapshot / L2 config, not here.
+	RamanujanBlock  *uint64 `json:"ramanujanBlock,omitempty"`
+	NielsBlock      *uint64 `json:"nielsBlock,omitempty"`
+	MirrorSyncBlock *uint64 `json:"mirrorSyncBlock,omitempty"`
+	BrunoBlock      *uint64 `json:"brunoBlock,omitempty"`
+	EulerBlock      *uint64 `json:"eulerBlock,omitempty"`
+	GibbsBlock      *uint64 `json:"gibbsBlock,omitempty"`
+	NanoBlock       *uint64 `json:"nanoBlock,omitempty"`
+	MoranBlock      *uint64 `json:"moranBlock,omitempty"`
+	PlanckBlock     *uint64 `json:"planckBlock,omitempty"`
+	LubanBlock      *uint64 `json:"lubanBlock,omitempty"`
+	PlatoBlock      *uint64 `json:"platoBlock,omitempty"`
+	HertzBlock      *uint64 `json:"hertzBlock,omitempty"`
+	HertzfixBlock   *uint64 `json:"hertzfixBlock,omitempty"`
+
+	KeplerTime     *uint64 `json:"keplerTime,omitempty"`
+	FeynmanTime    *uint64 `json:"feynmanTime,omitempty"`
+	FeynmanFixTime *uint64 `json:"feynmanFixTime,omitempty"`
+	HaberTime      *uint64 `json:"haberTime,omitempty"`
+	HaberFixTime   *uint64 `json:"haberFixTime,omitempty"`
+	BohrTime       *uint64 `json:"bohrTime,omitempty"`
+	PascalTime     *uint64 `json:"pascalTime,omitempty"`
+	LorentzTime    *uint64 `json:"lorentzTime,omitempty"`
+	MaxwellTime    *uint64 `json:"maxwellTime,omitempty"`
+	FermiTime      *uint64 `json:"fermiTime,omitempty"`
+	MendelTime     *uint64 `json:"mendelTime,omitempty"` // also activates BSC Osaka (same timestamp)
+	PasteurTime    *uint64 `json:"pasteurTime,omitempty"`
+
 	// (Optional) governance contract where EIP-1559 fees will be sent to, which otherwise would be burnt since the London fork.
 	// A key corresponds to the block number, starting from which the fees are sent to the address (map value).
 	// Starting from Prague, EIP-4844 fees might be collected as well:
@@ -128,6 +159,9 @@ type Config struct {
 	// Various rules engines
 	Ethash *EthashConfig `json:"ethash,omitempty"`
 	Aura   *AuRaConfig   `json:"aura,omitempty"`
+
+	// Parlia is BSC's L1 consensus engine (peer to Ethash/AuRa).
+	Parlia *ParliaConfig `json:"parlia,omitempty"`
 
 	// L2 carries opaque L2-chain-specific config. L2JSON is decoded from the
 	// chainspec JSON verbatim; the registering L2 package unmarshals it into
@@ -317,6 +351,8 @@ func (c *Config) getEngine() string {
 		return c.Ethash.String()
 	case c.Aura != nil:
 		return c.Aura.String()
+	case c.Parlia != nil:
+		return c.Parlia.String()
 	default:
 		return "unknown"
 	}
@@ -648,6 +684,18 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, predecessor: "osakaTime"},
 		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, predecessor: "amsterdamTime"},
 		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, predecessor: "pragueTime"},
+		{name: "keplerTime", what: "Kepler fork timestamp", timestamp: c.KeplerTime, predecessor: "shanghaiTime"},
+		{name: "feynmanTime", what: "Feynman fork timestamp", timestamp: c.FeynmanTime, predecessor: "keplerTime"},
+		{name: "feynmanFixTime", what: "FeynmanFix fork timestamp", timestamp: c.FeynmanFixTime, predecessor: "feynmanTime"},
+		{name: "haberTime", what: "Haber fork timestamp", timestamp: c.HaberTime, predecessor: "cancunTime"},
+		{name: "haberFixTime", what: "HaberFix fork timestamp", timestamp: c.HaberFixTime, predecessor: "haberTime"},
+		{name: "bohrTime", what: "Bohr fork timestamp", timestamp: c.BohrTime, predecessor: "haberFixTime"},
+		{name: "pascalTime", what: "Pascal fork timestamp", timestamp: c.PascalTime, predecessor: "bohrTime"},
+		{name: "lorentzTime", what: "Lorentz fork timestamp", timestamp: c.LorentzTime, predecessor: "pascalTime"},
+		{name: "maxwellTime", what: "Maxwell fork timestamp", timestamp: c.MaxwellTime, predecessor: "lorentzTime"},
+		{name: "fermiTime", what: "Fermi fork timestamp", timestamp: c.FermiTime, predecessor: "maxwellTime"},
+		{name: "mendelTime", what: "Mendel fork timestamp", timestamp: c.MendelTime, predecessor: "fermiTime"},
+		{name: "pasteurTime", what: "Pasteur fork timestamp", timestamp: c.PasteurTime, predecessor: "mendelTime"},
 	}
 }
 
@@ -776,8 +824,37 @@ func (c *Config) checkCompatibleBlocks(newcfg *Config, head uint64) *ConfigCompa
 	if incompatible(c.MergeNetsplitBlock, newcfg.MergeNetsplitBlock, head) {
 		return newCompatError("Merge netsplit block", c.MergeNetsplitBlock, newcfg.MergeNetsplitBlock)
 	}
+	newParlia := newcfg.parliaForkBlocks()
+	for i, f := range c.parliaForkBlocks() {
+		if incompatible(f.block, newParlia[i].block, head) {
+			return newCompatError(f.what, f.block, newParlia[i].block)
+		}
+	}
 
 	return nil
+}
+
+type forkBlock struct {
+	what  string
+	block *uint64
+}
+
+func (c *Config) parliaForkBlocks() []forkBlock {
+	return []forkBlock{
+		{"Ramanujan fork block", c.RamanujanBlock},
+		{"Niels fork block", c.NielsBlock},
+		{"MirrorSync fork block", c.MirrorSyncBlock},
+		{"Bruno fork block", c.BrunoBlock},
+		{"Euler fork block", c.EulerBlock},
+		{"Gibbs fork block", c.GibbsBlock},
+		{"Nano fork block", c.NanoBlock},
+		{"Moran fork block", c.MoranBlock},
+		{"Planck fork block", c.PlanckBlock},
+		{"Luban fork block", c.LubanBlock},
+		{"Plato fork block", c.PlatoBlock},
+		{"Hertz fork block", c.HertzBlock},
+		{"Hertzfix fork block", c.HertzfixBlock},
+	}
 }
 
 // checkCompatibleTimestamps compares the post-merge forks, which are scheduled by
@@ -969,6 +1046,7 @@ type Rules struct {
 	IsPrague, IsOsaka, IsAmsterdam, IsBogota          bool
 	DisabledEIPs                                      []int
 	IsAura                                            bool
+	IsParlia                                          bool
 
 	// L2Version is the L2 stack's own upgrade version (e.g. an ArbOS-style
 	// version ladder), resolved per block by the chain's L2Config oracle.

@@ -62,6 +62,7 @@ linters:
     gomoddirectives:
       replace-allow-list:
         - github.com/holiman/bloomfilter/v2
+        - github.com/tendermint/tendermint
         - github.com/libp2p/go-libp2p-pubsub
     revive:
       rules:
@@ -346,6 +347,7 @@ linters:
       - build/
       - vendor/
       - third_party$
+      - execution/vm/lightclient/
       - builtin$
       - examples$
       - testdata
@@ -362,6 +364,7 @@ formatters:
       - build/
       - vendor/
       - third_party$
+      - execution/vm/lightclient/
       - builtin$
       - examples$
       - testdata
