@@ -19,10 +19,11 @@ package stagedsync
 import (
 	"bytes"
 	"context"
-	"hash/maphash"
 	"math/bits"
 	"sync"
 	"sync/atomic"
+
+	"github.com/puzpuzpuz/xsync/v4"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -32,7 +33,6 @@ import (
 const (
 	branchPrefetchQueue    = 1 << 16
 	branchPrefetchPerTx    = 256
-	branchPrefetchShards   = 64
 	branchPrefetchMaxBytes = 1 << 30
 )
 
@@ -52,21 +52,15 @@ func (r prefetchedRecord) size(key string) int64 {
 	return int64(len(key) + len(r.data))
 }
 
-type prefetchedShard struct {
-	mu      sync.RWMutex
-	records map[string]prefetchedRecord
-}
-
 // spareQueue hands a closed prefetcher's queue to the next one: allocating 4 MB per block is visible on the newPayload path.
 var spareQueue = make(chan chan prefetchItem, 1)
 
 type branchPrefetcher struct {
-	work   chan prefetchItem
-	stop   chan struct{}
-	wg     sync.WaitGroup
-	seed   maphash.Seed
-	shards [branchPrefetchShards]prefetchedShard
-	bytes  atomic.Int64
+	work    chan prefetchItem
+	stop    chan struct{}
+	wg      sync.WaitGroup
+	records *xsync.Map[string, prefetchedRecord]
+	bytes   atomic.Int64
 
 	dropped atomic.Uint64
 }
@@ -86,11 +80,7 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetc
 }
 
 func newPrefetchRecords() *branchPrefetcher {
-	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{})}
-	for i := range p.shards {
-		p.shards[i].records = make(map[string]prefetchedRecord)
-	}
-	return p
+	return &branchPrefetcher{records: xsync.NewMap[string, prefetchedRecord](), stop: make(chan struct{})}
 }
 
 func (p *branchPrefetcher) add(it prefetchItem) {
@@ -119,16 +109,8 @@ func (p *branchPrefetcher) close() {
 	}
 }
 
-func (p *branchPrefetcher) shard(key []byte) *prefetchedShard {
-	return &p.shards[maphash.Bytes(p.seed, key)%branchPrefetchShards]
-}
-
 func (p *branchPrefetcher) lookup(key []byte) (prefetchedRecord, bool) {
-	s := p.shard(key)
-	s.mu.RLock()
-	r, ok := s.records[string(key)]
-	s.mu.RUnlock()
-	return r, ok
+	return p.records.Load(string(key))
 }
 
 func (p *branchPrefetcher) get(key []byte) ([]byte, kv.Step, bool) {
@@ -150,16 +132,11 @@ func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRef
 		return data
 	}
 	data = bytes.Clone(data)
-	s := p.shard(key)
-	s.mu.Lock()
-	if old, ok := s.records[string(key)]; ok {
-		s.mu.Unlock()
+	r := prefetchedRecord{data: data, step: step}
+	if old, loaded := p.records.LoadOrStore(string(key), r); loaded {
 		return old.data
 	}
-	r := prefetchedRecord{data: data, step: step}
-	s.records[string(key)] = r
 	p.bytes.Add(r.size(string(key)))
-	s.mu.Unlock()
 	if n := refs.add(key, data); n > 0 {
 		p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
 	}
@@ -193,13 +170,14 @@ func (b *pathLeafRefs) set(p *branchPrefetcher) {
 	for i, end := range b.keyEnds {
 		key := b.keys[start:end]
 		start = end
-		s := p.shard(key)
-		s.mu.Lock()
-		if r, ok := s.records[string(key)]; ok { // the first record of a key stays: this worker stored it
-			r.refs = b.refs[i]
-			s.records[string(key)] = r
-		}
-		s.mu.Unlock()
+		refs := b.refs[i]
+		p.records.Compute(string(key), func(r prefetchedRecord, ok bool) (prefetchedRecord, xsync.ComputeOp) {
+			if !ok {
+				return r, xsync.CancelOp
+			}
+			r.refs = refs // the first record of a key stays: this worker stored it
+			return r, xsync.UpdateOp
+		})
 	}
 	clear(b.refs)
 	b.keys, b.keyEnds, b.refs = b.keys[:0], b.keyEnds[:0], b.refs[:0]

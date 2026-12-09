@@ -95,7 +95,7 @@ func TestBranchPrefetcherStopsAtByteCap(t *testing.T) {
 func TestBranchPrefetcherLeafRefsOnlyForTheStoredRecord(t *testing.T) {
 	p := newPrefetchRecords()
 	key, data, refs := []byte{0x42, 0x00}, []byte{1, 2, 3}, &commitment.LeafRefs{Mask: 1}
-	p.shard(key).records[string(key)] = prefetchedRecord{data: data, refs: refs}
+	p.records.Store(string(key), prefetchedRecord{data: data, refs: refs})
 	require.Same(t, refs, p.leafRefs(key, data))
 	require.Nil(t, p.leafRefs(key, bytes.Clone(data)))
 }
