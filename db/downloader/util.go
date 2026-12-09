@@ -154,7 +154,13 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 	return filepath.ToSlash(fName), nil // torrent names are slash-separated
 }
 
+// BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
+// and v2) when dbg.DownloaderHybridTorrents is set.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
+}
+
+func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -173,22 +179,35 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName)
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, hybrid)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
 	return torrentFiles.Create(fName, mi)
 }
 
-// newMetaInfoFromFile is the only place that builds metainfo from local data, so that every such
-// torrent has the same fields.
-func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
+func newMetaInfoFromFile(fPath, name string, hybrid bool) (*metainfo.MetaInfo, error) {
 	info := metainfo.Info{PieceLength: downloadercfg.PieceSize}
-	if err := info.BuildFromFilePath(fPath); err != nil {
-		return nil, err
+	var pieceLayers map[string]string
+	if hybrid {
+		fi, err := os.Stat(fPath)
+		if err != nil {
+			return nil, err
+		}
+		info.Name, info.Length = name, fi.Size()
+		pieceLayers, err = info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
+			return os.Open(fPath)
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := info.BuildFromFilePath(fPath); err != nil {
+			return nil, err
+		}
+		info.Name = name
 	}
-	info.Name = name
-	infoBytes, err := bencode.Marshal(info)
+	infoBytes, err := bencode.Marshal(&info)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +217,7 @@ func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
 		CreatedBy:    "erigon",
 		InfoBytes:    infoBytes,
 		AnnounceList: Trackers,
+		PieceLayers:  pieceLayers,
 	}, nil
 }
 
@@ -349,7 +369,7 @@ func verifyTorrentComplete(
 		// Wrap error for errgroup.Group return.
 		defer func() {
 			if err != nil {
-				err = fmt.Errorf("verifying %v: %w", t.Name(), err)
+				err = fmt.Errorf("verifying %v: %w", snapshotFileName(t.Info()), err)
 			}
 		}()
 		err = t.VerifyDataContext(ctx)
@@ -366,10 +386,17 @@ func verifyTorrentComplete(
 	})
 }
 
+// snapshotFileName is the slash-separated path of a snapshot torrent's only file, relative to the
+// snapshots dir.
+func snapshotFileName(info *metainfo.Info) string {
+	files := info.UpvertedFiles()
+	return strings.Join(files[0].PathComponents(info), "/")
+}
+
 func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, completeBytes *atomic.Uint64) error {
 	info := t.Info()
-	file := info.UpvertedFiles()[0]
-	fPath := filepath.Join(append([]string{root, info.Name}, file.Path...)...)
+	name := snapshotFileName(info)
+	fPath := filepath.Join(root, filepath.FromSlash(name))
 	f, err := os.Open(fPath)
 	if err != nil {
 		return err
@@ -381,7 +408,7 @@ func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, co
 		return err
 	}
 	if stat.Size() != info.TotalLength() {
-		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", t.Name(), stat.Size(), info.TotalLength())
+		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", name, stat.Size(), info.TotalLength())
 		log.Warn("[verify.failfast] ", "err", err)
 		return err
 	}
@@ -396,7 +423,7 @@ func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, co
 		}
 		good := bytes.Equal(hasher.Sum(nil), p.V1Hash().Value.Bytes())
 		if !good {
-			err := fmt.Errorf("hash mismatch at piece %d, file: %s", i, t.Name())
+			err := fmt.Errorf("hash mismatch at piece %d, file: %s", i, name)
 			log.Warn("[verify.failfast] ", "err", err)
 			return err
 		}
