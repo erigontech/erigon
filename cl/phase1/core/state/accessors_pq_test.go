@@ -20,9 +20,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -117,4 +121,69 @@ func TestMinAttestationInclusionDelay(t *testing.T) {
 	require.Equal(t, uint64(1), MinAttestationInclusionDelay(s))
 	s.SetVersion(clparams.PQVersion)
 	require.Equal(t, uint64(2), MinAttestationInclusionDelay(s))
+}
+
+func TestMaxIndexedAttestationIndicesPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	electraLimit := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlot
+	pqLimit := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlotPQ
+	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.HezeVersion))
+
+	cfg.PQForkEpoch = 0
+	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.GloasVersion))
+	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.PQVersion))
+	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.HezeVersion))
+}
+
+func TestIsValidIndexedAttestationPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.PQForkEpoch = 0
+	s := New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	require.NoError(t, err)
+	defer key.Close()
+	pubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var statePubkey common.Bytes48
+	copy(statePubkey[16:], pubkey[:])
+	validator := solid.NewValidatorPQ()
+	validator.SetPublicKey(statePubkey)
+	require.NoError(t, s.AddValidator(validator, 0))
+
+	attestation := cltypes.NewIndexedAttestationWithConfig(clparams.PQVersion, &cfg)
+	attestation.AttestingIndices.Append(0)
+	attestation.Data.Target.Epoch = 3
+	domain, err := s.GetDomain(cfg.DomainBeaconAttester, 3)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(attestation.Data, domain)
+	require.NoError(t, err)
+	sig, err := key.Sign(signingRoot, uint32(pqcrypto.AttestationLeafIndex(3)))
+	require.NoError(t, err)
+	require.NoError(t, leanpq.Setup(0))
+	aggregate, err := leanpq.AggregateSignatures(nil, []leanpq.XmssSignedMessage{{PublicKey: pubkey, Message: signingRoot, Signature: sig}}, nil)
+	require.NoError(t, err)
+	defer aggregate.Close()
+	proof, err := aggregate.Bytes()
+	require.NoError(t, err)
+	require.NoError(t, attestation.Proof.SetBytes(proof))
+
+	valid, err := IsValidIndexedAttestation(s, attestation)
+	require.NoError(t, err)
+	require.True(t, valid)
+
+	proof[len(proof)/2] ^= 1
+	require.NoError(t, attestation.Proof.SetBytes(proof))
+	valid, err = IsValidIndexedAttestation(s, attestation)
+	require.ErrorIs(t, err, pqcrypto.ErrInvalidProof)
+	require.False(t, valid)
+
+	tooMany := make([]uint64, cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlotPQ+1)
+	for i := range tooMany {
+		tooMany[i] = uint64(i)
+	}
+	attestation.AttestingIndices = solid.NewRawUint64List(len(tooMany), tooMany)
+	valid, err = IsValidIndexedAttestation(s, attestation)
+	require.ErrorContains(t, err, "too many attesting indices")
+	require.False(t, valid)
 }

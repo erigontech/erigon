@@ -141,6 +141,11 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// process signature validation
+	if validateSignatures && version >= clparams.PQVersion {
+		if err := verifyPQSignatures(s, body); err != nil {
+			return fmt.Errorf("processBlock: %w", err)
+		}
+	}
 	if validateSignatures && len(signatures) != 0 {
 		valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
 		if err != nil || !valid {
@@ -272,6 +277,42 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 	return
 }
 
+// verifyPQSignatures verifies the XMSS signatures that the BLS batch covers before PQ: the bid of an external
+// builder and both headers of each proposer slashing.
+func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) error {
+	signedBid := body.GetSignedExecutionPayloadBid()
+	if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
+		_, signingRoot, pubkey, err := state.ExecutionPayloadBidSignatureSet(s, signedBid)
+		if err != nil {
+			return err
+		}
+		if err := pqcrypto.VerifyBuilderBid([pqcrypto.PubkeyLength]byte(pubkey[16:]), [32]byte(signingRoot), signedBid.XMSSSignature); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidExecutionPayloadBid, err)
+		}
+	}
+	return solid.RangeErr[*cltypes.ProposerSlashing](body.GetProposerSlashings(), func(_ int, slashing *cltypes.ProposerSlashing, _ int) error {
+		proposer, err := s.ValidatorForValidatorIndex(int(slashing.Header1.Header.ProposerIndex))
+		if err != nil {
+			return err
+		}
+		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
+			domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconProposer, state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot))
+			if err != nil {
+				return fmt.Errorf("unable to get domain: %w", err)
+			}
+			signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+			if err != nil {
+				return fmt.Errorf("unable to compute signing root: %w", err)
+			}
+			leafIndex := pqcrypto.SlotLeafIndex(signedHeader.Header.Slot, pqcrypto.LeafOffsetBeaconProposer)
+			if err := pqcrypto.VerifyXMSS(proposer.XMSSPublicKey(), leafIndex, signingRoot, signedHeader.XMSSSignature); err != nil {
+				return fmt.Errorf("proposer slashing: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 // processStark is the PQ process_stark: the block proof covers the signatures of all its attestations.
 func processStark(s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) error {
 	var statements []pqcrypto.Statement
@@ -379,6 +420,13 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 }
 
 func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
+	// From PQ, ProcessBlock verifies the XMSS header signatures in verifyPQSignatures
+	if s.Version() >= clparams.PQVersion {
+		if err = forEachProcess(s, blockBody.GetProposerSlashings(), impl.ProcessProposerSlashing); err != nil {
+			err = fmt.Errorf("ProcessProposerSlashing: %w", err)
+		}
+		return
+	}
 	// Process each proposer slashing
 	err = solid.RangeErr[*cltypes.ProposerSlashing](blockBody.GetProposerSlashings(), func(index int, propSlashing *cltypes.ProposerSlashing, length int) error {
 		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{propSlashing.Header1, propSlashing.Header2} {

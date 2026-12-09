@@ -73,6 +73,7 @@ func TestProcessBlockPQ(t *testing.T) {
 	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{})
 	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
 	block.Slot = 65
+	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	block.Body.VRFProof = bytes.Repeat([]byte{7}, clparams.VRFProofSize)
 	block.Body.VoluntaryExits.Append(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
 	block.Body.ExecutionChanges.Append(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}})
@@ -98,6 +99,105 @@ func TestProcessOperationsPQAttestationLimit(t *testing.T) {
 	body.Attestations.Append(&solid.Attestation{})
 	_, _, _, err = ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)
 	require.ErrorContains(t, err, "too many attestations")
+}
+
+func TestProcessOperationsPQProposerSlashingSkipsBLSBatch(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := corestate.New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
+	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	body.ProposerSlashings.Append(&cltypes.ProposerSlashing{
+		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
+		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{BodyRoot: common.Hash{1}}},
+	})
+
+	signatures, _, _, err := ProcessOperations(validatingOperationProcessor{}, s, body, 0)
+	require.NoError(t, err)
+	require.Empty(t, signatures)
+}
+
+func TestVerifyPQSignatures(t *testing.T) {
+	const slot, builderBidLeaf = 40, 32_768 + 536_870_912 + 9
+	cfg := clparams.MainnetBeaconConfig
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	require.NoError(t, err)
+	defer key.Close()
+	pubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var statePubkey common.Bytes48
+	copy(statePubkey[16:], pubkey[:])
+	sign := func(leafIndex uint64, message [32]byte) []byte {
+		sig, err := key.Sign(message, uint32(leafIndex))
+		require.NoError(t, err)
+		return sig[:]
+	}
+
+	s := corestate.New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	require.NoError(t, s.SetSlot(slot))
+	validator := solid.NewValidatorPQ()
+	validator.SetPublicKey(statePubkey)
+	require.NoError(t, s.AddValidator(validator, 0))
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	builder := &cltypes.Builder{Pubkey: statePubkey}
+	builder.SetStateVersion(clparams.PQVersion)
+	builders.Append(builder)
+	s.SetBuilders(builders)
+
+	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	signedBid := body.SignedExecutionPayloadBid
+	signedBid.Message.BuilderIndex = 0
+	domain, err := s.GetDomain(cfg.DomainBeaconBuilder, 1)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(signedBid.Message, domain)
+	require.NoError(t, err)
+	signedBid.XMSSSignature = sign(builderBidLeaf, signingRoot)
+	slashing := &cltypes.ProposerSlashing{}
+	domain, err = s.GetDomain(cfg.DomainBeaconProposer, 1)
+	require.NoError(t, err)
+	for i, header := range []**cltypes.SignedBeaconBlockHeader{&slashing.Header1, &slashing.Header2} {
+		message := &cltypes.BeaconBlockHeader{Slot: slot - 1, BodyRoot: common.Hash{byte(i)}}
+		signingRoot, err := fork.ComputeSigningRoot(message, domain)
+		require.NoError(t, err)
+		*header = &cltypes.SignedBeaconBlockHeader{Header: message, XMSSSignature: sign(pqcrypto.SlotLeafIndex(slot-1, pqcrypto.LeafOffsetBeaconProposer), signingRoot)}
+	}
+	body.ProposerSlashings.Append(slashing)
+
+	require.NoError(t, verifyPQSignatures(s, body))
+
+	signedBid.XMSSSignature[100] ^= 1
+	err = verifyPQSignatures(s, body)
+	require.ErrorIs(t, err, ErrInvalidExecutionPayloadBid)
+	require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
+	signedBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
+	require.NoError(t, verifyPQSignatures(s, body))
+
+	slashing.Header2.XMSSSignature[100] ^= 1
+	err = verifyPQSignatures(s, body)
+	require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
+	require.NotErrorIs(t, err, ErrInvalidExecutionPayloadBid)
+}
+
+func TestProcessBlockPQVerifiesXMSSSignaturesWithSignatureValidation(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	newState := func() *corestate.CachingBeaconState {
+		s := corestate.New(&cfg)
+		s.SetVersion(clparams.PQVersion)
+		require.NoError(t, s.SetSlot(65))
+		require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
+		return s
+	}
+	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+	block.Slot = 65
+	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
+	block.Body.ProposerSlashings.Append(&cltypes.ProposerSlashing{
+		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
+		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{BodyRoot: common.Hash{1}}},
+	})
+
+	require.ErrorIs(t, ProcessBlock(&pqBlockProcessor{}, newState(), block), pqcrypto.ErrInvalidSignature)
+	require.NoError(t, ProcessBlockWithSignatureValidation(&pqBlockProcessor{}, newState(), block, false))
 }
 
 type validatingOperationProcessor struct{ noopBlockOperationProcessor }

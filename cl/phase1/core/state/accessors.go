@@ -162,6 +162,38 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, err
 	}
 
+	domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
+	if err != nil {
+		return false, fmt.Errorf("unable to get the domain: %w", err)
+	}
+
+	signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
+	if err != nil {
+		return false, fmt.Errorf("unable to get signing root: %w", err)
+	}
+
+	if b.Version() >= clparams.PQVersion {
+		statement := pqcrypto.Statement{Message: signingRoot}
+		if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
+			val, err := b.ValidatorForValidatorIndex(int(v))
+			if err != nil {
+				return err
+			}
+			statement.Pubkeys = append(statement.Pubkeys, val.XMSSPublicKey())
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		var proof []byte
+		if att.Proof != nil {
+			proof = att.Proof.Bytes()
+		}
+		if err := pqcrypto.VerifyAggregates([]pqcrypto.Statement{statement}, proof); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	pks := make([][]byte, 0, inds.Length())
 	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := b.ValidatorForValidatorIndex(int(v))
@@ -173,16 +205,6 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return nil
 	}); err != nil {
 		return false, err
-	}
-
-	domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
-	if err != nil {
-		return false, fmt.Errorf("unable to get the domain: %w", err)
-	}
-
-	signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
-	if err != nil {
-		return false, fmt.Errorf("unable to get signing root: %w", err)
 	}
 
 	valid, err := bls.VerifyAggregate(att.Signature[:], signingRoot[:], pks)
@@ -254,6 +276,10 @@ func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clpar
 		return limit
 	}
 	committees := cfg.MaxCommitteesPerSlot
+	// Heze follows PQ in version order but builds on PQ only where PQ is scheduled.
+	if version >= clparams.PQVersion && cfg.PQForkEpoch != cfg.FarFutureEpoch {
+		committees = cfg.MaxCommitteesPerSlotPQ
+	}
 	if committees != 0 && limit > ^uint64(0)/committees {
 		return ^uint64(0)
 	}

@@ -54,13 +54,32 @@ func VerifyXMSS(pubkey [PubkeyLength]byte, leafIndex uint64, message [32]byte, s
 	if len(sig) != SignatureLength {
 		return fmt.Errorf("%w: length %d, want %d", ErrInvalidSignature, len(sig), SignatureLength)
 	}
-	if signedLeaf := uint64(binary.LittleEndian.Uint32(sig)); signedLeaf != leafIndex {
+	if signedLeaf := signatureLeafIndex(sig); signedLeaf != leafIndex {
 		return fmt.Errorf("%w: signed at leaf %d, want %d", ErrInvalidSignature, signedLeaf, leafIndex)
 	}
 	if err := leanpq.XmssVerify(pubkey, message, leanpq.XmssSignature(sig)); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidSignature, err)
 	}
 	return nil
+}
+
+// VerifyBuilderBid is the XMSS check of the spec verify_execution_payload_bid_signature: a bid may be
+// signed at any builder bid leaf.
+func VerifyBuilderBid(pubkey [PubkeyLength]byte, message [32]byte, sig []byte) error {
+	if len(sig) != SignatureLength {
+		return fmt.Errorf("%w: length %d, want %d", ErrInvalidSignature, len(sig), SignatureLength)
+	}
+	const firstBidLeaf = xmssReservedLeaves + xmssAttestationLeaves
+	leafIndex := signatureLeafIndex(sig)
+	if leafIndex < firstBidLeaf || leafIndex >= firstBidLeaf+xmssBuilderBidLeaves {
+		return fmt.Errorf("%w: leaf %d is not a builder bid leaf", ErrInvalidSignature, leafIndex)
+	}
+	return VerifyXMSS(pubkey, leafIndex, message, sig)
+}
+
+// signatureLeafIndex is the spec xmss_get_leaf_index.
+func signatureLeafIndex(sig []byte) uint64 {
+	return uint64(binary.LittleEndian.Uint32(sig))
 }
 
 // VerifyAggregates is the spec stark_verify_aggregates. No statements and an empty proof are valid.

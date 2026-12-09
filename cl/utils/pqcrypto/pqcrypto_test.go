@@ -66,6 +66,23 @@ func TestVerifyXMSS(t *testing.T) {
 	require.ErrorIs(t, VerifyXMSS(s.pubkey, leafIndex, message, flipped[:]), ErrInvalidSignature)
 }
 
+func TestVerifyBuilderBid(t *testing.T) {
+	const firstBidLeaf = 32_768 + 536_870_912
+	s := newSigner(t, 1)
+	message := [32]byte{2}
+
+	for _, leafIndex := range []uint32{firstBidLeaf, firstBidLeaf + 1_073_741_823} {
+		sig := s.sign(t, message, leafIndex)
+		require.NoError(t, VerifyBuilderBid(s.pubkey, message, sig[:]))
+		require.ErrorIs(t, VerifyBuilderBid(s.pubkey, [32]byte{3}, sig[:]), ErrInvalidSignature)
+	}
+	for _, leafIndex := range []uint32{firstBidLeaf - 1, firstBidLeaf + 1_073_741_824} {
+		sig := s.sign(t, message, leafIndex)
+		require.ErrorIs(t, VerifyBuilderBid(s.pubkey, message, sig[:]), ErrInvalidSignature, "leaf %d", leafIndex)
+	}
+	require.ErrorIs(t, VerifyBuilderBid(s.pubkey, message, make([]byte, 4)), ErrInvalidSignature)
+}
+
 func TestVerifyAggregates(t *testing.T) {
 	const leafIndex = uint32(5)
 	a, b, c := newSigner(t, 1), newSigner(t, 2), newSigner(t, 3)
