@@ -109,6 +109,74 @@ Stated as requirements, not as a serialization:
   applied to the other axis, which suggests the format can carry this without a
   second document.
 
+## Residency failure: what the swarm learns, and why
+
+A residency claim that nobody can act on failing is a slower lie. But the
+reason to propagate a failure is **not punishment - it is repair**. If a piece's
+only claimed holders cannot produce it, that piece is under-held *now*, and the
+swarm needs to re-seed it. Banning falls out of that: a holder whose claims do
+not count is one whose pieces must be covered by someone else.
+
+### Two kinds of failure, and only one is evidence
+
+| failure | third party can verify? | consequence |
+| --- | --- | --- |
+| **wrong bytes** - a piece that does not verify against `root` / `parity_root` | **yes**, against the agreed root | a proof: one honest reporter is enough |
+| **no answer** - timeout, offline, refusal | **no** | a report: weight only by independent reporters, and decay |
+
+This asymmetry has to drive the mechanism, because the two invite opposite
+abuse. Wrong bytes are self-evidently bad to anyone holding the root, so the
+holder cannot deny them - **provided the response is attributable**, which
+means a challenge response has to be signed by the holder's issuer key.
+Without that, "node X sent me this bad piece" is unfalsifiable and the proof
+is worthless. Silence is the mirror image: unprovable in either direction, so
+a single reporter must never be able to impose a consequence, or an attacker
+reports honest holders into exclusion.
+
+### What a verdict does
+
+The minimal, precise consequence: **its residency claims stop counting toward
+availability.** Not disconnection - that conflates transport with accounting,
+and a node that cannot serve snapshots may be a perfectly good peer for blocks.
+R-A6 makes availability a property of the population, so the only thing a
+verdict needs to change is who is counted in it.
+
+Belief is untouched. A node that serves bad bytes has not thereby changed its
+mind about what is canonical, and R-A4 keeps residency out of the vote. A
+holder can be excluded from availability while its vote still stands.
+
+### Requirements
+
+- **R-B1. A challenge response is attributable.** Signed by the holder's
+  issuer key over (name, root, piece index, bytes), or wrong-bytes evidence
+  cannot be transferred and the whole mechanism rests on hearsay.
+- **R-B2. Proof needs one reporter; silence needs many.** A verifiable
+  wrong-bytes proof stands alone. A non-response counts only as one issuer's
+  observation, and a verdict needs support from several independent ones,
+  measured the same way quorum measures belief.
+- **R-B3. Only issuers that may vote may report.** Otherwise reporting is a
+  free griefing primitive. Reuses the authority the Authority UCAN already
+  establishes.
+- **R-B4. Verdicts expire, and success clears them.** A node offline for a day
+  must return. A permanent consequence from an unprovable signal is an attack,
+  not a safeguard.
+- **R-B5. A verdict names a holder and a scope.** "Cannot serve these pieces of
+  this artefact", not "is bad". A holder that lost one file still serves the
+  rest.
+- **R-B6. A verdict is a repair trigger.** When it drops the counted holders of
+  a piece below the redundancy the DA layer wants, that piece is scheduled for
+  re-seeding. Finding out is the point; the ban is the bookkeeping.
+
+### What exists
+
+| concept | where | support |
+| --- | --- | --- |
+| per-peer ban and penalty | `BanPeer`, `BanPeerForInvalidData`, `PenalizePeer` on the sentinel and sentry clients | **full**, but transport-level, local, and about block/consensus peers |
+| signed challenge response | - | **absent** |
+| propagated residency verdict | - | **absent** |
+| verdict feeding repair | - | **absent**; §8.3 has sampling and repair, with nothing to trigger it from |
+| reporter authority | Authority UCAN establishes who may publish | **partial**: the identity exists, the reporting capability does not |
+
 ## Open, deliberately
 
 - Which subset a carrier holds: deterministic from identity, or free (§8.2's
