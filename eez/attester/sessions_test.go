@@ -109,6 +109,8 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		ready, _ := a.handle(t.Context(), w.begin(t))
 		w.validate(t, a, ready.SessionId, 1)
 		a.detach(false)
+		var stale *time.Timer
+		svc.locked(func() { stale = a.sess.evict })
 		// Retained again later, its first retention ends first.
 		time.Sleep(DefaultLimits.Retain / 2)
 		b := streamOf(t, svc, "")
@@ -119,6 +121,8 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		require.Equal(t, ready.SessionId, r.SessionId)
 		require.Equal(t, uint64(2), r.Epoch)
 		b.detach(false)
+		// The first retention's timer, run despite the Resume's Stop, ends nothing.
+		svc.locked(func() { svc.expire(b.sess, stale) })
 		retained := func() bool {
 			synctest.Wait()
 			return svc.holds(ready.SessionId)
@@ -398,9 +402,11 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	require.True(t, a.hold(s))
 	f := w.block(s.id[:], a.epoch, 2, 0)
 	f.GetBlock().GetData().Number = 0
+	executed := samples(t, svc.metrics.replay)
 	r, _ := a.handle(t.Context(), f)
 	require.Equal(t, int32(codes.FailedPrecondition), r.GetRejected().GetCode(), "%v", r)
 	require.Equal(t, uint64(math.MaxUint64), r.GetRejected().GetValidatedThrough())
+	require.Equal(t, executed, samples(t, svc.metrics.replay), "block 0 does not follow 2^64-1")
 }
 
 // TestSessionsSize: a block past Limits.SessionsSize is refused while the
@@ -452,7 +458,8 @@ func TestReclaim(t *testing.T) {
 	now := time.Now()
 	empty.detached, older.detached, newer.detached = now, now.Add(time.Second), now.Add(2*time.Second)
 	svc.locked(func() {
-		for i, sess := range []*session{bound, older, newer, empty} {
+		// Registered out of their retention order.
+		for i, sess := range []*session{bound, newer, older, empty} {
 			sess.id = common.Hash{byte(i)}
 			svc.sessions[sess.id] = sess
 		}
