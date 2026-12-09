@@ -30,13 +30,20 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
 // stubBbdFetcher serves the initial-header backward fetch and counts calls so tests can assert fail-fast behaviour.
@@ -186,6 +193,71 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 	require.Len(t, batch.Blocks, 1)
 	require.Equal(t, header.Hash(), batch.Blocks[0].Hash())
 	require.Nil(t, batch.Blocks[0].BlockAccessListSidecar())
+}
+
+// inFlightBodyFetcher serves the bodies of peer N after N seconds and records
+// which peers have a body fetch in flight.
+type inFlightBodyFetcher struct {
+	bodyServingBbdFetcher
+	mu       sync.Mutex
+	inFlight map[PeerId]bool
+}
+
+func (s *inFlightBodyFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
+	s.setInFlight(*peerId, true)
+	defer s.setInFlight(*peerId, false)
+	time.Sleep(time.Duration(peerId[7]) * time.Second)
+	return s.bodyServingBbdFetcher.FetchBodies(ctx, headers, peerId, opts...)
+}
+
+func (s *inFlightBodyFetcher) setInFlight(peerId PeerId, inFlight bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inFlight[peerId] = inFlight
+}
+
+func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing.T) {
+	runBALFetcherCase(t, "two peers", func(t *testing.T, test *messageListenerTest) {
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				require.NoError(t, rlp.DecodeBytes(req.Data.Data, &packet))
+				entries := make([]rlp.RawValue, len(packet.GetBlockAccessListsPacket))
+				for i := range entries {
+					entries[i] = rlp.RawValue{0xc0} // an empty BAL for a non-empty commitment
+				}
+				test.sendBlockAccessLists(t, PeerIdFromH512(req.PeerId), packet.RequestId, entries)
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil
+			}).
+			AnyTimes()
+		bodies := &inFlightBodyFetcher{inFlight: map[PeerId]bool{}}
+		var penalized, early []PeerId
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				bodies.mu.Lock()
+				defer bodies.mu.Unlock()
+				peerId := *PeerIdFromH512(req.PeerId)
+				penalized = append(penalized, peerId)
+				if bodies.inFlight[peerId] {
+					early = append(early, peerId)
+				}
+				return &emptypb.Empty{}, nil
+			}).
+			AnyTimes()
+		bbd := newTestBbd(t, bodies)
+		bbd.peerTracker.PeerConnected(PeerIdFromUint64(2))
+		bbd.balFetcher = NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		balHash := common.HexToHash("0xbb")
+		feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		require.NoError(t, bbd.downloadBlocksForHeaders(test.ctx, newTestHeaderChain(2, &balHash), peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
+		batch, err := feed.Next(test.ctx)
+		require.NoError(t, err)
+		require.Len(t, batch.Blocks, 2)
+		require.Subset(t, penalized, []PeerId{*PeerIdFromUint64(1), *PeerIdFromUint64(2)})
+		require.Empty(t, early, "peers penalized while their body fetch was in flight")
+	})
 }
 
 func TestBackwardBlockDownloader_CancelsBALFetchOnBodyFailure(t *testing.T) {
