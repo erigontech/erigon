@@ -24,6 +24,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -173,7 +174,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	}
 	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		// Default verification and failures before the EVM call still need a frame entry.
 		defer func() {
 			if entered {

@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math"
@@ -985,11 +986,7 @@ func TestFrameTransactionRecordsTraceAddresses(t *testing.T) {
 			{Mode: types.FrameSender, Target: &skipped, Limits: mdgas.MdGas{Execution: 10_000}},
 			{Mode: types.FrameSender, Target: &starved, Limits: mdgas.MdGas{Execution: 1}},
 		}
-		tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
-		hash := tx.SigningHash(nil)
-		sig, err := crypto.Sign(hash[:], key)
-		require.NoError(t, err)
-		tx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+		signFrameTransaction(t, tx, key)
 		config := evm.Config()
 		config.Tracer = hooks
 		evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
@@ -1013,4 +1010,45 @@ func TestFrameTransactionRecordsTraceAddresses(t *testing.T) {
 	withoutHooksFroms, withoutHooksTos := run(nil)
 	require.Equal(t, froms, withoutHooksFroms)
 	require.Equal(t, tos, withoutHooksTos)
+}
+
+func signFrameTransaction(t *testing.T, tx *types.FrameTransaction, key *ecdsa.PrivateKey) {
+	tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
+	hash := tx.SigningHash(nil)
+	sig, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	tx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+}
+
+// A tracer with only a gas-change hook sees the frame gas of default verification and of a frame that fails
+// before its EVM call.
+func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
+	t.Parallel()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	starved := common.HexToAddress("0x5000")
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	tx.SenderAddress = sender
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(sender), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		{Mode: types.FrameSender, Target: &starved, Limits: mdgas.MdGas{Execution: 1}},
+	}
+	signFrameTransaction(t, tx, key)
+	type change struct {
+		old, new uint64
+		reason   tracing.GasChangeReason
+	}
+	var changes []change
+	config := evm.Config()
+	config.Tracer = &tracing.Hooks{OnGasChange: func(old, new uint64, reason tracing.GasChangeReason) {
+		changes = append(changes, change{old, new, reason})
+	}}
+	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
+	_, err = applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.Contains(t, changes, change{0, 100, tracing.GasChangeCallInitialBalance})
+	require.Contains(t, changes, change{0, 1, tracing.GasChangeCallInitialBalance})
 }
