@@ -84,6 +84,15 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			receipts: []snapshotTestEntry{{key: 0, txNum: 1}},
 		},
 		{
+			name: "receipt_cache_values_in_older_and_build_steps", domain: kv.RCacheDomain,
+			receipts: []snapshotTestEntry{{key: 0, txNum: 1}, {key: 0, txNum: stepSize}},
+		},
+		{name: "empty_receipt_domain", domain: kv.ReceiptDomain},
+		{
+			name: "first_receipt_in_next_step", domain: kv.ReceiptDomain,
+			receipts: []snapshotTestEntry{{key: 1, txNum: buildEnd}},
+		},
+		{
 			name: "receipt_at_start_of_build_step", domain: kv.ReceiptDomain,
 			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 2, txNum: buildEnd}}, filesEnd: buildEnd,
 		},
