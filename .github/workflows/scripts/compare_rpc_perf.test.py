@@ -40,12 +40,14 @@ def rep(p50_ms, p95_ms, max_ms, success=1.0, rpc_success=1.0, p90_ms=None):
     }, "rpcSuccessRatio": rpc_success}
 
 
-def write_result(root, client, label, results, pattern=None):
+def write_result(root, client, label, results, pattern=None, version=None):
     path = os.path.join(root, "mainnet", f"{client}-{label}-result.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     configuration = {"testingDaemon": client}
     if pattern:
         configuration["pattern"] = pattern
+    if version:
+        configuration["clientVersion"] = version
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"configuration": configuration, "results": results}, fh)
 
@@ -346,6 +348,20 @@ with tempfile.TemporaryDirectory() as tmp:
     check("main prints the p50, p90, p95 and max overviews in this order",
           0 <= out.find("status on p50") < out.find("status on p90") < out.find("status on p95")
           < out.find("status on max"), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "reth", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="reth/v2.12.1-749867f")
+    write_result(tmp, "erigon", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="erigon/3.10.0-dev-799f2609")
+    write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="erigon/3.10.0-dev-799f2609")
+    write_result(tmp, "geth", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}])
+    versions = mod.load_versions(tmp)
+    check("load_versions gives the version of each client that reports one",
+          versions == {"erigon": "erigon/3.10.0-dev-799f2609", "reth": "reth/v2.12.1-749867f"}, versions)
+    code, out = run_main(["--results-dir", tmp])
+    check("main prints the client versions in client order before the overviews",
+          0 <= out.find("| erigon | erigon/3.10.0-dev-799f2609 |") < out.find("| reth | reth/v2.12.1-749867f |")
+          < out.find("status on p50"), out)
+    check("a client with no version is not in the version table", "| geth |" not in out.split("status on p50")[0], out)
 
 with tempfile.TemporaryDirectory() as tmp:
     without_p90 = rep(1, 2, 3)

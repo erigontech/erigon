@@ -43,10 +43,12 @@ import (
 )
 
 func TestMessageListenerIgnoresUnsolicitedBlockAccessLists(t *testing.T) {
-	test := newMessageListenerTest(t)
-	test.mockSentryStreams()
-	test.run(func(_ context.Context, t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		test.mockSentryStreams()
+		test.start()
 		test.sendBlockAccessLists(t, PeerIdFromUint64(1), 1, []rlp.RawValue{{0xc1}})
+		synctest.Wait()
 	})
 }
 

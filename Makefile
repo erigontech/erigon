@@ -133,8 +133,8 @@ default: all
 
 ## go-version:                        print and verify go version
 go-version:
-	@if [ $(shell $(GO) version | cut -c 16-17) -lt 26 ]; then \
-		echo "minimum required Golang version is 1.26"; \
+	@if [ $(shell $(GO) version | cut -c 16-17) -lt 27 ]; then \
+		echo "minimum required Golang version is 1.27"; \
 		exit 1 ;\
 	fi
 
@@ -233,6 +233,9 @@ endif
 
 test-filtered: export ERIGON_SKIP_CL_SPECTEST = true
 test-filtered:
+	@if $(GO) list $(GOTEST_PACKAGES) | grep -qx 'github.com/erigontech/erigon/cl/ssz/sszspecs'; then \
+		tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs; \
+	fi
 	@_rd=""; \
 	_cleanup() { [ -n "$$_rd" ] && hdiutil detach -force "$$_rd" >/dev/null 2>&1 || true; }; \
 	trap _cleanup EXIT; \
@@ -268,6 +271,11 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/whisk
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
+
+## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
+.PHONY: test-fixtures-ssz
+test-fixtures-ssz:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs
 
 ## test-fixtures-eest:                 download & extract only the EEST tarballs (eest_stable, eest_devnet, eest_benchmark)
 .PHONY: test-fixtures-eest
@@ -356,6 +364,10 @@ check-large-files:
 ## test-check-large-files:          test the large-file checker itself
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
+
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
 
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))

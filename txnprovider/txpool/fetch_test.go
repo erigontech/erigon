@@ -329,9 +329,8 @@ func TestOnNewBlock(t *testing.T) {
 func TestFetchDisconnectParksFrames(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
-	head.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -492,9 +491,8 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(12)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -507,11 +505,6 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
 	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 	unwind.ChangeBatch[0].BlockHeight = 11
-	unwind.ChangeBatch[0].SlotNumber = common.NewUint64(11)
-	unwind.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
-		StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(frame.frameValidation.RecentRoots[0].StorageKey)}},
-	}}
 	reads := 0
 	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
 		reads++
@@ -531,7 +524,7 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
 	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "recovery must retry the missed root change")
+	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
 	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 	require.Empty(t, pool.frameReservations)
 	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
@@ -616,7 +609,6 @@ func TestFetchExpiredRefreshDoesNotApplyReceivedBatch(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		pool := NewMockPool(ctrl)
 		pool.EXPECT().MarkStateStale()
-		pool.EXPECT().RetainBogotaActivation(gomock.Any())
 		applied := 0
 		pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(context.Context, *remoteproto.StateChangeBatch, TxnSlots, TxnSlots, TxnSlots) error {
@@ -1058,6 +1050,108 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	}, client))
 	require.Equal(t, 1, requests, "rejected prefixes must not be fetched again")
 	require.Empty(t, pool.unprocessedRemoteByHash)
+}
+
+func TestFrameSignerLimitRejectionCache(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	pool.chainID.SetUint64(1)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.balance = 100_000_000
+	backend.signers = []*remoteproto.FrameSignerDependency{{
+		Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true,
+	}}
+	var first *TxnSlot
+	for i := range frameSignerOtherLimit {
+		owner := common.Address{2, byte(i)}
+		slot := framePoolSlot(t, owner, 1, 2)
+		var txns TxnSlots
+		txns.Append(slot, owner[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		if i == 0 {
+			first = slot
+		}
+	}
+	backend.calls = nil
+	candidate := framePoolSlot(t, sender, 1, 2)
+	sentry := sentryproto.NewMockSentryServer(gomock.NewController(t))
+	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
+	requests := 0
+	var requestID uint64
+	sentry.EXPECT().SendMessageById(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
+			require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, req.Data.Id)
+			id, hashes, _, err := ParseGetPooledTransactions66(req.Data.Data, 0, nil)
+			require.NoError(t, err)
+			require.Equal(t, candidate.IDHash[:], hashes)
+			requestID = id
+			requests++
+			return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil
+		}).AnyTimes()
+	client, err := direct.NewSentryClientDirect(direct.ETH68, NewMockSentry(ctx, sentry))
+	require.NoError(t, err)
+	fetch := NewFetch(ctx, []sentryproto.SentryClient{client}, pool, nil, pool.poolDB, pool.chainID, pool.logger)
+	now := time.Now()
+	fetch.now = func() time.Time { return now }
+	announce := func() {
+		t.Helper()
+		now = now.Add(txFetchTimeout)
+		require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+			fetch.requestFromAlternates(ctx, tx)
+			return fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
+				Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(candidate.IDHash[:], nil), PeerId: peerID,
+			}, client)
+		}))
+	}
+	receive := func() {
+		t.Helper()
+		require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+			return fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
+				Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{candidate.Rlp}, requestID, nil), PeerId: peerID,
+			}, client)
+		}))
+		require.NoError(t, pool.processRemoteTxns(ctx))
+		require.Len(t, pool.remoteFrames.ready, 1)
+		pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+	}
+	resubmit := func() {
+		t.Helper()
+		var txns TxnSlots
+		txns.Append(candidate, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FrameSignerLimit}, reasons)
+	}
+
+	announce()
+	require.Equal(t, 1, requests)
+	receive()
+	require.Equal(t, []common.Hash{candidate.IDHash}, backend.calls)
+	require.NotContains(t, pool.byHash, string(candidate.IDHash[:]))
+	for range 50 {
+		announce()
+		resubmit()
+	}
+	require.Equal(t, 1, requests, "a rejected hash must not be fetched again in the same generation")
+	require.Len(t, backend.calls, 1, "local resubmissions must reuse the rejection too")
+
+	pool.lock.Lock()
+	previous := pool.byHash[string(first.IDHash[:])]
+	pool.removeFromSubPool(previous, "test removal")
+	pool.discardLocked(previous, txpoolcfg.Mined)
+	pool.lock.Unlock()
+	announce()
+	resubmit()
+	require.Equal(t, 1, requests, "a free slot does not expire the rejection before the next state update")
+	require.Len(t, backend.calls, 1)
+
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	announce()
+	require.Equal(t, 2, requests, "a new generation must allow fetching the rejected hash again")
+	receive()
+	require.Len(t, backend.calls, 2)
+	require.Contains(t, pool.byHash, string(candidate.IDHash[:]))
 }
 
 func TestPenalizePeerForMalformedMessages(t *testing.T) {

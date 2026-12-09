@@ -43,8 +43,9 @@ import (
 const reorgTooDeepDepth = 3
 
 type ExecutionClientDirect struct {
-	chainRW chainreader.ChainReaderWriterEth1
-	txpool  txpoolproto.TxpoolClient
+	EnableFastConfirmation bool
+	chainRW                chainreader.ChainReaderWriterEth1
+	txpool                 txpoolproto.TxpoolClient
 }
 
 func NewExecutionClientDirect(chainRW chainreader.ChainReaderWriterEth1, txpool txpoolproto.TxpoolClient) (*ExecutionClientDirect, error) {
@@ -126,7 +127,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	startValidateChain := time.Now()
-	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, block)
+	status, _, ancestorHash, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -134,11 +135,14 @@ func (cc *ExecutionClientDirect) NewPayload(
 	// check status
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
-		err := errors.New("bad block")
-		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
-			return PayloadStatusInvalidated, &InvalidPayloadError{LatestValidHash: lvh, Err: err}
+		var latestValidHash *common.Hash
+		if status == execmodule.ExecutionStatusBadBlock {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, ancestorHash)
+			if err != nil {
+				return PayloadStatusNone, err
+			}
 		}
-		return PayloadStatusInvalidated, err
+		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
@@ -173,10 +177,23 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, final
 	if err != nil {
 		return false, err
 	}
+	if result.Status == execmodule.ExecutionStatusSuccess {
+		return true, nil
+	}
 	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
 		return false, ErrForkChoiceUpdateBusy
 	}
-	return result.Status == execmodule.ExecutionStatusSuccess, nil
+	if !cc.EnableFastConfirmation {
+		return false, nil
+	}
+	switch result.Status {
+	case execmodule.ExecutionStatusBusy:
+		return false, ErrForkChoiceUpdateTimeout
+	case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
+		return false, ErrForkChoiceUpdateSyncing
+	default:
+		return false, fmt.Errorf("forkchoice update failed: %s", result.Status)
+	}
 }
 
 func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {

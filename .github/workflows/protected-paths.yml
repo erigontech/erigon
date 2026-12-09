@@ -1,0 +1,45 @@
+name: Protected paths
+
+# Closes and locks pull requests from forks whose authors have no write access when they
+# change CI, agent instructions or security files (.github/workflows/scripts/protected-paths.sh).
+# Pull request code is never checked out or run here.
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] only the base branch is checked out; the PR is read through the API
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+      - closed
+
+permissions: {}
+
+jobs:
+  close:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout the script from the base branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts/protected-paths.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Close if protected paths change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
+          NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
+        run: bash .github/workflows/scripts/protected-paths.sh

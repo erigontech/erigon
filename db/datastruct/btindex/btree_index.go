@@ -312,7 +312,6 @@ func (btw *BtIndexWriter) Build() error {
 		}
 	}
 
-	btw.logger.Log(btw.args.Lvl, "[index] write", "file", btw.indexFileName)
 	btw.built = true
 
 	if err := btw.writer.Flush(); err != nil {
