@@ -123,7 +123,7 @@ func countPool(t *testing.T) *poolCounts {
 	t.Helper()
 	c := &poolCounts{}
 	poolOnRoTxOpen = func() { c.opens.Add(1) }
-	poolOnRun = func(runs int) {
+	poolOnRun = func(_, runs int) {
 		c.mu.Lock()
 		c.maxRuns = max(c.maxRuns, runs)
 		c.mu.Unlock()

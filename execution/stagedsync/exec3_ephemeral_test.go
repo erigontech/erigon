@@ -122,7 +122,7 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, false, nil)
 	// The witness carries a flat post-state, no commitment trie: run exec-only.
 	cfg.discardCommitment = true
 
