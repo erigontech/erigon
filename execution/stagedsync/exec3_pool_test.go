@@ -461,7 +461,7 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
-		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
+		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, -1))
 
 		if hasBAL {
 			require.Len(t, pe.results, 1, "a BAL block must send the validated result at once, without a second validation")
@@ -471,6 +471,34 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 			require.Equal(t, psRecheck, pt.next)
 			require.Empty(t, pe.results)
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
+		}
+	}
+}
+
+func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
+	for _, frontier := range []int64{0, -1} {
+		pe, be := newPoolUnit(t, 3)
+		be.committedFrontier.Store(frontier)
+		addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+		key := accounts.InternKey(common.HexToHash("0x01"))
+		writer := state.Version{TxIndex: 0}
+		writes := newWS().stor(addr, key, writer, *uint256.NewInt(7)).build()
+		be.blockState.FlushWrites(writes, false)
+		be.blockState.MarkWritesValidated(writes, nil)
+		pt := newPoolUnitTask(be, 2)
+		pt.tv.Incarnation = 1
+		res := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+		res.TxIn.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: writer})
+
+		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
+
+		if frontier == 0 {
+			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Empty(t, be.wakeAt)
+		} else {
+			require.Empty(t, pe.results)
+			require.Equal(t, psRecheck, pt.next)
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "an uncommitted read target must be rechecked after its commit")
 		}
 	}
 }
