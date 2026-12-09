@@ -61,6 +61,78 @@ type ResidencyEntry struct {
 	Expires time.Time `toml:"expires"`
 }
 
+// Validate reports whether the document is well formed. Every state the format
+// could express but leave undefined is refused here: an optionality whose
+// meaning is not decided is a specification fault, not something for a reader
+// to resolve on its own.
+func (d *ResidencyDoc) Validate() error {
+	if d == nil {
+		return fmt.Errorf("residency: nil document")
+	}
+	if d.Version != ResidencyVersion {
+		return fmt.Errorf("residency: expected version %d, got %d", ResidencyVersion, d.Version)
+	}
+	// A consumer orders an issuer's documents by seq and keeps the highest, so
+	// an unset seq makes a stale document indistinguishable from a fresh one.
+	if d.Seq == 0 {
+		return fmt.Errorf("residency: seq must be set, so a stale document cannot pass for a current one")
+	}
+
+	seen := make(map[string]struct{}, len(d.Entries))
+	for i := range d.Entries {
+		e := &d.Entries[i]
+		if e.Name == "" {
+			return fmt.Errorf("residency: entry %d has no name", i)
+		}
+		if e.Root == "" {
+			return fmt.Errorf("residency: %s has no root, so the generation it claims is undefined", e.Name)
+		}
+		// Renewal is the proof of life: a claim that never expires cannot stop
+		// counting when its holder goes away.
+		if e.Expires.IsZero() {
+			return fmt.Errorf("residency: %s has no lease", e.Name)
+		}
+		if len(e.Data) == 0 && len(e.Parity) == 0 {
+			return fmt.Errorf("residency: %s claims no pieces", e.Name)
+		}
+		if err := validateRanges(e.Name, "data", e.Data); err != nil {
+			return err
+		}
+		if err := validateRanges(e.Name, "parity", e.Parity); err != nil {
+			return err
+		}
+		key := e.Name + "\x00" + e.Root
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("residency: duplicate entry for %s at that root; one entry per generation", e.Name)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// validateRanges requires a canonical set: half-open, non-empty, sorted and
+// non-overlapping. Canonical because a Content UCAN binds the document's
+// bytes, so one claim has to have one serialisation.
+func validateRanges(name, which string, ranges [][2]uint64) error {
+	var prevEnd uint64
+	for i, r := range ranges {
+		if r[0] >= r[1] {
+			return fmt.Errorf("residency: %s %s range %d is [%d,%d): a range must cover at least one piece",
+				name, which, i, r[0], r[1])
+		}
+		if i > 0 {
+			if r[0] < prevEnd {
+				if r[0] < ranges[i-1][0] {
+					return fmt.Errorf("residency: %s %s ranges are not sorted at %d", name, which, i)
+				}
+				return fmt.Errorf("residency: %s %s ranges overlap at %d", name, which, i)
+			}
+		}
+		prevEnd = r[1]
+	}
+	return nil
+}
+
 // Expired reports whether the lease has run out at a given time.
 func (e *ResidencyEntry) Expired(at time.Time) bool {
 	return !e.Expires.IsZero() && !at.Before(e.Expires)
@@ -128,6 +200,9 @@ func ParseResidency(data []byte) (*ResidencyDoc, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("parsing residency document: %w", err)
+	}
+	if err := doc.Validate(); err != nil {
+		return nil, err
 	}
 	return &doc, nil
 }

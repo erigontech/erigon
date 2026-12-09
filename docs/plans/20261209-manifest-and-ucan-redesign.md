@@ -162,8 +162,35 @@ design:
    silence, not claiming availability. This is Sia's shape - stop proving and
    stop earning - without needing payment to exist yet.
 
-A whole-file holder is the case where the piece set is everything. The piece
-set's encoding is open (§7).
+A whole-file holder is the case where the piece set is everything.
+
+### Optionality that was undefined, and now is not
+
+Walking the combinations the format permits - rather than writing one test per
+requirement - turned up eight states it could express whose meaning was never
+decided. **An optionality that leaves a state undefined is a specification
+fault**, not something for an implementation to resolve quietly, so each is now
+forbidden:
+
+| permitted combination | what was undefined | resolved |
+| --- | --- | --- |
+| `expires` absent | a claim that never expires, which **defeats the lease** the whole failure model rests on | a lease is mandatory |
+| `data` and `parity` both empty | an entry claiming nothing | an entry claims at least one piece |
+| a range `[5,5)` or `[5,3)` | half-open, so it covers nothing; matched nothing silently | `from < to` |
+| unsorted or overlapping ranges | the same claim in two serialisations, while the Content UCAN binds **bytes** | canonical: sorted, non-overlapping; adjacent is allowed |
+| two entries for one (name, root) | an implicit union | one entry per generation |
+| `seq` unset | how a consumer orders an issuer's documents, so a stale one could pass for current | `seq` must be set and increase per issuer |
+| `root` empty | which generation of the name is claimed | required |
+| `name` empty | nothing identifiable | required |
+
+The first is the one that matters: an implementation reading an absent expiry as
+"never" would have silently removed the mechanism that lets a departed holder
+stop counting - and that is the reason the failure model can stay a follow-up.
+
+The piece-set encoding is settled by the same exercise: **half-open ranges**,
+canonical. A bitmap was the alternative; ranges win because the common claim is
+contiguous, a whole file is one range, and a range set degrades gracefully as
+holdings fragment.
 
 ## 6. Against the model's requirements
 
@@ -308,8 +335,6 @@ can be added without a format break.
 
 ## 9. Open
 
-- **Piece-set encoding.** A bitmap is compact and awkward past a few thousand
-  pieces; ranges suit the common contiguous case. Not decided.
 - **Lease length and renewal cost.** Short leases mean churn and frequent
   re-signing; long ones mean stale availability. The number wants measuring,
   not guessing.
