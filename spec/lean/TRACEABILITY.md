@@ -275,9 +275,9 @@ moves with the window or a revote, which is era pinning and non-lapsing stated
 as a test; and the override dimension is checked against
 `node/components/snapshotauth/admission.go` rather than given a second opinion
 about it. Cases turning on a second identity or an era boundary are marked
-`NeedsSwarm` — a single-publisher swarm is quorum 1 over the dev root
-(`--snapshot.quorum=1 --snapshot.trust-roots=dev`), which is a legitimate
-denominator of one and still cannot show them.
+`NeedsSwarm`: 672 of the 864. A single-publisher swarm is quorum 1 over the dev
+root (`--snapshot.quorum=1 --snapshot.trust-roots=dev`), a legitimate
+denominator of one, and it covers the remaining 192.
 
 Nothing yet records that an admission, once validly made, stands until a
 revote. The implementation's only retraction path is
