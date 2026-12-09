@@ -164,6 +164,20 @@ func TestPoolDependencyChainRunsBoundedByNamedReruns(t *testing.T) {
 	}
 }
 
+// The counter chain makes every tx read its predecessor's write, so a worker that
+// speculates ahead reads an in-flight estimate and voids its run (result.Dep) — the
+// "abort on an unfinished write" that the exec_discards_total{abort} metric counts.
+// Without the counter increment at that site, abortCount stays dead at zero.
+func TestPoolAbortCountsReadsOfUnfinishedWrites(t *testing.T) {
+	var aborts atomic.Int64
+	poolOnAbort = func() { aborts.Add(1) }
+	t.Cleanup(func() { poolOnAbort = nil })
+
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
+
+	require.Positive(t, aborts.Load(), "the counter chain must abort on reads of unfinished writes")
+}
+
 func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()

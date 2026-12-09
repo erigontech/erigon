@@ -1138,6 +1138,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
 				pe.execCount.Add(int64(blockExecutor.cntExec))
 				pe.invalidCount.Add(int64(blockExecutor.cntValidationFail))
+				pe.abortCount.Add(blockExecutor.cntAbort.Load())
 				ioReads, ioWrites := blockExecutor.ioCounts()
 				pe.readCount.Add(ioReads)
 				pe.writeCount.Add(ioWrites)
@@ -2460,10 +2461,8 @@ type execRequest struct {
 }
 
 // taskSlot is the executor-owned per-task home for a task's IO and result. The
-// executor manages its storage lifecycle in one place, replacing the separate
-// results / finalizedResults / blockIO views that grew incrementally. The phase
-// drives borrow/recycle of the IO buffers (lazy-grow only when a second incarnation
-// is in flight before the prior one is consumed); it does not gate the worker.
+// executor manages borrow/recycle of the IO buffers in one place — a buffer grows
+// only when a second incarnation is in flight before the prior one is consumed.
 type taskSlot struct {
 	reads     *state.ReadSet
 	writes    *state.WriteSet
@@ -2531,10 +2530,7 @@ type blockExecutor struct {
 	tasks []*exec.TxTask
 
 	// slots is the executor-owned per-task home for everything the executor tracks
-	// about one task — reads, writes, result, and the storage lifecycle. It is the
-	// single place the executor manages the timing that today is split across
-	// results, finalizedResults and blockIO. Consumers migrate onto it incrementally;
-	// until then it mirrors those structures.
+	// about one task — reads, writes, result, and the storage lifecycle.
 	slots []taskSlot
 
 	// Execution tasks stores the state of each execution task
@@ -2557,6 +2553,9 @@ type blockExecutor struct {
 
 	// Stats for debugging purposes
 	cntExec, cntSpecExec, cntValidationFail int
+	// cntAbort counts runs voided by reading an in-flight write; incremented by the
+	// concurrent pool workers, so atomic unlike the apply-loop-only counters above.
+	cntAbort atomic.Int64
 
 	// blockExecutionGasUsed and blockStateGasUsed are tracked separately so
 	// blockGasUsed = max(execution, state) matches EIP-8037 / EIP-7778 block-level

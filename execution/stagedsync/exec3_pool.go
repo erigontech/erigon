@@ -72,6 +72,7 @@ type taskPool struct {
 var (
 	poolOnRoTxOpen func()
 	poolOnRun      func(txIndex, runs int)
+	poolOnAbort    func()
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -262,6 +263,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	// validates. The dependency is a scheduler verdict, not an infra failure, so this
 	// precedes the error and sender-charge checks that would otherwise re-run at tx-1.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
+		be.cntAbort.Add(1)
+		if poolOnAbort != nil {
+			poolOnAbort()
+		}
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
