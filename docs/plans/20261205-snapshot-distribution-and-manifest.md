@@ -657,17 +657,27 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 - **Tests:** two producers record the same root for the same file; a file whose bytes do not match
   `root` is demoted.
 
-### N3 — Chain anchors that actually run
+### N3 — Chain anchors that actually run — **done**
 
-- Fix the peer path: `convert.go` copies anchors into peer entries; wire
-  `ApplyV2AnchorsToInventory`.
-- Replace `HashProofVerifierStub` for the kinds that need no new commitment: domain `.kv` at a
-  step boundary against the header `StateRoot` (the producer side already reads
-  `CommitmentRootInfo`), `.seg` against header roots.
-- This is corrective rather than additive (a mismatch can now demote a file on the peer path), so
-  it lands as its own change with its own soak window.
-- **Test:** a file with a mismatched anchor is demoted to `TrustNone` on the peer path (today the
-  hook never fires there).
+Two checks, at two altitudes, neither of them the orchestrator hook:
+
+- **Acceptance time, claim against chain.** `convert.go` now copies anchors onto peer entries, and
+  `AnchorValidator` drops an entry whose claimed root contradicts the header this node already
+  holds. A header we do not have yet is not a contradiction — a fresh sync has none of them, so
+  rejecting on absence would reject every claim. This needs no bytes, so it runs before the
+  download rather than after it.
+- **After indexing, file content against chain.** This already existed: `CommitmentDomainValidator`
+  Phase B reads the downloaded `commitment.kv` through the aggregator and compares its recorded
+  root to `header.Root`, on publisher and consumer alike. It is strictly stronger than checking the
+  file against the manifest's claim, which is why no third check was added.
+
+`HashProofVerifierStub` stays a stub, and its own comment says why: file bytes are not
+bit-comparable to a state-trie root. The bit-comparable claim is the content root (N2), checked in
+`onDownloadComplete`; the state-trie claim is checked by the two above. The hook has no remaining
+job, and waits on the segment-proof scheme (N6).
+
+- **Test:** an entry whose anchor contradicts the chain is dropped on the peer path; an entry whose
+  anchor block this node lacks is kept.
 
 ### N4 — Erasure-coded parity
 
