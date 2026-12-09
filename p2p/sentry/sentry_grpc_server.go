@@ -498,36 +498,31 @@ func runPeer(
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockHeadersMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			givePermit = true
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.GetBlockBodiesMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockBodiesMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			givePermit = true
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.GetBlockAccessListsMsg:
 			// eth/71 (EIP-8159) — inbound BAL request. Mirrors GetBlockBodiesMsg:
 			// read-only request, no permit change, forward to subscribers.
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockAccessListsMsg:
 			// eth/71 (EIP-8159) — inbound BAL response. Mirrors BlockBodiesMsg:
 			// completes an in-flight request so release a request permit.
@@ -535,21 +530,18 @@ func runPeer(
 				continue
 			}
 			givePermit = true
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.GetReceiptsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 			//log.Info(fmt.Sprintf("[%s] GetReceiptsMsg", peerID))
 		case eth.ReceiptsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 			//log.Info(fmt.Sprintf("[%s] ReceiptsMsg", peerID))
 		case eth.NewBlockHashesMsg:
 			if len(msg.Data) > maxNewBlockHashesBytes {
@@ -573,37 +565,32 @@ func runPeer(
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := bytes.Clone(msg.Data)
 			//log.Debug("NewBlockMsg from", "peerId", fmt.Sprintf("%x", peerID)[:20], "name", peerInfo.peer.Name())
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.NewPooledTransactionHashesMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.GetPooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.TransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.PooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockRangeUpdateMsg:
 			if !blockRangeUpdateLimiter.Allow() {
 				continue
@@ -612,8 +599,7 @@ func runPeer(
 				continue
 			}
 
-			b := bytes.Clone(msg.Data)
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		default:
 			if _, known := eth.ToProto[protocol][msg.Code]; known {
 				logger.Error("[p2p] Message code has no handler", "code", msg.Code, "protocol", protocol)

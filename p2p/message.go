@@ -55,7 +55,7 @@ type Msg struct {
 //
 // For the decoding rules, please see package rlp.
 func (msg Msg) Decode(val any) error {
-	if err := rlp.DecodeBytes(msg.Data, val); err != nil {
+	if err := rlp.DecodeBytesPartial(msg.Data, val); err != nil {
 		return NewPeerError(PeerErrorInvalidMessage, DiscProtocolError, err, fmt.Sprintf("(code %x) (size %d)", msg.Code, len(msg.Data)))
 	}
 	return nil

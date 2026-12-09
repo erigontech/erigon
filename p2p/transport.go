@@ -87,7 +87,7 @@ func (t *rlpxTransport) ReadMsg() (Msg, error) {
 // above maxPooledMsgCap, so one large message does not stay pooled.
 var readMsgPool = sync.Pool{New: func() any { return new([]byte) }}
 
-const maxPooledMsgCap = 16 << 20
+const maxPooledMsgCap = 256 << 10
 
 func pooledCopy(data []byte) *[]byte {
 	buf := readMsgPool.Get().(*[]byte)
@@ -191,15 +191,7 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	return &hs, nil
 }
 
-// maxDisconnectPayloadSize bounds how much of a disconnect message is read. A
-// well-formed reason is a few bytes; the cap stops a peer from forcing a large
-// allocation with an oversized final message.
-const maxDisconnectPayloadSize = 100
-
 func DisconnectMessagePayloadDecode(data []byte) (DiscReason, error) {
-	if len(data) > maxDisconnectPayloadSize {
-		data = data[:maxDisconnectPayloadSize]
-	}
 	if len(data) == 0 {
 		return DiscRequested, nil
 	}

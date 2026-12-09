@@ -61,3 +61,11 @@ func TestReadMsgCopyPooledIsZeroAlloc(t *testing.T) {
 	})
 	require.Zero(t, allocs, "the steady inbound copy path must not allocate")
 }
+
+func TestSmallMsgDoesNotPinLargeBuffer(t *testing.T) {
+	big := pooledCopy(make([]byte, 8<<20))
+	msg := Msg{Data: *big, buf: big}
+	msg.Release()
+	small := pooledCopy(make([]byte, 512))
+	require.Less(t, cap(*small), 1<<20, "a 512-byte message holds a %d-byte buffer", cap(*small))
+}

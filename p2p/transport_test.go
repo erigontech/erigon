@@ -228,3 +228,32 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 		t.Fail()
 	}
 }
+
+func TestMsgDecodeIgnoresTrailingBytes(t *testing.T) {
+	enc, err := rlp.EncodeToBytes([]uint64{1, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uint64
+	if err := (Msg{Code: 0x10, Data: append(enc, 0x80)}).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []uint64{1, 2}) {
+		t.Fatalf("got %v, want [1 2]", got)
+	}
+}
+
+func TestProtocolHandshakeWithTrailingBytes(t *testing.T) {
+	hs := &protoHandshake{Version: baseProtocolVersion, Name: "x", Pubkey: make([]byte, 64)}
+	hs.Pubkey[0] = 1
+	enc, err := rlp.EncodeToBytes(hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw1, rw2 := MsgPipe()
+	defer rw1.Close()
+	go rw1.WriteMsg(Msg{Code: handshakeMsg, Data: append(enc, 0x80)}) //nolint:errcheck
+	if _, err := readProtocolHandshake(rw2); err != nil {
+		t.Fatal(err)
+	}
+}
