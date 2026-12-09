@@ -45,7 +45,7 @@ func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, m
 
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 	setHybridTorrents(t, true)
-	const pieceLength = downloadercfg.DefaultPieceSize
+	pieceLength := int(downloadercfg.PieceSize)
 	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
 		require := require.New(t)
 		root := t.TempDir()
@@ -58,7 +58,7 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 		require.False(info.IsDir())
 		require.Equal(name, info.Name)
 		require.EqualValues(size, info.Length)
-		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), pieceLength, nil)
+		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), downloadercfg.PieceSize, nil)
 		require.NoError(err)
 		require.Equal(v1Pieces, info.Pieces)
 
@@ -138,7 +138,7 @@ func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 			test := newDownloaderTest(t)
-			writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			writeSnapshot(t, test.dirs.Snap, name, 2*int(downloadercfg.PieceSize)+123)
 			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
 			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, true))
@@ -156,10 +156,10 @@ func TestHybridSnapshotVerifyFindsCorruption(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 			test := newDownloaderTest(t)
-			data := writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			data := writeSnapshot(t, test.dirs.Snap, name, 2*int(downloadercfg.PieceSize)+123)
 			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 
-			data[downloadercfg.DefaultPieceSize] ^= 1
+			data[downloadercfg.PieceSize] ^= 1
 			require.NoError(os.WriteFile(filepath.Join(test.dirs.Snap, filepath.FromSlash(name)), data, 0o644))
 			err := test.downloader.VerifyData(test.downloader.ctx, []string{name}, true)
 			require.ErrorContains(err, "hash mismatch at piece 1, file: "+name)
