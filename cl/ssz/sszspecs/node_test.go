@@ -633,6 +633,11 @@ func (n *containerNode) jsonValue() any {
 	return values
 }
 
+var (
+	errNoSelector      = errors.New("union without selector")
+	errUnknownSelector = errors.New("unknown union selector")
+)
+
 // unionNode implements EIP-8016 CompatibleUnion, which Erigon has no type for.
 type unionNode struct {
 	desc     *typeDescriptor
@@ -654,7 +659,7 @@ func (n *unionNode) DecodeSSZ(buf []byte, version int) error {
 
 func (n *unionNode) DecodeSSZStrict(buf []byte, version int) error {
 	if len(buf) == 0 {
-		return errors.New("union without selector")
+		return errNoSelector
 	}
 	n.selector = int(buf[0])
 	for i := range n.desc.Options {
@@ -668,7 +673,7 @@ func (n *unionNode) DecodeSSZStrict(buf []byte, version int) error {
 		n.data = data
 		return data.DecodeSSZStrict(buf[1:], version)
 	}
-	return fmt.Errorf("unknown union selector %d", n.selector)
+	return fmt.Errorf("%w %d", errUnknownSelector, n.selector)
 }
 
 func (n *unionNode) HashSSZ() ([32]byte, error) {

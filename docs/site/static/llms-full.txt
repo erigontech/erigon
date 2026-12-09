@@ -5644,7 +5644,7 @@ Proofs are then available for the blocks whose commitment history the node keeps
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| requests | OBJECT | Maps each account address to an array of 32-byte storage slot keys (hex-encoded) |
+| requests | OBJECT | Maps each account address to an array of storage slot keys of up to 32 bytes (hex-encoded) |
 | blockNumber | STRING or NUMBER | Optional. Block number, block hash or tag (`"latest"`, `"earliest"`, etc.). Defaults to `"latest"` |
 
 **Example**
@@ -6281,6 +6281,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -6740,6 +6741,35 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+### debug_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block |
+| config | Object | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
 
 ### debug_setMemoryLimit
 
