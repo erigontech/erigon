@@ -1919,24 +1919,6 @@ func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
 	}
 }
 
-func (ws *WriteSet) updateCode(addr accounts.Address, val accounts.Code) {
-	if vw, ok := ws.code[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeHash(addr accounts.Address, val accounts.CodeHash) {
-	if vw, ok := ws.codeHash[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeSize(addr accounts.Address, val int) {
-	if vw, ok := ws.codeSize[addr]; ok {
-		vw.Val = val
-	}
-}
-
 func valueString(path AccountPath, value any) string {
 	if value == nil {
 		return "<nil>"

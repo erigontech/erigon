@@ -698,7 +698,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 // readAccountInternal performs a ValuesPath readCore + typed extraction
 // of *accounts.Account, for sibling-account reads that take no typed callback.
 func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetAccountValues(addr); !own {
 		if tr, ok := s.reads.GetAccountValues(addr); ok && warmSource(tr.Source) {
 			if tr.Val != nil {
 				return tr.Val.Account(), tr.Source, tr.Version, nil
@@ -864,10 +864,8 @@ func (ts *TransactionState) warmReadable(addr accounts.Address) bool {
 // warmField serves a repeat read of an account field without the version-map
 // probe: this tx's own write on a dirty address, else the recorded read.
 func warmField[T any](s *TransactionState, addr accounts.Address, writes map[accounts.Address]*VersionedWrite[T], reads map[accounts.Address]VersionedRead[T]) (T, ReadSource, Version, bool) {
-	if !s.warmReadable(addr) {
-		if vw, ok := writes[addr]; ok {
-			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, true
-		}
+	if vw, ok := writes[addr]; ok {
+		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, true
 	}
 	if tr, ok := reads[addr]; ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true
@@ -953,14 +951,16 @@ func acBalance(a *accounts.Account) uint256.Int { return a.Balance }
 // readBalance returns the address's balance using the version-aware read pipeline, with the
 // storage-read fallback.
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
-	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, s.warmReadable(addr),
+	_, ownBalance := s.writes.GetBalance(addr)
+	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, !ownBalance,
 		wsBalance, rmBalance, acBalance, uint256.Int{}, uint256.Int{})
 }
 
 // refreshBalance is the in-memory-only variant: returns currentBalance on miss and does not
 // perform a storage fallback.
 func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, true, s.warmReadable(addr),
+	_, ownBalance := s.writes.GetBalance(addr)
+	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, true, !ownBalance,
 		wsBalance, rmBalance, acBalance, uint256.Int{}, currentBalance)
 }
 
@@ -970,13 +970,15 @@ func acNonce(a *accounts.Account) uint64 { return a.Nonce }
 
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, committed, false, committed || s.warmReadable(addr),
+	_, ownNonce := s.writes.GetNonce(addr)
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, committed, false, committed || !ownNonce,
 		wsNonce, rmNonce, acNonce, 0, 0)
 }
 
 // refreshNonce is the in-memory-only variant: returns currentNonce on miss.
 func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
-	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, false, true, s.warmReadable(addr),
+	_, ownNonce := s.writes.GetNonce(addr)
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, false, true, !ownNonce,
 		wsNonce, rmNonce, acNonce, 0, currentNonce)
 }
 
@@ -1053,7 +1055,7 @@ type codeSegment struct {
 // into seg.dst and records the read without the code bytes. A repeated read of the same address reads
 // the whole code once and keeps it in the record, so later copies do not decode it again.
 func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetCode(addr); !own {
 		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
 			code, err := s.recordedCode(addr, tr)
 			return code, tr.Source, tr.Version, err
@@ -1219,7 +1221,8 @@ func readCodeSize(s *TransactionState, addr accounts.Address) (int, ReadSource, 
 
 // readCodeHash returns the contract code hash.
 func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
-	if val, src, ver, ok := warmRead(!commited && s.warmReadable(addr), s.reads.codeHash, addr); ok {
+	_, ownCodeHash := s.writes.GetCodeHash(addr)
+	if val, src, ver, ok := warmRead(!commited && !ownCodeHash, s.reads.codeHash, addr); ok {
 		return val, src, ver, nil
 	}
 	var r readPathResult
@@ -1264,7 +1267,8 @@ func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (ac
 
 // refreshCodeHash is the in-memory-only variant for CodeHashPath.
 func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
-	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.codeHash, addr); ok {
+	_, ownCodeHash := s.writes.GetCodeHash(addr)
+	if val, src, ver, ok := warmRead(!ownCodeHash, s.reads.codeHash, addr); ok {
 		return val, src, ver, nil
 	}
 	var r readPathResult
@@ -1313,10 +1317,8 @@ func readState(s *TransactionState, addr accounts.Address, key accounts.StorageK
 // which SetState uses to decide between deleting vs. updating the
 // versioned write on revert.
 func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
-	if !s.warmReadable(addr) {
-		if vw, ok := s.writes.GetStorage(addr, key); ok {
-			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
-		}
+	if vw, ok := s.writes.GetStorage(addr, key); ok {
+		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
 	}
 	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true, nil
@@ -1396,9 +1398,9 @@ func readSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSou
 		if cc, ok := s.ownCreateContract(addr); ok && cc {
 			return false, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, nil
 		}
-	}
-	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.selfDestruct, addr); ok {
-		return val, src, ver, nil
+		if val, src, ver, ok := warmRead(true, s.reads.selfDestruct, addr); ok {
+			return val, src, ver, nil
+		}
 	}
 	var r readPathResult
 	readCore(s, addr, SelfDestructPath, accounts.NilKey, false, false, &r)

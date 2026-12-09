@@ -96,7 +96,6 @@ func (c *ioCoordinator) forgetAll() {
 	for _, b := range c.blocks {
 		c.recycleReadsLocked(b)
 		c.recycleWritesLocked(b)
-		state.RecycleVersionMap(b.vm)
 		b.vm = nil
 	}
 	c.blocks = make(map[uint64]*blockIO)
@@ -107,7 +106,6 @@ func (c *ioCoordinator) forgetAll() {
 func (c *ioCoordinator) freeIfDoneLocked(blockNum uint64, b *blockIO) {
 	if b.applied && b.committed {
 		c.recycleWritesLocked(b)
-		state.RecycleVersionMap(b.vm)
 		b.vm = nil
 		delete(c.blocks, blockNum)
 	}
