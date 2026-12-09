@@ -149,7 +149,8 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) err
 }
 
 // StorageRangeAt implements debug_storageRangeAt. Returns information about a range of storage locations (if any) for the given address.
-func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
+func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (_ StorageRangeResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return StorageRangeResult{}, err
@@ -231,7 +232,8 @@ func (api *DebugAPIImpl) storageRangeAt(ctx context.Context, tx kv.TemporalTx, b
 // (flat storage), so to match Geth's behaviour we would need to compute keccak256 for every account
 // in order to find the one matching `start` — which is too expensive for production use.
 // As a result, Erigon treats `start` as a raw address (20 bytes) or address prefix (1–19 bytes).
-func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, excludeCode, excludeStorage bool, optional_incompletes *bool) (state.IteratorDump, error) {
+func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, excludeCode, excludeStorage bool, optional_incompletes *bool) (_ state.IteratorDump, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	var startBytes []byte
 
 	switch v := start.(type) {
@@ -247,11 +249,15 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 
 	case []any:
 		for _, val := range v {
-			if b, ok := val.(float64); ok {
-				startBytes = append(startBytes, byte(b))
-			} else {
+			b, ok := val.(float64)
+			if !ok {
 				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %T", val)
 			}
+			// byte(b) would wrap 339 to 0x53 and truncate 83.5 to 0x53
+			if float64(byte(b)) != b {
+				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %v", b)
+			}
+			startBytes = append(startBytes, byte(b))
 		}
 	default:
 		return state.IteratorDump{}, fmt.Errorf("invalid type for start parameter: %T", v)
@@ -329,7 +335,8 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 //     (equivalent to comparing state root of N-1 vs N)
 //   - two params (S, E]:  returns accounts modified in blocks S+1 … E
 //     (equivalent to comparing state root of S vs E)
-func (api *DebugAPIImpl) GetModifiedAccountsByNumber(ctx context.Context, startNumber rpc.BlockNumber, endNumber *rpc.BlockNumber) ([]common.Address, error) {
+func (api *DebugAPIImpl) GetModifiedAccountsByNumber(ctx context.Context, startNumber rpc.BlockNumber, endNumber *rpc.BlockNumber) (_ []common.Address, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -536,7 +543,8 @@ func getModifiedAccounts(tx kv.TemporalTx, startTxNum, endTxNum uint64) ([]commo
 // GetModifiedAccountsByHash implements debug_getModifiedAccountsByHash.
 // Same Geth semantics as GetModifiedAccountsByNumber: single hash = block N,
 // two hashes = accounts modified in (startHash, endHash].
-func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) ([]common.Address, error) {
+func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) (_ []common.Address, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -603,7 +611,8 @@ func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHas
 	return getModifiedAccounts(tx, startTxNum, endTxNum+1)
 }
 
-func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
+func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, address common.Address) (_ *AccountResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -704,7 +713,8 @@ func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.Blo
 }
 
 // Implements debug_getRawBlock - Returns an RLP-encoded block
-func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
@@ -739,7 +749,8 @@ func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.Bloc
 }
 
 // GetRawReceipts implements debug_getRawReceipts - retrieves and returns an array of EIP-2718 binary-encoded receipts of a single block
-func (api *DebugAPIImpl) GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error) {
+func (api *DebugAPIImpl) GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ []hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
@@ -825,7 +836,8 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 }
 
 // GetRawTransaction implements debug_getRawTransaction - Returns an array of EIP-2718 binary-encoded transactions
-func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
+func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.Hash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err

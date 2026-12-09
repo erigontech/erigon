@@ -78,9 +78,18 @@ const (
 	maxPendingELPayloads               = 1024
 )
 
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + maxTargetCheckpointBlockAge
+}
+
 type randaoDelta struct {
 	epoch uint64
 	delta common.Hash
+}
+
+type stallObservation struct {
+	clockSlot   uint64
+	highestSeen uint64
 }
 
 type finalityCheckpoints struct {
@@ -108,6 +117,7 @@ type ForkChoiceStore struct {
 	timeMs                 atomic.Uint64
 	highestSeen            atomic.Uint64
 	highestSeenRoot        atomic.Value // common.Hash
+	stallObservation       atomic.Pointer[stallObservation]
 	blocksProcessing       atomic.Int64
 	blockImportPrepareHook func()
 	blockImportsInFlight   map[common.Hash]chan struct{}
@@ -122,6 +132,7 @@ type ForkChoiceStore struct {
 
 	proposerBoostRoot              atomic.Value
 	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
+	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
 	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
@@ -551,6 +562,7 @@ func NewForkChoiceStore(
 	f.highestSeen.Store(anchorState.Slot())
 	f.highestSeenRoot.Store(common.Hash(anchorRoot))
 	f.timeMs.Store(utils.SecondsToMilliseconds(anchorState.GenesisTime() + anchorState.BeaconConfig().SecondsPerSlot*anchorState.Slot()))
+	f.slotStartsRunThrough = f.Slot()
 
 	var anchorTimelinessVotes [clparams.PtcSize]int8
 	var anchorDataAvailabilityVotes [clparams.PtcSize]int8
@@ -669,6 +681,24 @@ func (f *ForkChoiceStore) IsBlobDataAvailable(slot uint64, blockRoot common.Hash
 // Highest seen returns highest seen slot
 func (f *ForkChoiceStore) HighestSeen() uint64 {
 	return f.highestSeen.Load()
+}
+
+func HeadSlotReady(highestSeen, currentSlot uint64) bool {
+	return highestSeen+8 >= currentSlot
+}
+
+func (f *ForkChoiceStore) StallObserved(currentSlot uint64) bool {
+	observation := f.stallObservation.Load()
+	return observation != nil && f.highestSeen.Load() <= observation.highestSeen &&
+		currentSlot < observation.clockSlot+f.beaconCfg.SlotsPerEpoch
+}
+
+func (f *ForkChoiceStore) MarkStallObserved(clockSlot, highestSeen uint64) {
+	f.stallObservation.Store(&stallObservation{clockSlot: clockSlot, highestSeen: highestSeen})
+}
+
+func (f *ForkChoiceStore) ClearStallObserved() {
+	f.stallObservation.Store(nil)
 }
 
 // HasImportedDescendantAfter reports whether a block imported on top of root, on a branch that
