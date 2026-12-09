@@ -185,13 +185,10 @@ type ForkChoiceStore struct {
 	localValidators    *validator_params.ValidatorParams
 
 	checkpointStateBuilds singleflight.Group
-	// checkpointBaseStates holds copy destinations of current states, so CopyInto reuses their
+	// copyDestinations holds copy destinations of current states, so CopyInto reuses their
 	// buffers and trees. The states stay resident: it is a fixed reservation, not a cache the GC
 	// can free.
-	checkpointBaseStates chan *state.CachingBeaconState
-	// poolDestinations holds the states GetPooledStateAtBlockRoot handed out, so ReleaseOwnedState
-	// ignores a replayed state, which can share pointers with stored blocks.
-	poolDestinations    sync.Map // *state.CachingBeaconState -> struct{}
+	copyDestinations    chan *state.CachingBeaconState
 	targetStateBuildsMu sync.Mutex
 	targetStateBuilds   map[solid.Checkpoint]*targetStateBuild
 
@@ -509,7 +506,7 @@ func NewForkChoiceStore(
 		engine:                         engine,
 		operationsPool:                 operationsPool,
 		beaconCfg:                      anchorState.BeaconConfig(),
-		checkpointBaseStates:           make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+		copyDestinations:               make(chan *state.CachingBeaconState, copyDestinationsSize),
 		preverifiedSizes:               preverifiedSizes,
 		finalityCheckpoints:            finalityCheckpoints,
 		totalActiveBalances:            totalActiveBalances,
@@ -994,27 +991,21 @@ func (f *ForkChoiceStore) GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse 
 }
 
 // GetPooledStateAtBlockRoot is GetStateAtBlockRoot, but it copies a current state into a
-// destination from checkpointBaseStates. The caller must not keep the state, and passes it to
-// ReleaseOwnedState once done. A state of a non-current root is replayed as in GetStateAtBlockRoot.
-func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
+// destination from copyDestinations. The caller must not keep the state, and calls release once
+// done. A state of a non-current root is replayed as in GetStateAtBlockRoot, and its release does
+// nothing.
+func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (st *state.CachingBeaconState, release func(), err error) {
 	f.mu.RLock()
 	copied, current, err := f.copyCurrentStatePooledLocked(blockRoot)
 	f.mu.RUnlock()
 	if !current {
-		return f.forkGraph.ReplayState(blockRoot)
+		st, err = f.forkGraph.ReplayState(blockRoot)
+		return st, func() {}, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, func() {}, err
 	}
-	f.poolDestinations.Store(copied, struct{}{})
-	return copied, nil
-}
-
-// ReleaseOwnedState returns a state from GetPooledStateAtBlockRoot to checkpointBaseStates.
-func (f *ForkChoiceStore) ReleaseOwnedState(st *state.CachingBeaconState) {
-	if _, ok := f.poolDestinations.LoadAndDelete(st); ok {
-		f.putBaseState(st)
-	}
+	return copied, func() { f.putBaseState(copied) }, nil
 }
 
 func (f *ForkChoiceStore) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {

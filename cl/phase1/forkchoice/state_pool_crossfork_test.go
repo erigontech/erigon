@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -78,8 +79,8 @@ func TestCopyCurrentStateReplacesCrossForkReuse(t *testing.T) {
 					states:           map[common.Hash]*state.CachingBeaconState{root: newCrossForkTestState(t, cfg, tt.source)},
 					currentStateRoot: root,
 				},
-				beaconCfg:            cfg,
-				checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+				beaconCfg:        cfg,
+				copyDestinations: make(chan *state.CachingBeaconState, copyDestinationsSize),
 			}
 			reuse := newCrossForkTestState(t, cfg, tt.reuse)
 			tt.prepare(t, reuse)
@@ -117,29 +118,66 @@ func TestReservationHoldsOnlyCopyDestinations(t *testing.T) {
 			states:           map[common.Hash]*state.CachingBeaconState{currentRoot: current, histRoot: historical},
 			currentStateRoot: currentRoot,
 		},
-		beaconCfg:            cfg,
-		checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+		beaconCfg:        cfg,
+		copyDestinations: make(chan *state.CachingBeaconState, copyDestinationsSize),
 	}
 
 	// Replay reads of a historical root must not fill the reservation with replayed states.
 	for range 10 {
-		st, err := store.GetPooledStateAtBlockRoot(histRoot)
+		st, release, err := store.GetPooledStateAtBlockRoot(histRoot)
 		require.NoError(t, err)
 		require.NotNil(t, st)
-		store.ReleaseOwnedState(st)
+		release()
 	}
-	require.LessOrEqual(t, len(store.checkpointBaseStates), 1, "replay reads must not accumulate in the reservation")
-	for len(store.checkpointBaseStates) > 0 {
-		parked := <-store.checkpointBaseStates
-		require.NotSame(t, historical, parked, "a replayed historical state must never enter the reservation")
-	}
+	require.Empty(t, store.copyDestinations, "replay reads must not enter the reservation")
 
 	// Copy reads of the current root recycle one warm destination.
 	for range 10 {
-		st, err := store.GetPooledStateAtBlockRoot(currentRoot)
+		st, release, err := store.GetPooledStateAtBlockRoot(currentRoot)
 		require.NoError(t, err)
 		require.NotNil(t, st)
-		store.ReleaseOwnedState(st)
+		release()
 	}
-	require.Equal(t, 1, len(store.checkpointBaseStates), "copy reads keep exactly one warm destination")
+	require.Len(t, store.copyDestinations, 1, "copy reads keep exactly one warm destination")
+}
+
+// A checkpoint state copies what it needs out of its base state, so the next checkpoint build
+// can reuse the same destination.
+func TestCheckpointStateSurvivesReuseOfItsBaseState(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	first, second := common.Hash{0x01}, common.Hash{0x02}
+	newState := func(balance uint64, mix common.Hash) *state.CachingBeaconState {
+		s := newCrossForkTestState(t, cfg, clparams.FuluVersion)
+		require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(0, balance))
+		require.NoError(t, s.SetRandaoMixAt(0, mix))
+		return s
+	}
+	graph := &getFinalizedExecutionHashForkGraph{
+		states: map[common.Hash]*state.CachingBeaconState{
+			first:  newState(31_000_000_000, common.Hash{0xaa}),
+			second: newState(17_000_000_000, common.Hash{0xbb}),
+		},
+		currentStateRoot: first,
+	}
+	store := &ForkChoiceStore{
+		forkGraph:          graph,
+		beaconCfg:          cfg,
+		publicKeysRegistry: public_keys_registry.NewInMemoryPublicKeysRegistry(),
+		copyDestinations:   make(chan *state.CachingBeaconState, copyDestinationsSize),
+	}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{})
+
+	firstCheckpoint, err := store.getCheckpointState(solid.Checkpoint{Root: first})
+	require.NoError(t, err)
+	require.Len(t, store.copyDestinations, 1, "the build returns its base state")
+	destination := <-store.copyDestinations
+	store.copyDestinations <- destination
+
+	graph.currentStateRoot = second
+	_, err = store.getCheckpointState(solid.Checkpoint{Root: second})
+	require.NoError(t, err)
+	require.Same(t, destination, <-store.copyDestinations, "the second build reuses the destination")
+
+	require.Equal(t, []uint64{31_000_000_000}, firstCheckpoint.balances)
+	require.Equal(t, common.Hash{0xaa}, firstCheckpoint.randaoMixes.Get(0))
 }

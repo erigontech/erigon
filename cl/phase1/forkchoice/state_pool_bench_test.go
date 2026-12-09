@@ -46,9 +46,9 @@ func buildStateCopyBenchStore(b *testing.B, validators int) (*ForkChoiceStore, c
 		currentStateRoot: root,
 	}
 	store := &ForkChoiceStore{
-		forkGraph:            graph,
-		beaconCfg:            cfg,
-		checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+		forkGraph:        graph,
+		beaconCfg:        cfg,
+		copyDestinations: make(chan *state.CachingBeaconState, copyDestinationsSize),
 	}
 	return store, root
 }
@@ -67,10 +67,10 @@ func BenchmarkCurrentStateCopyPooled(b *testing.B) {
 	store, root := buildStateCopyBenchStore(b, 50_000)
 	b.ReportAllocs()
 	for b.Loop() {
-		st, err := store.GetPooledStateAtBlockRoot(root)
+		_, release, err := store.GetPooledStateAtBlockRoot(root)
 		if err != nil {
 			b.Fatal(err)
 		}
-		store.ReleaseOwnedState(st)
+		release()
 	}
 }

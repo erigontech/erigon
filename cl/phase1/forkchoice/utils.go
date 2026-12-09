@@ -343,20 +343,20 @@ func (f *ForkChoiceStore) Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	return node
 }
 
-// checkpointBaseStatePoolSize covers the concurrent copy readers: block validation runs up to
-// maxConcurrentBlockValidationContexts, and the other readers rarely overlap it. A reader past it
-// copies into a new state.
-const checkpointBaseStatePoolSize = 4
+// copyDestinationsSize keeps one destination warm for the steady copy of the current state; a
+// concurrent reader copies into a new state. Each parked destination stays resident and keeps the
+// validator chunks it shared at its last copy.
+const copyDestinationsSize = 1
 
 // copyCurrentStatePooledLocked is copyCurrentStateLocked into a destination from
-// checkpointBaseStates. It takes one only for a current root, which the replay path does not use.
+// copyDestinations. It takes one only for a current root, which the replay path does not use.
 func (f *ForkChoiceStore) copyCurrentStatePooledLocked(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
 	if f.forkGraph.CurrentStateLocked(blockRoot) == nil {
 		return nil, false, nil
 	}
 	var reuse *state.CachingBeaconState
 	select {
-	case reuse = <-f.checkpointBaseStates:
+	case reuse = <-f.copyDestinations:
 	default:
 	}
 	return f.copyCurrentStateLocked(blockRoot, reuse)
@@ -364,7 +364,7 @@ func (f *ForkChoiceStore) copyCurrentStatePooledLocked(blockRoot common.Hash) (*
 
 func (f *ForkChoiceStore) putBaseState(s *state.CachingBeaconState) {
 	select {
-	case f.checkpointBaseStates <- s:
+	case f.copyDestinations <- s:
 	default:
 	}
 }
