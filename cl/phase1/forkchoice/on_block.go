@@ -298,7 +298,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		if err != nil {
 			return err
 		}
-		head, _, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs)
+		head, _, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs, block.Block.Slot)
 		if err != nil {
 			return err
 		}
@@ -348,12 +348,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		// Call NewPayload to validate execution payload
 		if newPayload && f.engine != nil && !isVerifiedExecutionPayload {
 			executionBlockHash := block.Block.Body.ExecutionPayload.BlockHash
-			if f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
-				f.markPayloadStatusLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
-				if err := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to remove block from optimistic store: %w", err)
-				}
-				return invalidBlockError(errors.New("block is invalid"))
+			if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
+				return err
 			}
 			if block.Version() >= clparams.DenebVersion {
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block); err != nil {
@@ -535,6 +531,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					return nil
 				}
 				return recheckErr
+			}
+			// The payload can have been ruled invalid during the wait, under another root
+			// or before this one was in the fork graph, so the verdict may not have reached it.
+			if blockVersion < clparams.GloasVersion {
+				if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
+					return err
+				}
 			}
 			startStateProcess = time.Now()
 		}

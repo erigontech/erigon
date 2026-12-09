@@ -18,6 +18,7 @@ package historical_states_reader
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -26,14 +27,20 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
 func dumpGetter(t *testing.T, table string, dump []byte, validatorLengths map[uint64]uint64) state_accessors.GetValFn {
+	return dumpAndDiffGetter(t, table, dump, "", nil, validatorLengths)
+}
+
+func dumpAndDiffGetter(t *testing.T, table string, dump []byte, diffTable string, diffs map[uint64][]byte, validatorLengths map[uint64]uint64) state_accessors.GetValFn {
 	t.Helper()
 	slotData := make(map[uint64][]byte, len(validatorLengths))
 	for slot, length := range validatorLengths {
@@ -46,11 +53,28 @@ func dumpGetter(t *testing.T, table string, dump []byte, validatorLengths map[ui
 		switch name {
 		case table:
 			return dump, nil
+		case diffTable:
+			return diffs[base_encoding.Decode64FromBytes4(key)], nil
 		case kv.SlotData:
 			return slotData[base_encoding.Decode64FromBytes4(key)], nil
 		}
 		return nil, nil
 	}
+}
+
+func uint64List(values ...uint64) []byte {
+	out := make([]byte, 0, len(values)*8)
+	for _, v := range values {
+		out = binary.LittleEndian.AppendUint64(out, v)
+	}
+	return out
+}
+
+func listDiff(t *testing.T, oldList, newList []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, base_encoding.ComputeCompressedSerializedUint64ListDiff(&buf, oldList, newList))
+	return bytes.Clone(buf.Bytes())
 }
 
 func zstdDump(t *testing.T, length int) []byte {
@@ -66,14 +90,13 @@ func TestUint64ListDumpLength(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return state_accessors.SetStateProcessingProgress(tx, 3073) }))
 	reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: state.New(&clparams.MainnetBeaconConfig)}
 	readers := []struct {
-		name string
-		dump string
-		read func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error)
+		name, dump, diff string
+		read             func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error)
 	}{
-		{"effective balances", kv.EffectiveBalancesDump, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
+		{"effective balances", kv.EffectiveBalancesDump, kv.ValidatorEffectiveBalance, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
 			return reader.reconstructDiffedUint64List(tx, getter, 2, slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
 		}},
-		{"balances", kv.BalancesDump, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
+		{"balances", kv.BalancesDump, kv.ValidatorBalance, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
 			return reader.reconstructBalances(tx, getter, 2, slot, kv.ValidatorBalance, kv.BalancesDump)
 		}},
 	}
@@ -82,26 +105,32 @@ func TestUint64ListDumpLength(t *testing.T) {
 		slot             uint64
 		dumpBytes        int
 		validatorLengths map[uint64]uint64
+		growthDiff       bool
 		wantError        bool
 	}{
-		{"exact whole values", 1536, 16, map[uint64]uint64{1536: 2}, false},
-		{"exact partial value", 1536, 9, map[uint64]uint64{1536: 2}, true},
-		{"exact short dump", 1536, 8, map[uint64]uint64{1536: 2}, true},
-		{"exact extra partial value", 1536, 17, map[uint64]uint64{1536: 2}, true},
-		{"forward registry growth", 1568, 8, map[uint64]uint64{1536: 1}, false},
-		{"forward short dump without growth", 1568, 8, map[uint64]uint64{1536: 2}, true},
-		{"forward partial value", 1568, 9, map[uint64]uint64{1536: 1}, true},
-		{"forward dump larger than slot registry", 1568, 24, map[uint64]uint64{1536: 3}, true},
-		{"forward missed dump slot", 1568, 8, map[uint64]uint64{1530: 1}, false},
-		{"forward missed dump slot short dump", 1568, 8, map[uint64]uint64{1530: 2}, true},
-		{"backward registry shrink", 2560, 24, map[uint64]uint64{3072: 3}, false},
-		{"backward partial value", 2560, 9, map[uint64]uint64{3072: 2}, true},
-		{"backward extra partial value", 2560, 17, map[uint64]uint64{3072: 2}, true},
-		{"backward dump smaller than slot registry", 2560, 8, map[uint64]uint64{3072: 1}, true},
+		{"exact whole values", 1536, 16, map[uint64]uint64{1536: 2}, false, false},
+		{"exact partial value", 1536, 9, map[uint64]uint64{1536: 2}, false, true},
+		{"exact short dump", 1536, 8, map[uint64]uint64{1536: 2}, false, true},
+		{"exact extra partial value", 1536, 17, map[uint64]uint64{1536: 2}, false, true},
+		{"forward registry growth", 1568, 8, map[uint64]uint64{1536: 1}, true, false},
+		{"forward registry growth without diff", 1568, 8, map[uint64]uint64{1536: 1}, false, true},
+		{"forward short dump without growth", 1568, 8, map[uint64]uint64{1536: 2}, true, true},
+		{"forward partial value", 1568, 9, map[uint64]uint64{1536: 1}, true, true},
+		{"forward dump larger than slot registry", 1568, 24, map[uint64]uint64{1536: 3}, false, true},
+		{"forward missed dump slot", 1568, 8, map[uint64]uint64{1530: 1}, true, false},
+		{"forward missed dump slot short dump", 1568, 8, map[uint64]uint64{1530: 2}, true, true},
+		{"backward registry shrink", 2560, 24, map[uint64]uint64{3072: 3}, false, false},
+		{"backward partial value", 2560, 9, map[uint64]uint64{3072: 2}, false, true},
+		{"backward extra partial value", 2560, 17, map[uint64]uint64{3072: 2}, false, true},
+		{"backward dump smaller than slot registry", 2560, 8, map[uint64]uint64{3072: 1}, false, true},
 	} {
 		for _, r := range readers {
 			t.Run(r.name+"/"+tc.name, func(t *testing.T) {
-				getter := dumpGetter(t, r.dump, zstdDump(t, tc.dumpBytes), tc.validatorLengths)
+				var diffs map[uint64][]byte
+				if tc.growthDiff {
+					diffs = map[uint64][]byte{1568: listDiff(t, uint64List(0), uint64List(0, 0))}
+				}
+				getter := dumpAndDiffGetter(t, r.dump, zstdDump(t, tc.dumpBytes), r.diff, diffs, tc.validatorLengths)
 				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 					values, err := r.read(tx, getter, tc.slot)
 					if tc.wantError {
@@ -127,4 +156,61 @@ func TestBalanceDumpDecodeErrorIsPreserved(t *testing.T) {
 		require.NotErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 		return nil
 	}))
+}
+
+func TestForwardGrowthNeedsDiffAndSlotData(t *testing.T) {
+	encoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	dump := encoder.EncodeAll(uint64List(5_000), nil)
+	require.NoError(t, encoder.Close())
+	growth := listDiff(t, uint64List(5_000), uint64List(5_001, 7_000))
+	for _, r := range []struct{ name, dump, diff string }{
+		{"effective balances", kv.EffectiveBalancesDump, kv.ValidatorEffectiveBalance},
+		{"balances", kv.BalancesDump, kv.ValidatorBalance},
+	} {
+		for _, tc := range []struct {
+			name          string
+			diff          bool
+			canonicalDump bool
+			wantError     bool
+		}{
+			{"growth diff", true, false, false},
+			{"growth diff missing", false, false, true},
+			{"dump slot block without slot data", true, true, true},
+		} {
+			t.Run(r.name+"/"+tc.name, func(t *testing.T) {
+				db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					if tc.canonicalDump {
+						if err := beacon_indicies.MarkRootCanonical(tx, 1536, common.Hash{1}); err != nil {
+							return err
+						}
+					}
+					return state_accessors.SetStateProcessingProgress(tx, 3073)
+				}))
+				var diffs map[uint64][]byte
+				if tc.diff {
+					diffs = map[uint64][]byte{1568: growth}
+				}
+				getter := dumpAndDiffGetter(t, r.dump, dump, r.diff, diffs, map[uint64]uint64{1530: 1})
+				reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: state.New(&clparams.MainnetBeaconConfig)}
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					var values []byte
+					var err error
+					if r.dump == kv.BalancesDump {
+						values, err = reader.reconstructBalances(tx, getter, 2, 1568, r.diff, r.dump)
+					} else {
+						values, err = reader.reconstructDiffedUint64List(tx, getter, 2, 1568, r.diff, r.dump)
+					}
+					if tc.wantError {
+						require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+					} else {
+						require.NoError(t, err)
+						require.Equal(t, uint64List(5_001, 7_000), values)
+					}
+					return nil
+				}))
+			})
+		}
+	}
 }

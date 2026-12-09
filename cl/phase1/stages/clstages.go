@@ -392,8 +392,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					return ChainTipSync
 				},
 				ActionFunc: func(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+					// The finalized state file is only a restart aid, so a failed save must not hold the node in this stage.
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
-						return err
+						logger.Warn("[Caplin] failed to save finalized state on disk, continuing", "err", err)
 					}
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
