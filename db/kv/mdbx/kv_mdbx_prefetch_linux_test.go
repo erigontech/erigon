@@ -47,7 +47,7 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 		// Readahead would fill the page cache on its own and hide the faults.
 		return mdbx.New(dbcfg.ChainDB, log.New()).Path(dir).MapSize(256 * datasize.MB).AddFlags(mdbxgo.NoReadahead).
 			WithTableCfg(func(kv.TableCfg) kv.TableCfg {
-				return kv.TableCfg{"plain": {}, "dup": {Flags: kv.DupSort}}
+				return kv.TableCfg{"plain": {}, "dup": {Flags: kv.DupSort}, "other": {}}
 			}).MustOpen()
 	}
 	var plain, dupKeys, dupVals [][]byte
@@ -91,6 +91,8 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 	tx, err := db.BeginRw(t.Context()) // locks this goroutine to its OS thread until Rollback
 	require.NoError(t, err)
 	defer tx.Rollback()
+	// The first page allocation of a write txn reads the cold GC tree, which is on no path of the tables.
+	require.NoError(t, tx.Put("other", []byte{0}, []byte{0}))
 	prefetcher, ok := tx.(kv.KeyPrefetcher)
 	require.True(t, ok)
 	require.NoError(t, prefetcher.PrefetchKeys(t.Context(), "plain", plain, nil))
