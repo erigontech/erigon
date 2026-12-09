@@ -374,14 +374,10 @@ func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash
 	if !ok {
 		return testerEntry{}, fmt.Errorf("pre_alloc %s not found", preAllocHash)
 	}
-	forkConfig = forkConfig.Copy()
-	var genesis types.Genesis
-	if alloc.Environment.GasLimit != 0 {
+	genesis := alloc.Genesis
+	if env := alloc.Environment; env.GasLimit != 0 {
 		// Earlier builder format stores genesis inputs as environment fields.
-		env := alloc.Environment
 		genesis = types.Genesis{
-			Config:     forkConfig,
-			Alloc:      alloc.Alloc,
 			ExtraData:  []byte{0},
 			Coinbase:   env.Coinbase,
 			GasLimit:   uint64(env.GasLimit),
@@ -403,12 +399,9 @@ func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash
 			v := uint64(*env.SlotNumber)
 			genesis.SlotNumber = &v
 		}
-	} else {
-		// Final pre-allocation groups contain the genesis header directly.
-		genesis = alloc.Genesis
-		genesis.Alloc = alloc.Alloc
-		genesis.Config = forkConfig
 	}
+	genesis.Config = forkConfig.Copy()
+	genesis.Alloc = alloc.Alloc
 	dataDir, err := os.MkdirTemp("", "enginex-tester-*")
 	if err != nil {
 		return testerEntry{}, fmt.Errorf("create temp data dir: %w", err)

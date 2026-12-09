@@ -1106,10 +1106,10 @@ func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
 func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
 	t.Helper()
 	target := common.HexToAddress("0xc0de")
-	code := []byte{byte(vm.STOP)}
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
 	config := chain.AllProtocolChanges.Copy()
 	config.BalancerTime = common.NewUint64(100)
-	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code}
+	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
 
 	account := accounts.NewAccount()
 	account.Balance.SetUint64(100)
@@ -1118,7 +1118,7 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 	prestate.UpdateAccount(addressHash, &account)
 	requestContract := accounts.NewAccount()
 	requestContract.Nonce = 1
-	requestContract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	requestContract.CodeHash = code.Hash
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
@@ -1128,7 +1128,7 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 	}
 	nodes, err := prestate.RLPEncode()
 	require.NoError(t, err)
-	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code}}
+	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
 	for _, node := range nodes {
 		witness.State = append(witness.State, node)
 	}
@@ -1137,7 +1137,7 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 	witness.headerByNumber = map[uint64]*types.Header{1: parent}
 
 	if wantRewrite {
-		account.CodeHash = requestContract.CodeHash
+		account.CodeHash = code.Hash
 		prestate.UpdateAccount(addressHash, &account)
 	}
 	header := &types.Header{

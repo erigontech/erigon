@@ -645,13 +645,9 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 
 // SameTimestampForks reports whether every time-based fork is scheduled identically.
 func (c *Config) SameTimestampForks(newcfg *Config) bool {
-	newTimes := newcfg.forkTimestamps()
-	for i, f := range c.forkTimestamps() {
-		if !numEqual(f.timestamp, newTimes[i].timestamp) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(c.forkTimestamps(), newcfg.forkTimestamps(), func(a, b forkTimestamp) bool {
+		return numEqual(a.timestamp, b.timestamp)
+	})
 }
 
 // CheckConfigForkOrder rejects missing predecessors and reversed activation schedules.
