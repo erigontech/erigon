@@ -17,6 +17,10 @@
 package cltypes
 
 import (
+	"bytes"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -87,15 +91,18 @@ func (p *ProposerPreferences) Clone() clonable.Clonable {
 // SignedProposerPreferences represents a signed proposer preferences message.
 // [New in Gloas:EIP7732]
 type SignedProposerPreferences struct {
-	Message   *ProposerPreferences `json:"message"`
-	Signature common.Bytes96       `json:"signature"`
+	Message       *ProposerPreferences `json:"message"`
+	Signature     common.Bytes96       `json:"signature"`
+	XMSSSignature []byte               `json:"-"` // replaces Signature from PQ
+	pq            bool
 }
 
 func (s *SignedProposerPreferences) EncodingSizeSSZ() int {
-	if s.Message == nil {
-		return length.Bytes96
+	messageSize := 0
+	if s.Message != nil {
+		messageSize = s.Message.EncodingSizeSSZ()
 	}
-	return signedStaticSize(s.Message.EncodingSizeSSZ())
+	return messageSize + solid.SignatureSize(signatureVersion(s.pq))
 }
 
 func (s *SignedProposerPreferences) Static() bool {
@@ -103,26 +110,44 @@ func (s *SignedProposerPreferences) Static() bool {
 }
 
 func (s *SignedProposerPreferences) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, s.Message, s.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(buf, s.Message, sig)
 }
 
 func (s *SignedProposerPreferences) DecodeSSZ(buf []byte, version int) error {
-	s.Message = new(ProposerPreferences)
-	return ssz2.UnmarshalSSZ(buf, version, s.Message, s.Signature[:])
+	return s.decodeSSZ(buf, version, false)
 }
 
 func (s *SignedProposerPreferences) DecodeSSZStrict(buf []byte, version int) error {
+	return s.decodeSSZ(buf, version, true)
+}
+
+func (s *SignedProposerPreferences) decodeSSZ(buf []byte, version int, strict bool) error {
 	s.Message = new(ProposerPreferences)
-	return ssz2.UnmarshalSSZStrict(buf, version, s.Message, s.Signature[:])
+	s.pq = version >= int(clparams.PQVersion)
+	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
+	if strict {
+		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)
+	}
+	return ssz2.UnmarshalSSZ(buf, version, s.Message, sig)
 }
 
 func (s *SignedProposerPreferences) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(s.Message, s.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(s.Message, sig)
 }
 
 func (s *SignedProposerPreferences) Clone() clonable.Clonable {
 	return &SignedProposerPreferences{
-		Message:   s.Message.Clone().(*ProposerPreferences),
-		Signature: s.Signature,
+		Message:       s.Message.Clone().(*ProposerPreferences),
+		Signature:     s.Signature,
+		XMSSSignature: bytes.Clone(s.XMSSSignature),
+		pq:            s.pq,
 	}
 }

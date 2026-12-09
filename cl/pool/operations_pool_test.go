@@ -35,6 +35,25 @@ func bytes96(i int) common.Bytes96 {
 	return k
 }
 
+// PQ slashings carry no BLS signatures, so their keys must come from their XMSS signatures and proofs.
+func TestSlashingKeysPQ(t *testing.T) {
+	attesterSlashing := func(proof byte) *cltypes.AttesterSlashing {
+		s := cltypes.NewAttesterSlashing(clparams.PQVersion)
+		require.NoError(t, s.Attestation_1.Proof.SetBytes([]byte{proof}))
+		require.NoError(t, s.Attestation_2.Proof.SetBytes([]byte{2}))
+		return s
+	}
+	require.NotEqual(t, ComputeKeyForAttesterSlashing(attesterSlashing(0)), ComputeKeyForAttesterSlashing(attesterSlashing(1)))
+
+	header := func(sig byte) *cltypes.SignedBeaconBlockHeader {
+		return &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}, XMSSSignature: []byte{sig}}
+	}
+	proposerSlashing := func(sig byte) *cltypes.ProposerSlashing {
+		return &cltypes.ProposerSlashing{Header1: header(sig), Header2: header(2)}
+	}
+	require.NotEqual(t, ComputeKeyForProposerSlashing(proposerSlashing(0)), ComputeKeyForProposerSlashing(proposerSlashing(1)))
+}
+
 // Capacity is a retention window, not a per-block bound: filling a pool past its
 // capacity must evict, and the surviving count is what a proposer gets to pack from.
 func TestOperationsPoolCapacity(t *testing.T) {

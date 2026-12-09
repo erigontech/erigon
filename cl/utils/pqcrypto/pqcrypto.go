@@ -26,6 +26,7 @@ const (
 	LeafOffsetBeaconProposer           = 0
 	LeafOffsetAggregateAndProof        = 1
 	LeafOffsetPtcAttester              = 2
+	LeafOffsetProposerPreferences      = 3
 	LeafOffsetExecutionPayloadEnvelope = 4
 )
 

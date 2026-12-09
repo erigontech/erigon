@@ -169,7 +169,7 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		parentSlot:     parentState.Slot(),
 		runTransition:  runTransition,
 		storeDiffs:     f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
-		buildLCUpdate:  block.Version() >= clparams.AltairVersion && hasParentBlock && fullValidation && f.rcfg.Beacon && !isBlockRootTheCurrentState,
+		buildLCUpdate:  hasLightClientData(block.Version()) && hasParentBlock && fullValidation && f.rcfg.Beacon && !isBlockRootTheCurrentState,
 		finalizedBlock: finalizedBlock,
 		parentBlock:    parentBlock,
 	}
@@ -199,6 +199,11 @@ func (s *ChainSegment) PostState() *state.CachingBeaconState {
 		return nil
 	}
 	return s.postState
+}
+
+// hasLightClientData reports whether blocks of a version have the sync committees that light-client data proves.
+func hasLightClientData(version clparams.StateVersion) bool {
+	return version >= clparams.AltairVersion && version < clparams.PQVersion
 }
 
 func (s *ChainSegment) transition() error {
@@ -280,7 +285,7 @@ func (s *ChainSegment) transition() error {
 			currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
 			nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
 		}
-		if block.Version() >= clparams.AltairVersion {
+		if hasLightClientData(block.Version()) {
 			lightclientBootstrap, err := lightclient_utils.CreateLightClientBootstrap(newState, s.signedBlock)
 			if err != nil {
 				return err

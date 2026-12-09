@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
@@ -63,6 +64,8 @@ func newPQGossipFixture(t *testing.T) *pqGossipFixture {
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
 	s := state.New(&cfg)
 	s.SetVersion(clparams.PQVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	s.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	require.NoError(t, s.SetSlot(2))
 	newValidator := func() solid.Validator {
 		v := solid.NewValidatorPQ()

@@ -106,3 +106,22 @@ func TestPayloadAttestationMessagePQSSZ(t *testing.T) {
 	require.True(t, p.Data.PayloadPresent)
 	require.NoError(t, p.Clone().(*PayloadAttestationMessage).DecodeSSZStrict(enc, int(clparams.PQVersion)))
 }
+
+func TestSignedProposerPreferencesPQSSZ(t *testing.T) {
+	enc := binary.LittleEndian.AppendUint64(pqFill(32, 0xB0), 100)
+	enc = binary.LittleEndian.AppendUint64(enc, 7)
+	enc = binary.LittleEndian.AppendUint64(append(enc, pqFill(20, 0xC0)...), 60_000_000)
+	enc = append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...)
+	s := &SignedProposerPreferences{}
+	checkPQSSZ(t, s, enc,
+		"3e8baf85c75fec41f5dcf2ef323c34b8354d8325f47c7f637cffa422da66f9a0",
+		"0x05b75d38f2d439c05df43b0ed1b7295fe032f074f7bc6bb7c2af95c2f84fac86")
+	require.Equal(t, uint64(7), s.Message.ValidatorIndex)
+	require.Equal(t, pqFill(clparams.XMSSSignatureSize, 0x90), s.XMSSSignature)
+
+	clone := s.Clone().(*SignedProposerPreferences)
+	out, err := clone.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, out)
+	require.NoError(t, clone.DecodeSSZStrict(enc, int(clparams.PQVersion)))
+}

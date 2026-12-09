@@ -17,6 +17,8 @@
 package pool
 
 import (
+	"bytes"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -45,18 +47,26 @@ func attestationsCapacity(beaconCfg *clparams.BeaconChainConfig) int {
 }
 
 // DoubleSignatureKey uses blake2b algorithm to merge two signatures together. blake2 is faster than sha3.
-func doubleSignatureKey(one, two common.Bytes96) (out common.Bytes96) {
-	res := blake2b.Sum256(append(one[:], two[:]...))
+func doubleSignatureKey(one, two []byte) (out common.Bytes96) {
+	res := blake2b.Sum256(bytes.Join([][]byte{one, two}, nil))
 	copy(out[:], res[:])
 	return
 }
 
 func ComputeKeyForProposerSlashing(slashing *cltypes.ProposerSlashing) common.Bytes96 {
-	return doubleSignatureKey(slashing.Header1.Signature, slashing.Header2.Signature)
+	h1, h2 := slashing.Header1, slashing.Header2
+	if h1.XMSSSignature != nil {
+		return doubleSignatureKey(h1.XMSSSignature, h2.XMSSSignature)
+	}
+	return doubleSignatureKey(h1.Signature[:], h2.Signature[:])
 }
 
 func ComputeKeyForAttesterSlashing(slashing *cltypes.AttesterSlashing) common.Bytes96 {
-	return doubleSignatureKey(slashing.Attestation_1.Signature, slashing.Attestation_2.Signature)
+	a1, a2 := slashing.Attestation_1, slashing.Attestation_2
+	if a1.Proof != nil {
+		return doubleSignatureKey(a1.Proof.Bytes(), a2.Proof.Bytes())
+	}
+	return doubleSignatureKey(a1.Signature[:], a2.Signature[:])
 }
 
 // OperationsPool is the collection of all gossip-collectable operations.

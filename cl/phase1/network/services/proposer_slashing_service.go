@@ -30,6 +30,7 @@ import (
 	st "github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -115,11 +116,18 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			if err != nil {
 				return fmt.Errorf("unable to get domain: %w", err)
 			}
-			pk := proposer.PublicKey()
 			signingRoot, err := computeSigningRoot(signedHeader.Header, domain)
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
+			if state.Version() >= clparams.PQVersion {
+				leafIndex := pqcrypto.SlotLeafIndex(signedHeader.Header.Slot, pqcrypto.LeafOffsetBeaconProposer)
+				if err := pqcrypto.VerifyXMSS(proposer.XMSSPublicKey(), leafIndex, signingRoot, signedHeader.XMSSSignature); err != nil {
+					return fmt.Errorf("proposer slashing: %w", err)
+				}
+				continue
+			}
+			pk := proposer.PublicKey()
 			valid, err := blsVerify(signedHeader.Signature[:], signingRoot[:], pk[:])
 			if err != nil {
 				return fmt.Errorf("unable to verify signature: %w", err)
