@@ -92,3 +92,16 @@ func TestManifestResidencyHashIsOptional(t *testing.T) {
 	require.NoError(t, got.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)))
 	require.Equal(t, [20]byte{9, 8, 7}, got.ResidencyHash)
 }
+
+// A node publishes residency on its own cadence, so it reaches the record
+// without an attestation. The earlier optional field cannot be skipped, only
+// written zero.
+func TestManifestResidencyHashSurvivesAnAbsentAttestation(t *testing.T) {
+	m := Manifest{AuthoritativeBlocks: 7, KnownBlocks: 7, ResidencyHash: [20]byte{9, 8, 7}}
+	var buf bytes.Buffer
+	require.NoError(t, m.EncodeRLP(&buf))
+	var got Manifest
+	require.NoError(t, got.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)))
+	require.Equal(t, [20]byte{}, got.AttestationHash)
+	require.Equal(t, [20]byte{9, 8, 7}, got.ResidencyHash)
+}
