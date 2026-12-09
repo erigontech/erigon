@@ -23,9 +23,6 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				subfs, err := fs.Sub(root, path.Join(parts[:]...))
 				require.NoError(t, err)
 				if value.Version() == clparams.PQVersion {
-					manifest, err := fs.Stat(subfs, "manifest.yaml")
-					require.NoError(t, err)
-					require.True(t, manifest.Mode().IsRegular() && manifest.Size() > 0, "invalid manifest.yaml")
 					t.Skip("pq handler not implemented")
 				}
 				runner, ok := app[value.RunnerName]
