@@ -17,7 +17,6 @@
 package raw
 
 import (
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
@@ -52,7 +51,7 @@ func (b *BeaconState) invalidateTargetBalances() {
 }
 
 func (b *BeaconState) targetCacheLive() bool {
-	if b.targetBalances.valid && (b.version < clparams.AltairVersion || b.targetBalances.epoch != b.epoch()) {
+	if b.targetBalances.valid && b.targetBalances.epoch != b.epoch() {
 		b.targetBalances.valid = false
 	}
 	return b.targetBalances.valid
@@ -91,30 +90,4 @@ func (b *BeaconState) updateTargetBalances(index int, change func()) {
 	newPrevious, newCurrent := b.targetContribution(index)
 	b.targetBalances.previous += newPrevious - oldPrevious
 	b.targetBalances.current += newCurrent - oldCurrent
-}
-
-// adjustTargetBalancesForParticipation is called before the participation of one validator changes from old to new.
-func (b *BeaconState) adjustTargetBalancesForParticipation(isCurrentEpoch bool, index int, old, new cltypes.ParticipationFlags) {
-	flag := int(b.beaconConfig.TimelyTargetFlagIndex)
-	hadTarget, hasTarget := old.HasFlag(flag), new.HasFlag(flag)
-	if hadTarget == hasTarget {
-		return
-	}
-	v := b.validators.Get(index)
-	epoch := b.epoch()
-	total := &b.targetBalances.current
-	if !isCurrentEpoch {
-		total = &b.targetBalances.previous
-		if epoch > 0 {
-			epoch--
-		}
-	}
-	if v.Slashed() || !v.Active(epoch) {
-		return
-	}
-	if hasTarget {
-		*total += v.EffectiveBalance()
-	} else {
-		*total -= v.EffectiveBalance()
-	}
 }

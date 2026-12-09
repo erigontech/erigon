@@ -47,6 +47,8 @@ type BeaconStateExtension interface {
 	InitiateBuilderExit(builderIndex uint64)
 	GetActiveValidatorsIndices(epoch uint64) (indicies []uint32)
 	GetTotalActiveBalance() uint64
+	CachedTargetBalances() (previous, current uint64, ok bool)
+	SetCachedTargetBalances(previous, current uint64)
 	ComputeCommittee(indicies []uint32, slot uint64, index, count uint64) ([]uint32, error)
 	GetBeaconProposerIndex() (uint64, error)
 	GetBeaconProposerIndices(epoch uint64) ([]uint64, error)

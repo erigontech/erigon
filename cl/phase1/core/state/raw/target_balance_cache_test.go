@@ -191,17 +191,11 @@ func TestTargetBalanceCache_BulkChangesInvalidate(t *testing.T) {
 	}
 }
 
-func TestTargetBalanceCache_UnavailableInOtherEpochOrBeforeAltair(t *testing.T) {
+func TestTargetBalanceCache_UnavailableInOtherEpoch(t *testing.T) {
 	b := newTargetCacheState(t, clparams.ElectraVersion, 8, rand.New(rand.NewSource(3)))
 	warmTargetCache(b)
 	require.NoError(t, b.SetSlot((targetCacheTestEpoch+1)*b.BeaconConfig().SlotsPerEpoch))
 	_, _, ok := b.CachedTargetBalances()
-	require.False(t, ok)
-
-	p := New(&clparams.MainnetBeaconConfig)
-	p.SetVersion(clparams.Phase0Version)
-	p.SetCachedTargetBalances(1, 2)
-	_, _, ok = p.CachedTargetBalances()
 	require.False(t, ok)
 }
 

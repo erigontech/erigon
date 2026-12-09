@@ -28,11 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils/threading"
 )
 
-type targetBalanceCache interface {
-	CachedTargetBalances() (previous, current uint64, ok bool)
-	SetCachedTargetBalances(previous, current uint64)
-}
-
 // weighJustificationAndFinalization checks justification and finality of epochs and adds records to the state as needed.
 func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTargetBalance, currentEpochTargetBalance uint64) error {
 	totalActiveBalance := s.GetTotalActiveBalance()
@@ -122,11 +117,10 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 			return err
 		}
 	} else {
-		cache, _ := s.(targetBalanceCache)
-		useCache := cache != nil && unslashedParticipatingIndicies == nil
+		useCache := unslashedParticipatingIndicies == nil
 		var cached bool
 		if useCache {
-			previousTargetBalance, currentTargetBalance, cached = cache.CachedTargetBalances()
+			previousTargetBalance, currentTargetBalance, cached = s.CachedTargetBalances()
 		}
 		if !cached {
 			var err error
@@ -135,7 +129,7 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 				return err
 			}
 			if useCache {
-				cache.SetCachedTargetBalances(previousTargetBalance, currentTargetBalance)
+				s.SetCachedTargetBalances(previousTargetBalance, currentTargetBalance)
 			}
 		}
 	}

@@ -106,7 +106,7 @@ func TestProcessJustificationWarmCacheMatchesColdScan(t *testing.T) {
 				requireSameJustification(t, want, got, stage.name)
 				seen[want.CurrentJustifiedCheckpoint().Epoch] = true
 			}
-			require.Greater(t, len(seen), 1, "stages must exercise both justified and unjustified outcomes")
+			require.Greater(t, len(seen), 1, "stages must exercise both justified and not justified outcomes")
 		})
 	}
 }

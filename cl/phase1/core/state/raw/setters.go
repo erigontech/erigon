@@ -361,10 +361,12 @@ func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool
 		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
 	}
 	b.markLeaf(leaf)
-	if b.targetCacheLive() {
-		b.adjustTargetBalancesForParticipation(isCurrentEpoch, index, cltypes.ParticipationFlags(list.Get(index)), flags)
+	flag := int(b.beaconConfig.TimelyTargetFlagIndex)
+	if !b.targetCacheLive() || cltypes.ParticipationFlags(list.Get(index)).HasFlag(flag) == flags.HasFlag(flag) {
+		list.Set(index, byte(flags))
+		return
 	}
-	list.Set(index, byte(flags))
+	b.updateTargetBalances(index, func() { list.Set(index, byte(flags)) })
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {
