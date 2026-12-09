@@ -891,12 +891,53 @@ func warmField[T any](s *TransactionState, addr accounts.Address, writes map[acc
 	return zero, UnknownSource, UnknownVersion, false
 }
 
+var accountSlot = dbg.EnvBool("ACCT_SLOT", true)
+
+// slotAccount serves the first read of an account field (no own write, no recorded read of the
+// field) from the recorded AddressPath read when the version map has no entry for addr. Entries
+// are never removed, so a missing entry means every field probe of readCore misses, and the field
+// resolves from the account record with the header readCore would record. A dead or absent
+// account, an own AddressPath write, or an entry flushed meanwhile returns ok=false.
+func (ts *TransactionState) slotAccount(addr accounts.Address) (acc *accounts.Account, hdr ReadHeader, ok bool, err error) {
+	if !accountSlot || ts.blockState.fieldMissHook != nil || ts.blockState.load(addr) != nil {
+		return nil, hdr, false, nil
+	}
+	if _, own := ts.writes.GetAddress(addr); own {
+		return nil, hdr, false, nil
+	}
+	if tr, recorded := ts.reads.GetAddress(addr); recorded && warmSource(tr.Source) {
+		if tr.Val == nil || tr.Val.Account() == nil {
+			return nil, hdr, false, nil
+		}
+		return tr.Val.Account(), ReadHeader{Source: tr.Source, Version: tr.Version, fromRecord: true}, true, nil
+	}
+	acc, src, ver, err := readAccountInternal(ts, addr)
+	if err != nil {
+		return nil, ReadHeader{Source: src, Version: UnknownVersion}, true, err
+	}
+	if acc == nil || src == WriteSetRead || ts.blockState.load(addr) != nil {
+		return nil, hdr, false, nil
+	}
+	return acc, ReadHeader{Source: src, Version: ver, fromRecord: true}, true, nil
+}
+
 // readBalance returns the address's balance using the version-aware
 // read pipeline.  Inlines the storage-read fallback.
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
 	if _, own := s.writes.GetBalance(addr); !own {
-		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
+		tr, ok := s.reads.GetBalance(addr)
+		if ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
+		}
+		if !ok {
+			if acc, hdr, hit, err := s.slotAccount(addr); hit {
+				if err != nil {
+					s.RecordStateReadError(err)
+					return uint256.Int{}, hdr.Source, hdr.Version, err
+				}
+				s.reads.SetBalance(addr, VersionedRead[uint256.Int]{hdr, acc.Balance})
+				return acc.Balance, hdr.Source, hdr.Version, nil
+			}
 		}
 	}
 	var r readPathResult
@@ -976,8 +1017,19 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
 	if _, own := s.writes.GetNonce(addr); committed || !own {
-		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
+		tr, ok := s.reads.GetNonce(addr)
+		if ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
+		}
+		if !ok && !committed {
+			if acc, hdr, hit, err := s.slotAccount(addr); hit {
+				if err != nil {
+					s.RecordStateReadError(err)
+					return 0, hdr.Source, hdr.Version, err
+				}
+				s.reads.SetNonce(addr, VersionedRead[uint64]{hdr, acc.Nonce})
+				return acc.Nonce, hdr.Source, hdr.Version, nil
+			}
 		}
 	}
 	var r readPathResult
@@ -1051,8 +1103,18 @@ func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint6
 // readIncarnation returns the incarnation counter.
 func readIncarnation(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
 	if _, own := s.writes.GetIncarnation(addr); !own {
-		if tr, ok := s.reads.GetIncarnation(addr); ok && warmSource(tr.Source) {
+		tr, ok := s.reads.GetIncarnation(addr)
+		if ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
+		}
+		if !ok {
+			if acc, hdr, hit, err := s.slotAccount(addr); hit {
+				if err != nil {
+					return 0, hdr.Source, hdr.Version, err
+				}
+				s.reads.SetIncarnation(addr, VersionedRead[uint64]{hdr, acc.Incarnation})
+				return acc.Incarnation, hdr.Source, hdr.Version, nil
+			}
 		}
 	}
 	var r readPathResult
@@ -1344,8 +1406,23 @@ func readCodeSize(s *TransactionState, addr accounts.Address) (int, ReadSource, 
 // readCodeHash returns the contract code hash.
 func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
 	if _, own := s.writes.GetCodeHash(addr); !commited && !own {
-		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
+		tr, ok := s.reads.GetCodeHash(addr)
+		if ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
+		}
+		if !ok {
+			if acc, hdr, hit, err := s.slotAccount(addr); hit {
+				if err != nil {
+					s.RecordStateReadError(err)
+					return accounts.NilCodeHash, hdr.Source, hdr.Version, err
+				}
+				v := acc.CodeHash
+				if v.IsEmpty() {
+					v = accounts.EmptyCodeHash
+				}
+				s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{hdr, v})
+				return v, hdr.Source, hdr.Version, nil
+			}
 		}
 	}
 	var r readPathResult
