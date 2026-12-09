@@ -158,6 +158,7 @@ runs:
         #   execution/state/genesiswrite/*.json - genesis JSON (read at runtime)
         #   execution/vm/vmgen/*.go - generator sources TestRunIsGenerated reads
         #   cmd/tools/jsongen/internal/shared/*.go - fixture and golden TestGenerateShared reads
+        #   spec/lean/Archival/*.lean - rule names spec/trace reads at runtime
         #   Extensions: .json .js .txt .ssz .ssz_snappy .yaml .csv
         time git restore-mtime --no-directories -- \
           '**/testdata/**' \
@@ -167,7 +168,8 @@ runs:
           'cl/utils/eth2shuffle/spec/**' \
           'execution/state/genesiswrite/*.json' \
           'execution/vm/vmgen/*.go' \
-          'cmd/tools/jsongen/internal/shared/*.go'
+          'cmd/tools/jsongen/internal/shared/*.go' \
+          'spec/lean/Archival/*.lean'
 
         # Normalize directory mtimes to a fixed epoch.
         find . -type d -not -path '*/.git/*' -print0 | TZ=UTC xargs -0 touch -t 200902132331.30

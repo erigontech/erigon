@@ -44,6 +44,48 @@ point*. A rule whose Production entry column is empty is not covered.
 | `unspecified` | implemented and tested, but no Lean rule to check it against |
 | `unimplemented` | proven in Lean, nothing implements it yet |
 
+## The check that runs
+
+`spec/trace` asserts that every `// spec:<Module>.<decl>` tag in the Go tree
+names a declaration the Lean spec actually makes. Rename or delete a theorem
+and the test fails with the file and line of the stale tag — verified by
+renaming `leaseEnd` and watching it point at
+`db/downloader/residency_publish.go:45`.
+
+That is the smaller half of the goal. It catches a tag that has gone stale; it
+cannot yet catch code that drifted from a rule while keeping the tag, which
+needs the AST work. The useful property is that the claim is now falsifiable at
+all: before this, a tag naming nothing read exactly like a tag that was true.
+
+## The inner layer already had traceability, with two heads
+
+`Archival/Ownership.lean` is not the only model of the set lifecycle.
+`node/components/storage/snapshot/setmodel` is a second one — "an oracle, not
+an implementation", importing nothing from the component so it cannot inherit
+what the component does — with conformance tests in three packages
+(`node/components/storage/snapshot`, `db/state`, `db/snapshotsync`) driving
+production code against it. That is a stronger mechanism than this table.
+
+The gap is that the two models name their rules differently and **nothing
+checks they correspond**:
+
+| The oracle's constant | Lean cites |
+|---|---|
+| `ReqMembershipDeclared` = `membership-declared-once` | — |
+| `ReqMetainfoIsMember` = `metainfo-is-a-member` | — |
+| `ReqAtomicEstablish` = `atomic-establish` | — |
+| `ReqAtomicDestroy` = `atomic-destroy` | — |
+| `ReqNoBirthDuringDeath` = `no-birth-during-death` | — |
+| `ReqNoRewriteUnderRead` = `no-rewrite-under-reader` | `rewrite_needs_no_reader` (R7) |
+| `ReqGenerationBinding` = `generation-binding` | — |
+| `ReqActorOwnsVerb` = `actor-owns-the-verb` | `owner`, `owner_unique` (R9) |
+
+Only two rows are filled, and only because those two were unambiguous on
+reading. The rest are left blank rather than matched by the similarity of their
+English, which is how a wrong row gets in. Two proven models of one subject
+that cannot be shown to agree are worth less than one, so closing this is
+worth more than mapping further `Quorum` rows.
+
 ## Archival.Quorum
 
 | Rule | Go | Production entry | Test | Status |
