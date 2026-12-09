@@ -273,7 +273,10 @@ theorem a_single_root_is_a_population_of_one :
   naming only the identity would be inherited silently by whatever key came
   next.
 
-  Where that key reference may be carried is settled by UCAN, and it is not the
+  Naming the key is an **override**: absent, the identity's own default applies;
+  present, only that key qualifies. §7 states both halves.
+
+  Where the override may be carried is settled by UCAN, and it is not the
   audience. Principal alignment "MUST NOT take into account DID fragments ...
   fragments are only intended to clarify which of a DID's keys was used to sign
   a particular UCAN, not to limit which specific key is delegated between", with
@@ -318,11 +321,44 @@ theorem a_rotated_key_does_not_inherit_the_role
     exercises ka f t rotated = false := by
   simp [exercises, hfresh]
 
-/-- **Two keys of one identity are one member.** The fragment distinguishes what
+/-- **Two keys of one identity are one member.** Naming a key distinguishes what
     may sign; it does not multiply the denominator. An identity that names two
     keys has not become two members of the population. -/
 theorem two_keys_of_one_identity_are_one_member
     (a b : KeyRef) (hsame : a.did = b.did) : holder a = holder b := by
   simp [holder, hsame]
+
+/-! ## 7. The key is an override on the identity default
+
+  Naming a key is optional, and what it does when absent is as much a part of
+  the rule as what it does when present: no key named means the identity's own
+  default — whatever keys it attests — and a named key narrows that to one. -/
+
+/-- Admission with the override resolved. The identity's grant is the floor;
+    a key-level anchor, when there is one, narrows it. -/
+def mayExercise (a : Anchor) (ka : Option KeyAnchor) (f : Format) (t : Instant)
+    (r : KeyRef) : Bool :=
+  admits a f t (holder r) &&
+    (match ka with
+     | none   => true
+     | some k => exercises k f t r)
+
+/-- **No override is the identity default.** The grant is exercised by any key
+    of an admitted identity, which is what keeps the common case free of key
+    bookkeeping. -/
+theorem no_override_is_the_identity_default
+    (a : Anchor) (f : Format) (t : Instant) (r : KeyRef) :
+    mayExercise a none f t r = admits a f t (holder r) := by
+  simp [mayExercise]
+
+/-- **An override only narrows.** Naming a key cannot admit an identity that
+    was not admitted, so the override is a restriction on a grant and never a
+    second way to obtain one. -/
+theorem an_override_never_widens
+    (a : Anchor) (k : KeyAnchor) (f : Format) (t : Instant) (r : KeyRef)
+    (hex : mayExercise a (some k) f t r = true) :
+    admits a f t (holder r) = true := by
+  simp only [mayExercise, Bool.and_eq_true] at hex
+  exact hex.1
 
 end Archival

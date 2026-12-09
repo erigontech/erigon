@@ -204,7 +204,8 @@ coordinate's denominator is pinned to the era it came into being.
 | `Admission.population_depends_only_on_the_grants`, `Admission.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `KeyFragment`, `ParseDIDURL`, `State.AuthorityByFragment` | — | **partial** |
-| `Admission.exercises`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.exercises`, `Admission.mayExercise`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.no_override_is_the_identity_default`, `Admission.an_override_never_widens` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/admission.go` `AdmitKeyPolicy`, `AdmitArgs`, `AdmitPermitsKey`, `EvaluatePolicy` | — | **unwired** |
+| `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 
 `CapAdmit` is **unwired on purpose** and says so in its own doc comment: the
 name is registered because an unrecognised capability is rejected at parse time,
@@ -242,10 +243,27 @@ between". So an `aud` fragment is inert rather than unidiomatic — a conformant
 verifier honours a grant to `did#k1` presented by `did#k2` of the same identity
 — and the spec's own alternative, `did:key`, is a single frozen key. The two
 together admit one key per identity for delegation purposes.
-`a_rotated_key_does_not_inherit_the_role` therefore cannot ride on the audience;
-it belongs on the signing side, where a fragment does mean "which key signed",
-or in the capability, following `CapForkTransitionPrefix`. That decision is
-recorded in `AVAILABILITY.md` and not yet implemented.
+`a_rotated_key_does_not_inherit_the_role` therefore cannot ride on the audience.
+It rides in the delegation's `pol` over the invocation's `args`, which is where
+the envelope already carries constraints on how a grant is used and which no
+conformant verifier may ignore: `AdmitKeyPolicy` mints the predicate,
+`AdmitArgs` supplies the argument, and `AdmitPermitsKey` answers the question a
+verifier asks. Naming the key is an **override** — no policy is the identity's
+default, so the common case carries no key bookkeeping.
+
+`EvaluatePolicy` understands equality against a named argument and nothing
+else. That is deliberate and preserves the existing invariant rather than
+widening it: `node/components/snapshotauth/delegation_scid.go` refuses any
+delegation carrying a policy, on the ground that "a policy only ever narrows a
+grant, so one nothing evaluates must refuse rather than read as the grant
+without it". An unreadable predicate is an error, never a false.
+
+**The wiring step is that refusal.** A policy is a constraint on an exercise, so
+it can only be checked where the arguments are — and
+`node/components/snapshotauth/delegation_scid.go` verifies a delegation with no
+invocation in hand. Until the arguments are threaded from the invocation into
+the chain walk, a policy-carrying admission grant is refused at verification
+rather than evaluated, so minting one would fail closed.
 
 Granting *to* a `did#key` is not wired, and deliberately so: a fragmented
 audience changes what a DID comparison means, and every site has to decide

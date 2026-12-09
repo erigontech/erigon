@@ -116,14 +116,24 @@ consequences:
   and cannot say which of its keys holds the role, or a key that holds the role
   and can never rotate.
 
-The way out is to carry the key reference where the spec gives it meaning rather
-than where it strips it. A fragment legitimately says *which key signed*, so the
-reference belongs on the **signing** side — the issuer of the exercise — and/or
-in the **capability**, which is this codebase's existing idiom for binding a
-grant to one target (`fork:transition:<name>` exists precisely so a UCAN issued
-for one fork cannot authorise another). Neither is ignored by a conformant
-verifier. An audience fragment stays parseable, because dropping a fragment
-silently is worse than refusing it, but it is not where the binding lives.
+**So naming the key is an override, carried in the policy.** A grant is
+addressed to an identity; which of its keys may exercise it is optional, and
+what absence means is as much part of the rule as what presence means:
+
+| The grant | Who may exercise it |
+| --- | --- |
+| no key named | the identity's own default — whatever keys its log attests at the time |
+| a key named | only that key, so a rotation does not inherit the role |
+
+The override rides where the envelope already carries constraints on *how* a
+grant is used: the delegation's `pol` over the invocation's `args`. That is a
+place no conformant verifier may ignore, unlike the audience, and it is what
+`pol` is for. An audience fragment stays parseable — dropping one silently is
+worse than refusing it — but it is not where the binding lives.
+
+The override also only ever narrows: naming a key cannot admit an identity that
+was not admitted, so it is a restriction on a grant and never a second way to
+obtain one.
 
 **The default is that the role sits on the root id.** It is an authority role on
 the trust root identity rather than a document the root issues to itself, which
