@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -301,19 +300,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	overlapResult := ""
 	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
-		// Find the versioned hashes from blob commitments
 		var versionedHashes []common.Hash
 		if newPayload && f.engine != nil && block.Version() >= clparams.DenebVersion {
-			versionedHashes = []common.Hash{}
-			if err := solid.RangeErr[*cltypes.KZGCommitment](block.Block.Body.BlobKzgCommitments, func(i1 int, k *cltypes.KZGCommitment, i2 int) error {
-				versionedHash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*k))
-				if err != nil {
-					return err
-				}
-				versionedHashes = append(versionedHashes, versionedHash)
-				return nil
-			}); err != nil {
-				return err
+			commitments := block.Block.Body.BlobKzgCommitments
+			// NewPayload requires a non-nil list even when there are no commitments.
+			versionedHashes = make([]common.Hash, commitments.Len())
+			for i := range versionedHashes {
+				versionedHashes[i] = types.KZGCommitment(*commitments.Get(i)).ComputeVersionedHash()
 			}
 		}
 

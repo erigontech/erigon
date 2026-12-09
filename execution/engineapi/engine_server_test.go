@@ -829,9 +829,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
 		m.ExecModule.Drain()
-		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
-		require.Equal(t, []bool{true}, v1, "V1")
-		require.Equal(t, []bool{true}, v2, "V2")
+		requireBodiesServedByHash(t, srv, []bool{true}, valid.Hash())
 	})
 
 	t.Run("invalid versioned hash and incorrect blob gas remove the stored body", func(t *testing.T) {
@@ -851,9 +849,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 
 		m.ExecModule.Drain()
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 := bodiesServedByHash(t, fresh, block.Hash())
-		require.Equal(t, []bool{false}, v1, "V1 with a fresh bad-block cache")
-		require.Equal(t, []bool{false}, v2, "V2 with a fresh bad-block cache")
+		requireBodiesServedByHash(t, fresh, []bool{false}, block.Hash())
 
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: block.Hash()}, nil)
 		require.NoError(t, err)
@@ -874,9 +870,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 			require.NotNil(t, body, "the failed cleanup leaves the body on disk")
 			return err
 		}))
-		v1, v2 := bodiesServedByHash(t, srv, invalid.Hash())
-		require.Equal(t, []bool{false}, v1, "V1 with a cached rejection")
-		require.Equal(t, []bool{false}, v2, "V2 with a cached rejection")
+		requireBodiesServedByHash(t, srv, []bool{false}, invalid.Hash())
 
 		require.Equal(t, engine_types.InvalidStatus, submit(t, invalid, []common.Hash{}).Status)
 		m.ExecModule.Drain()
@@ -894,9 +888,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 
 		// A fresh server reads the same storage with no cached rejection to hide the body.
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 = bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
-		require.Equal(t, []bool{true, false}, v1, "V1 with a fresh bad-block cache")
-		require.Equal(t, []bool{true, false}, v2, "V2 with a fresh bad-block cache")
+		requireBodiesServedByHash(t, fresh, []bool{true, false}, valid.Hash(), invalid.Hash())
 	})
 
 	t.Run("forkchoice finds the parent after the rejected header is removed", func(t *testing.T) {
@@ -907,9 +899,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.Nil(t, status.LatestValidHash)
 		m.ExecModule.Drain()
 		requireNotStored(t, m, child)
-		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
-		require.Equal(t, []bool{true}, v1, "parent body in V1")
-		require.Equal(t, []bool{true}, v2, "parent body in V2")
+		requireBodiesServedByHash(t, srv, []bool{true}, valid.Hash())
 
 		require.Equal(t, engine_types.ValidStatus, submit(t, valid, []common.Hash{}).Status)
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: child.Hash()}, nil)
@@ -1062,9 +1052,7 @@ func TestNewPayloadRemovesABlockWithTooManyTransactionsStoredDuringTheRequest(t 
 	require.ErrorContains(t, status.ValidationError.Error(), "invalid block: invalid gas limit")
 	require.Equal(t, block1.Hash(), *status.LatestValidHash)
 	requireNotStored(t, m, block2)
-	v1, v2 := bodiesServedByHash(t, srv, block2.Hash())
-	require.Equal(t, []bool{false}, v1)
-	require.Equal(t, []bool{false}, v2)
+	requireBodiesServedByHash(t, srv, []bool{false}, block2.Hash())
 }
 
 // sideChainWithTooManyTransactions builds a canonical chain of four blocks and a side chain of two
@@ -1893,17 +1881,19 @@ func payloadStatusJSON(t *testing.T, status *engine_types.PayloadStatus) string 
 	return string(encoded)
 }
 
-func bodiesServedByHash(t *testing.T, srv *EngineServer, hashes ...common.Hash) (v1, v2 []bool) {
+func requireBodiesServedByHash(t *testing.T, srv *EngineServer, wantPresent []bool, hashes ...common.Hash) {
 	t.Helper()
+	require.Len(t, wantPresent, len(hashes), "each requested hash needs an expectation")
 	bodiesV1, err := srv.GetPayloadBodiesByHashV1(t.Context(), hashes)
-	require.NoError(t, err)
+	require.NoError(t, err, "GetPayloadBodiesByHashV1")
+	require.Len(t, bodiesV1, len(hashes), "V1")
 	bodiesV2, err := srv.GetPayloadBodiesByHashV2(t.Context(), hashes)
-	require.NoError(t, err)
-	for i := range hashes {
-		v1 = append(v1, bodiesV1[i] != nil)
-		v2 = append(v2, bodiesV2[i] != nil)
+	require.NoError(t, err, "GetPayloadBodiesByHashV2")
+	require.Len(t, bodiesV2, len(hashes), "V2")
+	for i, hash := range hashes {
+		require.Equal(t, wantPresent[i], bodiesV1[i] != nil, "V1 body for %s", hash)
+		require.Equal(t, wantPresent[i], bodiesV2[i] != nil, "V2 body for %s", hash)
 	}
-	return v1, v2
 }
 
 // storingAfterValidation stores the block again right after the first validation of its hash, as
@@ -1954,12 +1944,11 @@ func TestGetPayloadBodiesByHashOmitsAnInvalidBlockStoredAfterItsValidation(t *te
 	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, block1).Status)
 	require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, block1.Hash()).Status)
 	for _, request := range []string{"first", "repeated"} {
-		require.Equal(t, engine_types.InvalidStatus, newPayloadV2(t, srv, block2).Status, request)
+		t.Logf("%s newPayload request", request)
+		require.Equal(t, engine_types.InvalidStatus, newPayloadV2(t, srv, block2).Status)
 		require.NotNil(t, srv.chainRW.GetHeader(t.Context(), block2.Hash(), block2.NumberU64()), "the test needs the invalid block stored")
 
-		v1, v2 := bodiesServedByHash(t, srv, block1.Hash(), block2.Hash())
-		require.Equal(t, []bool{true, false}, v1, "%s request: V1", request)
-		require.Equal(t, []bool{true, false}, v2, "%s request: V2", request)
+		requireBodiesServedByHash(t, srv, []bool{true, false}, block1.Hash(), block2.Hash())
 	}
 }
 
@@ -2194,9 +2183,7 @@ func TestGetPayloadBodiesByHashOmitsABlockRejectedByAForkchoiceUpdate(t *testing
 	require.Equal(t, engine_types.InvalidStatus, forkchoiceV2AndWait(t, srv, block.Hash()).Status)
 	require.NotNil(t, srv.chainRW.GetHeader(t.Context(), block.Hash(), block.NumberU64()), "the test needs the rejected block stored")
 
-	v1, v2 := bodiesServedByHash(t, srv, m.Genesis.Hash(), block.Hash())
-	require.Equal(t, []bool{true, false}, v1, "V1")
-	require.Equal(t, []bool{true, false}, v2, "V2")
+	requireBodiesServedByHash(t, srv, []bool{true, false}, m.Genesis.Hash(), block.Hash())
 }
 
 func TestGetPayloadBodiesByHashOmitsABlockRejectedForABadAncestor(t *testing.T) {
@@ -2223,9 +2210,7 @@ func TestGetPayloadBodiesByHashOmitsABlockRejectedForABadAncestor(t *testing.T) 
 	require.Equal(t, block1.Hash(), *rejected.LatestValidHash)
 	require.EqualError(t, rejected.ValidationError.Error(), fmt.Sprintf("ancestor %s rejected: %s", bad.Hash(), badStatus.ValidationError.Error()))
 	require.NotNil(t, srv.chainRW.GetHeader(t.Context(), head.Hash(), head.NumberU64()), "the test needs the rejected block stored")
-	v1, v2 := bodiesServedByHash(t, srv, block1.Hash(), head.Hash())
-	require.Equal(t, []bool{true, false}, v1, "V1")
-	require.Equal(t, []bool{true, false}, v2, "V2")
+	requireBodiesServedByHash(t, srv, []bool{true, false}, block1.Hash(), head.Hash())
 
 	require.JSONEq(t, payloadStatusJSON(t, rejected), payloadStatusJSON(t, forkchoiceV2AndWait(t, srv, head.Hash())), "a repeated forkchoice update")
 	require.JSONEq(t, payloadStatusJSON(t, rejected), payloadStatusJSON(t, newPayloadV2(t, srv, head)), "a later newPayload")

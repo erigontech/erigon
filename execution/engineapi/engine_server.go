@@ -921,12 +921,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 		e.logger.Debug("[ForkChoiceUpdated] HandleForkChoice done", "elapsed", time.Since(fcuStart))
 		if err != nil {
 			if errors.Is(err, rules.ErrInvalidBlock) {
-				return &engine_types.ForkChoiceUpdatedResponse{
-					PayloadStatus: &engine_types.PayloadStatus{
-						Status:          engine_types.InvalidStatus,
-						ValidationError: engine_types.NewStringifiedError(err),
-					},
-				}, nil
+				return &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: invalidPayloadStatus(err)}, nil
 			}
 			return nil, err
 		}
@@ -1178,10 +1173,7 @@ func (e *EngineServer) HandleNewPayload(
 
 	if err := e.chainRW.InsertBlocks(ctx, []*types.Block{block}); err != nil {
 		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) || errors.Is(err, types.ErrInvalidBlockAccessList) {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedError(err),
-			}, nil
+			return invalidPayloadStatus(err), nil
 		}
 		return nil, err
 	}
