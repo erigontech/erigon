@@ -1,10 +1,13 @@
 package enr
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/execution/rlp"
 )
 
 func TestGetSetManifest(t *testing.T) {
@@ -69,4 +72,23 @@ func TestManifest_AttestationHashRoundTrips(t *testing.T) {
 	var got Manifest
 	require.NoError(t, r.Load(&got))
 	require.Equal(t, want, got)
+}
+
+// A record written before residency existed decodes with an empty locator,
+// and one written with it round-trips.
+func TestManifestResidencyHashIsOptional(t *testing.T) {
+	short := Manifest{AuthoritativeBlocks: 7, KnownBlocks: 7, AttestationHash: [20]byte{3}}
+	var buf bytes.Buffer
+	require.NoError(t, short.EncodeRLP(&buf))
+	var got Manifest
+	require.NoError(t, got.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)))
+	require.Equal(t, [20]byte{}, got.ResidencyHash)
+
+	full := short
+	full.ResidencyHash = [20]byte{9, 8, 7}
+	buf.Reset()
+	require.NoError(t, full.EncodeRLP(&buf))
+	got = Manifest{}
+	require.NoError(t, got.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)))
+	require.Equal(t, [20]byte{9, 8, 7}, got.ResidencyHash)
 }

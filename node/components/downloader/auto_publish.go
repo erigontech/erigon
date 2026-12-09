@@ -142,6 +142,7 @@ func (p *Provider) BindAutoPublish(ctx context.Context, opts AutoPublishOpts) er
 		publisher.SetDelegationSource(opts.DelegationSource)
 	}
 	publisher.StartContentRoots(ctx)
+	publisher.StartResidency(ctx)
 
 	// Re-seed the V2 generations a fresh publisher recovered from disk
 	// (see RollingV2Publisher.ResumeSeeding).

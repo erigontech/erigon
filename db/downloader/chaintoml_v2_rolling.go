@@ -259,6 +259,14 @@ type RollingV2Publisher struct {
 	// outside Publish, so early rounds advertise entries without a root.
 	contentRoots *ContentRootIndex
 
+	// residency is what the last publish left for the residency loop, which
+	// renews on the lease period rather than per generation.
+	residency        *residencyInput
+	residencyRev     string
+	residencyHash    [20]byte
+	residencySeq     uint64
+	residencyStarted bool
+
 	mu               sync.Mutex
 	history          []generationEntry // chronological, oldest first
 	delegationSource DelegationSource
@@ -702,7 +710,7 @@ func (r *RollingV2Publisher) Publish(
 	// emitting an effectively empty manifest. Stamp hashes from the
 	// .torrent files on disk first so the published V2 manifest
 	// actually lists the node's files.
-	populateInventoryTorrentHashes(inv, r.snapDir)
+	pieceCounts := populateInventoryTorrentHashes(inv, r.snapDir)
 	populateInventoryContentRoots(inv, r.snapDir, r.contentRoots)
 
 	manifest := GenerateV2(inv)
@@ -926,17 +934,29 @@ func (r *RollingV2Publisher) Publish(
 		}
 	}
 
+	domainSteps, mergeDepth, minStep := ComputeENRFields(manifest)
+	entry := enr.Manifest{
+		AuthoritativeBlocks: authoritativeBlocks,
+		KnownBlocks:         authoritativeBlocks,
+		InfoHash:            spec.InfoHash,
+		DomainSteps:         domainSteps,
+		MergeDepth:          mergeDepth,
+		MinStep:             minStep,
+		AttestationHash:     attestationHash,
+	}
+	// The residency locator survives a manifest republish: holdings did not
+	// change because a generation was cut, and dropping the locator would
+	// read as "this node holds nothing".
+	entry.ResidencyHash = r.residencyHashLocked()
 	if enrUpdater != nil {
-		domainSteps, mergeDepth, minStep := ComputeENRFields(manifest)
-		enrUpdater(enr.Manifest{
-			AuthoritativeBlocks: authoritativeBlocks,
-			KnownBlocks:         authoritativeBlocks,
-			InfoHash:            spec.InfoHash,
-			DomainSteps:         domainSteps,
-			MergeDepth:          mergeDepth,
-			MinStep:             minStep,
-			AttestationHash:     attestationHash,
-		})
+		enrUpdater(entry)
+	}
+	r.residency = &residencyInput{
+		manifest: manifest,
+		pieces:   pieceCounts,
+		enrFP:    enrFP,
+		entry:    entry,
+		updater:  enrUpdater,
 	}
 
 	canonical := manifestFileNames(manifest)
@@ -1228,9 +1248,10 @@ func (r *RollingV2Publisher) History() []string {
 //
 // SetTorrentHash is a no-op for names with no matching entry, so scanning
 // every .torrent file (including chain.v2.*.toml.torrent) is safe.
-func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) {
+func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) map[string]uint64 {
+	pieces := map[string]uint64{}
 	if inv == nil || snapDir == "" {
-		return
+		return pieces
 	}
 	stamp := func(d string) {
 		entries, err := os.ReadDir(d)
@@ -1248,6 +1269,11 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 			base := strings.TrimSuffix(e.Name(), ".torrent")
 			hash := [20]byte(mi.HashInfoBytes())
 			snapshotinv.SetTorrentHash(inv, base, hash)
+			if info, infoErr := mi.UnmarshalInfo(); infoErr == nil {
+				if n := info.NumPieces(); n > 0 {
+					pieces[base] = uint64(n)
+				}
+			}
 		}
 	}
 	stamp(snapDir)
@@ -1257,6 +1283,7 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 	// caplin/ is not in chainTomlScanSubdirs, which is V1's state-only
 	// scan list; scan it explicitly so caplin hashes land.
 	stamp(filepath.Join(snapDir, "caplin"))
+	return pieces
 }
 
 // populateInventoryContentRoots stamps the content root of every local file

@@ -36,6 +36,12 @@ type Manifest struct {
 	// says is checked against the bytes themselves, which is what keeps the
 	// guarantee from resting on any one transport.
 	AttestationHash [20]byte
+
+	// ResidencyHash names the torrent carrying this node's residency
+	// document: which pieces it holds and will serve. It is separate from the
+	// manifest because the two change on different cadences - the manifest
+	// per generation, residency as pieces arrive or a lease is renewed.
+	ResidencyHash [20]byte
 }
 
 func (v Manifest) ENRKey() string { return "manifest" }
@@ -49,6 +55,7 @@ func (v Manifest) EncodeRLP(w io.Writer) error {
 		MergeDepth:          v.MergeDepth,
 		MinStep:             v.MinStep,
 		AttestationHash:     v.AttestationHash,
+		ResidencyHash:       v.ResidencyHash,
 	})
 }
 
@@ -67,6 +74,7 @@ func (v *Manifest) DecodeRLP(s *rlp.Stream) error {
 	v.MergeDepth = dec.MergeDepth
 	v.MinStep = dec.MinStep
 	v.AttestationHash = dec.AttestationHash
+	v.ResidencyHash = dec.ResidencyHash
 	return nil
 }
 
@@ -78,4 +86,5 @@ type manifestRLP struct {
 	MergeDepth          uint64   `rlp:"optional"`
 	MinStep             uint64   `rlp:"optional"`
 	AttestationHash     [20]byte `rlp:"optional"`
+	ResidencyHash       [20]byte `rlp:"optional"`
 }
