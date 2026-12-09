@@ -255,6 +255,37 @@ func TestFirstReceiptSnapshotIncludesEarlierCommittedBatch(t *testing.T) {
 	requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, earlier)
 }
 
+func TestFirstReceiptSnapshotRejectsBackfillBeforePublication(t *testing.T) {
+	const domain = kv.ReceiptDomain
+	db, agg := testDbAndAggregatorv3(t, 10)
+	agg.d[domain].Enabled = false
+	requireBuildStep(t, db, agg, 0)
+	agg.EnableDomain(domain)
+
+	receipt := snapshotTestEntry{key: 1, txNum: 12}
+	before := agg.BeginFilesRo()
+	defer before.Close()
+	require.NoError(t, writeSnapshotTestValues(t.Context(), db, before.d[domain], receipt))
+
+	var backfillErr error
+	agg.SetMaintenanceObserver(func(ctx context.Context, event MaintenanceEvent) {
+		if event.Point != MaintenanceFilesBuilt {
+			return
+		}
+		files := agg.BeginFilesRo()
+		defer files.Close()
+		require.Zero(t, files.TxNumsInFiles(domain), "the first receipt file must still be unpublished")
+		backfillErr = writeSnapshotTestValues(ctx, db, files.d[domain], snapshotTestEntry{key: 2, txNum: 3})
+	})
+	requireBuildStep(t, db, agg, 1)
+	require.ErrorContains(t, backfillErr, "snapshot already covers txNums below 20")
+
+	published := agg.BeginFilesRo()
+	defer published.Close()
+	require.EqualValues(t, 20, published.TxNumsInFiles(domain))
+	requireSnapshotTestValues(t, db, agg, domain, receipt)
+}
+
 func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 	const stepSize = uint64(10)
 	for _, tc := range []struct {
