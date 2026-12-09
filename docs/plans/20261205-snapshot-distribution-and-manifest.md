@@ -337,6 +337,25 @@ Branch 2 is what makes branch 1 safe to relax. Without it, "build only when the
 download is late" silently publishes a second artefact under a canonical name,
 which is what a 10-minute wait bound would do if it ever gave up.
 
+**Where the check has to sit, for a merge.** A merge does not choose its output
+name from a request: the ladder does, by climbing 1, 2, 4 ... steps until a rung
+matches. So a merge cannot apply the first branch as stated - it does not know
+its target is canonical until it has decided the rung. Observed on a deep
+unwind: the unwind cut canonical's `accounts.256-384` down to `256-380` at its
+target, forward re-execution re-collated `380-381` through `383-384`, and the
+ladder then merged those back into `256-384` -
+`site=merge file=v2.0-accounts.256-384.kv from=100000000 to=150000000` - a name
+the canonical set already holds, assembled from a cut file plus re-collated
+steps. Its bytes cannot match canonical's, which was built from the unbroken
+originals, and the difference is not a bug in the merge: the inputs differ.
+Every domain reaches that rung eventually, which is why one divergence grows
+into several over successive unwinds.
+
+So the rule for a merge is the **planner's**: a rung whose output name the
+canonical set provides is not a rung to merge - that range is fetched. Checking
+after the fact (branch 2) still catches it, but only after paying for a
+128-step merge of a 386 MB file.
+
 **Measured, 2026-12-09.** On hoodi range 004110-004120 the primary is
 byte-identical between publisher and consumer, so it was fetched, while the two
 transactions accessors differ. Rebuilding from that primary under the datadir
