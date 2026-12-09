@@ -1,5 +1,14 @@
 # Two axes: belief and residency
 
+**Status.** The two axes and the conformance check below are the revision, and
+they stand. Everything under "Residency failure" is a **follow-up, not a
+design**: it records the shape of the problem and what other platforms do, so
+whoever picks it up does not start from nothing. It is scheduled with the DA
+work, because residency proofs and erasure coding are the same piece of work,
+and the consequence - economic, exclusionary, or none - is a decision for then.
+What must be settled when it is picked up: whether a verdict exists at all
+(Sia needs none), whether judgement stays local, and what a report costs.
+
 A revision of the advertisement model. The current one has a single list and
 two readings of it, which is why three things we now want to say cannot be
 said. This states the two axes, checks the implementation against them, and
