@@ -389,6 +389,16 @@ func rejectNilRequest[T solid.EncodableHashableSSZ](name string, isNil func(T) b
 	}
 }
 
+type executionRequestsJSON struct {
+	Deposits                        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
+	Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
+	Consolidations                  *solid.ListSSZ[*solid.ConsolidationRequest]  `json:"consolidations"`
+	BuilderDeposits                 *solid.ListSSZ[*solid.BuilderDepositRequest] `json:"builder_deposits,omitempty"`
+	BuilderExits                    *solid.ListSSZ[*solid.BuilderExitRequest]    `json:"builder_exits,omitempty"`
+	ValidatorPQRegistrationRequests *ValidatorPQRegistrationRequests             `json:"validator_pq_registrations,omitempty"`
+	BuilderPQRegistrationRequests   *BuilderPQRegistrationRequests               `json:"builder_pq_registrations,omitempty"`
+}
+
 func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	e.ensureLists()
 	newDeposits := solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
@@ -403,15 +413,7 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 		newBuilderDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderDepositRequest](progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest), solid.SizeBuilderDepositRequest)
 		newBuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
 	}
-	c := struct {
-		Deposits                        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
-		Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
-		Consolidations                  *solid.ListSSZ[*solid.ConsolidationRequest]  `json:"consolidations"`
-		BuilderDeposits                 *solid.ListSSZ[*solid.BuilderDepositRequest] `json:"builder_deposits"`
-		BuilderExits                    *solid.ListSSZ[*solid.BuilderExitRequest]    `json:"builder_exits"`
-		ValidatorPQRegistrationRequests *ValidatorPQRegistrationRequests             `json:"validator_pq_registrations"`
-		BuilderPQRegistrationRequests   *BuilderPQRegistrationRequests               `json:"builder_pq_registrations"`
-	}{
+	c := executionRequestsJSON{
 		Deposits:                        newDeposits,
 		Withdrawals:                     newWithdrawals,
 		Consolidations:                  newConsolidations,
@@ -502,35 +504,20 @@ func coalesceExecutionRequestList[T solid.EncodableHashableSSZ](list, empty *sol
 
 func (e *ExecutionRequests) MarshalJSON() ([]byte, error) {
 	e.ensureLists()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return json.Marshal(struct {
-			Deposits       *solid.ListSSZ[*solid.DepositRequest]       `json:"deposits"`
-			Withdrawals    *solid.ListSSZ[*solid.WithdrawalRequest]    `json:"withdrawals"`
-			Consolidations *solid.ListSSZ[*solid.ConsolidationRequest] `json:"consolidations"`
-		}{
-			Deposits:       e.Deposits,
-			Withdrawals:    e.Withdrawals,
-			Consolidations: e.Consolidations,
-		})
+	fields := executionRequestsJSON{
+		Deposits:       e.Deposits,
+		Withdrawals:    e.Withdrawals,
+		Consolidations: e.Consolidations,
 	}
-	if e.effectiveVersion() != clparams.EIP8483Version {
-		return json.Marshal(struct {
-			Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
-			Withdrawals     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
-			Consolidations  *solid.ListSSZ[*solid.ConsolidationRequest]  `json:"consolidations"`
-			BuilderDeposits *solid.ListSSZ[*solid.BuilderDepositRequest] `json:"builder_deposits"`
-			BuilderExits    *solid.ListSSZ[*solid.BuilderExitRequest]    `json:"builder_exits"`
-		}{e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits})
+	if e.effectiveVersion() >= clparams.GloasVersion {
+		fields.BuilderDeposits = e.BuilderDeposits
+		fields.BuilderExits = e.BuilderExits
 	}
-	return json.Marshal(struct {
-		Deposits                        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
-		Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
-		Consolidations                  *solid.ListSSZ[*solid.ConsolidationRequest]  `json:"consolidations"`
-		BuilderDeposits                 *solid.ListSSZ[*solid.BuilderDepositRequest] `json:"builder_deposits"`
-		BuilderExits                    *solid.ListSSZ[*solid.BuilderExitRequest]    `json:"builder_exits"`
-		ValidatorPQRegistrationRequests *ValidatorPQRegistrationRequests             `json:"validator_pq_registrations"`
-		BuilderPQRegistrationRequests   *BuilderPQRegistrationRequests               `json:"builder_pq_registrations"`
-	}{e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests})
+	if e.effectiveVersion() == clparams.EIP8483Version {
+		fields.ValidatorPQRegistrationRequests = e.ValidatorPQRegistrationRequests
+		fields.BuilderPQRegistrationRequests = e.BuilderPQRegistrationRequests
+	}
+	return json.Marshal(fields)
 }
 
 func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hexutil.Bytes, version clparams.StateVersion) (*ExecutionRequests, error) {
