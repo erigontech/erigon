@@ -666,6 +666,27 @@ func TestMemStore_DataIsolation(t *testing.T) {
 	assert.Equal(t, []byte("original"), v2)
 }
 
+func TestMemStoreCursor_AppendToReturnedSliceKeepsStore(t *testing.T) {
+	s := newMemStore()
+	require.NoError(t, s.Put("test", []byte("key"), []byte("ab")))
+	c, err := s.Cursor("test")
+	require.NoError(t, err)
+	defer c.Close()
+
+	_, v1, err := c.First()
+	require.NoError(t, err)
+	x := append(v1, 'x')
+	_, v2, err := c.First()
+	require.NoError(t, err)
+	y := append(v2, 'y')
+
+	assert.Equal(t, []byte("abx"), x)
+	assert.Equal(t, []byte("aby"), y)
+	v, err := s.GetOne("test", []byte("key"))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("ab"), v)
+}
+
 // --- Concurrent access tests ---
 
 func TestMemStore_ConcurrentReadWrite(t *testing.T) {
