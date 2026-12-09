@@ -17,6 +17,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -677,7 +678,9 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 			panic(err) // workers do not return errs
 		}
 		if bbd.balFetcher != nil {
-			bbd.balFetcher.Penalize(ctx, slices.Concat(badBALPeers...))
+			bad := slices.Concat(badBALPeers...)
+			slices.SortFunc(bad, func(a, b PeerId) int { return bytes.Compare(a[:], b[:]) })
+			bbd.balFetcher.Penalize(ctx, slices.Compact(bad))
 		}
 		// mark peers as exhausted for those that had unsuccessful fetches
 		for _, assignment := range batchAssignments {
