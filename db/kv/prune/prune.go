@@ -188,7 +188,7 @@ func HashSeekingPrune(
 // key. A native loop cannot sleep between keys, so a throttled prune takes the
 // Go loop.
 type nativeDupsPruner interface {
-	PruneDups(lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error)
+	PruneDups(from, to []byte, maxKeys uint64) (mdbx.PruneDupsResult, error)
 	Current() ([]byte, []byte, error)
 }
 
@@ -196,12 +196,18 @@ type nativeDupsPruner interface {
 // between two cancellation checks.
 const nativePruneBatch = 4096
 
-// pruneDupsNative deletes the values in [txFrom, txTo), starting at the key the
-// cursor rests on. It returns the key to resume from when ctx stops it, and nil
-// when it finished.
+// pruneDupsNative deletes the values that start with a txNum in [txFrom, txTo),
+// starting at the key the cursor rests on. It returns the key to resume from
+// when ctx stops it, and nil when it finished.
+//
+// The native loop does not report which txNums it deleted, so MinTxNum and
+// MaxTxNum of stat take the bounds of the prune range.
 func pruneDupsNative(ctx context.Context, cursor nativeDupsPruner, txFrom, txTo uint64, stat *Stat, logProgress func()) ([]byte, error) {
+	var from, to [8]byte
+	binary.BigEndian.PutUint64(from[:], txFrom)
+	binary.BigEndian.PutUint64(to[:], txTo)
 	for ctx.Err() == nil {
-		r, err := cursor.PruneDups(txFrom, txTo, nativePruneBatch)
+		r, err := cursor.PruneDups(from[:], to[:], nativePruneBatch)
 		if err != nil {
 			return nil, err
 		}
@@ -209,8 +215,8 @@ func pruneDupsNative(ctx context.Context, cursor nativeDupsPruner, txFrom, txTo 
 		stat.PruneCountValues += r.DeletedVals
 		stat.DupsDeleted += r.DeletedDups
 		if r.DeletedVals > 0 {
-			stat.MinTxNum = min(stat.MinTxNum, r.MinNum)
-			stat.MaxTxNum = max(stat.MaxTxNum, r.MaxNum)
+			stat.MinTxNum = min(stat.MinTxNum, txFrom)
+			stat.MaxTxNum = max(stat.MaxTxNum, txTo-1)
 		}
 		if r.Done {
 			return nil, nil

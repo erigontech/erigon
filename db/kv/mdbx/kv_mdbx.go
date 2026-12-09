@@ -2005,8 +2005,8 @@ type MdbxDupSortCursor struct {
 }
 
 // PruneDups runs a whole prune loop in one cgo call. See mdbx.Cursor.PruneDups.
-func (c *MdbxDupSortCursor) PruneDups(lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
-	r, err := c.c.PruneDups(lo, hi, maxKeys)
+func (c *MdbxDupSortCursor) PruneDups(from, to []byte, maxKeys uint64) (mdbx.PruneDupsResult, error) {
+	r, err := c.c.PruneDups(from, to, maxKeys)
 	if err != nil {
 		return r, fmt.Errorf("in PruneDups, table=%s: %w", c.bucketName, err)
 	}

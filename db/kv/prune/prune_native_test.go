@@ -48,14 +48,14 @@ func newNativeSpy(c kv.RwCursorDupSort, afterCall func()) *nativeSpy {
 	return &nativeSpy{MdbxDupSortCursor: c.(*mdbx2.MdbxDupSortCursor), afterCall: afterCall}
 }
 
-func (c *nativeSpy) PruneDups(lo, hi, maxKeys uint64) (mdbx.PruneDupsResult, error) {
+func (c *nativeSpy) PruneDups(from, to []byte, maxKeys uint64) (mdbx.PruneDupsResult, error) {
 	defer func() {
 		c.calls++
 		if c.afterCall != nil {
 			c.afterCall()
 		}
 	}()
-	return c.MdbxDupSortCursor.PruneDups(lo, hi, maxKeys)
+	return c.MdbxDupSortCursor.PruneDups(from, to, maxKeys)
 }
 
 // openFilledTable returns a write tx on a new DB, where fill wrote the test
