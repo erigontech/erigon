@@ -208,6 +208,18 @@ func TestNormalizeCheckpointURL(t *testing.T) {
 	}
 }
 
+func TestHeaderStateVersion(t *testing.T) {
+	tests := map[string]clparams.StateVersion{
+		"fulu":    clparams.FuluVersion,
+		"GLOAS":   clparams.GloasVersion,
+		"pq":      clparams.PQVersion,
+		"unknown": clparams.ElectraVersion,
+	}
+	for header, want := range tests {
+		assert.Equal(t, want, headerStateVersion(header, clparams.ElectraVersion), header)
+	}
+}
+
 func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)

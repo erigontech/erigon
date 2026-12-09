@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 
@@ -52,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -150,6 +152,48 @@ func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestValidateBackfilledPQEnvelopeSignature(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	envelopeSlot := 2 * cfg.SlotsPerEpoch
+
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	require.NoError(t, err)
+	t.Cleanup(key.Close)
+	xmssPubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[16:], xmssPubkey[:])
+
+	anchorState := state.New(&cfg)
+	anchorState.SetVersion(clparams.PQVersion)
+	require.NoError(t, anchorState.SetSlot(envelopeSlot+cfg.SlotsPerEpoch))
+	anchorState.SetGenesisValidatorsRoot(common.HexToHash("0x01"))
+	proposer := solid.NewValidatorPQ()
+	proposer.SetPublicKey(pubkey)
+	require.NoError(t, anchorState.AddValidator(proposer, cfg.MaxEffectiveBalance))
+
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block.Block.Slot = envelopeSlot
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)
+	envelope.BuilderIndex = clparams.BuilderIndexSelfBuild
+	envelope.Payload.SlotNumber = envelopeSlot
+	domain, err := fork.ComputeDomainAtEpoch(&cfg, cfg.DomainBeaconBuilder, state.GetEpochAtSlot(&cfg, envelopeSlot), anchorState.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(envelope, domain)
+	require.NoError(t, err)
+	sig, err := key.Sign(signingRoot, uint32(pqcrypto.SlotLeafIndex(envelopeSlot, pqcrypto.LeafOffsetExecutionPayloadEnvelope)))
+	require.NoError(t, err)
+	signed := &cltypes.SignedExecutionPayloadEnvelope{Message: envelope, XMSSSignature: sig[:]}
+
+	require.NoError(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, signed))
+
+	signed.XMSSSignature = append([]byte(nil), sig[:]...)
+	signed.XMSSSignature[100] ^= 1
+	require.ErrorIs(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, signed), pqcrypto.ErrInvalidSignature)
 }
 
 func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {

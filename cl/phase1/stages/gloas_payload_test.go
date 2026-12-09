@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -35,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
@@ -1320,7 +1322,7 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 		signAnchorEnvelope(t, anchor, wrongKey, &invalidEnvelope, bid.Slot)
 
 		terminal, err := validateAndRecordAnchorEnvelope(stageCfg, anchor, root, bid, &invalidEnvelope)
-		require.ErrorContains(t, err, "invalid builder signature")
+		require.ErrorContains(t, err, "verify builder signature: invalid signature")
 		require.False(t, terminal)
 		require.False(t, store.IsEnvelopeRejected(root))
 		require.False(t, store.IsBlockInvalid(root))
@@ -1560,6 +1562,47 @@ func TestVerifyAnchorEnvelopeSignature(t *testing.T) {
 		st.SetBuilders(nil)
 		require.ErrorContains(t, verifyAnchorEnvelopeSignature(cfg, st, env, bid.Slot), "builders not found")
 	})
+}
+
+func TestVerifyAnchorEnvelopeSignaturePQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	slot := cfg.SlotsPerEpoch
+
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	require.NoError(t, err)
+	t.Cleanup(key.Close)
+	xmssPubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[16:], xmssPubkey[:])
+
+	st := state2.New(&cfg)
+	st.SetVersion(clparams.PQVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	st.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
+	require.NoError(t, st.SetSlot(slot))
+	proposer := solid.NewValidatorPQ()
+	proposer.SetPublicKey(pubkey)
+	require.NoError(t, st.AddValidator(proposer, cfg.MaxEffectiveBalance))
+
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)
+	envelope.BuilderIndex = clparams.BuilderIndexSelfBuild
+	envelope.Payload.SlotNumber = slot
+	domain, err := st.GetDomain(cfg.DomainBeaconBuilder, state2.GetEpochAtSlot(&cfg, slot))
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(envelope, domain)
+	require.NoError(t, err)
+	sig, err := key.Sign(signingRoot, uint32(pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetExecutionPayloadEnvelope)))
+	require.NoError(t, err)
+	signed := &cltypes.SignedExecutionPayloadEnvelope{Message: envelope, XMSSSignature: sig[:]}
+
+	require.NoError(t, verifyAnchorEnvelopeSignature(&cfg, st, signed, slot))
+
+	signed.XMSSSignature = append([]byte(nil), sig[:]...)
+	signed.XMSSSignature[100] ^= 1
+	require.ErrorIs(t, verifyAnchorEnvelopeSignature(&cfg, st, signed, slot), pqcrypto.ErrInvalidSignature)
 }
 
 func TestGloasPayloadHelpers(t *testing.T) {
