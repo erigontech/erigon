@@ -316,8 +316,8 @@ func TestCheckForVisibilityRequiresAccessors(t *testing.T) {
 	}
 }
 
-// TestCalcVisibleFilesLean checks the CalcVisible theorems of spec/visiblefiles/VisibleFiles.lean
-// on the real calcVisibleFiles, for random dirty files.
+// TestCalcVisibleFilesLean checks build_sub and build_desc of spec/visiblefiles/VisibleFiles.lean
+// on the real calcVisibleFiles for random dirty files, and that visible files are maximal and sorted.
 func TestCalcVisibleFilesLean(t *testing.T) {
 	t.Parallel()
 	rnd := rand.New(rand.NewPCG(1, 2))
@@ -364,14 +364,14 @@ func TestCalcVisibleFilesLean(t *testing.T) {
 			require.True(t, slices.Contains(passed, v.src), "build_sub: %d-%d in %v", v.startTxNum, v.endTxNum, ranges)
 			require.Equal(t, [2]uint64{v.src.startTxNum, v.src.endTxNum}, [2]uint64{v.startTxNum, v.endTxNum})
 			for _, d := range passed {
-				require.False(t, v.src.isProperSubsetOf(d), "visible_maximal: %d-%d in %v", v.startTxNum, v.endTxNum, ranges)
+				require.False(t, v.src.isProperSubsetOf(d), "maximal: %d-%d in %v", v.startTxNum, v.endTxNum, ranges)
 			}
 			if i == 0 {
 				continue
 			}
 			prev := visible[i-1]
 			require.True(t, prev.startTxNum < v.startTxNum && prev.endTxNum < v.endTxNum,
-				"visible_sorted: %d-%d, %d-%d in %v", prev.startTxNum, prev.endTxNum, v.startTxNum, v.endTxNum, ranges)
+				"sorted: %d-%d, %d-%d in %v", prev.startTxNum, prev.endTxNum, v.startTxNum, v.endTxNum, ranges)
 			if laminar {
 				require.LessOrEqual(t, prev.endTxNum, v.startTxNum, "build_desc: %v", ranges)
 			}

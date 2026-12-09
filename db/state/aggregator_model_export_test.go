@@ -59,9 +59,9 @@ func (a *Aggregator) visibleLists(v *aggregatorVisible, fn func(name string, fil
 	return nil
 }
 
-// CheckVisibleFilesForTest checks the published visible files with the CalcVisible theorems of
-// spec/visiblefiles: each list holds only dirty files that pass its filters, none of them inside
-// another such file, strictly sorted and not overlapping.
+// CheckVisibleFilesForTest checks the published visible files (CalcVisible in spec/visiblefiles):
+// each list holds only dirty files that pass its filters, none of them inside another such file,
+// strictly sorted and not overlapping.
 func CheckVisibleFilesForTest(a *Aggregator) error {
 	a.dirtyFilesLock.Lock() // writers change dirty files and publish under it
 	defer a.dirtyFilesLock.Unlock()

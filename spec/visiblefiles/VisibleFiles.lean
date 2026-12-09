@@ -6,9 +6,7 @@
 `filesItemLess` with no two equal ranges (the btree is keyed by it); each pops the newest
 visible files that are proper subsets of it, then is pushed.
 - Every visible file is a dirty file (`build_sub`).
-- Visible files are strictly sorted, and none is a proper subset of a dirty file
-  (`visible_sorted`, `visible_maximal`). These need only the input order.
-- Visible files never overlap (`build_desc`) only if each dirty file has start ≤ end
+- Visible files are sorted and never overlap (`build_desc`) if each dirty file has start ≤ end
   (scanDirtyFiles drops start > end) and any two dirty files are nested or disjoint
   (`Laminar`). Nothing in the Go checks `Laminar`: merges keep it only by aligning to
   power-of-two step spans and clipping to visible files (merge.go), and a partly
@@ -161,100 +159,6 @@ theorem build_sub : ∀ (xs acc : List F) (f : F), f ∈ build acc xs → f ∈ 
       · exact .inr (h ▸ List.mem_cons_self ..)
       · exact .inl (popSubs_mem h)
     · exact .inr (List.mem_cons_of_mem _ h)
-
-/-! ## Sorted and maximal: these need only the input order, not `Laminar` -/
-
-/-- `a` newer than `b` on the stack: starts and ends both grow -/
-def Inc (a b : F) : Prop := b.s < a.s ∧ b.e < a.e
-
-/-- a file older than `x` and not a proper subset of it starts and ends before `x` -/
-theorem not_sub_inc {v x : F} (hb : Before v x) (hn : v.sub x = false) : Inc x v := by
-  simp only [F.sub, Bool.and_eq_false_iff, decide_eq_false_iff_not,
-    Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hn
-  unfold Before at hb; unfold Inc
-  omega
-
-/-- no survivor of `popSubs x` is a proper subset of `x` -/
-theorem popSubs_not_sub {x : F} : ∀ {acc : List F}, acc.Pairwise Inc →
-    (∀ v ∈ acc, Before v x) → ∀ v ∈ popSubs x acc, v.sub x = false
-  | [], _, _, v, h => by simp [popSubs] at h
-  | w :: ws, hp, hb, v, hv => by
-    unfold popSubs at hv
-    split at hv
-    · exact popSubs_not_sub (List.pairwise_cons.mp hp).2
-        (fun u hu => hb u (List.mem_cons_of_mem _ hu)) v hv
-    · rename_i hw
-      have hw : w.sub x = false := by simpa using hw
-      rcases List.mem_cons.mp hv with h | h
-      · exact h ▸ hw
-      · have ⟨h1, h2⟩ := (List.pairwise_cons.mp hp).1 v h
-        have ⟨h3, h4⟩ := not_sub_inc (hb w (List.mem_cons_self ..)) hw
-        simp only [F.sub, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-        omega
-
-theorem popSubs_pairwise {x : F} : ∀ {acc : List F}, acc.Pairwise Inc → (popSubs x acc).Pairwise Inc
-  | [], _ => List.Pairwise.nil
-  | v :: vs, h => by
-    unfold popSubs
-    split
-    · exact popSubs_pairwise (List.pairwise_cons.mp h).2
-    · exact h
-
-/-- Visible files are maximal and strictly sorted. `done` are the dirty files already
-pushed: no visible file is a proper subset of any dirty file. -/
-theorem build_max : ∀ (xs acc done : List F),
-    xs.Pairwise Before →
-    (∀ v ∈ acc, ∀ x ∈ xs, Before v x) →
-    (∀ y ∈ done, ∀ x ∈ xs, Before y x) →
-    acc.Pairwise Inc →
-    (∀ v ∈ acc, ∀ y ∈ done, v.sub y = false) →
-    (build acc xs).Pairwise Inc ∧ ∀ v ∈ build acc xs, ∀ y ∈ done ++ xs, v.sub y = false
-  | [], acc, done, _, _, _, hi, hm => ⟨hi, by simpa [build] using hm⟩
-  | x :: xs, acc, done, hp, hacc, hdone, hi, hm => by
-    simp only [build]
-    have hp' := List.pairwise_cons.mp hp
-    have hbx : ∀ v ∈ acc, Before v x := fun v hv => hacc v hv x (List.mem_cons_self ..)
-    have hns := popSubs_not_sub hi hbx
-    have ⟨hi', hm'⟩ := build_max xs (x :: popSubs x acc) (x :: done) hp'.2
-      (fun v hv y hy => by
-        rcases List.mem_cons.mp hv with h | h
-        · exact h ▸ hp'.1 y hy
-        · exact hacc v (popSubs_mem h) y (List.mem_cons_of_mem _ hy))
-      (fun v hv y hy => by
-        rcases List.mem_cons.mp hv with h | h
-        · exact h ▸ hp'.1 y hy
-        · exact hdone v h y (List.mem_cons_of_mem _ hy))
-      (List.pairwise_cons.mpr ⟨fun v hv => not_sub_inc (hbx v (popSubs_mem hv)) (hns v hv),
-        popSubs_pairwise hi⟩)
-      (fun v hv y hy => by
-        rcases List.mem_cons.mp hv with h | h
-        · subst h
-          rcases List.mem_cons.mp hy with h | h
-          · subst h; simp [F.sub]
-          · have hb := hdone y h v (List.mem_cons_self ..)
-            simp only [F.sub, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-            unfold Before at hb; omega
-        · rcases List.mem_cons.mp hy with h' | h'
-          · exact h' ▸ hns v h
-          · exact hm v (popSubs_mem h) y h')
-    refine ⟨hi', fun v hv y hy => hm' v hv y ?_⟩
-    simp only [List.mem_append, List.mem_cons] at hy ⊢
-    rcases hy with h | h | h
-    · exact .inl (.inr h)
-    · exact .inl (.inl h)
-    · exact .inr h
-
-/-- No visible file is a proper subset of a dirty file. -/
-theorem visible_maximal {xs : List F} (hp : xs.Pairwise Before) :
-    ∀ v ∈ visible xs, ∀ x ∈ xs, v.sub x = false := by
-  intro v hv x hx
-  have := (build_max xs [] [] hp (by simp) (by simp) .nil (by simp)).2
-  exact this v (List.mem_reverse.mp hv) x (by simpa using hx)
-
-/-- Visible files are strictly sorted by start and by end, so by `filesItemLess` too. -/
-theorem visible_sorted {xs : List F} (hp : xs.Pairwise Before) :
-    (visible xs).Pairwise (fun a b => a.s < b.s ∧ a.e < b.e) :=
-  List.pairwise_reverse.mpr (build_max xs [] [] hp (by simp) (by simp) .nil (by simp)).1
 
 end CalcVisible
 
