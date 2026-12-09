@@ -45,6 +45,7 @@ type newPayloadModuleStub struct {
 	validationCalls int
 	recoveries      map[common.Hash]*exec.SendersRecovery
 	validation      execmodule.ValidationResult
+	parent          *types.Header
 }
 
 func (s *newPayloadModuleStub) AddSendersRecovery(blockHash common.Hash, r *exec.SendersRecovery) {
@@ -61,6 +62,13 @@ func (s *newPayloadModuleStub) InsertBlocks(_ context.Context, blocks []*types.B
 
 func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, error) {
 	return &types.Header{}, nil
+}
+
+func (s *newPayloadModuleStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if hash != nil && s.parent != nil && *hash == s.parent.Hash() {
+		return s.parent, nil
+	}
+	return nil, nil
 }
 
 func (s *newPayloadModuleStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -160,24 +168,31 @@ func TestDirectNewPayloadRegistersSendersRecovery(t *testing.T) {
 }
 
 func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
-	lvh := common.Hash{0x42}
+	posParent := &types.Header{}
+	powParent := &types.Header{}
+	powParent.Difficulty.SetUint64(1)
+	posHash := posParent.Hash()
 	for _, tc := range []struct {
 		name            string
 		version         clparams.StateVersion
 		status          execmodule.ExecutionStatus
-		lvh             common.Hash
-		wantLVH         common.Hash
+		ancestor        *types.Header
+		wantLVH         *common.Hash
 		invalidEnvelope bool
 	}{
-		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
 		{name: "Fulu bad block without lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock},
-		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh},
-		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent},
+		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
+		{name: "Gloas bad block with PoW ancestor", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: new(common.Hash)},
 		{name: "Gloas bad block without lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, invalidEnvelope: true},
-		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh, invalidEnvelope: true},
+		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent, invalidEnvelope: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			module := &newPayloadModuleStub{validation: execmodule.ValidationResult{ValidationStatus: tc.status, LatestValidHash: tc.lvh}}
+			module := &newPayloadModuleStub{parent: tc.ancestor, validation: execmodule.ValidationResult{ValidationStatus: tc.status}}
+			if tc.ancestor != nil {
+				module.validation.LatestValidHash = tc.ancestor.Hash()
+			}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 			require.NoError(t, err)
 
@@ -199,12 +214,12 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, tc.invalidEnvelope, errors.Is(err, ErrInvalidEnvelope))
 			var invalid *InvalidPayloadError
-			if tc.wantLVH == (common.Hash{}) {
+			if tc.wantLVH == nil {
 				require.NotErrorAs(t, err, &invalid)
 				return
 			}
 			require.ErrorAs(t, err, &invalid)
-			require.Equal(t, tc.wantLVH, invalid.LatestValidHash)
+			require.Equal(t, *tc.wantLVH, invalid.LatestValidHash)
 		})
 	}
 }
