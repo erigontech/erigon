@@ -3,7 +3,7 @@
 # changes CI, agent instructions or security files, and remove its workflow runs
 # that wait for approval. Reads the pull request only through the API.
 #
-# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, HEAD_REF, RUNNER_TEMP,
+# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP,
 # NOTIFICATION_TEAM (optional, e.g. "erigontech/<team>").
 # Test: bash .github/workflows/scripts/protected-paths.test.sh
 set -euo pipefail
@@ -60,15 +60,33 @@ fi
 # A separate assignment, so that a failed request stops the script.
 pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.locked)"')
 read -r state locked <<<"$pr_state"
+
+# A comment on the pull request starts review-event runs of the fork's workflows,
+# also after the cleanup below. A locked conversation accepts comments only from
+# users with write access.
+failed=0
+if [ "$locked" != true ]; then
+  if gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved; then
+    locked=true
+  else
+    echo "::error::could not lock pull request $PR"
+    failed=1
+  fi
+fi
+
 if [ "$state" = open ]; then
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
+  result=closed
+  [ "$locked" = true ] && result="closed and locked"
   {
     echo "This pull request changes files that only team members may change:"
     echo
     head -n 20 "$tmp/hits.txt" | cut -c 1-200 | tr '`' "'" \
       | while IFS= read -r f; do echo "- \`$f\`"; done
     echo
-    echo "Such changes require an issue first and can be done only by team members, so this pull request is closed and locked automatically."
+    echo "Such changes require an issue first and can be done only by team members, so this pull request is $result automatically."
+    echo
+    echo "Workflow runs of this pull request use its changed workflows and must not be approved."
     if [ -n "${NOTIFICATION_TEAM:-}" ]; then
       echo
       echo "cc @${NOTIFICATION_TEAM#@}"
@@ -79,43 +97,33 @@ if [ "$state" = open ]; then
     || echo "::warning::could not comment on pull request $PR"
 fi
 
-# A new comment on the pull request starts review-event runs of the fork's
-# workflows, also after the cleanup below. A locked conversation accepts comments
-# only from users with write access, so it is locked before the runs are listed.
-failed=0
-if [ "$locked" != true ]; then
-  gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved \
-    || { echo "::error::could not lock pull request $PR"; failed=1; }
-fi
+# GitHub creates runs asynchronously, so runs of earlier events, such as this one
+# or a comment just before the lock, can appear a little later.
+sleep 30
 
 # Remove runs that wait for approval, so nobody approves them later, and cancel
 # runs that already started. A plain cancel lets jobs with `if: always()` run on,
 # and the fork controls its workflows, so runs are force-cancelled. All pages are
 # read first: deleting runs shifts the later pages.
-# Runs of a fork pull request are not linked to it, so they are matched by commit
-# and by event: pull_request runs by head repository id (a fork can be renamed);
-# review-event runs, which also use the fork's workflows, have this repository as
-# head repository, so by the fork's branch name. Review-event runs of another open
-# pull request with the same branch name look the same, so they are left alone:
-# for a pull request of this repository at any commit, as it may have moved on
-# while its run here still runs; for another fork only at this commit, so that a
-# common branch name such as main does not block the cleanup. pull_request_target
-# runs, this job included, use the base branch's workflows and are left alone.
-gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate >"$tmp/pulls.json"
-same_branch_prs=$(jq -n --arg repo "$REPO" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" \
-  '[inputs[] | select(.head.ref == $ref and .number != $pr
-    and (.head.repo.full_name == $repo or .head.sha == $sha))] | length' "$tmp/pulls.json")
-review_runs=true
-if [ "$same_branch_prs" -ne 0 ]; then
-  review_runs=false
-  echo "::warning::another open pull request has the branch name $HEAD_REF, so review-event runs are left alone"
-fi
+# Runs of a fork pull request are not linked to it. pull_request runs are matched
+# by head repository id (a fork can be renamed). Review-event runs have this
+# repository as head repository whichever pull request they belong to, so they are
+# matched by commit only: any of them runs the changes of this commit. Team runs
+# never wait for approval, but when a pull request of this repository has been at
+# this commit, the running review-event runs may be its runs, so they are left
+# alone. pull_request_target runs, this job included, use the base branch's
+# workflows and are left alone.
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
-jq -r --arg repo_id "$HEAD_REPO_ID" --arg ref "$HEAD_REF" --argjson review_runs "$review_runs" '.workflow_runs[]
+team_commit=$(jq -s --arg repo "$REPO" \
+  'any(.[].workflow_runs[]; .event == "pull_request" and .head_repository.full_name == $repo)' "$tmp/runs.json")
+if [ "$team_commit" = true ]; then
+  echo "::warning::a pull request of $REPO has been at this commit, so running review-event runs are left alone"
+fi
+jq -r --arg repo_id "$HEAD_REPO_ID" --argjson team_commit "$team_commit" '.workflow_runs[]
   | select((.event == "pull_request" and (.head_repository.id | tostring) == $repo_id)
-      or ($review_runs and (.event == "pull_request_review" or .event == "pull_request_review_comment")
-        and .head_branch == $ref))
+      or ((.event == "pull_request_review" or .event == "pull_request_review_comment")
+        and (($team_commit | not) or .status == "action_required" or .conclusion == "action_required")))
   | "\(.id) \(.status) \(.conclusion)"' "$tmp/runs.json" >"$tmp/runs.txt"
 while read -r id status conclusion <&3; do
   if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then

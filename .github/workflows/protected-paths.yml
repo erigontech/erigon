@@ -40,7 +40,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
           NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
         run: bash .github/workflows/scripts/protected-paths.sh
