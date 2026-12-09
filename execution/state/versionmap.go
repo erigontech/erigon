@@ -2071,7 +2071,7 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {
 		return false
 	}
-	if nonce, _, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 {
+	if nonce, rr, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 && rr.DepIdx() >= destructTxIndex {
 		return false
 	}
 	return true

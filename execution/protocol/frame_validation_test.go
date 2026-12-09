@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
@@ -55,6 +56,32 @@ func TestFrameValidationStopsAfterPayment(t *testing.T) {
 	require.Zero(t, nonce, "validation must not commit approval")
 }
 
+func TestFrameValidationRejectsVerifyAfterPayment(t *testing.T) {
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth},
+			{Mode: types.FrameVerify},
+		},
+	}
+	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
+}
+
+func TestFrameValidationSharedExecutionBudget(t *testing.T) {
+	payer := common.Address{2}
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: maxFrameValidationExecutionGas - 2_000}},
+			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 1_000}},
+		},
+	}
+	require.NoError(t, ValidateFrameTransactionPrefix(tx))
+	tx.Frames[2].Limits.Execution++
+	require.ErrorContains(t, ValidateFrameTransactionPrefix(tx), "exceeds gas limit")
+}
+
 func TestFrameValidationKeyedNonceDependency(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
@@ -72,10 +99,30 @@ func TestFrameValidationKeyedNonceDependency(t *testing.T) {
 	require.True(t, sequence.IsZero(), "validation must not consume the key")
 }
 
+func TestRecentRootPrefixBlockExecutionAndPoolAdmission(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	verifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+	state := evm.TransactionState()
+	readSlot := program.New().Op(vm.SLOTNUM, vm.POP).Push0().Op(vm.SLOAD, vm.POP).Bytes()
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, state.SetCode(accounts.InternAddress(verifier), readSlot, tracing.CodeChangeUnspecified))
+	require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	oneRootReference := make([]byte, 72)
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Target: &verifier, Data: oneRootReference, Limits: mdgas.MdGas{Execution: 20_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
+}
+
 func TestFrameValidationPolicy(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string][]byte{
 		"timestamp":       program.New().Op(vm.TIMESTAMP, vm.POP).Bytes(),
+		"slot number":     program.New().Op(vm.SLOTNUM, vm.POP).Bytes(),
 		"gas observation": program.New().Op(vm.GAS, vm.POP).Bytes(),
 		"empty helper":    program.New().DelegateCall(uint256.NewInt(1_000), common.HexToAddress("0x2000"), 0, 0, 0, 0).Op(vm.POP).Bytes(),
 	} {
@@ -331,6 +378,20 @@ func TestFrameValidationZeroDeadline(t *testing.T) {
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "expired")
+}
+
+func TestFrameValidationExpiryBeforeDeployment(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE, 0)
+	deadline := evm.Context.Time + 1
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
+	expiry := types.Frame{
+		Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier,
+		Data: binary.BigEndian.AppendUint64(nil, deadline), Limits: mdgas.MdGas{Execution: 5_000},
+	}
+	tx.Frames = append([]types.Frame{expiry}, tx.Frames...)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, deadline, result.Deadline)
 }
 
 func TestFrameValidationExpiryHelper(t *testing.T) {

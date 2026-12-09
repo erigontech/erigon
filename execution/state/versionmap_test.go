@@ -2777,3 +2777,25 @@ func TestVersionMapEntryFreeListReuse(t *testing.T) {
 	}
 	require.Empty(t, vm.entryFreeList, "the new block drained the free-list")
 }
+
+// A nonce written before the deletion belongs to the removed account and does not keep it alive.
+func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0x27, 0x54, 0x9})
+	for _, tc := range []struct {
+		name   string
+		write  func(vm *VersionMap)
+		absent bool
+	}{
+		{"nonce before deletion", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 0}, 1, true) }, true},
+		{"nonce written by the deleting tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 1}, 1, true) }, false},
+		{"balance retained by the deleting tx", func(vm *VersionMap) { vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(5), true) }, false},
+		{"recreated in a later tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 2}, 1, true) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := NewVersionMap(nil)
+			tc.write(vm)
+			vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+			require.Equal(t, tc.absent, vm.netAbsentDestruct(addr, 3))
+		})
+	}
+}

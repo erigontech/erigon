@@ -39,8 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -65,8 +63,6 @@ type HistoricalTraceWorker struct {
 	execArgs *ExecArgs
 
 	taskGasPool *protocol.GasPool
-
-	vmCfg *vm.Config
 }
 
 type TraceConsumer interface {
@@ -102,9 +98,8 @@ func NewHistoricalTraceWorker(
 		stateReader: state.NewHistoryReaderV3(nil, 0),
 
 		taskGasPool: new(protocol.GasPool),
-		vmCfg:       &vm.Config{},
 	}
-	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, *ie.vmCfg)
+	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, vm.Config{})
 	return ie
 }
 
@@ -143,7 +138,6 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result.Err = nil
 	rw.stateReader.SetTxNum(txTask.TxNum)
 	rw.stateWriter = state.NewNoopWriter()
-	rw.vmCfg.Tracer = nil
 
 	runState := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 	defer state.ReleasePooled(runState)
@@ -154,12 +148,6 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 
 	rules := txTask.Rules()
 	header := txTask.Header
-
-	var hooks *tracing.Hooks
-	if tracer := txTask.Tracer; tracer != nil {
-		hooks = tracer.Tracer().Hooks
-		ts.SetHooks(hooks)
-	}
 
 	var err error
 
@@ -185,10 +173,10 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", txTask.TxNum, txTask.BlockNum)
 		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg, getHash)
+			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, vm.Config{}, getHash)
 			return ret, err
 		}
-		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, hooks)
+		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, nil)
 		if result.Err == nil {
 			result.Err = ts.StateReadError()
 		}
@@ -205,21 +193,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
 		}
 	default:
-		tracer := calltracer.NewCallTracer(nil)
 		result.Err = func() error {
 			rw.taskGasPool.Reset(txTask.Tx().GetGasLimit(), txTask.Tx().GetBlobGas())
-			rw.vmCfg.Tracer = tracer.Tracer().Hooks
-			txn := txTask.Tx()
 
 			msg, err := txTask.TxMessage()
 			if err != nil {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, *rw.vmCfg, rules)
-			if hooks != nil && hooks.OnTxStart != nil {
-				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
-			}
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, vm.Config{}, rules)
+			rw.evm.RecordTraceAddresses()
 
 			// MA applytx
 			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
@@ -231,13 +214,11 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				ts.EndTransaction()
 
 				result.Logs = ts.GetRawLogs(txTask.TxIndex)
-				result.TraceFroms = tracer.Froms()
-				result.TraceTos = tracer.Tos()
+				result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 			}
 			return nil
 		}()
 	}
-	rw.vmCfg.Tracer = nil
 	return &result
 }
 

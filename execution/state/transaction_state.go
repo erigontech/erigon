@@ -1804,6 +1804,7 @@ func (ts *TransactionState) selfdestruct(addr accounts.Address, preserveBalance 
 var zeroBalance uint256.Int
 
 // ContractCreatedInTx reports whether the current transaction created a contract at addr.
+// Creating an account through a transfer or authorization does not set this marker.
 // The marker survives SELFDESTRUCT and is cleared if the creation is rolled back.
 func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ts.ownCreateContract(addr)

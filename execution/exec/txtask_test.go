@@ -453,6 +453,20 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 	}
 }
 
+func TestResetBlockStartHashReader(t *testing.T) {
+	cfg := chain.TestChainBerlinConfig
+	oldHash := common.HexToHash("0x1")
+	want := common.HexToHash("0x2")
+	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}, TxIndex: -1}
+	require.NoError(t, task.Reset(evm, ts))
+	got, err := evm.Context.GetHash(1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 type historicalHashEngine struct {
 	rules.Engine
 	contract    accounts.Address
