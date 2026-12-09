@@ -325,7 +325,7 @@ func (s *cellStore[T]) reset() {
 	}
 	// Harvest the live cells into the free-list for reuse and nil the backing slots so the dead
 	// cells no longer pin memory. Safe: the write side was recycled before this (freeIfDone
-	// recycles the write-sets, clearing every VersionedWrite.cell, before RecycleVersionMap).
+	// recycles the write-sets, clearing every VersionedWrite.cell, at the block seam).
 	n := int(cur.n.Load())
 	for i := range n {
 		*cur.cells[i] = WriteCell[T]{}
