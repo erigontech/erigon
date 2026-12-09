@@ -201,6 +201,9 @@ func TestFencedFinalizeSignsNothing(t *testing.T) {
 			cfg := w.config(t)
 			chain := &gated{MemoryChain: cfg.L1.(*recording.MemoryChain), entered: make(chan struct{}), release: make(chan struct{}), err: c.err}
 			cfg.L1 = chain
+			records := make(chan *log.Record, 256)
+			cfg.Logger = log.New()
+			cfg.Logger.SetHandler(log.ChannelHandler(records))
 			svc, err := New(t.Context(), cfg)
 			require.NoError(t, err)
 			a := streamOf(t, svc, "")
@@ -221,6 +224,9 @@ func TestFencedFinalizeSignsNothing(t *testing.T) {
 			require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
 			require.Empty(t, r.SessionId)
 			require.Equal(t, signed, svc.metrics.signed.GetValueUint64())
+			if c.err != nil {
+				require.ErrorIs(t, rejectionCause(t, records), c.err, "the log keeps the failure ABORTED replaces")
+			}
 			f := w.finalize(ready.SessionId, 52, w.terminal().Time)
 			f.Epoch = 2
 			r, done := b.handle(t.Context(), f)
@@ -228,6 +234,19 @@ func TestFencedFinalizeSignsNothing(t *testing.T) {
 			require.Equal(t, w.minedProof, r.GetProof().GetProof())
 		})
 	}
+}
+
+// rejectionCause is the cause logged with the last rejection in records.
+func rejectionCause(t *testing.T, records chan *log.Record) error {
+	t.Helper()
+	var cause error
+	for len(records) > 0 {
+		r := <-records
+		if i := slices.Index(r.Ctx, any("cause")); i >= 0 {
+			cause, _ = r.Ctx[i+1].(error)
+		}
+	}
+	return cause
 }
 
 // TestComposerResumes: Erigon's composer proves its next window on the

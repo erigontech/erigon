@@ -591,9 +591,11 @@ func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *prov
 	}
 	r := &provepb.Rejected{}
 	out := &provepb.ServerFrame{RequestId: f.GetRequestId(), Kind: &provepb.ServerFrame_Rejected{Rejected: r}}
+	gate := rf.gate
+	var cause error
 	if bound && a.sess != nil {
 		if fenced := a.refer(out); fenced != nil && f.GetKind() != nil {
-			err, rf = fenced, refusalOf(fenced)
+			cause, err, rf = err, fenced, refusalOf(fenced)
 		}
 	}
 	r.Code, r.Message = int32(rf.code), truncate(err.Error())
@@ -609,7 +611,11 @@ func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *prov
 			logf = a.svc.logger.Warn
 		}
 	}
-	logf("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", a.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
+	ctx := []any{"event", "eez.proof_signer.request_rejected", "client", a.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", gate, "code", rf.code, "err", err}
+	if cause != nil {
+		ctx = append(ctx, "cause", cause)
+	}
+	logf("[eez] request rejected", ctx...)
 	return out
 }
 
