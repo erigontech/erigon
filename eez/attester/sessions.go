@@ -201,10 +201,7 @@ func (s *Service) excess(n uint64) (uint64, error) {
 	if bound+n > s.limits.SessionsSize {
 		return 0, expect(codes.ResourceExhausted, "%d bytes of sessions bound to streams", s.limits.SessionsSize)
 	}
-	if total+n <= s.limits.SessionsSize {
-		return 0, nil
-	}
-	return total + n - s.limits.SessionsSize, nil
+	return total + n - min(total+n, s.limits.SessionsSize), nil
 }
 
 // reclaim evicts retained sessions holding blocks, the one retained longest
