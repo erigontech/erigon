@@ -722,7 +722,7 @@ func snapshotTorrentKey(infoBytes []byte) (string, error) {
 	if len(files) != 1 {
 		return "", fmt.Errorf("expected exactly one file, got %d", len(files))
 	}
-	return strings.Join(append([]string{info.BestName()}, files[0].BestPath()...), "/"), nil
+	return strings.Join(files[0].PathComponents(&info), "/"), nil
 }
 
 type hashChange struct{ name, released, local string }

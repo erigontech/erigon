@@ -393,9 +393,16 @@ func verifyTorrentComplete(
 	})
 }
 
+// snapshotFileName is the slash-separated path of a snapshot torrent's only file, relative to the
+// snapshots dir.
+func snapshotFileName(info *metainfo.Info) string {
+	files := info.UpvertedFiles()
+	return strings.Join(files[0].PathComponents(info), "/")
+}
+
 func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, completeBytes *atomic.Uint64) error {
 	info := t.Info()
-	name := t.Files()[0].Path()
+	name := snapshotFileName(info)
 	fPath := filepath.Join(root, filepath.FromSlash(name))
 	f, err := os.Open(fPath)
 	if err != nil {

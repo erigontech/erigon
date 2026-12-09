@@ -41,3 +41,14 @@ func TestSnapshotTorrentKey(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotTorrentKeyRejectsMultiFile(t *testing.T) {
+	info := metainfo.Info{Name: "d", PieceLength: 1 << 14, Files: []metainfo.FileInfo{
+		{Path: []string{"a"}, Length: 1},
+		{Path: []string{"b"}, Length: 1},
+	}}
+	infoBytes, err := bencode.Marshal(&info)
+	require.NoError(t, err)
+	_, err = snapshotTorrentKey(infoBytes)
+	require.ErrorContains(t, err, "expected exactly one file, got 2")
+}
