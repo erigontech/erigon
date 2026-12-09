@@ -143,6 +143,8 @@ func TestEpochDataDeserializeAcceptsFuluLookahead(t *testing.T) {
 
 	got := &EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}
 	require.NoError(t, got.Deserialize(&buf))
+	require.Equal(t, want.ProposerLookahead.Bytes(), got.ProposerLookahead.Bytes())
+	want.ProposerLookahead, got.ProposerLookahead = nil, nil
 	require.Equal(t, want, got)
 }
 

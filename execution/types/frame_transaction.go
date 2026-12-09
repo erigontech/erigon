@@ -291,7 +291,7 @@ func (sig *FrameSignature) validate(sender common.Address, hash common.Hash) err
 // Validate checks structure, gas limits and cryptographic signatures without state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
-	if err := tx.validateNonceKeys(); err != nil {
+	if err := tx.ValidateNonceKeys(); err != nil {
 		return err
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
@@ -585,13 +585,10 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
-		return err
-	}
-	return tx.validateNonceKeys()
+	return s.Decode((*frameTransactionRLP)(tx))
 }
 
-func (tx *FrameTransaction) validateNonceKeys() error {
+func (tx *FrameTransaction) ValidateNonceKeys() error {
 	if len(tx.NonceKeys) > FrameMaxNonceKeys {
 		return errors.New("invalid nonce key count")
 	}
