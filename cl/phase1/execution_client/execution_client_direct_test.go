@@ -334,7 +334,9 @@ func gloasPayloadWithBlobTx(t *testing.T, blobHashes ...common.Hash) *cltypes.Et
 	payload := gloas(&clparams.MainnetBeaconConfig, []byte{0xc0})
 	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
 	payload.BlobGasUsed = misc.GetBlobGasUsed(len(blobHashes))
-	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), nil)
+	bal, err := DecodeAndValidateBlockAccessList(payload)
+	require.NoError(t, err)
+	payload.BlockHash, err = payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), bal)
 	require.NoError(t, err)
 	return payload
 }

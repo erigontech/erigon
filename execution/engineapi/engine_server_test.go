@@ -495,6 +495,28 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 		require.Equal(t, &header.ParentHash, status.LatestValidHash)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
 		require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+
+		wrongLastHash := slices.Clone(blobHashes)
+		wrongLastHash[len(wrongLastHash)-1][1] ^= 1
+		for _, tc := range []struct {
+			name   string
+			hashes []common.Hash
+		}{
+			{"missing last hash", blobHashes[:len(blobHashes)-1]},
+			{"wrong last hash", wrongLastHash},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newBlobValidationTestServer(t, cfg, stub)
+				status, err := srv.NewPayloadV3(t.Context(), payload, tc.hashes, header.ParentBeaconBlockRoot)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Nil(t, status.LatestValidHash)
+				require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+				entry, bad := srv.blockDownloader.BadHeader(block.Hash())
+				require.True(t, bad)
+				require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
+			})
+		}
 	})
 	t.Run("stored parent awaiting validation", func(t *testing.T) {
 		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(header.ParentHash, parent)}
@@ -512,43 +534,20 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 		require.Equal(t, &header.ParentHash, fcu.PayloadStatus.LatestValidHash)
 	})
 
-	wrongLastHash := slices.Clone(blobHashes)
-	wrongLastHash[len(wrongLastHash)-1][1] ^= 1
-	for _, tc := range []struct {
-		name                string
-		expectedHashes      []common.Hash
-		badParent           bool
-		wantError           error
-		wantLatestValidHash *common.Hash
-	}{
-		{name: "matching hashes", expectedHashes: blobHashes, wantError: misc.ErrMaxBlobGasUsed, wantLatestValidHash: &header.ParentHash},
-		{name: "matching hashes with unknown valid ancestor", expectedHashes: blobHashes, badParent: true, wantError: misc.ErrMaxBlobGasUsed},
-		{name: "missing last hash", expectedHashes: blobHashes[:len(blobHashes)-1], wantError: misc.ErrMismatchBlobHashes},
-		{name: "wrong last hash", expectedHashes: wrongLastHash, wantError: misc.ErrMismatchBlobHashes},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stub := &stubExecutionModule{
-				getHeaderFunc: getHeaderReturning(header.ParentHash, parent),
-				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-					return !tc.badParent && hash == header.ParentHash, nil
-				},
-			}
-			srv := newBlobValidationTestServer(t, cfg, stub)
-			srv.test = true
-			if tc.badParent {
-				srv.blockDownloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
-			}
+	stub := &stubExecutionModule{}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+	downloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
+	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+	srv.test = true
 
-			status, err := srv.NewPayloadV3(t.Context(), payload, tc.expectedHashes, header.ParentBeaconBlockRoot)
-			require.NoError(t, err)
-			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
-			require.EqualError(t, status.ValidationError.Error(), tc.wantError.Error())
-			entry, bad := srv.blockDownloader.BadHeader(block.Hash())
-			require.True(t, bad)
-			require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
-		})
-	}
+	status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Nil(t, status.LatestValidHash)
+	require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
+	entry, bad := srv.blockDownloader.BadHeader(block.Hash())
+	require.True(t, bad)
+	require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
 }
 
 func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
