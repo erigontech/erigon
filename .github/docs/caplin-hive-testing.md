@@ -46,7 +46,7 @@ Location: `/erigon/mark/hive/`
 ### Dockerfile.local (full)
 
 ```dockerfile
-FROM golang:1.26.0-trixie as builder
+FROM golang:1.27-trixie as builder
 ARG local_path=erigon
 COPY $local_path erigon
 RUN apt-get update && apt-get install -y bash build-essential ca-certificates git \
