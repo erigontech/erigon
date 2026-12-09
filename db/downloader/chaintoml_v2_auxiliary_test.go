@@ -88,19 +88,21 @@ func TestAuxiliaryEntryRoundTrips(t *testing.T) {
 	require.Equal(t, "r", out.Auxiliary[0].Provenance.Inputs[0].Root)
 }
 
-// A reader that predates the section must skip it rather than fail, which is
-// why auxiliary data is a section and not a flag on an existing entry.
-func TestAuxiliarySectionIsIgnoredByAnOlderReader(t *testing.T) {
+// Records that the manifest decoder is lenient: it accepts a section the
+// reader's struct does not declare. This is current behaviour, not a property
+// to rely on - every manifest is ours, so a field or section we do not know is
+// a fault to report rather than one to skip, and strict decoding is under
+// consideration.
+func TestManifestDecodingIsCurrentlyLenient(t *testing.T) {
 	t.Parallel()
 
 	data := []byte("version = 2\n\n[[auxiliary]]\nname = \"x\"\nhash = \"y\"\n\n[[blocks]]\nname = \"b\"\nhash = \"h\"\n")
 
-	// An older reader is one whose struct has no Auxiliary field at all.
-	var older struct {
+	var reader struct {
 		Version int              `toml:"version"`
 		Blocks  []BlockFileEntry `toml:"blocks"`
 	}
-	require.NoError(t, toml.Unmarshal(data, &older))
-	require.Equal(t, 2, older.Version)
-	require.Len(t, older.Blocks, 1)
+	require.NoError(t, toml.Unmarshal(data, &reader))
+	require.Equal(t, 2, reader.Version)
+	require.Len(t, reader.Blocks, 1)
 }

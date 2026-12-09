@@ -44,9 +44,10 @@ and saying so changes what the design is allowed to do.
 
 - **Nothing has shipped.** Release 1 is 3.11/3.12; the snapshot-flow work is
   flag-gated and unreleased.
-- **We are the only producer and the only consumer.** `chain.toml.v2` is
+- **Every manifest is ours, and a foreign one is an error.** `chain.toml.v2` is
   written by our publishers and read by our nodes, rebuilt from the same commit
-  together - which is the normal way the soak runs.
+  together. This is an invariant, not a passing fact: a manifest from a producer
+  we do not control is a fault to report, not an input to accommodate.
 - **The precedent here is a hard cutover.** `.sig` was replaced by the Content
   UCAN in one commit with "no migration window", on the grounds that it had no
   production users. The same grounds apply.
@@ -60,11 +61,27 @@ real constraint is operational - a publisher and a consumer must be rebuilt
 together, because a mixed pair is the only way to produce a version skew at
 all.
 
-This does not change the **auxiliary section** decision, which stands on a
-different footing: mistaking derived data for chain data is a correctness
-hazard whatever the versions, and a section is skipped by a reader that does
-not know it while an unknown field leaves the entry looking canonical. That
-argument is about safety, not about old consumers.
+The **auxiliary section** decision survives, but on weaker grounds than I first
+gave it. With no reader that predates the section, "an unknown section is
+skipped while an unknown field looks canonical" protects nobody - every reader
+is ours and current. What is left is clarity: derived data is not chain data,
+and a separate section says so where a flag on a chain-data entry would not.
+A flag would have been equally safe. It is a readability choice, and worth
+saying so rather than keeping a safety argument that no longer holds.
+
+### A consequence: tolerant parsing now works against us
+
+`toml.Unmarshal` accepts unknown sections and fields silently - measured, not
+assumed. Under the invariant above that is a liability rather than a feature:
+the two things it hides are exactly the two the invariant calls errors - a
+manifest from a producer we do not control, and a skewed pair where one side
+writes fields the other does not know.
+
+`go-toml/v2` can decode strictly, so surfacing this is cheap. Deciding to is a
+behaviour change on the consumer path and is left as a decision, not made here:
+**strict decoding would turn a silently half-read manifest into a reported
+fault.** The existing leniency test is kept as a record of current behaviour,
+not as an endorsement of it.
 
 ## 3. Capabilities: the split already exists
 
