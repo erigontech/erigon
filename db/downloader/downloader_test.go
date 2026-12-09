@@ -1347,6 +1347,52 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
 }
 
+func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
+	setHybridTorrents(t, false)
+	configured := downloadercfg.PieceSize
+	downloadercfg.PieceSize = 16 << 20
+	t.Cleanup(func() { downloadercfg.PieceSize = configured })
+	for _, tc := range []struct {
+		name            string
+		publishedPieces int64
+		wantPieceLength int64
+	}{
+		{"published with 2 MiB pieces", 2 << 20, 2 << 20},
+		{"published with the configured pieces", 16 << 20, 16 << 20},
+		{"local data differs from the published file", 0, 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			d, _, name, path := newLocalSnapshotTest(t)
+			markInitialDownloadComplete(t, d)
+			preverified := snaptype.Hex2InfoHash("aa")
+			if tc.publishedPieces != 0 {
+				downloadercfg.PieceSize = tc.publishedPieces
+				published, err := newMetaInfoFromFile(path, name, false)
+				downloadercfg.PieceSize = 16 << 20
+				require.NoError(err)
+				preverified = published.HashInfoBytes()
+			}
+
+			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), preverified, name))
+
+			mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
+			require.NoError(err)
+			info, err := mi.UnmarshalInfo()
+			require.NoError(err)
+			require.EqualValues(tc.wantPieceLength, info.PieceLength)
+			d.lock.RLock()
+			tor, registered := d.torrentsByName[name]
+			d.lock.RUnlock()
+			require.True(registered)
+			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
+			if tc.publishedPieces != 0 {
+				require.Equal(preverified, mi.HashInfoBytes())
+			}
+		})
+	}
+}
+
 // metainfoFilePathForName appends .torrent unconditionally, AtomicTorrentFS.Delete only when it is
 // missing. A snapshot whose own name ends in .torrent made the two resolve to different files, so
 // the repair read the metainfo and deleted the data.
