@@ -85,8 +85,10 @@ if [ "$state" = open ]; then
       | while IFS= read -r f; do echo "- \`$f\`"; done
     echo
     echo "Such changes require an issue first and can be done only by team members, so this pull request is $result automatically."
-    echo
-    echo "Workflow runs of this pull request use its changed workflows and must not be approved."
+    if [ "$file_count" -ge "$COMPARE_FILE_LIMIT" ] || grep -q '^\.github/' "$tmp/hits.txt"; then
+      echo
+      echo "Workflow runs of this pull request use its changed workflows and must not be approved."
+    fi
     if [ -n "${NOTIFICATION_TEAM:-}" ]; then
       echo
       echo "cc @${NOTIFICATION_TEAM#@}"
@@ -107,23 +109,17 @@ sleep 30
 # read first: deleting runs shifts the later pages.
 # Runs of a fork pull request are not linked to it. pull_request runs are matched
 # by head repository id (a fork can be renamed). Review-event runs have this
-# repository as head repository whichever pull request they belong to, so they are
-# matched by commit only: any of them runs the changes of this commit. Team runs
-# never wait for approval, but when a pull request of this repository has been at
-# this commit, the running review-event runs may be its runs, so they are left
-# alone. pull_request_target runs, this job included, use the base branch's
-# workflows and are left alone.
+# repository as head repository whichever pull request they belong to, so only
+# those at this commit that wait for approval are removed: team runs never wait.
+# Running ones may be a team pull request's, so they are left alone.
+# pull_request_target runs, this job included, use the base branch's workflows and
+# are left alone.
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
-team_commit=$(jq -s --arg repo "$REPO" \
-  'any(.[].workflow_runs[]; .event == "pull_request" and .head_repository.full_name == $repo)' "$tmp/runs.json")
-if [ "$team_commit" = true ]; then
-  echo "::warning::a pull request of $REPO has been at this commit, so running review-event runs are left alone"
-fi
-jq -r --arg repo_id "$HEAD_REPO_ID" --argjson team_commit "$team_commit" '.workflow_runs[]
+jq -r --arg repo_id "$HEAD_REPO_ID" '.workflow_runs[]
   | select((.event == "pull_request" and (.head_repository.id | tostring) == $repo_id)
       or ((.event == "pull_request_review" or .event == "pull_request_review_comment")
-        and (($team_commit | not) or .status == "action_required" or .conclusion == "action_required")))
+        and (.status == "action_required" or .conclusion == "action_required")))
   | "\(.id) \(.status) \(.conclusion)"' "$tmp/runs.json" >"$tmp/runs.txt"
 while read -r id status conclusion <&3; do
   if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then

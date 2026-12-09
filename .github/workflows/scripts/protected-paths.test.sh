@@ -17,23 +17,22 @@ trap 'rm -rf "$work"' EXIT
 # repository of its pull_request and pull_request_target runs; review-event runs
 # have the base repository (id 1) whichever pull request they belong to. 106 is at
 # another commit, 107 is this job's own run and 301 belongs to another fork.
-# FAKE_EXTRA_RUN adds one run to the second page.
 cat >"$work/runs-page1.json" <<'EOF'
 {"workflow_runs":[
- {"id":101,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":102,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":103,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
+ {"id":101,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":102,"head_sha":"head","event":"pull_request","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":103,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"success","head_repository":{"id":42,"full_name":"renamed/erigon"}}
 ]}
 EOF
 cat >"$work/runs-page2.json" <<'EOF'
 {"workflow_runs":[
- {"id":105,"head_sha":"head","event":"pull_request_review_comment","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":106,"head_sha":"old","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":107,"head_sha":"head","event":"pull_request_target","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":108,"head_sha":"head","event":"pull_request_review","head_branch":"other","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":109,"head_sha":"head","event":"pull_request_review","head_branch":"feature","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
- {"id":104,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
- {"id":301,"head_sha":"head","event":"pull_request","head_branch":"feature","status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
+ {"id":105,"head_sha":"head","event":"pull_request_review_comment","status":"completed","conclusion":"action_required","head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":106,"head_sha":"old","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":107,"head_sha":"head","event":"pull_request_target","status":"in_progress","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":108,"head_sha":"head","event":"pull_request_review","status":"action_required","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":109,"head_sha":"head","event":"pull_request_review","status":"in_progress","conclusion":null,"head_repository":{"id":1,"full_name":"erigontech/erigon"}},
+ {"id":104,"head_sha":"head","event":"pull_request","status":"queued","conclusion":null,"head_repository":{"id":42,"full_name":"renamed/erigon"}},
+ {"id":301,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"action_required","head_repository":{"id":7,"full_name":"other/erigon"}}
 ]}
 EOF
 
@@ -60,10 +59,7 @@ case "$*" in
     pages="$WORK/runs-page1.json"
     [[ " $* " == *" --paginate "* ]] && pages="$pages $WORK/runs-page2.json"
     for page in $pages; do
-      extra=null
-      [ "$page" = "$WORK/runs-page2.json" ] && extra=${FAKE_EXTRA_RUN:-null}
-      jq -c --arg sha "$sha" --arg event "$event" --argjson extra "$extra" '.workflow_runs += ([$extra] - [null])
-        | .workflow_runs |= map(select(
+      jq -c --arg sha "$sha" --arg event "$event" '.workflow_runs |= map(select(
         ($sha == "" or .head_sha == $sha) and ($event == "" or .event == $event)))' "$page"
     done ;;
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
@@ -119,7 +115,7 @@ expect_not() {
   if grep -qE -- "$2" "$(logfile "$1")"; then not_ok "$1: log has $2"; else ok "$1: log lacks $2"; fi
 }
 
-closes="101:delete 102:force-cancel 105:delete 108:force-cancel 109:force-cancel 104:force-cancel"
+closes="101:delete 102:force-cancel 105:delete 108:delete 104:force-cancel"
 
 run_case "author with write access" 0 0 "" '.github/workflows/x.yml\n' FAKE_PERM=write
 expect_not "author with write access" '/lock'
@@ -150,11 +146,14 @@ for path in \
   sub/GEMINI.md sub/.cursorrules sub/.mcp.json sub/CODEOWNERS SECURITY.md .gitmodules; do
   run_case "protected: $path" 0 1 "$closes" "$path\n"
 done
+expect_not "protected: sub/.github/x.yml" 'must not be approved'
+expect_not "protected: SECURITY.md" 'must not be approved'
 run_case "rename out of a protected path" 0 1 "$closes" 'tools/x.yml\t.github/workflows/x.yml\n'
 run_case "symlink named like a protected directory" 0 1 "$closes" '.vscode\neditor/settings.json\n'
 run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak\nfoo/CODEOWNERS.txt\ndocs/SECURITY.md\nsub/.gitmodules\n.githubx/y\n.vscode-old/a\n'
 run_case "path that sanitizing would empty" 0 1 "$closes" "$(printf '%0200d' 0 | tr 0 '`')/AGENTS.md\n"
 run_case "300 files, the compare limit" 0 1 "$closes" "$(for i in $(seq 1 300); do printf 'cl/f%d.go\\n' "$i"; done)"
+expect "300 files, the compare limit" 'must not be approved'
 
 run_case "compare API failure" 1 0 "" '' FAKE_COMPARE_FAIL=1
 run_case "state API failure" 1 0 "" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
@@ -173,9 +172,6 @@ expect_not "already closed: only cleanup" 'pr comment'
 expect "already closed: only cleanup" '/issues/7/lock'
 run_case "already closed and locked" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed FAKE_LOCKED=true
 expect_not "already closed and locked" '/lock'
-run_case "commit of a same-repository pull request" 0 1 "101:delete 102:force-cancel 105:delete 104:force-cancel" \
-  '.github/workflows/probe.yml\n' \
-  FAKE_EXTRA_RUN='{"id":201,"head_sha":"head","event":"pull_request","head_branch":"team","status":"completed","conclusion":"success","head_repository":{"id":1,"full_name":"erigontech/erigon"}}'
 run_case "no notification team" 0 1 "$closes" '.github/workflows/probe.yml\n' NOTIFICATION_TEAM=
 expect_not "no notification team" '^cc '
 
