@@ -74,16 +74,22 @@ FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start executio
 #     transaction keys      2026-12-08 segment of 204 distinct txns
 #   Empty Code              a miss reported as a value, which is how the
 #                           visibility collapse surfaced as a consensus error
+#   diverge …(.kv|.seg)     a primary that differs from canonical is missing or
+#                           altered content, not packaging. Accessors stay a
+#                           watch below, because some published ones are
+#                           unreproducible by any current build.
 #
 # Kept out of FORBIDDEN_PATTERNS deliberately: that list also feeds the
 # soft-wedge heuristic, which exists to tolerate benign spam during a healthy
 # recovery. These are not spam, and one occurrence is a failure.
-SPEC_FATAL_PATTERNS="visibleEnd=0|^panic:|fatal error:|salt retries all collided|duplicate transaction keys|Empty Code"
+SPEC_FATAL_PATTERNS="visibleEnd=0|^panic:|fatal error:|salt retries all collided|duplicate transaction keys|Empty Code|diverge from canonical.*\.kv: own=|diverge from canonical.*\.seg: own="
 
-# SPEC_WATCH_PATTERNS — counted and reported, never fatal. The divergence
-# self-check asks for exactly this ("halt and investigate"), but its frequency
-# after the published-range guard is unmeasured, so it is surfaced rather than
-# enforced until a run shows what it does.
+# SPEC_WATCH_PATTERNS — counted and reported, never fatal. What a run showed:
+# the divergence self-check reports two kinds of thing under one message. An
+# accessor whose published copy no build can reproduce repeats forever and
+# means nothing, so it is watched. A primary carries content, so it is fatal
+# above. A leg once passed while a regeneration had dropped two accounts,
+# because both kinds were only watched.
 SPEC_WATCH_PATTERNS="diverge from canonical"
 
 # recovery_timeout_for_depth scales the scenario-3 recovery window with
