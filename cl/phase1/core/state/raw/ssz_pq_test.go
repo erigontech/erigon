@@ -51,8 +51,8 @@ func newTestPQState(t *testing.T) *BeaconState {
 	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.PQVersion)-32)...)
 	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.PQVersion)))
 	s.builders.Append(builder)
-	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}, ExpirySlot: 300})
-	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{3}, ExpirySlot: 400})
+	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}, ExpiryEpoch: 300})
+	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{3}, ExpiryEpoch: 400})
 	s.aggregationCommitteeWindow.Set(5, &solid.AggregationCommittees{Committees: [][]uint64{{1, 2}, {}}})
 	return s
 }
@@ -116,7 +116,7 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
 	require.Equal(t, 3, decoded.validators.Length())
 	require.Equal(t, common.Hash{0: 3}, decoded.validators.Get(2).VrfRoot())
-	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpirySlot)
+	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
 	require.Equal(t, [][]uint64{{1, 2}, {}}, decoded.aggregationCommitteeWindow.Get(5).Committees)
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
@@ -149,14 +149,14 @@ func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {
 	require.NoError(t, err)
 
 	validatorPreregistrations := s.GetValidatorPreregistrations()
-	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Hash{9}, ExpirySlot: 301})
+	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Hash{9}, ExpiryEpoch: 301})
 	s.SetValidatorPreregistrations(validatorPreregistrations)
 	builderPreregistrations := s.GetBuilderPreregistrations()
-	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{8}, ExpirySlot: 401})
+	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{8}, ExpiryEpoch: 401})
 	s.SetBuilderPreregistrations(builderPreregistrations)
 
 	requireStateRootMatchesEncoding(t, s)
 	requireStateRootMatchesEncoding(t, cpy)
-	require.Equal(t, uint64(300), cpy.GetValidatorPreregistrations().Get(0).ExpirySlot)
+	require.Equal(t, uint64(300), cpy.GetValidatorPreregistrations().Get(0).ExpiryEpoch)
 	require.Equal(t, 1, cpy.GetBuilderPreregistrations().Len())
 }

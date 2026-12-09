@@ -1708,7 +1708,7 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 	}
 	if s.Version() >= clparams.PQVersion {
 		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey)
-		if preregistration := state.GetActiveValidatorPreregistration(s, pubkey); preregistration != nil {
+		if preregistration := state.GetValidatorPreregistration(s, pubkey); preregistration != nil {
 			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
 				common.Hash(depositRequest.Signature[:32]) != preregistration.VrfRoot {
 				return nil

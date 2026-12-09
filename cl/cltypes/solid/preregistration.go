@@ -89,21 +89,21 @@ type ValidatorPreregistration struct {
 	PubKey                common.Hash `json:"pubkey"`
 	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
 	VrfRoot               common.Hash `json:"vrf_root"`
-	ExpirySlot            uint64      `json:"expiry_slot,string"`
+	ExpiryEpoch           uint64      `json:"expiry_epoch,string"`
 }
 
 func (p *ValidatorPreregistration) EncodingSizeSSZ() int { return 3*length.Hash + 8 }
 
 func (p *ValidatorPreregistration) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpirySlot)
+	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpiryEpoch)
 }
 
 func (p *ValidatorPreregistration) DecodeSSZ(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZ(buf, version, p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpirySlot)
+	return ssz2.UnmarshalSSZ(buf, version, p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpiryEpoch)
 }
 
 func (p *ValidatorPreregistration) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpirySlot)
+	return merkle_tree.HashTreeRoot(p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpiryEpoch)
 }
 
 func (p *ValidatorPreregistration) Clone() clonable.Clonable {
@@ -115,21 +115,21 @@ func (p *ValidatorPreregistration) Static() bool { return true }
 type BuilderPreregistration struct {
 	PubKey                common.Hash `json:"pubkey"`
 	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
-	ExpirySlot            uint64      `json:"expiry_slot,string"`
+	ExpiryEpoch           uint64      `json:"expiry_epoch,string"`
 }
 
 func (p *BuilderPreregistration) EncodingSizeSSZ() int { return 2*length.Hash + 8 }
 
 func (p *BuilderPreregistration) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpirySlot)
+	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpiryEpoch)
 }
 
 func (p *BuilderPreregistration) DecodeSSZ(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZ(buf, version, p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpirySlot)
+	return ssz2.UnmarshalSSZ(buf, version, p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpiryEpoch)
 }
 
 func (p *BuilderPreregistration) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpirySlot)
+	return merkle_tree.HashTreeRoot(p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpiryEpoch)
 }
 
 func (p *BuilderPreregistration) Clone() clonable.Clonable {

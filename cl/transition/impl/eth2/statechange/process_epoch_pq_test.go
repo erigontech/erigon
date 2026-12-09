@@ -17,7 +17,6 @@
 package statechange_test
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"slices"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 )
 
 const pqBalance = 32_000_000_000
@@ -122,15 +122,18 @@ func TestProcessAggregationCommitteeWindowPQ(t *testing.T) {
 
 func TestRemoveExpiredPreregistrationsPQ(t *testing.T) {
 	s := pqEpochTestState(t, 0)
+	slotsPerEpoch := s.BeaconConfig().SlotsPerEpoch
+	require.NoError(t, s.SetSlot(30*slotsPerEpoch))
 	_, err := s.HashSSZ()
 	require.NoError(t, err)
-	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{Slot: 10})
+	// Expiry follows the epoch of the latest payload, not the state epoch.
+	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{Slot: 10*slotsPerEpoch + 5})
 
 	validators := s.GetValidatorPreregistrations()
 	builders := s.GetBuilderPreregistrations()
 	for _, expiry := range []uint64{20, 10, 11, 5} {
-		validators.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{byte(expiry)}, ExpirySlot: expiry})
-		builders.Append(&solid.BuilderPreregistration{PubKey: common.Hash{byte(expiry)}, ExpirySlot: expiry})
+		validators.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{byte(expiry)}, ExpiryEpoch: expiry})
+		builders.Append(&solid.BuilderPreregistration{PubKey: common.Hash{byte(expiry)}, ExpiryEpoch: expiry})
 	}
 	s.SetValidatorPreregistrations(validators)
 	s.SetBuilderPreregistrations(builders)
@@ -139,10 +142,10 @@ func TestRemoveExpiredPreregistrationsPQ(t *testing.T) {
 
 	var validatorExpiries, builderExpiries []uint64
 	for i := range s.GetValidatorPreregistrations().Len() {
-		validatorExpiries = append(validatorExpiries, s.GetValidatorPreregistrations().Get(i).ExpirySlot)
+		validatorExpiries = append(validatorExpiries, s.GetValidatorPreregistrations().Get(i).ExpiryEpoch)
 	}
 	for i := range s.GetBuilderPreregistrations().Len() {
-		builderExpiries = append(builderExpiries, s.GetBuilderPreregistrations().Get(i).ExpirySlot)
+		builderExpiries = append(builderExpiries, s.GetBuilderPreregistrations().Get(i).ExpiryEpoch)
 	}
 	require.Equal(t, []uint64{20, 11}, validatorExpiries)
 	require.Equal(t, []uint64{20, 11}, builderExpiries)
@@ -186,7 +189,7 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 
 	legacy := s.ValidatorSet().Get(65)
 	require.Equal(t, state.ComputeDepositPubkey(legacyKey), common.Hash(legacy.XMSSPublicKey()))
-	require.Equal(t, common.Hash(sha256.Sum256(append(legacyKey[:], 0x01))), legacy.VrfRoot())
+	require.Equal(t, common.Hash(crypto.Keccak256(legacyKey[:], []byte{0x01})), legacy.VrfRoot())
 	require.Equal(t, epoch, legacy.ExitEpoch())
 	require.Equal(t, epoch+cfg.MinValidatorWithdrawabilityDelay, legacy.WithdrawableEpoch())
 

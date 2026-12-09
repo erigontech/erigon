@@ -24,68 +24,38 @@ import (
 )
 
 func processValidatorPreregistrationRequest(s abstract.BeaconState, request *solid.ValidatorPreregistrationRequest) {
-	pubkey := request.PubKey
-	if state.GetActiveValidatorPreregistration(s, pubkey) != nil {
-		return
-	}
-	if _, ok := s.ValidatorIndexByPubkey(state.PadXMSSPubkey(pubkey)); ok {
-		return
-	}
-	if state.IsPendingValidatorPQ(s.GetPendingDeposits(), pubkey) {
-		return
-	}
 	preregistrations := s.GetValidatorPreregistrations()
-	if !hasPreregistrationCapacity(s, preregistrations.Len(), func(i int) uint64 { return preregistrations.Get(i).ExpirySlot }) {
+	if preregistrations.Len() >= clparams.PreregistrationsLimit || state.GetValidatorPreregistration(s, request.PubKey) != nil {
 		return
 	}
-	preregistration := &solid.ValidatorPreregistration{
-		PubKey:                pubkey,
+	if _, ok := s.ValidatorIndexByPubkey(state.PadXMSSPubkey(request.PubKey)); ok {
+		return
+	}
+	if state.IsPendingValidatorPQ(s.GetPendingDeposits(), request.PubKey) {
+		return
+	}
+	preregistrations.Append(&solid.ValidatorPreregistration{
+		PubKey:                request.PubKey,
 		WithdrawalCredentials: request.WithdrawalCredentials,
 		VrfRoot:               request.VrfRoot,
-		ExpirySlot:            s.Slot() + clparams.PreregistrationExpirySlots,
-	}
-	if index, ok := state.GetValidatorPreregistrationIndex(s, pubkey); ok {
-		preregistrations.Set(index, preregistration)
-	} else {
-		preregistrations.Append(preregistration)
-	}
+		ExpiryEpoch:           state.Epoch(s) + s.BeaconConfig().PreregistrationExpiryEpochs,
+	})
 	s.SetValidatorPreregistrations(preregistrations)
 }
 
 func processBuilderPreregistrationRequest(s abstract.BeaconState, request *solid.BuilderPreregistrationRequest) {
-	pubkey := request.PubKey
-	if state.GetActiveBuilderPreregistration(s, pubkey) != nil {
-		return
-	}
-	if state.IsBuilderPubkey(s, state.PadXMSSPubkey(pubkey)) {
-		return
-	}
 	preregistrations := s.GetBuilderPreregistrations()
-	if !hasPreregistrationCapacity(s, preregistrations.Len(), func(i int) uint64 { return preregistrations.Get(i).ExpirySlot }) {
+	if preregistrations.Len() >= clparams.PreregistrationsLimit ||
+		state.GetBuilderPreregistration(s, request.PubKey) != nil ||
+		state.IsBuilderPubkey(s, state.PadXMSSPubkey(request.PubKey)) {
 		return
 	}
-	preregistration := &solid.BuilderPreregistration{
-		PubKey:                pubkey,
+	preregistrations.Append(&solid.BuilderPreregistration{
+		PubKey:                request.PubKey,
 		WithdrawalCredentials: request.WithdrawalCredentials,
-		ExpirySlot:            s.Slot() + clparams.PreregistrationExpirySlots,
-	}
-	if index, ok := state.GetBuilderPreregistrationIndex(s, pubkey); ok {
-		preregistrations.Set(index, preregistration)
-	} else {
-		preregistrations.Append(preregistration)
-	}
+		ExpiryEpoch:           state.Epoch(s) + s.BeaconConfig().PreregistrationExpiryEpochs,
+	})
 	s.SetBuilderPreregistrations(preregistrations)
-}
-
-// hasPreregistrationCapacity counts only active records, so the timing of the expiry sweep does not affect admission.
-func hasPreregistrationCapacity(s abstract.BeaconState, length int, expirySlot func(int) uint64) bool {
-	active := 0
-	for i := range length {
-		if state.IsActivePreregistration(s, expirySlot(i)) {
-			active++
-		}
-	}
-	return active < clparams.PreregistrationsLimit
 }
 
 func processVoluntaryExitRequest(s abstract.BeaconState, request *solid.VoluntaryExitRequest) error {

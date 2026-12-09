@@ -17,11 +17,10 @@
 package state
 
 import (
-	"crypto/sha256"
-
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 )
 
 const (
@@ -34,20 +33,19 @@ func IsLegacyPubkey(pubkey common.Bytes48) bool {
 	return [16]byte(pubkey[:16]) != [16]byte{}
 }
 
-// ComputeDepositPubkey returns the XMSS key that a deposit for pubkey is for. Legacy keys are derived with
-// SHA-256, the hash the PQ network uses, not keccak256.
+// ComputeDepositPubkey returns the XMSS key that a deposit for pubkey is for.
 func ComputeDepositPubkey(pubkey common.Bytes48) common.Hash {
 	if IsLegacyPubkey(pubkey) {
-		return sha256.Sum256(append(pubkey[:], legacyXMSSPubkeyDomain))
+		return common.Hash(crypto.Keccak256(pubkey[:], []byte{legacyXMSSPubkeyDomain}))
 	}
 	return common.Hash(pubkey[16:])
 }
 
 // ComputeDepositVrfRoot returns the VRF root of the validator that a deposit creates. PQ deposits carry the
-// root in the first 32 bytes of the signature field. Legacy keys use SHA-256, as in ComputeDepositPubkey.
+// root in the first 32 bytes of the signature field.
 func ComputeDepositVrfRoot(deposit *solid.PendingDeposit) common.Hash {
 	if IsLegacyPubkey(deposit.PubKey) {
-		return sha256.Sum256(append(deposit.PubKey[:], legacyVRFRootDomain))
+		return common.Hash(crypto.Keccak256(deposit.PubKey[:], []byte{legacyVRFRootDomain}))
 	}
 	return common.Hash(deposit.Signature[:32])
 }
@@ -68,42 +66,12 @@ func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit],
 	return false
 }
 
-// IsActivePreregistration checks expiry against the slot of the parent payload, whose requests block
-// processing applies.
-func IsActivePreregistration(s abstract.BeaconState, expirySlot uint64) bool {
-	return s.GetLatestExecutionPayloadBid().Slot < expirySlot
+func GetValidatorPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.ValidatorPreregistration {
+	return findPreregistration(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey })
 }
 
-func GetValidatorPreregistrationIndex(s abstract.BeaconState, pubkey common.Hash) (int, bool) {
-	return preregistrationIndex(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey })
-}
-
-func GetBuilderPreregistrationIndex(s abstract.BeaconState, pubkey common.Hash) (int, bool) {
-	return preregistrationIndex(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey })
-}
-
-func GetActiveValidatorPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.ValidatorPreregistration {
-	index, ok := GetValidatorPreregistrationIndex(s, pubkey)
-	if !ok {
-		return nil
-	}
-	preregistration := s.GetValidatorPreregistrations().Get(index)
-	if !IsActivePreregistration(s, preregistration.ExpirySlot) {
-		return nil
-	}
-	return preregistration
-}
-
-func GetActiveBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.BuilderPreregistration {
-	index, ok := GetBuilderPreregistrationIndex(s, pubkey)
-	if !ok {
-		return nil
-	}
-	preregistration := s.GetBuilderPreregistrations().Get(index)
-	if !IsActivePreregistration(s, preregistration.ExpirySlot) {
-		return nil
-	}
-	return preregistration
+func GetBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.BuilderPreregistration {
+	return findPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey })
 }
 
 // RemoveValidatorPreregistration keeps the order of the other records, which the state root commits to.
@@ -115,29 +83,32 @@ func RemoveBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) {
 	s.SetBuilderPreregistrations(withoutPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey }))
 }
 
-// RemoveExpiredPreregistrations is garbage collection only: expiry is enforced through IsActivePreregistration.
+// RemoveExpiredPreregistrations checks expiry against the epoch of the latest payload, because its
+// requests are applied only in the next block.
 func RemoveExpiredPreregistrations(s abstract.BeaconState) {
+	latestPayloadEpoch := GetEpochAtSlot(s.BeaconConfig(), s.GetLatestExecutionPayloadBid().Slot)
 	validators := s.GetValidatorPreregistrations()
 	if active := withoutPreregistration(validators, func(p *solid.ValidatorPreregistration) bool {
-		return !IsActivePreregistration(s, p.ExpirySlot)
+		return latestPayloadEpoch >= p.ExpiryEpoch
 	}); active.Len() != validators.Len() {
 		s.SetValidatorPreregistrations(active)
 	}
 	builders := s.GetBuilderPreregistrations()
 	if active := withoutPreregistration(builders, func(p *solid.BuilderPreregistration) bool {
-		return !IsActivePreregistration(s, p.ExpirySlot)
+		return latestPayloadEpoch >= p.ExpiryEpoch
 	}); active.Len() != builders.Len() {
 		s.SetBuilderPreregistrations(active)
 	}
 }
 
-func preregistrationIndex[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) (int, bool) {
+func findPreregistration[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) T {
 	for i := range list.Len() {
-		if match(list.Get(i)) {
-			return i, true
+		if p := list.Get(i); match(p) {
+			return p
 		}
 	}
-	return 0, false
+	var zero T
+	return zero
 }
 
 func withoutPreregistration[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) *solid.ListSSZ[T] {

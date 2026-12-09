@@ -17,7 +17,7 @@
 package eth2_test
 
 import (
-	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,10 +28,12 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 )
 
 const (
-	pqRequestsSlot    = 300 * 32 // epoch 300, past SHARD_COMMITTEE_PERIOD for validators active from epoch 0
+	pqRequestsEpoch   = 300 // past SHARD_COMMITTEE_PERIOD for validators active from epoch 0
+	pqRequestsSlot    = pqRequestsEpoch * 32
 	pqParentBidSlot   = pqRequestsSlot - 1
 	pqMaxEffectiveBal = 32_000_000_000
 )
@@ -42,7 +44,7 @@ var (
 	pqAddress   = common.Address{0xee}
 	pqVrfRoot   = common.Hash{0x77}
 	legacyKey   = common.Bytes48{0x80, 0x01, 0x02}
-	legacyXMSS  = common.Hash(sha256.Sum256(append(legacyKey[:], 0x00)))
+	legacyXMSS  = common.Hash(crypto.Keccak256(legacyKey[:], []byte{0x00}))
 	farFutureEp = clparams.MainnetBeaconConfig.FarFutureEpoch
 )
 
@@ -120,20 +122,20 @@ func TestProcessDepositRequestPQPreregistrationBinding(t *testing.T) {
 		preregKey   common.Hash
 		preregWC    common.Hash
 		preregVrf   common.Hash
-		expirySlot  uint64
+		expiryEpoch uint64
 		wantDeposit bool
 		wantPrereg  bool
 	}{
-		{"matching binding is consumed", paddedKey(pqKeyA), pqKeyA, wc, pqVrfRoot, pqRequestsSlot, true, false},
-		{"other withdrawal credentials are ignored", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsSlot, false, true},
-		{"other vrf root is ignored", paddedKey(pqKeyA), pqKeyA, wc, common.Hash{0x78}, pqRequestsSlot, false, true},
-		{"expired binding does not apply", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqParentBidSlot, true, true},
-		{"legacy key binds its derived key", legacyKey, legacyXMSS, wc, pqVrfRoot, pqRequestsSlot, true, false},
-		{"other key is not bound", paddedKey(pqKeyB), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsSlot, true, true},
+		{"matching binding is consumed", paddedKey(pqKeyA), pqKeyA, wc, pqVrfRoot, pqRequestsEpoch, true, false},
+		{"other withdrawal credentials are ignored", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, false, true},
+		{"other vrf root is ignored", paddedKey(pqKeyA), pqKeyA, wc, common.Hash{0x78}, pqRequestsEpoch, false, true},
+		{"expired binding applies until the sweep removes it", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch - 1, false, true},
+		{"legacy key binds its derived key", legacyKey, legacyXMSS, wc, pqVrfRoot, pqRequestsEpoch, true, false},
+		{"other key is not bound", paddedKey(pqKeyB), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newPQRequestsState(t)
-			addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: tc.preregKey, WithdrawalCredentials: tc.preregWC, VrfRoot: tc.preregVrf, ExpirySlot: tc.expirySlot})
+			addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: tc.preregKey, WithdrawalCredentials: tc.preregWC, VrfRoot: tc.preregVrf, ExpiryEpoch: tc.expiryEpoch})
 
 			applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
 				r.Deposits.Append(&solid.DepositRequest{PubKey: tc.pubkey, WithdrawalCredentials: wc, Amount: pqMaxEffectiveBal, Signature: signature})
@@ -234,7 +236,7 @@ func TestProcessBuilderDepositRequestPQ(t *testing.T) {
 	})
 	t.Run("preregistration binds withdrawal credentials", func(t *testing.T) {
 		s := newPQRequestsState(t)
-		addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyA, WithdrawalCredentials: builderWC, ExpirySlot: pqRequestsSlot})
+		addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyA, WithdrawalCredentials: builderWC, ExpiryEpoch: pqRequestsEpoch})
 		otherWC := builderWC
 		otherWC[31] ^= 1
 		applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
@@ -254,33 +256,38 @@ func TestProcessBuilderDepositRequestPQ(t *testing.T) {
 func TestProcessValidatorPreregistrationRequestPQ(t *testing.T) {
 	wc := executionCredentials(0x01)
 	request := &solid.ValidatorPreregistrationRequest{PubKey: pqKeyA, WithdrawalCredentials: wc, VrfRoot: pqVrfRoot}
-	want := &solid.ValidatorPreregistration{PubKey: pqKeyA, WithdrawalCredentials: wc, VrfRoot: pqVrfRoot, ExpirySlot: pqRequestsSlot + clparams.PreregistrationExpirySlots}
+	want := &solid.ValidatorPreregistration{PubKey: pqKeyA, WithdrawalCredentials: wc, VrfRoot: pqVrfRoot, ExpiryEpoch: pqRequestsEpoch + clparams.MainnetBeaconConfig.PreregistrationExpiryEpochs}
 	apply := func(t *testing.T, s *state.CachingBeaconState) {
 		applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) { r.ValidatorPreregistrations.Append(request) })
 	}
 
 	t.Run("appends a new record", func(t *testing.T) {
 		s := newPQRequestsState(t)
-		addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: pqKeyB, ExpirySlot: pqRequestsSlot})
+		addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: pqKeyB, ExpiryEpoch: pqRequestsEpoch})
 		apply(t, s)
 		require.Equal(t, 2, s.GetValidatorPreregistrations().Len())
 		require.Equal(t, want, s.GetValidatorPreregistrations().Get(1))
 	})
-	t.Run("replaces an expired record in place", func(t *testing.T) {
+	for _, expiry := range []uint64{pqRequestsEpoch, pqRequestsEpoch - 1} {
+		t.Run(fmt.Sprintf("record expiring at epoch %d makes it a no-op", expiry), func(t *testing.T) {
+			s := newPQRequestsState(t)
+			existing := &solid.ValidatorPreregistration{PubKey: pqKeyA, ExpiryEpoch: expiry}
+			addValidatorPreregistration(s, existing)
+			apply(t, s)
+			require.Equal(t, 1, s.GetValidatorPreregistrations().Len())
+			require.Equal(t, existing, s.GetValidatorPreregistrations().Get(0))
+		})
+	}
+	t.Run("full list makes it a no-op even if records expired", func(t *testing.T) {
 		s := newPQRequestsState(t)
-		addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: pqKeyA, ExpirySlot: pqParentBidSlot})
-		addValidatorPreregistration(s, &solid.ValidatorPreregistration{PubKey: pqKeyB, ExpirySlot: pqRequestsSlot})
+		list := s.GetValidatorPreregistrations()
+		for range clparams.PreregistrationsLimit {
+			list.Append(&solid.ValidatorPreregistration{PubKey: pqKeyB})
+		}
+		s.SetValidatorPreregistrations(list)
 		apply(t, s)
-		require.Equal(t, 2, s.GetValidatorPreregistrations().Len())
-		require.Equal(t, want, s.GetValidatorPreregistrations().Get(0))
-	})
-	t.Run("active record makes it a no-op", func(t *testing.T) {
-		s := newPQRequestsState(t)
-		active := &solid.ValidatorPreregistration{PubKey: pqKeyA, ExpirySlot: pqRequestsSlot}
-		addValidatorPreregistration(s, active)
-		apply(t, s)
-		require.Equal(t, 1, s.GetValidatorPreregistrations().Len())
-		require.Equal(t, active, s.GetValidatorPreregistrations().Get(0))
+		require.Equal(t, clparams.PreregistrationsLimit, s.GetValidatorPreregistrations().Len())
+		require.Equal(t, pqKeyB, s.GetValidatorPreregistrations().Get(clparams.PreregistrationsLimit-1).PubKey)
 	})
 	t.Run("existing validator makes it a no-op", func(t *testing.T) {
 		s := newPQRequestsState(t)
@@ -308,7 +315,7 @@ func TestProcessBuilderPreregistrationRequestPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	wc := executionCredentials(byte(cfg.BuilderWithdrawalPrefix))
 	request := &solid.BuilderPreregistrationRequest{PubKey: pqKeyA, WithdrawalCredentials: wc}
-	want := &solid.BuilderPreregistration{PubKey: pqKeyA, WithdrawalCredentials: wc, ExpirySlot: pqRequestsSlot + clparams.PreregistrationExpirySlots}
+	want := &solid.BuilderPreregistration{PubKey: pqKeyA, WithdrawalCredentials: wc, ExpiryEpoch: pqRequestsEpoch + cfg.PreregistrationExpiryEpochs}
 	apply := func(t *testing.T, s *state.CachingBeaconState) {
 		applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) { r.BuilderPreregistrations.Append(request) })
 	}
@@ -319,19 +326,24 @@ func TestProcessBuilderPreregistrationRequestPQ(t *testing.T) {
 		require.Equal(t, 1, s.GetBuilderPreregistrations().Len())
 		require.Equal(t, want, s.GetBuilderPreregistrations().Get(0))
 	})
-	t.Run("replaces an expired record in place", func(t *testing.T) {
+	for _, expiry := range []uint64{pqRequestsEpoch, pqRequestsEpoch - 1} {
+		t.Run(fmt.Sprintf("record expiring at epoch %d makes it a no-op", expiry), func(t *testing.T) {
+			s := newPQRequestsState(t)
+			addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyA, ExpiryEpoch: expiry})
+			apply(t, s)
+			require.Equal(t, 1, s.GetBuilderPreregistrations().Len())
+			require.Equal(t, expiry, s.GetBuilderPreregistrations().Get(0).ExpiryEpoch)
+		})
+	}
+	t.Run("full list makes it a no-op even if records expired", func(t *testing.T) {
 		s := newPQRequestsState(t)
-		addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyA, ExpirySlot: pqParentBidSlot})
-		addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyB, ExpirySlot: pqRequestsSlot})
+		list := s.GetBuilderPreregistrations()
+		for range clparams.PreregistrationsLimit {
+			list.Append(&solid.BuilderPreregistration{PubKey: pqKeyB})
+		}
+		s.SetBuilderPreregistrations(list)
 		apply(t, s)
-		require.Equal(t, 2, s.GetBuilderPreregistrations().Len())
-		require.Equal(t, want, s.GetBuilderPreregistrations().Get(0))
-	})
-	t.Run("active record makes it a no-op", func(t *testing.T) {
-		s := newPQRequestsState(t)
-		addBuilderPreregistration(s, &solid.BuilderPreregistration{PubKey: pqKeyA, ExpirySlot: pqRequestsSlot})
-		apply(t, s)
-		require.Equal(t, uint64(pqRequestsSlot), s.GetBuilderPreregistrations().Get(0).ExpirySlot)
+		require.Equal(t, clparams.PreregistrationsLimit, s.GetBuilderPreregistrations().Len())
 	})
 	t.Run("existing builder makes it a no-op", func(t *testing.T) {
 		s := newPQRequestsState(t)
