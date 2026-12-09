@@ -805,12 +805,17 @@ running:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
 			id := c.node.ID()
-			if old := peers[id]; old != nil && superseding[id] == nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, waiting, old, c) {
+			if superseding[id] != nil {
+				c.cont <- DiscAlreadyConnected
+				continue
+			}
+			if old := peers[id]; old != nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, waiting, old, c) {
 				superseding[id] = c
 				if c.is(inboundConn) {
 					inboundCount++ // reserve the slot until the old peer is removed
 				}
-				old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
+				// The old peer reads the request only once its Add event is published.
+				go old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
 				continue
 			}
 			c.cont <- addPeer(c)

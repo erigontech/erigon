@@ -339,3 +339,60 @@ func TestServerReplacementKeepsItsPeerSlotWhileWaitingForDrop(t *testing.T) {
 	}()
 	require.NoError(t, <-errc)
 }
+
+// While a replacement waits for the Drop event of the peer it replaces, another
+// connection to the same node must not take the node's place.
+func TestServerRefusesAThirdConnectionWhileTheReplacementWaits(t *testing.T) {
+	remote, local := keysOrdered()
+	srv, conns := dupTestServer(t, local, nil)
+	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+	require.NoError(t, <-errc)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+	waitSupersededRemoved(t, srv)
+
+	require.ErrorIs(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}), DiscAlreadyConnected)
+	go func() {
+		for range events {
+		}
+	}()
+	require.NoError(t, <-errc, "the replacement the lower ID dialled is the peer")
+}
+
+// The peer to replace may still be publishing its Add event, so asking it to
+// disconnect must not block the server loop.
+func TestServerReplacesAPeerWhoseAddIsUnpublished(t *testing.T) {
+	remote, local := keysOrdered()
+	srv, conns := dupTestServer(t, local, nil)
+	events := make(chan *PeerEvent) // unbuffered and unread: the Add stays unpublished
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+
+	loopFree := make(chan struct{})
+	go func() {
+		for range 20 {
+			srv.Peers()
+			time.Sleep(10 * time.Millisecond)
+		}
+		close(loopFree)
+	}()
+	select {
+	case <-loopFree:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server loop is blocked while it disconnects the peer to replace")
+	}
+	go func() {
+		for range events {
+		}
+	}()
+	require.NoError(t, <-errc)
+}
