@@ -42,8 +42,8 @@ func BenchmarkReadMsgCopyPooled(b *testing.B) {
 			data := make([]byte, n)
 			b.ReportAllocs()
 			for b.Loop() {
-				buf := pooledCopy(data)
-				msg := Msg{Data: *buf, buf: buf}
+				var msg Msg
+				msg.copyData(data)
 				msg.Release()
 			}
 		})

@@ -70,15 +70,13 @@ func (t *rlpxTransport) ReadMsg() (Msg, error) {
 	if err == nil {
 		// Protocol messages are dispatched to subprotocol handlers asynchronously,
 		// but package rlpx may reuse the returned 'data' buffer on the next call to
-		// Read. Copy the message data to a pooled buffer that Msg.Release returns.
-		buf := pooledCopy(data)
+		// Read. Copy the message data.
 		msg = Msg{
 			ReceivedAt: time.Now(),
 			Code:       code,
 			meterSize:  uint32(wireSize),
-			Data:       *buf,
-			buf:        buf,
 		}
+		msg.copyData(data)
 	}
 	return msg, err
 }
@@ -89,10 +87,16 @@ var readMsgPool = sync.Pool{New: func() any { return new([]byte) }}
 
 const maxPooledMsgCap = 256 << 10
 
-func pooledCopy(data []byte) *[]byte {
-	buf := readMsgPool.Get().(*[]byte)
-	*buf = append((*buf)[:0], data...)
-	return buf
+// copyData copies data into a pooled buffer that Release returns, or, above
+// maxPooledMsgCap, into a new one, so a large message takes no pooled buffer.
+func (msg *Msg) copyData(data []byte) {
+	if len(data) > maxPooledMsgCap {
+		msg.Data, msg.buf = bytes.Clone(data), nil
+		return
+	}
+	msg.buf = readMsgPool.Get().(*[]byte)
+	*msg.buf = append((*msg.buf)[:0], data...)
+	msg.Data = *msg.buf
 }
 
 func (t *rlpxTransport) WriteMsg(msg Msg) error {

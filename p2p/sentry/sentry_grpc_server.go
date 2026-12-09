@@ -499,50 +499,18 @@ func runPeer(
 			}
 
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.BlockHeadersMsg:
+		case eth.BlockHeadersMsg, eth.BlockBodiesMsg, eth.BlockAccessListsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			givePermit = true
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.GetBlockBodiesMsg:
+		case eth.GetBlockBodiesMsg, eth.GetBlockAccessListsMsg, eth.GetReceiptsMsg, eth.ReceiptsMsg,
+			eth.NewPooledTransactionHashesMsg, eth.GetPooledTransactionsMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.BlockBodiesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.GetBlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL request. Mirrors GetBlockBodiesMsg:
-			// read-only request, no permit change, forward to subscribers.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.BlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL response. Mirrors BlockBodiesMsg:
-			// completes an in-flight request so release a request permit.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.GetReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-			//log.Info(fmt.Sprintf("[%s] GetReceiptsMsg", peerID))
-		case eth.ReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-			//log.Info(fmt.Sprintf("[%s] ReceiptsMsg", peerID))
 		case eth.NewBlockHashesMsg:
 			if len(msg.Data) > maxNewBlockHashesBytes {
 				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", len(msg.Data), maxNewBlockHashesBytes))
@@ -566,30 +534,6 @@ func runPeer(
 				continue
 			}
 			//log.Debug("NewBlockMsg from", "peerId", fmt.Sprintf("%x", peerID)[:20], "name", peerInfo.peer.Name())
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.NewPooledTransactionHashesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.GetPooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.TransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.PooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockRangeUpdateMsg:
 			if !blockRangeUpdateLimiter.Allow() {
