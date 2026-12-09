@@ -30,12 +30,12 @@ import (
 )
 
 // A bootnode ENR of a network that runs the PQ fork from genesis.
-const pqBootnodeENR = "enr:-Mm4QMu57LIoQwXASlaaY-W8Wr3ivyD2ZwJ70ZM_02Q6okRyIiInAtjP-a35-93RFTRS7fFit4cCx1QpilIzR9BZWBwGh2F0dG5ldHOIYAAAAAAAAACDY2djgYCEZXRoMpBh4ftW4BMmKf__________gmlkgnY0gmlwhKUWwwGDbmZkhAAAAACEcXVpY4IjKYlzZWNwMjU2azGhA_0oIuetaLdBOxPMHkcCuW9LA0GnNyblco_IJkAZovV6g3RjcIIjKIN1ZHCCIyg"
+const pqBootnodeENR = "enr:-Mm4QKn_aJuF6Be8c2u6Cp45pos7HywYYGM6zqE5kFdV3d1fCxY5gyoaiepSLOJOkMkBRmxNxe4PPOP2IU0dtwPuS34Gh2F0dG5ldHOIYAAAAAAAAACDY2djgYCEZXRoMpAW1QWt4HcAkP__________gmlkgnY0gmlwhLI-5qiDbmZkhAAAAACEcXVpY4IjKYlzZWNwMjU2azGhA5DqyzsfdBy7RdD9qg8NlIJ6V7Px9k8Qgnji6_gJb5Y2g3RjcIIjKIN1ZHCCIyg"
 
 func TestPQGenesisForkIdMatchesBootnodeENR(t *testing.T) {
 	cfg, _, err := clparams.CustomConfig(filepath.Join("..", "..", "clparams", "testdata", "pq_devnet_config.yaml"))
 	require.NoError(t, err)
-	gvr := common.HexToHash("0x3bf106bd27770349630df08783afd0c1e5e5019f1cb232d0a5d00575d3795c60")
+	gvr := common.HexToHash("0x386687e86ad6e2933e474bf3ca177f290805c114078b914a27794d91004b6cf9")
 	now := func() time.Time { return time.Unix(int64(cfg.MinGenesisTime), 0) }
 	clock := NewEthereumClockWithNow(cfg.MinGenesisTime, gvr, &cfg, now)
 

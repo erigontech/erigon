@@ -715,6 +715,8 @@ type BeaconChainConfig struct {
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
 	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
+	EIP8483ForkVersion   ConfigForkVersion `yaml:"EIP8483_FORK_VERSION" spec:"true" json:"EIP8483_FORK_VERSION"`
+	EIP8483ForkEpoch     uint64            `yaml:"EIP8483_FORK_EPOCH" spec:"true" json:"EIP8483_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -849,6 +851,10 @@ type BeaconChainConfig struct {
 	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
+	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
+	// XCommitteeCounts holds the committee count per slot of each 8-epoch stage from PQ genesis, wrapping
+	// around; empty disables the rotation.
+	XCommitteeCounts []uint64 `yaml:"X_COMMITTEE_COUNTS" spec:"true" json:"-"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1182,6 +1188,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkEpoch:       math.MaxUint64,
 	PQForkVersion:        0xe0000000,
 	PQForkEpoch:          math.MaxUint64,
+	EIP8483ForkVersion:   0xe8483000,
+	EIP8483ForkEpoch:     math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1304,6 +1312,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	AggregateDueBpsPQ:                             6000,
 	AggregatorDelayBps:                            500,
 	XMaxCommitteeCountPerSlot:                     16,
+	PreregistrationExpiryEpochs:                   1 << 13,
 	MaxCommitteesPerSlotPQ:                        16,
 	MinAttestationInclusionDelayPQ:                2,
 	MaxStarkProofSize:                             1 << 20,
@@ -1378,12 +1387,36 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
 	}
+	if err := beaconCfg.validateCommitteeCounts(); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
 
 	// setup network config
 	if err := yaml.Unmarshal(b, &networkConfig); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	return *beaconCfg, *networkConfig, nil
+}
+
+func (b *BeaconChainConfig) validateCommitteeCounts() error {
+	if b.XMaxCommitteeCountPerSlot < 1 || b.XMaxCommitteeCountPerSlot > b.MaxCommitteesPerSlotPQ {
+		return fmt.Errorf("X_MAX_COMMITTEE_COUNT_PER_SLOT is %d: it must be between 1 and MAX_COMMITTEES_PER_SLOT_PQ (%d)", b.XMaxCommitteeCountPerSlot, b.MaxCommitteesPerSlotPQ)
+	}
+	if len(b.XCommitteeCounts) > 0 && b.PQForkEpoch != 0 {
+		return fmt.Errorf("X_COMMITTEE_COUNTS is set: PQ_FORK_EPOCH (%d) must be the genesis epoch", b.PQForkEpoch)
+	}
+	for i, count := range b.XCommitteeCounts {
+		if count == 0 || count&(count-1) != 0 {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be a power of two", i, count)
+		}
+		if count > b.XMaxCommitteeCountPerSlot {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be at most X_MAX_COMMITTEE_COUNT_PER_SLOT (%d)", i, count, b.XMaxCommitteeCountPerSlot)
+		}
+		if slices.Contains(b.XCommitteeCounts[:i], count) {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: the entries must be distinct", i, count)
+		}
+	}
+	return nil
 }
 
 // ApplyMinimalPreset overrides the mainnet base config with values from the
@@ -1436,6 +1469,8 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 	// PQ preset differences
 	cfg.MaxCommitteesPerSlotPQ = 4
+	cfg.XMaxCommitteeCountPerSlot = 4
+	cfg.PreregistrationExpiryEpochs = 8
 }
 
 func sepoliaConfig() BeaconChainConfig {
