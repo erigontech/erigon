@@ -26,3 +26,9 @@ const (
 )
 
 var ErrUnavailable = errors.New("pq: leanVM unavailable")
+
+type Claim struct {
+	PublicKey [XMSSPublicKeySize]byte
+	Message   [32]byte
+	LeafIndex uint64
+}

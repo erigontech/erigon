@@ -21,3 +21,11 @@ package pq
 func XMSSVerify(publicKey []byte, leafIndex uint64, message [32]byte, signature []byte) error {
 	return ErrUnavailable
 }
+
+func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
+	return ErrUnavailable
+}
+
+func AggregateVerify(statements []Claim, proof []byte) error {
+	return ErrUnavailable
+}
