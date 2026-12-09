@@ -38,7 +38,7 @@ func TestPercentileTrackerSettlesNearP75(t *testing.T) {
 	// A single 100000 outlier moves the estimate by at most one up-step.
 	before := tr.est.Load()
 	tr.observe(100000)
-	require.LessOrEqual(t, tr.est.Load()-before, int64(sizePctlUp), "an outlier moves the estimate by at most one step")
+	require.LessOrEqual(t, tr.est.Load()-before, int64(sizePercentileUp), "an outlier moves the estimate by at most one step")
 }
 
 // clearMap must empty the map (no stragglers left by deleting during RangeRelaxed) and keep

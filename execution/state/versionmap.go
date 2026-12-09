@@ -461,12 +461,12 @@ func clearMap[K comparable, V any](m *xsync.Map[K, V]) {
 // discovers it from observed per-block sizes.
 const mapReclaimFactor = 4
 
-// sizePctlUp/sizePctlDown set the percentile the trackers settle at: a frugal estimate drifts to
+// sizePercentileUp/sizePercentileDown set the percentile the trackers settle at: a frugal estimate drifts to
 // where the up and down pulls balance, i.e. F(est) = up/(up+down). 3:1 targets p75, so the cap
 // clears the table only on the roughly top quartile of blocks (p50 — 1:1 — would churn on half).
 const (
-	sizePctlUp   = 3
-	sizePctlDown = 1
+	sizePercentileUp   = 3
+	sizePercentileDown = 1
 )
 
 // percentileTracker is a frugal streaming estimate of a percentile of a size stream: one compare
@@ -488,9 +488,9 @@ func (t *percentileTracker) observe(sample int) int64 {
 		nw := old
 		switch {
 		case int64(sample) > old:
-			nw = old + sizePctlUp
+			nw = old + sizePercentileUp
 		case int64(sample) < old:
-			nw = old - sizePctlDown
+			nw = old - sizePercentileDown
 		}
 		if nw < 1 {
 			nw = 1
@@ -519,10 +519,10 @@ func recycleMap[K comparable, V any](m *xsync.Map[K, V], t *percentileTracker) {
 }
 
 var (
-	accountSizePctl percentileTracker
-	originAcctPctl  percentileTracker
-	originStorPctl  percentileTracker
-	storageSizePctl percentileTracker
+	accountSizePercentile percentileTracker
+	originAcctPercentile  percentileTracker
+	originStorPercentile  percentileTracker
+	storageSizePercentile percentileTracker
 )
 
 type originStorageKey struct {
@@ -603,7 +603,7 @@ func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
 func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	if m := vm.s.Load(); m != nil {
 		size := m.Size()
-		reclaim := size > 0 && int64(size) > mapReclaimFactor*accountSizePctl.observe(size)
+		reclaim := size > 0 && int64(size) > mapReclaimFactor*accountSizePercentile.observe(size)
 		if vm.entryFreeList != nil {
 			m.RangeRelaxed(func(addr accounts.Address, e *AccountEntry) bool {
 				resetEntry(e)
@@ -622,10 +622,10 @@ func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 		}
 	}
 	if m := vm.originAccounts.Load(); m != nil {
-		recycleMap(m, &originAcctPctl)
+		recycleMap(m, &originAcctPercentile)
 	}
 	if m := vm.originStorage.Load(); m != nil {
-		recycleMap(m, &originStorPctl)
+		recycleMap(m, &originStorPercentile)
 	}
 	vm.nonEmpty.Store(false)
 	vm.sealed.Store(0)
@@ -1122,7 +1122,7 @@ func resetEntry(e *AccountEntry) {
 	e.Code.reset()
 	e.CodeHash.reset()
 	e.CodeSize.reset()
-	recycleMap(e.Storage, &storageSizePctl)
+	recycleMap(e.Storage, &storageSizePercentile)
 	e.destructed.Store(false)
 }
 
