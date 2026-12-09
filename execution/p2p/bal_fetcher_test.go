@@ -99,7 +99,8 @@ func TestBALFetcherResponse(t *testing.T) {
 		{"unavailable BAL", []rlp.RawValue{{0x80}}, empty.BlockAccessListHash, true, nil},
 		{"commitment mismatch", []rlp.RawValue{{0xc0}}, common.Hash{1}, false, ErrBadBALResponse},
 		{"empty reply leaves availability unknown", nil, empty.BlockAccessListHash, false, nil},
-		{"malformed entry", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, rlp.ErrValueTooLarge},
+		{"uncommitted entry that is not an RLP item", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, ErrBadBALResponse},
+		{"committed entry that is not an RLP item", []rlp.RawValue{{0xc1}}, crypto.Keccak256Hash([]byte{0xc1}), false, nil},
 		{"excess entry is never read", []rlp.RawValue{{0x80}, {0xc1}}, empty.BlockAccessListHash, false, ErrBadBALResponse},
 	} {
 		runBALFetcherCase(t, tc.name, func(t *testing.T, test *messageListenerTest) {
@@ -179,6 +180,12 @@ func TestDecodeEmptyBlockAccessListsResponseWithStalePooledStream(t *testing.T) 
 		_, err := decodeBlockAccessListsResponse(nil, 1)
 		require.NoError(t, err)
 	}
+}
+
+func TestDecodeBlockAccessListsResponseKeepsTrailingNonRLPEntry(t *testing.T) {
+	entries, err := decodeBlockAccessListsResponse([]byte{0x80, 0xc2, 0x01}, 2)
+	require.NoError(t, err)
+	require.Equal(t, []rlp.RawValue{{0x80}, {0xc2, 0x01}}, entries)
 }
 
 func TestValidateBALResponseBoundsStorageReadAllocations(t *testing.T) {
