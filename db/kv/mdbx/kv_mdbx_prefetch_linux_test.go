@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	mdbxgo "github.com/erigontech/mdbx-go/mdbx"
@@ -104,7 +105,8 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 	vec := make([]byte, len(m)/4096)
 	res := func() []byte {
 		v := make([]byte, len(vec))
-		require.NoError(t, unix.Mincore(m, v))
+		_, _, e := unix.Syscall(unix.SYS_MINCORE, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), uintptr(unsafe.Pointer(&v[0])))
+		require.Zero(t, e)
 		return v
 	}
 	prev2 := res()
