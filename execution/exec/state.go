@@ -481,8 +481,11 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
 	// reusing them; the read metrics are captured before the release clears them.
+	setupStart := time.Now()
 	ts := rw.newRunState(txTask)
+	ts.ProbeOn = txTask.ProbeCrit
 	defer func() {
+		ts.ProbeOn = false
 		rw.tsRead = readCountersOf(ts)
 		state.ReleaseExec(ts)
 	}()
@@ -506,6 +509,12 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	execStart := time.Now()
 	result := rw.runWithDepCancel(txTask, ts)
 	execDuration := time.Since(execStart)
+	if txTask.ProbeCrit {
+		result.ProbeSetup = execStart.Sub(setupStart)
+		result.ProbeReadNs, result.ProbeReadN, result.ProbeMissPath = ts.ProbeReadNs, ts.ProbeReadN, ts.ProbeMissPath
+		ts.ProbeMissPath = [10]int64{}
+		ts.ProbeReadNs, ts.ProbeReadN = [8]int64{}, [8]int64{}
+	}
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
 		return &TxResult{TxTask: task, Err: err, Operational: true}

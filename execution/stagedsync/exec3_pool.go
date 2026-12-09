@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -31,8 +33,12 @@ const (
 var rerunReasons = [rerunCauses]string{"abort", "invalid", "pool_invalid", "error", "sender"}
 
 type poolTask struct {
-	be *blockExecutor
-	tv *exec.TxTask
+	st atomic.Int32 // probe: wait state
+
+	pFlush, pEval time.Duration // probe
+	lastReason    int           // probe: cause of the pending re-run
+	be            *blockExecutor
+	tv            *exec.TxTask
 
 	next       int
 	prevWrites *state.WriteSet
@@ -78,6 +84,7 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+	idle   atomic.Int32 // probe
 }
 
 // Test hooks; nil in production.
@@ -105,6 +112,11 @@ func (p *taskPool) push(pt *poolTask) {
 	if p == nil {
 		return
 	}
+	if pt.next == psRecheck {
+		pt.st.Store(wsSettle)
+	} else {
+		pt.st.Store(wsQueued)
+	}
 	p.mu.Lock()
 	heap.Push(&p.queue, pt)
 	p.mu.Unlock()
@@ -115,12 +127,18 @@ func (p *taskPool) pop() *poolTask {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for !p.closed && p.queue.Len() == 0 {
+		p.idle.Add(1)
 		p.cond.Wait()
+		p.idle.Add(-1)
 	}
 	if p.closed {
 		return nil
 	}
-	return heap.Pop(&p.queue).(*poolTask)
+	pt := heap.Pop(&p.queue).(*poolTask)
+	if pt.next != psRecheck {
+		pt.st.Store(wsPopped)
+	}
+	return pt
 }
 
 func (p *taskPool) workerLoop(wk *poolWorker) {
@@ -161,6 +179,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 }
 
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
+	pt.st.Store(wsPublished)
 	select {
 	case p.pe.results <- r:
 		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
@@ -175,6 +194,7 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
+	pt.st.Store(wsBump)
 	tv.Incarnation++
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
@@ -234,6 +254,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
 				p.pe.reruns[rerunPoolInvalid].Add(1)
+				pt.lastReason = rerunPoolInvalid
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -252,6 +273,8 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
+	runStart := time.Now()
+	pt.st.Store(wsTxOpen)
 	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))
@@ -270,7 +293,33 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
+	if tv.Incarnation == 0 {
+		pt.st.Store(wsFirstRun)
+	} else {
+		pt.st.Store(wsReRun)
+	}
+	probe := true
+	first := tv.Incarnation == 0
+	reason := pt.lastReason
+	crit := !first && be.frontier() >= tv.Index-1
+	tv.ProbeCrit = probe
+	wallStart := time.Now()
 	result := wk.w.RunTxTask(pt.tv)
+	wall := time.Since(wallStart)
+	tv.ProbeCrit = false
+	pt.st.Store(wsSettle)
+	if probe {
+		pt.pFlush, pt.pEval = 0, 0
+		afterStart := time.Now()
+		defer func() {
+			after := time.Since(afterStart)
+			be.crAdd(first, crit, result, time.Since(runStart), wall, pt.pFlush, pt.pEval, after-pt.pFlush-pt.pEval)
+			if crit {
+				be.pcrReason[reason][0].Add(1)
+				be.pcrReason[reason][1].Add(int64(time.Since(runStart)))
+			}
+		}()
+	}
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
@@ -295,11 +344,13 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
 		p.pe.reruns[rerunAbort].Add(1)
+		pt.lastReason = rerunAbort
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		pt.lastReason = rerunSender
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -308,15 +359,19 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
+		pt.lastReason = rerunError
 		return pt.rerunAfterPredecessor()
 	}
+	t0 := time.Now()
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
-
 	committed := be.frontier()
+	t1 := time.Now()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
+	pt.pFlush, pt.pEval = t1.Sub(t0), time.Since(t1)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
+		pt.lastReason = rerunPoolInvalid
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target, committed)
@@ -352,6 +407,7 @@ func (pt *poolTask) publish(p *taskPool) bool {
 		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
 		p.pe.reruns[rerunInvalid].Add(1)
+		pt.lastReason = rerunInvalid
 		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true

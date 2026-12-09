@@ -1018,6 +1018,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	// np-phase exec-loop attribution: wall spent waiting for the next in-order
 	// result vs serial per-tx processing. Reset per completed block.
 	var npWait, npProc time.Duration
+	var wBe *blockExecutor
+	var wSt int
+	var wHigh bool
 	var npWaitStart, npProcStart time.Time
 
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
@@ -1044,6 +1047,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 		if logNpPhases {
 			npWaitStart = time.Now()
+			wBe, wSt, wHigh = pe.waitState()
 		}
 		var blockResult *blockResult
 		select {
@@ -1092,7 +1096,14 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				return pe.execLoopExitCheck(ctx, "main-select: results closed")
 			}
 			if logNpPhases {
-				npWait += time.Since(npWaitStart)
+				d := time.Since(npWaitStart)
+				npWait += d
+				if wBe != nil {
+					wBe.wst[wSt] += d
+					if wHigh {
+						wBe.wHigher += d
+					}
+				}
 				npProcStart = time.Now()
 			}
 			blockResult, err = pe.processSingleResult(ctx, applyTx, txResult)
@@ -1129,7 +1140,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3),
+						"wUndisp", blockExecutor.wst[wsUndispatched], "wQFree", blockExecutor.wst[wsQueued], "wQBusy", blockExecutor.wst[wsQueuedBusy],
+						"wRun0", blockExecutor.wst[wsFirstRun], "wReRun", blockExecutor.wst[wsReRun], "wParked", blockExecutor.wst[wsParked],
+						"wSettle", blockExecutor.wst[wsSettle], "wPub", blockExecutor.wst[wsPublished], "wNone", blockExecutor.wst[wsNone], "wHigher", blockExecutor.wHigher,
+						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen],
+						"crAll", blockExecutor.crString(0), "crCrit", blockExecutor.crString(1), "crFirst", blockExecutor.crString(2), "crWhy", blockExecutor.crWhy())
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2425,6 +2441,10 @@ type execRequest struct {
 
 type blockExecutor struct {
 	sync.Mutex
+	wst     [wsCount]time.Duration // probe: loop wait by the state of the lowest uncommitted tx
+	wHigher time.Duration          // probe: wait while that tx sat queued and a higher tx ran
+	pcrReason [rerunCauses][2]atomic.Int64 // probe: re-runs of the lowest uncommitted tx by cause: count, ns
+	pcr     [3][crCount]atomic.Int64 // probe: run split, [0] all re-runs, [1] re-runs of the lowest uncommitted tx at start, [2] first runs
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
@@ -2954,6 +2974,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
 		be.pool.pe.reruns[rerunInvalid].Add(1)
+		pt.lastReason = rerunInvalid
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pushWoken(pt)
 		}
@@ -3004,6 +3025,11 @@ func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask, queue map[int][
 	defer be.wakeMu.Unlock()
 	if int(be.committedFrontier.Load()) >= target {
 		return false
+	}
+	if pt.next == psRecheck {
+		pt.st.Store(wsSettle)
+	} else {
+		pt.st.Store(wsParked)
 	}
 	queue[target] = append(queue[target], pt)
 	return true
