@@ -31,8 +31,10 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
@@ -104,6 +106,58 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 		return nil
 	})
 	require.NoError(err)
+}
+
+func TestCustomTraceChecksReceiptsWhenBlockIsComplete(t *testing.T) {
+	previous := dbg.AssertEnabled
+	dbg.AssertEnabled = true
+	t.Cleanup(func() { dbg.AssertEnabled = previous })
+
+	seed, chain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+	// Block 6 has 32 transfers and crosses both step boundaries.
+	const block, stepSize = 6, 20
+	for _, tc := range []struct {
+		name string
+		next uint64
+	}{
+		{"block_spans_two_more_batches", stepSize},
+		{"block_finishes_in_next_batch", 2 * stepSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(seed.Cfg().Genesis), execmoduletester.WithStepSize(stepSize))
+			require.NoError(t, m.InsertChain(chain.Slice(0, block)))
+			cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+			require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+
+			// The stored receipts on both sides of the checkpoint have inflated
+			// but increasing gas. Replaying the next transfer exposes the decrease.
+			const inflatedGas = 1_000_000
+			liveTx, live := temporaltest.NewTestTxSD(t, m.DB)
+			require.NoError(t, rawtemporaldb.AppendReceiptMetadata(live.AsPutDel(liveTx), 0, inflatedGas+1, 0, tc.next))
+			require.NoError(t, live.Commit(ctx, liveTx))
+
+			tx, doms := temporaltest.NewTestTxSD(t, m.DB)
+			last, err := m.BlockReader.TxnumReader().Max(ctx, tx, block)
+			require.NoError(t, err)
+			batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, last+1)
+			require.NoError(t, err)
+			require.NoError(t, batch.Replace(ctx, tc.next, last+1))
+			w := batch.WriterForBlock(doms, tx, block, chain.Blocks[block-1].Hash())
+			require.NoError(t, rawtemporaldb.AppendReceiptMetadata(w, 0, inflatedGas, 0, tc.next-1))
+			require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, m.BlockReader) }))
+			require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+				return integrity.ReceiptsNoDupsRange(ctx, block, block+1, tx, m.BlockReader, true)
+			}))
+
+			require.ErrorIs(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log), integrity.ErrIntegrity)
+			require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+				next, _, _, err := dbstate.ReceiptBackfillProgress(tx, kv.ReceiptDomain)
+				require.EqualValues(t, 2*stepSize, next, "only the batch that completes the block must roll back")
+				return err
+			}))
+		})
+	}
 }
 
 func TestReceiptBackfillStartsAfterActivePublication(t *testing.T) {

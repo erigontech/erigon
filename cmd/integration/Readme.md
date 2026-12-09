@@ -142,6 +142,8 @@ For each receipt domain without a saved checkpoint, the first manual run starts
 after its visible snapshot files or its reservation, whichever ends later. It
 replays from there through the execution head, even if MDBX already holds those
 receipts. If the domain has no visible files or reservations, replay starts at genesis.
+If the missing receipts are below the end of a visible snapshot, replay skips them.
+To recover that range, [regenerate the affected receipt snapshots](#how-to-re-generate-optional-domainindex).
 
 The command commits each batch with its checkpoint. Pressing Ctrl-C stops replay.
 Before exiting, the command waits for any running snapshot build and its merges
