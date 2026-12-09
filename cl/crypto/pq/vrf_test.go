@@ -36,6 +36,8 @@ func TestVRFVerify(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, VRFVerify(root, 2, proof[:]))
 	require.Error(t, VRFVerify(root, 3, proof[:]))
+	require.Error(t, VRFVerify(root, 2, proof[:len(proof)-1]))
+	require.Error(t, VRFVerify(root, 2, append(proof[:], 0)))
 
 	tampered := append([]byte(nil), proof[:]...)
 	tampered[len(tampered)-1] ^= 1
