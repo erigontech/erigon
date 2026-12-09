@@ -76,6 +76,53 @@ denominator a function of who you had met. The lesson transfers: the population
 you measure against is agreed or configured, and reachability is evidence about
 it rather than the definition of it.
 
+## Which population a count is measured against
+
+The denominator is a **granted role, pinned to an era**. Both halves are
+load-bearing and `Archival/Voter.lean` states them as rules.
+
+**Belief is granted, not exhibited.** The trust anchor delegates a voting role
+— a UCAN delegation carrying `snapshot:vote`, with the delegation's
+`NotBefore`/`Expires` as the window it stands over. An issuer nobody granted is
+in no denominator however much it advertises. This is what takes the population
+off the node's vantage point: a grant set is enumerable without having met
+anyone, where an observed-issuer set never can be. It is also the separation
+`offer_does_not_confer_quorum` could not reach — that rule refuses a
+self-assertion as evidence, but a *population* cannot be assembled from
+self-assertions at all, so the vote must be a different capability from
+`snapshot:advertise` rather than a reading of it.
+
+**A denominator belongs to an era, not to now.** A coordinate's population is
+the voters the grant set held when that coordinate came into being:
+
+| Coordinate | Pinned to |
+| --- | --- |
+| an original | the voters granted when its range was **produced** |
+| a historical replacement | the voters granted **to its format** when the replacement **appeared**, plus a grace window |
+
+The replacement case needs the format scope because a re-packaging of an old
+range is only something a participant on that format can hold or serve, and it
+needs the grace window because the holders that will come to that format have
+not all come to it at the instant it lands.
+
+Era pinning is what makes the count a margin rather than a ratio of two moving
+numbers. A denominator evaluated at the time of asking would shrink alongside
+the holders and report full coverage down to the last copy; pinned, the count
+falls while the figure it is read against stands still, so the margin is visible
+before it is spent. It is the same principle `CanonicalView` already applies to
+belief — "a (name, hash) binding is fixed at birth, so a shrinking holder
+population is scarcity rather than evidence against it" — carried from the
+numerator to the denominator.
+
+**How the role is granted is deliberately out of scope here.** UCAN delegation
+is the mechanism chosen now; it will vary — a root delegation, a chain of them,
+a configured set, a governance act — and no rule above may move when it does.
+`Voter.lean` holds the model to that: `population_depends_only_on_the_grants`
+says two anchors handing out the same grants give the same denominator whatever
+produced them, and `every_grant_assignment_is_an_anchor` says no granting
+scheme is excluded. A mechanism leaking into the denominator is how the
+observed-issuer defect arose in the first place.
+
 **Sampling is blocked by the same missing commitment as the remote read.**
 Availability sampling — asking several nodes for pieces and inferring that a
 whole file is retrievable — proves something only if a piece can be tied to the

@@ -46,6 +46,7 @@ retire a set the inner workflow still holds open.
 | `Archival/Quorum.lean` | outer | quorum and its transitions, quorum growth and shrinkage, the offer, consumer timing |
 | `Archival/Roster.lean` | outer | who counts: the agreed roster, roster change as a protocol act, and where age may sit |
 | `Archival/Residency.lean` | outer | who holds the bytes: pieces, leases, availability as a property of the population |
+| `Archival/Voter.lean` | outer | which population a count is measured against: a granted role, pinned to the coordinate's era |
 
 ## What residency added, and what it corrected
 

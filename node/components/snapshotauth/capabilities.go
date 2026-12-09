@@ -47,6 +47,25 @@ const (
 	// would otherwise make the name undelegatable later.
 	CapAuxServe Capability = "aux:serve"
 
+	// spec:Voter.Grant
+	// CapVote authorises the audience to count towards a quorum
+	// denominator: belief is a granted role, so an issuer the trust anchor
+	// never delegated to is in no population however much it advertises
+	// (spec/lean/Archival/Voter.lean). Deliberately not implied by
+	// CapAdvertise - the offer and the vote are two readings of one
+	// document, and a denominator assembled from offers is a denominator
+	// assembled from self-assertions.
+	//
+	// The grant's NotBefore/Expires are what make a denominator answerable
+	// as of an instant, which a coordinate's population needs: it is pinned
+	// to the era the coordinate came into being, not to who is granted now.
+	//
+	// Reserved and granted to nobody yet: the quorum denominator still
+	// counts observed issuers. Registered here because an unrecognised
+	// capability is rejected at parse time, which would otherwise make the
+	// name undelegatable later.
+	CapVote Capability = "snapshot:vote"
+
 	// CapDelegate authorises the audience to issue further
 	// delegations under a chain rooted at this delegation. Without
 	// this, the audience is a leaf authority — it can advertise/serve
@@ -89,6 +108,7 @@ var AllCapabilities = []Capability{
 	CapAdvertise,
 	CapServe,
 	CapAuxServe,
+	CapVote,
 	CapDelegate,
 }
 
