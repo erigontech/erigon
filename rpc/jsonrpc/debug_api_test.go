@@ -26,7 +26,6 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -3364,9 +3363,10 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 			}
 			t.Run("opcodeCounter", func(t *testing.T) {
 				useOpcodeCounter()
+				var err error
 				synctest.Test(t, func(t *testing.T) {
 					ctx := onHundredthOpcode(t.Context(), func() { time.Sleep(tracePause) })
-					require.EqualError(t, tc.trace(ctx, &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)), "execution timeout")
+					err = tc.trace(ctx, &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 				})
 				// Stop runs on a separate goroutine. synctest waits for it before returning.
 				for _, c := range opcodeCounts {
@@ -3377,6 +3377,7 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 					require.Len(t, opcodeCounts, 1, "no transaction is traced after the one that timed out")
 					require.Equal(t, int64(100), opcodeCounts[0].opsAtStop.Load(), "the deadline must fire during the first transaction")
 				}
+				require.EqualError(t, err, "execution timeout")
 			})
 			if tc.cpus == 16 { // the struct logger never takes the parallel path
 				return
@@ -3394,8 +3395,6 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 // TestTraceCancelStopsTheTransaction cancels the request while the traced loop runs: the request fails with the
 // cancellation, not as a timeout, and the loop stops soon after it.
 func TestTraceCancelStopsTheTransaction(t *testing.T) {
-	// The cancel stops the EVM from another goroutine; with one P that goroutine waits until the EVM is preempted.
-	withReplayCPUs(t, max(2, runtime.GOMAXPROCS(0)))
 	m, block, _ := traceTimeoutChain(t)
 	useOpcodeCounter()
 	counter := "opcodeCounter"
@@ -3405,11 +3404,17 @@ func TestTraceCancelStopsTheTransaction(t *testing.T) {
 	fullOps := opcodeCounts[0].ops.Load()
 
 	useOpcodeCounter()
-	ctx, cancel := context.WithCancel(m.Ctx)
-	defer cancel()
-	ctx = onHundredthOpcode(ctx, cancel)
-	err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
-	require.ErrorIs(t, err, context.Canceled)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = onHundredthOpcode(ctx, func() {
+			cancel()
+			// A separate goroutine stops the EVM. Let it finish before the next opcode.
+			synctest.Wait()
+		})
+		err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+		require.ErrorIs(t, err, context.Canceled)
+	})
 	require.Len(t, opcodeCounts, 1)
 	require.Less(t, opcodeCounts[0].ops.Load(), fullOps/2, "opcodes run after the cancel")
 }
