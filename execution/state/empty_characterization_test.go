@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -36,7 +37,7 @@ import (
 // rationalizing the whole-account refresh it drives. Empty keys off AddressPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
-func emptyCharIBS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
+func emptyCharIBS(reader StateReader, vm *VersionMap, txIndex int) *TransactionState {
 	ts := NewWithVersionMap(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader), vm)
 	ts.WithTxContext(0, txIndex)
 	ts.SetVersion(0)
@@ -441,4 +442,36 @@ func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
 	empty, err := ts.Empty(coinbase)
 	require.NoError(t, err)
 	require.False(t, empty, "Empty does not see a deferred credit, so an account whose emptiness depends on its balance must not defer")
+}
+
+// An authority whose delegation an earlier tx cleared is an EOA again: a credit to it is not
+// deferred, and lands like a serial credit.
+func TestDeferredCredits_NotToClearedDelegation(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.Nonce = 5
+	delegation := types.AddressToDelegation(getAddress(43))
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(delegation))
+	reader := &codeReader{addr: addr, account: &account, code: delegation}
+	vm := NewVersionMap(nil)
+	clear := emptyCharIBS(reader, vm, 1)
+	require.NoError(t, clear.SetNonce(addr, 6, tracing.NonceChangeUnspecified))
+	require.NoError(t, clear.SetCode(addr, nil, tracing.CodeChangeUnspecified))
+	vm.FlushWrites(clear.Writes(), false)
+
+	for _, deferCredits := range []bool{false, true} {
+		t.Run(fmt.Sprintf("defer=%v", deferCredits), func(t *testing.T) {
+			ts := emptyCharIBS(reader, vm, 3)
+			if deferCredits {
+				ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+			}
+			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+			require.Nil(t, ts.DeferredCredits())
+			balance, err := ts.GetBalance(addr)
+			require.NoError(t, err)
+			require.Equal(t, *uint256.NewInt(107), balance)
+		})
+	}
 }
