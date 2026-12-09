@@ -812,6 +812,7 @@ func New(
 		// that comes back clean within the window cancels the pending
 		// trigger. Grace 0 → triggerAdoption fires on first detection.
 		adoptionGate := snapshotsync.NewAdoptionGraceGate(config.Snapshot.AdoptionGrace, triggerAdoption)
+		var withheldMemo snapshotsync.WithheldMemo
 
 		backend.components.Downloader.Downloader.SetManifestSelfCheck(func(m *downloader.ChainTomlV2) error {
 			// The canonical view is the runtime source of truth: every
@@ -838,14 +839,27 @@ func New(
 					names[undeliverable[i].Name] = struct{}{}
 				}
 				withheld := m.Withhold(names)
-				logger.Warn("publisher self-check: withholding entries this node cannot deliver",
-					"count", len(withheld), "example", withheld[0], "policy", adoptionPolicy)
+				// Withholding recurs on every publish, seconds apart. Saying so
+				// each time is how a real signal becomes background noise, so
+				// only a change in the set is worth a warning.
+				if withheldMemo.Changed(withheld) {
+					logger.Warn("publisher self-check: withholding entries this node cannot deliver",
+						"count", len(withheld), "example", withheld[0], "policy", adoptionPolicy)
+				} else {
+					logger.Debug("publisher self-check: still withholding",
+						"count", len(withheld))
+				}
 				if adoptionGate.Arm(&snapshotsync.MinorityVerdict{Adopt: undeliverable}) {
 					logger.Info("publisher self-check: deferring adoption for grace window",
 						"grace", config.Snapshot.AdoptionGrace)
 				}
-			} else if adoptionGate.Clear() {
-				logger.Info("publisher self-check: minority cleared within grace window — adoption cancelled")
+			} else {
+				if withheldMemo.Changed(nil) {
+					logger.Info("publisher self-check: nothing withheld — every advertised name is deliverable")
+				}
+				if adoptionGate.Clear() {
+					logger.Info("publisher self-check: minority cleared within grace window — adoption cancelled")
+				}
 			}
 
 			// Nothing undeliverable is advertised now, so this only reports a
