@@ -47,3 +47,24 @@ func TestAuxServeIsRecognisedAndDistinct(t *testing.T) {
 		require.NotContains(t, caps, string(CapAuxServe))
 	})
 }
+
+// A residency document changes far more often than a catalogue, so it is
+// attested by its own Content UCAN. The binding must be to that document's
+// bytes and must not be confusable with a catalogue's.
+func TestResidencyHashCapability(t *testing.T) {
+	t.Parallel()
+
+	const h = "abc123"
+	hash, ok := ParseResidencyHashCapability(CapResidencyHashPrefix + h)
+	require.True(t, ok)
+	require.Equal(t, h, hash)
+
+	_, ok = ParseResidencyHashCapability(CapContentHashPrefix + h)
+	require.False(t, ok, "a catalogue binding must not read as a residency binding")
+
+	_, ok = ParseContentHashCapability(CapResidencyHashPrefix + h)
+	require.False(t, ok, "and the reverse")
+
+	_, ok = ParseResidencyHashCapability("snapshot:serve")
+	require.False(t, ok)
+}

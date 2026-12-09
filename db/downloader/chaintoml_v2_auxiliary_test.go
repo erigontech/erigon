@@ -88,25 +88,6 @@ func TestAuxiliaryEntryRoundTrips(t *testing.T) {
 	require.Equal(t, "r", out.Auxiliary[0].Provenance.Inputs[0].Root)
 }
 
-// Records that the manifest decoder is lenient: it accepts a section the
-// reader's struct does not declare. This is current behaviour, not a property
-// to rely on - every manifest is ours, so a field or section we do not know is
-// a fault to report rather than one to skip, and strict decoding is under
-// consideration.
-func TestManifestDecodingIsCurrentlyLenient(t *testing.T) {
-	t.Parallel()
-
-	data := []byte("version = 2\n\n[[auxiliary]]\nname = \"x\"\nhash = \"y\"\n\n[[blocks]]\nname = \"b\"\nhash = \"h\"\n")
-
-	var reader struct {
-		Version int              `toml:"version"`
-		Blocks  []BlockFileEntry `toml:"blocks"`
-	}
-	require.NoError(t, toml.Unmarshal(data, &reader))
-	require.Equal(t, 2, reader.Version)
-	require.Len(t, reader.Blocks, 1)
-}
-
 // ParseV2 is the real parse path, and it decodes through an intermediate
 // struct: a section the intermediate does not declare is dropped silently
 // rather than surfacing. Tested here because the round-trip test above

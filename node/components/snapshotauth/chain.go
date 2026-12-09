@@ -249,9 +249,15 @@ func hasCapability(caps []string, want string) bool {
 	return slices.Contains(caps, want)
 }
 
+// leafHasContentHashCap reports whether a leaf binds a document by its hash -
+// a catalogue's Content UCAN or a residency document's. Either shape is
+// self-issued by contract, which is what the caller checks.
 func leafHasContentHashCap(d *Delegation) bool {
 	for _, c := range d.Capabilities {
 		if _, ok := ParseContentHashCapability(c); ok {
+			return true
+		}
+		if _, ok := ParseResidencyHashCapability(c); ok {
 			return true
 		}
 	}

@@ -60,6 +60,14 @@ const (
 	// prefix-wise (see ParseContentHashCapability), not by exact match.
 	CapContentHashPrefix = "chain.v2:hash:"
 
+	// CapResidencyHashPrefix binds a Content UCAN to the exact residency
+	// document it attests: residency:hash:<sha256-hex>. A residency document
+	// carries what an issuer holds and will serve, which changes far more
+	// often than a catalogue, so it is attested separately and its UCAN is
+	// re-minted whenever the document is re-issued. Recognised prefix-wise,
+	// like CapContentHashPrefix.
+	CapResidencyHashPrefix = "residency:hash:"
+
 	// CapForkTransitionPrefix is the prefix of a fork-transition
 	// capability that authorises the audience to invoke debug_setFork
 	// against a running node for a specific target fork. Dynamic
@@ -160,6 +168,15 @@ func ParseContentHashCapability(capability string) (hashHex string, ok bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(capability, CapContentHashPrefix), true
+}
+
+// ParseResidencyHashCapability is ParseContentHashCapability for a residency
+// document's Content UCAN.
+func ParseResidencyHashCapability(capability string) (hashHex string, ok bool) {
+	if !strings.HasPrefix(capability, CapResidencyHashPrefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(capability, CapResidencyHashPrefix), true
 }
 
 // ForkTransitionCapability builds a fork-transition capability for a
