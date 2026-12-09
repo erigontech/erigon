@@ -819,20 +819,45 @@ func New(
 			// currently says, not against the preverified set the node
 			// started from, which would advertise a stale tip.
 			canonicals := []snapcfg.PreverifiedItems{canonicalView.Canonical()}
+
+			// A name the canonical set holds under different bytes is not this
+			// node's to offer: a peer asking for it would be told to expect
+			// bytes we do not have. Withhold it rather than advertise it, and
+			// take the mismatch to adoption so the canonical copy is fetched
+			// and the name becomes serveable again.
+			//
+			// This is reached in ordinary operation, not only on corruption: an
+			// unwind cuts a canonical range at its target and the merge ladder
+			// later rebuilds that name from the cut file plus re-collated
+			// steps, which cannot reproduce the original.
+			undeliverable := snapshotsync.UndeliverableEntries(
+				downloader.ChainTomlV2ToItems(m), canonicals)
+			if len(undeliverable) > 0 {
+				names := make(map[string]struct{}, len(undeliverable))
+				for i := range undeliverable {
+					names[undeliverable[i].Name] = struct{}{}
+				}
+				withheld := m.Withhold(names)
+				logger.Warn("publisher self-check: withholding entries this node cannot deliver",
+					"count", len(withheld), "example", withheld[0], "policy", adoptionPolicy)
+				if adoptionGate.Arm(&snapshotsync.MinorityVerdict{Adopt: undeliverable}) {
+					logger.Info("publisher self-check: deferring adoption for grace window",
+						"grace", config.Snapshot.AdoptionGrace)
+				}
+			} else if adoptionGate.Clear() {
+				logger.Info("publisher self-check: minority cleared within grace window — adoption cancelled")
+			}
+
+			// Nothing undeliverable is advertised now, so this only reports a
+			// disagreement the withholding did not cover.
 			verdict, err := snapshotsync.CheckOwnAdvertisement(
 				downloader.ChainTomlV2ToItems(m), canonicalGenesis, canonicals)
 			if err != nil {
 				return err
 			}
 			if verdict != nil {
-				logger.Warn("publisher self-check: minority entries detected",
+				logger.Warn("publisher self-check: minority entries remain after withholding",
 					"count", len(verdict.Adopt), "policy", adoptionPolicy)
-				if adoptionGate.Arm(verdict) {
-					logger.Info("publisher self-check: deferring adoption for grace window",
-						"grace", config.Snapshot.AdoptionGrace)
-				}
-			} else if adoptionGate.Clear() {
-				logger.Info("publisher self-check: minority cleared within grace window — adoption cancelled")
 			}
 			return nil
 		})

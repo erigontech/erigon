@@ -1145,6 +1145,65 @@ func ChainTomlV2ToCanonicalItems(m *ChainTomlV2) snapcfg.PreverifiedItems {
 	return chainTomlV2ToItems(m, true)
 }
 
+// Withhold removes every entry whose name is in names, from each section an
+// entry can appear in, and reports the names it removed. A producer uses it to
+// stop offering a name it cannot deliver the agreed bytes for.
+func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
+	if m == nil || len(names) == 0 {
+		return nil
+	}
+	var removed []string
+	drop := func(name string) bool {
+		if _, ok := names[name]; !ok {
+			return false
+		}
+		removed = append(removed, name)
+		return true
+	}
+
+	blocks := m.Blocks[:0]
+	for _, b := range m.Blocks {
+		if !drop(b.Name) {
+			blocks = append(blocks, b)
+		}
+	}
+	m.Blocks = blocks
+
+	caplin := m.Caplin[:0]
+	for _, c := range m.Caplin {
+		if !drop(c.Name) {
+			caplin = append(caplin, c)
+		}
+	}
+	m.Caplin = caplin
+
+	for _, dm := range m.Domains {
+		if dm == nil {
+			continue
+		}
+		files := dm.Files[:0]
+		for _, f := range dm.Files {
+			if !drop(f.Name) {
+				files = append(files, f)
+			}
+		}
+		dm.Files = files
+	}
+
+	for name := range m.Meta {
+		if drop(name) {
+			delete(m.Meta, name)
+		}
+	}
+	for name := range m.Salt {
+		if drop(name) {
+			delete(m.Salt, name)
+		}
+	}
+
+	return removed
+}
+
 func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.PreverifiedItems {
 	if m == nil {
 		return nil

@@ -124,52 +124,14 @@ func CheckOwnAdvertisement(adv, genesis snapcfg.PreverifiedItems, canonicals []s
 		return nil, nil
 	}
 
-	// Build name → set-of-canonical-hashes lookup across all
-	// canonicals. An entry matches if its hash is in the set for
-	// its name (or its name is absent → new file, pass through).
-	canon := make(map[string]map[string]struct{})
-	for _, c := range canonicals {
-		for _, p := range c {
-			hashes, ok := canon[p.Name]
-			if !ok {
-				hashes = make(map[string]struct{})
-				canon[p.Name] = hashes
-			}
-			hashes[p.Hash] = struct{}{}
-		}
-	}
-
-	// Also track a "first canonical hash per name" for clearer error
-	// messages — operators want to see what the expected hash was.
-	firstCanonicalHash := make(map[string]string)
-	for _, c := range canonicals {
-		for _, p := range c {
-			if _, seen := firstCanonicalHash[p.Name]; !seen {
-				firstCanonicalHash[p.Name] = p.Hash
-			}
-		}
-	}
-
 	genesisNames := make(map[string]struct{}, len(genesis))
 	for _, p := range genesis {
 		genesisNames[p.Name] = struct{}{}
 	}
 
 	var divergences, minorities []AdvertisementMismatch
-	for _, p := range adv {
-		hashes, nameKnown := canon[p.Name]
-		if !nameKnown {
-			continue // new file, not yet in canonical — allowed
-		}
-		if _, hashOK := hashes[p.Hash]; hashOK {
-			continue // matches at least one canonical version
-		}
-		m := AdvertisementMismatch{
-			Name:          p.Name,
-			OwnHash:       p.Hash,
-			CanonicalHash: firstCanonicalHash[p.Name],
-		}
-		if _, isGenesis := genesisNames[p.Name]; isGenesis {
+	for _, m := range UndeliverableEntries(adv, canonicals) {
+		if _, isGenesis := genesisNames[m.Name]; isGenesis {
 			divergences = append(divergences, m)
 		} else {
 			minorities = append(minorities, m)
@@ -193,4 +155,53 @@ func CheckOwnAdvertisement(adv, genesis snapcfg.PreverifiedItems, canonicals []s
 func IsAdvertisementSelfCheckError(err error) bool {
 	var target *AdvertisementSelfCheckError
 	return errors.As(err, &target)
+}
+
+// UndeliverableEntries returns the advertised entries whose name the canonical
+// set holds under different bytes. A name canonical does not know is ours to
+// offer, and a matching hash is deliverable; anything else promises bytes no
+// peer will accept, because the file under that name is a different artefact.
+//
+// An unwind reaches this: it cuts a canonical range at its target, and the
+// merge ladder later rebuilds that name out of the cut file plus re-collated
+// steps, which cannot reproduce the original.
+func UndeliverableEntries(adv snapcfg.PreverifiedItems, canonicals []snapcfg.PreverifiedItems) []AdvertisementMismatch {
+	if len(canonicals) == 0 || len(adv) == 0 {
+		return nil
+	}
+
+	// name -> every hash any canonical gives it, and the first seen, which is
+	// what an operator wants to be told the expected bytes were.
+	canon := make(map[string]map[string]struct{})
+	firstCanonicalHash := make(map[string]string)
+	for _, c := range canonicals {
+		for _, p := range c {
+			hashes, ok := canon[p.Name]
+			if !ok {
+				hashes = make(map[string]struct{})
+				canon[p.Name] = hashes
+			}
+			hashes[p.Hash] = struct{}{}
+			if _, seen := firstCanonicalHash[p.Name]; !seen {
+				firstCanonicalHash[p.Name] = p.Hash
+			}
+		}
+	}
+
+	var out []AdvertisementMismatch
+	for _, p := range adv {
+		hashes, nameKnown := canon[p.Name]
+		if !nameKnown {
+			continue
+		}
+		if _, hashOK := hashes[p.Hash]; hashOK {
+			continue
+		}
+		out = append(out, AdvertisementMismatch{
+			Name:          p.Name,
+			OwnHash:       p.Hash,
+			CanonicalHash: firstCanonicalHash[p.Name],
+		})
+	}
+	return out
 }
