@@ -22,31 +22,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Belief is a granted role (spec/lean/Archival/Voter.lean): a quorum
-// denominator is the issuers the trust anchor granted, not the issuers a node
-// happens to have met. Advertising is the offer and must not carry the vote,
+// Admission is a granted role (spec/lean/Archival/Admission.lean): a quorum
+// denominator is the identities the trust anchor granted, not the issuers a node
+// happens to have met. Advertising is the offer and must not carry admission,
 // which is the same separation as offer_does_not_confer_quorum one step out -
 // there, the offer is refused; here, it cannot even enter the population.
-func TestVoteIsRecognisedAndDistinctFromAdvertise(t *testing.T) {
+func TestAdmitIsRecognisedAndDistinctFromAdvertise(t *testing.T) {
 	t.Parallel()
 
-	got, err := ParseCapabilities(string(CapVote))
+	got, err := ParseCapabilities(string(CapAdmit))
 	require.NoError(t, err)
-	require.Equal(t, []string{string(CapVote)}, got)
+	require.Equal(t, []string{string(CapAdmit)}, got)
 
-	require.Contains(t, AllCapabilities, CapVote)
-	require.NoError(t, validateCapability(string(CapVote)))
+	require.Contains(t, AllCapabilities, CapAdmit)
+	require.NoError(t, validateCapability(string(CapAdmit)))
 
-	require.NotEqual(t, CapAdvertise, CapVote, "advertising a manifest must not confer a vote on it")
+	require.NotEqual(t, CapAdvertise, CapAdmit, "advertising a manifest must not confer admission")
 
-	t.Run("granting snapshot:advertise does not grant snapshot:vote", func(t *testing.T) {
+	t.Run("granting snapshot:advertise does not grant snapshot:admit", func(t *testing.T) {
 		caps, err := ParseCapabilities(string(CapAdvertise))
 		require.NoError(t, err)
-		require.NotContains(t, caps, string(CapVote))
+		require.NotContains(t, caps, string(CapAdmit))
 	})
 
 	t.Run("a typo is still rejected", func(t *testing.T) {
-		_, err := ParseCapabilities("snapshot:vot")
+		_, err := ParseCapabilities("snapshot:admi")
 		require.Error(t, err)
 	})
 }

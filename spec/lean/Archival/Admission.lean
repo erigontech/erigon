@@ -1,23 +1,24 @@
 /-
-  Who is entitled to count, and as of when.
+  Who may admit to the archive, and as of when.
 
   `Roster.lean` establishes that the population a floor is measured against is
   agreed rather than incidental, and names the defect: today's denominator is
   whoever has been observed. This file supplies the two things that makes the
   roster a real object.
 
-  **Belief is a granted role.** The trust anchor delegates a voting role; an
-  issuer nobody granted is in no denominator, however much it advertises. That
+  **Admission is a granted role.** The trust anchor delegates the right to
+  admit content to the archive; an identity nobody granted is in no denominator,
+  however much it advertises. That
   separates belief from the offer in the one direction `offer_does_not_confer_
   quorum` could not reach: the offer is a self-assertion, so refusing it is
   enough, but the *population* cannot be assembled from self-assertions at all.
   A granted role is enumerable without having met anyone, which is what takes
   the denominator off the node's vantage point.
 
-  **A denominator belongs to an era.** A coordinate's population is the voters
-  the grant set held when that coordinate came into being, not the voters alive
-  when somebody asks. An original is pinned to when its range was produced. A
-  replacement — the same range re-packaged into a later format — is pinned to
+  **A denominator belongs to an era.** A coordinate's population is the
+  identities the grant set admitted when that coordinate came into being, not
+  those admitted when somebody asks. An original is pinned to when its range
+  was produced. A replacement — the same range re-packaged into a later format — is pinned to
   when it appeared, and gets a grace window, because the holders that will come
   to its format have not all come to it yet at the instant it lands.
 
@@ -44,15 +45,15 @@ namespace Archival
     not speak it can neither hold nor serve it. -/
 abbrev Format := Nat
 
-/-- The trust anchor's delegation of the voting role to one issuer: the window
-    it stands over, and which formats it covers. -/
+/-- The trust anchor's delegation of the admitting role to one identity: the
+    window it stands over, and which formats it covers. -/
 structure Grant where
   notBefore : Instant
   expires   : Instant
   speaks    : Format → Bool
 
-/-- What the anchor has granted. `none` is "never a voter" — the case that
-    makes belief a role rather than a behaviour. -/
+/-- What the anchor has granted. `none` is "may never admit" — the case that
+    makes admission a role rather than a behaviour. -/
 structure Anchor where
   granted : Issuer → Option Grant
 
@@ -60,9 +61,9 @@ structure Anchor where
 def standing (g : Grant) (t : Instant) : Bool :=
   decide (g.notBefore ≤ t) && decide (t ≤ g.expires)
 
-/-- An issuer is a voter for a format at an instant when the anchor granted it,
-    the grant stands then, and it covers that format. -/
-def voter (a : Anchor) (f : Format) (t : Instant) (i : Issuer) : Bool :=
+/-- An identity may admit for a format at an instant when the anchor granted
+    it, the grant stands then, and it covers that format. -/
+def admits (a : Anchor) (f : Format) (t : Instant) (i : Issuer) : Bool :=
   match a.granted i with
   | none   => false
   | some g => standing g t && g.speaks f
@@ -83,13 +84,14 @@ def graceOf : Provenance → Instant
   | .original _      => 0
   | .replacement _ g => g
 
-/-- The denominator for one coordinate: the granted voters for its format,
+/-- The denominator for one coordinate: the identities granted admission for
+    its format,
     standing somewhere in its era window. Note what this does not take — the
     time of asking, and the swarm. -/
 def population (a : Anchor) (f : Format) (pr : Provenance)
     (roster : List Issuer) : List Issuer :=
   roster.filter fun i =>
-    (List.range (graceOf pr + 1)).any fun d => voter a f (era pr + d) i
+    (List.range (graceOf pr + 1)).any fun d => admits a f (era pr + d) i
 
 /-- How many of a coordinate's population still hold a given piece. The
     numerator to `population`'s denominator. -/
@@ -109,21 +111,21 @@ theorem ungranted_issuer_never_counts
     (a : Anchor) (f : Format) (pr : Provenance) (roster : List Issuer)
     (i : Issuer) (hnone : a.granted i = none) :
     i ∉ population a f pr roster := by
-  simp [population, List.mem_filter, voter, hnone]
+  simp [population, List.mem_filter, admits, hnone]
 
 /-- **A grant that does not cover the format does not count for it.** A
     replacement's population is the issuers that speak its packaging, so a
-    voter on the old format is not evidence about the new one. -/
+    grant for the old format is not evidence about the new one. -/
 theorem wrong_format_does_not_count
     (a : Anchor) (f : Format) (pr : Provenance) (roster : List Issuer)
     (i : Issuer) (g : Grant)
     (hgrant : a.granted i = some g) (hfmt : g.speaks f = false) :
     i ∉ population a f pr roster := by
-  simp [population, List.mem_filter, voter, hgrant, hfmt]
+  simp [population, List.mem_filter, admits, hgrant, hfmt]
 
 /-! ## 2. The denominator belongs to the era -/
 
-/-- **A voter granted after the window does not join an old coordinate's
+/-- **A grant made after the window does not join an old coordinate's
     denominator.** This is era pinning itself: the figure for a range produced
     long ago is a fact about that time, so a later arrival cannot change what
     the coverage of that range is measured against. -/
@@ -135,14 +137,14 @@ theorem a_later_grant_does_not_count
     i ∉ population a f pr roster := by
   intro hmem
   have hany : ((List.range (graceOf pr + 1)).any
-      fun d => voter a f (era pr + d) i) = true :=
+      fun d => admits a f (era pr + d) i) = true :=
     (List.mem_filter.mp hmem).2
   obtain ⟨d, hd, hvote⟩ := List.any_eq_true.mp hany
   have hdle : d ≤ graceOf pr := by
     have := List.mem_range.mp hd
     omega
   have hnb : (g.notBefore : Nat) ≤ (era pr : Nat) + d := by
-    simp only [voter, hgrant, Bool.and_eq_true, standing,
+    simp only [admits, hgrant, Bool.and_eq_true, standing,
       decide_eq_true_eq] at hvote
     exact hvote.1.1
   have hwindow : era pr + d ≤ era pr + graceOf pr := Nat.add_le_add_left hdle _
@@ -206,7 +208,7 @@ theorem population_depends_only_on_the_grants
     (a a' : Anchor) (f : Format) (pr : Provenance) (roster : List Issuer)
     (hsame : ∀ i, a.granted i = a'.granted i) :
     population a f pr roster = population a' f pr roster := by
-  simp [population, voter, hsame]
+  simp [population, admits, hsame]
 
 /-- **Every grant assignment is realisable as an anchor.** The model rules out
     no granting scheme, which is the other half of the independence: not merely
@@ -215,5 +217,101 @@ theorem population_depends_only_on_the_grants
 theorem every_grant_assignment_is_an_anchor (gr : Issuer → Option Grant) :
     ∃ a : Anchor, ∀ i, a.granted i = gr i :=
   ⟨⟨gr⟩, fun _ => rfl⟩
+
+/-! ## 5. The default binding: the role sits on the root id
+
+  The general case is a delegation; the default, and what testing runs on, is
+  that the trust root holds the role by being the root — an authority role on
+  the root identity rather than a document it has to issue to itself. §4 is
+  what makes this cost nothing: it is one `Anchor` among others, so no rule
+  above distinguishes it from a delegated population. -/
+
+/-- The anchor a root-held role amounts to: the roots are the admitters, over
+    the
+    window the roots are trusted for, for every format. -/
+def rootAnchor (isRoot : Issuer → Bool) (from_ until_ : Instant) : Anchor :=
+  { granted := fun i =>
+      if isRoot i then
+        some { notBefore := from_, expires := until_, speaks := fun _ => true }
+      else none }
+
+/-- **A root holds the role by being a root.** No delegation to itself, which
+    is what lets a fresh chain have a population before anyone has issued
+    anything. -/
+theorem a_root_holds_the_role
+    (isRoot : Issuer → Bool) (from_ until_ : Instant) (f : Format) (t : Instant)
+    (i : Issuer) (hroot : isRoot i = true)
+    (hfrom : from_ ≤ t) (huntil : t ≤ until_) :
+    admits (rootAnchor isRoot from_ until_) f t i = true := by
+  simp [admits, rootAnchor, hroot, standing, hfrom, huntil]
+
+/-- **A non-root cannot admit under the default.** Inherited from the general
+    rule rather than restated: under `rootAnchor` a non-root has no grant at
+    all, so `ungranted_issuer_never_counts` already covers it. -/
+theorem a_non_root_cannot_admit_by_default
+    (isRoot : Issuer → Bool) (from_ until_ : Instant) (f : Format)
+    (pr : Provenance) (roster : List Issuer) (i : Issuer)
+    (hnot : isRoot i = false) :
+    i ∉ population (rootAnchor isRoot from_ until_) f pr roster :=
+  ungranted_issuer_never_counts _ f pr roster i (by simp [rootAnchor, hnot])
+
+/-- **One root is a population of one.** The degenerate reading is legitimate,
+    not a bug to guard against: a single-root deployment has a denominator of
+    one, and one holder out of it is a true full reading. A model that treated
+    this as vacuous would be assuming the population is absolute, and it never
+    was. -/
+theorem a_single_root_is_a_population_of_one :
+    ∃ (isRoot : Issuer → Bool) (f : Format) (pr : Provenance) (i : Issuer),
+      population (rootAnchor isRoot 0 9) f pr [i] = [i] := by
+  refine ⟨fun _ => true, 0, .original 0, 0, ?_⟩
+  decide
+
+/-! ## 6. The grant names a key, not an identity
+
+  A grant's subject is spelled `did#key`: the identity, and the fragment naming
+  the verification method that may exercise the role. The two halves answer
+  different questions and collapsing them loses one of them — the identity says
+  **who counts**, the fragment says **what may sign**. An identity rotates its
+  keys, so a grant naming only the identity would be inherited silently by
+  whatever key came next. -/
+
+/-- A `did#key` reference: one key of one identity. -/
+structure KeyRef where
+  did : Nat
+  key : Nat
+
+/-- The admitting identity a key reference belongs to. Counting is per identity
+    — this is where one voice per identity is enforced, and it is why two keys of
+    one identity cannot be two members. -/
+def holder (r : KeyRef) : Issuer := r.did
+
+/-- Grants as the anchor actually issues them: against key references. -/
+structure KeyAnchor where
+  grantedTo : KeyRef → Option Grant
+
+/-- Whether a specific key may exercise the role at an instant. -/
+def exercises (ka : KeyAnchor) (f : Format) (t : Instant) (r : KeyRef) : Bool :=
+  match ka.grantedTo r with
+  | none   => false
+  | some g => standing g t && g.speaks f
+
+/-- **A key the grant does not name cannot exercise the role, even under an
+    identity that holds it.** So a rotation does not inherit the role: the new
+    key is outside the grant until the anchor names it. Naming only the identity
+    would make every future key of it an admitter by default, which is authority
+    granted to a key that did not exist when the grant was made. -/
+theorem a_rotated_key_does_not_inherit_the_role
+    (ka : KeyAnchor) (f : Format) (t : Instant) (held rotated : KeyRef)
+    (_hsame : rotated.did = held.did)
+    (hfresh : ka.grantedTo rotated = none) :
+    exercises ka f t rotated = false := by
+  simp [exercises, hfresh]
+
+/-- **Two keys of one identity are one member.** The fragment distinguishes what
+    may sign; it does not multiply the denominator. An identity that names two
+    keys has not become two members of the population. -/
+theorem two_keys_of_one_identity_are_one_member
+    (a b : KeyRef) (hsame : a.did = b.did) : holder a = holder b := by
+  simp [holder, hsame]
 
 end Archival

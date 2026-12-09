@@ -79,18 +79,33 @@ it rather than the definition of it.
 ## Which population a count is measured against
 
 The denominator is a **granted role, pinned to an era**. Both halves are
-load-bearing and `Archival/Voter.lean` states them as rules.
+load-bearing and `Archival/Admission.lean` states them as rules.
 
-**Belief is granted, not exhibited.** The trust anchor delegates a voting role
-— a UCAN delegation carrying `snapshot:vote`, with the delegation's
-`NotBefore`/`Expires` as the window it stands over. An issuer nobody granted is
-in no denominator however much it advertises. This is what takes the population
-off the node's vantage point: a grant set is enumerable without having met
-anyone, where an observed-issuer set never can be. It is also the separation
-`offer_does_not_confer_quorum` could not reach — that rule refuses a
-self-assertion as evidence, but a *population* cannot be assembled from
-self-assertions at all, so the vote must be a different capability from
-`snapshot:advertise` rather than a reading of it.
+**Admission is granted, not exhibited.** The role names the identities that may
+admit content to the archive. It is a UCAN delegation carrying `snapshot:admit`,
+with the delegation's `NotBefore`/`Expires` as the window it stands over. An
+identity nobody granted is in no denominator however much it advertises. This is
+what takes the population off the node's vantage point: a grant set is
+enumerable without having met anyone, where an observed-issuer set never can be.
+It is also the separation `offer_does_not_confer_quorum` could not reach — that
+rule refuses a self-assertion as evidence, but a *population* cannot be
+assembled from self-assertions at all, so admission must be a different
+capability from `snapshot:advertise` rather than a reading of it.
+
+**The subject is spelled `did#key`.** A grant names the identity and the
+fragment identifying the verification method that may exercise it. The two
+halves answer different questions and collapsing them loses one: the identity
+says **who counts**, the fragment says **what may sign**. Naming only the
+identity would make every future key of it an admitter by default — authority
+granted to a key that did not exist when the grant was made — so a rotation does
+not inherit the role until the anchor names the new key. Counting stays per
+identity: two keys of one identity are one member of the population, not two.
+
+**The default is that the role sits on the root id.** It is an authority role on
+the trust root identity rather than a document the root issues to itself, which
+is what lets a fresh chain — and every test — have a population before anything
+has been delegated. A single-root deployment then has a denominator of one, and
+one holder out of it is a true full reading rather than a degenerate one.
 
 **A denominator belongs to an era, not to now.** A coordinate's population is
 the voters the grant set held when that coordinate came into being:
@@ -115,9 +130,10 @@ population is scarcity rather than evidence against it" — carried from the
 numerator to the denominator.
 
 **How the role is granted is deliberately out of scope here.** UCAN delegation
-is the mechanism chosen now; it will vary — a root delegation, a chain of them,
+is the mechanism, and the root-held role above is the default binding of it; it
+will vary — a root delegation, a chain of them,
 a configured set, a governance act — and no rule above may move when it does.
-`Voter.lean` holds the model to that: `population_depends_only_on_the_grants`
+`Admission.lean` holds the model to that: `population_depends_only_on_the_grants`
 says two anchors handing out the same grants give the same denominator whatever
 produced them, and `every_grant_assignment_is_an_anchor` says no granting
 scheme is excluded. A mechanism leaking into the denominator is how the

@@ -187,30 +187,33 @@ margin observable before a node prunes. The one requirement is that it derive
 its denominator from the same place `quorum()` does, so the roster fix corrects
 both at once instead of leaving a second population behind.
 
-## Archival.Voter
-`Voter.lean` answers the question `Residency.lean` left open and `Roster.lean`
-only named: *which* population a count is measured against. Belief is a role
-granted by the trust anchor, and a coordinate's denominator is pinned to the
-era it came into being.
+## Archival.Admission
+`Admission.lean` answers the question `Residency.lean` left open and
+`Roster.lean` only named: *which* population a count is measured against. The
+role names the identities that may admit content to the archive, granted by the
+trust anchor as a UCAN delegation whose subject is a `did#key`, and a
+coordinate's denominator is pinned to the era it came into being.
 
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
-| `Voter.Grant`, `Voter.voter` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/capabilities.go` `CapVote` | — | **unwired** |
-| `Voter.ungranted_issuer_never_counts` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
-| `Voter.wrong_format_does_not_count` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
-| `Voter.era`, `Voter.graceOf`, `Voter.a_later_grant_does_not_count`, `Voter.grace_admits_a_late_adopter` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
-| `Voter.population`, `Voter.replication`, `Voter.replication_le_population`, `Voter.pruning_lowers_the_count_not_the_denominator` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
-| `Voter.population_depends_only_on_the_grants`, `Voter.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.Grant`, `Admission.admits` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/capabilities.go` `CapAdmit` | — | **unwired** |
+| `Admission.ungranted_issuer_never_counts` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.wrong_format_does_not_count` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.era`, `Admission.graceOf`, `Admission.a_later_grant_does_not_count`, `Admission.grace_admits_a_late_adopter` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.population`, `Admission.replication`, `Admission.replication_le_population`, `Admission.pruning_lowers_the_count_not_the_denominator` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
+| `Admission.population_depends_only_on_the_grants`, `Admission.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.KeyRef`, `Admission.holder`, `Admission.exercises`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 
-`CapVote` is **unwired on purpose** and says so in its own doc comment: the name
-is registered because an unrecognised capability is rejected at parse time,
+`CapAdmit` is **unwired on purpose** and says so in its own doc comment: the
+name is registered because an unrecognised capability is rejected at parse time,
 which would otherwise make it undelegatable later — the same reason
 `CapAuxServe` exists. Nothing grants it and the quorum denominator still counts
 observed issuers (`CanonicalView.quorum`'s `n := len(v.issuers)`), so the defect
 `Roster.lean` names is open.
 
-Three things the implementation cannot do yet, found by reading it rather than
-assuming, and each one a prerequisite for the era rule:
+Four things the implementation cannot do yet, found by reading it rather than
+assuming, and each one a prerequisite for a rule above:
 
 * `CanonicalView.issuers` is a flat cumulative set with **no times** — persisted
   as a bare hex list — so "the voters as of instant T" is not reconstructible
@@ -222,6 +225,10 @@ assuming, and each one a prerequisite for the era rule:
 * `GC(now)` drops a whole entry after `DefaultCanonicalGCWindow` (24h) of
   nobody advertising it, which makes that map a liveness cache rather than the
   history an era needs.
+* `scid.ParseDID` accepts a bare `did:scid:<base58>` only — a `did#key`
+  fragment fails its length check, so the subject spelling the rule requires
+  cannot be parsed yet. `scid.State` carries `Authorities [][]byte` with no
+  role attached, so the root-held default has nowhere to say it either.
 
 Worth recording how both rows got here: the first draft of this section claimed
 `Holders` implemented `available` and that the lapsed-lease rule was

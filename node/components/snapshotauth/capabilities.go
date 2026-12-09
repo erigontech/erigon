@@ -47,12 +47,12 @@ const (
 	// would otherwise make the name undelegatable later.
 	CapAuxServe Capability = "aux:serve"
 
-	// spec:Voter.Grant
-	// CapVote authorises the audience to count towards a quorum
-	// denominator: belief is a granted role, so an issuer the trust anchor
-	// never delegated to is in no population however much it advertises
-	// (spec/lean/Archival/Voter.lean). Deliberately not implied by
-	// CapAdvertise - the offer and the vote are two readings of one
+	// spec:Admission.Grant
+	// CapAdmit names an identity that may admit content to the archive, and
+	// so counts towards a quorum denominator: admission is a granted role, so
+	// an identity the trust anchor never delegated to is in no population
+	// however much it advertises (spec/lean/Archival/Admission.lean). Deliberately not implied by
+	// CapAdvertise - the offer and the admission are two readings of one
 	// document, and a denominator assembled from offers is a denominator
 	// assembled from self-assertions.
 	//
@@ -64,7 +64,7 @@ const (
 	// counts observed issuers. Registered here because an unrecognised
 	// capability is rejected at parse time, which would otherwise make the
 	// name undelegatable later.
-	CapVote Capability = "snapshot:vote"
+	CapAdmit Capability = "snapshot:admit"
 
 	// CapDelegate authorises the audience to issue further
 	// delegations under a chain rooted at this delegation. Without
@@ -108,7 +108,7 @@ var AllCapabilities = []Capability{
 	CapAdvertise,
 	CapServe,
 	CapAuxServe,
-	CapVote,
+	CapAdmit,
 	CapDelegate,
 }
 
