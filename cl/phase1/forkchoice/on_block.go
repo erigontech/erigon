@@ -53,23 +53,10 @@ var (
 	ErrForkSchemaSlotMismatch        = errors.New("block schema fork disagrees with the fork implied by its slot")
 )
 
-func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock) error {
-	expectedBlobHashes := []common.Hash{}
+func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock, expectedBlobHashes []common.Hash) error {
 	transactions, err := types.DecodeTransactions(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
 	if err != nil {
 		return fmt.Errorf("unable to decode transactions: %w", err)
-	}
-	block.Body.BlobKzgCommitments.Range(func(index int, value *cltypes.KZGCommitment, length int) bool {
-		var kzg common.Hash
-		kzg, err = utils.KzgCommitmentToVersionedHash(common.Bytes48(*value))
-		if err != nil {
-			return false
-		}
-		expectedBlobHashes = append(expectedBlobHashes, kzg)
-		return true
-	})
-	if err != nil {
-		return err
 	}
 
 	maxBlobsPerBlock := cfg.MaxBlobsPerBlockByVersion(block.Version())
@@ -352,7 +339,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return err
 			}
 			if block.Version() >= clparams.DenebVersion {
-				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block); err != nil {
+				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block, versionedHashes); err != nil {
 					return invalidKzgCommitmentsError(err)
 				}
 			}

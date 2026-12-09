@@ -508,10 +508,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedError(fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)),
-		}, nil
+		err := fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
+		return invalidPayloadStatus(err), nil
 	}
 
 	// A header error only skips the early sender recovery, as the block validation rejects the header
@@ -554,20 +552,14 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return invalidTransactionStatus, nil
 	}
 	if blockAccessListErr != nil {
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedError(blockAccessListErr),
-		}, nil
+		return invalidPayloadStatus(blockAccessListErr), nil
 	}
 	if sendersRecovery != nil {
 		e.executionService.AddSendersRecovery(blockHash, sendersRecovery)
 	}
 	if blockAccessList != nil {
 		if err = blockAccessList.ValidateForBlock(header.GasLimit, len(transactions)); err != nil {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedError(err),
-			}, nil
+			return invalidPayloadStatus(err), nil
 		}
 	}
 
@@ -657,10 +649,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	payloadStatus, err := e.HandleNewPayload(ctx, "NewPayload", block, witnessOut)
 	if err != nil {
 		if errors.Is(err, rules.ErrInvalidBlock) {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedError(err),
-			}, nil
+			return invalidPayloadStatus(err), nil
 		}
 		return nil, err
 	}
@@ -1270,12 +1259,12 @@ func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.
 	return resp, nil
 }
 
-func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, lookupErr error) (*engine_types.PayloadStatus, error) {
-	// Cache the rejection even if the ancestor lookup fails. Body lookups by hash
-	// use the cache to report rejected bodies as missing.
+func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, lookupOrPurgeErr error) (*engine_types.PayloadStatus, error) {
+	// Cache the rejection even if the ancestor lookup or block purge fails.
+	// Body lookups by hash must still report the rejected body as missing.
 	latestValidHash := e.blockDownloader.ReportBadHeaderWithParent(hash, parent, ancestor, reason)
-	if lookupErr != nil {
-		return nil, lookupErr
+	if lookupOrPurgeErr != nil {
+		return nil, lookupOrPurgeErr
 	}
 	status := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidHash}
 	if reason != "" {

@@ -487,8 +487,7 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 			getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
 			isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
 		}
-		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		srv := newBlobValidationTestServer(t, cfg, stub)
 		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
@@ -520,8 +519,7 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 	})
 	t.Run("stored parent awaiting validation", func(t *testing.T) {
 		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(header.ParentHash, parent)}
-		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		srv := newBlobValidationTestServer(t, cfg, stub)
 		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
@@ -534,10 +532,8 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 		require.Equal(t, &header.ParentHash, fcu.PayloadStatus.LatestValidHash)
 	})
 
-	stub := &stubExecutionModule{}
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-	downloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
-	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+	srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{})
+	srv.blockDownloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
 	srv.test = true
 
 	status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
