@@ -347,7 +347,7 @@ func (ts *TransactionState) Reset() {
 	ts.txIndex = 0
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.setVersionMap(NewVersionMap(nil))
 	ts.noConflictDetection = false
 	ts.noOrigins = false
