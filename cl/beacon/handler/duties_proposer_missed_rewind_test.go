@@ -84,6 +84,40 @@ func TestHistoricalProposerDutiesMissedEpochPendingProgress(t *testing.T) {
 	}
 }
 
+func TestHistoricalProposerDutiesMissedEpochWithoutSeedRandaoMix(t *testing.T) {
+	const epoch = uint64(4)
+	for _, fork := range []struct {
+		name  string
+		apply func(cfg *clparams.BeaconChainConfig)
+	}{
+		{name: "bellatrix", apply: func(*clparams.BeaconChainConfig) {}},
+		{name: "fulu fork epoch", apply: func(cfg *clparams.BeaconChainConfig) {
+			cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = epoch, epoch, epoch, epoch
+			cfg.InitializeForkSchedule()
+		}},
+	} {
+		for _, version := range []string{"v1", "v2"} {
+			t.Run(fork.name+"/"+version, func(t *testing.T) {
+				path := "/eth/" + version + "/validator/duties/proposer/4"
+				h, _, _, _ := missedEpochSetup(t, 160)
+				fork.apply(h.beaconChainCfg)
+				status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+				require.Equal(t, http.StatusOK, status, body)
+
+				h, db, _, _ := missedEpochSetup(t, 160)
+				cfg := h.beaconChainCfg
+				fork.apply(cfg)
+				seedEpoch := epoch - cfg.MinSeedLookahead - 1
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(seedEpoch*cfg.SlotsPerEpoch))
+				}))
+				status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+				require.Equal(t, http.StatusInternalServerError, status, body)
+			})
+		}
+	}
+}
+
 func TestHistoricalProposerDutiesMissedEpochReplayRewind(t *testing.T) {
 	h, _, table, hr := missedEpochSetup(t, 160)
 	hr.hook = func(slot uint64) {

@@ -450,11 +450,9 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("active validators not found for slot %d", expectedSlot))
 	}
 
-	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) %
-		a.beaconChainCfg.EpochsPerHistoricalVector
-	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, expectedSlot, mixPosition)
+	mix, err := a.readProposerSeedMix(stateGetter, epoch, expectedSlot)
 	if err != nil {
-		return nil, a.historicalDutyRandaoError(err)
+		return nil, err
 	}
 
 	historicalState := raw.New(a.beaconChainCfg)
@@ -476,6 +474,16 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return nil, err
 	}
 	return duties, nil
+}
+
+func (a *ApiHandler) readProposerSeedMix(stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) (common.Hash, error) {
+	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) %
+		a.beaconChainCfg.EpochsPerHistoricalVector
+	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, expectedSlot, mixPosition)
+	if err != nil {
+		return common.Hash{}, a.historicalDutyRandaoError(err)
+	}
+	return mix, nil
 }
 
 // proposerDutiesForMissedEpoch advances the last canonical state before an epoch
@@ -512,6 +520,11 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 			return nil, a.missingValidatorTableCoverage(epoch, *slot)
 		}
 		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at canonical block slot %d is unavailable for missed epoch %d", *slot, epoch))
+	}
+	if priorState.Version() < clparams.FuluVersion {
+		if _, err := a.readProposerSeedMix(stateGetter, epoch, expectedSlot); err != nil {
+			return nil, err
+		}
 	}
 	if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
 		return nil, err
