@@ -121,9 +121,9 @@ type Action int32
 
 const (
 	Action_STORAGE     Action = 0 // Change only in the storage
-	Action_UPSERT      Action = 1 // Change of balance or nonce (and optionally storage)
-	Action_CODE        Action = 2 // Change of code (and optionally storage)
-	Action_UPSERT_CODE Action = 3 // Change in (balance or nonce) and code (and optionally storage)
+	Action_UPSERT      Action = 1 // Account record, with optional storage changes
+	Action_CODE        Action = 2 // Bytecode, with optional storage changes
+	Action_UPSERT_CODE Action = 3 // Account record and bytecode, with optional storage changes
 	Action_REMOVE      Action = 4 // Account is deleted
 )
 
@@ -614,14 +614,17 @@ func (x *StateChangeBatch) GetStateChangesIncomplete() bool {
 
 // StateChange - changes done by 1 block or by 1 unwind
 type StateChange struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Direction     Direction              `protobuf:"varint,1,opt,name=direction,proto3,enum=remote.Direction" json:"direction,omitempty"`
-	BlockHeight   uint64                 `protobuf:"varint,2,opt,name=block_height,json=blockHeight,proto3" json:"block_height,omitempty"`
-	BlockHash     *typesproto.H256       `protobuf:"bytes,3,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
-	Changes       []*AccountChange       `protobuf:"bytes,4,rep,name=changes,proto3" json:"changes,omitempty"`
-	Txs           [][]byte               `protobuf:"bytes,5,rep,name=txs,proto3" json:"txs,omitempty"` // enable by withTransactions=true
-	BlockTime     uint64                 `protobuf:"varint,6,opt,name=block_time,json=blockTime,proto3" json:"block_time,omitempty"`
-	SlotNumber    *uint64                `protobuf:"varint,7,opt,name=slot_number,json=slotNumber,proto3,oneof" json:"slot_number,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Direction   Direction              `protobuf:"varint,1,opt,name=direction,proto3,enum=remote.Direction" json:"direction,omitempty"`
+	BlockHeight uint64                 `protobuf:"varint,2,opt,name=block_height,json=blockHeight,proto3" json:"block_height,omitempty"`
+	BlockHash   *typesproto.H256       `protobuf:"bytes,3,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
+	// Apply entries in order. The same address can appear more than once.
+	// REMOVE invalidates the account and all code and storage cached for that
+	// address, including storage slots absent from this message.
+	Changes       []*AccountChange `protobuf:"bytes,4,rep,name=changes,proto3" json:"changes,omitempty"`
+	Txs           [][]byte         `protobuf:"bytes,5,rep,name=txs,proto3" json:"txs,omitempty"` // enable by withTransactions=true
+	BlockTime     uint64           `protobuf:"varint,6,opt,name=block_time,json=blockTime,proto3" json:"block_time,omitempty"`
+	SlotNumber    *uint64          `protobuf:"varint,7,opt,name=slot_number,json=slotNumber,proto3,oneof" json:"slot_number,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

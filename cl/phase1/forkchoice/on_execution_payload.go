@@ -293,13 +293,16 @@ func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
 		return fmt.Errorf("failed to get domain: %w", err)
 	}
 
-	// Compute signing root
-	signingRoot, err := fork.ComputeSigningRoot(envelope, domain)
+	return VerifyEnvelopeSignature(signedEnvelope, domain, pk)
+}
+
+// VerifyEnvelopeSignature verifies the signature of the envelope message under the given domain.
+func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, domain []byte, pk [48]byte) error {
+	signingRoot, err := fork.ComputeSigningRoot(signedEnvelope.Message, domain)
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
 
-	// Verify BLS signature
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])
 	if err != nil {
 		return fmt.Errorf("signature verification error: %w", err)
@@ -930,10 +933,16 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		}
 	}
 	for hash, p := range unreferenced {
-		if p.roots == nil {
-			f.invalidatedExecutionPayloads.Delete(hash)
-		} else {
+		switch {
+		case p.roots != nil:
 			f.optimisticPayloads.Delete(hash)
+		case len(f.executionPayloadRoots[hash]) != 0:
+			// Drop the parent link but keep the verdict while a beacon root still carries the
+			// payload: an import of that root can be in flight, and the bounded status caches
+			// can evict it. Evicting the last root from verifiedExecutionPayloadHashes removes it.
+			f.invalidatedExecutionPayloads.Store(hash, nil)
+		default:
+			f.invalidatedExecutionPayloads.Delete(hash)
 		}
 	}
 }
@@ -1065,6 +1074,19 @@ func (f *ForkChoiceStore) justifiedChainDownTo(slot uint64) map[common.Hash]stru
 		chain[root] = struct{}{}
 		root = header.ParentRoot
 	}
+}
+
+// rejectInvalidatedPayloadLocked rejects a pre-Gloas block whose payload is already known to be invalid.
+func (f *ForkChoiceStore) rejectInvalidatedPayloadLocked(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
+	executionBlockHash := block.Body.ExecutionPayload.BlockHash
+	if !f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
+		return nil
+	}
+	f.markPayloadStatusLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
+	if err := f.optimisticStore.InvalidateBlock(blockRoot, block); err != nil {
+		return fmt.Errorf("failed to remove block from optimistic store: %w", err)
+	}
+	return invalidBlockError(errors.New("block is invalid"))
 }
 
 func (f *ForkChoiceStore) payloadInvalidatedLocked(blockRoot, executionBlockHash common.Hash) bool {

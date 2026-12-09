@@ -21,12 +21,14 @@ package types
 
 import (
 	"bytes"
-	"fmt"
 	"io"
+	"slices"
+	"sync"
+
+	keccak "github.com/erigontech/fastkeccak"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	"github.com/erigontech/erigon/execution/rlp"
 )
@@ -37,128 +39,7 @@ type DerivableList interface {
 }
 
 func DeriveSha(list DerivableList) common.Hash {
-	if list.Len() < 1 {
-		return empty.RootHash
-	}
-
-	var curr bytes.Buffer
-	var succ bytes.Buffer
-	var value bytes.Buffer
-
-	hb := trie.NewHashBuilder(false)
-
-	hb.Reset()
-	curr.Reset()
-	succ.Reset()
-
-	hexWriter := &hexWriter{&succ}
-
-	var groups, branches, hashes []uint16
-	var leafData trie.GenStructStepLeafData
-
-	traverseInLexOrder(list, func(i int, next int) {
-		curr.Reset()
-		curr.Write(succ.Bytes())
-		succ.Reset()
-
-		if next >= 0 {
-			encodeUint(uint(next), hexWriter)
-			if err := hexWriter.Commit(); err != nil {
-				panic(fmt.Errorf("fatal in DeriveSha: %w", err))
-			}
-		}
-
-		value.Reset()
-
-		if curr.Len() > 0 {
-			list.EncodeIndex(i, &value)
-			leafData.Value = rlp.RlpEncodedBytes(value.Bytes())
-			groups, branches, hashes, _ = trie.GenStructStep(retain, curr.Bytes(), succ.Bytes(), hb, nil /* hashCollector */, &leafData, groups, branches, hashes, false)
-		}
-	})
-
-	hash, _ := hb.RootHash()
-	return hash
-}
-
-type bytesWriter interface {
-	WriteByte(byte) error
-}
-
-// hexTapeWriter hex-encodes data and writes it directly to a tape.
-type hexWriter struct {
-	w io.ByteWriter
-}
-
-func (w *hexWriter) WriteByte(b byte) error {
-	if err := w.w.WriteByte(b / 16); err != nil {
-		return err
-	}
-	return w.w.WriteByte(b % 16)
-}
-
-func (w *hexWriter) Commit() error {
-	return w.w.WriteByte(16)
-}
-
-func adjustIndex(i int, l int) int {
-	if i >= 0 && i < 127 && i < l-1 {
-		return i + 1
-	} else if i == 127 || (i < 127 && i >= l-1) {
-		return 0
-	}
-	return i
-}
-
-// traverseInLexOrder traverses the list indices in the order suitable for HashBuilder.
-// HashBuilder requires keys to be in the lexicographical order. Our keys are unit indices in RLP encoding in hex.
-// In RLP encoding 0 is 0080 where 1 is 000110, 2 is 000210, etc up until 128 which is 0801080010.
-// So, knowing that we can order indices in the right order even w/o really sorting them. Only 0 is misplaced, and should take the position after 127.
-// So, in the end we transform [0,...,127,128,...n] to [1,...,127,0,128,...,n] which will be [000110....070f10, 080010, 0801080010....] in hex encoding.
-func traverseInLexOrder(list DerivableList, traverser func(int, int)) {
-	for i := -1; i < list.Len(); i++ {
-		adjustedIndex := adjustIndex(i, list.Len())
-		nextIndex := i + 1
-		if nextIndex >= list.Len() {
-			nextIndex = -1
-		}
-		nextIndex = adjustIndex(nextIndex, list.Len())
-
-		traverser(adjustedIndex, nextIndex)
-	}
-}
-
-func retain(_ []byte) bool {
-	return false
-}
-
-func encodeUint(i uint, buffer bytesWriter) {
-	if i == 0 {
-		_ = buffer.WriteByte(byte(rlp.EmptyStringCode))
-		return
-	}
-
-	if i < 128 {
-		_ = buffer.WriteByte(byte(i))
-		return
-	}
-
-	size := intsize(i)
-	_ = buffer.WriteByte(rlp.EmptyStringCode + byte(size))
-	for j := 1; j <= size; j++ {
-		shift := uint((size - j) * 8)
-		w := byte(i >> shift)
-		_ = buffer.WriteByte(w)
-	}
-}
-
-// intsize computes the minimum number of bytes required to store i.
-func intsize(i uint) (size int) {
-	for size = 1; ; size++ {
-		if i >>= 8; i == 0 {
-			return size
-		}
-	}
+	return trie.DeriveListRoot(list.Len(), list.EncodeIndex)
 }
 
 func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
@@ -172,6 +53,102 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	return crypto.Keccak256Hash(binary), nil
+}
+
+// TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
+// the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
+// the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
+// without one, SumMany256 is a Sum256 loop, so each encoding is hashed when it is added, uncopied.
+type TxnEncodings struct {
+	batch  bool
+	buf    []byte
+	msgs   [][]byte   // the encodings not hashed yet: slices of buf, or of its older arrays if it grew
+	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
+}
+
+// txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
+// the txns of almost every mainnet block (p99 366 KiB, 6 of the last 10,000 blocks above 512 KiB),
+// so a block is hashed in one call, and small enough to stay in L2. buf grows to at most this plus one txn.
+const txnEncodingsBatch = 512 << 10
+
+// maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one huge
+// transaction does not pin its memory.
+const maxPooledTxnEncodings = 4 << 20
+
+var txnEncodingsPool = sync.Pool{New: func() any { return new(TxnEncodings) }}
+
+// NewTxnEncodings returns an empty TxnEncodings for a block of up to n txns; Release hands its
+// buffers to the next one.
+func NewTxnEncodings(n int) *TxnEncodings {
+	return newTxnEncodings(n, keccak.SumManyLanes() > 1)
+}
+
+func newTxnEncodings(n int, batch bool) *TxnEncodings {
+	e := txnEncodingsPool.Get().(*TxnEncodings)
+	e.batch = batch
+	e.hashes = make([][32]byte, 0, n)
+	return e
+}
+
+// reset empties e for the next block. It is false when e keeps a buffer too large to reuse.
+func (e *TxnEncodings) reset() bool {
+	clear(e.msgs)
+	e.msgs, e.hashes = e.msgs[:0], nil
+	if cap(e.buf) > maxPooledTxnEncodings {
+		e.buf = nil
+		return false
+	}
+	e.buf = e.buf[:0]
+	return true
+}
+
+// Release ends the use of e.
+func (e *TxnEncodings) Release() {
+	if e.reset() {
+		txnEncodingsPool.Put(e)
+	}
+}
+
+// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
+// only its RLP string wrapper, if any, is removed, its fields are not checked again.
+func (e *TxnEncodings) Add(stored []byte) error {
+	binary := stored
+	if TypedTransactionMarshalledAsRlpString(stored) {
+		var err error
+		if binary, _, err = rlp.SplitString(stored); err != nil {
+			return err
+		}
+	}
+	if !e.batch {
+		e.hashes = append(e.hashes, keccak.Sum256(binary))
+		return nil
+	}
+	start := len(e.buf)
+	e.buf = append(e.buf, binary...)
+	e.msgs = append(e.msgs, e.buf[start:])
+	if len(e.buf) >= txnEncodingsBatch {
+		e.hashBatch()
+	}
+	return nil
+}
+
+// hashBatch hashes the encodings added since the last batch and empties buf.
+func (e *TxnEncodings) hashBatch() {
+	n := len(e.hashes)
+	e.hashes = slices.Grow(e.hashes, len(e.msgs))[:n+len(e.msgs)]
+	keccak.SumMany256(e.msgs, e.hashes[n:])
+	clear(e.msgs)
+	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
+}
+
+// CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
+func (e *TxnEncodings) CacheHashes(txs []Transaction) {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	for i, txn := range txs[:len(e.hashes)] {
+		txn.setCachedHash((*common.Hash)(&e.hashes[i]))
+	}
 }
 
 func RlpHash(x any) common.Hash {

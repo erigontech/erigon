@@ -133,8 +133,8 @@ default: all
 
 ## go-version:                        print and verify go version
 go-version:
-	@if [ $(shell $(GO) version | cut -c 16-17) -lt 26 ]; then \
-		echo "minimum required Golang version is 1.26"; \
+	@if [ $(shell $(GO) version | cut -c 16-17) -lt 27 ]; then \
+		echo "minimum required Golang version is 1.27"; \
 		exit 1 ;\
 	fi
 
@@ -364,6 +364,10 @@ check-large-files:
 ## test-check-large-files:          test the large-file checker itself
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
+
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
 
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))

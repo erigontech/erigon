@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -1091,9 +1092,10 @@ func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 }
 
 // A caller that waits for a same-root import releases f.mu after its NOT_VALIDATED verdict.
-// If the payload is resolved VALID or INVALID in that window, the caller must not put the root back
-// into the optimistic store when it resumes: nothing would remove it again. Without a
-// recorded verdict the root has to stay optimistic, even if its tracking entry is gone.
+// If the payload is resolved VALID in that window, the caller must not put the root back into
+// the optimistic store when it resumes: nothing would remove it again. An INVALID payload
+// rejects the block. Without a recorded verdict the root has to stay optimistic, even if its
+// tracking entry is gone.
 func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1165,9 +1167,10 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 			store.mu.Unlock()
 
 			err = awaitOnBlock(t, done)
-			// For an INVALID payload this test checks only that the root is not optimistic,
-			// whether or not the block is imported.
-			if !tc.invalid {
+			if tc.invalid {
+				require.ErrorIs(t, err, ErrBlockInvalid)
+				requireBlockNotAdded(t, store, block)
+			} else {
 				require.NoError(t, err)
 				_, ok := store.forkGraph.GetHeader(blockRoot)
 				require.True(t, ok)
@@ -1219,4 +1222,60 @@ func TestValidPayloadValidatesOptimisticAncestorsBehindPrunedForwardSyncBlock(t 
 
 	require.False(t, store.optimisticStore.IsOptimistic(bd4Root))
 	require.False(t, store.optimisticStore.IsOptimistic(rootR))
+}
+
+func TestLateValidReplyAfterChildImportKeepsStallGateClosed(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	for _, block := range blocks[:2] {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	head, _, err := store.GetHead(nil)
+	require.NoError(t, err)
+	child := blocks[2]
+	require.Equal(t, child.Block.ParentRoot, head)
+	headState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnHeadState(headState))
+	store.MarkStallObserved(child.Block.Slot, store.HighestSeen())
+	require.True(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished())
+	store.OnTick(slotStartTimeMs(store, child.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), child, false, true, false))
+	store.OnHeadPayloadValidated(head, blocks[1].Block.Body.ExecutionPayload.BlockHash)
+	require.Equal(t, head, store.validatedHead)
+	selected, _, known := store.syncedDataManager.SelectedHead()
+	require.True(t, known, "the child import and the late VALID reply dropped the synced selection")
+	require.Equal(t, head, selected)
+	require.Falsef(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished(),
+		"stall gate open on head slot %d after importing child at slot %d", blocks[1].Block.Slot, child.Block.Slot)
+}
+
+func TestChildImportClosesStallGateSelectedDuringValidation(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	store := newBlockTestStore(t, anchor)
+	parent, child := blocks[0], blocks[1]
+	store.OnTick(slotStartTimeMs(store, child.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), parent, false, true, false))
+	parentRoot := mustRoot(t, parent)
+	parentState, err := store.GetStateAtBlockRoot(parentRoot)
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnHeadState(parentState))
+	store.MarkStallObserved(child.Block.Slot, store.HighestSeen())
+	engine, entered, release := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	store.engine = engine
+	imported := make(chan error, 1)
+	go func() { imported <- store.OnBlock(t.Context(), child, true, true, false) }()
+	awaitSignal(t, entered, "child payload validation")
+	before, _, headErr := store.GetHead(nil)
+	close(release)
+	require.NoError(t, <-imported)
+	require.NoError(t, headErr)
+	require.Equal(t, parentRoot, before)
+	selected, _, known := store.syncedDataManager.SelectedHead()
+	require.True(t, known, "the child import dropped the synced selection")
+	require.Equal(t, parentRoot, selected)
+	require.Falsef(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished(),
+		"stall gate open on parent slot %d after importing child at slot %d", parent.Block.Slot, child.Block.Slot)
 }

@@ -374,7 +374,7 @@ func TestPreGloasHeadIgnoresVotesForInvalidatedBlocks(t *testing.T) {
 	}
 	graph.invalid = map[common.Hash]bool{invalid: true}
 	f.headSet = map[common.Hash]struct{}{a1: {}, c: {}}
-	f.timeMs.Store(324 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(324 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.checkpointStates.Store(justified, &checkpointState{
 		beaconConfig: f.beaconCfg, validatorSetSize: 5,
 		balances: []uint64{32, 32, 32, 32, 32}, actives: []byte{0b11111}, slasheds: []byte{0},

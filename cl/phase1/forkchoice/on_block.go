@@ -228,6 +228,9 @@ func (f *ForkChoiceStore) admitBlockLocked(block *cltypes.SignedBeaconBlock, rej
 }
 
 func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability, rejectEquivocation bool) error {
+	// on_block runs atomically at the store time it is called with, so the time spent importing
+	// the block must not make it late.
+	storeTimeMs := f.timeMs.Load()
 	if block != nil && block.Block != nil {
 		finishImport := f.BeginPayloadImport(block.Block.Slot)
 		defer finishImport()
@@ -278,6 +281,11 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if err != nil {
 		return err
 	}
+	// A block called before its slot is admitted only once the store reaches the slot.
+	if f.slotAtTimeMs(storeTimeMs) < block.Block.Slot {
+		storeTimeMs = f.timeMs.Load()
+	}
+	f.resetProposerBoost(f.Slot())
 	f.invalidateCachedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
 
@@ -290,7 +298,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		if err != nil {
 			return err
 		}
-		head, _, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs)
+		head, _, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs, block.Block.Slot)
 		if err != nil {
 			return err
 		}
@@ -341,12 +349,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		// Call NewPayload to validate execution payload
 		if newPayload && f.engine != nil && !isVerifiedExecutionPayload {
 			executionBlockHash := block.Block.Body.ExecutionPayload.BlockHash
-			if f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
-				f.markPayloadStatusLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
-				if err := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to remove block from optimistic store: %w", err)
-				}
-				return invalidBlockError(errors.New("block is invalid"))
+			if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
+				return err
 			}
 			if block.Version() >= clparams.DenebVersion {
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block); err != nil {
@@ -368,7 +372,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			if overlap != nil {
 				join = overlap.join
 			}
-			if justifiedCheckpoint, warm := f.headCheckpointToWarmLocked(block.Block.Slot); warm {
+			if justifiedCheckpoint, warm := f.headCheckpointToWarmLocked(block.Block.Slot, storeTimeMs); warm {
 				// Build the justified state for the head before the block while f.mu is released.
 				joinOverlap := join
 				join = func() {
@@ -522,6 +526,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
+			// The payload can have been ruled invalid during the wait, under another root
+			// or before this one was in the fork graph, so the verdict may not have reached it.
+			if blockVersion < clparams.GloasVersion {
+				if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
+					return err
+				}
+			}
 			startStateProcess = time.Now()
 		}
 		lastProcessedState, status, err = f.addChainSegmentAndQueueLightClientEvents(block, fullValidation)
@@ -542,14 +553,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// Update the optimistic store only for an imported block.
 	if blockVersion < clparams.GloasVersion && (status == fork_graph.Success || status == fork_graph.PreValidated) {
 		verdict := elPayloadStatus
-		if verdict == execution_client.PayloadStatusNotValidated {
-			// A same-root wait above releases f.mu, so the payload can have a verdict by now.
-			payloadHash := block.Block.Body.ExecutionPayload.BlockHash
-			if f.payloadInvalidatedLocked(blockRoot, payloadHash) {
-				verdict = execution_client.PayloadStatusInvalidated
-			} else if f.payloadValidatedLocked(blockRoot, payloadHash) {
-				verdict = execution_client.PayloadStatusValidated
-			}
+		// A same-root wait above releases f.mu, so the payload can have been validated by now.
+		// A payload invalidated before the wait ended was rejected above.
+		if verdict == execution_client.PayloadStatusNotValidated && f.payloadValidatedLocked(blockRoot, block.Block.Body.ExecutionPayload.BlockHash) {
+			verdict = execution_client.PayloadStatusValidated
 		}
 		switch verdict {
 		case execution_client.PayloadStatusNotValidated:
@@ -585,7 +592,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	default:
 		return fmt.Errorf("replay block, status %+v", status)
 	}
-	storeTimeMs := f.timeMs.Load()
 	var prepared *preparedPostState
 	if overlap != nil {
 		prepared = overlap.prepared

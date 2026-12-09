@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/blockmetrics"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
@@ -400,13 +401,40 @@ func TestForkValidatorSuspendsReadAheadBeforeItsOwnUnwind(t *testing.T) {
 	}
 	fv := newForkValidator(t.Context(), 10, &PipelineExecutor{}, reader, 16, nil)
 
-	// Stop at the suspension boundary; this test needs no execution pipeline to
-	// prove that suspension failure aborts before the validator stages its unwind.
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, sd := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, sd.InitBlockOverlay(tx))
+
 	suspendErr := errors.New("read-ahead suspension cancelled")
-	_, _, _, criticalErr := fv.ValidatePayload(t.Context(), nil, nil, payloadHeader, &types.Body{}, false, func() error {
+	_, _, _, criticalErr := fv.ValidatePayload(t.Context(), sd, sd.BlockOverlay(), payloadHeader, &types.Body{}, false, func() error {
 		return suspendErr
 	}, log.New())
 	require.ErrorIs(t, criticalErr, suspendErr)
+	require.Nil(t, sd.BlockOverlay(), "an unadopted validation must not leave its block overlay open")
+	require.Nil(t, sd.GetCommitmentCtx(), "an unadopted validation must not leave its domains open")
+}
+
+func TestValidatePayloadClosesOnlyIncomingDomainsForKnownHash(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, retained := temporaltest.NewTestTxSD(t, db)
+	incoming, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(incoming.Close)
+	require.NoError(t, incoming.InitBlockOverlay(tx))
+
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	fv := newForkValidator(t.Context(), 1, &PipelineExecutor{}, nil, 16, nil)
+	fv.sharedDom = retained
+	fv.validHashes.Add(header.Hash(), true)
+
+	status, hash, validationErr, criticalErr := fv.ValidatePayload(t.Context(), incoming, incoming.BlockOverlay(), header, &types.Body{}, false, nil, log.New())
+	require.NoError(t, criticalErr)
+	require.NoError(t, validationErr)
+	require.Equal(t, engine_types.ValidStatus, status)
+	require.Equal(t, header.Hash(), hash)
+	require.Nil(t, incoming.GetCommitmentCtx())
+	require.Same(t, retained, fv.sharedDom)
+	require.NotNil(t, retained.GetCommitmentCtx())
 }
 
 func TestForkValidatorBuildsBlockMetricsCacheOnlyWhenEnabled(t *testing.T) {

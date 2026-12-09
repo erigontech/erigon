@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	commonerrors "github.com/erigontech/erigon/common/errors"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -189,8 +190,11 @@ func (c *CacheView) Get(k []byte) ([]byte, error) {
 	return v, err
 }
 
-func (c *CacheView) GetCode(k []byte) ([]byte, error) {
-	v, _, err := c.getter.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+func (c *CacheView) GetCode(address []byte) ([]byte, error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	v, _, err := c.getter.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
 	return v, err
 }
 
@@ -256,8 +260,6 @@ type ExecModule struct {
 	readAheader   *exec.BlockReadAheader
 	mempoolWarmup *mempoolWarmup
 
-	stateTransitionObserver StateTransitionObserver
-
 	stopNode func() error
 }
 
@@ -270,7 +272,7 @@ type ExecModuleOption func(*ExecModule)
 // for integration tests.
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
-		module.stateTransitionObserver = observer
+		module.pipelineExecutor.stateTransitionObserver = observer
 	}
 }
 
@@ -373,9 +375,10 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 	return cache.NewDefaultStateCache()
 }
 
-// Close releases the domain state cache's reservation in the shared memory
-// envelope.
+// Close closes and clears the module's execution context and releases the
+// domain state cache's reservation in the shared memory envelope.
 func (e *ExecModule) Close() {
+	e.closeModuleContext()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}
@@ -569,7 +572,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
-	e.logger.Debug("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
+	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
 		currentBlockNumber *uint64
@@ -668,8 +671,8 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		return ValidationResult{}, err
 	}
-	// Do not defer doms.Close(): on the success path ownership transfers to
-	// forkValidator.sharedDom inside ValidatePayload and later phases close it,
+	// Do not defer doms.Close(): ValidatePayload takes ownership and either keeps
+	// it as forkValidator.sharedDom for later phases to close or closes it itself,
 	// so we Close explicitly only on the early-return error paths below.
 	if err := doms.InitBlockOverlay(roTx); err != nil {
 		doms.Close()

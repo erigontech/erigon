@@ -19,6 +19,7 @@ package gossip
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"strconv"
 	"sync"
@@ -1722,6 +1723,186 @@ func TestPublishBackground_DeliversToRemotePeer(t *testing.T) {
 	require.True(t, bytes.HasPrefix(got, []byte(payloadPrefix)))
 }
 
+// TestPublishBackgroundToForkDigest_PublishesOnSuppliedDigest proves the
+// message goes to the topic of the supplied digest, not the current one.
+func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackgroundToForkDigest_PublishesOnSuppliedDigest() {
+	suppliedDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	topicName := "test_supplied_digest_topic"
+	topic := composeTopic(suppliedDigest, topicName)
+	topicHandle, err := s.gm.p2p.Pubsub().Join(topic)
+	s.Require().NoError(err)
+	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	s.Require().NoError(s.gm.subscriptions.Add(topic, topicHandle, validator))
+	sub, err := topicHandle.Subscribe()
+	s.Require().NoError(err)
+	defer sub.Cancel()
+
+	payload := []byte("hello")
+	s.NoError(s.gm.PublishBackgroundToForkDigest(suppliedDigest, topicName, payload, time.Time{}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	msg, err := sub.Next(ctx)
+	s.Require().NoError(err, "expected the message on the supplied digest's topic")
+	got, err := utils.DecompressSnappy(msg.GetData(), true)
+	s.Require().NoError(err)
+	s.Equal(payload, got)
+}
+
+// TestPublishBackgroundToForkDigest_AdmissionOrder proves shutdown is
+// reported before expiry, and that an expired message is dropped before it
+// is queued.
+func TestPublishBackgroundToForkDigest_AdmissionOrder(t *testing.T) {
+	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	now := time.Now()
+	expired := now.Add(-time.Second)
+
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	gm := &GossipManager{
+		lifetimeCtx:  shutdownCtx,
+		publishQueue: make(chan publishJob, 1),
+		nowFunc:      func() time.Time { return now },
+	}
+	require.ErrorIs(t, gm.PublishBackgroundToForkDigest(digest, "topic", nil, expired), ErrGossipManagerShutdown)
+
+	gm.lifetimeCtx = context.Background()
+	require.ErrorIs(t, gm.PublishBackgroundToForkDigest(digest, "topic", nil, expired), ErrPublishJobExpired)
+	require.Empty(t, gm.publishQueue)
+}
+
+// productionMsgID computes the gossipsub message ID like the p2p manager does:
+// the snappy domain, the topic and the decompressed payload.
+func productionMsgID(beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) pubsub.MsgIdFunction {
+	return func(pmsg *pb.Message) string {
+		topic := *pmsg.Topic
+		domain, payload := network.MessageDomainValidSnappy, pmsg.Data
+		if decoded, err := gossipnames.DecompressMessage(gossipnames.ExtractTopicName(topic), pmsg.Data, beacon, network); err != nil {
+			domain = network.MessageDomainInvalidSnappy
+		} else {
+			payload = decoded
+		}
+		h := sha256.New()
+		h.Write(domain[:])
+		h.Write(utils.Uint64ToLE(uint64(len(topic))))
+		h.Write([]byte(topic))
+		h.Write(payload)
+		return string(h.Sum(nil)[:20])
+	}
+}
+
+// TestPublishBackgroundToForkDigest_ForwardsAfterIgnore proves what the
+// deferred relay depends on: a message a node IGNOREd when a remote peer
+// sent it is still sent on to its other peers when the node later
+// publishes the same message itself.
+//
+// Hosts are connected as B - A - C. B sends the wire bytes of payload P to
+// A, whose validator ignores them. Only afterwards does A publish P.
+func TestPublishBackgroundToForkDigest_ForwardsAfterIgnore(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClock := eth_clock.NewMockEthereumClock(ctrl)
+	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	mockClock.EXPECT().CurrentForkDigest().Return(forkDigest, nil).AnyTimes()
+	mockClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(forkDigest, nil).AnyTimes()
+	mockClock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().StateVersionByForkDigest(forkDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+
+	ctx := context.Background()
+	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
+	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	msgIDFn := productionMsgID(beaconConfig, &networkConfig)
+	newNode := func() (host.Host, *pubsub.PubSub) {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		require.NoError(t, err)
+		t.Cleanup(func() { h.Close() })
+		ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithMessageIdFn(msgIDFn))
+		require.NoError(t, err)
+		return h, ps
+	}
+	hostA, psA := newNode()
+	hostB, psB := newNode()
+	hostC, psC := newNode()
+	for _, h := range []host.Host{hostB, hostC} {
+		require.NoError(t, h.Connect(ctx, peer.AddrInfo{ID: hostA.ID(), Addrs: hostA.Addrs()}))
+	}
+
+	topicName := "test_forward_after_ignore_topic"
+	topic := composeTopic(forkDigest, topicName)
+	joinAndSubscribe := func(ps *pubsub.PubSub) (*pubsub.Topic, *pubsub.Subscription) {
+		th, err := ps.Join(topic)
+		require.NoError(t, err)
+		sub, err := th.Subscribe()
+		require.NoError(t, err)
+		t.Cleanup(sub.Cancel)
+		return th, sub
+	}
+	topicA, _ := joinAndSubscribe(psA)
+	topicB, _ := joinAndSubscribe(psB)
+	_, subC := joinAndSubscribe(psC)
+
+	mockP2P := mock_services.NewMockP2PManager(ctrl)
+	mockP2P.EXPECT().Pubsub().Return(psA).AnyTimes()
+	mockP2P.EXPECT().Host().Return(hostA).AnyTimes()
+	mockP2P.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+	gm := NewGossipManager(ctx, mockP2P, beaconConfig, &networkConfig, mockClock,
+		false, 0, datasize.ByteSize(1024*1024), datasize.ByteSize(1024*1024), false)
+	defer gm.Close()
+
+	ignored := make(chan []byte, 16)
+	service := &mockService{
+		decodeFunc: func(_ peer.ID, data []byte, _ clparams.StateVersion) (any, error) { return data, nil },
+		processFunc: func(_ context.Context, _ *uint64, msg any) error {
+			select {
+			case ignored <- msg.([]byte):
+			default:
+			}
+			return errors.New("ignore: block not yet known")
+		},
+	}
+	validator := gm.newPubsubValidator(service)
+	require.NoError(t, psA.RegisterTopicValidator(topic, validator))
+	require.NoError(t, gm.subscriptions.Add(topic, topicA, validator))
+
+	require.Eventually(t, func() bool {
+		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0
+	}, 5*time.Second, 10*time.Millisecond, "gossip topic never became known to all hosts")
+
+	// B may publish before gossipsub has grafted A into its mesh, so retry
+	// with fresh payloads until A's validator has seen one.
+	var payload []byte
+	require.Eventually(t, func() bool {
+		attempt := []byte("deferred-sidecar-payload-" + strconv.Itoa(int(time.Now().UnixNano())))
+		if err := topicB.Publish(ctx, utils.CompressSnappy(attempt)); err != nil {
+			return false
+		}
+		select {
+		case data := <-ignored:
+			payload = data
+			return true
+		case <-time.After(300 * time.Millisecond):
+			return false
+		}
+	}, 10*time.Second, 10*time.Millisecond, "A never validated a message published by B")
+
+	noMsgCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	_, err := subC.Next(noMsgCtx)
+	require.Error(t, err, "C must not receive the message before A publishes it")
+
+	require.NoError(t, gm.PublishBackgroundToForkDigest(forkDigest, topicName, payload, time.Time{}))
+	recvCtx, cancelRecv := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRecv()
+	msg, err := subC.Next(recvCtx)
+	require.NoError(t, err, "C never received the message A published after ignoring it")
+	got, err := utils.DecompressSnappy(msg.GetData(), true)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+}
+
 // publishOutcomeNames is every outcome publishOutcomeCounter records, used
 // to sum a topic's outcome counts without hardcoding the list twice.
 var publishOutcomeNames = []string{"handoff_ok", "publish_error", "panic", "expired", "shutdown"}
@@ -1869,4 +2050,72 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_RejectsPayloadAbove
 	s.Equal(1, decoded)
 	s.Equal(pubsub.ValidationReject, validator(ctx, pid, createMockMessage(topic, utils.CompressSnappy(make([]byte, bound+1)))))
 	s.Equal(1, decoded, "a payload above the topic bound must be rejected before decoding")
+}
+
+func registerTestTopic(t *testing.T, gm *GossipManager, name string) {
+	t.Helper()
+	_, _, err := gm.registerGossipService(&mockService{namesFunc: func() []string { return []string{name} }})
+	require.NoError(t, err)
+}
+
+func requireSubscribedEventually(t *testing.T, gm *GossipManager, topic string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		sub := gm.subscriptions.Get(topic)
+		return sub != nil && sub.sub != nil
+	}, 5*time.Second, 50*time.Millisecond, "topic %s was never joined and subscribed", topic)
+}
+
+func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+	currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+	clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+		return slot / cfg.SlotsPerEpoch
+	}).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+		if epoch >= 1 {
+			return upcomingDigest, nil
+		}
+		return currentDigest, nil
+	}).AnyTimes()
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+
+	registerTestTopic(t, gm, "early_topic")
+	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
+
+	registerTestTopic(t, gm, "late_topic")
+	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+}
+
+func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+	clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+		return slot / cfg.SlotsPerEpoch
+	}).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+
+	oldTopic := composeTopic(oldDigest, "registered_before_activation")
+	handle, err := gm.p2p.Pubsub().Join(oldTopic)
+	require.NoError(t, err)
+	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	require.NoError(t, gm.subscriptions.Add(oldTopic, handle, accept))
+	require.NoError(t, gm.subscriptions.SubscribeWithExpiry(oldTopic, time.Now().Add(time.Hour)))
+
+	requireSubscribedEventually(t, gm, composeTopic(newDigest, "registered_before_activation"))
 }
