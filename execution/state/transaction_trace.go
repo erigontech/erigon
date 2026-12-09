@@ -62,8 +62,9 @@ type NonceChange struct {
 // TransactionTrace builds the view once for the read-only ASSERT suffix. It borrows
 // the transaction's logs. A failed assertion ends the suffix, so the cache is never
 // reused after body rollback.
-// It relies on EIP-8253 preventing creation over non-empty storage, so the first
-// journaled slot value is its transaction prestate: https://eips.ethereum.org/EIPS/eip-8253
+//
+// A slot's Before value comes from its first journaled write. If contract creation
+// cleared a nonzero slot before that write, the trace reports zero for Before.
 func (ctx *FrameContext) TransactionTrace(ts *TransactionState) (*TransactionTrace, error) {
 	if ctx.trace != nil {
 		return ctx.trace, nil
