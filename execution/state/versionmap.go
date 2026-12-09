@@ -1540,10 +1540,10 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 	// EIP-8246: a self-destruct may preserve a non-zero balance/nonce, keeping the account
 	// alive as balance-only. That preserve is written in the destruct tx itself, so the
 	// strictly-above revival checks miss it — the account is not net-absent.
-	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {
+	if bal, rr, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() && rr.DepIdx() >= destructTxIndex {
 		return false
 	}
-	if nonce, _, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 {
+	if nonce, rr, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 && rr.DepIdx() >= destructTxIndex {
 		return false
 	}
 	return true

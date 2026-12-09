@@ -2936,3 +2936,27 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 		})
 	}
 }
+
+// Only a nonce or balance written by the deleting tx itself (an EIP-8246 preserve) keeps a destructed account alive;
+// a write from before the deletion belongs to the account that the deletion removed.
+func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0x27, 0x54, 0x9})
+	for _, tc := range []struct {
+		name   string
+		write  func(vm *VersionMap)
+		absent bool
+	}{
+		{"nonce before deletion", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 0}, 1, true) }, true},
+		{"balance before deletion", func(vm *VersionMap) { vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true) }, true},
+		{"nonce retained by the deleting tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 1}, 1, true) }, false},
+		{"balance retained by the deleting tx", func(vm *VersionMap) { vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(5), true) }, false},
+		{"recreated in a later tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 2}, 1, true) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := NewVersionMap(nil)
+			tc.write(vm)
+			vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+			require.Equal(t, tc.absent, vm.netAbsentDestruct(addr, 3))
+		})
+	}
+}
