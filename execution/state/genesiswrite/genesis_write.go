@@ -240,23 +240,16 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// are returned to the caller unless we're already at block zero.
 	headHash := rawdb.ReadHeadHeaderHash(tx)
 	if height := rawdb.ReadHeaderNumber(tx, headHash); height != nil && *height != 0 {
-		compatCfg := newCfg
-		if storedGenesis != nil && storedCfg.IsBogota(storedGenesis.Time()) && newCfg.IsBogota(storedGenesis.Time()) {
-			// No block applies the nonce migration when Bogota is active at genesis,
-			// so its account list cannot change historical state.
-			compatCfg = newCfg.Copy()
-			compatCfg.ZeroNonceStorageAccounts = storedCfg.ZeroNonceStorageAccounts
-		}
 		// Changes to timestamp-based rules require the head's time, not its number.
 		// An unreadable head header does not prevent startup when those rules are unchanged.
 		var headTime uint64
-		if !storedCfg.SameTimestampRules(compatCfg) {
+		if !storedCfg.SameTimestampRules(newCfg) {
 			var err error
 			if headTime, err = headTimestamp(tx, headHash, *height, chainName, dirs, logger); err != nil {
 				return newCfg, storedGenesis, err
 			}
 		}
-		toleratedForks, compatibilityErr := checkCompatibleTolerating(storedCfg, compatCfg, *height, headTime)
+		toleratedForks, compatibilityErr := checkCompatibleTolerating(storedCfg, newCfg, *height, headTime)
 		if compatibilityErr != nil {
 			return newCfg, storedGenesis, compatibilityErr
 		}

@@ -59,20 +59,13 @@ var blobSchedule = map[string]*params.BlobConfig{
 // Forks table defines supported forks and their chain config.
 var Forks = map[string]*chain.Config{}
 
-// FixtureConfig holds the fork parameters supplied by a test fixture.
-type FixtureConfig struct {
-	ZeroNonceStorageAccounts []common.Address `json:"zeroNonceStorageAccounts"`
-}
-
-// ChainConfig applies the fixture's parameters to a copy of the shared fork config.
-func (f FixtureConfig) ChainConfig(fork string) (*chain.Config, error) {
-	base, ok := Forks[fork]
+// ChainConfig returns a shallow copy of the configuration for the named fixture fork.
+func ChainConfig(fork string) (*chain.Config, error) {
+	config, ok := Forks[fork]
 	if !ok {
 		return nil, UnsupportedForkError{Name: fork}
 	}
-	config := base.Copy()
-	config.ZeroNonceStorageAccounts = f.ZeroNonceStorageAccounts
-	return config, nil
+	return config.Copy(), nil
 }
 
 func init() {

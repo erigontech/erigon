@@ -130,7 +130,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
               max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-            # EIP-4758 is excluded by https://notes.ethereum.org/@ethpandaops/hegota-devnet-0
+            # Hegotá devnet-0 excludes EIP-4758 and EIP-8253: https://notes.ethereum.org/@ethpandaops/hegota-devnet-0
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Bogota|AmsterdamToBogota)"
@@ -138,9 +138,9 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
-              max-failures: 361 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
+              max-failures: 424 # Pinned fixtures require EIP-4758 and EIP-8253; fixture release: https://github.com/ethereum/execution-specs/issues/3787
               # The two BAL modes also expose https://github.com/erigontech/erigon/issues/26421 and https://github.com/erigontech/erigon/issues/26703.
-              wirex-max-failures: 736 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
+              wirex-max-failures: 862 # Pinned fixtures require EIP-4758 and EIP-8253; fixture release: https://github.com/ethereum/execution-specs/issues/3787
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
