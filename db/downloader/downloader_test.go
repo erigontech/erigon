@@ -207,7 +207,7 @@ func TestNoEscape(t *testing.T) {
 func TestVerifyDataNoTorrents(t *testing.T) {
 	require := require.New(t)
 	test := newDownloaderTest(t)
-	err := test.downloader.VerifyData(test.downloader.ctx, nil)
+	err := test.downloader.VerifyData(test.downloader.ctx, nil, false)
 	require.NoError(err)
 }
 
@@ -220,7 +220,7 @@ func TestVerifyData(t *testing.T) {
 	require.NoError(os.WriteFile(filepath.Join(test.dirs.Snap, "a"), nil, 0o644))
 	err := test.downloader.AddNewSeedableFile(t.Context(), "a")
 	require.NoError(err)
-	err = test.downloader.VerifyData(test.downloader.ctx, nil)
+	err = test.downloader.VerifyData(test.downloader.ctx, nil, false)
 	require.NoError(err)
 }
 
@@ -228,7 +228,7 @@ func TestVerifyDataDownloaderClosed(t *testing.T) {
 	require := require.New(t)
 	test := newDownloaderTest(t)
 	test.downloader.Close()
-	err := test.downloader.VerifyData(test.downloader.ctx, nil)
+	err := test.downloader.VerifyData(test.downloader.ctx, nil, false)
 	require.NoError(err)
 }
 
@@ -1389,12 +1389,12 @@ func TestVerifyDataFailFastClosesFiles(t *testing.T) {
 	require.NoError(test.downloader.AddNewSeedableFile(t.Context(), "a"))
 
 	const runs = 20
-	require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil))
+	require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, true))
 	before := openFdCount(t)
 	for range runs {
-		require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil))
+		require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, true))
 	}
-	require.Less(openFdCount(t)-before, runs/2, "VerifyData leaks a file descriptor per verified file")
+	require.Less(openFdCount(t)-before, runs/2, "VerifyFileFailFast leaks a file descriptor per verified file")
 }
 
 func TestAddTorrentsFromDiskSkipsMalformedTorrent(t *testing.T) {
@@ -1458,7 +1458,7 @@ func TestVerifyDataFailFastDetectsTrailingBytes(t *testing.T) {
 	require.NoError(err)
 	require.NoError(f.Close())
 
-	require.ErrorContains(test.downloader.VerifyData(test.downloader.ctx, nil), "torrent not complete")
+	require.ErrorContains(test.downloader.VerifyData(test.downloader.ctx, nil, true), "piece 0 not complete")
 }
 
 func TestDownloadRequestsCountIsReadUnderLock(t *testing.T) {

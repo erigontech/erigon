@@ -364,3 +364,19 @@ func verifyTorrentComplete(
 		return
 	})
 }
+
+func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, completeBytes *atomic.Uint64) error {
+	for i := range t.NumPieces() {
+		p := t.Piece(i)
+		if err := p.VerifyDataContext(ctx); err != nil {
+			return fmt.Errorf("verifying piece %d, file: %s: %w", i, t.Name(), err)
+		}
+		if !p.State().Complete {
+			err := fmt.Errorf("piece %d not complete, file: %s", i, t.Name())
+			log.Warn("[verify.failfast] ", "err", err)
+			return err
+		}
+		completeBytes.Add(uint64(p.Info().Length()))
+	}
+	return nil
+}
