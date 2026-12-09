@@ -44,7 +44,8 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 			}
 			domain := snapshot.Domain(domainName)
 			entries := make([]*snapshot.FileEntry, 0, len(dm.Files))
-			for _, f := range dm.Files {
+			for fi := range dm.Files {
+				f := &dm.Files[fi]
 				hash, ok := decodeHash(f.Hash)
 				if !ok {
 					continue

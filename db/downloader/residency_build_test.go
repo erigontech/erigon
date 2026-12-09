@@ -110,7 +110,7 @@ func TestBuildResidencyIsDeterministic(t *testing.T) {
 
 	first, err := MarshalResidency(BuildResidency(m, pieces, 1, "me", time.Hour, now))
 	require.NoError(t, err)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		again, err := MarshalResidency(BuildResidency(m, pieces, 1, "me", time.Hour, now))
 		require.NoError(t, err)
 		require.Equal(t, string(first), string(again))

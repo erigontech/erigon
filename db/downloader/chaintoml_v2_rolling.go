@@ -658,8 +658,8 @@ func manifestFileNames(m *ChainTomlV2) map[string]struct{} {
 		if dom == nil {
 			continue
 		}
-		for _, f := range dom.Files {
-			out[f.Name] = struct{}{}
+		for fi := range dom.Files {
+			out[dom.Files[fi].Name] = struct{}{}
 		}
 	}
 	for _, c := range m.Caplin {

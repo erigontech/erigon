@@ -50,11 +50,12 @@ func FilterManifestByRetentionFloor(manifest *ChainTomlV2, floor uint64) {
 			continue
 		}
 		kept := dm.Files[:0]
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if f.Range[1] <= floor {
 				continue
 			}
-			kept = append(kept, f)
+			kept = append(kept, *f)
 		}
 		dm.Files = kept
 		if len(dm.Files) == 0 {

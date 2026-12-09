@@ -68,7 +68,8 @@ func flattenV2Manifest(m *ChainTomlV2) map[string]string {
 	maps.Copy(out, m.Meta)
 	maps.Copy(out, m.Salt)
 	for _, dm := range m.Domains {
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			out[f.Name] = f.Hash
 		}
 	}

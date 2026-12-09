@@ -54,7 +54,8 @@ func ComputeENRFields(manifest *ChainTomlV2) (domainSteps, mergeDepth, minStep u
 			minStep = dm.Coverage[0]
 			floorSeen = true
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			size := f.Range[1] - f.Range[0]
 			if size > mergeDepth {
 				mergeDepth = size

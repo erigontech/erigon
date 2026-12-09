@@ -63,9 +63,10 @@ func FilterForkManifestPostCutOnly(manifest *ChainTomlV2, cutBlock uint64, stepT
 			continue
 		}
 		keptFiles := dm.Files[:0]
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if keepRanged(f.Name) {
-				keptFiles = append(keptFiles, f)
+				keptFiles = append(keptFiles, *f)
 			}
 		}
 		dm.Files = keptFiles

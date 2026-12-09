@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/enr"
 )
@@ -178,8 +179,8 @@ func (r *RollingV2Publisher) dropResidencySidecar(enrFP, rev string) {
 	if r.downloader != nil {
 		_ = r.downloader.Delete(name)
 	}
-	_ = os.Remove(filepath.Join(r.snapDir, name))
-	_ = os.Remove(filepath.Join(r.snapDir, name+".torrent"))
+	_ = dir.RemoveFile(filepath.Join(r.snapDir, name))
+	_ = dir.RemoveFile(filepath.Join(r.snapDir, name+".torrent"))
 }
 
 // ResidencySidecarNames lists the residency documents on disk for an ENR

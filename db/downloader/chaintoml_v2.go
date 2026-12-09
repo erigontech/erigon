@@ -619,9 +619,10 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 
 		// Coverage from kv-kind entries only.
 		var kvFiles []DomainFileEntry
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if f.Kind == "" || f.Kind == KindKVName {
-				kvFiles = append(kvFiles, f)
+				kvFiles = append(kvFiles, *f)
 			}
 		}
 		if len(kvFiles) > 0 {
@@ -1006,7 +1007,8 @@ func ApplyV2AnchorsToInventory(inv *snapshotinv.Inventory, manifest *ChainTomlV2
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if f.ProofRoot == "" {
 				continue
 			}
@@ -1082,11 +1084,12 @@ func ApplyV2Manifest(inv *snapshotinv.Inventory, manifest *ChainTomlV2, headerRo
 			}
 			files := dm.Files
 			out := make([]DomainFileEntry, 0, len(files))
-			for _, f := range files {
+			for fi := range files {
+				f := &files[fi]
 				if _, drop := skip[f.Name]; drop {
 					continue
 				}
-				out = append(out, f)
+				out = append(out, *f)
 			}
 			fc := *dm
 			fc.Files = out
@@ -1152,7 +1155,8 @@ func FindPartialBlockCommitmentsWithoutCoverage(m *ChainTomlV2) []PartialBlockWi
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if !f.IsPartialBlock {
 				continue
 			}
@@ -1175,7 +1179,8 @@ func FindPartialBlockCommitmentsWithoutCoverage(m *ChainTomlV2) []PartialBlockWi
 // DomainCoverage extracts the step ranges from a V2 domain manifest.
 func (dm *DomainManifest) StepRanges() snapshotinv.StepRanges {
 	ranges := make(snapshotinv.StepRanges, 0, len(dm.Files))
-	for _, f := range dm.Files {
+	for fi := range dm.Files {
+		f := &dm.Files[fi]
 		ranges = append(ranges, snapshotinv.StepRange{From: f.Range[0], To: f.Range[1]})
 	}
 	return ranges.Normalize()
@@ -1184,13 +1189,14 @@ func (dm *DomainManifest) StepRanges() snapshotinv.StepRanges {
 // FilesAtTrust returns only the files at or above the given trust level.
 func (dm *DomainManifest) FilesAtTrust(minTrust snapshotinv.TrustLevel) []DomainFileEntry {
 	var result []DomainFileEntry
-	for _, f := range dm.Files {
+	for fi := range dm.Files {
+		f := &dm.Files[fi]
 		t, err := snapshotinv.ParseTrustLevel(f.Trust)
 		if err != nil {
 			continue
 		}
 		if t.Satisfies(minTrust) {
-			result = append(result, f)
+			result = append(result, *f)
 		}
 	}
 	return result
@@ -1270,9 +1276,10 @@ func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
 			continue
 		}
 		files := dm.Files[:0]
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if !drop(f.Name) {
-				files = append(files, f)
+				files = append(files, *f)
 			}
 		}
 		dm.Files = files
@@ -1354,7 +1361,8 @@ func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.Pre
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if f.Hash == "" {
 				continue
 			}

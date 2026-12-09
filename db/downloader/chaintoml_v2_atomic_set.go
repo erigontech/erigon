@@ -60,7 +60,8 @@ func FilterManifestByAtomicSet(manifest *ChainTomlV2, servable map[metainfo.Hash
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			note(f.Name, f.Hash)
 		}
 	}
@@ -86,12 +87,13 @@ func FilterManifestByAtomicSet(manifest *ChainTomlV2, servable map[metainfo.Hash
 			continue
 		}
 		kept := dm.Files[:0]
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if isBroken(f.Name) {
 				dropped++
 				continue
 			}
-			kept = append(kept, f)
+			kept = append(kept, *f)
 		}
 		dm.Files = kept
 	}

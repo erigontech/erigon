@@ -151,9 +151,10 @@ func filterManifest(adv *downloader.ChainTomlV2, valid map[string]string) *downl
 			continue
 		}
 		var keep []downloader.DomainFileEntry
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if vh, ok := valid[f.Name]; ok && vh == f.Hash {
-				keep = append(keep, f)
+				keep = append(keep, *f)
 			}
 		}
 		if len(keep) > 0 {

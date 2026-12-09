@@ -106,7 +106,8 @@ func ValidateForkManifestPostCutOnly(manifest *ChainTomlV2, cutBlock uint64, ste
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if err := checkRanged(f.Name); err != nil {
 				return err
 			}

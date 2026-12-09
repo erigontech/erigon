@@ -58,7 +58,8 @@ func BuildResidency(m *ChainTomlV2, pieces map[string]uint64, seq uint64, issuer
 		if dm == nil {
 			continue
 		}
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			add(f.Name, f.Root)
 		}
 	}

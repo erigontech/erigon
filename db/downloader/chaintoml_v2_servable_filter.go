@@ -88,12 +88,13 @@ func FilterManifestByServable(manifest *ChainTomlV2, servable map[metainfo.Hash]
 			continue
 		}
 		kept := dm.Files[:0]
-		for _, f := range dm.Files {
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
 			if !canServe(f.Hash) {
 				dropped++
 				continue
 			}
-			kept = append(kept, f)
+			kept = append(kept, *f)
 		}
 		dm.Files = kept
 		if len(dm.Files) == 0 {
