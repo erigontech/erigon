@@ -395,8 +395,7 @@ func verifyTorrentComplete(
 
 func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, completeBytes *atomic.Uint64) error {
 	info := t.Info()
-	file := info.UpvertedFiles()[0]
-	fPath := filepath.Join(append([]string{root, info.Name}, file.Path...)...)
+	fPath := filepath.Join(root, filepath.FromSlash(t.Files()[0].Path()))
 	f, err := os.Open(fPath)
 	if err != nil {
 		return err

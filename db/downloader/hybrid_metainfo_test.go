@@ -126,6 +126,7 @@ func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 			writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
 			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
+			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, true))
 			tt, ok := test.downloader.torrentsByName[name]
 			require.True(ok)
 			require.True(tt.Info().HasV2())
