@@ -558,11 +558,15 @@ func (d *Domain) dependentsPresent() func(startTxNum, endTxNum uint64) bool {
 	}
 }
 
+func (d *Domain) visibleValueFiles(toTxNum uint64) visibleFiles {
+	return calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum)
+}
+
 // calcVisibleFiles is pure — it does not mutate d, d.History, or d.History.InvertedIndex.
 // Aggregator.recalcVisibleFiles uses it to assemble a cross-entity consistent
 // snapshot that is published via a single atomic store.
 func (d *Domain) calcVisibleFiles(toTxNum uint64) (*domainVisible, visibleFiles, *iiVisible) {
-	dv := newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum))
+	dv := newDomainVisible(d.Name, d.visibleValueFiles(toTxNum))
 	hv, hiv := d.History.calcVisibleFiles(toTxNum)
 	return dv, hv, hiv
 }
@@ -1486,6 +1490,11 @@ func (dt *DomainRoTx) unwind(
 ) error {
 	d := dt.d
 	step := kv.Step(txNumUnwindTo / dt.stepSize)
+	if isReceiptDomain(d.Name) {
+		if err := unwindReceiptBackfill(rwTx, d.Name, txNumUnwindTo); err != nil {
+			return err
+		}
+	}
 
 	sf := time.Now()
 	defer mxUnwindTook.ObserveDuration(sf)
@@ -2141,6 +2150,16 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 	})
 }
 
+// deleteValueSteps deletes values in steps [first, last]. Newer steps sort first,
+// so a range that includes step zero extends to the end of the table.
+func (dt *DomainRoTx) deleteValueSteps(tx kv.RwTx, first, last kv.Step, limit int) (uint64, error) {
+	var stop []byte
+	if first > 0 {
+		stop = valsKey(nil, nil, first-1)
+	}
+	return tx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, last), stop, limit)
+}
+
 // pruneValuesBatch keeps one delete short: it can't be interrupted, and newPayload may wait for it.
 const pruneValuesBatch = 2_000
 
@@ -2168,11 +2187,7 @@ func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txT
 			return nil
 		}
 		step := valsKeyStep(k)
-		var to []byte
-		if step > 0 {
-			to = valsKey(nil, nil, step-1)
-		}
-		deleted, err := rwTx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
+		deleted, err := dt.deleteValueSteps(rwTx, step, step, pruneValuesBatch)
 		if err != nil {
 			return err
 		}
