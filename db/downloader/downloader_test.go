@@ -1136,7 +1136,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name)
+			return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{})
 		})
 	}
 
@@ -1246,7 +1246,7 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1289,7 +1289,7 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	done := make(chan error, 1)
@@ -1367,9 +1367,7 @@ func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
 			markInitialDownloadComplete(t, d)
 			preverified := snaptype.Hex2InfoHash("aa")
 			if tc.publishedPieces != 0 {
-				downloadercfg.PieceSize = tc.publishedPieces
-				published, err := newMetaInfoFromFile(path, name, false)
-				downloadercfg.PieceSize = 16 << 20
+				published, err := newMetaInfoFromFile(path, name, false, tc.publishedPieces)
 				require.NoError(err)
 				preverified = published.HashInfoBytes()
 			}

@@ -157,10 +157,10 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 // BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
 // and v2) when dbg.DownloaderHybridTorrents is set.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
-	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents, metainfo.Hash{})
 }
 
-func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool) (ok bool, err error) {
+func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool, published metainfo.Hash) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -179,19 +179,29 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, hybrid)
+	fPath := filepath.Join(root, fName)
+	mi, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.PieceSize)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
+	}
+	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published && downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
+		legacy, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.LegacyPieceSize)
+		if err != nil {
+			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
+		}
+		if legacy.HashInfoBytes() == published {
+			mi = legacy
+		}
 	}
 	return torrentFiles.Create(fName, mi)
 }
 
-func newMetaInfoFromFile(fPath, name string, hybrid bool) (*metainfo.MetaInfo, error) {
+func newMetaInfoFromFile(fPath, name string, hybrid bool, pieceLength int64) (*metainfo.MetaInfo, error) {
 	fi, err := os.Stat(fPath)
 	if err != nil {
 		return nil, err
 	}
-	info := metainfo.Info{Name: name, Length: fi.Size(), PieceLength: downloadercfg.PieceSize}
+	info := metainfo.Info{Name: name, Length: fi.Size(), PieceLength: pieceLength}
 	open := func(metainfo.FileInfo) (io.ReadCloser, error) { return os.Open(fPath) }
 	var pieceLayers map[string]string
 	if hybrid {

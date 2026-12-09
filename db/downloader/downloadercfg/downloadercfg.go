@@ -50,6 +50,8 @@ import (
 // with the number of pieces, and snapshot files reach hundreds of GiB.
 const DefaultPieceSize = 16 << 20
 
+const LegacyPieceSize = 2 << 20
+
 // PieceSize is the piece length used for new metainfo. Override it with DOWNLOADER_PIECE_SIZE. A
 // different piece length gives a different infohash for the same file.
 var PieceSize = pieceSizeFromEnv()
