@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
@@ -184,4 +185,27 @@ func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
 	flipped[100] ^= 1
 	msg.XMSSSignature = flipped
 	require.ErrorIs(t, validationContext.validateSignature(t.Context(), msg, nil), pqcrypto.ErrInvalidSignature)
+}
+
+func TestTargetAggregationCommitteeUsesCheckpointState(t *testing.T) {
+	cfg := pqTestConfig()
+	target := solid.Checkpoint{Epoch: 3, Root: common.Hash{0xa1}}
+	store := newPQAttestationTestStore(t, solid.Checkpoint{Epoch: 1, Root: common.Hash{0xb1}})
+	baseState := state.New(cfg)
+	baseState.SetVersion(clparams.PQVersion)
+	require.NoError(t, baseState.SetSlot(target.Epoch*cfg.SlotsPerEpoch))
+	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
+	for i := range window.Length() {
+		window.Set(i, &solid.AggregationCommittees{Committees: [][]uint64{{uint64(i)}}})
+	}
+	baseState.SetAggregationCommitteeWindow(window)
+	_, err := store.buildCheckpointState(target, baseState)
+	require.NoError(t, err)
+
+	slot := target.Epoch*cfg.SlotsPerEpoch + 5
+	aggregators, err := store.TargetAggregationCommittee(target, slot, 0)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{cfg.SlotsPerEpoch + 5}, aggregators)
+	_, err = store.TargetAggregationCommittee(target, slot, 1)
+	require.Error(t, err)
 }

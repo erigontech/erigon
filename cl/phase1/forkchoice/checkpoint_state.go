@@ -57,6 +57,8 @@ type checkpointState struct {
 	unslashedActiveBalance uint64
 	epoch                  uint64
 	checkpoint             solid.Checkpoint
+	// aggregationCommitteeWindow is set from PQ.
+	aggregationCommitteeWindow *solid.VectorSSZ[*solid.AggregationCommittees]
 }
 
 func writeToBitset(bitset []byte, i int, value bool) {

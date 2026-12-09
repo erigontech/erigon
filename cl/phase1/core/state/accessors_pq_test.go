@@ -198,3 +198,45 @@ func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	require.ErrorContains(t, err, "too many attesting indices")
 	require.False(t, valid)
 }
+
+func TestGetAggregationCommittee(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	const stateEpoch = 5
+	s := New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	require.NoError(t, s.SetSlot(stateEpoch*cfg.SlotsPerEpoch+3))
+	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
+	for i := range window.Length() {
+		window.Set(i, &solid.AggregationCommittees{Committees: [][]uint64{{uint64(i)}, {uint64(i), 1000}}})
+	}
+	s.SetAggregationCommitteeWindow(window)
+
+	for _, tc := range []struct {
+		name         string
+		epoch, index uint64
+		want         []uint64
+	}{
+		{"previous epoch", stateEpoch - 1, 0, []uint64{7}},
+		{"current epoch", stateEpoch, 1, []uint64{32 + 7, 1000}},
+		{"lookahead epoch", stateEpoch + 1, 0, []uint64{64 + 7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := GetAggregationCommittee(s, tc.epoch*cfg.SlotsPerEpoch+7, tc.index)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	for _, tc := range []struct {
+		name         string
+		epoch, index uint64
+	}{
+		{"before previous epoch", stateEpoch - 2, 0},
+		{"after lookahead epoch", stateEpoch + 2, 0},
+		{"committee index out of range", stateEpoch, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := GetAggregationCommittee(s, tc.epoch*cfg.SlotsPerEpoch, tc.index)
+			require.Error(t, err)
+		})
+	}
+}

@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -347,7 +348,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if !ok {
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
-				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) || errors.Is(err, pqcrypto.ErrInvalidSignature) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
 				}
 			})
@@ -365,6 +366,9 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			validatorIndex := att.SingleAttestation.AttesterIndex
 			if s.validatorVotes.seen(validatorIndex, targetEpoch) {
 				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+			}
+			if clVersion >= clparams.PQVersion {
+				return verifyAttestationXMSS(s.syncedDataManager, s.beaconCfg, data, validatorIndex, att.SingleAttestation.XMSSSignature)
 			}
 			pubKey, signingRoot, err := attestationSignatureData(
 				s.syncedDataManager, s.beaconCfg, data, validatorIndex, targetEpoch,
@@ -480,6 +484,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	startSlotAtEpoch = s.forkchoiceStore.FinalizedCheckpoint().Epoch * s.beaconCfg.SlotsPerEpoch
 	if s.forkchoiceStore.Ancestor(root, startSlotAtEpoch).Root != s.forkchoiceStore.FinalizedCheckpoint().Root {
 		return fmt.Errorf("invalid finalized checkpoint %w", ErrIgnore)
+	}
+
+	if clVersion >= clparams.PQVersion {
+		return s.processPQAttestation(vIndex, att)
 	}
 
 	// [REJECT] The signature of attestation is valid.

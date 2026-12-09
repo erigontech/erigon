@@ -128,6 +128,7 @@ type ForkChoiceStorageMock struct {
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
 	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
+	TargetAggregationCommitteeFn                       func(target solid.Checkpoint, slot, committeeIndex uint64) ([]uint64, error)
 
 	Pool pool.OperationsPool
 
@@ -378,6 +379,13 @@ func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, s
 		return nil, 0, errors.New("target beacon committee not implemented")
 	}
 	return f.TargetBeaconCommitteeFn(target, slot, committeeIndex, claimBuild)
+}
+
+func (f *ForkChoiceStorageMock) TargetAggregationCommittee(target solid.Checkpoint, slot, committeeIndex uint64) ([]uint64, error) {
+	if f.TargetAggregationCommitteeFn == nil {
+		return nil, errors.New("target aggregation committee not implemented")
+	}
+	return f.TargetAggregationCommitteeFn(target, slot, committeeIndex)
 }
 
 func (f *ForkChoiceStorageMock) HighestSeen() uint64 {

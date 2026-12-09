@@ -254,6 +254,29 @@ func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attesta
 	return statements, nil
 }
 
+// GetAggregationCommittee is the spec get_aggregation_committee.
+func GetAggregationCommittee(s abstract.BeaconState, slot, index uint64) ([]uint64, error) {
+	return AggregationCommitteeFromWindow(s.BeaconConfig(), s.GetAggregationCommitteeWindow(), Epoch(s), slot, index)
+}
+
+// AggregationCommitteeFromWindow is GetAggregationCommittee for a state at stateEpoch with the given
+// aggregation_committee_window.
+func AggregationCommitteeFromWindow(cfg *clparams.BeaconChainConfig, window *solid.VectorSSZ[*solid.AggregationCommittees], stateEpoch, slot, index uint64) ([]uint64, error) {
+	epoch := GetEpochAtSlot(cfg, slot)
+	if epoch+1 < stateEpoch || epoch > stateEpoch+cfg.MinSeedLookahead {
+		return nil, fmt.Errorf("aggregation committee of epoch %d is outside the window of epoch %d", epoch, stateEpoch)
+	}
+	position := int((epoch+1-stateEpoch)*cfg.SlotsPerEpoch + slot%cfg.SlotsPerEpoch)
+	if window == nil || position >= window.Length() {
+		return nil, fmt.Errorf("aggregation committee window has no entry %d", position)
+	}
+	committees := window.Get(position).Committees
+	if index >= uint64(len(committees)) {
+		return nil, fmt.Errorf("aggregation committee index %d out of range for %d committees", index, len(committees))
+	}
+	return committees[index], nil
+}
+
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
 	if inds == nil || inds.Length() == 0 {
 		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")

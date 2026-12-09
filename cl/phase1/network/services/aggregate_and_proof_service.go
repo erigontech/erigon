@@ -213,6 +213,11 @@ func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndPr
 		return err
 	}
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
+	if a.beaconCfg.GetCurrentStateVersion(signedAggregate.Message.Aggregate.Data.Target.Epoch) >= clparams.PQVersion {
+		return a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+			return verifyAggregatorXMSS(headState, signedAggregate)
+		})
+	}
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
@@ -403,6 +408,15 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return errors.New("invalid target block")
 	}
 	if a.test {
+		return nil
+	}
+	if clversion >= clparams.PQVersion {
+		if err := a.verifyPQAggregate(aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
+			return err
+		}
+		// The operations pool keys aggregates by BLS signature, so a PQ aggregate does not go there.
+		a.forkchoiceStore.ProcessAttestingIndicies(aggregate, attestingIndices)
+		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
 		return nil
 	}
 

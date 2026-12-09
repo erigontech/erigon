@@ -148,6 +148,17 @@ func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, c
 	return committee, committeesPerSlot, nil
 }
 
+// TargetAggregationCommittee returns an aggregation committee from the cached target checkpoint state, which
+// TargetBeaconCommittee builds. It never builds the state, so it needs no build claim.
+func (f *ForkChoiceStore) TargetAggregationCommittee(target solid.Checkpoint, slot, committeeIndex uint64) ([]uint64, error) {
+	cached, ok := f.checkpointStates.Load(target)
+	if !ok {
+		return nil, errors.New("target state is not cached")
+	}
+	targetState := cached.(*checkpointState)
+	return state.AggregationCommitteeFromWindow(f.beaconCfg, targetState.aggregationCommitteeWindow, targetState.epoch, slot, committeeIndex)
+}
+
 type targetStateBuild struct {
 	done  chan struct{}
 	state *checkpointState

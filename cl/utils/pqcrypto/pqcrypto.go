@@ -24,6 +24,7 @@ const (
 	xmssLeavesPerSlot     = 8
 
 	LeafOffsetBeaconProposer           = 0
+	LeafOffsetAggregateAndProof        = 1
 	LeafOffsetPtcAttester              = 2
 	LeafOffsetExecutionPayloadEnvelope = 4
 )
