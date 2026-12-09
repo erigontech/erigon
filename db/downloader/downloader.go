@@ -724,7 +724,7 @@ func (d *Downloader) VerifyData(
 			return fmt.Errorf("%v: missing torrent info", t.Name())
 		}
 		if len(whiteList) > 0 {
-			name := t.Name()
+			name := t.Files()[0].Path()
 			exactOrPartialMatch := slices.ContainsFunc(whiteList, func(s string) bool {
 				return name == s || strings.HasSuffix(name, s) || strings.HasPrefix(name, s)
 			})

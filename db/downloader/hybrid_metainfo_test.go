@@ -134,3 +134,20 @@ func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 		})
 	}
 }
+
+func TestHybridSnapshotVerifyFailFastFindsCorruption(t *testing.T) {
+	setHybridTorrents(t, true)
+	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+			test := newDownloaderTest(t)
+			data := writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
+
+			data[downloadercfg.DefaultPieceSize] ^= 1
+			require.NoError(os.WriteFile(filepath.Join(test.dirs.Snap, filepath.FromSlash(name)), data, 0o644))
+			err := test.downloader.VerifyData(test.downloader.ctx, []string{name}, true)
+			require.ErrorContains(err, "hash mismatch at piece 1, file: "+name)
+		})
+	}
+}

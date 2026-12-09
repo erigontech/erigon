@@ -395,7 +395,8 @@ func verifyTorrentComplete(
 
 func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, completeBytes *atomic.Uint64) error {
 	info := t.Info()
-	fPath := filepath.Join(root, filepath.FromSlash(t.Files()[0].Path()))
+	name := t.Files()[0].Path()
+	fPath := filepath.Join(root, filepath.FromSlash(name))
 	f, err := os.Open(fPath)
 	if err != nil {
 		return err
@@ -407,7 +408,7 @@ func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, co
 		return err
 	}
 	if stat.Size() != info.TotalLength() {
-		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", t.Name(), stat.Size(), info.TotalLength())
+		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", name, stat.Size(), info.TotalLength())
 		log.Warn("[verify.failfast] ", "err", err)
 		return err
 	}
@@ -422,7 +423,7 @@ func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, co
 		}
 		good := bytes.Equal(hasher.Sum(nil), p.V1Hash().Value.Bytes())
 		if !good {
-			err := fmt.Errorf("hash mismatch at piece %d, file: %s", i, t.Name())
+			err := fmt.Errorf("hash mismatch at piece %d, file: %s", i, name)
 			log.Warn("[verify.failfast] ", "err", err)
 			return err
 		}
