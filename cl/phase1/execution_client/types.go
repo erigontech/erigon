@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
@@ -52,6 +53,16 @@ func (e *InvalidPayloadError) Error() string {
 }
 
 func (e *InvalidPayloadError) Unwrap() error { return e.Err }
+
+func invalidPayloadError(version clparams.StateVersion, latestValidHash *common.Hash, err error) error {
+	if latestValidHash != nil && (version >= clparams.GloasVersion || *latestValidHash != (common.Hash{})) {
+		return &InvalidPayloadError{LatestValidHash: *latestValidHash, Err: err}
+	}
+	if version >= clparams.GloasVersion {
+		return errors.Join(ErrInvalidEnvelope, err)
+	}
+	return err
+}
 
 // ValidationInterrupted reports a NewPayload call that ended with the context instead of an EL
 // verdict; such a result must not be recorded as a payload status.

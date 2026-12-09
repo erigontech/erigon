@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,6 +94,58 @@ func newReference(t *testing.T, minor uint32, chainID, height uint64, history bo
 		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainID: uint256.NewInt(chainID)})
 	}))
 	return path
+}
+
+func TestMain(m *testing.M) {
+	if os.Getenv("QA_RPC_REFERENCE_FAKE_MDBX_COPY") == "1" {
+		data, err := os.ReadFile(filepath.Join(os.Args[2], "mdbx.dat"))
+		if err == nil {
+			err = os.WriteFile(os.Args[3], data, 0o644)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestStageDatadirCopiesConsensusDB(t *testing.T) {
+	t.Setenv("QA_RPC_REFERENCE_FAKE_MDBX_COPY", "1")
+	newSource := func(t *testing.T, dbs ...string) string {
+		source := t.TempDir()
+		for _, db := range dbs {
+			require.NoError(t, os.MkdirAll(filepath.Join(source, db), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, db, "mdbx.dat"), []byte(db), 0o644))
+		}
+		require.NoError(t, os.Mkdir(filepath.Join(source, "snapshots"), 0o755))
+		return source
+	}
+	t.Run("no chaindata", func(t *testing.T) {
+		source := newSource(t, "aura")
+		err := stageDatadir(t.Context(), source, filepath.Join(t.TempDir(), "staged"), os.Args[0])
+		require.ErrorContains(t, err, "copy chaindata")
+	})
+	for _, withAura := range []bool{true, false} {
+		t.Run(fmt.Sprintf("aura=%t", withAura), func(t *testing.T) {
+			dbs := []string{"chaindata"}
+			if withAura {
+				dbs = append(dbs, "aura")
+			}
+			source := newSource(t, dbs...)
+			dest := filepath.Join(t.TempDir(), "staged")
+			require.NoError(t, stageDatadir(t.Context(), source, dest, os.Args[0]))
+			for _, db := range dbs {
+				body, err := os.ReadFile(filepath.Join(dest, db, "mdbx.dat"))
+				require.NoError(t, err)
+				require.Equal(t, db, string(body))
+			}
+			if !withAura {
+				require.NoDirExists(t, filepath.Join(dest, "aura"))
+			}
+		})
+	}
 }
 
 func TestStageSnapshotsWithRelativeSource(t *testing.T) {
