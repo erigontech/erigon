@@ -544,6 +544,31 @@ func TestBackwardBeaconDownloaderRetriesEmptyPrefetch(t *testing.T) {
 	require.Len(t, <-downloader.prefetched[0].blocks, 64)
 }
 
+func pqAtGenesisConfig() *clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	return &cfg
+}
+
+func TestBackwardBeaconDownloaderRequestsSmallerRangesAtPQ(t *testing.T) {
+	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
+	server := &slowRangeServer{blocks: blocks, calls: map[uint64]int{}}
+	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
+	downloader.beaconCfg = pqAtGenesisConfig()
+
+	got, err := downloader.fetchBlockRange(t.Context())
+	require.NoError(t, err)
+	require.Len(t, got, 16)
+	require.Equal(t, uint64(624), got[0].Block.Slot)
+
+	downloader.cancelPrefetched()
+	downloader.prefetchRange(t.Context(), 624)
+	require.Equal(t, uint64(608), downloader.prefetched[0].lo)
+	require.Equal(t, uint64(623), downloader.prefetched[0].hi)
+	require.Len(t, <-downloader.prefetched[0].blocks, 16)
+}
+
 func TestBackwardBeaconDownloaderPrefetchAttemptHasDeadline(t *testing.T) {
 	previousAttemptTimeout := prefetchAttemptTimeout
 	prefetchAttemptTimeout = 20 * time.Millisecond

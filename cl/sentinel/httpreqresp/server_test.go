@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"testing"
@@ -340,6 +341,25 @@ func TestDoThroughChiRouterPreservesStreamingHandoff(t *testing.T) {
 // maxResponseBytes (when > 0) is sent as the byte-budget hint that sizes the multi-chunk cap.
 func fetchPeerResponse(t *testing.T, topic string, payloadSize int, maxResponseBytes uint64) (int, string, []byte, error) {
 	t.Helper()
+	return fetchFromPeer(t, topic, maxResponseBytes, func(s network.Stream) {
+		buf := make([]byte, 1024*1024)
+		for sent := 0; sent < payloadSize; {
+			chunk := buf
+			if remaining := payloadSize - sent; remaining < len(chunk) {
+				chunk = chunk[:remaining]
+			}
+			n, err := s.Write(chunk)
+			if err != nil {
+				return
+			}
+			sent += n
+		}
+	})
+}
+
+// fetchFromPeer has the peer drain the request, write a success code byte and then call respond.
+func fetchFromPeer(t *testing.T, topic string, maxResponseBytes uint64, respond func(network.Stream)) (int, string, []byte, error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -354,23 +374,11 @@ func fetchPeerResponse(t *testing.T, topic string, payloadSize int, maxResponseB
 	peerHost.SetStreamHandler(protocol.ID(topic), func(s network.Stream) {
 		defer s.Close()
 		_ = s.SetDeadline(time.Now().Add(10 * time.Second))
-		// Drain the request, then answer with a success code byte and payloadSize bytes.
 		_, _ = io.Copy(io.Discard, s)
 		if _, err := s.Write([]byte{0x00}); err != nil {
 			return
 		}
-		buf := make([]byte, 1024*1024)
-		for sent := 0; sent < payloadSize; {
-			chunk := buf
-			if remaining := payloadSize - sent; remaining < len(chunk) {
-				chunk = chunk[:remaining]
-			}
-			n, err := s.Write(chunk)
-			if err != nil {
-				return
-			}
-			sent += n
-		}
+		respond(s)
 	})
 
 	require.NoError(t, victim.Connect(ctx, peer.AddrInfo{ID: peerHost.ID(), Addrs: peerHost.Addrs()}))
@@ -498,4 +506,43 @@ func TestMultiChunkResponseRejectedOverByteBudget(t *testing.T) {
 		"a multi-chunk response over the byte budget must be rejected")
 	require.LessOrEqual(t, len(body), budget,
 		"a multi-chunk flood must be bounded by the caller's byte budget")
+}
+
+func writeParts(s network.Stream, parts int, gap time.Duration) {
+	for range parts {
+		time.Sleep(gap)
+		if _, err := s.Write(make([]byte, 1024)); err != nil {
+			return
+		}
+	}
+}
+
+func TestResponseReadDeadlineIsPerPart(t *testing.T) {
+	previous := respTimeout
+	respTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { respTimeout = previous })
+
+	_, _, body, err := fetchFromPeer(t, communication.BeaconBlocksByRangeProtocolV2, 1<<20, func(s network.Stream) {
+		writeParts(s, 8, 100*time.Millisecond)
+	})
+	require.NoError(t, err, "a response that keeps arriving must not be cut by a whole-response deadline")
+	require.Len(t, body, 8*1024)
+
+	_, _, _, err = fetchFromPeer(t, communication.BeaconBlocksByRangeProtocolV2, 1<<20, func(s network.Stream) {
+		writeParts(s, 1, 0)
+		writeParts(s, 1, 2*time.Second)
+	})
+	requireTimeout(t, err, "a peer that stalls mid-response must be cut after RESP_TIMEOUT")
+
+	_, _, _, err = fetchFromPeer(t, communication.StatusProtocolV1, 0, func(s network.Stream) {
+		writeParts(s, 8, 100*time.Millisecond)
+	})
+	requireTimeout(t, err, "a single-chunk response must arrive within RESP_TIMEOUT")
+}
+
+func requireTimeout(t *testing.T, err error, msg string) {
+	t.Helper()
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, msg)
+	require.True(t, netErr.Timeout(), msg)
 }

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
@@ -60,6 +61,8 @@ const (
 // caller-supplied multi-chunk budget is clamped to, so a miscomputed or overflowed budget can't make
 // the handler stream more than that.
 var maxMultiChunkResponse = communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), MaxResponseChunks)
+
+var respTimeout = 10 * time.Second
 
 // ErrResponseTooLarge is surfaced by the response body when a peer's response exceeds the per-topic
 // size cap. Callers treat it as a peer failure rather than a valid (truncated) response.
@@ -116,6 +119,33 @@ func (m *maxBytesReader) Read(p []byte) (int, error) {
 	return n, m.err
 }
 
+// respTimeoutReader gives the peer RESP_TIMEOUT for each read, so a large response that keeps arriving is not cut by a
+// deadline for the whole response, while a stalled peer still is. No read deadline goes past end, which is RESP_TIMEOUT
+// per response chunk the protocol can send.
+type respTimeoutReader struct {
+	stream network.Stream
+	end    time.Time
+}
+
+func newRespTimeoutReader(stream network.Stream, topic string) respTimeoutReader {
+	chunks := 1
+	if communication.IsMultiChunkProtocol(topic) {
+		chunks = MaxResponseChunks
+	}
+	return respTimeoutReader{stream: stream, end: time.Now().Add(respTimeout * time.Duration(chunks))}
+}
+
+func (r respTimeoutReader) Read(p []byte) (int, error) {
+	deadline := time.Now().Add(respTimeout)
+	if deadline.After(r.end) {
+		deadline = r.end
+	}
+	if err := r.stream.SetReadDeadline(deadline); err != nil {
+		log.Trace("[httpreqresp] failed to set read deadline", "err", err)
+	}
+	return r.stream.Read(p)
+}
+
 // streamBody is the response body Do hands back for a successful request: it reads through the
 // size cap and closes the libp2p stream when the caller closes the body.
 type streamBody struct {
@@ -131,7 +161,6 @@ the following headers have meaning when passed in to the request:
 
 		REQRESP-PEER-ID - the peer id to target for the request
 		REQRESP-TOPIC - the topic to request with
-		REQRESP-EXPECTED-CHUNKS - this is an integer, which will be multiplied by 10 to calculate the amount of seconds the peer has to respond with all the data
 		REQRESP-FALLBACK-BODY - hex-encoded request body to send if the peer negotiates a non-preferred protocol
 		Reqresp-Max-Response-Bytes - caller's upper bound on the response body size; sizes the per-topic response cap
 */
@@ -240,17 +269,7 @@ func NewRequestHandler(host host.Host) http.HandlerFunc {
 		// get the peer parameters
 		peerIdBase58 := r.Header.Get("REQRESP-PEER-ID")
 		topic := r.Header.Get("REQRESP-TOPIC")
-		chunkCount := r.Header.Get("REQRESP-EXPECTED-CHUNKS")
-		chunks, _ := strconv.Atoi(chunkCount)
 		maxBytes, _ := strconv.ParseUint(r.Header.Get(MaxResponseBytesHeader), 10, 64)
-		// some sanity checking on chunks
-		if chunks < 1 {
-			chunks = 1
-		}
-		// idk why this would happen, so lets make sure it doesn't. future-proofing from bad input
-		if chunks > 512 {
-			chunks = 512
-		}
 		// read the base58 encoded peer id to know which we are trying to dial
 		peerId, err := peer.Decode(peerIdBase58)
 		if err != nil {
@@ -348,16 +367,11 @@ func NewRequestHandler(host host.Host) http.HandlerFunc {
 			cw.setStreamingBody(io.NopCloser(bytes.NewReader(nil)))
 			return
 		}
-		// the deadline is 10 * expected chunk count, which the user can send. otherwise we will only wait 10 seconds
-		// this is technically incorrect, and more aggressive than the network might like.
-		if err := stream.SetReadDeadline(time.Now().Add(10 * time.Second * time.Duration(chunks))); err != nil {
-			log.Trace("[httpreqresp] failed to set read deadline", "err", err)
-		}
 		// Stream the response through a per-topic size cap instead of buffering it: a compliant
 		// response passes through untouched, a flood is bounded at the cap and the caller sees
 		// ErrResponseTooLarge.
 		limit := int64(MaxResponseBodySize(topic, maxBytes))
-		cw.setStreamingBody(&streamBody{Reader: newMaxBytesReader(stream, limit), Closer: stream})
+		cw.setStreamingBody(&streamBody{Reader: newMaxBytesReader(newRespTimeoutReader(stream, topic), limit), Closer: stream})
 		streamTransferred = true
 	}
 }

@@ -164,6 +164,19 @@ const (
 
 var prefetchAttemptTimeout = 10 * time.Second
 
+// blocksPerRangeRequest scales a by-range block count down at PQ, where the STARK proof makes a block about four times
+// larger, so one response takes about as long as before.
+func blocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) uint64 {
+	if cfg != nil && cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.PQVersion {
+		return count / 4
+	}
+	return count
+}
+
+func (b *BackwardBeaconDownloader) rangeSlots() uint64 {
+	return blocksPerRangeRequest(b.beaconCfg, b.slotToDownload.Load(), slotsPerRange)
+}
+
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
 func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
@@ -431,7 +444,7 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 // fetchBlockRange requests a range of blocks from peers and waits for a response.
 // Falls back to the beacon API when P2P is unavailable and an HTTP URL is configured.
 func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*cltypes.SignedBeaconBlock, error) {
-	const count = slotsPerRange
+	count := b.rangeSlots()
 	start, underflow := math.SafeSub(b.slotToDownload.Load(), count-1)
 	if underflow {
 		start = 0
@@ -521,7 +534,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 }
 
 func (b *BackwardBeaconDownloader) recordLastRange(lo uint64, blocks []*cltypes.SignedBeaconBlock) {
-	b.lastRangeLo, b.lastRangeLowestSlot = lo, lo+slotsPerRange
+	b.lastRangeLo, b.lastRangeLowestSlot = lo, lo+b.rangeSlots()
 	for _, blk := range blocks {
 		b.lastRangeLowestSlot = min(b.lastRangeLowestSlot, blk.Block.Slot)
 	}
@@ -542,7 +555,7 @@ func (b *BackwardBeaconDownloader) prefetchRange(ctx context.Context, bottom uin
 		return
 	}
 	hi := bottom - 1
-	lo := hi - min(hi, slotsPerRange-1)
+	lo := hi - min(hi, b.rangeSlots()-1)
 	reqCtx, cancel := context.WithCancel(ctx)
 	blocks := make(chan []*cltypes.SignedBeaconBlock, 1)
 	b.prefetched = append(b.prefetched, prefetchedRange{lo: lo, hi: hi, blocks: blocks, cancel: cancel})
