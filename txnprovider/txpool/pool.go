@@ -89,7 +89,6 @@ type Pool interface {
 	AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error)
 	OnNewBlock(ctx context.Context, stateChanges *remoteproto.StateChangeBatch, unwindTxns, unwindBlobTxns, minedTxns TxnSlots) error
 	MarkStateStale()
-	RetainBogotaActivation(changes *remoteproto.StateChangeBatch)
 	// IdHashKnown check whether transaction with given Id hash is known to the pool
 	IdHashKnown(tx kv.Tx, hash []byte) (bool, error)
 	FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Hashes, err error)
@@ -161,8 +160,7 @@ type TxPool struct {
 	chainConfig             *chain.Config
 	stateGeneration         uint64
 	stateViewStale          bool
-	stateBlockHash          common.Hash      // Head of the pool's state view; pins frame validation to the same block
-	activation              bogotaActivation // Canonical-head activation, with crossings retained until an update succeeds
+	stateBlockHash          common.Hash // Head of the pool's state view; pins frame validation to the same block
 	lastSeenBlock           atomic.Uint64
 	stateChanged            chansync.BroadcastCond
 	lastFinalizedBlock      atomic.Uint64
@@ -381,12 +379,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	defer newBlockTimer.ObserveDuration(time.Now())
 	defer func() {
 		if err != nil {
-			p.lock.Lock()
-			defer p.lock.Unlock()
-			p.markStateStaleLocked()
-			if errors.Is(err, errStateViewSuperseded) {
-				p.activation = p.bogotaActivationAfter(stateChanges)
-			}
+			p.MarkStateStale()
 		}
 	}()
 	p.lock.Lock()
@@ -438,16 +431,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	if err != nil {
 		return err
 	}
-	if err := p.revalidateFrames(ctx, frames.parked, frames.generation, frames.blockHash); err != nil {
-		return err
-	}
-	// Retained activation transitions must survive failed or superseded updates.
-	p.lock.Lock()
-	if frames.generation == p.stateGeneration {
-		p.activation = bogotaActivation{active: p.chainConfig.IsBogota(stateChanges.ChangeBatch[len(stateChanges.ChangeBatch)-1].BlockTime)}
-	}
-	p.lock.Unlock()
-	return nil
+	return p.revalidateFrames(ctx, frames.parked, frames.generation, frames.blockHash)
 }
 
 // applyBlockUpdate applies the announced state under the pool lock and returns
@@ -1803,7 +1787,7 @@ var (
 	errPreparationRequired = errors.New("transaction became eligible for preparation")
 )
 
-func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.TemporalTx, kvcache.CacheView) error) error {
+func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kvcache.CacheView) error) error {
 	for {
 		p.lock.Lock()
 		coreDB, cache, generation := p._chainDB, p._stateCache, p.stateGeneration
@@ -1832,7 +1816,7 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 				}
 				defer p.forgetUnusedSenders(senderIDsOf(txns))
 			}
-			return f(coreTx, view)
+			return f(view)
 		})
 		if err != nil || !retry {
 			return err
@@ -1914,7 +1898,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if !batch.needsInitialPrecheck {
 		return batch, nil
 	}
-	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
+	err := p.withLockedState(ctx, nil, func(state kvcache.CacheView) error {
 		view := admissionView{state: state, partial: true}
 		// Register only the senders this precheck uses to avoid allocating IDs for
 		// other inputs. Release unused IDs before unlocking because cancellation
@@ -2283,7 +2267,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			needFrameSimulation = false
 		}
 		var reasons []txpoolcfg.DiscardReason
-		err = p.withLockedState(ctx, &newTxns, func(_ kv.TemporalTx, cacheView kvcache.CacheView) error {
+		err = p.withLockedState(ctx, &newTxns, func(cacheView kvcache.CacheView) error {
 			if batch.hasFrames {
 				if err := p.applyFrameValidation(simulationCtx, batch.txns, frameGeneration, cacheView); err != nil {
 					return err
@@ -3630,9 +3614,9 @@ func (p *TxPool) fromDB(ctx context.Context) error {
 		// Recovery also needs database readers. If the view goes stale after the
 		// wait, release this reader before retrying; simulation opens its own reads.
 		err := p.poolDB.View(ctx, func(tx kv.Tx) error {
-			return p.withLockedState(ctx, nil, func(coreTx kv.TemporalTx, cacheView kvcache.CacheView) error {
-				err := p.fromDBLocked(tx, coreTx, cacheView, &frames.parked)
-				frames.generation, frames.blockHash = p.stateGeneration, p.stateBlockHash
+			return p.withLockedState(ctx, nil, func(cacheView kvcache.CacheView) error {
+				var err error
+				frames, err = p.fromDBLocked(tx, cacheView)
 				return err
 			})
 		})
@@ -3654,20 +3638,15 @@ func (p *TxPool) fromDB(ctx context.Context) error {
 	return nil
 }
 
-func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.CacheView, parked *[]*metaTxn) error {
-	header, err := rawdb.ReadHeaderByHash(coreTx, p.stateBlockHash)
-	if err != nil {
-		return err
-	}
-
+func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameRevalidationBatch, error) {
 	it, err := tx.Range(kv.RecentLocalTransaction, nil, nil, order.Asc, kv.Unlim)
 	if err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 	for it.HasNext() {
 		_, v, err := it.Next()
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		p.isLocalLRU.Add(string(v), struct{}{})
 	}
@@ -3678,12 +3657,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 
 	it, err = tx.Range(kv.PoolTransaction, nil, nil, order.Asc, kv.Unlim)
 	if err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 	for it.HasNext() {
 		key, v, err := it.Next()
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		addr, txnRlp := *(*[20]byte)(v[:20]), bytes.Clone(v[20:])
 		txn := &TxnSlot{}
@@ -3708,19 +3687,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
-	*parked = p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
-	if header != nil {
-		// Expired roots must not occupy a sender's frame slot while validation is unavailable.
-		pendingSlot := protocol.FrameValidationSlot(header.SlotNumber)
-		*parked = slices.DeleteFunc(*parked, func(mt *metaTxn) bool {
-			roots := protocol.FrameTransactionRecentRoots(mt.TxnSlot.Txn.(*types.FrameTransaction))
-			invalidRoots := recentRootsUnusable(roots, pendingSlot)
-			if invalidRoots {
-				p.discardLocked(mt, txpoolcfg.FrameStateChanged)
-			}
-			return invalidRoots
-		})
-	}
+	parked := p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}
@@ -3731,7 +3698,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 
 		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, &view, false)
 		if err != nil {
-			return err
+			return frameRevalidationBatch{}, err
 		}
 		if reason == txpoolcfg.Success && txn.TxType() == BlobTxnType {
 			reason = p.validateBlobSidecar(txn, cells)
@@ -3746,7 +3713,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 	}
 
 	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
-		return err
+		return frameRevalidationBatch{}, err
 	}
 
 	// Restore persisted dormancy state. On the first run after this feature was introduced
@@ -3772,7 +3739,11 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 		return true
 	})
 
-	return nil
+	return frameRevalidationBatch{
+		generation: p.stateGeneration,
+		blockHash:  p.stateBlockHash,
+		parked:     parked,
+	}, nil
 }
 
 // nolint
