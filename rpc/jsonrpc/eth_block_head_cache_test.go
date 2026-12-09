@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
@@ -34,8 +37,6 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
-// TestGetBlockByNumberLatestEncodesAsUncached pins that the cached head block encodes byte for
-// byte as the block marshalled on every request, for full transactions and for hashes.
 func TestGetBlockByNumberLatestEncodesAsUncached(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
@@ -56,8 +57,6 @@ func TestGetBlockByNumberLatestEncodesAsUncached(t *testing.T) {
 	}
 }
 
-// TestGetBlockHeadServedFromCache pins that the head block is answered from the cache by tag, by
-// number and by hash.
 func TestGetBlockHeadServedFromCache(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
@@ -85,8 +84,6 @@ func TestGetBlockHeadServedFromCache(t *testing.T) {
 	}
 }
 
-// TestGetBlockByNumberHeadNumberFillsCache pins that a query for the number of the head block fills
-// the cache as the latest tag does.
 func TestGetBlockByNumberHeadNumberFillsCache(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
@@ -98,7 +95,6 @@ func TestGetBlockByNumberHeadNumberFillsCache(t *testing.T) {
 	require.Equal(t, encodeBlock(t, ethapi.RPCMarshalBlock(chainBlock(t, m, 2), true, true)), encodeBlock(t, got))
 }
 
-// TestGetBlockByNumberBelowHeadIsNotCached pins that only a query for the head block fills the cache.
 func TestGetBlockByNumberBelowHeadIsNotCached(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
@@ -111,39 +107,46 @@ func TestGetBlockByNumberBelowHeadIsNotCached(t *testing.T) {
 	require.Nil(t, api.headBlockCache(true).Load())
 }
 
-// TestGetBlockByNumberLatestConcurrentQueriesShareOneFill pins that concurrent queries on a new
-// head block wait for one fill of the cache instead of each building and encoding the block.
 func TestGetBlockByNumberLatestConcurrentQueriesShareOneFill(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
+	head := chainBlock(t, m, 2)
 	for _, fullTx := range []bool{true, false} {
 		t.Run(fmt.Sprintf("fullTx=%t", fullTx), func(t *testing.T) {
 			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			synctest.Test(t, func(t *testing.T) {
+				fill := ethapi.RPCMarshalBlock(head, true, fullTx)
+				release := make(chan struct{})
+				go func() {
+					_, _, _ = api.headBlockFill.Do(headBlockFillKey(head.Hash(), fullTx), func() (any, error) {
+						<-release
+						return fill, nil
+					})
+				}()
+				synctest.Wait()
 
-			const n = 16
-			results := make([]*ethapi.RPCBlock, n)
-			var start, done sync.WaitGroup
-			start.Add(1)
-			for i := range n {
-				done.Go(func() {
-					start.Wait()
-					res, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, fullTx)
-					assert.NoError(t, err)
-					results[i] = res
-				})
-			}
-			start.Done()
-			done.Wait()
+				const n = 4
+				results := make([]*ethapi.RPCBlock, n)
+				var done sync.WaitGroup
+				for i := range n {
+					done.Go(func() {
+						res, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, fullTx)
+						assert.NoError(t, err)
+						results[i] = res
+					})
+				}
+				synctest.Wait()
+				close(release)
+				done.Wait()
 
-			for _, res := range results {
-				require.Same(t, results[0], res)
-			}
+				for _, res := range results {
+					require.Same(t, fill, res)
+				}
+			})
 		})
 	}
 }
 
-// TestGetBlockByNumberHeadFillKeepsNewerHead pins that a query that still sees an older head does
-// not replace a cached newer head.
 func TestGetBlockByNumberHeadFillKeepsNewerHead(t *testing.T) {
 	t.Parallel()
 	m := newHeadBlockTestChain(t, 2)
@@ -160,8 +163,6 @@ func TestGetBlockByNumberHeadFillKeepsNewerHead(t *testing.T) {
 	require.Equal(t, common.Hash{0xaa}, *api.headBlockCache(true).Load().Hash)
 }
 
-// TestGetBlockByNumberLatestAfterReorg pins that the cached head is not served once a reorg
-// replaces the block at the same height.
 func TestGetBlockByNumberLatestAfterReorg(t *testing.T) {
 	t.Parallel()
 	m := newLogsTestModule(t)
@@ -182,6 +183,31 @@ func TestGetBlockByNumberLatestAfterReorg(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, encodeBlock(t, ethapi.RPCMarshalBlock(chainBlock(t, m, 2), true, true)), encodeBlock(t, after))
 	require.Equal(t, fork.Blocks[1].Hash(), *after.Hash)
+}
+
+func TestGetBlockByHashFrameHeadAfterReorgUsesEstimatedGasPrice(t *testing.T) {
+	t.Parallel()
+	m, block, _ := framePriceTestChain(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	_, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, true)
+	require.NoError(t, err)
+
+	header := block.Header()
+	header.Coinbase = common.Address{42}
+	side := types.NewBlockFromStorage(header.Hash(), header, block.Transactions(), nil, nil, nil)
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, side); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, side.Hash(), side.NumberU64())
+	}))
+
+	got, err := api.GetBlockByHash(m.Ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false), true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	for _, txn := range got.Transactions.([]*ethapi.RPCTransaction) {
+		require.Equal(t, block.BaseFee(), (*uint256.Int)(txn.GasPrice))
+	}
 }
 
 func newHeadBlockTestChain(t *testing.T, blocks int) *execmoduletester.ExecModuleTester {
