@@ -680,7 +680,9 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 		if bbd.balFetcher != nil {
 			bad := slices.Concat(badBALPeers...)
 			slices.SortFunc(bad, func(a, b PeerId) int { return bytes.Compare(a[:], b[:]) })
-			bbd.balFetcher.Penalize(ctx, slices.Compact(bad))
+			penaltyCtx, cancel := context.WithTimeout(ctx, config.BALsRequestTimeout)
+			bbd.balFetcher.Penalize(penaltyCtx, slices.Compact(bad))
+			cancel()
 		}
 		// mark peers as exhausted for those that had unsuccessful fetches
 		for _, assignment := range batchAssignments {
