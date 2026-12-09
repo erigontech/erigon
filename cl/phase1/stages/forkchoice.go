@@ -553,7 +553,7 @@ func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, bea
 		return
 	}
 	if err := writeFinalizedStateFile(dirs, st); err != nil {
-		log.Warn("[Caplin] failed to save finalized state on disk, continuing", "err", err)
+		log.Warn("[Caplin] failed to save finalized state on disk, continuing", "finalizedRoot", finalizedRoot, "slot", st.Slot(), "err", err)
 		return
 	}
 	*savedRoot = finalizedRoot

@@ -26,15 +26,21 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -453,12 +459,60 @@ func (g failingDumpForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingB
 }
 
 // The periodic state dump is a local disk write too: its error must not ban the peer that served the block.
+// Forward sync dumps in two places, one for pre-Gloas blocks and one for Gloas blocks, so both are covered.
 func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
-	cfg, graph, block, parentSlot := newForwardSyncCadenceFixture(t)
 	dumpErr := errors.New("disk full")
-	graph.ForkGraph = failingDumpForkGraph{ForkGraph: graph.ForkGraph, err: dumpErr}
 
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
-	require.ErrorIs(t, err, dumpErr)
-	require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+	t.Run("pre-Gloas", func(t *testing.T) {
+		cfg, graph, block, parentSlot := newForwardSyncCadenceFixture(t)
+		graph.ForkGraph = failingDumpForkGraph{ForkGraph: graph.ForkGraph, err: dumpErr}
+
+		_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		require.ErrorIs(t, err, dumpErr)
+		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+	})
+
+	t.Run("Gloas", func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		clparams.ApplyMinimalPreset(&beaconCfg)
+		beaconCfg.GloasForkEpoch = 0
+		beaconCfg.GloasForkVersion = 0x80000038
+		beaconCfg.InitializeForkSchedule()
+
+		// A Gloas anchor block on the dump cadence (every 2 epochs).
+		block := cltypes.NewSignedBeaconBlock(&beaconCfg, clparams.GloasVersion)
+		block.Block.Slot = beaconCfg.SlotsPerEpoch * 2 * 4
+		bodyRoot, err := block.Block.Body.HashSSZ()
+		require.NoError(t, err)
+		anchorState := state.New(&beaconCfg)
+		anchorState.SetVersion(clparams.GloasVersion)
+		require.NoError(t, anchorState.SetSlot(block.Block.Slot))
+		anchorState.SetGenesisValidatorsRoot(common.HexToHash("0x01"))
+		anchorState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{
+			Slot:          block.Block.Slot,
+			ProposerIndex: block.Block.ProposerIndex,
+			ParentRoot:    block.Block.ParentRoot,
+			BodyRoot:      bodyRoot,
+		})
+		// The block's state root must match the anchor state, so the block's root is the anchor root.
+		block.Block.StateRoot, err = anchorState.HashSSZ()
+		require.NoError(t, err)
+		baseGraph, err := fork_graph.NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+		require.NoError(t, err)
+		store, err := forkchoice.NewForkChoiceStore(nil, anchorState, nil, pool.NewOperationsPool(&beaconCfg),
+			failingDumpForkGraph{ForkGraph: baseGraph, err: dumpErr}, beaconevents.NewEventEmitter(), nil, nil,
+			public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+		require.NoError(t, err)
+		cfg := &Cfg{
+			beaconCfg:      &beaconCfg,
+			forkChoice:     store,
+			indiciesDB:     mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+			blockCollector: &gloasCollectorTest{},
+			dirs:           datadir.New(t.TempDir()),
+		}
+
+		_, err = processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		require.ErrorIs(t, err, dumpErr)
+		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+	})
 }
