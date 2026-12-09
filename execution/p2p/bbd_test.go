@@ -199,26 +199,18 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 	require.Nil(t, batch.Blocks[0].BlockAccessListSidecar())
 }
 
-// inFlightBodyFetcher serves bodies after a per-peer delay and records which
-// peers have a body fetch in flight.
-type inFlightBodyFetcher struct {
+// delayedBodyFetcher serves bodies after a per-peer delay and counts the body
+// fetches that have returned.
+type delayedBodyFetcher struct {
 	bodyServingBbdFetcher
 	delay    map[PeerId]time.Duration
-	mu       sync.Mutex
-	inFlight map[PeerId]bool
+	returned atomic.Int32
 }
 
-func (s *inFlightBodyFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
-	s.setInFlight(*peerId, true)
-	defer s.setInFlight(*peerId, false)
+func (s *delayedBodyFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
+	defer s.returned.Add(1)
 	time.Sleep(s.delay[*peerId])
 	return s.bodyServingBbdFetcher.FetchBodies(ctx, headers, peerId, opts...)
-}
-
-func (s *inFlightBodyFetcher) setInFlight(peerId PeerId, inFlight bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.inFlight[peerId] = inFlight
 }
 
 func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing.T) {
@@ -236,18 +228,16 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 			}).
 			AnyTimes()
 		peer1, peer2 := *PeerIdFromUint64(1), *PeerIdFromUint64(2)
-		bodies := &inFlightBodyFetcher{
-			delay:    map[PeerId]time.Duration{peer1: time.Second, peer2: 2 * time.Second},
-			inFlight: map[PeerId]bool{},
-		}
+		bodies := &delayedBodyFetcher{delay: map[PeerId]time.Duration{peer1: time.Second, peer2: 2 * time.Second}}
+		var mu sync.Mutex
 		var penalized, early []PeerId
 		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-				bodies.mu.Lock()
-				defer bodies.mu.Unlock()
+				mu.Lock()
+				defer mu.Unlock()
 				peerId := *PeerIdFromH512(req.PeerId)
 				penalized = append(penalized, peerId)
-				if bodies.inFlight[peerId] {
+				if bodies.returned.Load() < 2 {
 					early = append(early, peerId)
 				}
 				return &emptypb.Empty{}, nil
@@ -265,7 +255,7 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 		require.NoError(t, err)
 		require.Len(t, batch.Blocks, 2)
 		require.ElementsMatch(t, []PeerId{peer1, peer2}, penalized)
-		require.Empty(t, early, "peers penalized while their body fetch was in flight")
+		require.Empty(t, early, "peers penalized before every body fetch of the round returned")
 	})
 }
 
