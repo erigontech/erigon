@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -628,14 +629,19 @@ func (ts *TransactionState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-// Logs returns the block's aggregated logs — the per-transaction logs folded into the
-// block aggregate in commit order.
-func (ts *TransactionState) Logs() types.Logs { return ts.blockState.receipts.Logs() }
-
-// LogsRlpHash is rlpHash of the block's aggregated Logs, without building the flattened slice.
-func (ts *TransactionState) LogsRlpHash() common.Hash {
-	return ts.blockState.receipts.LogsRlpHash()
+// Logs returns the block's logs: the per-transaction logs already folded into the block
+// aggregate, plus the current transaction's logs not yet folded in.
+func (ts *TransactionState) Logs() types.Logs {
+	folded := ts.blockState.receipts.Logs()
+	unfolded := ts.logs.entries[ts.logs.folded:]
+	if len(unfolded) == 0 {
+		return folded
+	}
+	return slices.Concat(folded, unfolded)
 }
+
+// LogsRlpHash is rlpHash of the block's Logs (folded aggregate plus the current tx's unfolded logs).
+func (ts *TransactionState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ts.Logs()) }
 
 // AddRefund adds gas to the refund counter
 func (ts *TransactionState) AddRefund(gas uint64) {
@@ -2408,7 +2414,8 @@ func (ts *TransactionState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ts *TransactionState) EndTransaction() {
-	ts.blockState.receipts.CommitLogs(ts.logs.entries)
+	ts.blockState.receipts.CommitLogs(ts.logs.entries[ts.logs.folded:])
+	ts.logs.folded = len(ts.logs.entries)
 	ts.clearJournalAndRefund()
 }
 
