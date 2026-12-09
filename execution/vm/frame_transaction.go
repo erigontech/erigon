@@ -25,6 +25,8 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -138,8 +140,9 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if frame.Mode == types.FrameSender {
 		caller = accounts.InternAddress(tx.SenderAddress)
 	}
+	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		// Native proofs, default approvals and early failures can finish without entering an EVM call.
 		defer func() {
 			if entered {
@@ -150,7 +153,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				typ = STATICCALL
 			}
 			input := frame.Data
-			if frame.Mode == types.FrameProof && len(input) >= 64 && tracer.HasEnterHook() {
+			if frame.Mode == types.FrameProof && len(input) >= types.FrameProofHeaderSize && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
 				input = proofCallData(input, ctx.SigningHash())
 			}
 			evm.captureBegin(0, typ, caller, target, false, input, frame.Limits, frame.Value, nil)
@@ -158,35 +161,17 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		if len(frame.Data) < 64 {
+		if len(frame.Data) < types.FrameProofHeaderSize {
 			return nil, 0, ErrFrameParameter
 		}
 		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
 		// AsMessage has already checked native proofs. Contract proofs need the current code.
 		if !evm.IsProtocolVerifier(target) {
-			// Contract proofs dispatch after the private entry charge. The verifier is always cold.
-			gas := frame.Limits
-			cost := coldAccountAccessCost(evm.chainRules)
-			_, precompile := evm.precompile(target)
-			if precompile {
-				cost = params.WarmStorageReadCostEIP2929
-			}
-			if gas.Execution < cost {
-				return nil, 0, ErrOutOfGas
-			}
-			evm.intraBlockState.MarkAddressAccess(target, false)
-			if precompile {
-				return nil, 0, ErrExecutionReverted
-			}
-			code, err := evm.intraBlockState.ResolveCode(target, nil)
+			code, gas, err := evm.prepareContractProof(target, frame.Limits)
 			if err != nil {
-				return nil, 0, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-			}
-			if _, delegated := types.ParseDelegationForExecution(code.Bytes, true); code.IsEmpty() || delegated {
-				return nil, 0, ErrExecutionReverted
+				return nil, 0, err
 			}
 			input := proofCallData(frame.Data, ctx.SigningHash())
-			gas.Execution -= cost
 			entered = true
 			if err := evm.runContractProof(target, code, gas, input); err != nil {
 				return nil, 0, err
@@ -273,12 +258,38 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	return ret, left.Execution, err
 }
 
+func (evm *EVM) prepareContractProof(target accounts.Address, gas mdgas.MdGas) (accounts.Code, mdgas.MdGas, error) {
+	// A contract verifier starts cold even if the transaction has already warmed it.
+	// For an active precompile, check the warm entry cost before rejecting the target.
+	cost := coldAccountAccessCost(evm.chainRules)
+	_, precompile := evm.precompile(target)
+	if precompile {
+		cost = params.WarmStorageReadCostEIP2929
+	}
+	if gas.Execution < cost {
+		return accounts.Code{}, mdgas.MdGas{}, ErrOutOfGas
+	}
+	evm.intraBlockState.MarkAddressAccess(target, false)
+	if precompile {
+		return accounts.Code{}, mdgas.MdGas{}, ErrExecutionReverted
+	}
+	code, err := evm.intraBlockState.ResolveCode(target, nil)
+	if err != nil {
+		return accounts.Code{}, mdgas.MdGas{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	if _, delegated := types.ParseDelegationForExecution(code.Bytes, true); code.IsEmpty() || delegated {
+		return accounts.Code{}, mdgas.MdGas{}, ErrExecutionReverted
+	}
+	gas.Execution -= cost
+	return code, gas, nil
+}
+
 func proofCallData(data []byte, signingHash common.Hash) []byte {
-	if common.Hash(data[32:64]) != (common.Hash{}) {
+	if common.Hash(data[length.Hash:types.FrameProofHeaderSize]) != (common.Hash{}) {
 		return data
 	}
 	input := bytes.Clone(data)
-	copy(input[32:64], signingHash[:])
+	copy(input[length.Hash:types.FrameProofHeaderSize], signingHash[:])
 	return input
 }
 
@@ -286,7 +297,7 @@ func proofCallData(data []byte, signingHash common.Hash) []byte {
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
 	var output []byte
 	tracer := evm.Config().Tracer
-	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
+	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
 			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, output, err)
@@ -301,7 +312,8 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
-	if !tracer.HasEnterHook() && !tracer.HasExitHook() {
+	traced := tracer.HasEnterHook() || tracer.HasExitHook()
+	if !traced && evm.traceFroms == nil {
 		return
 	}
 	tx := evm.FrameContext.Transaction
@@ -312,6 +324,11 @@ func (evm *EVM) TraceSkippedFrame(index int) {
 	} else if frame.IsStatic() {
 		typ = STATICCALL
 	}
-	tracer.EmitEnter(1, byte(typ), caller, accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress)), false, frame.Data, frame.Limits, frame.Value, nil)
+	target := accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))
+	evm.TraceFrame(caller, target)
+	if !traced {
+		return
+	}
+	tracer.EmitEnter(1, byte(typ), caller, target, false, frame.Data, frame.Limits, frame.Value, nil)
 	tracer.EmitExit(1, nil, mdgas.MdGasUsage{}, ErrFrameSkipped, true)
 }

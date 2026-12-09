@@ -763,7 +763,7 @@ func TestSSZRESTBodiesByHashOmitsAKnownBadBlock(t *testing.T) {
 		headersByHash: map[common.Hash]*types.Header{valid.Hash(): valid, invalid.Hash(): invalid},
 	}
 	srv := newBodiesTestEngineServer(t, module)
-	srv.blockDownloader.ReportBadHeader(invalid.Hash(), common.Hash{}, "invalid block")
+	srv.blockDownloader.ReportBadHeader(invalid.Hash(), nil, "invalid block")
 	body, err := encodeHashListRequest([]common.Hash{valid.Hash(), invalid.Hash(), valid.Hash()}, sszMaxBodiesRequest)
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
@@ -1530,9 +1530,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			require.Equal(t, tc.wantStatus, status.Status, "validation error: %v", validationErr)
 			if tc.wantError != "" {
 				require.EqualError(t, status.ValidationError.Error(), tc.wantError)
-				if tc.wantError == misc.ErrMaxBlobGasUsed.Error() {
-					require.Equal(t, &header.ParentHash, status.LatestValidHash)
-				}
+				require.Nil(t, status.LatestValidHash)
 				return
 			}
 			require.Nil(t, status.ValidationError)

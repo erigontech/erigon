@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/leansphincs"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 )
@@ -39,12 +40,8 @@ var (
 	frameP256HalfN           = new(big.Int).Rsh(elliptic.P256().Params().N, 1)
 )
 
-func validFrameFlags(mode, flags uint8) bool {
-	if mode == FrameProof {
-		return flags == 0
-	}
-	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
-}
+// FrameProofHeaderSize covers the claim key and message that precede the witness.
+const FrameProofHeaderSize = 2 * length.Hash
 
 // FrameClaim identifies exactly what one verifier has authorized.
 type FrameClaim struct {
@@ -53,21 +50,25 @@ type FrameClaim struct {
 }
 
 // ProofFrame encodes a claim and its witness. A zero Message selects the transaction signature hash.
-func (claim FrameClaim) ProofFrame(proof []byte, gas uint64) Frame {
-	data := make([]byte, 64+len(proof))
+func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
+	data := make([]byte, FrameProofHeaderSize+len(witness))
 	copy(data, claim.Key[:])
-	copy(data[32:], claim.Message[:])
-	copy(data[64:], proof)
+	copy(data[length.Hash:FrameProofHeaderSize], claim.Message[:])
+	copy(data[FrameProofHeaderSize:], witness)
 	return Frame{Mode: FrameProof, Target: &claim.Verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
 }
 
 // Claim resolves a zero message to the transaction signature hash. The frame must have passed structural validation.
 func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameClaim {
-	msg := common.Hash(frame.Data[32:64])
+	msg := common.Hash(frame.Data[length.Hash:FrameProofHeaderSize])
 	if msg == (common.Hash{}) {
 		msg = signingHash
 	}
-	return FrameClaim{frame.ResolvedTarget(sender), common.Hash(frame.Data[:32]), msg}
+	return FrameClaim{
+		Verifier: frame.ResolvedTarget(sender),
+		Key:      common.Hash(frame.Data[:length.Hash]),
+		Message:  msg,
+	}
 }
 
 // FrameVerifierGas is zero for addresses that do not name a native verifier.
@@ -114,7 +115,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			signingHash = tx.SigningHash(nil)
 			claim.Message = signingHash
 		}
-		witness := f.Data[64:]
+		witness := f.Data[FrameProofHeaderSize:]
 		key := nativeProofKey{claim, crypto.Keccak256Hash(witness)}
 		if updated == nil && matched < len(cached) && cached[matched] == key {
 			matched++

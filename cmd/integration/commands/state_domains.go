@@ -73,7 +73,7 @@ var readDomains = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("unknown chain %s: %w", chain, err)
 		}
-		ethConfig.Genesis = spec.Genesis
+		ethConfig.Genesis = spec.Genesis()
 		erigoncli.ApplyFlagsForEthConfigCobra(cmd.Flags(), ethConfig)
 
 		var readFromDomain string

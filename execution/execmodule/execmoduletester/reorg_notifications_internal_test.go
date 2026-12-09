@@ -43,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/notifications"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -344,7 +343,7 @@ func TestReorgAccountNotificationAcrossSteps(t *testing.T) {
 	}))
 }
 
-func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
+func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -352,27 +351,17 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(1)
 	frameSender := common.Address{0xcc}
-	data := make([]byte, 72)
-	data[0], data[39], data[71] = 1, 1, 2
 	frame := &types.FrameTransaction{
 		ChainID: *cfg.ChainID, SenderAddress: frameSender,
-		Frames: []types.Frame{
-			{Mode: types.FrameVerify, Target: &types.FrameRecentRootVerifier, Data: data, Limits: mdgas.MdGas{Execution: 20_000}},
-			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-		},
-		Fees: types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
+		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
+		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}
-	refs := protocol.FrameTransactionRecentRoots(frame)
-	require.Len(t, refs, 1)
 	m := New(t, WithKey(key), WithGenesisSpec(&types.Genesis{
-		Config: cfg, SlotNumber: common.NewUint64(0),
+		Config: cfg,
 		Alloc: types.GenesisAlloc{
 			sender:      {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 			contract:    {Balance: big.NewInt(1)},
 			frameSender: {Balance: big.NewInt(1_000_000_000_000_000_000), Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
-			types.FrameRecentRootVerifier: {Code: protocol.RecentRootCode, Storage: map[common.Hash]common.Hash{
-				refs[0].StorageKey: refs[0].EntryHash,
-			}},
 		},
 	}))
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
@@ -435,7 +424,7 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	batch := waitForBatchWithHead(side.TopBlock.Hash())
 	require.NoError(t, pool.OnNewBlock(ctx, batch, txpool.TxnSlots{}, txpool.TxnSlots{}, txpool.TxnSlots{}))
 	hash := frame.Hash()
-	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the recent-root transaction pooled")
+	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the frame transaction pooled")
 	require.False(t, batch.StateChangesIncomplete, "a streamed code rollback must preserve unrelated frame validations")
 	var restored *remoteproto.AccountChange
 	for _, change := range batch.ChangeBatch {
