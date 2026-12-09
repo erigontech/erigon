@@ -1106,17 +1106,9 @@ func ApplyV2AnchorsToInventory(inv *snapshotinv.Inventory, manifest *ChainTomlV2
 				return applied, mismatches, fmt.Errorf("ProofRoot for %s: %w", f.Name, err)
 			}
 
-			if headerRoot != nil {
-				chainRoot, lookupErr := headerRoot(f.AtBlock)
-				if lookupErr == nil && chainRoot != root {
-					mismatches = append(mismatches, MismatchedAnchor{
-						Name:       f.Name,
-						AtBlock:    f.AtBlock,
-						Manifest:   root,
-						ChainState: chainRoot,
-					})
-					continue
-				}
+			if bad, ok := anchorContradictsChain(f, root, headerRoot); ok {
+				mismatches = append(mismatches, bad)
+				continue
 			}
 
 			if inv.SetAnchors(f.Name, snapshotinv.Anchors{
@@ -1536,4 +1528,57 @@ func describeTomlError(err error) string {
 		keys = append(keys, strings.Join(strict.Errors[i].Key(), "."))
 	}
 	return fmt.Sprintf("unknown field(s): %s", strings.Join(keys, ", "))
+}
+
+// anchorContradictsChain reports an entry whose published ProofRoot disagrees
+// with the stateRoot the chain records for its block.
+//
+// A header this node does not have yet is not a disagreement: a consumer
+// behind the claim's block cannot judge it, and treating "cannot check" as
+// "wrong" would reject every claim during a fresh sync.
+func anchorContradictsChain(f *DomainFileEntry, root [32]byte, headerRoot HeaderStateRootFn) (MismatchedAnchor, bool) {
+	if headerRoot == nil {
+		return MismatchedAnchor{}, false
+	}
+	chainRoot, err := headerRoot(f.AtBlock)
+	if err != nil || chainRoot == root {
+		return MismatchedAnchor{}, false
+	}
+	return MismatchedAnchor{
+		Name:       f.Name,
+		AtBlock:    f.AtBlock,
+		Manifest:   root,
+		ChainState: chainRoot,
+	}, true
+}
+
+// FindMismatchedAnchors names every entry whose anchor contradicts this
+// node's chain. It needs no file: the claim is about a block, and the chain
+// already says what that block's state root is.
+func FindMismatchedAnchors(m *ChainTomlV2, headerRoot HeaderStateRootFn) []MismatchedAnchor {
+	if m == nil || headerRoot == nil {
+		return nil
+	}
+	var out []MismatchedAnchor
+	for _, dm := range m.Domains {
+		if dm == nil {
+			continue
+		}
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
+			if f.ProofRoot == "" {
+				continue
+			}
+			root, err := decodeHash32(f.ProofRoot)
+			if err != nil {
+				out = append(out, MismatchedAnchor{Name: f.Name, AtBlock: f.AtBlock})
+				continue
+			}
+			if bad, ok := anchorContradictsChain(f, root, headerRoot); ok {
+				out = append(out, bad)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }

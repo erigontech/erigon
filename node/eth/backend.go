@@ -1157,6 +1157,7 @@ func New(
 
 			mx.SetCanonicalValidator(manifestexchange.CanonicalValidator(canonicalView, logger))
 			mx.SetResidencyView(residencyView)
+			mx.SetAnchorValidator(manifestexchange.AnchorValidator(backend.headerStateRoot(ctx), logger))
 			mx.SetCacheDir(filepath.Join(stack.Config().Dirs.Snap, "peer-manifests"))
 
 			// Consumer-side fork-ID early-reject (fork-spec.md
@@ -3093,4 +3094,26 @@ func apisForNamespaces(apis []rpc.API, namespaces []string) []rpc.API {
 		}
 	}
 	return out
+}
+
+// headerStateRoot answers what state root this node's chain records for a
+// block, so a peer's anchor claim can be judged without fetching anything.
+// A block this node does not have yet is an error rather than a zero root:
+// not knowing must not read as a contradiction.
+func (s *Ethereum) headerStateRoot(ctx context.Context) downloader.HeaderStateRootFn {
+	return func(blockNum uint64) ([32]byte, error) {
+		tx, err := s.chainDB.BeginRo(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		defer tx.Rollback()
+		header, err := s.blockReader.HeaderByNumber(ctx, tx, blockNum)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if header == nil {
+			return [32]byte{}, fmt.Errorf("no header for block %d", blockNum)
+		}
+		return header.Root, nil
+	}
 }

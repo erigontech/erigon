@@ -118,6 +118,10 @@ type Provider struct {
 	// catalogue: holding a piece is not a claim about what is canonical.
 	residency *downloader.ResidencyView
 
+	// anchorValidator drops entries whose published state root contradicts
+	// this node's chain. Nil means the check is not configured.
+	anchorValidator AnchorValidatorFn
+
 	// cacheDir, if set, is the directory where Provider writes each
 	// validated peer manifest as chain.<peer_id>.toml on disk. Lets
 	// peers persist for re-seeding and lets the node survive restarts
@@ -163,6 +167,16 @@ func (p *Provider) SetCanonicalValidator(fn CanonicalValidatorFn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.canonicalValidator = fn
+}
+
+// SetAnchorValidator attaches the acceptance-time anchor check.
+func (p *Provider) SetAnchorValidator(fn AnchorValidatorFn) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.anchorValidator = fn
 }
 
 // SetResidencyView attaches the view that collects what peers hold. Without
@@ -648,6 +662,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	state := p.trustState
 	now := p.nowFn
 	validator := p.canonicalValidator
+	anchorValidator := p.anchorValidator
 	residency := p.residency
 	cacheDir := p.cacheDir
 	p.mu.Unlock()
@@ -714,6 +729,16 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork post-cut violation",
 				"peer", peerID, "forkPostCutValidatorErr", forkPostCutValidatorErr)
 			refuse("fork post-cut: " + forkPostCutValidatorErr.Error())
+			return
+		}
+	}
+
+	// Anchor check before the trust gate: it needs no fetch and no UCAN work,
+	// and an entry contradicting the chain is wrong whoever published it.
+	if anchorValidator != nil {
+		manifest = anchorValidator(manifest)
+		if manifest == nil {
+			refuse("anchor: nothing left after the anchor check")
 			return
 		}
 	}

@@ -64,6 +64,7 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 					ToStep:      f.Range[1],
 					TorrentHash: hash,
 					ContentRoot: f.Root,
+					Anchors:     anchorsFromV2(f),
 					Trust:       trust,
 				})
 			}
@@ -236,4 +237,27 @@ func decodeHash(s string) ([20]byte, bool) {
 	}
 	copy(out[:], b)
 	return out, true
+}
+
+// anchorsFromV2 reads an entry's chain anchor. Without it on the peer entry
+// the download-time re-verification never fires on this path, because it runs
+// only for an entry that carries one. A malformed root reads as no anchor:
+// the claim is unusable either way, and the entry is judged by the
+// acceptance-time check that can say so.
+func anchorsFromV2(f *downloader.DomainFileEntry) snapshot.Anchors {
+	if f.ProofRoot == "" {
+		return snapshot.Anchors{}
+	}
+	raw, err := hex.DecodeString(f.ProofRoot)
+	if err != nil || len(raw) != 32 {
+		return snapshot.Anchors{}
+	}
+	var root [32]byte
+	copy(root[:], raw)
+	return snapshot.Anchors{
+		Root:           root,
+		AtBlock:        f.AtBlock,
+		AtTxNum:        f.AtTxNum,
+		IsPartialBlock: f.IsPartialBlock,
+	}
 }
