@@ -86,8 +86,10 @@ type Aggregator struct {
 	oldestVisible *aggregatorVisible
 	// unaligned entities are left out of the shared visible-file ceiling while tooling
 	// regenerates them. Guarded by dirtyFilesLock.
-	unalignedDomain [kv.DomainLen]bool
-	unalignedIdx    [kv.StandaloneIdxLen]bool
+	unalignedDomain  [kv.DomainLen]bool
+	unalignedIdx     [kv.StandaloneIdxLen]bool
+	receiptAlignment [kv.DomainLen]receiptAlignment
+	receiptBuildGate *semaphore.Weighted
 	// visibilityLoweringForbidden: a fill-enabled StateCache is wired over
 	// this aggregator, and its fill admission relies on view frontiers never
 	// decreasing. recalcVisibleFiles refuses to lower the cached state
@@ -159,7 +161,8 @@ func newAggregator(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*
 		logger:             logger,
 		workers:            workersCfg{merge: dbg.MergeWorkers, collateAndBuild: dbg.CollateWorkers},
 
-		produce: true,
+		produce:          true,
+		receiptBuildGate: semaphore.NewWeighted(1),
 	}
 	empty := &aggregatorVisible{}
 	a.visible.Store(empty)
@@ -587,9 +590,14 @@ func (a *Aggregator) DisableInterDomainDependencies() {
 }
 
 func (a *Aggregator) OpenFolder(db kv.RoDB) error {
+	alignment, err := readReceiptAlignment(a.ctx, db)
+	if err != nil {
+		return err
+	}
 	if err := func() error {
 		a.dirtyFilesLock.Lock()
 		defer a.dirtyFilesLock.Unlock()
+		a.receiptAlignment = alignment
 		if err := a.reloadSalt(); err != nil {
 			return err
 		}
@@ -1051,15 +1059,25 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 	}
 }
 
-var errStepNotReady = errors.New("step not ready")
-
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.RwDB, step kv.Step, collateToTxNum uint64, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
-	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
-		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
-			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
-			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
-		return errStepNotReady
+// The collation limit includes its last transaction. The build range ends before toStep.
+func (a *Aggregator) snapshotBuildEnd(toStep kv.Step, collateToTxNum uint64) kv.Step {
+	endTxNum := collateToTxNum
+	if endTxNum < math.MaxUint64 {
+		endTxNum++
 	}
+	end := kv.Step(endTxNum / a.StepSize())
+	if end < toStep {
+		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
+			"step", end, "collateToTxNum", collateToTxNum, "requestedEndStep", toStep)
+	}
+	return min(toStep, end)
+}
+
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RwDB, step, buildEnd kv.Step, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
+	if err := a.receiptBuildGate.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer a.receiptBuildGate.Release(1)
 	ac := a.BeginFilesRo()
 	defer ac.Close()
 	var domains [kv.DomainLen]*Domain
@@ -1072,13 +1090,15 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RwDB, step kv.Step, c
 			continue
 		}
 		if isReceiptDomain(d.Name) {
-			ready, err := d.prepareReceiptStep(ctx, db, next, step)
+			ready, err := d.prepareReceiptStep(ctx, db, next, step, buildEnd)
 			if err != nil {
 				return fmt.Errorf("preparing %s snapshot: %w", d.Name, err)
 			}
 			if !ready {
 				continue
 			}
+		} else if step != next && (next != 0 || !ac.visible.unalignedDomain[id]) {
+			continue
 		}
 		domains[id] = d
 	}
@@ -1214,14 +1234,12 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RwDB, fromStep, toSt
 	}
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
+		toStep = a.snapshotBuildEnd(toStep, collateToTxNum)
 		if toStep > fromStep {
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil, nil); err != nil {
-				if errors.Is(err, errStepNotReady) {
-					break
-				}
+			if err := a.buildFiles(ctx, db, step, toStep, nil, nil); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					panic(err)
 				}
@@ -1815,7 +1833,7 @@ func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 
 	ceiling := uint64(math.MaxUint64)
 	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.unalignedDomain[id] {
+		if d == nil || !d.Enabled || a.unalignedDomain[id] || a.receiptAlignment[id] != receiptsAligned {
 			continue
 		}
 		ceiling = _min(ceiling, d.dirtyFilesEndTxNumMinimax())
@@ -1846,14 +1864,15 @@ func (at *AggregatorRoTx) AssertFilesGap() error {
 //
 // See docs/plans/20260525-lockfree-file-reclamation-spec.md for the reclamation design.
 type aggregatorVisible struct {
-	generation   uint64
-	d            [kv.DomainLen]*domainVisible
-	dh           [kv.DomainLen]visibleFiles      // per-domain History visible files
-	dhii         [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
-	iis          [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
-	minimaxTxNum uint64                          // min of domain file EndTxNum across kv.StateDomains
-	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
-	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
+	unalignedDomain [kv.DomainLen]bool
+	generation      uint64
+	d               [kv.DomainLen]*domainVisible
+	dh              [kv.DomainLen]visibleFiles      // per-domain History visible files
+	dhii            [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
+	iis             [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
+	minimaxTxNum    uint64                          // min of domain file EndTxNum across kv.StateDomains
+	visibleEnd      uint64                          // every list is cut here; below filesEnd means a gap
+	filesEnd        uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
 	refcnt  atomic.Int32       // live readers
 	retired retiredFiles       // mappings detached when the next generation was published
@@ -1895,7 +1914,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				continue
 			}
 			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(toTxNum)
-			if !d.Enabled || a.unalignedDomain[id] {
+			if !d.Enabled || a.unalignedDomain[id] || a.receiptAlignment[id] != receiptsAligned {
 				continue
 			}
 			lower(d.dirtyFiles, next.d[id].files)
@@ -1925,17 +1944,41 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		return next, lowestEnd
 	}
 
+	visibleAt := func(end uint64) (*aggregatorVisible, uint64) {
+		for {
+			next, lowest := buildVisible(end)
+			if lowest >= end {
+				return next, end
+			}
+			// Cutting at a missing file can also hide a merged file that crosses the cut.
+			end = lowest
+		}
+	}
 	dirtyEnd := a.dirtyFilesEndTxNumMinimax()
-	toTxNum := dirtyEnd
-	next, end := buildVisible(toTxNum)
-	// A list that stops early stops every list there; cutting there can drop a merged file that crosses it, so repeat.
-	for end < toTxNum {
-		toTxNum = end
-		next, end = buildVisible(toTxNum)
+	next, toTxNum := visibleAt(dirtyEnd)
+	for _, id := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		if a.receiptAlignment[id] != receiptsCatchingUp || a.unalignedDomain[id] {
+			continue
+		}
+		d := a.d[id]
+		if d == nil || !d.Enabled || d.dirtyFilesEndTxNumMinimax() < toTxNum {
+			continue
+		}
+		// Check the same accessor and continuity rules as normal publication.
+		// A finished replay may still have unpublished or hidden files.
+		a.receiptAlignment[id] = receiptsAligned
+		candidateEnd := a.dirtyFilesEndTxNumMinimax()
+		candidate, visibleEnd := visibleAt(candidateEnd)
+		if visibleEnd < toTxNum {
+			a.receiptAlignment[id] = receiptsCatchingUp
+			continue
+		}
+		next, toTxNum, dirtyEnd = candidate, visibleEnd, candidateEnd
 	}
 	if toTxNum < dirtyEnd {
 		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd)
 	}
+	next.unalignedDomain = a.unalignedDomain
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd
 
@@ -2400,11 +2443,9 @@ func (a *Aggregator) buildFilesInBackground(db kv.RwDB, toTxNum uint64, doMerge 
 		// - to reduce amount of small merges
 		// - to remove old data from db as early as possible
 		// - during files build, may happen commit of new data. on each loop step getting latest id in db
-		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, limiter, fin); err != nil {
-				if errors.Is(err, errStepNotReady) {
-					break
-				}
+		buildEnd := a.snapshotBuildEnd(lastInDB, collateToTxNum)
+		for ; step < buildEnd; step++ { //`step` must be fully-written - means `step+1` records must be visible
+			if err := a.buildFiles(a.ctx, db, step, buildEnd, limiter, fin); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					close(fin)
 					return

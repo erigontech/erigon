@@ -31,13 +31,18 @@ type receiptSnapshotReservation struct {
 
 func receiptSnapshotReservationKey(table string) []byte { return []byte(table + "snapshotStart") }
 
-func readReceiptSnapshotReservation(tx kv.Tx, table string) (r receiptSnapshotReservation, found bool, err error) {
-	v, err := tx.GetOne(kv.TblPruningValsProg, receiptSnapshotReservationKey(table))
+func readSnapshotRange(tx kv.Getter, key []byte) (from, to uint64, found bool, err error) {
+	v, err := tx.GetOne(kv.TblPruningValsProg, key)
 	if err != nil || v == nil {
-		return r, false, err
+		return 0, 0, false, err
 	}
-	r.firstTxNum, r.frozenEnd, err = decodeRange(v)
-	return r, true, err
+	from, to, err = decodeRange(v)
+	return from, to, true, err
+}
+
+func readReceiptSnapshotReservation(tx kv.Tx, table string) (r receiptSnapshotReservation, found bool, err error) {
+	r.firstTxNum, r.frozenEnd, found, err = readSnapshotRange(tx, receiptSnapshotReservationKey(table))
+	return r, found, err
 }
 
 func isReceiptDomain(name kv.Domain) bool { return name == kv.ReceiptDomain || name == kv.RCacheDomain }
@@ -58,37 +63,66 @@ func (w *DomainBufferedWriter) checkSnapshotWrite(tx kv.RwTx) error {
 	return nil
 }
 
-// A late first file is the only ordinary build that can skip earlier steps.
-// Recheck under the same MDBX writer lock used to flush receipts, before collation.
-func (d *Domain) prepareReceiptStep(ctx context.Context, db kv.RwDB, next, step kv.Step) (bool, error) {
-	if next != 0 {
-		return step == next, nil
+// Starting or resetting replay is serialized with publication. Between those
+// transitions, replay writes only at or above its checkpoint. An ordinary
+// contiguous build can therefore collate without acquiring the MDBX writer.
+func (d *Domain) prepareReceiptStep(ctx context.Context, db kv.RwDB, next, step, buildEnd kv.Step) (bool, error) {
+	if next != 0 && next != step {
+		return false, nil
 	}
-	var ready, needsReservation bool
+	var ready bool
+	var write *receiptSnapshotReservation
 	check := func(tx kv.Tx) error {
+		ready, write = false, nil
+		progress, target, _, err := ReceiptBackfillProgress(tx, d.Name)
+		if err != nil {
+			return err
+		}
+		pending := progress < target
+		if next != 0 && !pending {
+			ready = true
+			return nil
+		}
 		reservation, found, err := readReceiptSnapshotReservation(tx, d.ValuesTable)
 		if err != nil {
 			return err
 		}
-		if found || step == 0 {
-			ready = !found || reservation.firstTxNum == step.ToTxNum(d.stepSize)
-			needsReservation = false
-			return nil
+		if next == 0 {
+			if found && reservation.firstTxNum != step.ToTxNum(d.stepSize) {
+				return nil
+			}
+			if !found && step != 0 {
+				first, err := d.firstReceiptStepInDB(tx)
+				if err != nil || first != step {
+					return err
+				}
+				reservation.firstTxNum = step.ToTxNum(d.stepSize)
+			}
 		}
-		first, err := d.firstReceiptStepInDB(tx)
-		ready = first == step
-		needsReservation = ready
-		return err
+		end := step + 1
+		if pending {
+			end = min(buildEnd, kv.Step(progress/d.stepSize))
+			if end <= step {
+				return nil
+			}
+		}
+		ready = true
+		// A late first file freezes its skipped prefix. During replay, reserve
+		// only complete steps so an unwind cannot change them during collation.
+		if (pending || (next == 0 && step != 0)) && reservation.frozenEnd < end.ToTxNum(d.stepSize) {
+			reservation.frozenEnd = end.ToTxNum(d.stepSize)
+			write = &reservation
+		}
+		return nil
 	}
-	if err := db.View(ctx, check); err != nil || !needsReservation {
+	if err := db.View(ctx, check); err != nil || write == nil {
 		return ready, err
 	}
 	err := db.Update(ctx, func(tx kv.RwTx) error {
-		if err := check(tx); err != nil || !needsReservation {
+		if err := check(tx); err != nil || write == nil {
 			return err
 		}
-		r := receiptSnapshotReservation{firstTxNum: step.ToTxNum(d.stepSize), frozenEnd: (step + 1).ToTxNum(d.stepSize)}
-		return r.save(tx, d.ValuesTable)
+		return write.save(tx, d.ValuesTable)
 	})
 	return ready, err
 }
