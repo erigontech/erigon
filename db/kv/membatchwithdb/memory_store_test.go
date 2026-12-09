@@ -683,10 +683,15 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 		"Last":      c.Last,
 		"Seek":      func() ([]byte, []byte, error) { return c.Seek([]byte("key")) },
 		"SeekExact": func() ([]byte, []byte, error) { return c.SeekExact([]byte("key01")) },
-		"Current":   c.Current,
-		"GetOne":    func() ([]byte, []byte, error) { return onlyV(s.GetOne("test", []byte("key01"))) },
-		"Range":     func() ([]byte, []byte, error) { return next(s.Range("test", nil, nil, order.Asc, -1)) },
-		"Prefix":    func() ([]byte, []byte, error) { return next(s.Prefix("test", []byte("key"))) },
+		"Current": func() ([]byte, []byte, error) {
+			if _, _, err := c.First(); err != nil {
+				return nil, nil, err
+			}
+			return c.Current()
+		},
+		"GetOne": func() ([]byte, []byte, error) { return onlyV(s.GetOne("test", []byte("key01"))) },
+		"Range":  func() ([]byte, []byte, error) { return next(s.Range("test", nil, nil, order.Asc, -1)) },
+		"Prefix": func() ([]byte, []byte, error) { return next(s.Prefix("test", []byte("key"))) },
 		"ForEach": func() ([]byte, []byte, error) {
 			return walk(func(w func(k, v []byte) error) error { return s.ForEach("test", nil, w) })
 		},
@@ -702,7 +707,12 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 			}
 			return onlyV(dc.FirstDup())
 		},
-		"LastDup":       func() ([]byte, []byte, error) { return onlyV(dc.LastDup()) },
+		"LastDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return onlyV(dc.LastDup())
+		},
 		"SeekBothRange": func() ([]byte, []byte, error) { return onlyV(dc.SeekBothRange([]byte("key01"), []byte("val"))) },
 	} {
 		k, v, err := read()
