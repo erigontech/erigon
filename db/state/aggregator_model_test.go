@@ -51,7 +51,7 @@ import (
 )
 
 const (
-	modelStepSize = 16
+	modelStepSize = 8
 	modelKeys     = 3
 )
 
@@ -539,6 +539,21 @@ func (r *aggModelRun) checkReader(m *aggModel) {
 	}
 }
 
+// holdReader opens a reader before an operation that changes files; the returned func checks that its
+// files are still open and its reads unchanged, then closes it (Readers in spec/visiblefiles).
+func (r *aggModelRun) holdReader() func() {
+	tx, err := r.db.BeginTemporalRo(r.ctx) //nolint:gocritic // the reader stays open across the operation
+	r.noErr(err)
+	before := r.reads(tx)
+	return func() {
+		defer tx.Rollback()
+		r.noErr(state.CheckReaderFilesOpenForTest(tx))
+		if after := r.reads(tx); after != before {
+			r.fail("a reader's reads changed under it:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	}
+}
+
 // checkRestart checks that a restart changes no read.
 func (r *aggModelRun) checkRestart() {
 	r.t.Helper()
@@ -579,6 +594,10 @@ func checkAggregatorModel(t *testing.T, data []byte) {
 	for len(in.data) > 0 {
 		op := aggModelOps[in.next()%byte(len(aggModelOps))]
 		r.log = append(r.log, op)
+		var reader func()
+		if op == "build" || op == "merge" || op == "prune" {
+			reader = r.holdReader()
+		}
 		switch op {
 		case "write":
 			r.writeBlock(in)
@@ -602,6 +621,9 @@ func checkAggregatorModel(t *testing.T, data []byte) {
 			r.checkRestart()
 		case "refill receipts":
 			r.refillReceipts()
+		}
+		if reader != nil {
+			reader()
 		}
 		r.check()
 	}

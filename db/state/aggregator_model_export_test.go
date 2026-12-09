@@ -93,3 +93,16 @@ func CheckVisibleFilesForTest(a *Aggregator) error {
 		return nil
 	})
 }
+
+// CheckReaderFilesOpenForTest checks that no visible file of tx's generation is closed.
+func CheckReaderFilesOpenForTest(tx kv.Tx) error {
+	at := AggTx(tx)
+	return at.a.visibleLists(at.visible, func(name string, files visibleFiles, _ *DirtyFiles, _ statecfg.Accessors, _ func(uint64, uint64) bool) error {
+		for _, f := range files {
+			if f.src.decompressor == nil {
+				return fmt.Errorf("%s: %d-%d closed under a live reader", name, f.startTxNum, f.endTxNum)
+			}
+		}
+		return nil
+	})
+}
