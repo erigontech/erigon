@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 )
 
 // --- memStore unit tests (behavior parity with MDBX) ---
@@ -649,43 +651,66 @@ func TestMemStore_EmptyTable(t *testing.T) {
 	assert.Nil(t, v)
 }
 
-func TestMemStore_GetOneAppendKeepsStore(t *testing.T) {
+// Every read returns stored slices clipped to their length, so a caller's append reallocates
+// instead of writing into the store's spare capacity.
+func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 	s := newMemStore()
-	require.NoError(t, s.Put("test", []byte("key"), []byte("ab")))
+	dup := kv.TblAccountVals
+	// 5 bytes: bytes.Clone in Put rounds the capacity up, so an unclipped slice has spare room
+	require.NoError(t, s.Put("test", []byte("key01"), []byte("val01")))
+	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val01")))
+	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val02")))
 
-	v1, err := s.GetOne("test", []byte("key"))
-	require.NoError(t, err)
-	x := append(v1, 'x') //nolint:gocritic // a second slice over v1 is the point
-	v2, err := s.GetOne("test", []byte("key"))
-	require.NoError(t, err)
-	y := append(v2, 'y') //nolint:gocritic // a second slice over v2 is the point
-
-	assert.Equal(t, []byte("abx"), x)
-	assert.Equal(t, []byte("aby"), y)
-	v, err := s.GetOne("test", []byte("key"))
-	require.NoError(t, err)
-	assert.Equal(t, []byte("ab"), v)
-}
-
-func TestMemStoreCursor_AppendToReturnedSliceKeepsStore(t *testing.T) {
-	s := newMemStore()
-	require.NoError(t, s.Put("test", []byte("key"), []byte("ab")))
 	c, err := s.Cursor("test")
 	require.NoError(t, err)
 	defer c.Close()
+	dc, err := s.CursorDupSort(dup)
+	require.NoError(t, err)
+	defer dc.Close()
+	next := func(it stream.KV, err error) ([]byte, []byte, error) {
+		require.NoError(t, err)
+		return it.Next()
+	}
+	walk := func(f func(walker func(k, v []byte) error) error) ([]byte, []byte, error) {
+		var k, v []byte
+		err := f(func(wk, wv []byte) error { k, v = wk, wv; return nil })
+		return k, v, err
+	}
+	onlyV := func(v []byte, err error) ([]byte, []byte, error) { return nil, v, err }
 
-	_, v1, err := c.First()
-	require.NoError(t, err)
-	x := append(v1, 'x') //nolint:gocritic // a second slice over v1 is the point
-	_, v2, err := c.First()
-	require.NoError(t, err)
-	y := append(v2, 'y') //nolint:gocritic // a second slice over v2 is the point
-
-	assert.Equal(t, []byte("abx"), x)
-	assert.Equal(t, []byte("aby"), y)
-	v, err := s.GetOne("test", []byte("key"))
-	require.NoError(t, err)
-	assert.Equal(t, []byte("ab"), v)
+	for name, read := range map[string]func() ([]byte, []byte, error){
+		"First":     c.First,
+		"Last":      c.Last,
+		"Seek":      func() ([]byte, []byte, error) { return c.Seek([]byte("key")) },
+		"SeekExact": func() ([]byte, []byte, error) { return c.SeekExact([]byte("key01")) },
+		"Current":   c.Current,
+		"GetOne":    func() ([]byte, []byte, error) { return onlyV(s.GetOne("test", []byte("key01"))) },
+		"Range":     func() ([]byte, []byte, error) { return next(s.Range("test", nil, nil, order.Asc, -1)) },
+		"Prefix":    func() ([]byte, []byte, error) { return next(s.Prefix("test", []byte("key"))) },
+		"ForEach": func() ([]byte, []byte, error) {
+			return walk(func(w func(k, v []byte) error) error { return s.ForEach("test", nil, w) })
+		},
+		"ForAmount": func() ([]byte, []byte, error) {
+			return walk(func(w func(k, v []byte) error) error { return s.ForAmount("test", nil, 1, w) })
+		},
+		"RangeDupSort": func() ([]byte, []byte, error) {
+			return next(s.RangeDupSort(dup, []byte("key01"), nil, nil, order.Asc, -1))
+		},
+		"FirstDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return onlyV(dc.FirstDup())
+		},
+		"LastDup":       func() ([]byte, []byte, error) { return onlyV(dc.LastDup()) },
+		"SeekBothRange": func() ([]byte, []byte, error) { return onlyV(dc.SeekBothRange([]byte("key01"), []byte("val"))) },
+	} {
+		k, v, err := read()
+		require.NoError(t, err, name)
+		require.NotEmpty(t, v, name)
+		assert.Equal(t, len(k), cap(k), "%s key", name)
+		assert.Equal(t, len(v), cap(v), "%s value", name)
+	}
 }
 
 // --- Concurrent access tests ---

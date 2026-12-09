@@ -168,7 +168,7 @@ func (s *memStore) ForEach(table string, fromPrefix []byte, walker func(k, v []b
 	}
 	for started {
 		item := iter.Item()
-		if err := walker(item.k, item.v); err != nil {
+		if err := walker(slices.Clip(item.k), item.value()); err != nil {
 			return err
 		}
 		started = iter.Next()
@@ -194,7 +194,7 @@ func (s *memStore) ForAmount(table string, prefix []byte, amount uint32, walker 
 	}
 	for amount > 0 {
 		item := iter.Item()
-		if err := walker(item.k, item.v); err != nil {
+		if err := walker(slices.Clip(item.k), item.value()); err != nil {
 			return err
 		}
 		amount--
