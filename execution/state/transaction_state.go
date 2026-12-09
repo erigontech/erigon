@@ -2921,11 +2921,16 @@ func (ts *TransactionState) ResetIO() {
 // maps when it is small enough rather than acquiring a fresh one.
 func (ts *TransactionState) ResetCallIO() {
 	reads := ts.reads
-	ts.ResetIO()
-	if reads.entries() <= maxPooledEntries {
+	if reads != nil && reads.entries() <= maxPooledEntries {
 		reads.clearForReuse()
-		ts.reads = reads
+	} else {
+		reads = AcquireReadSet()
 	}
+	ts.writes.recycle()
+	ts.dep = UnknownDep
+	ts.recordAccess = false
+	ts.stateReadErr = nil
+	ts.reads = reads
 }
 
 // ResetReads clears tracked reads without affecting writes.

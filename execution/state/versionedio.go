@@ -171,6 +171,12 @@ func RecycleReadSet(rs *ReadSet) {
 	if rs == nil {
 		return
 	}
+	// A read-set that grew huge keeps its per-path maps' backing capacity through
+	// clearForReuse (clear keeps the buckets), so pinning it in the hot channel leaks
+	// that memory. Drop oversized sets, matching resetForPool's cap.
+	if rs.entries() > maxPooledEntries {
+		return
+	}
 	rs.clearForReuse()
 	select {
 	case readSetHot <- rs:
