@@ -206,13 +206,15 @@ func hasInOrderCall(calls []*jsonrpcMessage) bool {
 	return false
 }
 
-// isTraceCall reports whether msg takes a trace slot; only such messages get the slot and buffered-answer values.
+// isTraceCall reports by method name whether msg takes a trace slot. Only such messages get the slot and the batch
+// count, so only their methods may build a trace budget.
 func isTraceCall(msg *jsonrpcMessage) bool {
 	return strings.HasPrefix(msg.Method, "trace_") || msg.Method == "ots_traceTransaction"
 }
 
 // answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none. A trace call's answer
-// replaces what the call reserved in the batch's count; a notification keeps its reservation.
+// replaces what the call reserved in the batch's count; a notification keeps its reservation. An answer can be smaller
+// than its reservation, so near the limit whether a batch passes depends on which of its calls run together.
 func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	select {
 	case <-cp.ctx.Done():

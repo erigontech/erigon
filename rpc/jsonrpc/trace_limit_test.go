@@ -257,7 +257,8 @@ func TestTraceMethodsLimitTraceSize(t *testing.T) {
 	require.Len(t, res.Trace, traceLimitOver+1)
 }
 
-// Each method counts the stateDiff of a transaction with its traces, and trace_callMany the diffs of its calls together.
+// Each method counts the stateDiff of a transaction with its traces, and trace_callMany the diffs of its calls
+// together.
 func TestTraceMethodsLimitStateDiff(t *testing.T) {
 	c := newTraceLimitChain(t)
 	ctx := context.Background()
@@ -317,8 +318,8 @@ func TestTraceMethodsLimitStateDiff(t *testing.T) {
 	require.Equal(t, newTraceBudget(ctx, 12<<10).err(), err, "trace_callMany")
 }
 
-// Where the answer is held until it is complete, trace_filter counts the traces already written too, and the trace calls
-// of a batch stay within the limit together, however many run at once.
+// Where the answer is held until it is complete, trace_filter counts the traces already written too, and the trace
+// calls of a batch stay within the limit together, however many run at once.
 func TestTraceLimitHeldAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -711,8 +712,8 @@ func keptTraceBytes(r *TraceCallResult) int64 {
 
 // traceLimitChain has contracts that make as many calls as the first word of their input says, inputs with
 // traceLimitData bytes of input and windows with an output window of that size, and storer, which writes as many slots.
-// Its blocks hold traceLimitOver calls, two transactions of traceLimitHalf and of traceLimitSmall calls (traced in
-// parallel), nothing, and a storer transaction.
+// Its blocks hold, in order: traceLimitOver calls; two transactions, of traceLimitHalf and of
+// traceLimitSmall calls (traced in parallel); nothing; and a storer transaction.
 type traceLimitChain struct {
 	*baseFeeTestChain
 	inputs, windows, storer common.Address
@@ -812,7 +813,8 @@ func storeLoop() []byte {
 	return p.Op(vm.STOP).Bytes()
 }
 
-// deepCalls returns code that calls itself as many levels deep as its first input word says, then makes calls calls.
+// deepCalls returns code that calls itself as many levels deep as its first input word says, then makes the given
+// number of calls.
 func deepCalls(calls int) []byte {
 	recurse := func(bottom uint64) *program.Program {
 		p := program.New().Push(0).Op(vm.CALLDATALOAD, vm.DUP1, vm.ISZERO, vm.PUSH2).Append([]byte{byte(bottom >> 8), byte(bottom)})
