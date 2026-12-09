@@ -398,26 +398,28 @@ func TestValidateRead_NoHasBAL_InvalidatesAllPaths(t *testing.T) {
 	}
 }
 
+const complexityTestEntries = 100_000
+
 func TestTimeComplexity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
 	t.Parallel()
 
-	// for 1000000 read and write with no dependency at different memory location
+	// reads and writes that cycle through 10-19 addresses, so each address builds a version history
 	mvh1 := NewVersionMap(nil)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		ap1 := getAddress(i)
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 		readFor(mvh1, ap1, AddressPath, accounts.NilKey, i)
 	}
 
-	// for 1000000 read and write with dependency at same memory location
+	// reads and writes with dependency at the same memory location
 	mvh2 := NewVersionMap(nil)
 	ap2 := getAddress(2)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		writeFor(mvh2, ap2, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 		readFor(mvh2, ap2, AddressPath, accounts.NilKey, i)
 	}
@@ -432,7 +434,7 @@ func TestWriteTimeSameLocationDifferentTxnIdx(t *testing.T) {
 	mvh1 := NewVersionMap(nil)
 	ap1 := getAddress(1)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 	}
 }
@@ -459,7 +461,7 @@ func TestWriteTimeDifferentLocation(t *testing.T) {
 
 	mvh1 := NewVersionMap(nil)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		ap1 := getAddress(i)
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 	}

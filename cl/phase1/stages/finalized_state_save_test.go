@@ -17,12 +17,10 @@
 package stages
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -239,6 +237,13 @@ func newDistinctPhase0States(t *testing.T) (first, second *state.CachingBeaconSt
 	return first, second
 }
 
+func TestDownloadHistoricalBlocksSavesFinalizedState(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
+	require.NoError(t, ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
+	require.FileExists(t, finalizedStateFilePath(cfg.dirs))
+}
+
 type finalizedCheckpointSequence struct {
 	*mock_services.ForkChoiceStorageMock
 	roots []common.Hash
@@ -367,36 +372,18 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 	require.Equal(t, root2, savedRoot)
 }
 
-// A finalized-state save that keeps failing (a full disk, say) must not make the stage graph re-run
-// DownloadHistoricalBlocks in a tight loop: the stage waits before it returns the error.
-func TestDownloadHistoricalBlocksWaitsAfterSaveError(t *testing.T) {
-	_, st, _ := tests.GetPhase0Random()
-	beaconCfg := &clparams.MainnetBeaconConfig
-	headState, err := st.Copy()
-	require.NoError(t, err)
-	require.NoError(t, headState.SetSlot(0))
-	cfg := &Cfg{
-		beaconCfg:  beaconCfg,
-		state:      headState,
-		forkChoice: newAnchorForkChoiceStore(t, beaconCfg, st, nil),
-		dirs:       datadir.New(t.TempDir()),
-	}
+// The finalized state file is only a restart aid, so a save that keeps failing (a full disk, say) must
+// not hold the node in DownloadHistoricalBlocks: the stage goes on, and the next save on the cadence retries.
+func TestDownloadHistoricalBlocksContinuesAfterSaveError(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
 	require.NoError(t, dir.RemoveAll(cfg.dirs.CaplinLatest))
 	require.NoError(t, os.WriteFile(cfg.dirs.CaplinLatest, nil, 0o644))
-	action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
 
-	start := time.Now()
-	err = action(t.Context(), log.New(), cfg, Args{})
-	require.ErrorContains(t, err, "failed to create directory")
-	require.NotErrorIs(t, err, context.Canceled)
-	require.GreaterOrEqual(t, time.Since(start), time.Second, "a failed finalized-state save must wait before the stage is retried")
+	require.NoError(t, ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.True(t, cfg.hasDownloaded, "a failed finalized-state save must not keep the node in this stage")
+	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
 
-	// A canceled context cuts the wait short and is reported, so shutdown doesn't log it as a stage failure.
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	start = time.Now()
-	err = action(ctx, log.New(), cfg, Args{})
-	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorContains(t, err, "failed to create directory")
-	require.Less(t, time.Since(start), time.Second)
+	require.NoError(t, dir.RemoveFile(cfg.dirs.CaplinLatest))
+	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, 0, &cfg.savedFinalizedRoot))
+	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
 }
