@@ -467,6 +467,8 @@ func TestReclaim(t *testing.T) {
 		require.Len(t, svc.sessions, 4)
 		require.NoError(t, svc.reclaim(1))
 		require.ElementsMatch(t, []*session{bound, newer, empty}, slices.Collect(maps.Values(svc.sessions)))
+		require.NoError(t, svc.reclaim(0))
+		require.Len(t, svc.sessions, 3, "with room to spare none is evicted")
 	})
 }
 
