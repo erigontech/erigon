@@ -675,10 +675,10 @@ func TestMemStoreCursor_AppendToReturnedSliceKeepsStore(t *testing.T) {
 
 	_, v1, err := c.First()
 	require.NoError(t, err)
-	x := append(v1, 'x')
+	x := append(v1, 'x') //nolint:gocritic // a second slice over v1 is the point
 	_, v2, err := c.First()
 	require.NoError(t, err)
-	y := append(v2, 'y')
+	y := append(v2, 'y') //nolint:gocritic // a second slice over v2 is the point
 
 	assert.Equal(t, []byte("abx"), x)
 	assert.Equal(t, []byte("aby"), y)

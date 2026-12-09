@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 	"sort"
 	"sync"
 	"unsafe"
@@ -44,9 +45,9 @@ type memEntry struct {
 	v []byte
 }
 
-func (e memEntry) pair() ([]byte, []byte, error) { return e.k[:len(e.k):len(e.k)], e.value(), nil }
+func (e memEntry) pair() ([]byte, []byte, error) { return slices.Clip(e.k), e.value(), nil }
 
-func (e memEntry) value() []byte { return e.v[:len(e.v):len(e.v)] }
+func (e memEntry) value() []byte { return slices.Clip(e.v) }
 
 // memTable is a single table backed by a btree.
 type memTable struct {
