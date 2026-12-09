@@ -304,7 +304,7 @@ func TestOnNewBlock(t *testing.T) {
 		EXPECT().
 		StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *remoteproto.StateChangeRequest, _ ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error) {
-			assert.True(t, request.WithStorage, "recent-root verification needs changed storage slots")
+			assert.True(t, request.WithStorage, "frame validation may read the sender's storage")
 			return stream, nil
 		})
 
@@ -329,9 +329,8 @@ func TestOnNewBlock(t *testing.T) {
 func TestFetchDisconnectParksFrames(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
-	head.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -492,9 +491,8 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(12)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -507,11 +505,6 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
 	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 	unwind.ChangeBatch[0].BlockHeight = 11
-	unwind.ChangeBatch[0].SlotNumber = common.NewUint64(11)
-	unwind.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
-		StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(frame.frameValidation.RecentRoots[0].StorageKey)}},
-	}}
 	reads := 0
 	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
 		reads++
@@ -531,7 +524,7 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
 	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "recovery must retry the missed root change")
+	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
 	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 	require.Empty(t, pool.frameReservations)
 	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
@@ -616,7 +609,6 @@ func TestFetchExpiredRefreshDoesNotApplyReceivedBatch(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		pool := NewMockPool(ctrl)
 		pool.EXPECT().MarkStateStale()
-		pool.EXPECT().RetainBogotaActivation(gomock.Any())
 		applied := 0
 		pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(context.Context, *remoteproto.StateChangeBatch, TxnSlots, TxnSlots, TxnSlots) error {

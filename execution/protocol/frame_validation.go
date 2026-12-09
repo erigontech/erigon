@@ -24,10 +24,12 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -50,7 +52,6 @@ type FrameValidation struct {
 	Dependencies   []common.Address
 	Signers        []FrameSignerDependency
 	CreationNonces []FrameCreationNonce
-	RecentRoots    []RecentRootReference
 }
 
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
@@ -78,7 +79,6 @@ type FrameCreationNonce struct {
 type framePrefix struct {
 	paymentFrame    int
 	deploymentFrame int    // -1 when the prefix has no deployment frame
-	recentRootFrame int    // -1 when the prefix has no recent-root frame
 	deadline        uint64 // meaningful only with an expiry frame; zero is a valid deadline
 }
 
@@ -108,19 +108,14 @@ var errFrameValidationPrefix = errors.New("unrecognized frame validation prefix"
 
 var frameExpiryCode = common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
 
-// FrameValidationSlot uses the canonical head slot plus one, even after empty slots.
-// A missing header slot or overflow yields zero, so no recent root can be valid.
-// https://eips.ethereum.org/EIPS/eip-8272#current-slot
-func FrameValidationSlot(headSlot *uint64) uint64 {
-	if headSlot == nil {
-		return 0
-	}
-	return *headSlot + 1
+// FrameValidationTime estimates the next block's timestamp for pool validation.
+// If the next slot after the head has passed, it uses the current time.
+func FrameValidationTime(config *chain.Config, headTime uint64) uint64 {
+	return max(headTime+config.SecondsPerSlot(), uint64(time.Now().Unix()))
 }
 
 // ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
-// without verifying proofs or accessing state. Root hashes are derived
-// separately to keep repeated prechecks cheap.
+// without verifying proofs or accessing state.
 func ValidateFrameTransactionPrefix(tx *types.FrameTransaction) error {
 	_, err := parseFrameValidationPrefix(tx)
 	return err
@@ -144,9 +139,6 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 		FrameValidation: FrameValidation{Deadline: prefix.deadline},
 		framePrefix:     prefix,
 		evm:             evm,
-	}
-	if validation.recentRootFrame >= 0 {
-		validation.RecentRoots = recentRootReferences(tx.Frames[validation.recentRootFrame].Data)
 	}
 	config, txContext := evm.Config(), evm.TxContext
 	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
@@ -180,15 +172,15 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	return &validation.FrameValidation, nil
 }
 
-// parseFrameValidationPrefix recognizes optional expiry, recent-root and deployment
-// frames followed by sender approval and, if separate, payer approval.
-// Restricting this prefix bounds unpaid validation work; later execution frames
-// are not simulated.
+// parseFrameValidationPrefix recognizes zero or more leading PROOF frames, then
+// optional expiry and deployment frames in that order. The sender
+// VERIFY frame comes next, followed by a payer VERIFY frame if approval is split.
+// The pool caps the total gas of this prefix and rejects any later VERIFY or PROOF.
 func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
 	if len(tx.Frames) == 0 {
 		return framePrefix{}, errFrameValidationPrefix
 	}
-	prefix := framePrefix{deploymentFrame: -1, recentRootFrame: -1}
+	prefix := framePrefix{deploymentFrame: -1}
 	i := 0
 	for i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameProof {
 		i++
@@ -199,17 +191,6 @@ func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error)
 			return framePrefix{}, errFrameValidationPrefix
 		}
 		prefix.deadline = binary.BigEndian.Uint64(f.Data)
-		i++
-	}
-	if i < len(tx.Frames) && tx.Frames[i].IsRecentRootVerifier() {
-		if !tx.Frames[i].Value.IsZero() || tx.Frames[i].Limits.State != 0 {
-			return framePrefix{}, errFrameValidationPrefix
-		}
-		const maxReferences = 16
-		if size := len(tx.Frames[i].Data); size < recentRootTupleSize || size%recentRootTupleSize != 0 || size > maxReferences*recentRootTupleSize {
-			return framePrefix{}, errors.New("invalid recent root data length")
-		}
-		prefix.recentRootFrame = i
 		i++
 	}
 	if i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameDefault && tx.Frames[i].Flags == 0 {
@@ -295,17 +276,6 @@ func (v *frameValidationTracer) beforeFrame() error {
 	if f.Mode == types.FrameProof && v.evm.IsProtocolVerifier(target) {
 		return nil
 	}
-	if ctx.Index == v.recentRootFrame {
-		code, err := v.evm.TransactionState().GetCode(target)
-		if err != nil {
-			return err
-		}
-		// This exact runtime match is required for the opcode hook's extra
-		// SLOTNUM and SLOAD permissions in the top-level verifier call.
-		if !bytes.Equal(code, RecentRootCode) {
-			return errors.New("non-canonical recent root verifier code")
-		}
-	}
 	v.checkTarget(target, true)
 	if ctx.Index == v.paymentFrame {
 		// APPROVE debits MaxCost. Reservations need the payer's balance before
@@ -378,14 +348,14 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	}
 	ctx := v.evm.FrameContext
 	deploying := ctx.Index == v.deploymentFrame
-	inRecentRootVerifier := ctx.Index == v.recentRootFrame && depth == 1
 	stack := scope.StackData()
 	banned := false
 	switch vm.OpCode(op) {
-	case vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.DIFFICULTY, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.BALANCE, vm.SELFBALANCE:
+	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
+		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
+		vm.BALANCE, vm.SELFBALANCE,
+		vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
 		banned = true
-	case vm.SLOTNUM:
-		banned = !inRecentRootVerifier
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]
 		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
@@ -421,10 +391,6 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		banned = !deploying || scope.Address().Value() != ctx.Transaction.SenderAddress
 	case vm.SLOAD:
 		banned = scope.Address().Value() != ctx.Transaction.SenderAddress
-		if inRecentRootVerifier && len(stack) > 0 {
-			key := common.Hash(stack[len(stack)-1].Bytes32())
-			banned = !slices.ContainsFunc(v.RecentRoots, func(ref RecentRootReference) bool { return ref.StorageKey == key })
-		}
 	case vm.EXTCODESIZE, vm.EXTCODEHASH, vm.EXTCODECOPY:
 		if len(stack) > 0 {
 			address := accounts.InternAddress(common.Address(stack[len(stack)-1].Bytes20()))

@@ -282,8 +282,7 @@ func (sg Signer) SenderWithContext(context *secp256k1.Context, txn Transaction) 
 		if !t.ChainID.Eq(&sg.chainID) {
 			return accounts.NilAddress, ErrInvalidChainId
 		}
-		// The envelope names the sender. Its verification frame authorizes that
-		// sender and can check claims from earlier proof frames.
+		// The envelope supplies the sender address. Frame execution checks the sender's approval.
 		return accounts.InternAddress(t.SenderAddress), nil
 	default:
 		if spec, ok := registeredTxType(txn.Type()); ok && spec.Sender != nil {

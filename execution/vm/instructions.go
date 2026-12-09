@@ -1158,9 +1158,13 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var addr accounts.Address
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
-	} else if tracer := evm.Config().Tracer; forwarded && (tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO) {
-		evm.captureBegin(evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
-		evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+	} else if forwarded {
+		tracer := evm.Config().Tracer
+		traced := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
+		if traced {
+			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+		}
 	}
 	scope.Contract.selfBalanceCached = false
 	if forwarded {
@@ -1487,6 +1491,7 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	if _, err := ts.Selfdestruct(self, false); err != nil {
 		return pc, nil, err
 	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
@@ -1507,15 +1512,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 		return pc, nil, err
 	}
 	rules := evm.ChainRules()
-	var clearContract bool
-	// Bogota's SENDALL preserves code, storage, and nonce even for a contract
-	// created in the current transaction.
-	if !rules.IsBogota {
-		clearContract, err = ts.IsNewContract(self)
-		if err != nil {
-			return pc, nil, err
-		}
-	}
+	clearContract := ts.ContractCreatedInTx(self)
 	toOtherAccount := self != beneficiaryAddr
 	// Before Amsterdam, a contract created in this transaction burns its balance
 	// when it names itself as the beneficiary.
@@ -1539,6 +1536,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
 		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
 	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)

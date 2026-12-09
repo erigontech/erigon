@@ -73,9 +73,9 @@ type TxnEncodings struct {
 	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
 }
 
-// txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
-// the txns of almost every mainnet block (p99 366 KiB, 6 of the last 10,000 blocks above 512 KiB),
-// so a block is hashed in one call, and small enough to stay in L2. buf grows to at most this plus one txn.
+// txnEncodingsBatch is the target size for one SumMany256 call. Most mainnet blocks
+// of ordinary transactions fit in one batch (p99 366 KiB, 6 of 10,000 above 512 KiB).
+// The target fits in L2 cache. The buffer can exceed it by up to one transaction.
 const txnEncodingsBatch = 512 << 10
 
 // maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one huge
