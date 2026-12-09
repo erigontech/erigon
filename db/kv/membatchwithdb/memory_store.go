@@ -38,8 +38,9 @@ import (
 var _ kv.RwTx = (*memStore)(nil)
 
 // memEntry is a key-value pair stored in the btree.
-// memEntry slices are never changed in place, so cursors return them without a copy; the
-// capacity is clipped, so a caller's append cannot write into the store.
+// memEntry slices are never changed in place, so cursors return them without a copy. Every
+// read returns them through pair or value, which clip the capacity, so a caller's append
+// cannot write into the store.
 type memEntry struct {
 	k []byte
 	v []byte
@@ -913,7 +914,7 @@ func (s *memStore) collectRangeDupSort(t *memTable, key []byte, fromPrefix, toPr
 	return &memStoreSliceIter{entries: entries}
 }
 
-// --- Slice-based iterator (thread-safe: data is copied at creation time) ---
+// --- Slice-based iterator (thread-safe: memEntry slices never change in place) ---
 
 type memStoreSliceIter struct {
 	entries []memEntry

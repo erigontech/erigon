@@ -660,6 +660,8 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 	require.NoError(t, s.Put("test", []byte("key01"), []byte("val01")))
 	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val01")))
 	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val02")))
+	require.NoError(t, s.Put("test", []byte("key02"), []byte("val02")))
+	require.NoError(t, s.Put(dup, []byte("key02"), []byte("val01")))
 
 	c, err := s.Cursor("test")
 	require.NoError(t, err)
@@ -694,6 +696,18 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 			}
 			return c.Current()
 		},
+		"Next": func() ([]byte, []byte, error) {
+			if _, _, err := c.First(); err != nil {
+				return nil, nil, err
+			}
+			return c.Next()
+		},
+		"Prev": func() ([]byte, []byte, error) {
+			if _, _, err := c.Last(); err != nil {
+				return nil, nil, err
+			}
+			return c.Prev()
+		},
 		"GetOne": func() ([]byte, []byte, error) { return onlyV(s.GetOne("test", []byte("key01"))) },
 		"Range":  func() ([]byte, []byte, error) { return next(s.Range("test", nil, nil, order.Asc, -1)) },
 		"Prefix": func() ([]byte, []byte, error) { return next(s.Prefix("test", []byte("key"))) },
@@ -718,6 +732,19 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 			}
 			return onlyV(dc.LastDup())
 		},
+		"NextDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return dc.NextDup()
+		},
+		"NextNoDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return dc.NextNoDup()
+		},
+		"SeekBothExact": func() ([]byte, []byte, error) { return dc.SeekBothExact([]byte("key01"), []byte("val02")) },
 		"SeekBothRange": func() ([]byte, []byte, error) { return onlyV(dc.SeekBothRange([]byte("key01"), []byte("val"))) },
 	} {
 		k, v, err := read()
