@@ -272,6 +272,10 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
 
+.PHONY: test-fixtures-cl-pq
+test-fixtures-cl-pq:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache cl_pq_mainnet
+
 ## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
 .PHONY: test-fixtures-ssz
 test-fixtures-ssz:

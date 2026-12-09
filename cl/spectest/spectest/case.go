@@ -2,7 +2,6 @@ package spectest
 
 import (
 	"io/fs"
-	"os"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -29,17 +28,19 @@ func (t *TestCase) path() [6]string {
 	return [6]string{t.ConfigName, t.ForkPhaseName, t.RunnerName, t.HandlerName, t.SuiteName, t.CaseName}
 }
 
-func ReadTestCases(root fs.FS) (out []TestCase, err error) {
-	if err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
-		pathList := strings.Split(path, string(os.PathSeparator))
-		// Skip hidden folders (those starting with '.')
-		for _, part := range pathList {
-			if strings.HasPrefix(part, ".") {
-				return nil
-			}
+func ReadTestCases(root fs.FS, dir string) ([]TestCase, error) {
+	var out []TestCase
+	err := fs.WalkDir(root, dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-
-		// TODO: probably we can do more sanitation here
+		if !d.IsDir() {
+			return nil
+		}
+		if path != "." && strings.HasPrefix(d.Name(), ".") {
+			return fs.SkipDir
+		}
+		pathList := strings.Split(path, "/")
 		if len(pathList) != 6 {
 			return nil
 		}
@@ -52,9 +53,7 @@ func ReadTestCases(root fs.FS) (out []TestCase, err error) {
 			CaseName:      pathList[5],
 		}
 		out = append(out, c)
-		return nil
-	}); err != nil {
-		return out, err
-	}
-	return out, nil
+		return fs.SkipDir
+	})
+	return out, err
 }

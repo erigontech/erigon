@@ -3,7 +3,7 @@ package spectest
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -13,17 +13,25 @@ import (
 func TestRunCasesFailsOnUnregisteredRunnerOrHandler(t *testing.T) {
 	if os.Getenv("ERIGON_SPECTEST_UNREGISTERED_RUNNER_OR_HANDLER_CHILD") == "1" {
 		fsys := fstest.MapFS{
-			filepath.Join("mainnet", "gloas", "networking", "gossip_unregistered", "pyspec_tests", "case"): {},
-			filepath.Join("mainnet", "gloas", "unregistered_runner", "handler", "pyspec_tests", "case"):    {},
+			"mainnet/gloas/networking/gossip_unregistered/pyspec_tests/case/pre.ssz_snappy": {},
+			"mainnet/gloas/unregistered_runner/handler/pyspec_tests/case/pre.ssz_snappy":    {},
+			"mainnet/pq/fork/fork/pyspec_tests/first/manifest.yaml":                         {Data: []byte("case: first\n")},
+			"mainnet/pq/fork/fork/pyspec_tests/second/manifest.yaml":                        {Data: []byte("case: second\n")},
 		}
-		RunCases(t, Appendix{"networking": NewFormat()}, nil, fsys)
+		cases, err := ReadTestCases(fsys, ".")
+		require.NoError(t, err)
+		RunCases(t, Appendix{"networking": NewFormat()}, nil, fsys, cases)
 		return
 	}
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunCasesFailsOnUnregisteredRunnerOrHandler$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunCasesFailsOnUnregisteredRunnerOrHandler$", "-test.v")
 	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_UNREGISTERED_RUNNER_OR_HANDLER_CHILD=1")
 	output, err := cmd.CombinedOutput()
 	require.Error(t, err)
 	require.Contains(t, string(output), "handler not found: networking/gossip_unregistered")
 	require.Contains(t, string(output), "runner not found: unregistered_runner")
+	require.Equal(t, 2, strings.Count(string(output), "pq handler not implemented"))
+	for _, name := range []string{"first", "second"} {
+		require.Contains(t, string(output), "--- SKIP: "+t.Name()+"/mainnet/pq/fork/fork/pyspec_tests/"+name)
+	}
 }
