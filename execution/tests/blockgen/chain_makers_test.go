@@ -237,7 +237,8 @@ func TestGenerateChainAttachesBlockAccessList(t *testing.T) {
 
 func TestBogotaIgnoresLegacyZeroNonceStorageAccounts(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
-	require.NoError(t, json.Unmarshal([]byte(`{"bogotaTime":20,"zeroNonceStorageAccounts":["0x0000000000000000000000000000000000008253"]}`), config))
+	config.BogotaTime = common.NewUint64(20)
+	require.NoError(t, json.Unmarshal([]byte(`{"zeroNonceStorageAccounts":["0x0000000000000000000000000000000000008253"]}`), config))
 	target := common.HexToAddress("0x8253")
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
 		Config: config,
