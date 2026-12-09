@@ -135,10 +135,12 @@ type countingBALFetcher struct {
 	calls atomic.Int64
 }
 
-func (s *countingBALFetcher) Fetch(_ context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) map[common.Hash]*types.BlockAccessListSidecar {
+func (s *countingBALFetcher) Fetch(_ context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
 	s.calls.Add(1)
-	return nil
+	return nil, nil
 }
+
+func (*countingBALFetcher) Penalize(context.Context, []PeerId) {}
 
 type retryingBbdFetcher struct {
 	bodyServingBbdFetcher
@@ -157,9 +159,11 @@ func (s *retryingBbdFetcher) FetchBodies(ctx context.Context, headers []*types.H
 
 type balFetcherFunc func(context.Context, []BALRequest) map[common.Hash]*types.BlockAccessListSidecar
 
-func (f balFetcherFunc) Fetch(ctx context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) map[common.Hash]*types.BlockAccessListSidecar {
-	return f(ctx, reqs)
+func (f balFetcherFunc) Fetch(ctx context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	return f(ctx, reqs), nil
 }
+
+func (balFetcherFunc) Penalize(context.Context, []PeerId) {}
 
 func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testing.T) {
 	bal := types.NewBlockAccessListSidecar(types.BlockAccessList{{

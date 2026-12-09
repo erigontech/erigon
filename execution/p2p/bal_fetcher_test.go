@@ -92,35 +92,37 @@ func TestBALFetcherResponse(t *testing.T) {
 		response     []rlp.RawValue
 		expectedHash common.Hash
 		missing      bool
-		wantErr      error
+		bad          bool
 	}{
-		{"malformed committed BAL", []rlp.RawValue{malformed}, crypto.Keccak256Hash(malformed), false, nil},
-		{"invalid committed BAL", []rlp.RawValue{invalid}, crypto.Keccak256Hash(invalid), false, nil},
-		{"unavailable BAL", []rlp.RawValue{{0x80}}, empty.BlockAccessListHash, true, nil},
-		{"commitment mismatch", []rlp.RawValue{{0xc0}}, common.Hash{1}, false, ErrBadBALResponse},
-		{"empty reply leaves availability unknown", nil, empty.BlockAccessListHash, false, nil},
-		{"uncommitted entry that is not an RLP item", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, ErrBadBALResponse},
-		{"committed entry that is not an RLP item", []rlp.RawValue{{0xc1}}, crypto.Keccak256Hash([]byte{0xc1}), false, nil},
-		{"excess entry is never read", []rlp.RawValue{{0x80}, {0xc1}}, empty.BlockAccessListHash, false, ErrBadBALResponse},
+		{"malformed committed BAL", []rlp.RawValue{malformed}, crypto.Keccak256Hash(malformed), false, false},
+		{"invalid committed BAL", []rlp.RawValue{invalid}, crypto.Keccak256Hash(invalid), false, false},
+		{"unavailable BAL", []rlp.RawValue{{0x80}}, empty.BlockAccessListHash, true, false},
+		{"commitment mismatch", []rlp.RawValue{{0xc0}}, common.Hash{1}, false, true},
+		{"empty reply leaves availability unknown", nil, empty.BlockAccessListHash, false, false},
+		{"uncommitted entry that is not an RLP item", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, true},
+		{"committed entry that is not an RLP item", []rlp.RawValue{{0xc1}}, crypto.Keccak256Hash([]byte{0xc1}), false, false},
+		{"excess entry is never read", []rlp.RawValue{{0x80}, {0xc1}}, empty.BlockAccessListHash, false, true},
 	} {
 		runBALFetcherCase(t, tc.name, func(t *testing.T, test *messageListenerTest) {
 			peerId := PeerIdFromUint64(1)
 			var logs bytes.Buffer
-			if tc.wantErr != nil {
-				test.logger = log.New()
-				test.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-				mockExpectPenalizePeer(t, test.sentryClient, peerId)
-			}
+			test.logger = log.New()
+			test.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
 			req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: tc.expectedHash}
 			fetcher := test.mockBALRequest(t, peerId, req.Hash, func(requestId uint64) {
 				test.sendBlockAccessLists(t, peerId, requestId, tc.response)
 			})
-			out, err := fetcher.fetchFromPeer(test.ctx, []BALRequest{req}, peerId, time.Second)
-			require.ErrorIs(t, err, tc.wantErr)
-			if tc.wantErr != nil {
-				require.Contains(t, logs.String(), err.Error())
-			}
+			out, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, peerId, nil, time.Second, time.Second)
 			require.Empty(t, out)
+			if tc.bad {
+				require.Equal(t, []PeerId{*peerId}, badPeers)
+				require.Contains(t, logs.String(), ErrBadBALResponse.Error())
+				mockExpectPenalizePeer(t, test.sentryClient, peerId)
+				fetcher.Penalize(test.ctx, badPeers)
+			} else {
+				require.Empty(t, badPeers)
+				require.NotContains(t, logs.String(), "peer did not serve BALs")
+			}
 			require.Equal(t, !tc.missing, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 100))
 			require.Equal(t, !tc.missing, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 99))
 			require.True(t, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 101))
