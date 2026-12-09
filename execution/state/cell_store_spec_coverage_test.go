@@ -36,6 +36,12 @@ import (
 // specReadRules mirrors the Lean Lifecycle theorems (A1/A3/B3/XB1/XB2/XB4). It is kept in sync
 // with Lean by regeneration (the Lean partition is the source of truth); growing the partition
 // adds an ID here, which then demands a TestReadRule_<ID>_* test — closing the loop.
+//
+// LIMITATION: this checks a NAMING bijection (every rule ID has a same-named test, and vice
+// versa). It does NOT check a test exercises its rule, nor that the production code conforms to
+// the Lean model, nor is the ID list derived from the spec — it is hand-synced. A value-shortcut
+// that contradicts a proven rule passes this check untouched. Executable spec↔code conformance
+// (go generate processing the spec + Go AST, Lean-driven linting) is tracked in #27630.
 var specReadRules = []string{"A1", "A3", "B3", "XB1", "XB2", "XB4"}
 
 func TestSpecCoverage_EveryReadRuleHasATest(t *testing.T) {
