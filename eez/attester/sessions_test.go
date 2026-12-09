@@ -460,36 +460,41 @@ func TestSessionsSize(t *testing.T) {
 // none when evicting every retained one would not make it.
 func TestReclaim(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
-	limits := DefaultLimits
-	limits.SessionsSize = 10
-	svc := newService(t, w, limits)
-	bound := anchored(0, 1)
-	bound.live = &attachment{}
-	// Retained in this order, holding 0, 2, 3, 1 and 1 bytes.
-	empty, r1, r2, r3, r4 := anchored(0, 0), anchored(0, 2), anchored(0, 3), anchored(0, 1), anchored(0, 1)
-	for i, sess := range []*session{empty, r1, r2, r3, r4} {
-		sess.detached = time.Unix(int64(i), 0)
-	}
-	kept := func() []*session { return slices.Collect(maps.Values(svc.sessions)) }
-	svc.locked(func() {
-		// Registered against their retention order.
-		for i, sess := range []*session{bound, r4, r3, r2, r1, empty} {
-			sess.id = common.Hash{byte(i)}
-			svc.sessions[sess.id] = sess
-		}
-		require.Equal(t, []*session{empty, r1, r2, r3, r4}, svc.retained())
-		require.Error(t, svc.reclaim(10))
-		require.Len(t, svc.sessions, 6)
-		require.NoError(t, svc.reclaim(1))
-		require.Len(t, svc.sessions, 6, "with room to spare none is evicted")
-		require.NoError(t, svc.reclaim(2))
-		require.Len(t, svc.sessions, 6, "filling the sessions evicts none")
-		require.NoError(t, svc.reclaim(3))
-		require.ElementsMatch(t, []*session{bound, empty, r2, r3, r4}, kept(), "the one retained longest frees more than the excess")
-		require.NoError(t, svc.reclaim(8))
-		require.ElementsMatch(t, []*session{bound, empty, r4}, kept(), "two sessions free the excess")
-		require.NoError(t, svc.reclaim(9))
-		require.ElementsMatch(t, []*session{bound, empty}, kept(), "a block may fill what the bound sessions leave")
+	synctest.Test(t, func(t *testing.T) {
+		limits := DefaultLimits
+		limits.SessionsSize = 10
+		svc := newService(t, w, limits)
+		bound := anchored(0, 1)
+		bound.live = &attachment{}
+		// Retained in this order, holding 0, 2, 3, 1 and 1 bytes in at most a
+		// block each: bytes, not blocks or witness items, are evicted.
+		empty, r1, r2, r3, r4 := anchored(0, 0), anchored(0, 1), anchored(0, 1), anchored(0, 1), anchored(0, 1)
+		r1.blocks[0].size, r2.blocks[0].size = 2, 3
+		kept := func() []*session { return slices.Collect(maps.Values(svc.sessions)) }
+		svc.locked(func() {
+			// Registered against their retention order.
+			for i, sess := range []*session{bound, r4, r3, r2, r1, empty} {
+				sess.id = common.Hash{byte(i)}
+				svc.sessions[sess.id] = sess
+			}
+			for _, sess := range []*session{empty, r1, r2, r3, r4} {
+				svc.retain(sess)
+				time.Sleep(time.Second)
+			}
+			require.Equal(t, []*session{empty, r1, r2, r3, r4}, svc.retained())
+			require.Error(t, svc.reclaim(10))
+			require.Len(t, svc.sessions, 6)
+			require.NoError(t, svc.reclaim(1))
+			require.Len(t, svc.sessions, 6, "with room to spare none is evicted")
+			require.NoError(t, svc.reclaim(2))
+			require.Len(t, svc.sessions, 6, "filling Limits.SessionsSize evicts none")
+			require.NoError(t, svc.reclaim(3))
+			require.ElementsMatch(t, []*session{bound, empty, r2, r3, r4}, kept(), "the one holding blocks retained longest frees more than the excess")
+			require.NoError(t, svc.reclaim(8))
+			require.ElementsMatch(t, []*session{bound, empty, r4}, kept(), "two sessions free the excess")
+			require.NoError(t, svc.reclaim(9))
+			require.ElementsMatch(t, []*session{bound, empty}, kept(), "a block may fill what the bound sessions leave")
+		})
 	})
 }
 
