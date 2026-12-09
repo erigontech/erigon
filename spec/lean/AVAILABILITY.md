@@ -135,6 +135,37 @@ The override also only ever narrows: naming a key cannot admit an identity that
 was not admitted, so it is a restriction on a grant and never a second way to
 obtain one.
 
+The named thing is a key **id**, not key material. The material behind an id is
+rolled by a DID document update, so a grant naming the id survives the roll
+without being re-issued; what the override excludes is a key of the same
+identity presenting under some other id. A content-addressed fragment would pin
+the material and silently invalidate every grant naming it on every roll.
+Whether a roll must pre-declare its successor is the identity log's rule — it
+already demands that of its own authorities — and not this layer's.
+
+**An admission is made once and does not lapse.** The grant's window says when
+an admission may be *made*; it says nothing about how long the admission
+*holds*. An identity whose grant stood when it admitted has admitted, and the
+later expiry, rotation or revocation of that grant does not reach back. The only
+thing that undoes an admission is an explicit **revote** by the population.
+
+That is the same shape the quorum already has for a binding — fixed at birth,
+with exactly one retraction path — and it is the sharp difference from
+residency, where a lease lapses precisely so that nobody has to judge a holder.
+Belief is permanent and retracted by an act; residency is temporary and
+retracted by time. Giving admission a lease would have the population forget
+what it had decided.
+
+**So an admitting key can be one-shot, and anonymous.** Validity is judged at
+the time of the admission, so the key need never be presented again: it can be
+minted for one admission and destroyed, and a grant open for a single instant
+is enough. Nothing about the admitting identity's long-lived keys has to appear.
+
+What anonymity may not reach is the **member**. Counting is by identity, so a
+one-shot key cannot enlarge the population — if it could, minting keys would buy
+votes, which is the Sybil boundary the whole denominator rests on. The key may
+be anonymous; the member it admits for may not.
+
 **The default is that the role sits on the root id.** It is an authority role on
 the trust root identity rather than a document the root issues to itself, which
 is what lets a fresh chain — and every test — have a population before anything

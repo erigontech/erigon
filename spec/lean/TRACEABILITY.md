@@ -205,7 +205,8 @@ coordinate's denominator is pinned to the era it came into being.
 | `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `KeyFragment`, `ParseDIDURL`, `State.AuthorityByFragment` | — | **partial** |
 | `Admission.exercises`, `Admission.mayExercise`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.no_override_is_the_identity_default`, `Admission.an_override_never_widens` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/admission.go` `AdmitKeyPolicy`, `AdmitArgs`, `AdmitPermitsKey`, `EvaluatePolicy` | — | **unwired** |
-| `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.two_keys_of_one_identity_are_one_member`, `Admission.memberOf`, `Admission.admissions_count_by_identity_not_by_key` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.Admitted`, `Admission.validlyAdmitted`, `Admission.Revote`, `Admission.stands`, `Admission.an_admission_outlives_its_grant`, `Admission.only_a_revote_retracts_an_admission`, `Admission.a_one_shot_grant_still_admits` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 
 `CapAdmit` is **unwired on purpose** and says so in its own doc comment: the
 name is registered because an unrecognised capability is rejected at parse time,
@@ -250,6 +251,21 @@ conformant verifier may ignore: `AdmitKeyPolicy` mints the predicate,
 `AdmitArgs` supplies the argument, and `AdmitPermitsKey` answers the question a
 verifier asks. Naming the key is an **override** — no policy is the identity's
 default, so the common case carries no key bookkeeping.
+
+The override names a key **id**, so `scid.ParseDIDURL` validates a DID URL
+fragment as an id rather than as a digest, and `scid.DIDURL` spells one.
+Resolving an id to the material currently behind it is the DID document's job
+and has no implementation: the log's `state` block carries only
+`network.nodeKeys`, with no named verification methods, so there is nothing to
+resolve against. An earlier draft of this work made the fragment
+content-addressed, which was wrong in the load-bearing direction — it pins the
+material, so every roll would invalidate every grant naming it.
+
+Nothing yet records that an admission, once validly made, stands until a
+revote. The implementation's only retraction path is
+`db/snapshotsync/canonical_view.go` `CanonicalView.Demote` on a chain rewind,
+which is narrower than a revote: it is driven by a reorg rather than by the
+population deciding.
 
 `EvaluatePolicy` understands equality against a named argument and nothing
 else. That is deliberate and preserves the existing invariant rather than

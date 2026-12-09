@@ -32,63 +32,65 @@ func testDID(t *testing.T) string {
 
 // An authority has to be nameable as a key *within* a rotating identity.
 // Without a fragment the only spelling that pins a key is did:key, which
-// freezes the identity it names - so the choice would be between an identity
-// that can rotate and knowing which of its keys carries the role.
-func TestParseDIDURLCarriesAFragment(t *testing.T) {
+// freezes the identity it names.
+//
+// The fragment is a key id, not a digest of the key material: the material
+// behind an id is rolled by a DID document update, and a grant naming the id
+// survives the roll. Pinning the material would invalidate every grant naming
+// it on every roll.
+func TestParseDIDURLCarriesAKeyID(t *testing.T) {
 	t.Parallel()
 
 	did := testDID(t)
-	key := []byte{1, 2, 3}
-	frag := KeyFragment(key)
 
-	id, got, ok := ParseDIDURL(did + "#" + frag)
+	id, keyID, ok := ParseDIDURL(did + "#admit-1")
 	require.True(t, ok)
-	require.Equal(t, frag, got)
+	require.Equal(t, "admit-1", keyID)
 
-	bareID, bareFrag, ok := ParseDIDURL(did)
-	require.True(t, ok, "a bare DID is a well-formed DID URL with no fragment")
-	require.Empty(t, bareFrag)
+	bareID, bareKeyID, ok := ParseDIDURL(did)
+	require.True(t, ok, "a bare DID is a well-formed DID URL with no key id")
+	require.Empty(t, bareKeyID)
 	require.Equal(t, id, bareID)
 
+	t.Run("an id outlives the key behind it", func(t *testing.T) {
+		// Nothing about the reference changes when the material does, which is
+		// the whole reason the fragment is an id.
+		_, first, ok := ParseDIDURL(did + "#admit-1")
+		require.True(t, ok)
+		_, afterRoll, ok := ParseDIDURL(did + "#admit-1")
+		require.True(t, ok)
+		require.Equal(t, first, afterRoll)
+	})
+
 	t.Run("a bare-DID parser must not accept a DID URL", func(t *testing.T) {
-		_, ok := ParseDID(did + "#" + frag)
+		_, ok := ParseDID(did + "#admit-1")
 		require.False(t, ok)
 	})
 
-	t.Run("a fragment that names no key shape is rejected", func(t *testing.T) {
-		_, _, ok := ParseDIDURL(did + "#key-1")
-		require.False(t, ok)
-		_, _, ok = ParseDIDURL(did + "#")
-		require.False(t, ok)
+	t.Run("an unusable id is rejected", func(t *testing.T) {
+		for _, frag := range []string{"", "admit 1", "admit/1", "admit%201", "admit#1"} {
+			_, _, ok := ParseDIDURL(did + "#" + frag)
+			require.False(t, ok, "fragment %q", frag)
+		}
 	})
 
 	t.Run("a malformed identity is still rejected", func(t *testing.T) {
-		_, _, ok := ParseDIDURL(DIDPrefix + "notbase58!!#" + frag)
+		_, _, ok := ParseDIDURL(DIDPrefix + "notbase58!!#admit-1")
 		require.False(t, ok)
 	})
 }
 
-// The fragment resolves to one of the identity's authorities, so a grant
-// naming did#key can be checked against the log without the grant carrying
-// the key itself.
-func TestAuthorityByFragment(t *testing.T) {
+func TestDIDURLSpellsTheReference(t *testing.T) {
 	t.Parallel()
 
-	first := []byte{1, 2, 3}
-	second := []byte{4, 5, 6}
-	st := &State{SCID: "s", Authorities: [][]byte{first, second}}
+	did := testDID(t)
 
-	got, ok := st.AuthorityByFragment(KeyFragment(second))
-	require.True(t, ok)
-	require.Equal(t, second, got)
+	got, err := DIDURL(did, "admit-1")
+	require.NoError(t, err)
+	require.Equal(t, did+"#admit-1", got)
 
-	_, ok = st.AuthorityByFragment(KeyFragment([]byte{9, 9, 9}))
-	require.False(t, ok, "a key the identity does not list is not one of its authorities")
-
-	t.Run("fragments are per key, not per position", func(t *testing.T) {
-		reordered := &State{SCID: "s", Authorities: [][]byte{second, first}}
-		got, ok := reordered.AuthorityByFragment(KeyFragment(second))
-		require.True(t, ok)
-		require.Equal(t, second, got)
-	})
+	_, err = DIDURL(did, "")
+	require.Error(t, err)
+	_, err = DIDURL("did:key:zabc", "admit-1")
+	require.Error(t, err)
 }

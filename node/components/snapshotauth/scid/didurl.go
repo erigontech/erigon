@@ -17,30 +17,48 @@
 package scid
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"fmt"
 	"strings"
 )
 
-// KeyFragment is how one key of an identity is named in a DID URL:
-// did:scid:vh:1:<id>#<fragment>. The fragment is the key's KeyHash in hex
-// rather than the key itself or a position in a list - a raw key is unbounded
-// in length once a suite is post-quantum, and a position changes when the
-// identity rotates.
+// A DID URL fragment names a key of the identity: did:scid:vh:1:<id>#<keyid>.
 //
-// spec:Admission.KeyRef
-func KeyFragment(pub []byte) string {
-	return hex.EncodeToString(KeyHash(pub))
+// The fragment is a **key id**, not a digest of the key material. The
+// indirection is the point: the material behind an id is rolled by updating
+// the identity's DID document, and a grant naming the id survives the roll
+// without being re-issued. A content-addressed fragment would pin the material
+// instead, so every roll would silently invalidate every grant naming it.
+//
+// Resolving an id to the key currently behind it is therefore the DID
+// document's job. The log's state block does not yet name its keys, so there
+// is nothing here that resolves one.
+const keyIDCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"
+
+// ValidKeyID reports whether s is usable as a DID URL fragment. Deliberately
+// narrower than RFC 3986's fragment rule: percent-encoding and sub-delims
+// would make two spellings of one id, and an id is compared as a string.
+func ValidKeyID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !strings.ContainsRune(keyIDCharset, r) {
+			return false
+		}
+	}
+	return true
 }
 
-// ParseDIDURL splits a DID URL into the identity it names and the fragment
+// ParseDIDURL splits a DID URL into the identity it names and the key id
 // naming one of that identity's keys. A bare DID is well-formed with an empty
-// fragment; callers that require a key say so by rejecting the empty one.
+// key id; callers that require a key say so by rejecting the empty one.
 //
 // Fragments are what let an authority be a key *within* a rotating identity.
 // Without them the only spelling that pins a key is did:key, whose identity
 // can never rotate.
-func ParseDIDURL(didURL string) (id, fragment string, ok bool) {
+//
+// spec:Admission.KeyRef
+func ParseDIDURL(didURL string) (id, keyID string, ok bool) {
 	did, frag, hasFragment := strings.Cut(didURL, "#")
 	id, ok = ParseDID(did)
 	if !ok {
@@ -49,23 +67,19 @@ func ParseDIDURL(didURL string) (id, fragment string, ok bool) {
 	if !hasFragment {
 		return id, "", true
 	}
-	if len(frag) != 2*sha256.Size {
-		return "", "", false
-	}
-	if _, err := hex.DecodeString(frag); err != nil {
+	if !ValidKeyID(frag) {
 		return "", "", false
 	}
 	return id, frag, true
 }
 
-// AuthorityByFragment returns the authority key a DID URL fragment names.
-// Matching is on the key's own hash, so it survives the identity reordering
-// its authorities.
-func (s *State) AuthorityByFragment(fragment string) ([]byte, bool) {
-	for _, k := range s.Authorities {
-		if KeyFragment(k) == fragment {
-			return k, true
-		}
+// DIDURL spells the reference to one key of an identity.
+func DIDURL(did, keyID string) (string, error) {
+	if _, ok := ParseDID(did); !ok {
+		return "", fmt.Errorf("did url: %q is not an identity", did)
 	}
-	return nil, false
+	if !ValidKeyID(keyID) {
+		return "", fmt.Errorf("did url: %q is not a key id", keyID)
+	}
+	return did + "#" + keyID, nil
 }

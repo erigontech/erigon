@@ -17,8 +17,6 @@
 package snapshotauth
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,7 +27,14 @@ import (
 // An admission grant is addressed to an identity, and which of that identity's
 // keys may exercise it is an override: absent, the identity's own default
 // applies - whatever keys its log attests at the time; present, only the named
-// key qualifies, so a rotation does not inherit the role.
+// key id qualifies.
+//
+// The override names a key **id**, not key material. The material behind an id
+// is rolled by a DID document update, so a grant naming the id survives the
+// roll without being re-issued; what the override excludes is a key of the same
+// identity presenting under some other id. Whether a roll must pre-declare its
+// successor is the identity log's rule - it already requires that of its own
+// authorities - and not this layer's.
 //
 // The override cannot ride in the audience. UCAN principal alignment "MUST NOT
 // take into account DID fragments", so an `aud` fragment is inert: a conformant
@@ -50,32 +55,32 @@ var errPolicyUnmet = errors.New("policy not satisfied")
 // AdmitArgs are the arguments an exercise of an admission grant presents.
 //
 // spec:Admission.KeyRef
-func AdmitArgs(keyFragment string) map[string]any {
-	return map[string]any{admitKeyArg: keyFragment}
+func AdmitArgs(keyID string) map[string]any {
+	return map[string]any{admitKeyArg: keyID}
 }
 
 // AdmitKeyPolicy returns the policy pinning an admission grant to one key of
 // its audience. A grant minted without it is the identity default.
 //
 // spec:Admission.exercises
-func AdmitKeyPolicy(keyFragment string) ([]any, error) {
-	if len(keyFragment) != 2*sha256.Size {
-		return nil, fmt.Errorf("admit key policy: %q is not a key fragment (want %d hex chars)", keyFragment, 2*sha256.Size)
+func AdmitKeyPolicy(keyID string) ([]any, error) {
+	if !scid.ValidKeyID(keyID) {
+		return nil, fmt.Errorf("admit key policy: %q is not a key id", keyID)
 	}
-	if _, err := hex.DecodeString(keyFragment); err != nil {
-		return nil, fmt.Errorf("admit key policy: %q is not valid hex", keyFragment)
-	}
-	return []any{[]any{"==", admitKeySelector, keyFragment}}, nil
+	return []any{[]any{"==", admitKeySelector, keyID}}, nil
 }
 
 // AdmitPermitsKey reports whether a grant carrying this policy may be
-// exercised by signingKey. No policy is the identity default, so any key the
+// exercised under keyID. No policy is the identity default, so any key the
 // identity attests qualifies and the caller's own signature check is what
 // bounds it.
 //
+// Resolving keyID to the material that signed is the DID document's job, and
+// the caller's: this answers only whether the grant names that id.
+//
 // spec:Admission.exercises
-func AdmitPermitsKey(policy []any, signingKey []byte) bool {
-	return EvaluatePolicy(policy, AdmitArgs(scid.KeyFragment(signingKey))) == nil
+func AdmitPermitsKey(policy []any, keyID string) bool {
+	return EvaluatePolicy(policy, AdmitArgs(keyID)) == nil
 }
 
 // EvaluatePolicy reports whether args satisfy every predicate in policy.

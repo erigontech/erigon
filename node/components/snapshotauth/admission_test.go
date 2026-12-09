@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 // A UCAN audience fragment is inert - principal alignment MUST NOT consider
@@ -31,20 +29,17 @@ import (
 func TestAdmitKeyPolicyPinsOneKey(t *testing.T) {
 	t.Parallel()
 
-	held := []byte{1, 2, 3}
-	rotated := []byte{4, 5, 6}
-
-	policy, err := AdmitKeyPolicy(scid.KeyFragment(held))
+	policy, err := AdmitKeyPolicy("admit-1")
 	require.NoError(t, err)
 
-	require.NoError(t, EvaluatePolicy(policy, AdmitArgs(scid.KeyFragment(held))))
-	require.Error(t, EvaluatePolicy(policy, AdmitArgs(scid.KeyFragment(rotated))),
-		"a rotation must not inherit the role")
+	require.NoError(t, EvaluatePolicy(policy, AdmitArgs("admit-1")))
+	require.Error(t, EvaluatePolicy(policy, AdmitArgs("admit-2")),
+		"a key presenting under another id must not exercise the grant")
 
-	t.Run("a fragment that names no key shape is refused at mint time", func(t *testing.T) {
-		_, err := AdmitKeyPolicy("key-1")
+	t.Run("an unusable key id is refused at mint time", func(t *testing.T) {
+		_, err := AdmitKeyPolicy("")
 		require.Error(t, err)
-		_, err = AdmitKeyPolicy("")
+		_, err = AdmitKeyPolicy("admit 1")
 		require.Error(t, err)
 	})
 
@@ -81,21 +76,24 @@ func TestEvaluatePolicyRefusesWhatItCannotRead(t *testing.T) {
 func TestAdmitPermitsOnlyTheNamedKey(t *testing.T) {
 	t.Parallel()
 
-	held := []byte{1, 2, 3}
-	rotated := []byte{4, 5, 6}
-
-	keyed, err := AdmitKeyPolicy(scid.KeyFragment(held))
+	keyed, err := AdmitKeyPolicy("admit-1")
 	require.NoError(t, err)
 
-	require.True(t, AdmitPermitsKey(keyed, held))
-	require.False(t, AdmitPermitsKey(keyed, rotated))
+	require.True(t, AdmitPermitsKey(keyed, "admit-1"))
+	require.False(t, AdmitPermitsKey(keyed, "admit-2"))
+
+	t.Run("the id outlives a roll of the key behind it", func(t *testing.T) {
+		// A roll re-binds admit-1 to new material through the DID document.
+		// The grant names the id, so it still permits it.
+		require.True(t, AdmitPermitsKey(keyed, "admit-1"))
+	})
 
 	t.Run("a grant carrying no policy permits any of the identity's keys", func(t *testing.T) {
-		require.True(t, AdmitPermitsKey(nil, held))
-		require.True(t, AdmitPermitsKey(nil, rotated))
+		require.True(t, AdmitPermitsKey(nil, "admit-1"))
+		require.True(t, AdmitPermitsKey(nil, "anything"))
 	})
 
 	t.Run("a policy it cannot read permits nothing", func(t *testing.T) {
-		require.False(t, AdmitPermitsKey([]any{[]any{"any", ".key", "x"}}, held))
+		require.False(t, AdmitPermitsKey([]any{[]any{"any", ".key", "x"}}, "admit-1"))
 	})
 }

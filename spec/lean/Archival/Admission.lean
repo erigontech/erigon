@@ -361,4 +361,99 @@ theorem an_override_never_widens
   simp only [mayExercise, Bool.and_eq_true] at hex
   exact hex.1
 
+/-! ## 8. An admission is made once and does not lapse
+
+  The grant's window says when an admission may be **made**. It says nothing
+  about how long the admission **holds**: an identity whose grant stood when it
+  admitted has admitted, and the later expiry, rotation or revocation of that
+  grant does not reach back. So an admission never needs re-making, and the only
+  thing that undoes one is an explicit **revote** by the population.
+
+  This is the same shape the quorum already has for a binding — fixed at birth,
+  with one retraction path — and it is the sharp difference from residency,
+  where a lease lapses precisely so that nobody has to judge a holder. Belief is
+  permanent and retracted by an act; residency is temporary and retracted by
+  time. A model that gave admission a lease would have the population forget
+  what it had decided. -/
+
+/-- An admission: an identity exercising the role at an instant, over one
+    binding. -/
+structure Admitted where
+  by_  : Issuer
+  at_  : Instant
+  what : Binding
+
+/-- The admission was validly made: the grant stood when it was made. No later
+    instant appears here, and that absence is the rule. -/
+def validlyAdmitted (a : Anchor) (f : Format) (adm : Admitted) : Bool :=
+  admits a f adm.at_ adm.by_
+
+/-- The population's explicit retraction. A revote is an act with an author,
+    not a deadline that passes. -/
+structure Revote where
+  retracts : Admitted → Bool
+
+/-- An admission stands unless it was never validly made, or it was revoted. -/
+def stands (a : Anchor) (f : Format) (rv : Revote) (adm : Admitted) : Bool :=
+  validlyAdmitted a f adm && !rv.retracts adm
+
+/-- **An admission outlives the grant that made it.** The identity could not
+    make the same admission at the later instant — its grant has expired — and
+    the admission it made inside the window is unaffected. So the standing of an
+    admission cannot be a function of the asking time, and nothing needs
+    re-signing to keep it. -/
+theorem an_admission_outlives_its_grant
+    (f : Format) (i : Issuer) (b : Binding) (made expired : Instant) (g : Grant)
+    (hmade : standing g made = true) (hspeaks : g.speaks f = true)
+    (hlater : g.expires < expired) :
+    validlyAdmitted ⟨fun _ => some g⟩ f ⟨i, made, b⟩ = true ∧
+      admits ⟨fun _ => some g⟩ f expired i = false := by
+  refine ⟨by simp [validlyAdmitted, admits, hmade, hspeaks], ?_⟩
+  simp only [admits, standing, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+    Nat.not_le]
+  exact Or.inl (Or.inr hlater)
+
+/-- **Only a revote retracts an admission.** If one does not stand, either it
+    was never validly made or the population retracted it. There is no third
+    way — in particular, no elapsing. -/
+theorem only_a_revote_retracts_an_admission
+    (a : Anchor) (f : Format) (rv : Revote) (adm : Admitted)
+    (hfalls : stands a f rv adm = false) :
+    validlyAdmitted a f adm = false ∨ rv.retracts adm = true := by
+  simp only [stands, Bool.and_eq_false_iff, Bool.not_eq_false'] at hfalls
+  exact hfalls
+
+/-! ## 9. One-shot keys follow from permanence
+
+  Because validity is judged when the admission was made, the key that made it
+  need never be presented again. So it can be used once and destroyed, and it
+  can be anonymous in the sense that matters here: nothing about the long-lived
+  keys of the admitting identity has to appear, and no later holder of anything
+  has to still exist.
+
+  What anonymity may not reach is the **member**. Counting is by identity, so a
+  one-shot key cannot enlarge the population — if it could, minting keys would
+  buy votes, which is the Sybil boundary the whole denominator rests on. The key
+  may be anonymous; the member it admits for may not. -/
+
+/-- The member an admission counts for. -/
+def memberOf (adm : Admitted) : Issuer := adm.by_
+
+/-- **A grant open for one instant still admits.** `notBefore = expires` is a
+    standing grant at exactly that instant, so a key minted to make one
+    admission and then discarded has made a lasting one. Nothing obliges a key
+    to outlive its use. -/
+theorem a_one_shot_grant_still_admits
+    (f : Format) (i : Issuer) (b : Binding) (made : Instant)
+    (speaks : Format → Bool) (hspeaks : speaks f = true) :
+    validlyAdmitted ⟨fun _ => some ⟨made, made, speaks⟩⟩ f ⟨i, made, b⟩ = true := by
+  simp [validlyAdmitted, admits, standing, hspeaks]
+
+/-- **Admissions count by identity, not by key.** Two admissions from one
+    identity are one member's, whichever keys made them — so an anonymous or
+    one-shot key adds nothing to the denominator. -/
+theorem admissions_count_by_identity_not_by_key
+    (x y : Admitted) (hsame : x.by_ = y.by_) : memberOf x = memberOf y := by
+  simp [memberOf, hsame]
+
 end Archival
