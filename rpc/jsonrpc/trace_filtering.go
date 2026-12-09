@@ -503,6 +503,10 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if err := tr.checkKinds(); err != nil {
 			return false, err
 		}
+		// The tracer counted the frames of a transaction; nothing counted a reward trace.
+		if buffered && tr.Type == rewardTraceType && !budget.reserve(tr.keptBytes()) {
+			return false, budget.err()
+		}
 		if first {
 			stream.WriteArrayStart()
 			first = false
@@ -513,10 +517,6 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		}
 		if buffered {
 			written += int64(tr.keptBytes())
-			budget.hold(written)
-			if !budget.reserve(0) {
-				return false, budget.err()
-			}
 		}
 		nExported++
 		if nExported == count {

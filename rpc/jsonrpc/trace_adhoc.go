@@ -345,6 +345,10 @@ type OeTracerConfig struct {
 // traceFrameSize is the encoded size of a call frame without its input and output.
 const traceFrameSize = 320
 
+// traceAddressLevelSize is what one level of a frame's trace address costs: an int in memory, and above its JSON
+// up to seven digits.
+const traceAddressLevelSize = 8
+
 // vmTraceOpSize is the encoded size of a vmTrace operation without its stack values, memory and storage write.
 const vmTraceOpSize = 120
 
@@ -432,7 +436,7 @@ func (b *traceBudget) hold(n int64) {
 
 // keptBytes counts a call frame as the tracer counts it when it keeps it.
 func (t *ParityTrace) keptBytes() int {
-	n := traceFrameSize + 2*len(t.TraceAddress)
+	n := traceFrameSize + traceAddressLevelSize*len(t.TraceAddress)
 	switch action := t.Action.(type) {
 	case *CallTraceAction:
 		n += 2 * len(action.Input)
@@ -686,7 +690,7 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 	if deep {
 		addrLen++
 	}
-	if !ot.budget.reserve(traceFrameSize + 2*len(input) + 2*addrLen) {
+	if !ot.budget.reserve(traceFrameSize + 2*len(input) + traceAddressLevelSize*addrLen) {
 		return
 	}
 	trace := &ParityTrace{}
@@ -782,6 +786,9 @@ func (ot *OeTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acc
 		ot.lastVmOp, ot.lastOffStack = nil, nil
 		ot.lastMemOff, ot.lastMemLen, ot.callMemOff, ot.callMemLen = 0, 0, 0, 0
 		if ot.frameHasCode {
+			if !ot.budget.reserve(vmTraceOpSize) {
+				return
+			}
 			// The root has no bytecode: Pc identifies a frame, and Op stays unset.
 			op := &VmTraceOp{Pc: ot.traceStack[0].Subtraces, Cost: int(gas.Total()), Ex: &VmTraceEx{Push: []string{}}}
 			ot.r.VmTrace.Ops = append(ot.r.VmTrace.Ops, op)
@@ -1672,6 +1679,9 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 	}
+	if !traceTypeTrace && !traceTypeVmTrace {
+		ot.budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
+	}
 	if ot.budget.exceeded() {
 		return nil, ot.budget.err()
 	}
@@ -1973,6 +1983,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
+		if !traceTypeTrace && !traceTypeVmTrace {
+			budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
+		}
 		if budget.exceeded() {
 			state.ReleasePooled(cur)
 			return nil, nil, budget.err()
@@ -2105,6 +2118,9 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
 	vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+	if !traceTypeTrace && !traceTypeVmTrace {
+		budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
+	}
 	if budget.exceeded() {
 		state.ReleasePooled(cur)
 		return nil, budget.err()
@@ -2336,6 +2352,9 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 	}
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+	}
+	if !traceTypeTrace && !traceTypeVmTrace {
+		ot.budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
 	}
 	if ot.budget.exceeded() {
 		return nil, ot.budget.err()

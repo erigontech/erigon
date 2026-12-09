@@ -849,3 +849,32 @@ func TestTraceFilterRewardsCountTowardsLimit(t *testing.T) {
 	err = client.CallContext(t.Context(), &traces, "trace_filter", TraceFilterRequest{FromBlock: &from, ToBlock: &to})
 	require.EqualError(t, err, newTraceBudget(context.Background(), limit).err().Error())
 }
+
+// Without a tracer, the call output still counts towards the limit.
+func TestTraceCallCountsOutputWithoutTracer(t *testing.T) {
+	m := execmoduletester.New(t)
+	const limit = 100_000
+	api := newTraceLimitAPI(m, limit)
+	returner := common.HexToAddress("0x00000000000000000000000000000000cafe2001")
+	var cfg TraceCallConfig
+	// RETURN(0, 60000)
+	require.NoError(t, json.Unmarshal([]byte(`{"stateOverrides":{"`+returner.Hex()+`":{"code":"0x62`+"00ea60"+`6000f3"}}}`), &cfg))
+	for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
+		_, err := api.Call(t.Context(), TraceCallParam{To: &returner}, traceTypes, nil, &cfg, nil)
+		require.Equal(t, newTraceBudget(context.Background(), limit).err(), err, "trace_call %v", traceTypes)
+	}
+}
+
+// The operation a frame transaction adds to the vmTrace root for each frame with code is counted.
+func TestOeTracerCountsFrameTransactionOperation(t *testing.T) {
+	result := &TraceCallResult{Trace: []*ParityTrace{}, VmTrace: &VmTrace{Ops: []*VmTraceOp{}}}
+	ot := &OeTracer{r: result, budget: newTraceBudget(context.Background(), testTraceLimit), traceAddr: []int{}}
+	hooks := ot.Tracer().Hooks
+	hooks.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}}, &types.FrameTransaction{}, accounts.ZeroAddress)
+	hooks.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	hooks.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, []byte{0})
+	hooks.EmitExit(1, nil, mdgas.MdGasUsage{}, nil, false)
+	hooks.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+	require.NotEmpty(t, result.VmTrace.Ops)
+	require.Equal(t, keptTraceBytes(result), ot.budget.used.Load())
+}
