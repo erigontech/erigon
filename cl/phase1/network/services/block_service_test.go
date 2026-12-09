@@ -2487,8 +2487,6 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 }
 
 func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	service := &blockService{beaconCfg: &cfg}
 	for _, tc := range []struct {
 		name           string
 		validatorCount int
@@ -2500,6 +2498,16 @@ func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
 		{"builder over limit", 1024, 17, "builder PQ registrations"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			serviceInterface, syncedData, ethClock, forkchoiceStore := setupBlockService(t, ctrl)
+			service := serviceInterface.(*blockService)
+			service.beaconCfg.GloasForkEpoch = 0
+			service.beaconCfg.EIP8483ForkEpoch = 0
+			service.beaconCfg.PQForkEpoch = service.beaconCfg.FarFutureEpoch
+			cfg := *service.beaconCfg
+			_, _, headState := tests.GetBellatrixRandom()
+			require.NoError(t, syncedData.OnHeadState(headState))
+			ethClock.EXPECT().GetCurrentSlot().Return(uint64(0))
 			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.EIP8483Version)
 			for range tc.validatorCount {
 				block.Block.Body.ParentExecutionRequests.ValidatorPQRegistrationRequests.Append(&cltypes.ValidatorPQRegistrationRequest{})
@@ -2511,10 +2519,13 @@ func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
 			require.NoError(t, err)
 			decoded, err := service.DecodeGossipMessage("peer", encoded, clparams.EIP8483Version)
 			require.NoError(t, err)
-			err = validateGloasBlockBodyLimits(&cfg, decoded.Block.Body)
 			if tc.wantError == "" {
-				require.NoError(t, err)
+				forkchoiceStore.FinalizedCheckpointVal = solid.Checkpoint{}
+				err = service.ProcessMessage(context.Background(), nil, decoded)
+				require.ErrorContains(t, err, "not after finalized slot")
+				require.NotContains(t, err.Error(), "request count")
 			} else {
+				err = service.ProcessMessage(context.Background(), nil, decoded)
 				require.ErrorContains(t, err, tc.wantError)
 			}
 		})
