@@ -1419,6 +1419,13 @@ func (b *BeaconChainConfig) validateCommitteeCounts() error {
 	return nil
 }
 
+func (b *BeaconChainConfig) AttestationSubnetCountAtEpoch(epoch uint64, network *NetworkConfig) uint64 {
+	if b.GetCurrentStateVersion(epoch) >= PQVersion {
+		return b.AttestationSubnetCountPQ
+	}
+	return network.AttestationSubnetCount
+}
+
 // CommitteeCountPerSlot implements get_committee_count_per_slot for a state of version at epoch.
 func (b *BeaconChainConfig) CommitteeCountPerSlot(version StateVersion, epoch, activeValidators uint64) uint64 {
 	maxCommittees := b.MaxCommitteesPerSlot

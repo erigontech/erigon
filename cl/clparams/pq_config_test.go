@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/utils"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestPQVersionSitsBetweenGloasAndHeze(t *testing.T) {
@@ -195,4 +196,13 @@ func TestValidateCommitteeCountsAtGenesis(t *testing.T) {
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
+}
+
+func TestAttestationSubnetCountAtEpoch(t *testing.T) {
+	network := NetworkConfigs[chainspec.MainnetChainID]
+	cfg := MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 5
+	require.Equal(t, network.AttestationSubnetCount, cfg.AttestationSubnetCountAtEpoch(4, &network))
+	require.Equal(t, uint64(16), cfg.AttestationSubnetCountAtEpoch(5, &network))
 }

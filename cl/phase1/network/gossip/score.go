@@ -284,18 +284,8 @@ func decayLimit(decayRate, rate float64) (float64, error) {
 }
 
 func (g *GossipManager) committeeCountPerSlot() uint64 {
-	activeValidatorCount := g.activeIndicies
-	cfg := g.beaconConfig
-	committeesPerSlot := activeValidatorCount / cfg.SlotsPerEpoch / cfg.TargetCommitteeSize
-
-	if committeesPerSlot > cfg.MaxCommitteesPerSlot {
-		return cfg.MaxCommitteesPerSlot
-	}
-	if committeesPerSlot == 0 {
-		return 1
-	}
-
-	return committeesPerSlot
+	epoch := g.ethClock.GetCurrentEpoch()
+	return g.beaconConfig.CommitteeCountPerSlot(g.beaconConfig.GetCurrentStateVersion(epoch), epoch, g.activeIndicies)
 }
 
 // maxScore attainable by a peer.
@@ -320,7 +310,7 @@ func decayThreshold(decayRate, rate float64) (float64, error) {
 }
 
 func (g *GossipManager) defaultAggregateSubnetTopicParams() *pubsub.TopicScoreParams {
-	subnetCount := g.networkConfig.AttestationSubnetCount
+	subnetCount := g.attestationSubnetCount()
 	// Get weight for each specific subnet.
 	topicWeight := float64(attestationTotalWeight) / float64(subnetCount)
 	subnetWeight := g.activeIndicies / subnetCount

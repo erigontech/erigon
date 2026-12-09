@@ -18,6 +18,8 @@ const (
 	blsToExecutionChangeSize = 8 + 48 + 20
 	singleAttestationSize    = 2*8 + attestationDataSize + blsSignatureSize
 	syncCommitteeMessageSize = 8 + 32 + 8 + blsSignatureSize
+	executionPayloadBidSize  = 4*32 + 20 + 5*8 + 32 + sszOffsetSize
+	kzgCommitmentSize        = 48
 )
 
 var errCompressedTooLarge = errors.New("gossip: compressed data exceeds max_compressed_len")
@@ -35,7 +37,11 @@ func ExtractTopicName(topic string) string {
 // encoding a message on topicName can have, as the spec requires. Topics without a bound
 // here use the network limit alone.
 func MaxUncompressedSize(topicName string, beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) uint64 {
-	return min(MaxSSZSize(topicName, beacon), network.GossipMaxSize)
+	limit := MaxSSZSize(topicName, beacon)
+	if pqLimit, ok := maxSSZSizePQ(topicName, beacon); ok && beacon.PQForkEpoch != beacon.FarFutureEpoch {
+		limit = pqLimit
+	}
+	return min(limit, network.GossipMaxSize)
 }
 
 // DecompressMessage decodes the snappy data of a gossip message on topicName, rejecting
@@ -71,6 +77,30 @@ func MaxSSZSize(topicName string, beacon *clparams.BeaconChainConfig) uint64 {
 		return blsSignatureSize + 8 + blsSignatureSize + contribution
 	default:
 		return math.MaxUint64
+	}
+}
+
+// maxSSZSizePQ gives the bounds of the PQ types with XMSS signatures and STARK proofs. Each is at least the
+// bound of the type it replaces, so a network that schedules PQ can use it for every fork digest.
+func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64, bool) {
+	committees, validators := beacon.MaxCommitteesPerSlotPQ, beacon.MaxValidatorsPerCommittee
+	proof := sszOffsetSize + beacon.MaxStarkProofSize
+	switch {
+	case topicName == TopicNameBeaconAggregateAndProof:
+		attestation := sszOffsetSize + attestationDataSize + (committees+7)/8 + bitlistSize(committees*validators)
+		aggregateAndProof := 8 + sszOffsetSize + attestation + proof
+		return sszOffsetSize + clparams.XMSSSignatureSize + aggregateAndProof, true
+	case IsTopicBeaconAttestation(topicName):
+		return 2*8 + attestationDataSize + clparams.XMSSSignatureSize, true
+	case topicName == TopicNameAttesterSlashing:
+		indexedAttestation := sszOffsetSize + 8*committees*validators + attestationDataSize + proof
+		return 2*sszOffsetSize + 2*indexedAttestation, true
+	case topicName == TopicNameProposerSlashing:
+		return 2 * (beaconBlockHeaderSize + clparams.XMSSSignatureSize), true
+	case topicName == TopicNameExecutionPayloadBid:
+		return sszOffsetSize + clparams.XMSSSignatureSize + executionPayloadBidSize + beacon.MaxBlobCommittmentsPerBlock*kzgCommitmentSize, true
+	default:
+		return 0, false
 	}
 }
 

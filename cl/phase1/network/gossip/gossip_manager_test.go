@@ -689,7 +689,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TearDownTest() {
 
 func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_NoTopics() {
 	newForkDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	err := s.gm.subscribeUpcomingTopics(newForkDigest)
+	err := s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
 	s.NoError(err)
 }
 
@@ -772,7 +772,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_WithTopic
 	s.Contains(allTopics, oldTopic)
 
 	// Subscribe to upcoming topics with new fork digest
-	err = s.gm.subscribeUpcomingTopics(newForkDigest)
+	err = s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
 	s.NoError(err)
 
 	// Verify new topic was created
@@ -807,7 +807,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_SameForkD
 	s.Require().NoError(err)
 
 	// Try to subscribe with the same fork digest
-	err = s.gm.subscribeUpcomingTopics(forkDigest)
+	err = s.gm.subscribeUpcomingTopics(forkDigest, clparams.GloasVersion)
 	s.NoError(err)
 
 	// Verify topic count hasn't changed (same topic, so no new one added)
@@ -844,7 +844,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_MultipleT
 	s.Len(allTopics, len(topicNames))
 
 	// Subscribe to upcoming topics
-	err := s.gm.subscribeUpcomingTopics(newForkDigest)
+	err := s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
 	s.NoError(err)
 
 	// Verify all new topics were created
@@ -881,7 +881,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSubscribes
 	addTopic(composeTopic(newDigest, existingName), false)
 	addTopic(composeTopic(oldDigestA, remainingName), true)
 
-	s.Require().NoError(s.gm.subscribeUpcomingTopics(newDigest))
+	s.Require().NoError(s.gm.subscribeUpcomingTopics(newDigest, clparams.GloasVersion))
 	existing := s.gm.subscriptions.Get(composeTopic(newDigest, existingName))
 	s.Require().NotNil(existing)
 	s.NotNil(existing.sub)
@@ -952,6 +952,7 @@ func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(oldDigest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(currentSlot.Load).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return currentSlot.Load() / slotsPerEpoch }).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
 		return slot / slotsPerEpoch
 	}).AnyTimes()
@@ -993,6 +994,7 @@ func TestRegisterGossipServiceSubscribesProposerPreferencesForNextEpochImmediate
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(oldDigest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(currentSlot / slotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
 		return slot / slotsPerEpoch
 	}).AnyTimes()

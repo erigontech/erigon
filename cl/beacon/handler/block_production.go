@@ -793,7 +793,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		committeesPerSlot := a.syncedData.CommitteeCount(epoch)
 		subnet := subnets.ComputeSubnetForAttestation(
 			committeesPerSlot, *slot, *committeeIndex,
-			a.beaconChainCfg.SlotsPerEpoch, 64,
+			a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg.AttestationSubnetCountAtEpoch(epoch, a.netConfig),
 		)
 		a.logger.Debug("Produced Attestation", "slot", *slot,
 			"committee_index", *committeeIndex, "subnet", subnet, "cached", cached, "beacon_block_root",

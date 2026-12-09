@@ -19,6 +19,7 @@ package subnets
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/holiman/uint256"
 
@@ -32,8 +33,13 @@ import (
 
 // ComputeSubscribedSubnets implements compute_subscribed_subnets from the phase0 p2p spec.
 func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkConfig *clparams.NetworkConfig, nodeID enode.ID, epoch uint64) ([]uint64, error) {
+	subnetCount := beaconConfig.AttestationSubnetCountAtEpoch(epoch, networkConfig)
+	prefixBits := networkConfig.AttestationSubnetPrefixBits
+	if beaconConfig.GetCurrentStateVersion(epoch) >= clparams.PQVersion {
+		prefixBits = uint64(bits.Len64(subnetCount-1)) + clparams.AttestationSubnetExtraBits
+	}
 	nodeIDInt := uint256.NewInt(0).SetBytes(nodeID.Bytes())
-	prefix := new(uint256.Int).Rsh(nodeIDInt, uint(256-networkConfig.AttestationSubnetPrefixBits)).Uint64()
+	prefix := new(uint256.Int).Rsh(nodeIDInt, uint(256-prefixBits)).Uint64()
 	offset := subnetSubscriptionOffset(nodeID)
 	period := (epoch + offset) / clparams.EpochsPerSubnetSubscription
 	var periodBytes [8]byte
@@ -42,7 +48,7 @@ func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkC
 	permutated, err := shuffling.ComputeShuffledIndex(
 		beaconConfig,
 		prefix,
-		uint64(1)<<networkConfig.AttestationSubnetPrefixBits,
+		uint64(1)<<prefixBits,
 		seed,
 		nil,
 		commoncrypto.Sha256,
@@ -53,7 +59,7 @@ func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkC
 
 	subnets := make([]uint64, beaconConfig.SubnetsPerNode)
 	for i := range beaconConfig.SubnetsPerNode {
-		subnets[i] = (permutated + i) % networkConfig.AttestationSubnetCount
+		subnets[i] = (permutated + i) % subnetCount
 	}
 	return subnets, nil
 }

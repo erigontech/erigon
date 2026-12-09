@@ -6,6 +6,8 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	gossipnames "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -30,7 +32,7 @@ func TestTopicScoreParamsExactTopicMatching(t *testing.T) {
 func TestAttestationSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {
 	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	newManager := func(activeValidators uint64) *GossipManager {
-		return &GossipManager{beaconConfig: beaconConfig, networkConfig: networkConfig, activeIndicies: activeValidators}
+		return &GossipManager{beaconConfig: beaconConfig, networkConfig: networkConfig, ethClock: newTestClock(beaconConfig), activeIndicies: activeValidators}
 	}
 	require.Nil(t, newManager(2047).defaultAggregateSubnetTopicParams())
 	topic := newScoredTopicForTest(t)
@@ -40,6 +42,21 @@ func TestAttestationSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {
 	}{{2048, 0.25}, {4096, 0.5}, {6144, 0.75}, {8191, 0.75}, {8192, 1}} {
 		requireAcceptedTopicScoreParams(t, topic, newManager(tc.activeValidators).defaultAggregateSubnetTopicParams(), tc.activeValidators, tc.rate)
 	}
+}
+
+func TestAttestationSubnetScoringUsesPQSubnetCount(t *testing.T) {
+	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg := *mainnet
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	g := &GossipManager{beaconConfig: &cfg, networkConfig: networkConfig, ethClock: newTestClock(&cfg), activeIndicies: 65536}
+	params := g.defaultAggregateSubnetTopicParams()
+	require.NotNil(t, params)
+	require.Equal(t, float64(attestationTotalWeight)/16, params.TopicWeight)
+}
+
+func newTestClock(cfg *clparams.BeaconChainConfig) eth_clock.EthereumClock {
+	return eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
 }
 
 func TestSyncSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {

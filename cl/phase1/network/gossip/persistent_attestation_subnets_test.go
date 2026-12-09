@@ -204,7 +204,7 @@ func TestDutySubscriptionIncludesUpcomingDigest(t *testing.T) {
 	_, _, err := manager.registerGossipService(service)
 	require.NoError(t, err)
 	upcomingDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
-	require.NoError(t, manager.subscribeUpcomingTopics(upcomingDigest))
+	require.NoError(t, manager.subscribeUpcomingTopics(upcomingDigest, clparams.GloasVersion))
 
 	expiry := time.Now().Add(time.Hour)
 	require.NoError(t, manager.SubscribeWithExpiry(name, expiry))
@@ -227,8 +227,8 @@ func TestDutySubscriptionContinuesAfterAnotherDigestFails(t *testing.T) {
 	require.NoError(t, err)
 	failingDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
 	healthyDigest := common.Bytes4{0x55, 0x66, 0x77, 0x88}
-	require.NoError(t, manager.subscribeUpcomingTopics(failingDigest))
-	require.NoError(t, manager.subscribeUpcomingTopics(healthyDigest))
+	require.NoError(t, manager.subscribeUpcomingTopics(failingDigest, clparams.GloasVersion))
+	require.NoError(t, manager.subscribeUpcomingTopics(healthyDigest, clparams.GloasVersion))
 	failingTopic := composeTopic(failingDigest, name)
 	require.NoError(t, manager.subscriptions.GetTopic(failingTopic).Close())
 
@@ -259,7 +259,7 @@ func TestPersistentAttestationSubnetsSurviveForkRollover(t *testing.T) {
 	firstExpiry := baseTime.Add(time.Duration(244*beaconConfig.SlotsPerEpoch+1) * 12 * time.Second)
 	secondExpiry := baseTime.Add(time.Duration(500*beaconConfig.SlotsPerEpoch+1) * 12 * time.Second)
 	newDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
-	require.NoError(t, manager.subscribeUpcomingTopics(newDigest))
+	require.NoError(t, manager.subscribeUpcomingTopics(newDigest, clparams.GloasVersion))
 	epoch.Store(244)
 	manager.subscribePersistentAttestationSubnets()
 	want := map[uint64]time.Time{25: firstExpiry, 26: firstExpiry, 33: secondExpiry, 34: secondExpiry}

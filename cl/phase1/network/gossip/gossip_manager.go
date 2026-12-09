@@ -374,8 +374,12 @@ func (g *GossipManager) registerGossipService(service serviceintf.Service[any], 
 	if err != nil {
 		return
 	}
+	version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
 	// register all topics and subscribe
 	for _, name := range service.Names() {
+		if gossip.IsTopicRemoved(name, version, g.beaconConfig) {
+			continue
+		}
 		topic := composeTopic(forkDigest, name)
 		if err = g.p2p.Pubsub().RegisterTopicValidator(topic, validator); err != nil {
 			return
@@ -484,7 +488,11 @@ func (g *GossipManager) ExpectedAttestations(window time.Duration, activeValidat
 	slotDuration := time.Duration(g.beaconConfig.SecondsPerSlot) * time.Second
 	slotBursts := uint64((window + slotDuration - 1) / slotDuration)
 	return g.subscriptions.subscribedAttestationSubnetCount() * activeValidators * slotBursts /
-		(g.beaconConfig.SlotsPerEpoch * g.networkConfig.AttestationSubnetCount)
+		(g.beaconConfig.SlotsPerEpoch * g.attestationSubnetCount())
+}
+
+func (g *GossipManager) attestationSubnetCount() uint64 {
+	return g.beaconConfig.AttestationSubnetCountAtEpoch(g.ethClock.GetCurrentEpoch(), g.networkConfig)
 }
 
 func (g *GossipManager) Publish(ctx context.Context, name string, data []byte) error {
@@ -677,7 +685,7 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 			}(oldForkDigest)
 
 			// subscribe new topics immediately
-			if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
+			if err := g.subscribeUpcomingTopics(upcomingForkDigest, g.beaconConfig.GetCurrentStateVersion(epoch)); err != nil {
 				log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 			}
 			forkDigest = upcomingForkDigest
@@ -704,19 +712,19 @@ func (g *GossipManager) subscribeUpcomingProposerPreferences() {
 		if err != nil {
 			log.Warn("[GossipManager] failed to compute proposer preferences fork digest", "err", err)
 		} else if preferencesForkDigest != forkDigest {
-			if err := g.subscribeUpcomingTopics(preferencesForkDigest, gossip.TopicNameProposerPreferences); err != nil {
+			if err := g.subscribeUpcomingTopics(preferencesForkDigest, g.beaconConfig.GetCurrentStateVersion(preferencesEpoch), gossip.TopicNameProposerPreferences); err != nil {
 				log.Warn("[GossipManager] failed to subscribe upcoming proposer preferences topic", "err", err)
 			}
 		}
 	}
 }
 
-func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...string) error {
+func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, version clparams.StateVersion, names ...string) error {
 	allTopics := g.subscriptions.AllTopics()
 	for _, oldTopic := range allTopics {
 		// replace fork digest with new one
 		name := gossip.ExtractTopicName(oldTopic)
-		if name == "" || len(names) > 0 && !slices.Contains(names, name) {
+		if name == "" || len(names) > 0 && !slices.Contains(names, name) || gossip.IsTopicRemoved(name, version, g.beaconConfig) {
 			continue
 		}
 		newTopic := composeTopic(digest, name)
@@ -796,7 +804,7 @@ func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficP
 
 		multiplierForAdaptableTraffic := 1.0
 		if adaptableTrafficRequirements {
-			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.networkConfig.AttestationSubnetCount)) * 8) + 1
+			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.attestationSubnetCount())) * 8) + 1
 			multiplierForAdaptableTraffic += ((float64(countColumnSidecarSubscribed) / float64(g.beaconConfig.NumberOfColumns)) * 16)
 		}
 		select {

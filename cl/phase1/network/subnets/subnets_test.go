@@ -67,6 +67,33 @@ func TestComputeSubscribedSubnets(t *testing.T) {
 	}
 }
 
+// Vectors from Prysm's computeSubscribedSubnet with PQ_FORK_EPOCH 0.
+func TestComputeSubscribedSubnetsPQ(t *testing.T) {
+	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	beaconConfig := *mainnet
+	beaconConfig.AltairForkEpoch, beaconConfig.BellatrixForkEpoch, beaconConfig.CapellaForkEpoch, beaconConfig.DenebForkEpoch = 0, 0, 0, 0
+	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.PQForkEpoch = 0, 0, 0, 0
+	tests := []struct {
+		nodeID      string
+		epoch       uint64
+		wantSubnets []uint64
+	}{
+		{nodeID: strings.Repeat("00", 32), epoch: 0, wantSubnets: []uint64{14, 15}},
+		{nodeID: strings.Repeat("00", 32), epoch: 1000, wantSubnets: []uint64{8, 9}},
+		{nodeID: strings.Repeat("ff", 32), epoch: 0, wantSubnets: []uint64{0, 1}},
+		{nodeID: strings.Repeat("ff", 32), epoch: 170, wantSubnets: []uint64{12, 13}},
+		{nodeID: strings.Repeat("ff", 32), epoch: 1000, wantSubnets: []uint64{13, 14}},
+		{nodeID: strings.Repeat("0123456789abcdef", 4), epoch: 170, wantSubnets: []uint64{2, 3}},
+		{nodeID: strings.Repeat("0123456789abcdef", 4), epoch: 1000, wantSubnets: []uint64{5, 6}},
+		{nodeID: "f00dbeefcafe" + strings.Repeat("00", 24) + "1234", epoch: 1000, wantSubnets: []uint64{13, 14}},
+	}
+	for _, tt := range tests {
+		got, err := ComputeSubscribedSubnets(&beaconConfig, networkConfig, enode.HexID(tt.nodeID), tt.epoch)
+		require.NoError(t, err)
+		require.Equal(t, tt.wantSubnets, got, "node %s epoch %d", tt.nodeID, tt.epoch)
+	}
+}
+
 func TestComputeSubnetsForSyncCommittee(t *testing.T) {
 	s := state.New(&clparams.MainnetBeaconConfig)
 	for i := range 3 {
