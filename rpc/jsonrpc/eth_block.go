@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -297,12 +298,9 @@ func headBlockFillKey(hash common.Hash, fullTx bool) string {
 }
 
 func hasFrameTxn(b *types.Block) bool {
-	for _, txn := range b.Transactions() {
-		if txn.Type() == types.FrameTxType {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(b.Transactions(), func(txn types.Transaction) bool {
+		return txn.Type() == types.FrameTxType
+	})
 }
 
 // publishHeadBlock caches head unless a newer block is already cached: a query whose transaction
