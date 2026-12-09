@@ -2118,7 +2118,10 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 // re-versions: across a removal an equal value does not mean an unchanged state.
 func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
 	if !destructed {
-		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) {
+		// spec:dependency_validation_sound (spec/cellstore/CellStore.lean) — a balance flush that
+		// keeps the value but changes status (a destruct-wipe zero vs a live zero) must re-version,
+		// else the version can no longer tell them apart and the in-line validator cannot catch it.
+		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) && (path != BalancePath || ci.valStatus == vw.valStatus) {
 			// Equal-value re-execution: keep the value and incarnation (version-identical, so
 			// readers bound to it stay valid), update only status/source and apply the flag.
 			// Publish a fresh cell rather than mutate the live one so a lock-free reader never
@@ -2992,18 +2995,28 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 	return valid
 }
 
-// validateBalanceAtDestruct rejects a stale balance read at a destruct's version. A non-zero balance
-// read at a destruct's version came from the balance cell. A re-run can move that cell to a new
-// incarnation while the seeded destruct keeps its version.
-func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int) VersionValidity {
-	if tr.Val.IsZero() {
+// validateBalanceAtDestruct rejects a stale balance read at a destruct's version.
+//
+// spec:dependency_validation_sound (spec/cellstore/CellStore.lean) — validate by the recorded
+// VERSION, never by comparing the zero value. A live zero (a creating run wrote balance 0 at the
+// destruct's version) and the destruct's wipe zero share a value but differ in provenance; only
+// the recorded dependency (the wiped flag / the version) distinguishes them. A re-run can move the
+// balance cell to a new incarnation while the seeded destruct keeps its version, so a read that is
+// not the wipe must still match that incarnation.
+func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int, checkVersion func(readVersion, writeVersion Version) VersionValidity) VersionValidity {
+	// A read of the block's base state is not at a destruct's version.
+	if tr.wiped || tr.Version.TxIndex == originIndex || tr.Version.TxIndex == UnknownDep {
 		return VersionValid
 	}
 	if e := vm.load(addr); e == nil || !e.destructed.Load() {
 		return VersionValid
 	}
 	if rr := vm.ReadStatus(addr, BalancePath, accounts.NilKey, txIdx); rr.DepIdx() == tr.Version.TxIndex && rr.Incarnation() != tr.Version.Incarnation {
-		return VersionInvalid
+		valid := checkVersion(tr.Version, rr.Version())
+		if rr.Status() == MVReadResultDependency && valid != VersionStale {
+			return VersionInvalid
+		}
+		return valid
 	}
 	return VersionValid
 }
@@ -3083,7 +3096,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 	}
 	for a, tr := range rs.balance {
-		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx)) {
+		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
 			return
 		}
 		if !ok(validatePath(a, BalancePath, tr.ReadHeader)) {

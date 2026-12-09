@@ -710,7 +710,7 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		_, seen := ts.reads.GetBalance(addr)
 		if destructed, sdRes, ok := ts.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
 			ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{
-				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true},
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true, wiped: true},
 			})
 		}
 		return true, nil
