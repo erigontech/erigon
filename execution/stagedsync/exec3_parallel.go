@@ -430,6 +430,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
+	calculator.io = pe.io
 	calculator.Start(ctx)
 	// Registered before calculator.Stop so LIFO runs it AFTER the committer
 	// goroutine has joined: only then is it safe to reclaim the write side of
@@ -535,10 +536,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			}
 			pe.txExecutor.lastCommittedBlockNum.Store(cr.blockNum)
 			pe.txExecutor.lastCommittedTxNum.Store(cr.txNum)
-			// Commitment is done with every block at or below cr.blockNum: the
-			// committer has published its verdict and no longer reads their
-			// writes/versionMap, so the coordinator can reclaim the write side.
-			pe.io.committed(cr.blockNum)
+			// The write side is reclaimed by the committer itself once it finishes
+			// folding a block (committer.go), not here: a compute-ahead cr arrives
+			// mid-stream, before the committer's last read of that block's writes.
 			return nil
 		}
 

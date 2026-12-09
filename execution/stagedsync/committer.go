@@ -86,6 +86,11 @@ type commitmentCalculator struct {
 	logPrefix   string
 	logger      log.Logger
 
+	// io, when set, is told a block's writes/versionMap are safe to reclaim once this
+	// goroutine finishes folding the block — the committer's last read of them, which
+	// a compute-ahead root publish precedes. nil in tests. See block_io_coordinator.go.
+	io *ioCoordinator
+
 	isForkValidation bool
 
 	// logCommit emits the periodic commit log/gauges for the executor; nil disables
@@ -547,6 +552,10 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 				"overlap", overlap, "gap", gap, "residual", residual)
 		}
 		cc.forgetBlock(r.BlockNum)
+		// Fold of block N is done: this is the committer's last read of its
+		// writes/versionMap (a compute-ahead root publish happens earlier, mid-stream,
+		// so keying the recycle on that would free them under this goroutine).
+		cc.io.committed(r.BlockNum)
 		cc.maybeComputeAhead(ctx, r.BlockNum+1)
 
 	case *commitComputeRequest:
