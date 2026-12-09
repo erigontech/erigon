@@ -166,6 +166,66 @@ That is why the same mechanism serves both: availability wants to know *whether*
 the bytes exist somewhere, Otto wants to know *which holder to ask first*, and
 both are answered by a per-piece claim plus a local measurement.
 
+## 7a. Auxiliary data: where the cache semantics actually apply
+
+One difference the CDN analogy hides. For a canonical artefact **there is no
+origin**: (name, root) is content-addressed, every holder's copy is the same
+bytes, and a consumer verifies rather than trusts. That is why immutability
+collapsed the freshness machinery - with no origin, there is nothing to be
+stale relative to.
+
+**Auxiliary data breaks that, and it is where the CDN vocabulary belongs.**
+Derived data - analytics extracts, app datasets, anything Otto produces rather
+than holds - has a deriver, may be regenerated, and may be *updated*. So it has
+a genuine origin and genuine freshness, and a node serving it is a cache in the
+full sense, not a peer holding identical bytes.
+
+This is not in the spec today. It is included now as an **extension, reserved
+and unimplemented**, because the format and the capability namespace are being
+revised here and will not be revised again soon; adding a claim kind later is a
+format break, whereas leaving room for one is nearly free.
+
+### Provenance replaces belief
+
+The axes generalise rather than multiply:
+
+| artefact kind | agreement axis | residency axis | freshness |
+| --- | --- | --- | --- |
+| canonical chain data | **belief** - quorum agrees (name, root) | per piece, challengeable against the root | none; immutable |
+| auxiliary derived data | **provenance** - who derived it, from which canonical inputs, with which code version | per piece, challengeable against its own root | **real** - a newer derivation supersedes, and a holder may be behind the deriver |
+
+Nobody votes auxiliary data canonical. A consumer either trusts the deriver, or
+recomputes from the canonical inputs the provenance names - which is only
+possible because the inputs are themselves canonical and content-addressed.
+That is the whole value of putting derived data in the same framework: its
+trust reduces to a named derivation over agreed inputs.
+
+### What the format needs now so this is additive later
+
+Only three things, none of which does any work yet:
+
+1. **An entry carries its kind.** `canonical` or `auxiliary`. Without it, a
+   consumer cannot tell a claim it should verify against quorum from one it
+   should verify against a derivation.
+2. **Provenance is an optional block.** Inputs as (name, root) references, the
+   transformation's identity and version, and the deriver. Absent on canonical
+   entries.
+3. **The capability namespace admits a third right.** `aux.serve:<scope>`
+   alongside `snapshot.vote` and `snapshot.serve`, so serving derived data is
+   not accidentally granted by either. Reserved now, delegated to nobody.
+
+Freshness fields are deliberately *not* reserved. They only mean anything once
+there is a deriver to be fresh relative to, and the CDN work above says what
+they will look like when there is - cache status, age, and a lease that already
+exists for residency.
+
+### Honesty about this section
+
+Nothing here is implemented, and a consumer that ignores all of it behaves
+correctly today: every entry is canonical, no provenance block appears, and no
+`aux.serve` grant exists. The reason it is written down is the cost of the
+alternative - a second format revision - not a belief that it is needed yet.
+
 ## 8. Sequencing
 
 **Foundational, and before the first release.** The format carries the
