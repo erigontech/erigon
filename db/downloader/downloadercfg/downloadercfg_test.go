@@ -76,12 +76,12 @@ func TestPieceSizeFromEnv(t *testing.T) {
 		"32MB":     32 << 20,
 		"33554432": 32 << 20,
 		"128MB":    128 << 20,
-		"512MB":    512 << 20,
+		"256MB":    256 << 20,
 	} {
 		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
 		require.Equal(t, want, pieceSizeFromEnv(), in)
 	}
-	for _, in := range []string{"abc", "-16k", "16Mb", "0", "8k", "3000000", "3m", "1GB", "1TB"} {
+	for _, in := range []string{"abc", "-16k", "16Mb", "0", "8k", "3000000", "3m", "512MB", "1GB", "1TB"} {
 		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
 		require.Panics(t, func() { pieceSizeFromEnv() }, in)
 	}
