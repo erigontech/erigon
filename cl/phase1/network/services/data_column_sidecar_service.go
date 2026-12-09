@@ -37,6 +37,7 @@ const (
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
 	maxPendingGloasVerificationsPerPass = 128
 
+	// Two distinct headers signed by the same proposer for one slot prove equivocation.
 	maxFuluRootsPerProposal = 2
 )
 
@@ -107,7 +108,6 @@ type dataColumnSidecarService struct {
 	seenSidecar          *lru.Cache[seenSidecarKey, struct{}]
 	fuluMu               sync.Mutex
 	seenFuluRoots        *lru.Cache[proposerIndexAndSlot, []common.Hash]
-	fuluRootChecks       map[proposerIndexAndSlot]chan struct{}
 	seenGloas            *seenGloasSidecars
 	columnSidecarStorage blob_storage.DataColumnStorage
 	emitters             *beaconevents.EventEmitter
@@ -210,7 +210,6 @@ func NewDataColumnSidecarService(
 		syncDataManager:      syncDataManager,
 		seenSidecar:          seenSidecar,
 		seenFuluRoots:        seenFuluRoots,
-		fuluRootChecks:       make(map[proposerIndexAndSlot]chan struct{}),
 		seenGloas:            newSeenGloasSidecars("seenGloasDataColumnSidecar", int(size)),
 		columnSidecarStorage: columnSidecarStorage,
 		emitters:             emitters,
@@ -317,12 +316,8 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	if err != nil {
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
-	finishCheck, ok := s.beginFuluRootCheck(ctx, seenKey, blockRoot)
-	if !ok {
+	if !s.fuluRootAdmissible(seenKey, blockRoot) {
 		return ErrIgnore
-	}
-	if finishCheck != nil {
-		defer finishCheck()
 	}
 
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
@@ -416,9 +411,6 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 
 	if !s.claimFuluSidecar(seenKey, blockRoot) {
 		return ErrIgnore
-	}
-	if finishCheck != nil {
-		finishCheck()
 	}
 	msg.BlockRoot = blockRoot
 	msg.Slot = blockHeader.Slot
@@ -558,40 +550,11 @@ func (s *dataColumnSidecarService) claimSeen(sidecar *cltypes.DataColumnSidecar,
 	return func() { s.seenSidecar.Remove(key) }, true
 }
 
-// Only one column needs to validate an unknown root before the other columns can proceed.
-// Waiters retry if that column fails validation.
-func (s *dataColumnSidecarService) beginFuluRootCheck(ctx context.Context, key seenSidecarKey, root common.Hash) (func(), bool) {
-	proposal := key.proposal()
-	for {
-		s.fuluMu.Lock()
-		roots, _ := s.seenFuluRoots.Peek(proposal)
-		known := slices.Contains(roots, root)
-		if known || len(roots) >= maxFuluRootsPerProposal {
-			s.fuluMu.Unlock()
-			return nil, known
-		}
-		done := s.fuluRootChecks[proposal]
-		if done == nil {
-			done = make(chan struct{})
-			s.fuluRootChecks[proposal] = done
-			s.fuluMu.Unlock()
-			return sync.OnceFunc(func() {
-				s.fuluMu.Lock()
-				delete(s.fuluRootChecks, proposal)
-				close(done)
-				s.fuluMu.Unlock()
-			}), true
-		}
-		s.fuluMu.Unlock()
-		select {
-		case <-done:
-			if s.seenSidecar.Contains(key) {
-				return nil, false
-			}
-		case <-ctx.Done():
-			return nil, false
-		}
-	}
+func (s *dataColumnSidecarService) fuluRootAdmissible(key seenSidecarKey, root common.Hash) bool {
+	s.fuluMu.Lock()
+	defer s.fuluMu.Unlock()
+	roots, _ := s.seenFuluRoots.Peek(key.proposal())
+	return len(roots) < maxFuluRootsPerProposal || slices.Contains(roots, root)
 }
 
 // A failed write or publish releases the column for retry. Its verified root still counts for the proposal.

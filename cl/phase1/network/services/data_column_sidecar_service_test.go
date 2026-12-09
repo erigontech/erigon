@@ -683,51 +683,31 @@ func (t *dataColumnSidecarTestSuite) TestConcurrentFuluClaimsAdmitTwoRoots() {
 	t.Equal(2, admitted)
 }
 
-func TestFuluRootCheckWaitsForPendingValidation(t *testing.T) {
-	for _, tc := range []struct {
-		name                        string
-		haveFirstRoot, pendingValid bool
-		waitingIndex                uint64
-		allowWaiting                bool
-	}{
-		{"failed validation", true, false, 2, true},
-		{"root limit reached", true, true, 2, false},
-		{"column already claimed", false, true, 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			service, _, _, _ := newELPublishTestService(t)
-			synctest.Test(t, func(t *testing.T) {
-				key := seenSidecarKey{slot: testSlot, proposerIndex: 1}
-				if tc.haveFirstRoot {
-					require.True(t, service.claimFuluSidecar(key, common.Hash{1}))
-				}
-				key.index = 1
-				finish, ok := service.beginFuluRootCheck(t.Context(), key, common.Hash{2})
-				require.True(t, ok)
+func (t *dataColumnSidecarTestSuite) TestFuluColumnsOfOneBlockValidateInParallel() {
+	t.expectFuluSidecarOutsideCustody(true)
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	synctest.Test(t.T(), func(test *testing.T) {
+		checking := make(chan struct{}, 2)
+		resume := make(chan struct{})
+		verifyDataColumnSidecarKZGProofs = func(*cltypes.DataColumnSidecar) bool {
+			checking <- struct{}{}
+			<-resume
+			return true
+		}
 
-				waiting := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: tc.waitingIndex}
-				allowed := make(chan bool, 1)
-				go func() {
-					release, ok := service.beginFuluRootCheck(t.Context(), waiting, common.Hash{3})
-					if release != nil {
-						release()
-					}
-					allowed <- ok
-				}()
-				synctest.Wait()
-				select {
-				case <-allowed:
-					t.Fatal("another root started validation while the previous root was pending")
-				default:
-				}
-				if tc.pendingValid {
-					require.True(t, service.claimFuluSidecar(key, common.Hash{2}))
-				}
-				finish()
-				require.Equal(t, tc.allowWaiting, <-allowed)
-			})
-		})
-	}
+		results := make(chan error, 2)
+		for _, index := range []uint64{1, 2} {
+			column := createMockDataColumnSidecar(testSlot, index, clparams.FuluVersion)
+			go func() { results <- t.dataColumnSidecarService.ProcessMessage(test.Context(), nil, column) }()
+		}
+		synctest.Wait()
+		started := len(checking)
+		close(resume)
+		for range 2 {
+			require.NoError(test, <-results)
+		}
+		require.Equal(test, 2, started, "both columns should enter proof verification before either finishes")
+	})
 }
 
 // TestProcessMessage_WhenBackgroundWriteLimitReachedAndStorageFails_ReturnsError tests that a failed write the caller
