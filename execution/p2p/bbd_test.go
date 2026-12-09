@@ -228,7 +228,7 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 				require.NoError(t, rlp.DecodeBytes(req.Data.Data, &packet))
 				entries := make([]rlp.RawValue, len(packet.GetBlockAccessListsPacket))
 				for i := range entries {
-					entries[i] = rlp.RawValue{0xc0} // an empty BAL for a non-empty commitment
+					entries[i] = rlp.RawValue{0xc0}
 				}
 				test.sendBlockAccessLists(t, PeerIdFromH512(req.PeerId), packet.RequestId, entries)
 				return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil

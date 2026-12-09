@@ -186,8 +186,8 @@ func TestDecodeEmptyBlockAccessListsResponseWithStalePooledStream(t *testing.T) 
 
 func TestDecodeBlockAccessListsResponseKeepsUnreadableTail(t *testing.T) {
 	for _, tail := range []rlp.RawValue{
-		{0xc2, 0x01},       // truncated
-		{0xb8, 0x01, 0x05}, // non-canonical size
+		{0xc2, 0x01},
+		{0xb8, 0x01, 0x05},
 	} {
 		entries, err := decodeBlockAccessListsResponse(append([]byte{0x80}, tail...), 2)
 		require.NoError(t, err)
