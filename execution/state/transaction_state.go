@@ -1721,6 +1721,11 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 	if code.Len() > 0 {
 		ts.writeCodeCells(addr, code, false, tracing.CodeChangeUnspecified)
 	}
+	// The own-createContract cell gives the account fresh storage and code: a slot or
+	// code without a newer cell reads empty, so the code is written again above. This is
+	// the folded-lifecycle form of the incarnation-cell wipe.
+	ts.recordWriteCreateContract(addr, true)
+	// The createContract cell does not hide a slot cell of an earlier transaction.
 	for _, key := range ts.blockState.StorageKeys(addr) {
 		prev, _, _ := ts.blockState.ReadStorage(addr, key, ts.txIndex)
 		ts.recordWriteStorage(addr, key, uint256.Int{}, prev)
@@ -2135,6 +2140,9 @@ func (ts *TransactionState) BurnSelfDestructs() {
 // returns a detached committable snapshot. The EIP-161 filtering reads pre-tx state,
 // so it returns the TransactionState state read error, which ResetIO would clear.
 func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
+	if ts.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
