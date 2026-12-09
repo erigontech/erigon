@@ -1111,11 +1111,11 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 	config.BalancerTime = common.NewUint64(100)
 	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
 
-	account := accounts.NewAccount()
-	account.Balance.SetUint64(100)
-	prestate := trie.NewInMemoryTrie(nil)
+	rewriteAccount := accounts.NewAccount()
+	rewriteAccount.Balance.SetUint64(100)
+	stateTrie := trie.NewInMemoryTrie(nil)
 	addressHash := crypto.Keccak256(target[:])
-	prestate.UpdateAccount(addressHash, &account)
+	stateTrie.UpdateAccount(addressHash, &rewriteAccount)
 	requestContract := accounts.NewAccount()
 	requestContract.Nonce = 1
 	requestContract.CodeHash = code.Hash
@@ -1124,25 +1124,25 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
 	} {
 		value := address.Value()
-		prestate.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
+		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
 	}
-	nodes, err := prestate.RLPEncode()
+	nodes, err := stateTrie.RLPEncode()
 	require.NoError(t, err)
 	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
 	for _, node := range nodes {
 		witness.State = append(witness.State, node)
 	}
 
-	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: prestate.Hash()}
+	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: stateTrie.Hash()}
 	witness.headerByNumber = map[uint64]*types.Header{1: parent}
 
 	if wantRewrite {
-		account.CodeHash = code.Hash
-		prestate.UpdateAccount(addressHash, &account)
+		rewriteAccount.CodeHash = code.Hash
+		stateTrie.UpdateAccount(addressHash, &rewriteAccount)
 	}
 	header := &types.Header{
 		Number: *uint256.NewInt(2), Time: parentTime + 1, ParentHash: parent.Hash(),
-		GasLimit: 30_000_000, Root: prestate.Hash(),
+		GasLimit: 30_000_000, Root: stateTrie.Hash(),
 	}
 	return witness, types.NewBlockWithHeader(header, nil), config
 }

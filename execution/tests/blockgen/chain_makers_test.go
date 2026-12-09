@@ -248,8 +248,13 @@ func TestBogotaIgnoresLegacyZeroNonceStorageAccounts(t *testing.T) {
 	}))
 	blocks, err := m.GenerateChain(3, nil)
 	require.NoError(t, err)
-	require.EqualValues(t, 20, blocks.Blocks[1].Time())
 	require.NoError(t, m.InsertChain(blocks))
+
+	activationBlock := blocks.Blocks[1]
+	require.EqualValues(t, 20, activationBlock.Time())
+	for _, change := range activationBlock.BlockAccessList() {
+		require.NotEqual(t, target, change.Address, "activation must not access the listed account")
+	}
 
 	tx, err := m.DB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
@@ -263,9 +268,6 @@ func TestBogotaIgnoresLegacyZeroNonceStorageAccounts(t *testing.T) {
 	slot, err := ts.GetState(address, accounts.ZeroKey)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(0x42), slot)
-	for _, change := range blocks.Blocks[1].BlockAccessList() {
-		require.NotEqual(t, target, change.Address, "activation must not access the listed account")
-	}
 }
 
 func TestGenerateChainWithdrawalsAtShanghai(t *testing.T) {
