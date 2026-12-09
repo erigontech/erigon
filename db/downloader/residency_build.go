@@ -21,6 +21,7 @@ import (
 	"time"
 )
 
+// spec:Residency.Holding
 // BuildResidency states what this node holds of the artefacts it advertises.
 // A publisher holds whole files, so each claim is the file's every piece.
 //

@@ -45,6 +45,23 @@ retire a set the inner workflow still holds open.
 | `Archival/Ownership.lean` | inner | set states, verbs, ownership of a coordinate, generation binding |
 | `Archival/Quorum.lean` | outer | quorum and its transitions, quorum growth and shrinkage, the offer, consumer timing |
 | `Archival/Roster.lean` | outer | who counts: the agreed roster, roster change as a protocol act, and where age may sit |
+| `Archival/Residency.lean` | outer | who holds the bytes: pieces, leases, availability as a property of the population |
+
+## What residency added, and what it corrected
+
+The outer layer originally had two documents — the catalogue and the offer —
+and treated "someone can serve this" as the offer's business. The offer is a
+property of **one node's whole disk**: `mayAdvertise` demands `setComplete`.
+That cannot express the thing the archive actually needs, which is that every
+*piece* is held by *someone* whose lease still stands. `Residency.lean` adds
+that axis, and `availability_needs_no_complete_holder` is the theorem the older
+model could not state: an archive can be whole when no single node is.
+
+It also states the direction `offer_does_not_confer_quorum` did not cover.
+Holding the bytes confers no belief, and — the one worth writing down — belief
+implies nothing about residency: a binding can hold quorum with not one piece
+of it held anywhere. That is a real failure mode the prose spec defers rather
+than rules out, so the model should be able to say it.
 
 ## Contradictions the model has already found
 

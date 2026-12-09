@@ -63,6 +63,7 @@ func (v *ResidencyView) Forget(peerID string) {
 	delete(v.byPeer, peerID)
 }
 
+// spec:Residency.pieceResident
 // Holders names the peers claiming a data piece of a generation at a given
 // time, sorted. A lapsed lease is not a holding.
 func (v *ResidencyView) Holders(name, root string, piece uint64, at time.Time) []string {

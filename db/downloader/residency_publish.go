@@ -42,6 +42,7 @@ const SidecarKindResidency = "residency"
 // a renewal costs nothing until something actually moves.
 const ResidencyRenewal = time.Hour
 
+// spec:Residency.leaseEnd
 // residencyLeaseEnd is the lease a document issued at now carries. Always at
 // least one full renewal period, so a holder that renews on schedule is never
 // briefly expired.

@@ -74,8 +74,30 @@ omissions in the model, not in the code. Prose spec:
 | Content root (SHA-256, 16 KiB blocks, zero-padded leaves) | §4 | `node/components/storage/snapshot/content_root.go` | `unspecified` |
 | A voted field needs its `(name, root)` key | §6 | `db/downloader/chaintoml_v2_identity_validate.go` | `unspecified` |
 | Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | `unspecified` |
-| Residency: lease, piece ranges, highest seq wins | §12 (two axes) | `db/downloader/residency*.go` | `unspecified` |
+| Residency: highest seq wins per issuer | §12 (two axes) | `db/downloader/residency_view.go` | `unspecified` |
 
-The residency/belief split is the one worth modelling first: it is the axis the
-quorum model does not have, and the Lean spec currently proves things about
-belief as if residency were the same question.
+## Archival.Residency
+
+Modelled 2026-12-09 — this was the `unspecified` entry marked "model first".
+`Residency.lean` adds the axis the quorum model lacked: per piece, population
+wide, ended by a lapsing lease rather than by anyone's judgement.
+
+| Rule | Go | Production entry | Test | Status |
+|---|---|---|---|---|
+| `Residency.leaseEnd`, `same_period_same_lease`, `a_lease_outlasts_its_period` | `residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | `db/downloader` | `live` |
+| `Residency.pieceResident`, `a_lapsed_lease_stops_counting` | `residency.go` `ResidencyDoc.holds` (skips on `e.Expired(at)`), `residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | `db/downloader` | `live` |
+| `Residency.Holding` (the claim side) | `residency_build.go` `BuildResidency` | publish round | `db/downloader` | `live` |
+| `Residency.available` | — | — | — | `unimplemented` |
+| `Residency.quorum_does_not_imply_availability` | — | — | — | `unimplemented` |
+
+Two gaps, and the first one surprised me: **nothing computes availability.**
+`Holders` answers per piece, which is `pieceResident`; nobody quantifies it over
+every piece of a binding, so no code can say whether an artefact is actually
+whole in the swarm. That is the question a consumer most wants answered and the
+reason the module exists.
+
+Worth recording how both rows got here: the first draft of this section claimed
+`Holders` implemented `available` and that the lapsed-lease rule was
+unimplemented. Reading the code corrected both — `holds` does enforce the lease,
+and `available` has no implementation at all. A table filled in from memory is
+worse than no table.
