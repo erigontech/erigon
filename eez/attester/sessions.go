@@ -18,6 +18,7 @@ package attester
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"slices"
 	"time"
@@ -50,10 +51,10 @@ type session struct {
 	anchorHash, anchorRoot common.Hash
 	blocks                 []held
 	proved                 uint64
-	// detached is when the session was last retained; evict ends that
-	// retention Retain after.
-	detached time.Time
-	evict    *time.Timer
+	// retention orders the session's last retention among the service's;
+	// evict ends it Retain after.
+	retention uint64
+	evict     *time.Timer
 }
 
 // held is a validated block with the frame it came in.
@@ -236,7 +237,7 @@ func (s *Service) retained() []*session {
 			r = append(r, sess)
 		}
 	}
-	slices.SortFunc(r, func(a, b *session) int { return a.detached.Compare(b.detached) })
+	slices.SortFunc(r, func(a, b *session) int { return cmp.Compare(a.retention, b.retention) })
 	return r
 }
 
@@ -268,7 +269,8 @@ func (s *Service) bound() uint64 {
 // retain keeps sess, whose stream ended, for Retain. Called with s.mu held.
 func (s *Service) retain(sess *session) {
 	sess.live = nil
-	sess.detached = time.Now()
+	s.retentions++
+	sess.retention = s.retentions
 	var evict *time.Timer
 	// The callback locks s.mu, held here: it reads evict once assigned.
 	evict = time.AfterFunc(s.limits.Retain, func() {

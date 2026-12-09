@@ -478,7 +478,6 @@ func TestReclaim(t *testing.T) {
 			}
 			for _, sess := range []*session{empty, r1, r2, r3, r4} {
 				svc.retain(sess)
-				time.Sleep(time.Second)
 			}
 			require.Equal(t, []*session{empty, r1, r2, r3, r4}, svc.retained())
 			require.Error(t, svc.reclaim(10))

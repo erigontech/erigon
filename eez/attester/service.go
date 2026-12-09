@@ -128,6 +128,9 @@ type Service struct {
 	// mu guards sessions and the state of each.
 	mu       sync.Mutex
 	sessions map[common.Hash]*session
+	// retentions orders the sessions retained: a coarse clock gives two
+	// the same time.
+	retentions uint64
 }
 
 // New returns the attester service of cfg, whose L1 must be the rollup's.
