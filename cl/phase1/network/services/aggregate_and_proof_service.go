@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -305,11 +306,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 
-	var (
-		aggregateRoot    common.Hash
-		attestingIndices []uint64
-		seenIndex        seenAggregateIndex
-	)
 	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
@@ -326,6 +322,13 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return err
 	}
 
+	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
+	// The spec runs this check before every REJECT except the stateless ones above.
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
+	if err != nil {
+		return err
+	}
+
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
 	if aggregateData.Target.Epoch != epoch {
 		return errors.New("invalid target epoch in aggregate and proof")
@@ -335,7 +338,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
 		if !aggregateAndProof.ImmediateProcess {
-			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
+			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) {
+				if err := a.ProcessMessage(ctx, nil, aggregateAndProof); err != nil && !serviceinterface.IsIgnore(err) {
+					a.batchSignatureVerifier.banPeer(aggregateAndProof.Receiver)
+				}
+			})
 		}
 		return fmt.Errorf("%w: block not seen: %v", ErrIgnore, aggregateData.BeaconBlockRoot)
 	}
@@ -376,16 +383,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 	}
 
-	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err = a.checkSeenAggregator(aggregateAndProof)
-	if err != nil {
-		return err
-	}
-
 	// [REJECT] The number of aggregation bits matches the committee size -- i.e. len(aggregation_bits) == len(get_beacon_committee(state, aggregate.data.slot, index)).
 	if aggregate.AggregationBits.Bits() != len(committee) {
 		return fmt.Errorf("aggregation bits length %d does not match committee size %d", aggregate.AggregationBits.Bits(), len(committee))
 	}
+	var attestingIndices []uint64
 	for i, validatorIndex := range committee {
 		if aggregate.AggregationBits.GetBitAt(i) {
 			attestingIndices = append(attestingIndices, uint64(validatorIndex))

@@ -2001,21 +2001,7 @@ func replayLateAttestation(
 		beforeReplay(service, forkChoice)
 	}
 	forkChoice.arrived.Store(true)
-	service.awaitingBlock.replayArrived(t.Context(), time.Now())
-	service.batchSignatureVerifier.banPeer(&sentinelproto.Peer{Pid: "marker"})
-
-	var banned []string
-	for {
-		select {
-		case pid := <-sentinel.banned:
-			if pid == "marker" {
-				return banned
-			}
-			banned = append(banned, pid)
-		case <-time.After(5 * time.Second):
-			t.Fatal("peer bans were not processed")
-		}
-	}
+	return replayArrivedBans(t, service.awaitingBlock, service.batchSignatureVerifier, sentinel)
 }
 
 // The pool gets the signature the batch verifier decompressed, not nil and not a decompression of the attestation's bytes.

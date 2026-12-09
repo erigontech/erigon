@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
 // lateBlockForkChoice hides one block, like the real store does for a block it
@@ -56,6 +57,26 @@ func (f *lateBlockForkChoice) Ancestor(root common.Hash, slot uint64) forkchoice
 
 func (f *lateBlockForkChoice) ProcessAttestingIndicies(*solid.Attestation, []uint64) {
 	f.attestingSets.Add(1)
+}
+
+// replayArrivedBans runs the replays whose block has arrived and returns the peers that they banned.
+func replayArrivedBans(t *testing.T, queue *blockArrivalQueue, verifier *BatchSignatureVerifier, sentinel *recordingBanSentinel) []string {
+	t.Helper()
+	queue.replayArrived(t.Context(), time.Now())
+	verifier.banPeer(&sentinelproto.Peer{Pid: "marker"})
+
+	var banned []string
+	for {
+		select {
+		case pid := <-sentinel.banned:
+			if pid == "marker" {
+				return banned
+			}
+			banned = append(banned, pid)
+		case <-time.After(5 * time.Second):
+			t.Fatal("peer bans were not processed")
+		}
+	}
 }
 
 func newTestBlockArrivalQueue(maxReplays int, ttl time.Duration) (*blockArrivalQueue, *mock_services.ForkChoiceStorageMock) {

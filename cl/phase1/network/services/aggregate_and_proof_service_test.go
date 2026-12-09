@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -40,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
 func TestAggregateAndProofServiceRejectsMalformedNestedInput(t *testing.T) {
@@ -592,6 +594,51 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
+	require.Zero(t, targetCalls)
+}
+
+// markSeenOnCommitteeLookup runs markSeen when the committee lookup starts, after the early seen aggregator check.
+type markSeenOnCommitteeLookup struct {
+	*mock_services.ForkChoiceStorageMock
+	markSeen func()
+}
+
+func (f *markSeenOnCommitteeLookup) HeadStateHasTargetShuffling(s *state.CachingBeaconState, root common.Hash, target solid.Checkpoint) bool {
+	f.markSeen()
+	return f.ForkChoiceStorageMock.HeadStateHasTargetShuffling(s, root, target)
+}
+
+func TestAggregateAndProofSeenAfterEarlyCheckIsIgnoredBeforeTargetShuffling(t *testing.T) {
+	aggregate, s := getAggregateAndProofAndState()
+	service, syncedDataManager, fc := setupAggregateAndProofTest(t)
+	require.NoError(t, syncedDataManager.OnHeadState(s))
+	data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+	headCommittee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	targetCommittee := targetCommitteeOutsideHead(t, s, headCommittee, 2)
+	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
+	targetCalls := 0
+	fc.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		targetCalls++
+		return targetCommittee, s.CommitteeCount(data.Target.Epoch), nil
+	}
+	blsCalls := 0
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		blsCalls++
+		return true, nil
+	})
+	aggregatorIndex := uint64(targetCommittee[0])
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = aggregatorIndex
+	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+	impl := service.(*aggregateAndProofServiceImpl)
+	impl.forkchoiceStore = &markSeenOnCommitteeLookup{ForkChoiceStorageMock: fc, markSeen: func() {
+		impl.seenAggreatorIndexes.add(seenAggregateIndex{epoch: data.Target.Epoch, index: aggregatorIndex}, common.Hash{0x81})
+	}}
+
+	err = service.ProcessMessage(context.Background(), nil, aggregate)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+	require.Zero(t, blsCalls)
 	require.Zero(t, targetCalls)
 }
 
@@ -1734,6 +1781,131 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 	forkChoice.arrived.Store(true)
 	require.Eventually(t, func() bool { return forkChoice.attestingSets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
 		"aggregate was not processed by fork choice after its block arrived")
+}
+
+func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
+	electraCfg := clparams.MainnetBeaconConfig
+	electraCfg.AltairForkEpoch = 0
+	electraCfg.BellatrixForkEpoch = 0
+	electraCfg.CapellaForkEpoch = 0
+	electraCfg.DenebForkEpoch = 0
+	electraCfg.ElectraForkEpoch = 0
+	electraCfg.FuluForkEpoch = 0
+	electraCfg.GloasForkEpoch = math.MaxUint64
+	gloasCfg := electraCfg
+	gloasCfg.GloasForkEpoch = 0
+
+	tests := []struct {
+		name string
+		cfg  *clparams.BeaconChainConfig
+		// committeeOutOfRange sets the committee bit to the first index past the committee count.
+		committeeOutOfRange bool
+		// payloadIndex votes for the payload of a block from the same slot.
+		payloadIndex bool
+		alreadySeen  bool
+		beforeReplay func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
+		wantBan      bool
+	}{
+		{
+			name:                "committee index out of range",
+			cfg:                 &electraCfg,
+			committeeOutOfRange: true,
+			wantBan:             true,
+		},
+		{
+			// The seen aggregator check comes before the committee range check, so this is IGNORE.
+			name:                "already seen aggregator and committee index out of range",
+			cfg:                 &electraCfg,
+			committeeOutOfRange: true,
+			alreadySeen:         true,
+		},
+		{
+			name:         "payload index for a block from the same slot",
+			cfg:          &gloasCfg,
+			payloadIndex: true,
+			wantBan:      true,
+		},
+		{
+			name:         "already seen aggregator and payload index for a block from the same slot",
+			cfg:          &gloasCfg,
+			payloadIndex: true,
+			alreadySeen:  true,
+		},
+		{
+			name: "finalized checkpoint is not an ancestor",
+			cfg:  &electraCfg,
+			beforeReplay: func(_ *aggregateAndProofServiceImpl, forkChoice *lateBlockForkChoice) {
+				forkChoice.FinalizedCheckpointVal = solid.Checkpoint{Root: common.Hash{9}, Epoch: forkChoice.FinalizedCheckpointVal.Epoch}
+			},
+		},
+		{
+			name: "not synced",
+			cfg:  &electraCfg,
+			beforeReplay: func(a *aggregateAndProofServiceImpl, _ *lateBlockForkChoice) {
+				a.syncedDataManager.UnsetHeadState()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agg, s := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
+			agg.Receiver = &sentinelproto.Peer{Pid: "sender"}
+			aggregate := agg.SignedAggregateAndProof.Message.Aggregate
+			data := aggregate.Data
+			if tt.committeeOutOfRange {
+				committeeCount := s.CommitteeCount(data.Target.Epoch)
+				require.Less(t, committeeCount, tt.cfg.MaxCommitteesPerSlot)
+				aggregate.CommitteeBits = solid.NewBitVector(int(tt.cfg.MaxCommitteesPerSlot))
+				require.NoError(t, aggregate.CommitteeBits.SetBitAt(int(committeeCount), true))
+			}
+			blockSlot := data.Slot - 1
+			if tt.payloadIndex {
+				data.CommitteeIndex = 1
+				blockSlot = data.Slot
+			}
+
+			syncedData := synced_data.NewSyncedDataManager(tt.cfg, true)
+			require.NoError(t, syncedData.OnHeadState(s))
+			forkChoiceMock := mock_services.NewForkChoiceStorageMock(t)
+			forkChoiceMock.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+			forkChoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*tt.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+			forkChoiceMock.Ancestors[data.Slot] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+			forkChoiceMock.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: blockSlot}
+			forkChoice := &lateBlockForkChoice{ForkChoiceStorageMock: forkChoiceMock, root: data.BeaconBlockRoot}
+
+			sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+			verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+			verifier.Start()
+			opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
+			// A cancelled service context stops the replay loop, so the test runs the replays itself.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			service := NewAggregateAndProofService(ctx, syncedData, forkChoice, headSlotClock(tt.cfg, syncedData), tt.cfg,
+				aggregateTestNetworkConfig, opPool, true, verifier, false).(*aggregateAndProofServiceImpl)
+
+			err := service.ProcessMessage(t.Context(), nil, agg)
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorContains(t, err, "block not seen")
+
+			if tt.alreadySeen {
+				// Once an aggregate of this aggregator and target epoch is valid, every later one for the pair is IGNORE.
+				service.seenAggreatorIndexes.add(seenAggregateIndex{
+					epoch: data.Target.Epoch,
+					index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
+				}, common.Hash{0x81})
+			}
+			if tt.beforeReplay != nil {
+				tt.beforeReplay(service, forkChoice)
+			}
+			forkChoice.arrived.Store(true)
+			banned := replayArrivedBans(t, service.awaitingBlock, verifier, sentinel)
+			if tt.wantBan {
+				require.Equal(t, []string{"sender"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
 }
 
 type attestingIndicesRecorder struct {
