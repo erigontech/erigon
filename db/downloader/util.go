@@ -187,25 +187,20 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 }
 
 func newMetaInfoFromFile(fPath, name string, hybrid bool) (*metainfo.MetaInfo, error) {
-	info := metainfo.Info{PieceLength: downloadercfg.PieceSize}
+	fi, err := os.Stat(fPath)
+	if err != nil {
+		return nil, err
+	}
+	info := metainfo.Info{Name: name, Length: fi.Size(), PieceLength: downloadercfg.PieceSize}
+	open := func(metainfo.FileInfo) (io.ReadCloser, error) { return os.Open(fPath) }
 	var pieceLayers map[string]string
 	if hybrid {
-		fi, err := os.Stat(fPath)
-		if err != nil {
-			return nil, err
-		}
-		info.Name, info.Length = name, fi.Size()
-		pieceLayers, err = info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
-			return os.Open(fPath)
-		})
-		if err != nil {
-			return nil, err
-		}
+		pieceLayers, err = info.GenerateHybrid(open)
 	} else {
-		if err := info.BuildFromFilePath(fPath); err != nil {
-			return nil, err
-		}
-		info.Name = name
+		err = info.GeneratePieces(open)
+	}
+	if err != nil {
+		return nil, err
 	}
 	infoBytes, err := bencode.Marshal(&info)
 	if err != nil {

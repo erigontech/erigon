@@ -45,6 +45,9 @@ func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, m
 
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 	setHybridTorrents(t, true)
+	previous := downloadercfg.PieceSize
+	downloadercfg.PieceSize = 32 << 10
+	t.Cleanup(func() { downloadercfg.PieceSize = previous })
 	pieceLength := int(downloadercfg.PieceSize)
 	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
 		require := require.New(t)
@@ -58,6 +61,7 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 		require.False(info.IsDir())
 		require.Equal(name, info.Name)
 		require.EqualValues(size, info.Length)
+		require.EqualValues(pieceLength, info.PieceLength)
 		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), downloadercfg.PieceSize, nil)
 		require.NoError(err)
 		require.Equal(v1Pieces, info.Pieces)
@@ -83,24 +87,6 @@ func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
 	writeSnapshot(t, root, "v1.0-000000-000500-headers.seg", 3)
 	_, info := buildAndLoadTorrent(t, root, "v1.0-000000-000500-headers.seg")
 	require.False(t, info.HasV2())
-}
-
-func TestBuildHybridTorrentUsesConfiguredPieceSize(t *testing.T) {
-	setHybridTorrents(t, true)
-	previous := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 32 << 10
-	t.Cleanup(func() { downloadercfg.PieceSize = previous })
-	root := t.TempDir()
-	const name = "v1.0-000000-000500-headers.seg"
-	data := writeSnapshot(t, root, name, 2*int(downloadercfg.PieceSize)+1)
-	mi, info := buildAndLoadTorrent(t, root, name)
-	require.True(t, info.HasV1())
-	require.True(t, info.HasV2())
-	require.EqualValues(t, downloadercfg.PieceSize, info.PieceLength)
-	pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), info.PieceLength, nil)
-	require.NoError(t, err)
-	require.Equal(t, pieces, info.Pieces)
-	require.NoError(t, metainfo.ValidatePieceLayers(mi.PieceLayers, &info.FileTree, info.PieceLength))
 }
 
 // A nested name is a nested v2 file tree, laid out at the same path as the v1 name.
