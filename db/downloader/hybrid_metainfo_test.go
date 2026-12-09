@@ -83,10 +83,17 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 
 func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
 	setHybridTorrents(t, false)
+	previous := downloadercfg.PieceSize
+	downloadercfg.PieceSize = 32 << 10
+	t.Cleanup(func() { downloadercfg.PieceSize = previous })
 	root := t.TempDir()
-	writeSnapshot(t, root, "v1.0-000000-000500-headers.seg", 3)
-	_, info := buildAndLoadTorrent(t, root, "v1.0-000000-000500-headers.seg")
+	const name = "v1.0-000000-000500-headers.seg"
+	writeSnapshot(t, root, name, 3)
+	mi, info := buildAndLoadTorrent(t, root, name)
 	require.False(t, info.HasV2())
+	require.EqualValues(t, 32<<10, info.PieceLength)
+	require.Equal(t, name, info.Name)
+	require.Equal(t, metainfo.AnnounceList(Trackers), mi.AnnounceList)
 }
 
 // A nested name is a nested v2 file tree, laid out at the same path as the v1 name.

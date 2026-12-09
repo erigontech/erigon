@@ -182,26 +182,6 @@ func TestChangeInfoHashOfSameFile(t *testing.T) {
 	require.Equal("a.seg", tt.Name())
 }
 
-func TestBuildTorrentIfNeedPieceLength(t *testing.T) {
-	defaultPieceSize := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 32 << 20
-	t.Cleanup(func() { downloadercfg.PieceSize = defaultPieceSize })
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "a.seg"), []byte("data"), 0o644))
-
-	created, err := BuildTorrentIfNeed(t.Context(), "a.seg", dirs.Snap, NewAtomicTorrentFS(dirs.Snap))
-	require.NoError(t, err)
-	require.True(t, created)
-
-	mi, err := metainfo.LoadFromFile(filepath.Join(dirs.Snap, "a.seg.torrent"))
-	require.NoError(t, err)
-	info, err := mi.UnmarshalInfo()
-	require.NoError(t, err)
-	require.EqualValues(t, 32<<20, info.PieceLength)
-	require.Equal(t, "a.seg", info.Name)
-	require.Equal(t, metainfo.AnnounceList(Trackers), mi.AnnounceList)
-}
-
 func TestNoEscape(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	ctx := t.Context()
