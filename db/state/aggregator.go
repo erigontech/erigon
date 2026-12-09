@@ -1107,9 +1107,10 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 				}
 				if oldestStep < step {
 					a.deferredReceiptWarnings[id].Do(func() {
+						replay := "integration stage_custom_trace --domain=" + d.Name.String()
 						a.logger.Warn("[snapshots] first receipt snapshot deferred because MDBX holds older receipts",
 							"domain", d.Name, "attemptedStep", step, "oldestPendingStep", oldestStep,
-							"action", "rebuild snapshots for this domain offline with integration stage_custom_trace (see cmd/integration/Readme.md)")
+							"action", fmt.Sprintf("with Erigon stopped, run %#q then %#q on this datadir (see cmd/integration/Readme.md)", replay+" --reset", replay))
 					})
 				}
 				if oldestStep != step {
