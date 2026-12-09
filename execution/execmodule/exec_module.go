@@ -1013,6 +1013,9 @@ func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number
 		if err != nil || canonical == hash {
 			return err
 		}
+		if err := e.forkValidator.discardForkContainingBlock(hash); err != nil {
+			return err
+		}
 		return e.purgeBlockData(ctx, tx, func(store kv.RwTx) error {
 			if rawdb.ReadHeadBlockHash(store) == hash {
 				return nil

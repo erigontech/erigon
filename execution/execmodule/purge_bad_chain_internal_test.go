@@ -43,7 +43,14 @@ func TestScheduledBadBlockPurgesWaitForInsertion(t *testing.T) {
 	second := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(2)}, nil)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
-		e := &ExecModule{backgroundCtx: ctx, db: db, blockReader: freezeblocks.NewBlockReader(nil), semaphore: semaphore.NewWeighted(1), logger: log.New()}
+		e := &ExecModule{
+			backgroundCtx: ctx,
+			db:            db,
+			blockReader:   freezeblocks.NewBlockReader(nil),
+			forkValidator: &ForkValidator{},
+			semaphore:     semaphore.NewWeighted(1),
+			logger:        log.New(),
+		}
 		require.True(t, e.semaphore.TryAcquire(1))
 
 		start := time.Now()
