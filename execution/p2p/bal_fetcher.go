@@ -267,9 +267,8 @@ func decodeBlockAccessListsResponse(payload []byte, requested int) ([]rlp.RawVal
 		offset := len(payload) - int(stream.Remaining())
 		entry, err := stream.Raw()
 		if err != nil {
-			// An entry that is not an RLP item has no length, so it can only be the
-			// rest of the list. Its header commitment decides whether it is a block
-			// fault or a bad response.
+			// Raw rejects a truncated or non-canonical header. Take the rest of the list
+			// as the last entry so validateBALResponse checks it against its commitment.
 			return append(entries, payload[offset:]), nil
 		}
 		entries = append(entries, entry)

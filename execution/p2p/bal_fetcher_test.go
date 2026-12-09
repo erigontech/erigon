@@ -182,10 +182,15 @@ func TestDecodeEmptyBlockAccessListsResponseWithStalePooledStream(t *testing.T) 
 	}
 }
 
-func TestDecodeBlockAccessListsResponseKeepsTrailingNonRLPEntry(t *testing.T) {
-	entries, err := decodeBlockAccessListsResponse([]byte{0x80, 0xc2, 0x01}, 2)
-	require.NoError(t, err)
-	require.Equal(t, []rlp.RawValue{{0x80}, {0xc2, 0x01}}, entries)
+func TestDecodeBlockAccessListsResponseKeepsUnreadableTail(t *testing.T) {
+	for _, tail := range []rlp.RawValue{
+		{0xc2, 0x01},       // truncated
+		{0xb8, 0x01, 0x05}, // non-canonical size
+	} {
+		entries, err := decodeBlockAccessListsResponse(append([]byte{0x80}, tail...), 2)
+		require.NoError(t, err)
+		require.Equal(t, []rlp.RawValue{{0x80}, tail}, entries)
+	}
 }
 
 func TestValidateBALResponseBoundsStorageReadAllocations(t *testing.T) {
