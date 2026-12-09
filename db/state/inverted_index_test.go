@@ -1573,6 +1573,9 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				w := iit.NewWriter(db)
 				defer w.close()
 				w.prefetchBatchSize = batchSize
+				if spill {
+					w.groupRAM = 0
+				}
 				for i, e := range entries {
 					require.NoError(t, w.Add([]byte(e.key), e.txNum))
 					if spill && i%2 == 1 {
@@ -1581,7 +1584,11 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 					}
 				}
 				require.NoError(t, w.Flush(t.Context(), &prefetchIndexTx{RwTx: tx, table: ii.ValuesTable, cursor: cursor}))
-				require.EqualValues(t, 4, cursor.prefetchCalls.Load(), "one prefetch per batch")
+				batches := 1 // the group path batches distinct keys
+				if spill {
+					batches = 4
+				}
+				require.EqualValues(t, batches, cursor.prefetchCalls.Load(), "one prefetch per batch")
 				for table, values := range expected {
 					want := make([]string, 0, len(values))
 					for value := range values {

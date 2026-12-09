@@ -597,7 +597,7 @@ sudo apt install build-essential cmake -y
 
 **1.3 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.26 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -705,7 +705,7 @@ Git is a tool that helps download and manage the Erigon source code. To install 
 
 **1.4 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.26 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -3669,6 +3669,27 @@ vmtouch -vdlw /mnt/erigon/snapshots/domain/*bt
 
 - Run `ls /mnt/erigon/snapshots/domain/*.kv | parallel vmtouch -vdlw` to apply the same locking to all relevant files.
 
+## Swap and execution throughput
+
+Erigon uses file-backed memory mappings for MDBX and snapshot files. Linux can evict those pages and read them back from their backing files; it does not swap them out. Under memory pressure, **anonymous memory**, such as the Go heap and in-process caches, can be moved to swap and slow down execution.
+
+On Linux, check whether swap is configured **and whether it is in use**:
+
+```bash
+free -h
+swapon --show
+```
+
+Erigon emits a warning at startup when host-wide swap usage is non-zero. This one-time sample can include unrelated processes and pages that were swapped out before Erigon started, so it does not prove that Erigon itself is swapping or that its throughput is reduced. For a dedicated, well-provisioned node, aim for enough physical memory that active swapping is unnecessary. To disable swap temporarily *after verifying sufficient available RAM*:
+
+```bash
+sudo swapoff -a
+```
+
+Avoid disabling swap on machines already short of memory: doing so may cause out-of-memory process termination. Also note that `swapoff -a` is not persistent; configure swap activation at boot according to your Linux distribution if you decide to disable it permanently.
+
+For memory-constrained nodes, see the [out-of-memory troubleshooting guide](https://docs.erigon.tech/help-center/common-errors-and-solutions#out-of-memory-oom-or-unexpected-process-termination) for the existing `GOMEMLIMIT`, `GOGC`, and `--batchSize` guidance. Erigon also automatically sets a memory limit by default, so tune these settings only when your workload requires it.
+
 ## Handle Memory Allocation Issues
 
 - If you encounter issues with memory allocation, run the following to flush any pending write operations and free up memory:
@@ -5623,7 +5644,7 @@ Proofs are then available for the blocks whose commitment history the node keeps
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| requests | OBJECT | Maps each account address to an array of 32-byte storage slot keys (hex-encoded) |
+| requests | OBJECT | Maps each account address to an array of storage slot keys of up to 32 bytes (hex-encoded) |
 | blockNumber | STRING or NUMBER | Optional. Block number, block hash or tag (`"latest"`, `"earliest"`, etc.). Defaults to `"latest"` |
 
 **Example**
@@ -6260,6 +6281,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -6720,6 +6742,35 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
 
+### debug_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block |
+| config | Object | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
+
 ### debug_setMemoryLimit
 
 Sets the GOMEMLIMIT for the process.
@@ -7138,11 +7189,11 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation.
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation. At a frame transaction root, `gas` is the transaction gas limit, state gas included, and `gasUsed` is the receipt `gasUsed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`create` actions) State gas available to the creation. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |
@@ -8833,7 +8884,7 @@ The Erigon node software is developed in the [erigontech/erigon](https://github.
    cd erigon
    ```
 
-2. Build the project (requires Go 1.26+ and a C++ compiler):
+2. Build the project (requires Go 1.27+ and a C++ compiler):
 
    ```bash
    make erigon
