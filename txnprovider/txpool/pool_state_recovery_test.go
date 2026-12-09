@@ -353,9 +353,8 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 		t.Run(fmt.Sprintf("incomplete=%t", incomplete), func(t *testing.T) {
 			ctx, pool, sender := framePoolEnv(t)
 			initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-			initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-			frame := recentRootPoolSlot(t, sender, 10, 1)
+			frame := framePoolSlot(t, sender, 1, 1)
 			var txns TxnSlots
 			txns.Append(frame, sender[:], true)
 			successor := newTestTxnSlot(1, 0, 1, 1, 21_000)
@@ -385,7 +384,6 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 				return readErr
 			}}
 			change := newBlockChangeForAccounts(common.Hash{2}, 0)
-			change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			change.StateChangesIncomplete = incomplete
 			require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 			require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), readErr)
@@ -412,9 +410,8 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -425,7 +422,6 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	reservation := pool.frameReservations[sender]
 
 	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 	readErr := errors.New("account read failed")
 	// Observe the state at lock release, before OnNewBlock's outer error handler runs.
@@ -477,6 +473,30 @@ func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
 		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 		require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
 	})
+}
+
+func TestFramePoolBlockUpdateReturnsRevalidationError(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	backend := pool.ethBackend.(*frameValidationBackend)
+	updateCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	backend.onValidate = cancel
+	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	require.ErrorIs(t, pool.OnNewBlock(updateCtx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), context.Canceled)
+	require.True(t, pool.stateViewStale)
+	require.Zero(t, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+
+	backend.onValidate = nil
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.False(t, pool.stateViewStale)
+	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
 }
 
 func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
