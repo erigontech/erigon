@@ -78,5 +78,6 @@ func TestNewCheckpointStateShuffledSet(t *testing.T) {
 
 func TestNewCheckpointStateAllocations(t *testing.T) {
 	result := testing.Benchmark(BenchmarkNewCheckpointState)
-	require.Less(t, result.AllocedBytesPerOp(), int64(64*1024))
+	require.Less(t, result.AllocedBytesPerOp(), int64(64*1024),
+		"checkpoint construction must not copy the RANDAO vector")
 }
