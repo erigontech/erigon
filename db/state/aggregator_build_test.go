@@ -121,15 +121,11 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 					return err
 				}))
 			}
-			// A write in the next step lets the background builder collate the target step.
-			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain],
-				snapshotTestEntry{1, stepSize}, snapshotTestEntry{2, buildEnd}))
+			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain], snapshotTestEntry{key: 1, txNum: stepSize}))
 			at.Close()
 
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
-			done, started := agg.buildFilesInBackground(db, buildEnd, false, collateAll)
-			require.True(t, started)
-			<-done
+			require.NoError(t, agg.buildFiles(ctx, db, 1, collateAll, nil))
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
 			testAggregatorPrune(t, db, agg)
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
