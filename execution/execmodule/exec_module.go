@@ -980,7 +980,7 @@ func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number
 
 // Callers hold the execution semaphore to keep the insertion overlay in place through both purges.
 func (e *ExecModule) purgeBlockData(ctx context.Context, baseTx kv.TemporalTx, purge func(kv.RwTx) error) error {
-	// Commit the disk purge first so a failed commit leaves the block visible for a retry.
+	// Commit the disk purge before changing the insertion overlay so a failed disk write can be retried.
 	if err := e.db.UpdateNosync(ctx, purge); err != nil {
 		return err
 	}

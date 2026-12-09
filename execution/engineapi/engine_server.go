@@ -512,10 +512,10 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return invalidPayloadStatus(err), nil
 	}
 
-	// A header error only skips the early sender recovery, as the block validation rejects the header
-	// before it needs the senders. It is not answered here, because only the block validation removes
-	// a block that a download stores meanwhile. The header checks assume a valid parent, so a parent
-	// that is not validated gets only the gas limit check. An L2 rules engine has its own header rules.
+	// If these checks fail, skip early sender recovery. Leave rejection to full block validation
+	// so it can remove a copy of the block stored by a concurrent download.
+	// The full header checks assume a valid parent, so check only the gas limit when the stored
+	// parent is still unvalidated. L2 chains use their own header rules.
 	var headerErr error
 	parent := e.chainRW.GetHeaderByHash(ctx, req.ParentHash)
 	if parent != nil && e.config.L2 == nil {

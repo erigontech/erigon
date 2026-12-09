@@ -163,6 +163,8 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
+// ValidateBlobs checks the version and count of transaction blob hashes and compares them with
+// the expected hashes in commitment order. Pass a non-nil empty slice when there are no commitments.
 func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
