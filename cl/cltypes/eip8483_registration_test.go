@@ -54,9 +54,9 @@ func TestEIP8483RegistrationSSZ(t *testing.T) {
 	}
 
 	checkRegistrationListSSZ(t, NewValidatorPQRegistrationRequests(1), &ValidatorPQRegistrationRequest{SourceAddress: patternedAddress(), ValidatorPubkey: patterned48(), PQData: patterned64()})
-	checkRegistrationListSSZ(t, NewValidatorPQRegistrations(1), &ValidatorPQRegistration{ValidatorIndex: 123456789, PQData: patterned64()})
+	checkRegistrationListSSZ(t, solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](1, SizeValidatorPQRegistration), &ValidatorPQRegistration{ValidatorIndex: 123456789, PQData: patterned64()})
 	checkRegistrationListSSZ(t, NewBuilderPQRegistrationRequests(1), &BuilderPQRegistrationRequest{SourceAddress: patternedAddress(), BuilderPubkey: patterned48(), PQData: patterned32()})
-	checkRegistrationListSSZ(t, NewBuilderPQRegistrations(1), &BuilderPQRegistration{BuilderPubkey: patterned48(), PQData: patterned32()})
+	checkRegistrationListSSZ(t, solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](1, SizeBuilderPQRegistration), &BuilderPQRegistration{BuilderPubkey: patterned48(), PQData: patterned32()})
 }
 
 func TestEIP8483RegistrationRoots(t *testing.T) {
@@ -79,9 +79,9 @@ func TestEIP8483RegistrationRoots(t *testing.T) {
 	}
 
 	checkRegistrationListRoot(t, NewValidatorPQRegistrationRequests(1), &ValidatorPQRegistrationRequest{SourceAddress: patternedAddress(), ValidatorPubkey: patterned48(), PQData: patterned64()}, "7fa958620ef9f801ed9102a96b3419fd94401a58b856728d51d25092ef3df289")
-	checkRegistrationListRoot(t, NewValidatorPQRegistrations(1), &ValidatorPQRegistration{ValidatorIndex: 123456789, PQData: patterned64()}, "32acb9bb6bea47d424f9be027aee20dc3de436797a603b1a9b067c1a8f46787b")
+	checkRegistrationListRoot(t, solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](1, SizeValidatorPQRegistration), &ValidatorPQRegistration{ValidatorIndex: 123456789, PQData: patterned64()}, "32acb9bb6bea47d424f9be027aee20dc3de436797a603b1a9b067c1a8f46787b")
 	checkRegistrationListRoot(t, NewBuilderPQRegistrationRequests(1), &BuilderPQRegistrationRequest{SourceAddress: patternedAddress(), BuilderPubkey: patterned48(), PQData: patterned32()}, "7d878739e921ce89d55816412db813248678a375a8b0a45871fcec051c581b64")
-	checkRegistrationListRoot(t, NewBuilderPQRegistrations(1), &BuilderPQRegistration{BuilderPubkey: patterned48(), PQData: patterned32()}, "9856c4aae449d8297d95554a4be961f57b338efc78ae3ea44bb64625f7c17ead")
+	checkRegistrationListRoot(t, solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](1, SizeBuilderPQRegistration), &BuilderPQRegistration{BuilderPubkey: patterned48(), PQData: patterned32()}, "9856c4aae449d8297d95554a4be961f57b338efc78ae3ea44bb64625f7c17ead")
 }
 
 func checkRegistrationListSSZ[T solid.EncodableHashableSSZ](t *testing.T, list *solid.ListSSZ[T], item T) {

@@ -57,16 +57,8 @@ func NewValidatorPQRegistrationRequests(decodeLimit int) *ValidatorPQRegistratio
 	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistrationRequest](decodeLimit, SizeValidatorPQRegistrationRequest)
 }
 
-func NewValidatorPQRegistrations(decodeLimit int) *ValidatorPQRegistrations {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](decodeLimit, SizeValidatorPQRegistration)
-}
-
 func NewBuilderPQRegistrationRequests(decodeLimit int) *BuilderPQRegistrationRequests {
 	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistrationRequest](decodeLimit, SizeBuilderPQRegistrationRequest)
-}
-
-func NewBuilderPQRegistrations(decodeLimit int) *BuilderPQRegistrations {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](decodeLimit, SizeBuilderPQRegistration)
 }
 
 type ValidatorPQRegistrationRequest struct {
