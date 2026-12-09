@@ -48,10 +48,13 @@ func resume(id []byte, request uint64) *provepb.ClientFrame {
 	return &provepb.ClientFrame{SessionId: id, RequestId: request, Kind: &provepb.ClientFrame_Resume{Resume: &provepb.Resume{}}}
 }
 
-// openStream opens a stream on client.
+// openStream opens a stream on client that ends after 10 s, failing an
+// exchange the service never answers.
 func openStream(t *testing.T, client provepb.ProverClient) provepb.Prover_ProveStreamClient {
 	t.Helper()
-	s, err := client.ProveStream(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	s, err := client.ProveStream(ctx)
 	require.NoError(t, err)
 	return s
 }
