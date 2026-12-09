@@ -130,6 +130,18 @@ func TestBALFetcherResponse(t *testing.T) {
 	}
 }
 
+func TestBALFetcherDoesNotReportUnansweredPeer(t *testing.T) {
+	runBALFetcherCase(t, "timeout", func(t *testing.T, test *messageListenerTest) {
+		peerId := PeerIdFromUint64(1)
+		req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{2}}
+		var asked atomic.Bool
+		fetcher := test.mockBALRequest(t, peerId, req.Hash, func(uint64) { asked.Store(true) })
+		_, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, peerId, nil, time.Minute, time.Second)
+		require.True(t, asked.Load())
+		require.Empty(t, badPeers)
+	})
+}
+
 func runBALFetcherCase(t *testing.T, name string, run func(*testing.T, *messageListenerTest)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
