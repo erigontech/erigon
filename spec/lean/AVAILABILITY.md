@@ -92,14 +92,38 @@ rule refuses a self-assertion as evidence, but a *population* cannot be
 assembled from self-assertions at all, so admission must be a different
 capability from `snapshot:advertise` rather than a reading of it.
 
-**The subject is spelled `did#key`.** A grant names the identity and the
-fragment identifying the verification method that may exercise it. The two
-halves answer different questions and collapsing them loses one: the identity
-says **who counts**, the fragment says **what may sign**. Naming only the
-identity would make every future key of it an admitter by default — authority
-granted to a key that did not exist when the grant was made — so a rotation does
-not inherit the role until the anchor names the new key. Counting stays per
-identity: two keys of one identity are one member of the population, not two.
+**A grant names a key, not just an identity.** The identity says **who
+counts**, the key says **what may sign**. Naming only the identity would make
+every future key of it an admitter by default — authority granted to a key that
+did not exist when the grant was made — so a rotation does not inherit the role
+until the anchor names the new key. Counting stays per identity: two keys of one
+identity are one member of the population, not two.
+
+**UCAN will not carry that reference in the audience.** The Delegation spec's
+principal alignment "MUST NOT take into account DID fragments", because
+"fragments are only intended to clarify which of a DID's keys was used to sign a
+particular UCAN, not to limit which specific key is delegated between", and it
+directs anyone wanting delegation to a specific key to use `did:key`. Two
+consequences:
+
+* An `aud` fragment is **inert**, not merely unidiomatic. A conformant verifier
+  honours a grant addressed to `did#k1` when `did#k2` of the same identity
+  presents it, so `a_rotated_key_does_not_inherit_the_role` cannot be
+  implemented by putting the key in the audience.
+* `did:key` buys key selection by **giving up rotation** — the identity is the
+  key. Taken together the spec admits only one key per identity for delegation
+  purposes, which is the degenerate corner: either an identity that can rotate
+  and cannot say which of its keys holds the role, or a key that holds the role
+  and can never rotate.
+
+The way out is to carry the key reference where the spec gives it meaning rather
+than where it strips it. A fragment legitimately says *which key signed*, so the
+reference belongs on the **signing** side — the issuer of the exercise — and/or
+in the **capability**, which is this codebase's existing idiom for binding a
+grant to one target (`fork:transition:<name>` exists precisely so a UCAN issued
+for one fork cannot authorise another). Neither is ignored by a conformant
+verifier. An audience fragment stays parseable, because dropping a fragment
+silently is worse than refusing it, but it is not where the binding lives.
 
 **The default is that the role sits on the root id.** It is an authority role on
 the trust root identity rather than a document the root issues to itself, which

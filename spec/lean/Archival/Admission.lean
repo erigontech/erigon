@@ -268,12 +268,23 @@ theorem a_single_root_is_a_population_of_one :
 
 /-! ## 6. The grant names a key, not an identity
 
-  A grant's subject is spelled `did#key`: the identity, and the fragment naming
-  the verification method that may exercise the role. The two halves answer
-  different questions and collapsing them loses one of them — the identity says
-  **who counts**, the fragment says **what may sign**. An identity rotates its
-  keys, so a grant naming only the identity would be inherited silently by
-  whatever key came next. -/
+  A grant names a key, not just an identity: the identity says **who counts**,
+  and the key says **what may sign**. An identity rotates its keys, so a grant
+  naming only the identity would be inherited silently by whatever key came
+  next.
+
+  Where that key reference may be carried is settled by UCAN, and it is not the
+  audience. Principal alignment "MUST NOT take into account DID fragments ...
+  fragments are only intended to clarify which of a DID's keys was used to sign
+  a particular UCAN, not to limit which specific key is delegated between", with
+  `did:key` offered as the way to delegate to a specific key. So an `aud`
+  fragment is inert — a conformant verifier honours a grant to `did#k1` when
+  `did#k2` of the same identity presents it — and `did:key` buys key selection
+  by giving up rotation. The reference therefore belongs on the signing side,
+  which is the one meaning the spec does assign to a fragment, or in the
+  capability, where this codebase already binds a grant to a specific target.
+  `exercises` below is deliberately a question about a key, not about an
+  audience match. -/
 
 /-- A `did#key` reference: one key of one identity. -/
 structure KeyRef where

@@ -234,6 +234,19 @@ A DID URL can now be parsed and its fragment resolved to an authority key
 an authority nameable as a key inside a rotating identity — before it, the only
 spelling that pinned a key was `did:key`, whose identity can never rotate.
 
+UCAN decides where the key reference may live, and it is not the audience: the
+Delegation spec's principal alignment "MUST NOT take into account DID
+fragments", which are "only intended to clarify which of a DID's keys was used
+to sign a particular UCAN, not to limit which specific key is delegated
+between". So an `aud` fragment is inert rather than unidiomatic — a conformant
+verifier honours a grant to `did#k1` presented by `did#k2` of the same identity
+— and the spec's own alternative, `did:key`, is a single frozen key. The two
+together admit one key per identity for delegation purposes.
+`a_rotated_key_does_not_inherit_the_role` therefore cannot ride on the audience;
+it belongs on the signing side, where a fragment does mean "which key signed",
+or in the capability, following `CapForkTransitionPrefix`. That decision is
+recorded in `AVAILABILITY.md` and not yet implemented.
+
 Granting *to* a `did#key` is not wired, and deliberately so: a fragmented
 audience changes what a DID comparison means, and every site has to decide
 whether it compares identities or keys. The two that would break first are exact
