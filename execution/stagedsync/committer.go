@@ -22,6 +22,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -80,6 +81,8 @@ func ResetComputedAheadForTest()       { computedAheadCount.Store(0) }
 // every blockResult. It owns its own commitment.Updates buffer and reads
 // block-boundary state from sd.mem (the execLoop flushes before each blockResult).
 type commitmentCalculator struct {
+	probePre, probeEmit, probeRoot, probeFlush time.Duration
+
 	doms        *execctx.SharedDomains
 	db          kv.TemporalRoDB
 	chainConfig *chain.Config
@@ -544,7 +547,15 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			residual := stageWall - execActive - commitActive + overlap - gap
 			cc.logger.Info("[np-phase] stage", "blk", r.BlockNum,
 				"stage", stageWall, "exec", execActive, "commit", commitActive,
-				"overlap", overlap, "gap", gap, "residual", residual)
+				"overlap", overlap, "gap", gap, "residual", residual,
+				"cPre", cc.probePre, "cEmit", cc.probeEmit, "cRoot", cc.probeRoot, "cFlush", cc.probeFlush,
+				"vPart", time.Duration(v3.ProbePartNs.Swap(0)), "vPhases", time.Duration(v3.ProbePhasesNs.Swap(0)), "vApply", time.Duration(v3.ProbeApplyNs.Swap(0)),
+				"brN", v3.ProbeBranchN.Swap(0), "brNs", time.Duration(v3.ProbeBranchNs.Swap(0)),
+				"sStor", time.Duration(v3.ProbeStorNs.Swap(0)), "sRdyW", time.Duration(v3.ProbeReadyWaitNs.Swap(0)), "sLoad", time.Duration(v3.ProbeLoadRootNs.Swap(0)),
+				"sPlan", time.Duration(v3.ProbePlanNs.Swap(0)), "sStorW", time.Duration(v3.ProbeStorTailWaitNs.Swap(0)), "sTail", time.Duration(v3.ProbeTailNs.Swap(0)),
+				"stN", v3.ProbeStorTaskN.Swap(0), "stSum", time.Duration(v3.ProbeStorTaskSumNs.Swap(0)), "stMax", time.Duration(v3.ProbeStorTaskMaxNs.Swap(0)),
+				"stSetup", time.Duration(v3.ProbeStorSetupNs.Swap(0)), "stW", v3.ProbeStorWorkers.Swap(0))
+			cc.probePre, cc.probeEmit, cc.probeRoot, cc.probeFlush = 0, 0, 0, 0
 		}
 		cc.forgetBlock(r.BlockNum)
 		cc.maybeComputeAhead(ctx, r.BlockNum+1)
@@ -931,7 +942,10 @@ func (cc *commitmentCalculator) finishPrefetch() {
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
+	p0 := time.Now()
 	cc.finishPrefetch()
+	p1 := time.Now()
+	cc.probePre += p1.Sub(p0)
 	if cc.computeErr != nil {
 		if m.midBlock {
 			cc.clearFoldedKeys()
@@ -953,6 +967,8 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	cc.asOfReader.cur, cc.asOfReader.curTxNum = cc.curVersionMap, t.lastTxNum
 	defer func() { cc.asOfReader.cur = nil }()
 	emitErr := cc.emit(cc.foldView(cc.curVersionMap, t.lastTxNum, cc.asOfReader.dr.StateReaderAt(cc.asOfReader.txNum)), cc.updates)
+	p2 := time.Now()
+	cc.probeEmit += p2.Sub(p1)
 	if m.midBlock {
 		cc.clearFoldedKeys()
 	} else {
@@ -965,6 +981,9 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	}
 
 	rh, flushOwn, err := cc.computeRootFromUpdates(ctx, t, cc.handOffUpdates(), cc.asOfReader)
+	p3 := time.Now()
+	cc.probeRoot += p3.Sub(p2)
+	defer func() { cc.probeFlush += time.Since(p3) }()
 	if err != nil {
 		cc.computeErr = fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err)
 		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})

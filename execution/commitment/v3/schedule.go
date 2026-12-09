@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -72,6 +73,7 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 		order[i] = i
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return len(storage[b].entries) - len(storage[a].entries) })
+	ProbeStorWorkers.Add(int64(workers))
 	var next atomic.Int64
 	g, gCtx := errgroup.WithContext(ctx)
 	if fanOutMin <= 0 {
@@ -80,7 +82,9 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 	taskPlan := foldPlan{ctx: gCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin, tryAcquire: true}
 	for range workers {
 		g.Go(func() error {
+			tf := time.Now()
 			workerCtx, cleanup := factory(gCtx)
+			ProbeStorSetupNs.Add(int64(time.Since(tf)))
 			if cleanup != nil {
 				defer cleanup()
 			}
@@ -93,7 +97,13 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 					return nil
 				}
 				i := order[k]
+				tt := time.Now()
 				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
+				d := int64(time.Since(tt))
+				ProbeStorTaskN.Add(1)
+				ProbeStorTaskSumNs.Add(d)
+				for m := ProbeStorTaskMaxNs.Load(); d > m && !ProbeStorTaskMaxNs.CompareAndSwap(m, d); m = ProbeStorTaskMaxNs.Load() {
+				}
 				if err != nil {
 					return err
 				}
@@ -118,6 +128,12 @@ func storageWorkerCount(workers, procs, maxWorkers int) int {
 }
 
 func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, accounts []accountEntry, workers, storageWorkersMax, fanOutMin int) ([32]byte, deltaParts, error) {
+	if n := probeFanOutMin; n > 0 {
+		fanOutMin = n
+	}
+	if n := probeStorWorkers; n > 0 {
+		storageWorkersMax = n
+	}
 	accountWorkers := workers
 	if workers <= 0 {
 		accountWorkers = min(runtime.GOMAXPROCS(0), accountPlaneFanout)
@@ -155,9 +171,13 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var storageErr error
 	collectStorage := func() {
 		defer close(storageReady)
+		ts := time.Now()
+		defer func() { ProbeStorNs.Add(int64(time.Since(ts))) }()
 		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
 	}
 	nextReady := func() int {
+		tw := time.Now()
+		defer func() { ProbeReadyWaitNs.Add(int64(time.Since(tw))) }()
 		select {
 		case nib := <-ready:
 			return nib
@@ -173,7 +193,9 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	} else {
 		collectStorage()
 	}
+	tl := time.Now()
 	root, err := g.loadRoot(rawCtx)
+	ProbeLoadRootNs.Add(int64(time.Since(tl)))
 	if err != nil {
 		cancelStorage()
 		<-storageReady
@@ -250,12 +272,17 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		groupHashes[nib], pipelined[nib] = hash, true
 		return nil
 	}
+	tp := time.Now()
 	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, nextReady, pipeline); err != nil {
 		cancelStorage()
 		<-storageReady
 		return [32]byte{}, nil, err
 	}
+	tw := time.Now()
+	ProbePlanNs.Add(int64(tw.Sub(tp)))
 	<-storageReady
+	ProbeStorTailWaitNs.Add(int64(time.Since(tw)))
+	defer func() { ProbeTailNs.Add(int64(time.Since(tw))) }()
 	if storageErr != nil {
 		return [32]byte{}, nil, storageErr
 	}

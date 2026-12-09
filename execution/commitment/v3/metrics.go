@@ -19,12 +19,21 @@ package v3
 import (
 	"bytes"
 	"context"
+	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 )
+
+// Probe counters for the commit-phase split; read and reset by the np-phase log.
+var ProbeBranchNs, ProbeBranchN, ProbePartNs, ProbePhasesNs, ProbeApplyNs, ProbeStorNs, ProbeReadyWaitNs, ProbeLoadRootNs, ProbePlanNs, ProbeStorTailWaitNs, ProbeTailNs, ProbeStorSetupNs, ProbeStorTaskN, ProbeStorTaskSumNs, ProbeStorTaskMaxNs, ProbeStorWorkers atomic.Int64
+
+var probeFanOutMin, probeStorWorkers = envInt("V3P_FANOUT"), envInt("V3P_STORW")
+
+func envInt(k string) int { n, _ := strconv.Atoi(os.Getenv(k)); return n }
 
 type meterCounts struct{ readBytes, branchLoads, writeBytes, writes atomic.Uint64 }
 
@@ -35,7 +44,10 @@ type meteredContext struct {
 
 func (c *meteredContext) BranchOwned(prefix []byte) ([]byte, kv.Step, error) {
 	c.branchLoads.Add(1)
+	t0 := time.Now()
 	data, step, err := branchOwned(c.PatriciaContext, prefix)
+	ProbeBranchNs.Add(int64(time.Since(t0)))
+	ProbeBranchN.Add(1)
 	c.readBytes.Add(uint64(len(data)))
 	return data, step, err
 }
