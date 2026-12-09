@@ -655,7 +655,7 @@ func TestMemStore_EmptyTable(t *testing.T) {
 // instead of writing into the store's spare capacity.
 func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 	s := newMemStore()
-	dup := kv.TblAccountVals
+	dup := kv.TblAccountHistoryVals
 	// 5 bytes: bytes.Clone in Put rounds the capacity up, so an unclipped slice has spare room
 	require.NoError(t, s.Put("test", []byte("key01"), []byte("val01")))
 	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val01")))
@@ -667,6 +667,11 @@ func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 	dc, err := s.CursorDupSort(dup)
 	require.NoError(t, err)
 	defer dc.Close()
+	dups, err := s.RangeDupSort(dup, []byte("key01"), nil, nil, order.Asc, -1)
+	require.NoError(t, err)
+	_, vals, err := stream.ToArrayKV(dups)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("val01"), []byte("val02")}, vals)
 	next := func(it stream.KV, err error) ([]byte, []byte, error) {
 		require.NoError(t, err)
 		return it.Next()
