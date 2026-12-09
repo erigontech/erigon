@@ -462,11 +462,12 @@ func TestReclaim(t *testing.T) {
 	now := time.Now()
 	empty.detached, older.detached, newer.detached = now, now.Add(time.Second), now.Add(2*time.Second)
 	svc.locked(func() {
-		// Registered out of their retention order.
+		// Registered newer before older, against their retention order.
 		for i, sess := range []*session{bound, newer, older, empty} {
 			sess.id = common.Hash{byte(i)}
 			svc.sessions[sess.id] = sess
 		}
+		require.Equal(t, []*session{empty, older, newer}, svc.retained())
 		require.Error(t, svc.reclaim(3))
 		require.Len(t, svc.sessions, 4)
 		require.NoError(t, svc.reclaim(1))
