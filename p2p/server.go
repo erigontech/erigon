@@ -805,6 +805,7 @@ running:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
 			id := c.node.ID()
+			c.set(trustedConn, trusted[id])
 			if superseding[id] != nil {
 				c.cont <- DiscAlreadyConnected
 				continue

@@ -34,10 +34,11 @@ import (
 
 // heldTransport keeps a connection open until the server closes it.
 type heldTransport struct {
-	pubkey *ecdsa.PublicKey
-	phs    protoHandshake
-	closed chan struct{}
-	once   sync.Once
+	pubkey      *ecdsa.PublicKey
+	phs         protoHandshake
+	beforeProto func()
+	closed      chan struct{}
+	once        sync.Once
 }
 
 func (h *heldTransport) doEncHandshake(*ecdsa.PrivateKey) (*ecdsa.PublicKey, error) {
@@ -45,6 +46,9 @@ func (h *heldTransport) doEncHandshake(*ecdsa.PrivateKey) (*ecdsa.PublicKey, err
 }
 
 func (h *heldTransport) doProtoHandshake(*protoHandshake) (*protoHandshake, error) {
+	if h.beforeProto != nil {
+		h.beforeProto()
+	}
 	return &h.phs, nil
 }
 func (h *heldTransport) close(error)        { h.once.Do(func() { close(h.closed) }) }
@@ -94,9 +98,10 @@ func dupTestServer(t *testing.T, local *ecdsa.PrivateKey, mod func(*Config)) (*S
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			tr := &heldTransport{
-				pubkey: &h.key.PublicKey,
-				phs:    protoHandshake{Pubkey: crypto.MarshalPubkey(&h.key.PublicKey), Caps: h.caps},
-				closed: make(chan struct{}),
+				pubkey:      &h.key.PublicKey,
+				phs:         protoHandshake{Pubkey: crypto.MarshalPubkey(&h.key.PublicKey), Caps: h.caps},
+				beforeProto: h.beforeProto,
+				closed:      make(chan struct{}),
 			}
 			h.transports = append(h.transports, tr)
 			return tr
@@ -109,11 +114,12 @@ func dupTestServer(t *testing.T, local *ecdsa.PrivateKey, mod func(*Config)) (*S
 }
 
 type heldConns struct {
-	srv        *Server
-	mu         sync.Mutex
-	key        *ecdsa.PrivateKey
-	caps       []Cap
-	transports []*heldTransport
+	srv         *Server
+	mu          sync.Mutex
+	key         *ecdsa.PrivateKey
+	caps        []Cap
+	beforeProto func() // runs between the encryption and the protocol handshake
+	transports  []*heldTransport
 }
 
 // connect sets up a connection to key. Outbound connections dial its node.
@@ -166,16 +172,8 @@ func TestServerPublishesTheDropBeforeTheReplacementStarts(t *testing.T) {
 			close(replacementStarted)
 		}
 	}
-	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
-
-	errc := make(chan error, 1)
-	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
-	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
-	require.NoError(t, <-errc)
-	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
-	waitSupersededRemoved(t, srv)
+	events, _ := subscribe(t, srv)
+	errc := startReplacement(t, srv, conns, remote, events)
 
 	select {
 	case <-replacementStarted:
@@ -190,16 +188,8 @@ func TestServerPublishesTheDropBeforeTheReplacementStarts(t *testing.T) {
 func TestServerStopsWithReplacementWaitingForDropEvent(t *testing.T) {
 	remote, local := keysOrdered()
 	srv, conns := dupTestServer(t, local, nil)
-	events := make(chan *PeerEvent) // unbuffered and never read after the Add: the Drop stays unpublished
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
-
-	errc := make(chan error, 1)
-	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
-	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
-	require.NoError(t, <-errc)
-	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
-	waitSupersededRemoved(t, srv)
+	events, _ := subscribe(t, srv) // never read after the Add: the Drop stays unpublished
+	errc := startReplacement(t, srv, conns, remote, events)
 
 	stopped := make(chan struct{})
 	go func() { srv.Stop(); close(stopped) }()
@@ -220,9 +210,7 @@ func TestServerRechecksTrustWhenTheReplacementIsAdded(t *testing.T) {
 		c.MaxPeers, c.NoDial, c.DialRatio = 2, false, 2 // one inbound slot
 		c.TrustedNodes = []*enode.Node{remoteNode}
 	})
-	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
+	events, _ := subscribe(t, srv)
 	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
 	require.NoError(t, conns.connect(t, inboundConn, newkey(), []Cap{discard.cap()}))
 	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
@@ -236,9 +224,35 @@ func TestServerRechecksTrustWhenTheReplacementIsAdded(t *testing.T) {
 	require.ErrorIs(t, <-errc, DiscTooManyPeers)
 }
 
-// waitSupersededRemoved waits until the outbound peer leaves the peer set.
-func waitSupersededRemoved(t *testing.T, srv *Server) {
+// subscribe returns an unbuffered event channel, so an event stays unpublished
+// until it is read, and drain, which starts reading every later event.
+func subscribe(t *testing.T, srv *Server) (events chan *PeerEvent, drain func()) {
+	events = make(chan *PeerEvent)
+	sub := srv.SubscribeEvents(events)
+	t.Cleanup(sub.Unsubscribe)
+	return events, func() {
+		go func() {
+			for {
+				select {
+				case <-events:
+				case <-sub.Err():
+					return
+				}
+			}
+		}()
+	}
+}
+
+// startReplacement adds an outbound peer to remote, then connects inbound from
+// remote, and returns once the outbound peer has left the peer set. The inbound
+// connection's result goes to the returned channel.
+func startReplacement(t *testing.T, srv *Server, conns *heldConns, remote *ecdsa.PrivateKey, events <-chan *PeerEvent) <-chan error {
 	t.Helper()
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+	require.NoError(t, <-errc)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
 	require.Eventually(t, func() bool {
 		for _, p := range srv.Peers() {
 			if !p.Inbound() {
@@ -247,6 +261,7 @@ func waitSupersededRemoved(t *testing.T, srv *Server) {
 		}
 		return true
 	}, 2*time.Second, 10*time.Millisecond, "the superseded peer is removed")
+	return errc
 }
 
 func recvEvent(t *testing.T, events <-chan *PeerEvent) *PeerEvent {
@@ -319,24 +334,12 @@ func TestServerKeepsThePeerWhenThePreferredDuplicateIsRefused(t *testing.T) {
 func TestServerReplacementKeepsItsPeerSlotWhileWaitingForDrop(t *testing.T) {
 	remote, local := keysOrdered()
 	srv, conns := dupTestServer(t, local, func(c *Config) { c.MaxPeers = 1 })
-	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
-
-	errc := make(chan error, 1)
-	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
-	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
-	require.NoError(t, <-errc)
-	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
-	waitSupersededRemoved(t, srv)
+	events, drain := subscribe(t, srv)
+	errc := startReplacement(t, srv, conns, remote, events)
 
 	otherErr := conns.connect(t, dynDialedConn, newkey(), []Cap{discard.cap()})
 	require.ErrorIs(t, otherErr, DiscTooManyPeers, "the waiting replacement holds the only peer slot")
-
-	go func() {
-		for range events {
-		}
-	}()
+	drain()
 	require.NoError(t, <-errc)
 }
 
@@ -345,22 +348,11 @@ func TestServerReplacementKeepsItsPeerSlotWhileWaitingForDrop(t *testing.T) {
 func TestServerRefusesAThirdConnectionWhileTheReplacementWaits(t *testing.T) {
 	remote, local := keysOrdered()
 	srv, conns := dupTestServer(t, local, nil)
-	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
-
-	errc := make(chan error, 1)
-	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
-	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
-	require.NoError(t, <-errc)
-	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
-	waitSupersededRemoved(t, srv)
+	events, drain := subscribe(t, srv)
+	errc := startReplacement(t, srv, conns, remote, events)
 
 	require.ErrorIs(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}), DiscAlreadyConnected)
-	go func() {
-		for range events {
-		}
-	}()
+	drain()
 	require.NoError(t, <-errc, "the replacement the lower ID dialled is the peer")
 }
 
@@ -369,9 +361,7 @@ func TestServerRefusesAThirdConnectionWhileTheReplacementWaits(t *testing.T) {
 func TestServerReplacesAPeerWhoseAddIsUnpublished(t *testing.T) {
 	remote, local := keysOrdered()
 	srv, conns := dupTestServer(t, local, nil)
-	events := make(chan *PeerEvent) // unbuffered and unread: the Add stays unpublished
-	sub := srv.SubscribeEvents(events)
-	defer sub.Unsubscribe()
+	_, drain := subscribe(t, srv) // unread until drain: the Add stays unpublished
 
 	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
 	errc := make(chan error, 1)
@@ -390,9 +380,40 @@ func TestServerReplacesAPeerWhoseAddIsUnpublished(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server loop is blocked while it disconnects the peer to replace")
 	}
-	go func() {
-		for range events {
-		}
-	}()
+	drain()
 	require.NoError(t, <-errc)
+}
+
+// Local lower ID: this node's dial replaces the inbound peer, and the inbound
+// slot is given back.
+func TestServerOutboundReplacesInboundAndFreesTheSlot(t *testing.T) {
+	local, remote := keysOrdered()
+	srv, conns := dupTestServer(t, local, func(c *Config) { c.MaxPeers, c.NoDial, c.DialRatio = 2, false, 2 }) // one inbound slot
+	require.NoError(t, conns.connect(t, inboundConn, remote, []Cap{discard.cap()}))
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	ps := srv.Peers()
+	require.Len(t, ps, 1)
+	require.False(t, ps[0].Inbound())
+	require.True(t, conns.get()[0].isClosed())
+	require.NoError(t, conns.connect(t, inboundConn, newkey(), []Cap{discard.cap()}), "the inbound slot is free again")
+}
+
+// Trust removed after the encryption handshake must count before the peer to
+// replace is disconnected, or the duplicate is refused only after that and the
+// pair has no connection.
+func TestServerRechecksTrustBeforeDisconnectingThePeerToReplace(t *testing.T) {
+	remote, local := keysOrdered()
+	remoteNode := enode.NewV4(&remote.PublicKey, net.IP{127, 0, 0, 1}, 30303, 30303)
+	srv, conns := dupTestServer(t, local, func(c *Config) {
+		c.MaxPeers, c.NoDial, c.DialRatio = 2, false, 2 // one inbound slot
+		c.TrustedNodes = []*enode.Node{remoteNode}
+	})
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	require.NoError(t, conns.connect(t, inboundConn, newkey(), []Cap{discard.cap()}))
+
+	conns.mu.Lock()
+	conns.beforeProto = func() { srv.RemoveTrustedPeer(remoteNode) }
+	conns.mu.Unlock()
+	require.ErrorIs(t, conns.connect(t, inboundConn, remote, []Cap{discard.cap()}), DiscTooManyPeers)
+	require.False(t, conns.get()[0].isClosed(), "the outbound peer stays")
 }
