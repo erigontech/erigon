@@ -254,7 +254,7 @@ test-short: test-filtered
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
-## test-fixtures:                      download & verify all pinned test fixture tarballs
+## test-fixtures:                      download & verify the default test fixture tarballs
 .PHONY: test-fixtures
 test-fixtures: test-fixtures-cl
 	tools/test-fixtures.sh
