@@ -473,3 +473,7 @@ func (b *BeaconState) GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Wi
 func (b *BeaconState) GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ] {
 	return b.ptcWindow
 }
+
+func (b *BeaconState) GetAggregationCommitteeWindow() *solid.VectorSSZ[*solid.AggregationCommittees] {
+	return b.aggregationCommitteeWindow
+}

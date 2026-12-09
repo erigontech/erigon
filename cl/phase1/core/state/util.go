@@ -41,8 +41,12 @@ func GetIndexedAttestation(attestation *solid.Attestation, attestingIndicies []u
 
 func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawalCredentials common.Hash, amount uint64) solid.Validator {
 	conf := s.BeaconConfig()
+	version := s.Version()
 
 	validator := solid.NewValidator()
+	if version >= clparams.PQVersion {
+		validator = solid.NewValidatorPQ()
+	}
 	validator.SetPublicKey(pubkey)
 	validator.SetWithdrawalCredentials(withdrawalCredentials)
 	validator.SetActivationEligibilityEpoch(conf.FarFutureEpoch)
@@ -51,7 +55,7 @@ func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawal
 	validator.SetWithdrawableEpoch(conf.FarFutureEpoch)
 
 	// maxEffectiveBalance differs based on the version
-	maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator.View(), conf, s.Version())
+	maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator.View(), conf, version)
 	effectiveBalance := min(amount-amount%conf.EffectiveBalanceIncrement, maxEffectiveBalance)
 	validator.SetEffectiveBalance(effectiveBalance)
 	return validator
@@ -172,15 +176,18 @@ func QueueExcessActiveBalance(s abstract.BeaconState, vindex uint64, validator s
 		if err := s.SetValidatorBalance(int(vindex), s.BeaconConfig().MinActivationBalance); err != nil {
 			return err
 		}
-		// Use bls.G2_POINT_AT_INFINITY as a signature field placeholder
+		// Use bls.G2_POINT_AT_INFINITY (zero bytes from PQ) as a signature field placeholder
 		// and GENESIS_SLOT to distinguish from a pending deposit request
-		s.AppendPendingDeposit(&solid.PendingDeposit{
+		deposit := &solid.PendingDeposit{
 			PubKey:                validator.PublicKey(),
 			WithdrawalCredentials: validator.WithdrawalCredentials(),
 			Amount:                excessBalance,
-			Signature:             bls.InfiniteSignature,
 			Slot:                  s.BeaconConfig().GenesisSlot,
-		})
+		}
+		if s.Version() < clparams.PQVersion {
+			deposit.Signature = bls.InfiniteSignature
+		}
+		s.AppendPendingDeposit(deposit)
 	}
 	return nil
 }

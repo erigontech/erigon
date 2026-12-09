@@ -30,15 +30,16 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // PQReplay applies PQ blocks (N.ssz) and payload envelopes (N.envelope.ssz) from a directory to a
-// start state without signature and proof checks, and stops at the first slot that fails.
+// start state without signature and proof checks, and stops at the first slot that fails. To, if not 0, is
+// the last slot to replay.
 type PQReplay struct {
 	Config string
 	State  string
 	Blocks string
+	To     uint64
 }
 
 func (r *PQReplay) Run(ctx context.Context) error {
@@ -64,6 +65,9 @@ func (r *PQReplay) Run(ctx context.Context) error {
 		if slot <= startSlot {
 			continue
 		}
+		if r.To != 0 && slot > r.To {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -72,10 +76,10 @@ func (r *PQReplay) Run(ctx context.Context) error {
 		}
 		replayed++
 		if slot%cfg.SlotsPerEpoch == 0 {
-			log.Info("[pq-replay] progress", "slot", slot, "blocks", replayed)
+			fmt.Printf("progress: slot %d, %d blocks\n", slot, replayed)
 		}
 	}
-	log.Info("[pq-replay] all blocks match", "from", startSlot, "to", s.Slot(), "blocks", replayed)
+	fmt.Printf("all blocks match: %d blocks after slot %d, last slot %d\n", replayed, startSlot, s.Slot())
 	return nil
 }
 

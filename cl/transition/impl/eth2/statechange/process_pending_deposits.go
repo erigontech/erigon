@@ -7,6 +7,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 )
 
 func ProcessPendingDeposits(s abstract.BeaconState) error {
@@ -42,14 +43,14 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 		isValidatorExited := false
 		isValidatorWithdrawn := false
-		if vindex, exist := s.ValidatorIndexByPubkey(d.PubKey); exist {
+		if vindex, exist := s.ValidatorIndexByPubkey(depositPubkey(s, d)); exist {
 			validator := s.ValidatorSet().Get(int(vindex))
 			isValidatorExited = validator.ExitEpoch() < s.BeaconConfig().FarFutureEpoch
 			isValidatorWithdrawn = validator.WithdrawableEpoch() < nextEpoch
 		}
 
 		switch {
-		case isValidatorWithdrawn:
+		case isValidatorWithdrawn || (s.Version() >= clparams.PQVersion && state.IsLegacyPubkey(d.PubKey)):
 			// Deposited balance will never become active. Increase balance but do not consume churn
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
@@ -93,7 +94,18 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 	return nil
 }
 
+// depositPubkey returns the key that a deposit is for, in the form of the validator pubkey index.
+func depositPubkey(s abstract.BeaconState, d *solid.PendingDeposit) common.Bytes48 {
+	if s.Version() >= clparams.PQVersion {
+		return state.PadXMSSPubkey(state.ComputeDepositPubkey(d.PubKey))
+	}
+	return d.PubKey
+}
+
 func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error {
+	if s.Version() >= clparams.PQVersion {
+		return applyPendingDepositPQ(s, d)
+	}
 	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey)
 	if !exist {
 		if valid, _ := IsValidDepositSignature(&cltypes.DepositData{
@@ -102,10 +114,30 @@ func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error 
 			Amount:                d.Amount,
 			Signature:             d.Signature,
 		}, s.BeaconConfig()); valid {
-			return AddValidatorToRegistry(s, d.PubKey, d.WithdrawalCredentials, d.Amount)
+			return AddValidatorToRegistry(s, d.PubKey, common.Hash{}, d.WithdrawalCredentials, d.Amount)
 		}
 		return nil
 	}
 	// increase balance
 	return state.IncreaseBalance(s, vindex, d.Amount)
+}
+
+// applyPendingDepositPQ adds a new validator without a signature check. A legacy-key validator can never sign, so
+// it is exited at once without consuming exit churn.
+func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit) error {
+	pubkey := depositPubkey(s, d)
+	if vindex, exist := s.ValidatorIndexByPubkey(pubkey); exist {
+		return state.IncreaseBalance(s, vindex, d.Amount)
+	}
+	if err := AddValidatorToRegistry(s, pubkey, state.ComputeDepositVrfRoot(d), d.WithdrawalCredentials, d.Amount); err != nil {
+		return err
+	}
+	if !state.IsLegacyPubkey(d.PubKey) {
+		return nil
+	}
+	index, epoch := s.ValidatorLength()-1, state.Epoch(s)
+	if err := s.SetExitEpochForValidatorAtIndex(index, epoch); err != nil {
+		return err
+	}
+	return s.SetWithdrawableEpochForValidatorAtIndex(index, epoch+s.BeaconConfig().MinValidatorWithdrawabilityDelay)
 }

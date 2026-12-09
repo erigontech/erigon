@@ -82,3 +82,16 @@ func TestPQReplaySkipsBlocksAtOrBeforeStateSlot(t *testing.T) {
 	r := &PQReplay{Config: pqDevnetConfig, State: writePQState(t, dir, 1), Blocks: blocks}
 	require.NoError(t, r.Run(context.Background()))
 }
+
+func TestPQReplayStopsAfterToSlot(t *testing.T) {
+	dir := t.TempDir()
+	blocks := filepath.Join(dir, "blocks")
+	require.NoError(t, os.Mkdir(blocks, 0o755))
+	copyPQFixture(t, "block_52.ssz", filepath.Join(blocks, "52.ssz"))
+
+	// Block 52 fails on an empty state, so only a run that stops before it succeeds.
+	r := &PQReplay{Config: pqDevnetConfig, State: writePQState(t, dir, 1), Blocks: blocks}
+	require.ErrorContains(t, r.Run(context.Background()), "slot 52:")
+	r.To = 51
+	require.NoError(t, r.Run(context.Background()))
+}

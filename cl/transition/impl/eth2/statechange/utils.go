@@ -44,11 +44,13 @@ func IsValidDepositSignature(
 func AddValidatorToRegistry(
 	s abstract.BeaconState,
 	pubkey [48]byte,
+	vrfRoot common.Hash,
 	withdrawalCredentials common.Hash,
 	amount uint64,
 ) error {
-	// Append validator
-	if err := s.AddValidator(state.GetValidatorFromDeposit(s, pubkey, withdrawalCredentials, amount), amount); err != nil {
+	validator := state.GetValidatorFromDeposit(s, pubkey, withdrawalCredentials, amount)
+	validator.SetVrfRoot(vrfRoot)
+	if err := s.AddValidator(validator, amount); err != nil {
 		return err
 	}
 	if s.Version() >= clparams.AltairVersion {

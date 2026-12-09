@@ -24,7 +24,10 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-const legacyXMSSPubkeyDomain = 0x00
+const (
+	legacyXMSSPubkeyDomain = 0x00
+	legacyVRFRootDomain    = 0x01
+)
 
 // IsLegacyPubkey reports whether a request pubkey is a BLS key rather than 16 zero bytes followed by an XMSS key.
 func IsLegacyPubkey(pubkey common.Bytes48) bool {
@@ -38,6 +41,15 @@ func ComputeDepositPubkey(pubkey common.Bytes48) common.Hash {
 		return sha256.Sum256(append(pubkey[:], legacyXMSSPubkeyDomain))
 	}
 	return common.Hash(pubkey[16:])
+}
+
+// ComputeDepositVrfRoot returns the VRF root of the validator that a deposit creates. PQ deposits carry the
+// root in the first 32 bytes of the signature field. Legacy keys use SHA-256, as in ComputeDepositPubkey.
+func ComputeDepositVrfRoot(deposit *solid.PendingDeposit) common.Hash {
+	if IsLegacyPubkey(deposit.PubKey) {
+		return sha256.Sum256(append(deposit.PubKey[:], legacyVRFRootDomain))
+	}
+	return common.Hash(deposit.Signature[:32])
 }
 
 // PadXMSSPubkey returns the 48-byte form of an XMSS key that validator and builder records use.
@@ -101,6 +113,22 @@ func RemoveValidatorPreregistration(s abstract.BeaconState, pubkey common.Hash) 
 
 func RemoveBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) {
 	s.SetBuilderPreregistrations(withoutPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey }))
+}
+
+// RemoveExpiredPreregistrations is garbage collection only: expiry is enforced through IsActivePreregistration.
+func RemoveExpiredPreregistrations(s abstract.BeaconState) {
+	validators := s.GetValidatorPreregistrations()
+	if active := withoutPreregistration(validators, func(p *solid.ValidatorPreregistration) bool {
+		return !IsActivePreregistration(s, p.ExpirySlot)
+	}); active.Len() != validators.Len() {
+		s.SetValidatorPreregistrations(active)
+	}
+	builders := s.GetBuilderPreregistrations()
+	if active := withoutPreregistration(builders, func(p *solid.BuilderPreregistration) bool {
+		return !IsActivePreregistration(s, p.ExpirySlot)
+	}); active.Len() != builders.Len() {
+		s.SetBuilderPreregistrations(active)
+	}
 }
 
 func preregistrationIndex[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) (int, bool) {

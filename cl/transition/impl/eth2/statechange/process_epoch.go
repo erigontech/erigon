@@ -114,6 +114,8 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		if err := ProcessParticipationFlagUpdates(s); err != nil {
 			return err
 		}
+	}
+	if s.Version() >= clparams.AltairVersion && s.Version() < clparams.PQVersion {
 		if err := ProcessSyncCommitteeUpdate(s); err != nil {
 			return err
 		}
@@ -129,6 +131,13 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		if err := ProcessPtcWindow(s); err != nil {
 			return err
 		}
+	}
+
+	if s.Version() >= clparams.PQVersion {
+		if err := ProcessAggregationCommitteeWindow(s); err != nil {
+			return err
+		}
+		state.RemoveExpiredPreregistrations(s)
 	}
 
 	return nil

@@ -78,14 +78,16 @@ func (r *PQReplay) command() *cli.Command {
 	config := &cli.StringFlag{Name: "config", Usage: "path to the network config.yaml", Required: true}
 	startState := &cli.StringFlag{Name: "state", Usage: "path to the SSZ start state", Required: true}
 	blocks := &cli.StringFlag{Name: "blocks", Usage: "directory with N.ssz blocks and N.envelope.ssz payload envelopes", Required: true}
+	to := &cli.Uint64Flag{Name: "to", Usage: "last slot to replay (0: all blocks)"}
 	return &cli.Command{
 		Name:  "pq-replay",
 		Usage: "replay PQ blocks on a start state without signature checks and report the first slot that fails",
-		Flags: []cli.Flag{config, startState, blocks},
+		Flags: []cli.Flag{config, startState, blocks, to},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			r.Config = cmd.String(config.Name)
 			r.State = cmd.String(startState.Name)
 			r.Blocks = cmd.String(blocks.Name)
+			r.To = cmd.Uint64(to.Name)
 			return r.Run(ctx)
 		},
 	}

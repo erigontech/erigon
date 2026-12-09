@@ -709,6 +709,47 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	return ptcIndices, nil
 }
 
+// ComputeAggregationCommittees returns the aggregators of each beacon committee at slot, in committee order.
+func (b *CachingBeaconState) ComputeAggregationCommittees(slot uint64) (*solid.AggregationCommittees, error) {
+	cfg := b.BeaconConfig()
+	epoch := GetEpochAtSlot(cfg, slot)
+	mixPosition := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector
+	epochSeed := shuffling.GetSeed(b.GetRandaoMix(int(mixPosition)), epoch, cfg.DomainSelectionProof)
+	committees := make([][]uint64, b.CommitteeCount(epoch))
+	for index := range committees {
+		var err error
+		if committees[index], err = b.computeAggregationCommittee(epochSeed, slot, uint64(index)); err != nil {
+			return nil, err
+		}
+	}
+	return &solid.AggregationCommittees{Committees: committees}, nil
+}
+
+// computeAggregationCommittee samples AggregatorsPerCommittee distinct members of a beacon committee by
+// effective balance.
+func (b *CachingBeaconState) computeAggregationCommittee(epochSeed common.Hash, slot, index uint64) ([]uint64, error) {
+	seedInput := binary.LittleEndian.AppendUint64(epochSeed[:], slot)
+	seedInput = binary.LittleEndian.AppendUint64(seedInput, index)
+	seed := crypto.Sha256(seedInput)
+
+	committee, err := b.GetBeaconCommitee(slot, index)
+	if err != nil {
+		return nil, err
+	}
+	candidates := slices.Clone(committee)
+	aggregators := make([]uint64, 0, clparams.AggregatorsPerCommittee)
+	for len(aggregators) < clparams.AggregatorsPerCommittee && len(candidates) > 0 {
+		roundSeed := crypto.Sha256(binary.LittleEndian.AppendUint64(seed[:], uint64(len(aggregators))))
+		selected, err := shuffling.ComputeBalanceWeightedSelection(b.BeaconState, candidates, roundSeed, 1, false)
+		if err != nil {
+			return nil, err
+		}
+		aggregators = append(aggregators, selected[0])
+		candidates = slices.DeleteFunc(candidates, func(c uint32) bool { return uint64(c) == selected[0] })
+	}
+	return aggregators, nil
+}
+
 // InitializePtcWindow populates the ptc_window for a fork upgrade to Gloas.
 // The first SLOTS_PER_EPOCH entries (previous epoch) are zero vectors.
 // The remaining (1 + MIN_SEED_LOOKAHEAD) epochs are filled via ComputePTC.

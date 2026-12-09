@@ -194,12 +194,12 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 		}
 		// Append validator
 		if s.Version() >= clparams.ElectraVersion {
-			if err := statechange.AddValidatorToRegistry(s, publicKey, deposit.Data.WithdrawalCredentials, 0); err != nil {
+			if err := statechange.AddValidatorToRegistry(s, publicKey, common.Hash{}, deposit.Data.WithdrawalCredentials, 0); err != nil {
 				return err
 			}
 		} else {
 			// Append validator and done
-			return statechange.AddValidatorToRegistry(s, publicKey, deposit.Data.WithdrawalCredentials, amount)
+			return statechange.AddValidatorToRegistry(s, publicKey, common.Hash{}, deposit.Data.WithdrawalCredentials, amount)
 		}
 	}
 	if s.Version() >= clparams.ElectraVersion {

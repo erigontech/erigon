@@ -820,6 +820,45 @@ func (c *MockBeaconStateCommitteeCountCall) DoAndReturn(f func(uint64) uint64) *
 	return c
 }
 
+// ComputeAggregationCommittees mocks base method.
+func (m *MockBeaconState) ComputeAggregationCommittees(slot uint64) (*solid.AggregationCommittees, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ComputeAggregationCommittees", slot)
+	ret0, _ := ret[0].(*solid.AggregationCommittees)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ComputeAggregationCommittees indicates an expected call of ComputeAggregationCommittees.
+func (mr *MockBeaconStateMockRecorder) ComputeAggregationCommittees(slot any) *MockBeaconStateComputeAggregationCommitteesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ComputeAggregationCommittees", reflect.TypeOf((*MockBeaconState)(nil).ComputeAggregationCommittees), slot)
+	return &MockBeaconStateComputeAggregationCommitteesCall{Call: call}
+}
+
+// MockBeaconStateComputeAggregationCommitteesCall wrap *gomock.Call
+type MockBeaconStateComputeAggregationCommitteesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateComputeAggregationCommitteesCall) Return(arg0 *solid.AggregationCommittees, arg1 error) *MockBeaconStateComputeAggregationCommitteesCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateComputeAggregationCommitteesCall) Do(f func(uint64) (*solid.AggregationCommittees, error)) *MockBeaconStateComputeAggregationCommitteesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateComputeAggregationCommitteesCall) DoAndReturn(f func(uint64) (*solid.AggregationCommittees, error)) *MockBeaconStateComputeAggregationCommitteesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ComputeCommittee mocks base method.
 func (m *MockBeaconState) ComputeCommittee(indicies []uint32, slot, index, count uint64) ([]uint32, error) {
 	m.ctrl.T.Helper()
@@ -1762,6 +1801,44 @@ func (c *MockBeaconStateGetActiveValidatorsIndicesCall) Do(f func(uint64) []uint
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateGetActiveValidatorsIndicesCall) DoAndReturn(f func(uint64) []uint32) *MockBeaconStateGetActiveValidatorsIndicesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// GetAggregationCommitteeWindow mocks base method.
+func (m *MockBeaconState) GetAggregationCommitteeWindow() *solid.VectorSSZ[*solid.AggregationCommittees] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAggregationCommitteeWindow")
+	ret0, _ := ret[0].(*solid.VectorSSZ[*solid.AggregationCommittees])
+	return ret0
+}
+
+// GetAggregationCommitteeWindow indicates an expected call of GetAggregationCommitteeWindow.
+func (mr *MockBeaconStateMockRecorder) GetAggregationCommitteeWindow() *MockBeaconStateGetAggregationCommitteeWindowCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAggregationCommitteeWindow", reflect.TypeOf((*MockBeaconState)(nil).GetAggregationCommitteeWindow))
+	return &MockBeaconStateGetAggregationCommitteeWindowCall{Call: call}
+}
+
+// MockBeaconStateGetAggregationCommitteeWindowCall wrap *gomock.Call
+type MockBeaconStateGetAggregationCommitteeWindowCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateGetAggregationCommitteeWindowCall) Return(arg0 *solid.VectorSSZ[*solid.AggregationCommittees]) *MockBeaconStateGetAggregationCommitteeWindowCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateGetAggregationCommitteeWindowCall) Do(f func() *solid.VectorSSZ[*solid.AggregationCommittees]) *MockBeaconStateGetAggregationCommitteeWindowCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateGetAggregationCommitteeWindowCall) DoAndReturn(f func() *solid.VectorSSZ[*solid.AggregationCommittees]) *MockBeaconStateGetAggregationCommitteeWindowCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -3926,6 +4003,42 @@ func (c *MockBeaconStateSetActivationEpochForValidatorAtIndexCall) Do(f func(int
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetActivationEpochForValidatorAtIndexCall) DoAndReturn(f func(int, uint64) error) *MockBeaconStateSetActivationEpochForValidatorAtIndexCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetAggregationCommitteeWindow mocks base method.
+func (m *MockBeaconState) SetAggregationCommitteeWindow(window *solid.VectorSSZ[*solid.AggregationCommittees]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetAggregationCommitteeWindow", window)
+}
+
+// SetAggregationCommitteeWindow indicates an expected call of SetAggregationCommitteeWindow.
+func (mr *MockBeaconStateMockRecorder) SetAggregationCommitteeWindow(window any) *MockBeaconStateSetAggregationCommitteeWindowCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAggregationCommitteeWindow", reflect.TypeOf((*MockBeaconState)(nil).SetAggregationCommitteeWindow), window)
+	return &MockBeaconStateSetAggregationCommitteeWindowCall{Call: call}
+}
+
+// MockBeaconStateSetAggregationCommitteeWindowCall wrap *gomock.Call
+type MockBeaconStateSetAggregationCommitteeWindowCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetAggregationCommitteeWindowCall) Return() *MockBeaconStateSetAggregationCommitteeWindowCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetAggregationCommitteeWindowCall) Do(f func(*solid.VectorSSZ[*solid.AggregationCommittees])) *MockBeaconStateSetAggregationCommitteeWindowCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetAggregationCommitteeWindowCall) DoAndReturn(f func(*solid.VectorSSZ[*solid.AggregationCommittees])) *MockBeaconStateSetAggregationCommitteeWindowCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
