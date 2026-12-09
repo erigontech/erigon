@@ -15,6 +15,8 @@ on:
       - 'docker_pectra'
     paths-ignore:
       - '.github/**'
+  schedule:
+    - cron: '0 22 * * *'
   workflow_dispatch:
     inputs:
       checkout_ref:
@@ -58,6 +60,7 @@ jobs:
         ##   commit id image: erigontech/erigon:${tag_name}-${short_commit_id}
         env:
           BRANCH_REF: ${{ inputs.checkout_ref == '' && github.ref_name || inputs.checkout_ref }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           branch_name="$BRANCH_REF"
           case "$branch_name" in
@@ -81,6 +84,11 @@ jobs:
               export binaries="erigon"
               ;;
           esac
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            export tag_name='nightly'
+            export keep_images=30
+            export latest_suffix=''
+          fi
           echo "tag_name=${tag_name}" >> $GITHUB_OUTPUT
           echo "keep_images=${keep_images}" >> $GITHUB_OUTPUT
           echo "latest_suffix=${latest_suffix}" >> $GITHUB_OUTPUT
@@ -253,7 +261,7 @@ jobs:
       - name: Notify Discord on failure
         # Alert only on the automated main-branch builds; manual dispatch runs
         # are watched by whoever triggered them. No-op when the webhook is unset.
-        if: ${{ failure() && github.event_name == 'push' }}
+        if: ${{ failure() && github.event_name != 'workflow_dispatch' }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
