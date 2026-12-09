@@ -185,39 +185,47 @@ func TestFirstReceiptSnapshotKeepsHistoryAfterUnwind(t *testing.T) {
 	requireReceipt()
 }
 
-func TestLateFirstReceiptSnapshotProtectsWriters(t *testing.T) {
+func TestLateFirstSnapshotProtectsWriters(t *testing.T) {
 	const size = uint64(10)
-	const domain = kv.ReceiptDomain
-	ctx := t.Context()
-	db, agg := testDbAndAggregatorv3(t, size)
-	defer agg.Unalign(domain)()
-	agg.d[domain].Enabled = false
-	require.NoError(t, agg.BuildFiles2(ctx, db, 0, 2, collateAll, false))
-	agg.WaitForFiles()
-	agg.EnableDomain(domain)
-	before := agg.BeginFilesRo()
-	defer before.Close()
-	entry := snapshotTestEntry{1, 24}
-	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], entry, snapshotTestEntry{1, 29}))
-	requireBuildStep(t, db, agg, 2)
-	for _, txNum := range []uint64{1, 20, 29} {
-		require.ErrorContains(t, writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, txNum}), "snapshot already covers")
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.CommitmentDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, size)
+			if domain == kv.CommitmentDomain {
+				agg.DisableInterDomainDependencies()
+			}
+			defer agg.Unalign(domain)()
+			agg.d[domain].Enabled = false
+			require.NoError(t, agg.BuildFiles2(ctx, db, 0, 2, collateAll, false))
+			agg.WaitForFiles()
+			agg.EnableDomain(domain)
+			before := agg.BeginFilesRo()
+			defer before.Close()
+			entry := snapshotTestEntry{1, 24}
+			require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], entry, snapshotTestEntry{1, 29}))
+			requireBuildStep(t, db, agg, 2)
+			for _, txNum := range []uint64{1, 20, 29} {
+				require.ErrorContains(t, writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, txNum}), "snapshot already covers")
+			}
+			next := snapshotTestEntry{2, 30}
+			err := writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, 29}, next)
+			require.ErrorContains(t, err, "cannot write "+domain.String()+" step 2", "the earliest write in the batch is frozen")
+			require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], next))
+			if domain == kv.ReceiptDomain {
+				// Downloaded receipt files have no local build reservation.
+				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+					return tx.Delete(kv.TblPruningValsProg, snapshotStartKey(agg.d[domain].ValuesTable))
+				}))
+			}
+			files := agg.BeginFilesRo()
+			defer files.Close()
+			require.EqualValues(t, 30, files.TxNumsInFiles(domain))
+			for _, n := range []uint64{1, 29} {
+				require.ErrorContains(t, writeSnapshotTestValues(ctx, db, files.d[domain], snapshotTestEntry{2, n}), "cannot write")
+			}
+			requireSnapshotTestValues(t, db, agg, domain, entry, next)
+		})
 	}
-	next := snapshotTestEntry{2, 30}
-	err := writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, 29}, next)
-	require.ErrorContains(t, err, "cannot write receipt step 2", "the earliest write in the batch is frozen")
-	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], next))
-	// Downloaded receipt files have no local build reservation.
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		return tx.Delete(kv.TblPruningValsProg, receiptSnapshotReservationKey(agg.d[domain].ValuesTable))
-	}))
-	files := agg.BeginFilesRo()
-	defer files.Close()
-	require.EqualValues(t, 30, files.TxNumsInFiles(domain))
-	for _, n := range []uint64{1, 29} {
-		require.ErrorContains(t, writeSnapshotTestValues(ctx, db, files.d[domain], snapshotTestEntry{2, n}), "cannot write")
-	}
-	requireSnapshotTestValues(t, db, agg, domain, entry, next)
 }
 
 type backfillBeforeSnapshotReservation struct {
@@ -232,27 +240,37 @@ func (db backfillBeforeSnapshotReservation) Update(ctx context.Context, f func(k
 	return db.RwDB.Update(ctx, f)
 }
 
-func TestFirstReceiptSnapshotIncludesEarlierCommittedBatch(t *testing.T) {
-	const stepSize = uint64(10)
-	ctx := t.Context()
-	db, agg := testDbAndAggregatorv3(t, stepSize)
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	d := at.d[kv.ReceiptDomain]
-	require.NoError(t, writeSnapshotTestValues(ctx, db, d, snapshotTestEntry{1, 24}))
+func TestFirstSnapshotIncludesEarlierCommittedBatch(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.CommitmentDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			const stepSize = uint64(10)
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			if domain == kv.CommitmentDomain {
+				defer agg.Unalign(domain)()
+			}
+			at := agg.BeginFilesRo()
+			defer at.Close()
+			d := at.d[domain]
+			require.NoError(t, writeSnapshotTestValues(ctx, db, d, snapshotTestEntry{1, 24}))
 
-	// Step 2 is eligible in the initial read. Commit an earlier batch immediately
-	// before the builder gets the MDBX writer lock to reserve it.
-	earlier := snapshotTestEntry{2, 11}
-	racingDB := backfillBeforeSnapshotReservation{
-		RwDB:     db,
-		backfill: func() error { return writeSnapshotTestValues(ctx, db, d, earlier) },
+			// Step 2 is eligible in the initial read. Commit an earlier batch immediately
+			// before the builder gets the MDBX writer lock to reserve it.
+			earlier := snapshotTestEntry{2, 11}
+			racingDB := backfillBeforeSnapshotReservation{
+				RwDB:     db,
+				backfill: func() error { return writeSnapshotTestValues(ctx, db, d, earlier) },
+			}
+			requireBuildStep(t, racingDB, agg, 2)
+			files := agg.BeginFilesRo()
+			require.Zero(t, files.TxNumsInFiles(domain))
+			files.Close()
+			requireSnapshotTestValues(t, db, agg, domain, earlier)
+			ready, err := d.d.prepareSnapshotStep(ctx, db, 0, 1, true)
+			require.NoError(t, err)
+			require.True(t, ready)
+		})
 	}
-	requireBuildStep(t, racingDB, agg, 2)
-	files := agg.BeginFilesRo()
-	require.Zero(t, files.TxNumsInFiles(kv.ReceiptDomain))
-	files.Close()
-	requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, earlier)
 }
 
 func TestFirstReceiptSnapshotRejectsBackfillBeforePublication(t *testing.T) {
@@ -412,7 +430,7 @@ func TestLateReceiptReservationSurvivesRestartUntilReset(t *testing.T) {
 	at := agg.BeginFilesRo()
 	d := at.d[kv.ReceiptDomain]
 	require.NoError(t, writeSnapshotTestValues(ctx, db, d, snapshotTestEntry{1, 24}))
-	ready, err := d.d.prepareReceiptStep(ctx, db, 0, 2)
+	ready, err := d.d.prepareSnapshotStep(ctx, db, 0, 2, true)
 	require.NoError(t, err)
 	require.True(t, ready)
 	at.Close()
@@ -431,4 +449,27 @@ func TestLateReceiptReservationSurvivesRestartUntilReset(t *testing.T) {
 		require.NoError(t, ResetSnapshotProgress(tx, files.d[kv.ReceiptDomain].d.ValuesTable))
 		return files.Unwind(ctx, tx, 25, diffs)
 	}))
+}
+
+func TestFirstStorageSnapshotTracksEarlierCommittedBatch(t *testing.T) {
+	const stepSize = uint64(10)
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	d := at.d[kv.StorageDomain]
+	for _, entry := range []snapshotTestEntry{{1, 24}, {2, 11}} {
+		require.NoError(t, writeSnapshotTestValues(ctx, db, d, entry))
+		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+			start, found, err := readSnapshotStart(tx, d.d.ValuesTable)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, entry.txNum-entry.txNum%stepSize, start.firstTxNum)
+			require.Zero(t, start.frozenEnd)
+			return nil
+		}))
+	}
+	ready, err := d.d.prepareSnapshotStep(ctx, db, 0, 1, false)
+	require.NoError(t, err)
+	require.False(t, ready, "aligned storage must still start at step zero")
 }

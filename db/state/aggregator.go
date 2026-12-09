@@ -1071,14 +1071,12 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RwDB, step kv.Step, c
 		if step < next {
 			continue
 		}
-		if isReceiptDomain(d.Name) {
-			ready, err := d.prepareReceiptStep(ctx, db, next, step)
-			if err != nil {
-				return fmt.Errorf("preparing %s snapshot: %w", d.Name, err)
-			}
-			if !ready {
-				continue
-			}
+		ready, err := d.prepareSnapshotStep(ctx, db, next, step, ac.visible.unalignedDomain[id])
+		if err != nil {
+			return fmt.Errorf("preparing %s snapshot: %w", d.Name, err)
+		}
+		if !ready {
+			continue
 		}
 		domains[id] = d
 	}
@@ -1846,14 +1844,15 @@ func (at *AggregatorRoTx) AssertFilesGap() error {
 //
 // See docs/plans/20260525-lockfree-file-reclamation-spec.md for the reclamation design.
 type aggregatorVisible struct {
-	generation   uint64
-	d            [kv.DomainLen]*domainVisible
-	dh           [kv.DomainLen]visibleFiles      // per-domain History visible files
-	dhii         [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
-	iis          [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
-	minimaxTxNum uint64                          // min of domain file EndTxNum across kv.StateDomains
-	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
-	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
+	generation      uint64
+	unalignedDomain [kv.DomainLen]bool
+	d               [kv.DomainLen]*domainVisible
+	dh              [kv.DomainLen]visibleFiles      // per-domain History visible files
+	dhii            [kv.DomainLen]*iiVisible        // per-domain History.InvertedIndex visible
+	iis             [kv.StandaloneIdxLen]*iiVisible // top-level inverted indexes (aligned with a.iis)
+	minimaxTxNum    uint64                          // min of domain file EndTxNum across kv.StateDomains
+	visibleEnd      uint64                          // every list is cut here; below filesEnd means a gap
+	filesEnd        uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
 	refcnt  atomic.Int32       // live readers
 	retired retiredFiles       // mappings detached when the next generation was published
@@ -1936,6 +1935,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	if toTxNum < dirtyEnd {
 		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd)
 	}
+	next.unalignedDomain = a.unalignedDomain
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd
 
@@ -2977,7 +2977,7 @@ func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo 
 	// Check both receipt reservations before changing any domain. A late first
 	// snapshot freezes its range before its file is visible.
 	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
-		reservation, _, err := readReceiptSnapshotReservation(tx, at.d[domain].d.ValuesTable)
+		reservation, _, err := readSnapshotStart(tx, at.d[domain].d.ValuesTable)
 		if err != nil {
 			return err
 		}
