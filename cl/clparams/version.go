@@ -33,7 +33,8 @@ const (
 	EIP8483Version   StateVersion = 9
 	PQVersion        StateVersion = 10
 
-	HighestStateVersion = PQVersion
+	HighestStateVersion            = PQVersion
+	HighestImplementedStateVersion = HezeVersion
 )
 
 func (v StateVersion) IsHezeLineage() bool {

@@ -37,7 +37,7 @@ func TestParseExecutionPayloadEnvelopeVersion(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, clparams.GloasVersion, version)
 	}
-	for _, header := range []string{"fulu", "unknown"} {
+	for _, header := range []string{"fulu", "eip8483", "pq", "unknown"} {
 		_, err := ParseExecutionPayloadEnvelopeVersion(header)
 		require.Error(t, err)
 	}
@@ -47,7 +47,19 @@ func TestValidateExecutionPayloadEnvelopeVersion(t *testing.T) {
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.GloasVersion))
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.HezeVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.FuluVersion))
+	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.EIP8483Version))
+	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.PQVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(255)))
+}
+
+func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T) {
+	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
+		decoded := &SignedExecutionPayloadEnvelope{}
+		require.Error(t, decoded.DecodeSSZStrict(encoded, int(version)))
+	}
 }
 
 func TestValidateExecutionPayloadEnvelopeBuilderIndex(t *testing.T) {

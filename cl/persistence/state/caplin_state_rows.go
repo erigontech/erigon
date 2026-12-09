@@ -28,8 +28,8 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 )
 
-var slotDataPayloadSizes = func() [clparams.HighestStateVersion + 1]uint64 {
-	var sizes [clparams.HighestStateVersion + 1]uint64
+var slotDataPayloadSizes = func() [clparams.HighestImplementedStateVersion + 1]uint64 {
+	var sizes [clparams.HighestImplementedStateVersion + 1]uint64
 	row := SlotData{Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}
 	for version := range sizes {
 		row.Version = clparams.StateVersion(version)
@@ -65,7 +65,7 @@ func ValidateSlotDataWord(word []byte) error {
 		return io.ErrUnexpectedEOF
 	}
 	version := clparams.StateVersion(word[0])
-	if version > clparams.HighestStateVersion {
+	if version > clparams.HighestImplementedStateVersion {
 		return fmt.Errorf("unsupported state version %d", version)
 	}
 	payload := word[9:]
@@ -111,7 +111,7 @@ func ValidateEpochDataWord(word []byte, version clparams.StateVersion, cfg *clpa
 	if len(word) < 8 {
 		return io.ErrUnexpectedEOF
 	}
-	if version > clparams.HighestStateVersion {
+	if version > clparams.HighestImplementedStateVersion {
 		return fmt.Errorf("unsupported state version %d", version)
 	}
 	expected := epochDataBasePayloadSize

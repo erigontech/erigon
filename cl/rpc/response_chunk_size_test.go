@@ -73,6 +73,17 @@ func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {
 
 // A chunk that declares more bytes than the requested item can have must be rejected before it is
 // decompressed: a small compressed chunk can declare up to MAX_PAYLOAD_SIZE.
+func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
+	client, _ := testClient(t, clparams.GloasVersion)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	raw, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
+		_, err = client.decodeExecutionPayloadEnvelopes(t.Context(), "test", "peer", []responseData{{version: version, raw: raw}}, nil)
+		require.ErrorIs(t, err, ErrInvalidResponse)
+	}
+}
+
 func TestColumnSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {
 	client, digest := testClient(t, clparams.FuluVersion)
 	// Only the chunk header: the payload is never read.
@@ -102,6 +113,37 @@ func TestParseResponseDataBoundsEveryChunkByMaxPayloadSize(t *testing.T) {
 	client.sentinel = &blockResponseSentinel{}
 	_, _, err := client.parseResponseData(t.Context(), &sentinelproto.ResponseData{Data: header, Peer: &sentinelproto.Peer{Pid: "peer"}}, -1, math.MaxUint64)
 	require.ErrorIs(t, err, errChunkTooLarge)
+}
+
+func TestBlobSidecarsRequestRejectsUnimplementedForkVersions(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.EIP8483ForkEpoch = math.MaxUint64
+			cfg.PQForkEpoch = math.MaxUint64
+			if version == clparams.EIP8483Version {
+				cfg.EIP8483ForkEpoch = 0
+			} else {
+				cfg.PQForkEpoch = 0
+			}
+			cfg.InitializeForkSchedule()
+			clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+			digest, err := clock.ComputeForkDigest(0)
+			require.NoError(t, err)
+			client := &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock}
+			sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, blobSidecarRawBytes())}
+			client.sentinel = sentinel
+			req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+			req.Append(&cltypes.BlobIdentifier{})
+
+			blobs, pid, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), req)
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.Empty(t, blobs)
+			require.Equal(t, "malicious-peer", pid)
+			require.Equal(t, "malicious-peer", sentinel.bannedPeer)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
+	}
 }
 
 func TestBlobSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {

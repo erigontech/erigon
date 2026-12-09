@@ -2426,7 +2426,9 @@ func startRecoveryWithPublisher(t *testing.T, opts recoveryOptions) *recoveryRun
 	if opts.caplinConfig == nil {
 		opts.caplinConfig = &clparams.CaplinConfig{}
 	}
-	if !opts.lazy {
+	if !opts.lazy && opts.caplinConfig.ColumnKeepSlots == 0 &&
+		!opts.caplinConfig.ArchiveBlobs && !opts.caplinConfig.ImmediateBlobsBackfilling &&
+		!opts.caplinConfig.BlobPruningDisabled {
 		caplinConfig := *opts.caplinConfig
 		caplinConfig.ColumnKeepSlots = 1
 		opts.caplinConfig = &caplinConfig

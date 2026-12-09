@@ -46,6 +46,22 @@ func newMockHttpServer(expectedState *state.CachingBeaconState, sent *bool) *htt
 	return mockServer
 }
 
+func TestCheckpointEnvelopeRejectsUnimplementedForkVersions(t *testing.T) {
+	for _, version := range []string{"eip8483", "pq"} {
+		t.Run(version, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Eth-Consensus-Version", version)
+				_, _ = w.Write(nil)
+			}))
+			defer server.Close()
+
+			syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, net: chainspec.MainnetChainID, timeout: CheckpointHttpTimeout}
+			_, err := syncer.fetchEnvelope(context.Background(), server.URL)
+			require.ErrorContains(t, err, "unsupported execution payload envelope consensus version")
+		})
+	}
+}
+
 func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxBuilderDepositRequestsPerPayload = 1

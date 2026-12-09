@@ -260,7 +260,7 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 
 // DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
-	if version < 0 || version > int(clparams.HighestStateVersion) {
+	if version < 0 || version > int(clparams.HighestImplementedStateVersion) {
 		return fmt.Errorf("unknown state version %d", version)
 	}
 	if err := b.prepareDecode(length, version); err != nil {

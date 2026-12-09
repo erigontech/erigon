@@ -103,7 +103,7 @@ func readMetadataForBlock(r io.Reader, b []byte) (clparams.StateVersion, common.
 		return 0, common.Hash{}, err
 	}
 	v := clparams.StateVersion(b[0])
-	if v > clparams.HighestStateVersion {
+	if v > clparams.HighestImplementedStateVersion {
 		return 0, common.Hash{}, fmt.Errorf("unsupported snapshot block version %d", v)
 	}
 	return v, common.BytesToHash(b[1:]), nil
