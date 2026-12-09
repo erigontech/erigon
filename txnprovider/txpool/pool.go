@@ -2153,9 +2153,8 @@ func (s senderPenalty) retains(mt *metaTxn) bool {
 	return mt != nil && (s.lowest == nil || SortByNonceLess(mt, s.lowest))
 }
 
-// Gossip and local RPC submissions form separate batches. In a remote batch,
-// only a pooled duplicate can pass the slot check for an over-limit sender.
-// The planned entries therefore stay pooled until insertion reaches the penalty.
+// In an all-remote batch, only a pooled duplicate can pass the slot check
+// for an over-limit sender. Such a duplicate leaves the pooled entry in place.
 func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) []*metaTxn {
 	removed := v.bySender[senderID]
 	count := (p.all.count(senderID) - removed.count) / 2
