@@ -4,7 +4,7 @@ go 1.26.0
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
-replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
+replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261209102031-115416446e81
 
 require (
 	github.com/erigontech/evmone_precompiles v0.0.0-20260414072133-b8b2bdc99de2
