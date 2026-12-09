@@ -376,8 +376,10 @@ func TestIsPostMerge(t *testing.T) {
 }
 
 func TestCheckCompatibleParliaForkBlocks(t *testing.T) {
-	forks := []string{"RamanujanBlock", "NielsBlock", "MirrorSyncBlock", "BrunoBlock", "EulerBlock", "GibbsBlock", "NanoBlock",
-		"MoranBlock", "PlanckBlock", "LubanBlock", "PlatoBlock", "HertzBlock", "HertzfixBlock"}
+	forks := []string{
+		"RamanujanBlock", "NielsBlock", "MirrorSyncBlock", "BrunoBlock", "EulerBlock", "GibbsBlock", "NanoBlock",
+		"MoranBlock", "PlanckBlock", "LubanBlock", "PlatoBlock", "HertzBlock", "HertzfixBlock",
+	}
 	withFork := func(name string, block uint64) *Config {
 		cfg := &Config{}
 		reflect.ValueOf(cfg).Elem().FieldByName(name).Set(reflect.ValueOf(&block))
