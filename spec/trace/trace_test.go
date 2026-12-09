@@ -120,3 +120,73 @@ func repoRoot(t *testing.T) string {
 		dir = parent
 	}
 }
+
+func TestCitationsAndPathsAreParsed(t *testing.T) {
+	doc := "| `Quorum.learn` | `AVAILABILITY.md` § Nodes are partial | `db/snapshotsync/canonical_view.go` | **full** |\n"
+	require.Equal(t, []Citation{{Doc: "AVAILABILITY.md", Section: "Nodes are partial"}}, Citations(doc))
+	require.Equal(t, []string{"AVAILABILITY.md", "db/snapshotsync/canonical_view.go"}, ReferencedPaths(doc))
+	require.Equal(t, []string{"The tiers", "Sub"}, Headings("## The tiers\ntext\n### Sub\n"))
+}
+
+func TestUnresolvedCitationsReportsARenamedSection(t *testing.T) {
+	headings := map[string][]string{"AVAILABILITY.md": {"Nodes are partial, so the catalogue cannot be a union of offers"}}
+	require.Empty(t, UnresolvedCitations([]Citation{{Doc: "AVAILABILITY.md", Section: "Nodes are partial"}}, headings))
+
+	bad := UnresolvedCitations([]Citation{
+		{Doc: "AVAILABILITY.md", Section: "Renamed away"},
+		{Doc: "GONE.md", Section: "Whatever"},
+	}, headings)
+	require.Len(t, bad, 2)
+	require.Contains(t, strings.Join(bad, "\n"), `AVAILABILITY.md has no section containing "Renamed away"`)
+	require.Contains(t, strings.Join(bad, "\n"), `no document "GONE.md"`)
+}
+
+// A rule's chain starts in prose, so the table's references to the design docs
+// and to the code have to resolve. A renamed file or section would otherwise
+// leave a citation that reads exactly like a live one.
+func TestTheTraceabilityTablesReferencesResolve(t *testing.T) {
+	root := repoRoot(t)
+	specDir := filepath.Join(root, "spec", "lean")
+
+	body, err := os.ReadFile(filepath.Join(specDir, "TRACEABILITY.md"))
+	require.NoError(t, err)
+	table := string(body)
+
+	headings := map[string][]string{}
+	entries, err := os.ReadDir(specDir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		docBody, readErr := os.ReadFile(filepath.Join(specDir, e.Name()))
+		require.NoError(t, readErr)
+		headings[e.Name()] = Headings(string(docBody))
+	}
+
+	cites := Citations(table)
+	require.NotEmpty(t, cites, "the table cites no design section: the parse is broken, not the table empty")
+	require.Empty(t, UnresolvedCitations(cites, headings))
+
+	var missing []string
+	for _, ref := range ReferencedPaths(table) {
+		// A reference is written the way prose wants to read: repo-relative for
+		// code, bare for a document or a Lean module beside this one.
+		found := false
+		for _, candidate := range []string{
+			filepath.Join(root, ref),
+			filepath.Join(specDir, ref),
+			filepath.Join(specDir, "Archival", ref),
+		} {
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, ref)
+		}
+	}
+	require.Empty(t, missing, "the table names paths that do not exist")
+	t.Logf("%d citations and %d paths all resolve", len(cites), len(ReferencedPaths(table)))
+}

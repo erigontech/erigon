@@ -35,14 +35,24 @@ So the lint this is heading for is two checks, not one: *is the rule
 implemented*, and *is the implementation reachable from a production entry
 point*. A rule whose Production entry column is empty is not covered.
 
-## Status values
+## Levels come from MAPPING.md, not from here
 
-| Status | Meaning |
-|---|---|
-| `live` | proven in Lean, implemented, reachable in production, tested |
-| `unreachable` | implemented and tested, but no production entry — not delivered |
-| `unspecified` | implemented and tested, but no Lean rule to check it against |
-| `unimplemented` | proven in Lean, nothing implements it yet |
+`MAPPING.md` already answers "where does this concept live, and how far does the
+implementation go", with levels defined on 2026-12-08: **full**, **partial**,
+**unwired** ("implemented, but no production caller"), **implicit**, **absent**,
+**upstream**. This file uses those words and does not invent its own.
+
+That matters more than it sounds. The first draft of this file defined a
+separate set — `live`, `unreachable`, `unspecified` — and a "production entry"
+column, not noticing that `unwired` already *is* that column, with the same
+definition, applied since the day before. Two vocabularies for one question is
+the defect this file complains about elsewhere, committed here first. The
+production-entry column stays because naming the entry point is more useful
+than a level alone, but the level is the shared word.
+
+The two files divide as: **MAPPING.md** maps spec *concepts* to code, and
+**this file** maps proven *rules* — named Lean declarations — to code, and
+carries the check that the names still resolve.
 
 ## The check that runs
 
@@ -88,14 +98,22 @@ worth more than mapping further `Quorum` rows.
 
 ## Archival.Quorum
 
-| Rule | Go | Production entry | Test | Status |
+| Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
-| `Quorum.floorFor` | `db/snapshotsync/canonical_view.go` `CanonicalView.quorum` | `NewCanonicalView` ← `node/eth/backend.go` | `db/snapshotsync` | `live` |
-| `Quorum.learn` | `canonical_view.go` `CanonicalView.Observe` | `manifest_exchange` consumer gate | `db/snapshotsync` | `live` |
-| `Quorum.hasQuorum` | `canonical_view.go` `CanonicalView.IsCanonical` | storage flow canonical oracle | `db/snapshotsync` | `live` |
-| `Quorum.demote` | `canonical_view.go` `CanonicalView.Demote` | unwind path | `db/snapshotsync` | `live` |
-| `Quorum.offer_does_not_confer_quorum` | `node/components/manifest_exchange/consumer_gate.go` `CanonicalValidator` | `Provider.SetCanonicalValidator` ← `backend.go` | `manifest_exchange` | `live` |
-| `Quorum.mayAdvertise` | `db/downloader/chaintoml_v2_servable_filter.go` `FilterManifestByServable` + the lifecycle Advertisable gate | publish round | `db/downloader`, `node/components/storage` | `live` |
+| `Quorum.floorFor` | `VOCABULARY.md` § The two majorities | `db/snapshotsync/canonical_view.go` `CanonicalView.quorum` | `NewCanonicalView` ← `node/eth/backend.go` | **full** |
+| `Quorum.learn` | `ANCHORING.md` § The catalogue is incremental | `db/snapshotsync/canonical_view.go` `CanonicalView.Observe` | `manifest_exchange` consumer gate | **full** |
+| `Quorum.hasQuorum` | `AVAILABILITY.md` § Availability is a different axis | `db/snapshotsync/canonical_view.go` `CanonicalView.IsCanonical` | storage flow canonical oracle | **full** |
+| `Quorum.demote` | `AVAILABILITY.md` § Availability is a different axis | `db/snapshotsync/canonical_view.go` `CanonicalView.Demote` | unwind path | **full** |
+| `Quorum.offer_does_not_confer_quorum` | `AVAILABILITY.md` § Nodes are partial | `node/components/manifest_exchange/consumer_gate.go` `CanonicalValidator` | `Provider.SetCanonicalValidator` ← `node/eth/backend.go` | **partial** |
+| `Quorum.mayAdvertise` | `AVAILABILITY.md` § Nodes are partial | `db/downloader/chaintoml_v2_servable_filter.go` `FilterManifestByServable` | publish round | **full** |
+
+`offer_does_not_confer_quorum` is **partial**, not full, and the demotion is the
+point of citing the design. The theorem holds of the code at the line it is
+tagged — a short tally is not quorum — but `AVAILABILITY.md` § Nodes are partial
+shows the surrounding path defeats its purpose: `CanonicalValidator` votes the
+advertisement itself, so the offer does not *confer* quorum yet every vote *is*
+an offer. A rule can be locally satisfied and globally undone, and only the
+prose caught it.
 
 Unmapped in this increment: `Quorum.strictMajority`, `at_most_one_quorum_per_coord`,
 `split_vote_promotes_nothing`, `mayRetire`, `held_set_survives_a_transition`,
@@ -104,19 +122,22 @@ Unmapped in this increment: `Quorum.strictMajority`, `at_most_one_quorum_per_coo
 `only_a_reorg_clears_a_canonical_answer`, and all of `Ownership` and `Roster`.
 Unmapped means nobody has checked, not that it is absent.
 
-## The distribution format has no Lean home — `unspecified`
+## The distribution format has no Lean home
 
-Everything below is implemented, tested and reachable, and has no rule to check
-it against. Per the process, spec completeness is the bar, so these are
-omissions in the model, not in the code. Prose spec:
-`docs/plans/20261205-snapshot-distribution-and-manifest.md`.
+Implemented, tested and on the production path, with no rule to check it
+against — so the gap is in the model, not the code. Spec completeness is the
+bar, so these are listed as omissions. "No rule" is not one of MAPPING.md's
+levels because it is a statement about the spec side; the level column says how
+the code stands.
 
-| Subject | Prose | Go | Status |
+Prose: `docs/plans/20261205-snapshot-distribution-and-manifest.md`.
+
+| Subject | Prose § | Go | Level |
 |---|---|---|---|
-| Content root (SHA-256, 16 KiB blocks, zero-padded leaves) | §4 | `node/components/storage/snapshot/content_root.go` | `unspecified` |
-| A voted field needs its `(name, root)` key | §6 | `db/downloader/chaintoml_v2_identity_validate.go` | `unspecified` |
-| Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | `unspecified` |
-| Residency: highest seq wins per issuer | §12 (two axes) | `db/downloader/residency_view.go` | `unspecified` |
+| Content root (SHA-256, 16 KiB blocks, zero-padded leaves) | §4 | `node/components/storage/snapshot/content_root.go` | **full** |
+| A voted field needs its `(name, root)` key | §6 | `db/downloader/chaintoml_v2_identity_validate.go` | **full** |
+| Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | **full** |
+| Residency: highest seq wins per issuer | §12 | `db/downloader/residency_view.go` | **full** |
 
 ## Archival.Residency
 
@@ -124,26 +145,47 @@ Modelled 2026-12-09 — this was the `unspecified` entry marked "model first".
 `Residency.lean` adds the axis the quorum model lacked: per piece, population
 wide, ended by a lapsing lease rather than by anyone's judgement.
 
-| Rule | Go | Production entry | Test | Status |
+| Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
-| `Residency.leaseEnd`, `same_period_same_lease`, `a_lease_outlasts_its_period` | `residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | `db/downloader` | `live` |
-| `Residency.pieceResident`, `a_lapsed_lease_stops_counting` | `residency.go` `ResidencyDoc.holds` (skips on `e.Expired(at)`), `residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | `db/downloader` | `live` |
-| `Residency.Holding` (the claim side) | `residency_build.go` `BuildResidency` | publish round | `db/downloader` | `live` |
-| `Residency.available` | — | — | — | `unimplemented` |
-| `Residency.quorum_does_not_imply_availability` | — | — | — | `unimplemented` |
+| `Residency.leaseEnd`, `same_period_same_lease`, `a_lease_outlasts_its_period` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | **full** |
+| `Residency.pieceResident`, `a_lapsed_lease_stops_counting` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency.go` `ResidencyDoc.holds`, `db/downloader/residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | **full** |
+| `Residency.Holding` | `AVAILABILITY.md` § The archive's defining property | `db/downloader/residency_build.go` `BuildResidency` | publish round | **full** |
+| `Residency.available` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
+| `Residency.quorum_does_not_imply_availability` | `AVAILABILITY.md` § Availability is a different axis | — | — | **absent** |
 
-Two gaps, and `available` is **blocked rather than overlooked**. `AVAILABILITY.md`
-measures availability as coverage of the catalogue by the offers, and coverage
-only means something against a catalogue that does not depend on holdings.
-Today `CanonicalValidator` votes the advertisement itself
-(`view.Observe(issuer, ChainTomlV2ToCanonicalItems(adv), now)`), so the
-catalogue *is* the union of the offers: coverage would be total by construction
-and `available` would return true forever.
+Two gaps. `available` is **absent and implementable**, which is a correction of
+what this section said first.
 
-The prerequisite is separating what a peer attests from what it serves. The
-residency document is the place to put the second; the cutover of the first has
-not happened. Until it does, implementing `available` yields a metric that
-cannot go down — which is why this row stays `unimplemented` on purpose.
+The first version argued it was blocked: `CanonicalValidator` votes the
+advertisement itself (`view.Observe(issuer, ChainTomlV2ToCanonicalItems(adv),
+now)`), so the catalogue is the union of the offers, so coverage is total by
+construction and the measure says nothing. Two things are wrong with that.
+
+**The artefact is a replication count, not a boolean.** `AVAILABILITY.md` asks
+for "the catalogue joined with the offers, carrying a replication count per
+coordinate". Counts vary and they fall — that same document says entries lose
+votes as nodes prune. Only coverage-as-a-boolean is vacuous under the coupling,
+and even it is informative in the degenerate direction: one holder out of one
+population reports no margin, which is true and worth knowing.
+
+**Quorum is relative, so relativity is not the defect.** A quorum is always
+measured against a declared population; one of one is a legitimate hundred
+percent. Calling the derived number vacuous assumed the catalogue ought to be
+absolute, and it never was.
+
+What is actually shared between the two is **which** population. `quorum()`
+takes `n := len(v.issuers)` and `snapcfg.QuorumConfig.F` is "the fraction of
+**observed** authorised publishers", so today's quorum is a function of whom
+this node has met — the vantage dependence `AVAILABILITY.md` warns the
+availability floor would inherit. `Archival/Roster.lean` already models the
+resolution: the population is agreed or configured, and changing it is a
+separate protocol act.
+
+So the ordering constraint is weaker than "blocked". A replication count can be
+built now, read-only, and it is what the design asks for as the minimum — the
+margin observable before a node prunes. The one requirement is that it derive
+its denominator from the same place `quorum()` does, so the roster fix corrects
+both at once instead of leaving a second population behind.
 
 Worth recording how both rows got here: the first draft of this section claimed
 `Holders` implemented `available` and that the lapsed-lease rule was

@@ -42,7 +42,80 @@ type Tag struct {
 var (
 	tagPattern  = regexp.MustCompile(`//\s*spec:(deprecated:)?([A-Z][A-Za-z0-9_]*)\.([A-Za-z0-9_']+)`)
 	declPattern = regexp.MustCompile(`(?m)^\s*(?:theorem|def|abbrev|structure|inductive)\s+([A-Za-z0-9_']+)`)
+	pathPattern = regexp.MustCompile("`([A-Za-z0-9_./-]+\\.(?:go|lean|md))`")
+	citePattern = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
+	headPattern = regexp.MustCompile(`(?m)^#+\s+(.+)$`)
 )
+
+// Citation is a reference from the traceability table to a design document's
+// section. A rule's chain starts at prose, so a citation that no longer
+// resolves breaks the chain at its first link.
+type Citation struct {
+	Doc     string
+	Section string
+}
+
+// ReferencedPaths lists the file paths a document cites in backticks.
+func ReferencedPaths(contents string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, m := range pathPattern.FindAllStringSubmatch(contents, -1) {
+		if _, dup := seen[m[1]]; dup {
+			continue
+		}
+		seen[m[1]] = struct{}{}
+		out = append(out, m[1])
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Citations lists the `DOC.md` § Section references a document makes.
+func Citations(contents string) []Citation {
+	found := citePattern.FindAllStringSubmatch(contents, -1)
+	out := make([]Citation, 0, len(found))
+	for _, m := range found {
+		out = append(out, Citation{Doc: m[1], Section: strings.TrimSpace(m[2])})
+	}
+	return out
+}
+
+// Headings lists a markdown document's headings.
+func Headings(contents string) []string {
+	found := headPattern.FindAllStringSubmatch(contents, -1)
+	out := make([]string, 0, len(found))
+	for _, m := range found {
+		out = append(out, strings.TrimSpace(m[1]))
+	}
+	return out
+}
+
+// UnresolvedCitations reports citations whose document has no heading
+// containing the cited text. Containment rather than equality: a citation
+// names a section in short form on purpose, and the full heading often carries
+// a clause the table has no room for.
+func UnresolvedCitations(cites []Citation, headings map[string][]string) []string {
+	var out []string
+	for _, c := range cites {
+		hs, ok := headings[c.Doc]
+		if !ok {
+			out = append(out, fmt.Sprintf("no document %q", c.Doc))
+			continue
+		}
+		found := false
+		for _, h := range hs {
+			if strings.Contains(h, c.Section) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, fmt.Sprintf("%s has no section containing %q", c.Doc, c.Section))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 // ParseTags finds every spec tag in one file's contents.
 func ParseTags(path, contents string) []Tag {
