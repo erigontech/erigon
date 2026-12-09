@@ -113,55 +113,40 @@ func (e *ExecutionRequests) EncodingSizeSSZ() int {
 		e.Deposits.EncodingSizeSSZ() +
 		e.Withdrawals.EncodingSizeSSZ() +
 		e.Consolidations.EncodingSizeSSZ()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return size
+	if e.effectiveVersion() >= clparams.GloasVersion {
+		size += 2*dynamicOffsetSize + e.BuilderDeposits.EncodingSizeSSZ() + e.BuilderExits.EncodingSizeSSZ()
 	}
-	if e.effectiveVersion() != clparams.EIP8483Version {
-		return size +
-			2*dynamicOffsetSize +
-			e.BuilderDeposits.EncodingSizeSSZ() +
-			e.BuilderExits.EncodingSizeSSZ()
+	if e.effectiveVersion() == clparams.EIP8483Version {
+		size += 2*dynamicOffsetSize + e.ValidatorPQRegistrationRequests.EncodingSizeSSZ() + e.BuilderPQRegistrationRequests.EncodingSizeSSZ()
 	}
-	return size +
-		4*dynamicOffsetSize +
-		e.BuilderDeposits.EncodingSizeSSZ() +
-		e.BuilderExits.EncodingSizeSSZ() +
-		e.ValidatorPQRegistrationRequests.EncodingSizeSSZ() +
-		e.BuilderPQRegistrationRequests.EncodingSizeSSZ()
+	return size
+}
+
+func (e *ExecutionRequests) getSchema() []any {
+	fields := []any{e.Deposits, e.Withdrawals, e.Consolidations}
+	if e.effectiveVersion() >= clparams.GloasVersion {
+		fields = append(fields, e.BuilderDeposits, e.BuilderExits)
+	}
+	if e.effectiveVersion() == clparams.EIP8483Version {
+		fields = append(fields, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests)
+	}
+	return fields
 }
 
 func (e *ExecutionRequests) EncodeSSZ(buf []byte) ([]byte, error) {
 	e.ensureLists()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if e.effectiveVersion() != clparams.EIP8483Version {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests)
+	return ssz2.MarshalSSZ(buf, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) DecodeSSZ(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if e.effectiveVersion() != clparams.EIP8483Version {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests)
+	return ssz2.UnmarshalSSZ(buf, version, e.getSchema()...)
 }
 
 // DecodeSSZStrict decodes execution requests using canonical SSZ rules.
 func (e *ExecutionRequests) DecodeSSZStrict(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if e.effectiveVersion() != clparams.EIP8483Version {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests)
+	return ssz2.UnmarshalSSZStrict(buf, version, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) initializeDecodeLists(version int) {
