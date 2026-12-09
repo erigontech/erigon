@@ -6281,6 +6281,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -7159,11 +7160,11 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation.
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation. At a frame transaction root, `gas` is the transaction gas limit, state gas included, and `gasUsed` is the receipt `gasUsed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`create` actions) State gas available to the creation. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |

@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -529,10 +530,21 @@ func (s *simulator) sanitizeCall(
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam. With validation
+	// a call above the cap cannot be included in a block.
+	capped := s.validation && !isAmsterdam && s.chainConfig.IsOsaka(blockContext.Time)
 	if args.Gas == nil {
 		// Default to the largest gas the block can still include, capped by the request's gas cap.
 		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
+		if capped {
+			remaining = min(remaining, params.MaxTxnGasLimit)
+		}
 		args.Gas = (*hexutil.Uint64)(&remaining)
+	} else if capped && uint64(*args.Gas) > params.MaxTxnGasLimit {
+		return &rpc.CustomError{
+			Message: fmt.Sprintf("%v: gas limit %d, cap %d", protocol.ErrGasLimitTooHigh, uint64(*args.Gas), params.MaxTxnGasLimit),
+			Code:    rpc.ErrCodeInvalidParams,
+		}
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
 	if err := protocol.CheckBlockGasInclusion(blockGas, executionContribution, stateContribution, 0); err != nil {
@@ -1098,7 +1110,7 @@ func (s *simulator) simulateCall(
 		return nil, nil, nil, err
 	}
 	msg.SetDynamicFeeArgs(dynamicFeeArgs)
-	msg.SetCheckGas(false) // EIP-7825 gas cap does not apply to simulated calls (matches Geth SkipTransactionChecks)
+	msg.SetCheckGas(false) // sanitizeCall applies the EIP-7825 gas cap when validation is on
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
