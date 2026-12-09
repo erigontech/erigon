@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"runtime"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -114,7 +113,6 @@ func (c countingCursor) Put(k, v []byte) error {
 func newIIStreamWriter(db kv.RoDB, name string, groupRAM datasize.ByteSize, tmpdir string) *InvertedIndexBufferedWriter {
 	tables := iiStreamTables[name]
 	return &InvertedIndexBufferedWriter{
-		prefetcher:        newInvertedIndexPrefetcher(db, tables[1], uint64(runtime.GOMAXPROCS(0))),
 		prefetchBatchSize: 65536,
 		filenameBase:      name,
 		tmpdir:            tmpdir,
@@ -262,7 +260,6 @@ func TestIIWriterFlushCanceledWithoutPrefetch(t *testing.T) {
 			db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
 			t.Cleanup(db.Close)
 			w := newIIStreamWriter(db, "logaddrs", arm.groupRAM, t.TempDir())
-			w.prefetcher = nil
 			defer w.close()
 			for i := range uint64(2048) {
 				require.NoError(t, w.Add([]byte("test"), i))

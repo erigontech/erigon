@@ -153,7 +153,7 @@ func (w *InvertedIndexBufferedWriter) flushGroup(ctx context.Context, tx kv.RwTx
 		return err
 	}
 	defer c.Close()
-	if err := w.putGroupIndex(ctx, &iiChunkWriter{c: c}, order); err != nil {
+	if err := w.putGroupIndex(ctx, tx, &iiChunkWriter{c: c}, order); err != nil {
 		return err
 	}
 	if err := w.putGroupKeys(ctx, tx); err != nil {
@@ -165,7 +165,7 @@ func (w *InvertedIndexBufferedWriter) flushGroup(ctx context.Context, tx kv.RwTx
 
 const iiCtxCheckEvery = 1024
 
-func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks *iiChunkWriter, order []int32) error {
+func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, tx kv.RwTx, chunks *iiChunkWriter, order []int32) error {
 	g := w.group
 	putAll := func(ids []int32) error {
 		for i, id := range ids {
@@ -180,26 +180,19 @@ func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks 
 		}
 		return nil
 	}
-	if w.prefetcher == nil {
-		return putAll(order)
-	}
-	if err := w.prefetcher.open(ctx); err != nil {
-		w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		return putAll(order)
-	}
-	defer w.prefetcher.close()
-	batchSize := int(max(w.prefetchBatchSize, 1))
-	pairs := make([][2][]byte, 0, min(batchSize, len(order)))
-	seeks := make([]byte, 0, 8*cap(pairs))
+	batchSize := max(w.prefetchBatchSize, 1)
+	keys := make([][]byte, 0, min(batchSize, len(order)))
+	vals := make([][]byte, 0, cap(keys))
+	seeks := make([]byte, 0, 8*cap(keys))
 	for batch := range slices.Chunk(order, batchSize) {
-		pairs, seeks = pairs[:0], seeks[:0]
+		keys, vals, seeks = keys[:0], vals[:0], seeks[:0]
 		for _, id := range batch {
 			start := len(seeks)
 			seeks = binary.BigEndian.AppendUint64(seeks, g.txNums[id][0])
-			pairs = append(pairs, [2][]byte{g.keys[id], seeks[start:]})
+			keys, vals = append(keys, g.keys[id]), append(vals, seeks[start:])
 		}
-		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
-			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
+		if err := kv.PrefetchKeys(ctx, tx, w.indexTable, keys, vals); err != nil {
+			w.logger.Warn("flush prefetch failed", "table", w.indexTable, "err", err)
 		}
 		if err := putAll(batch); err != nil {
 			return err
