@@ -65,7 +65,7 @@ Sorts data before database insertion to reduce write amplification:
 
 - `.seg` files store immutable historical data
 - Downloaded via BitTorrent with WebSeed fallback
-- Piece size: 2MB default
+- Piece size: 16 MiB default for new metainfo (`DOWNLOADER_PIECE_SIZE`); published files keep their own piece length
 - Verification on download
 - `Preverified.Typed` (`snapcfg/util.go`) filters block and `caplin/` entries to the binary's supported version window for their type and keeps the newest version per name. `domain/`, `history/`, `idx/`, `accessor/` state entries bypass both — they are kept unconditionally under their full name. `caplin/`-prefixed entries are the consensus state tables (`BlockRoot`, `EpochData`, …); they have no snaptype of their own and borrow `snaptype.BeaconBlocks`' window, so publishing a newer caplin state-table version requires bumping that type first, or existing binaries silently ignore the new files. Beacon blocks and blob sidecars live at the snapshots root, not under `caplin/`, and take the ordinary typed path with their own per-type windows
 - Offline verification: `integrity.VerifyTorrentFiles` (`integrity/torrent_verify.go`) re-hashes data files against their `.torrent` piece hashes, walking `<datadir>/snapshots` recursively and following symlinked subtrees, so it covers `caplin/` and the state dirs rather than only the top-level block segments. `failFast` only decides whether the run stops at the first mismatch; a mismatch, an unreachable path or a cancelled context always fails the call
