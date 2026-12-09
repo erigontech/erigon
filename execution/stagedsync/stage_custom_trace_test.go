@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -173,4 +174,50 @@ func TestCustomTraceIndexesBlockRewardRecipients(t *testing.T) {
 	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
 
 	require.Equal(byExec, coinbaseIndexed())
+}
+
+// The historical worker's rebuild of both trace indexes matches what block execution wrote, for every account.
+func TestCustomTraceRebuildMatchesExecTraceIndexes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	require := require.New(t)
+	ctx := context.Background()
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	idxs := []kv.InvertedIdx{kv.TracesFromIdx, kv.TracesToIdx}
+
+	indexed := func() map[kv.InvertedIdx]map[string][]uint64 {
+		res := map[kv.InvertedIdx]map[string][]uint64{}
+		require.NoError(m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			accs, err := tx.Debug().RangeLatest(kv.AccountsDomain, nil, nil, kv.Unlim)
+			require.NoError(err)
+			addrs, _, err := stream.ToArrayKV(accs)
+			require.NoError(err)
+			for _, idx := range idxs {
+				res[idx] = map[string][]uint64{}
+				for _, addr := range addrs {
+					it, err := tx.IndexRange(idx, addr, 0, -1, order.Asc, kv.Unlim)
+					require.NoError(err)
+					txNums, err := stream.ToArrayU64(it)
+					require.NoError(err)
+					if len(txNums) > 0 {
+						res[idx][string(addr)] = txNums
+					}
+				}
+			}
+			return nil
+		}))
+		return res
+	}
+
+	byExec := indexed()
+	require.Greater(len(byExec[kv.TracesFromIdx]), 1)
+	require.Greater(len(byExec[kv.TracesToIdx]), 1)
+
+	stageCfg := stagedsync.StageCustomTraceCfg([]string{kv.TracesFromIdx.String(), kv.TracesToIdx.String()}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(stagedsync.StageCustomTraceReset(ctx, m.DB, stageCfg.Produce))
+	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
+
+	require.Equal(byExec, indexed())
 }
