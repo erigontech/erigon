@@ -1169,7 +1169,8 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 			}
 			require.ErrorIs(t, err, ErrInvalidResponse)
 			require.Nil(t, blocks)
-			require.Equal(t, peer, sentinel.bannedPeer)
+			require.Equal(t, peer, sentinel.softBannedPeer)
+			require.Empty(t, sentinel.bannedPeer)
 			require.Empty(t, sentinel.rewardedPeers)
 		})
 	}
@@ -1248,6 +1249,20 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 		require.ErrorIs(t, err, errBlockForkSchemaSlotMismatch)
 		require.Nil(t, blocks)
 		require.Equal(t, "directed-peer", sentinel.bannedPeer)
+	})
+
+	t.Run("uses the peer-count grace for an out-of-range block", func(t *testing.T) {
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
+		client, sentinel := newClient(response.Bytes())
+
+		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot+1, 1)
+
+		require.ErrorIs(t, err, ErrInvalidResponse)
+		require.Nil(t, blocks)
+		require.Equal(t, "directed-peer", sentinel.softBannedPeer)
+		require.Empty(t, sentinel.bannedPeer)
+		require.Empty(t, sentinel.rewardedPeers)
 	})
 
 	t.Run("rejects more chunks than requested", func(t *testing.T) {

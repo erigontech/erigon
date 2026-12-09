@@ -239,6 +239,41 @@ func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	require.Equal(t, initialProgress, progress)
 }
 
+func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
+	beaconCfg := &clparams.MainnetBeaconConfig
+	checkpointSlot := beaconCfg.FuluForkEpoch * beaconCfg.SlotsPerEpoch
+	for _, tc := range []struct {
+		version       clparams.StateVersion
+		wantCollected int
+	}{
+		{clparams.FuluVersion, 1},
+		{clparams.GloasVersion, 0},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			block := cltypes.NewSignedBeaconBlock(beaconCfg, tc.version)
+			block.Block.Slot = checkpointSlot
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			withUnreadableState := func(graph fork_graph.ForkGraph) fork_graph.ForkGraph {
+				accepted := &chainTipBatchForkGraph{
+					ForkGraph: graph,
+					parents:   map[common.Hash]*cltypes.SignedBeaconBlock{root: block},
+				}
+				return unavailableCheckpointGraph{accepted, errors.New("checkpoint state unavailable")}
+			}
+			cfg := newLockOrderFixtureWithConfig(t, checkpointSlot-1, nil, common.Hash{1}, tc.version == clparams.GloasVersion, withUnreadableState).cfg
+			cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			collector := &gloasCollectorTest{}
+			cfg.blockCollector = collector
+
+			progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+			require.NoError(t, err)
+			require.Equal(t, checkpointSlot, progress)
+			require.Equal(t, tc.wantCollected, collector.calls)
+		})
+	}
+}
+
 func TestForwardSyncProgressWithMissingParent(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	start := f.parent.Block.Slot

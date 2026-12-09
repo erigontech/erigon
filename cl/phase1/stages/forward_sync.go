@@ -35,15 +35,14 @@ var ErrForwardSyncStale = errors.New("forward sync stale")
 func processDownloadedBlockBatches(
 	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-) (progress uint64, err error) {
+) (uint64, error) {
 	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
 		return cmp.Compare(a.Block.Slot, b.Block.Slot)
 	})
 
-	var blockRoot common.Hash
-	progress = initialProgress
+	progress := initialProgress
 	for _, block := range blocks {
-		blockRoot, err = block.Block.HashSSZ()
+		blockRoot, err := block.Block.HashSSZ()
 		if err != nil {
 			return progress, fmt.Errorf("failed to hash block: %w", err)
 		}
@@ -123,13 +122,14 @@ func processDownloadedBlockBatches(
 		// processBlock can write the header during import. Use the earlier lookup to avoid
 		// writing a restart checkpoint again when batches overlap.
 		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
-			var st *state.CachingBeaconState
-			st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
-			if err == nil && st != nil {
-				if err = cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
+			st, err := cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
+			if err != nil {
+				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)
+			} else if st != nil {
+				if err := cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
 					return progress, fmt.Errorf("failed to dump state: %w", err)
 				}
-				if err = saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
+				if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
 					return progress, fmt.Errorf("failed to save finalized state: %w", err)
 				}
 			}
@@ -142,7 +142,7 @@ func processDownloadedBlockBatches(
 			return progress, fmt.Errorf("failed to add block to collector: %w", err)
 		}
 	}
-	return progress, err
+	return progress, nil
 }
 
 type gloasBlockCollector interface {

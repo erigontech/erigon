@@ -137,7 +137,9 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 		// By-root requests have no slot range. For range requests, compare offsets
 		// because start + count can overflow uint64.
 		if rangeStart != nil && (slot < *rangeStart || slot-*rangeStart >= count) {
-			b.BanPeerForInvalidData(ctx, pid)
+			// Some peers fill empty slots with later blocks. Let Sentinel keep
+			// them connected when few peers are available.
+			b.banPeer(ctx, pid)
 			return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
 		}
 		responsePacket[i] = responseChunk
