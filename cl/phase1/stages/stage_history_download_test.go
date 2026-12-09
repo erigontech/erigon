@@ -17,6 +17,7 @@
 package stages
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -357,7 +358,7 @@ func TestHistoryDownloadStoresOnlyVerifiableEnvelopeSignatures(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, test.verifiable, found)
 				if found {
-					require.Equal(t, envelope.Signature, signature)
+					require.Equal(t, envelope.Signature[:], signature)
 				}
 				return nil
 			}))
@@ -394,12 +395,36 @@ func TestWriteDownloadedBlockStoresOnlyVerifiableSignaturesForSnapshottedBlock(t
 				require.NoError(t, err)
 				require.Equal(t, test.verifiable, found)
 				if found {
-					require.Equal(t, envelope.Signature, signature)
+					require.Equal(t, envelope.Signature[:], signature)
 				}
 				return nil
 			}))
 		})
 	}
+}
+
+func TestWriteDownloadedBlockStoresXMSSEnvelopeSignature(t *testing.T) {
+	cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block.Block.Slot = bid.Slot
+	block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
+	blockRoot, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	envelope.Message.BeaconBlockRoot = blockRoot
+	xmssSignature := bytes.Repeat([]byte{0x90}, clparams.XMSSSignatureSize)
+	require.NoError(t, envelope.SetSignatureBytes(xmssSignature))
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return writeDownloadedBlock(tx, block, envelope, true, true)
+	}))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, xmssSignature, signature)
+		return nil
+	}))
 }
 
 func TestWriteDownloadedBlockPreservesExistingEnvelopeSignature(t *testing.T) {
@@ -418,8 +443,8 @@ func TestWriteDownloadedBlockPreservesExistingEnvelopeSignature(t *testing.T) {
 			blockRoot, err := block.Block.HashSSZ()
 			require.NoError(t, err)
 			envelope.Message.BeaconBlockRoot = blockRoot
-			existingSignature := common.Bytes96{1}
-			require.NotEqual(t, existingSignature, envelope.Signature)
+			existingSignature := bytes.Repeat([]byte{1}, 96)
+			require.NotEqual(t, existingSignature, envelope.Signature[:])
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -471,7 +496,7 @@ func TestWriteDownloadedBlockReplacesMalformedExistingEnvelopeSignature(t *testi
 		storedSignature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, envelope.Signature, storedSignature)
+		require.Equal(t, envelope.Signature[:], storedSignature)
 		return nil
 	}))
 }

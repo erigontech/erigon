@@ -123,13 +123,15 @@ func (f *ForkChoiceStore) captureEnvelopeIndexRepairValues(token envelopeIndexRe
 	if signedEnvelope == nil || signedEnvelope.Message == nil || signedEnvelope.Message.Payload == nil {
 		return token
 	}
-	return f.envelopeIndexRepairs.setValues(token, signedEnvelope.Message.Payload.SlotNumber, signedEnvelope.Message.Payload.BlockNumber, signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Signature)
+	return f.envelopeIndexRepairs.setValues(token, signedEnvelope.Message.Payload.SlotNumber, signedEnvelope.Message.Payload.BlockNumber, signedEnvelope.Message.Payload.BlockHash, signedEnvelope.SignatureBytes())
 }
 
 func envelopeForIndexRepair(token envelopeIndexRepairToken) *cltypes.SignedExecutionPayloadEnvelope {
-	return &cltypes.SignedExecutionPayloadEnvelope{Signature: token.signature, Message: &cltypes.ExecutionPayloadEnvelope{
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
 		Payload: &cltypes.Eth1Block{SlotNumber: token.slot, BlockNumber: token.blockNumber, BlockHash: token.blockHash},
 	}}
+	_ = envelope.SetSignatureBytes(token.signature) // a token without values has no signature
+	return envelope
 }
 
 func (f *ForkChoiceStore) ensureClaimedEnvelopeIndexRepair(
@@ -2213,19 +2215,19 @@ var errExecutionPayloadIndexWritePanicked = errors.New("execution payload index 
 type executionPayloadEnvelopeIndexState struct {
 	blockNumber    []byte
 	blockHash      []byte
-	signature      common.Bytes96
+	signature      []byte
 	signatureFound bool
 }
 
-func (s executionPayloadEnvelopeIndexState) structurallyUsable(wantSignature common.Bytes96) bool {
+func (s executionPayloadEnvelopeIndexState) structurallyUsable(wantSignature []byte) bool {
 	return len(s.blockNumber) == 4 && len(s.blockHash) == len(common.Hash{}) && common.BytesToHash(s.blockHash) != (common.Hash{}) &&
-		s.signatureFound && s.signature == wantSignature
+		s.signatureFound && bytes.Equal(s.signature, wantSignature)
 }
 
-func (s executionPayloadEnvelopeIndexState) exactValues(blockNumber uint64, blockHash common.Hash, signature common.Bytes96) bool {
+func (s executionPayloadEnvelopeIndexState) exactValues(blockNumber uint64, blockHash common.Hash, signature []byte) bool {
 	return len(s.blockNumber) == 4 && base_encoding.Decode64FromBytes4(s.blockNumber) == blockNumber &&
 		bytes.Equal(s.blockHash, blockHash[:]) &&
-		s.signatureFound && s.signature == signature
+		s.signatureFound && bytes.Equal(s.signature, signature)
 }
 
 func (f *ForkChoiceStore) readExecutionPayloadEnvelopeIndexState(ctx context.Context, blockRoot common.Hash, slot uint64) (executionPayloadEnvelopeIndexState, error) {
@@ -2271,7 +2273,7 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 			if err != nil {
 				return nil, false, err
 			}
-			if indexState.structurallyUsable(signedEnvelope.Signature) {
+			if indexState.structurallyUsable(signedEnvelope.SignatureBytes()) {
 				return signedEnvelope, false, nil
 			}
 		}
@@ -2286,14 +2288,14 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 	}
 	beaconSlot := signedEnvelope.Message.Payload.SlotNumber
 	indexState, err := f.readExecutionPayloadEnvelopeIndexState(ctx, blockRoot, beaconSlot)
-	if err != nil || indexState.exactValues(signedEnvelope.Message.Payload.BlockNumber, signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Signature) {
+	if err != nil || indexState.exactValues(signedEnvelope.Message.Payload.BlockNumber, signedEnvelope.Message.Payload.BlockHash, signedEnvelope.SignatureBytes()) {
 		return signedEnvelope, false, err
 	}
 	err = f.db.Update(ctx, func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, blockRoot, signedEnvelope.Message); err != nil {
 			return err
 		}
-		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, beaconSlot, blockRoot, signedEnvelope.Signature)
+		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, beaconSlot, blockRoot, signedEnvelope.SignatureBytes())
 	})
 	return signedEnvelope, err == nil, err
 }

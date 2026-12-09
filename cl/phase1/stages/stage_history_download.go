@@ -141,7 +141,7 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 	if !signatureVerifiable {
 		return nil
 	}
-	return beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, block.Block.Slot, common.Hash(blockRoot), envelope.Signature)
+	return beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, block.Block.Slot, common.Hash(blockRoot), envelope.SignatureBytes())
 }
 
 // clampProgress derives (processed, total) for a backwards download, guarding the

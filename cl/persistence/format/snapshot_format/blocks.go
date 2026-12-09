@@ -236,17 +236,7 @@ func readBlockHeaderFromSnapshot(r io.Reader, frame []byte, cfg *clparams.Beacon
 			}
 			decodedBodyRoot = root
 		}
-		blockHeader := &cltypes.SignedBeaconBlockHeader{
-			Signature: block.Signature,
-			Header: &cltypes.BeaconBlockHeader{
-				Slot:          block.Block.Slot,
-				ProposerIndex: block.Block.ProposerIndex,
-				ParentRoot:    block.Block.ParentRoot,
-				Root:          block.Block.StateRoot,
-				BodyRoot:      bodyRoot,
-			},
-		}
-		return blockHeader, 0, common.Hash{}, decodedBodyRoot, nil
+		return block.SignedBeaconBlockHeaderWithBodyRoot(bodyRoot), 0, common.Hash{}, decodedBodyRoot, nil
 	}
 
 	// Pre-GLOAS: stored as blinded block.

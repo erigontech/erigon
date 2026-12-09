@@ -101,6 +101,11 @@ func (b *SignedBeaconBlock) SignedBeaconBlockHeader() *SignedBeaconBlockHeader {
 	if err != nil {
 		panic(err)
 	}
+	return b.SignedBeaconBlockHeaderWithBodyRoot(bodyRoot)
+}
+
+// SignedBeaconBlockHeaderWithBodyRoot is SignedBeaconBlockHeader for a body root the caller already has.
+func (b *SignedBeaconBlock) SignedBeaconBlockHeaderWithBodyRoot(bodyRoot common.Hash) *SignedBeaconBlockHeader {
 	return &SignedBeaconBlockHeader{
 		Signature:     b.Signature,
 		XMSSSignature: bytes.Clone(b.XMSSSignature),

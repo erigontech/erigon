@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
@@ -54,7 +55,7 @@ type PreparedRebuild struct {
 	blockRoot         common.Hash
 	parentRoot        common.Hash
 	bid               *cltypes.ExecutionPayloadBid
-	signature         common.Bytes96
+	signature         []byte
 	executionRequests *cltypes.ExecutionRequests
 }
 
@@ -128,6 +129,10 @@ func (r *Rebuilder) prepareParent(tx kv.Tx, slot uint64, blockRoot common.Hash, 
 	}
 	if !found {
 		r.unavailable(blockRoot, "signature is unavailable")
+		return nil, nil
+	}
+	if len(signature) != solid.SignatureSize(block.Version()) {
+		r.unavailable(blockRoot, "signature size does not match the block version")
 		return nil, nil
 	}
 	return &PreparedRebuild{
@@ -212,7 +217,10 @@ func (r *Rebuilder) rebuild(ctx context.Context, prepared *PreparedRebuild) (*cl
 	message.BuilderIndex = prepared.bid.BuilderIndex
 	message.BeaconBlockRoot = prepared.blockRoot
 	message.ParentBeaconBlockRoot = prepared.parentRoot
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: message, Signature: prepared.signature}
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: message}
+	if err := envelope.SetSignatureBytes(prepared.signature); err != nil {
+		return nil, err
+	}
 	if err := cltypes.ValidateGloasEnvelopeAgainstBid(r.beaconCfg, prepared.blockRoot, prepared.bid, envelope); err != nil {
 		log.Warn("rebuilt execution payload envelope failed verification", "blockRoot", prepared.blockRoot, "err", err)
 		return nil, nil

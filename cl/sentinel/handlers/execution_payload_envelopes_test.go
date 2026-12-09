@@ -1039,7 +1039,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 func TestExecutionPayloadEnvelopesByRangeRebuildReusesScannedBlocks(t *testing.T) {
 	c, cfg, roots, _, _, stream := newRangeHistoryHandler(t, 3, 1)
 	require.NoError(t, c.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, stream.startSlot, roots[0], common.Bytes96{1})
+		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, stream.startSlot, roots[0], bytes.Repeat([]byte{1}, 96))
 	}))
 	reader := &countingBlockReader{MockBlockReader: c.beaconDB.(*tests.MockBlockReader)}
 	engine := new(countingExecutionEngine)

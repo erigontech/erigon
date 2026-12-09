@@ -1704,7 +1704,7 @@ func TestIndexRepairGenerationDoesNotClearReplacement(t *testing.T) {
 	root := common.HexToHash("0x1234")
 	first, ok := repairs.claim(root)
 	require.True(t, ok)
-	first = repairs.setValues(first, 1, 1, common.HexToHash("0x01"), common.Bytes96{1})
+	first = repairs.setValues(first, 1, 1, common.HexToHash("0x01"), make([]byte, 96))
 	repairs.complete(first)
 	replacement, ok := repairs.claim(root)
 	require.True(t, ok)
@@ -1716,6 +1716,23 @@ func TestIndexRepairGenerationDoesNotClearReplacement(t *testing.T) {
 	require.Empty(t, repairs.repairs())
 }
 
+func TestEnvelopeForIndexRepairKeepsXMSSSignature(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	blockRoot := common.HexToHash("0x1234")
+	envelope := validIngressEnvelope(cfg, blockRoot)
+	xmssSignature := bytes.Repeat([]byte{0x90}, clparams.XMSSSignatureSize)
+	require.NoError(t, envelope.SetSignatureBytes(xmssSignature))
+	f := &ForkChoiceStore{}
+	token, ok := f.envelopeIndexRepairs.claim(blockRoot)
+	require.True(t, ok)
+
+	token = f.captureEnvelopeIndexRepairValues(token, envelope)
+
+	repaired := envelopeForIndexRepair(token)
+	require.Equal(t, xmssSignature, repaired.SignatureBytes())
+	require.Equal(t, xmssSignature, repaired.XMSSSignature)
+}
+
 func TestStaleIndexRepairValuesDoNotMutateReplacement(t *testing.T) {
 	var repairs envelopeIndexRepairTracker
 	root := common.HexToHash("0x1234")
@@ -1725,7 +1742,7 @@ func TestStaleIndexRepairValuesDoNotMutateReplacement(t *testing.T) {
 	replacement, ok := repairs.claim(root)
 	require.True(t, ok)
 
-	stale := repairs.setValues(first, 99, 99, common.HexToHash("0x99"), common.Bytes96{9})
+	stale := repairs.setValues(first, 99, 99, common.HexToHash("0x99"), make([]byte, 96))
 
 	require.Zero(t, stale.generation)
 	require.Equal(t, []envelopeIndexRepairToken{replacement}, repairs.repairs())
@@ -1870,7 +1887,7 @@ func requireEnvelopeIndexRows(t *testing.T, db kv.RoDB, envelope *cltypes.Signed
 		signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, envelope.Message.Payload.SlotNumber, root)
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, envelope.Signature, signature)
+		require.Equal(t, envelope.SignatureBytes(), signature)
 		return nil
 	}))
 }
@@ -1933,7 +1950,7 @@ func TestIndexRepairReadsPersistedEnvelopeWithoutHeader(t *testing.T) {
 		signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, 64, blockRoot)
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, persisted.Signature, signature)
+		require.Equal(t, persisted.Signature[:], signature)
 		return nil
 	}))
 }
@@ -2095,7 +2112,7 @@ func TestStoreAnchorEnvelopeStoresSignature(t *testing.T) {
 		signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, 64, root)
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, envelope.Signature, signature)
+		require.Equal(t, envelope.Signature[:], signature)
 		return nil
 	}))
 }
@@ -2194,7 +2211,7 @@ func TestExecutionPayloadImportStoresEnvelopeSignature(t *testing.T) {
 		signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, envelope.Signature, signature)
+		require.Equal(t, envelope.Signature[:], signature)
 		return nil
 	}))
 }
@@ -2574,7 +2591,7 @@ func TestOnExecutionPayloadRedeliverySkipsExistingIndices(t *testing.T) {
 		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, blockRoot, persisted.Message); err != nil {
 			return err
 		}
-		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, persisted.Message.Payload.SlotNumber, blockRoot, persisted.Signature)
+		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, persisted.Message.Payload.SlotNumber, blockRoot, persisted.Signature[:])
 	}))
 	db := &failingUpdateDB{RwDB: rwdb}
 	graph := &countingEnvelopeReadForkGraph{pendingRetryForkGraph: pendingRetryForkGraph{completed: blockRoot, completedEnvelope: persisted}}
@@ -2611,7 +2628,7 @@ func TestEnsureExecutionPayloadEnvelopeIndicesRepairsMissingSignature(t *testing
 					return err
 				}
 				if test.writeWrongSignature {
-					return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, 64, blockRoot, common.Bytes96{9})
+					return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, 64, blockRoot, bytes.Repeat([]byte{9}, 96))
 				}
 				return nil
 			}))
@@ -2627,11 +2644,40 @@ func TestEnsureExecutionPayloadEnvelopeIndicesRepairsMissingSignature(t *testing
 				signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, 64, blockRoot)
 				require.NoError(t, err)
 				require.True(t, found)
-				require.Equal(t, persisted.Signature, signature)
+				require.Equal(t, persisted.Signature[:], signature)
 				return nil
 			}))
 		})
 	}
+}
+
+func TestEnsureExecutionPayloadEnvelopeIndicesKeepsXMSSSignature(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	blockRoot := common.HexToHash("0x1234")
+	persisted := validIngressEnvelope(cfg, blockRoot)
+	persisted.Message.Payload.SlotNumber = 64
+	persisted.Message.Payload.BlockNumber = 42
+	persisted.Message.Payload.BlockHash = common.HexToHash("0xabcd")
+	xmssSignature := bytes.Repeat([]byte{0x90}, clparams.XMSSSignatureSize)
+	require.NoError(t, persisted.SetSignatureBytes(xmssSignature))
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	graph := &countingEnvelopeReadForkGraph{pendingRetryForkGraph: pendingRetryForkGraph{completed: blockRoot, completedEnvelope: persisted}}
+	f := &ForkChoiceStore{forkGraph: graph, db: db}
+
+	_, indexed, err := f.ensureExecutionPayloadEnvelopeIndices(t.Context(), blockRoot, persisted, false)
+	require.NoError(t, err)
+	require.True(t, indexed)
+	requireEnvelopeIndexRows(t, db, persisted)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		signature, _, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, 64, blockRoot)
+		require.Equal(t, xmssSignature, signature)
+		return err
+	}))
+
+	_, indexed, err = f.ensureExecutionPayloadEnvelopeIndices(t.Context(), blockRoot, persisted, false)
+	require.NoError(t, err)
+	require.False(t, indexed)
+	require.Equal(t, int32(1), graph.reads.Load())
 }
 
 func TestOnExecutionPayloadRedeliveryRepairsMissingOrMalformedSignature(t *testing.T) {
@@ -2673,7 +2719,7 @@ func TestOnExecutionPayloadRedeliveryRepairsMissingOrMalformedSignature(t *testi
 				signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, 64, blockRoot)
 				require.NoError(t, err)
 				require.True(t, found)
-				require.Equal(t, persisted.Signature, signature)
+				require.Equal(t, persisted.Signature[:], signature)
 				return nil
 			}))
 			require.Empty(t, f.envelopeIndexRepairs.repairs())
@@ -2717,7 +2763,7 @@ func TestPendingEnvelopeRepairsMalformedIndices(t *testing.T) {
 				if err := tx.Put(kv.BlockRootToBlockHash, blockRoot[:], test.blockHash); err != nil {
 					return err
 				}
-				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, 64, blockRoot, persisted.Signature)
+				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, 64, blockRoot, persisted.Signature[:])
 			}))
 			graph := &countingEnvelopeReadForkGraph{pendingRetryForkGraph: pendingRetryForkGraph{completed: blockRoot, completedEnvelope: persisted}}
 			f := &ForkChoiceStore{

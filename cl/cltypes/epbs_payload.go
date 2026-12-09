@@ -965,6 +965,27 @@ func (s *SignedExecutionPayloadEnvelope) EncodingSizeSSZ() int {
 	return 4 + solid.SignatureSize(signatureVersion(s.pq)) + s.Message.EncodingSizeSSZ()
 }
 
+// SignatureBytes returns the BLS signature before PQ and the XMSS signature from PQ.
+func (s *SignedExecutionPayloadEnvelope) SignatureBytes() []byte {
+	if s.pq {
+		return s.XMSSSignature
+	}
+	return s.Signature[:]
+}
+
+// SetSignatureBytes sets a BLS or an XMSS signature; the length tells them apart.
+func (s *SignedExecutionPayloadEnvelope) SetSignatureBytes(signature []byte) error {
+	switch len(signature) {
+	case len(common.Bytes96{}):
+		s.pq, s.Signature = false, common.Bytes96(signature)
+	case clparams.XMSSSignatureSize:
+		s.pq, s.XMSSSignature = true, bytes.Clone(signature)
+	default:
+		return fmt.Errorf("execution payload envelope signature has unknown length %d", len(signature))
+	}
+	return nil
+}
+
 func (s *SignedExecutionPayloadEnvelope) Clone() clonable.Clonable {
 	var message *ExecutionPayloadEnvelope
 	if s.Message != nil {

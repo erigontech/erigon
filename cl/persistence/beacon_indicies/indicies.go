@@ -237,11 +237,12 @@ func WriteExecutionBlockHash(tx kv.RwTx, blockRoot, blockHash common.Hash) error
 	return tx.Put(kv.BlockRootToBlockHash, blockRoot[:], blockHash[:])
 }
 
-func WriteExecutionPayloadEnvelopeSignature(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature common.Bytes96) error {
-	return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, blockRoot), signature[:])
+// WriteExecutionPayloadEnvelopeSignature stores a BLS signature before PQ and an XMSS signature from PQ.
+func WriteExecutionPayloadEnvelopeSignature(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature []byte) error {
+	return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, blockRoot), signature)
 }
 
-func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature common.Bytes96) error {
+func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature []byte) error {
 	_, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
 	if err != nil || found {
 		return err
@@ -249,17 +250,16 @@ func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blo
 	return WriteExecutionPayloadEnvelopeSignature(tx, slot, blockRoot, signature)
 }
 
-func ReadExecutionPayloadEnvelopeSignature(tx kv.Tx, slot uint64, blockRoot common.Hash) (common.Bytes96, bool, error) {
+// ReadExecutionPayloadEnvelopeSignature treats a value that is neither a BLS nor an XMSS signature as absent.
+func ReadExecutionPayloadEnvelopeSignature(tx kv.Tx, slot uint64, blockRoot common.Hash) ([]byte, bool, error) {
 	value, err := tx.GetOne(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, blockRoot))
 	if err != nil {
-		return common.Bytes96{}, false, err
+		return nil, false, err
 	}
-	if len(value) != len(common.Bytes96{}) {
-		return common.Bytes96{}, false, nil
+	if len(value) != len(common.Bytes96{}) && len(value) != clparams.XMSSSignatureSize {
+		return nil, false, nil
 	}
-	var signature common.Bytes96
-	copy(signature[:], value)
-	return signature, true, nil
+	return bytes.Clone(value), true, nil
 }
 
 // WriteExecutionPayloadEnvelopeIndicies writes execution block number and hash indices
@@ -443,16 +443,7 @@ func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, c
 		}
 	}
 
-	if err := WriteBeaconBlockHeaderAndIndicies(tx, &cltypes.SignedBeaconBlockHeader{
-		Signature: block.Signature,
-		Header: &cltypes.BeaconBlockHeader{
-			Slot:          block.Block.Slot,
-			ParentRoot:    block.Block.ParentRoot,
-			ProposerIndex: block.Block.ProposerIndex,
-			Root:          block.Block.StateRoot,
-			BodyRoot:      bodyRoot,
-		},
-	}, canonical); err != nil {
+	if err := WriteBeaconBlockHeaderAndIndicies(tx, block.SignedBeaconBlockHeaderWithBodyRoot(bodyRoot), canonical); err != nil {
 		return err
 	}
 	return nil
@@ -565,7 +556,11 @@ func ReadSignedHeaderByBlockRoot(tx kv.Tx, blockRoot common.Hash) (*cltypes.Sign
 	if len(headerBytes) == 0 {
 		return nil, false, nil
 	}
-	if err := h.DecodeSSZ(headerBytes, 0); err != nil {
+	version := clparams.Phase0Version
+	if len(headerBytes) == h.Header.EncodingSizeSSZ()+clparams.XMSSSignatureSize {
+		version = clparams.PQVersion
+	}
+	if err := h.DecodeSSZ(headerBytes, int(version)); err != nil {
 		return nil, false, fmt.Errorf("failed to decode BeaconHeader: %w", err)
 	}
 	canonical, err := ReadCanonicalBlockRoot(tx, h.Header.Slot)

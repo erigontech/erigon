@@ -29,7 +29,7 @@ type envelopeIndexRepairEntry struct {
 	slot        uint64
 	blockNumber uint64
 	blockHash   common.Hash
-	signature   common.Bytes96
+	signature   []byte
 }
 
 const envelopeIndexRepairCapacity = queueCacheSize * 2
@@ -42,7 +42,7 @@ type envelopeIndexRepairToken struct {
 	slot        uint64
 	blockNumber uint64
 	blockHash   common.Hash
-	signature   common.Bytes96
+	signature   []byte
 }
 
 type envelopeIndexRepairTracker struct {
@@ -81,7 +81,7 @@ func (t *envelopeIndexRepairTracker) add(root common.Hash, capacity int) (envelo
 	return tokenForEnvelopeIndexRepair(root, t.entries[root]), true
 }
 
-func (t *envelopeIndexRepairTracker) setValues(token envelopeIndexRepairToken, slot, blockNumber uint64, blockHash common.Hash, signature common.Bytes96) envelopeIndexRepairToken {
+func (t *envelopeIndexRepairTracker) setValues(token envelopeIndexRepairToken, slot, blockNumber uint64, blockHash common.Hash, signature []byte) envelopeIndexRepairToken {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	entry, ok := t.entries[token.root]

@@ -17,6 +17,7 @@
 package envelope_history
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -119,6 +120,24 @@ func TestRebuildRoundTrip(t *testing.T) {
 	require.Equal(t, byte(12), rebuilt.Message.Payload.BlockAccessList.Bytes()[0])
 }
 
+func TestRebuildPQKeepsXMSSSignature(t *testing.T) {
+	fixture := newRebuildFixtureForVersion(t, clparams.PQVersion, []byte{12, 13, 14})
+	rebuilt, err := fixture.rebuild(t, t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt)
+
+	gotSSZ, err := rebuilt.EncodeSSZ(nil)
+	require.NoError(t, err)
+	decoded := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&clparams.MainnetBeaconConfig, clparams.PQVersion)}
+	require.NoError(t, decoded.DecodeSSZ(gotSSZ, int(clparams.PQVersion)))
+	require.Equal(t, fixture.want.XMSSSignature, decoded.XMSSSignature)
+	wantRoot, err := fixture.want.HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := rebuilt.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+}
+
 func TestRebuildRejectsPayloadThatDoesNotMatchBid(t *testing.T) {
 	fixture := newRebuildFixture(t)
 	fixture.engine.body.Transactions = []hexutil.Bytes{{0x01}}
@@ -148,6 +167,14 @@ func TestRebuildSkipsUnavailableDatabaseStateBeforeCallingEL(t *testing.T) {
 			change: func(t *testing.T, fixture *rebuildFixture) {
 				require.NoError(t, fixture.db.Update(t.Context(), func(tx kv.RwTx) error {
 					return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(fixture.block.Block.Slot, fixture.root), []byte{1, 2, 3})
+				}))
+			},
+		},
+		{
+			name: "XMSS-sized signature for a Gloas block",
+			change: func(t *testing.T, fixture *rebuildFixture) {
+				require.NoError(t, fixture.db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, fixture.block.Block.Slot, fixture.root, make([]byte, clparams.XMSSSignatureSize))
 				}))
 			},
 		},
@@ -444,11 +471,15 @@ func newRebuildFixture(t *testing.T) *rebuildFixture {
 }
 
 func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
+	return newRebuildFixtureForVersion(t, clparams.GloasVersion, bal)
+}
+
+func newRebuildFixtureForVersion(t *testing.T, version clparams.StateVersion, bal []byte) *rebuildFixture {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	reader := tests.NewMockBlockReader()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
+	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, version)
 	payload := cltypes.NewEth1Block(clparams.GloasVersion, &cfg)
 	payload.ParentHash = common.Hash{1}
 	payload.FeeRecipient = common.Address{2}
@@ -473,7 +504,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	header, err := payload.RlpHeader(&parentRoot, requestsHash, nil)
 	require.NoError(t, err)
 
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, version)
 	block.Block.Slot = payload.SlotNumber
 	block.Block.ParentRoot = parentRoot
 	bid := block.Block.Body.SignedExecutionPayloadBid.Message
@@ -489,7 +520,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 
-	child := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	child := cltypes.NewSignedBeaconBlock(&cfg, version)
 	child.Block.Slot = block.Block.Slot + 2
 	child.Block.ParentRoot = root
 	child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = payload.BlockHash
@@ -498,7 +529,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	require.NoError(t, err)
 	reader.U[block.Block.Slot] = block
 	reader.U[child.Block.Slot] = child
-	signature := common.Bytes96{17}
+	signature := bytes.Repeat([]byte{17}, solid.SignatureSize(version))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := beacon_indicies.MarkRootCanonical(tx, block.Block.Slot, root); err != nil {
 			return err
@@ -522,8 +553,8 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 			BeaconBlockRoot:       root,
 			ParentBeaconBlockRoot: parentRoot,
 		},
-		Signature: signature,
 	}
+	require.NoError(t, want.SetSignatureBytes(signature))
 	return &rebuildFixture{
 		reader:    reader,
 		db:        db,

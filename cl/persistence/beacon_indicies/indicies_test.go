@@ -166,7 +166,7 @@ func TestReadExecutionPayloadEnvelopeSignatureNotFound(t *testing.T) {
 		signature, found, err := ReadExecutionPayloadEnvelopeSignature(tx, 12, common.Hash{1})
 		require.NoError(t, err)
 		require.False(t, found)
-		require.Zero(t, signature)
+		require.Nil(t, signature)
 		return nil
 	}))
 }
@@ -176,22 +176,28 @@ func TestExecutionPayloadEnvelopeSignatureRoundTrip(t *testing.T) {
 	defer db.Close()
 
 	const slot = uint64(12)
-	root := common.Hash{1}
-	signature := common.Bytes96{2, 3, 4}
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return WriteExecutionPayloadEnvelopeSignature(tx, slot, root, signature)
-	}))
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		got, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
-		require.NoError(t, err)
-		require.True(t, found)
-		require.Equal(t, signature, got)
-		return nil
-	}))
+	for _, signature := range [][]byte{
+		bytes.Repeat([]byte{2}, len(common.Bytes96{})),
+		bytes.Repeat([]byte{3}, clparams.XMSSSignatureSize),
+	} {
+		t.Run(fmt.Sprintf("length=%d", len(signature)), func(t *testing.T) {
+			root := common.Hash{1}
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return WriteExecutionPayloadEnvelopeSignature(tx, slot, root, signature)
+			}))
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				got, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, signature, got)
+				return nil
+			}))
+		})
+	}
 }
 
 func TestReadExecutionPayloadEnvelopeSignatureTreatsWrongLengthAsAbsent(t *testing.T) {
-	for _, length := range []int{0, 95, 97} {
+	for _, length := range []int{0, 95, 97, clparams.XMSSSignatureSize - 1, clparams.XMSSSignatureSize + 1} {
 		t.Run(fmt.Sprintf("length=%d", length), func(t *testing.T) {
 			db := setupTestDB(t)
 			defer db.Close()
@@ -205,7 +211,7 @@ func TestReadExecutionPayloadEnvelopeSignatureTreatsWrongLengthAsAbsent(t *testi
 				signature, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
 				require.NoError(t, err)
 				require.False(t, found)
-				require.Zero(t, signature)
+				require.Nil(t, signature)
 				return nil
 			}))
 		})
@@ -214,13 +220,14 @@ func TestReadExecutionPayloadEnvelopeSignatureTreatsWrongLengthAsAbsent(t *testi
 
 func TestWriteExecutionPayloadEnvelopeSignatureIfAbsent(t *testing.T) {
 	validSignature := common.Bytes96{1}
+	replacement := common.Bytes96{2}
 	for _, test := range []struct {
 		name     string
 		stored   []byte
-		expected common.Bytes96
+		expected []byte
 	}{
-		{name: "malformed row is replaced", stored: make([]byte, 95), expected: common.Bytes96{2}},
-		{name: "valid row is kept", stored: validSignature[:], expected: validSignature},
+		{name: "malformed row is replaced", stored: make([]byte, 95), expected: replacement[:]},
+		{name: "valid row is kept", stored: validSignature[:], expected: validSignature[:]},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := setupTestDB(t)
@@ -228,12 +235,11 @@ func TestWriteExecutionPayloadEnvelopeSignatureIfAbsent(t *testing.T) {
 
 			const slot = uint64(12)
 			root := common.Hash{1}
-			replacement := common.Bytes96{2}
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				if err := tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, root), test.stored); err != nil {
 					return err
 				}
-				return WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, slot, root, replacement)
+				return WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, slot, root, replacement[:])
 			}))
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				signature, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
@@ -425,6 +431,28 @@ func TestReadBeaconBlockHeader(t *testing.T) {
 	require.Equal(t, headerRoot, blockRoot)
 }
 
+func TestPQBlockHeaderKeepsXMSSSignature(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	block.Block.Slot = 56
+	block.Block.ParentRoot = common.Hash{1}
+	block.XMSSSignature = bytes.Repeat([]byte{0x90}, clparams.XMSSSignatureSize)
+	require.NoError(t, WriteBeaconBlockAndIndicies(tx, block, true))
+
+	blockRoot, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	header, canonical, err := ReadSignedHeaderByBlockRoot(tx, blockRoot)
+	require.NoError(t, err)
+	require.True(t, canonical)
+	require.Equal(t, block.XMSSSignature, header.XMSSSignature)
+	wantRoot, err := block.SignedBeaconBlockHeader().HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := header.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+}
+
 func TestWriteExecutionBlockNumber(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -538,8 +566,9 @@ func TestPruneBlocksPrunesExecutionPayloadEnvelopeSignaturesBeforeSlot(t *testin
 
 	rootBefore := common.Hash{1}
 	rootAt := common.Hash{2}
-	require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 11, rootBefore, common.Bytes96{1}))
-	require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 12, rootAt, common.Bytes96{2}))
+	signatureAt := bytes.Repeat([]byte{2}, 96)
+	require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 11, rootBefore, make([]byte, 96)))
+	require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 12, rootAt, signatureAt))
 
 	require.NoError(t, PruneBlocks(tx, 12))
 
@@ -549,7 +578,7 @@ func TestPruneBlocksPrunesExecutionPayloadEnvelopeSignaturesBeforeSlot(t *testin
 	signature, found, err := ReadExecutionPayloadEnvelopeSignature(tx, 12, rootAt)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, common.Bytes96{2}, signature)
+	require.Equal(t, signatureAt, signature)
 }
 
 func TestPruneBlocksLimitRemovesBoundedNumberOfBlocks(t *testing.T) {

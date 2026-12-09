@@ -363,10 +363,10 @@ func TestCleanupAndPruningFollowsBlockArchivePolicyForEnvelopeSignatures(t *test
 				if err := beacon_indicies.WriteHighestFinalized(tx, head); err != nil {
 					return err
 				}
-				if err := beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slotBefore, rootBefore, common.Bytes96{1}); err != nil {
+				if err := beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slotBefore, rootBefore, make([]byte, 96)); err != nil {
 					return err
 				}
-				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slotAt, rootAt, common.Bytes96{2})
+				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slotAt, rootAt, make([]byte, 96))
 			}))
 
 			clock.EXPECT().GetCurrentSlot().Return(head)
@@ -481,7 +481,7 @@ func TestCleanupAndPruningBoundsEnvelopeSignaturesPrunedPerRun(t *testing.T) {
 			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), []byte{1}); err != nil {
 				return err
 			}
-			if err := beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slot, root, common.Bytes96{1}); err != nil {
+			if err := beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slot, root, make([]byte, 96)); err != nil {
 				return err
 			}
 		}
