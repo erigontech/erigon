@@ -23,10 +23,11 @@ import (
 // targetBalanceCache holds, for the state's current and previous epoch, the sum of the effective balance of
 // every unslashed validator that is active in that epoch and has TIMELY_TARGET in that epoch's participation.
 type targetBalanceCache struct {
-	valid    bool
-	epoch    uint64
-	previous uint64
-	current  uint64
+	valid     bool
+	epoch     uint64
+	startSlot uint64
+	previous  uint64
+	current   uint64
 }
 
 func (b *BeaconState) epoch() uint64 {
@@ -43,7 +44,8 @@ func (b *BeaconState) CachedTargetBalances() (previous, current uint64, ok bool)
 
 // SetCachedTargetBalances stores sums computed for the state as it is now.
 func (b *BeaconState) SetCachedTargetBalances(previous, current uint64) {
-	b.targetBalances = targetBalanceCache{valid: true, epoch: b.epoch(), previous: previous, current: current}
+	epoch := b.epoch()
+	b.targetBalances = targetBalanceCache{valid: true, epoch: epoch, startSlot: epoch * b.beaconConfig.SlotsPerEpoch, previous: previous, current: current}
 }
 
 func (b *BeaconState) invalidateTargetBalances() {
@@ -51,7 +53,7 @@ func (b *BeaconState) invalidateTargetBalances() {
 }
 
 func (b *BeaconState) targetCacheLive() bool {
-	if b.targetBalances.valid && b.targetBalances.epoch != b.epoch() {
+	if b.targetBalances.valid && (b.slot < b.targetBalances.startSlot || b.slot-b.targetBalances.startSlot >= b.beaconConfig.SlotsPerEpoch) {
 		b.targetBalances.valid = false
 	}
 	return b.targetBalances.valid
@@ -90,4 +92,25 @@ func (b *BeaconState) updateTargetBalances(index int, change func()) {
 	newPrevious, newCurrent := b.targetContribution(index)
 	b.targetBalances.previous += newPrevious - oldPrevious
 	b.targetBalances.current += newCurrent - oldCurrent
+}
+
+// adjustTargetBalancesForParticipation applies a change of one validator's TIMELY_TARGET bit to a live cache.
+func (b *BeaconState) adjustTargetBalancesForParticipation(isCurrentEpoch bool, index int, hasTarget bool) {
+	v := b.validators.Get(index)
+	epoch := b.targetBalances.epoch
+	total := &b.targetBalances.current
+	if !isCurrentEpoch {
+		total = &b.targetBalances.previous
+		if epoch > 0 {
+			epoch--
+		}
+	}
+	if v.Slashed() || !v.Active(epoch) {
+		return
+	}
+	if hasTarget {
+		*total += v.EffectiveBalance()
+	} else {
+		*total -= v.EffectiveBalance()
+	}
 }

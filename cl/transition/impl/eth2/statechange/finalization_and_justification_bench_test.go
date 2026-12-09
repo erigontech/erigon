@@ -17,6 +17,7 @@
 package statechange
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,17 +51,21 @@ func benchmarkAttestationParticipation(b *testing.B, warmCache bool) {
 	s := newRewardsTestState(b, 2_400_000)
 	upgradeTo(b, s, clparams.FuluVersion)
 	cfg := s.BeaconConfig()
-	for i := range attesters {
-		s.SetEpochParticipationForValidatorIndex(true, 4*i+3, 0)
+	perm := rand.New(rand.NewSource(1)).Perm(s.ValidatorLength())
+	for _, index := range perm {
+		s.SetEpochParticipationForValidatorIndex(true, index, 0)
 	}
 	if warmCache {
 		require.NoError(b, ProcessJustificationBitsAndFinality(s, nil))
 	}
 	flagIndexes := []int{int(cfg.TimelySourceFlagIndex), int(cfg.TimelyTargetFlagIndex), int(cfg.TimelyHeadFlagIndex)}
+	sets := len(perm) / attesters
 	b.ReportAllocs()
-	for b.Loop() {
-		for i := range attesters {
-			index := 4*i + 3
+	for n := 0; b.Loop(); n++ {
+		set := perm[n%sets*attesters:][:attesters]
+		for _, index := range set {
+			_, err := s.ValidatorEffectiveBalance(index)
+			require.NoError(b, err)
 			flags := cltypes.ParticipationFlags(0)
 			for _, flagIndex := range flagIndexes {
 				flags = flags.Add(flagIndex)
@@ -68,8 +73,8 @@ func benchmarkAttestationParticipation(b *testing.B, warmCache bool) {
 			}
 		}
 		b.StopTimer()
-		for i := range attesters {
-			s.SetEpochParticipationForValidatorIndex(true, 4*i+3, 0)
+		for _, index := range set {
+			s.SetEpochParticipationForValidatorIndex(true, index, 0)
 		}
 		b.StartTimer()
 	}
