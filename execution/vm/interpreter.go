@@ -116,6 +116,7 @@ type CallContext struct {
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
+	refund          uint64 // the transaction's refund counter before the traced opcode
 }
 
 // maxFrameSlotMisses is how many fills a frame makes without a hit before it stops caching.
@@ -399,6 +400,12 @@ func (ctx *CallContext) CodeHash() accounts.CodeHash {
 	return ctx.Contract.CodeHash
 }
 
+// RefundBeforeOpcode returns the transaction's refund counter from before the current
+// opcode, which its gas function may have changed since. Only traced runs set it.
+func (ctx *CallContext) RefundBeforeOpcode() uint64 {
+	return ctx.refund
+}
+
 func (ctx *CallContext) Gas() mdgas.MdGas {
 	if ctx.frameContext != nil {
 		return mdgas.MdGas{Execution: ctx.gas, State: ctx.frameContext.StateGasLeft()}
@@ -674,6 +681,7 @@ run:
 			logged = false
 			pcCopy = pc
 			oldGas = callContext.Gas()
+			callContext.refund = evm.intraBlockState.GetRefund()
 		}
 		// Get the operation from the jump table and validate the stack to ensure there are
 		// enough stack items available to perform the operation.

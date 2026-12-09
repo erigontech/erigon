@@ -41,6 +41,7 @@ type OpContext interface {
 	CallInput() []byte
 	Code() []byte
 	CodeHash() accounts.CodeHash
+	RefundBeforeOpcode() uint64
 }
 
 // IntraBlockState gives tracers access to the whole state.
