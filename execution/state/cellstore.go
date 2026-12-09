@@ -81,9 +81,6 @@ func (s *cellStore[T]) newCell() *WriteCell[T] {
 	c := s.free[n-1]
 	s.free[n-1] = nil
 	s.free = s.free[:n-1]
-	c.state.Store(0)
-	var zero T
-	c.Value, c.valStatus, c.accSource = zero, 0, 0
 	return c
 }
 
@@ -331,6 +328,7 @@ func (s *cellStore[T]) reset() {
 	// recycles the write-sets, clearing every VersionedWrite.cell, before RecycleVersionMap).
 	n := int(cur.n.Load())
 	for i := range n {
+		*cur.cells[i] = WriteCell[T]{}
 		s.free = append(s.free, cur.cells[i])
 		cur.cells[i] = nil
 	}

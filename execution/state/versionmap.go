@@ -669,6 +669,7 @@ func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	vm.baseTxNum.Store(0)
 	vm.writeSeq.Store(0)
 	vm.derivedRemovals = nil
+	vm.adoptedCode = nil
 	vm.stamps = nil
 	vm.fieldMissHook = nil
 	vm.absentAccountHook = nil
