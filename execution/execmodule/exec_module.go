@@ -374,9 +374,10 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 	return cache.NewDefaultStateCache()
 }
 
-// Close releases the domain state cache's reservation in the shared memory
-// envelope.
+// Close closes and clears the module's execution context and releases the
+// domain state cache's reservation in the shared memory envelope.
 func (e *ExecModule) Close() {
+	e.closeModuleContext()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}

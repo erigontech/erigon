@@ -65,6 +65,7 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	dst.previousJustifiedCheckpoint = b.previousJustifiedCheckpoint
 	dst.justificationBits = b.justificationBits.Copy()
 	if b.version == clparams.Phase0Version {
+		setUint64ListProgressiveHashing(dst.inactivityScores, false)
 		dst.init()
 		return nil
 	}

@@ -1297,7 +1297,7 @@ func TestCallMethodsRejectBlockAheadOfExecution(t *testing.T) {
 		"latest": rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber),
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := api.Call(m.Ctx, args, &selector, nil, nil)
+			_, err := ethCall(api, m.Ctx, args, &selector, nil, nil)
 			require.ErrorContains(t, err, "not executed")
 
 			_, err = api.EstimateGas(m.Ctx, &args, &selector, nil, nil)
@@ -2875,7 +2875,7 @@ func TestCall_PublishCycleDuringTxAcquisition(t *testing.T) {
 
 	to := common.HexToAddress("0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e")
 	blockNr := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(h.overlayHeader.Number.Uint64()))
-	_, err := api.Call(h.m.Ctx, ethapi.CallArgs{From: &h.m.Address, To: &to}, &blockNr, nil, nil)
+	_, err := ethCall(api, h.m.Ctx, ethapi.CallArgs{From: &h.m.Address, To: &to}, &blockNr, nil, nil)
 	require.NoError(t, err,
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
 }
