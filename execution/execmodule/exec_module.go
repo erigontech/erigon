@@ -989,7 +989,8 @@ func (e *ExecModule) purgeBlockData(ctx context.Context, baseTx kv.TemporalTx, p
 		// Use the pre-purge snapshot for those reads, then restore the overlay's backing transaction
 		// before the caller closes baseTx.
 		overlay := e.currentContext.BlockOverlay()
-		defer overlay.UpdateTxn(overlay.UnderlyingTx())
+		originalTx := overlay.UnderlyingTx()
+		defer overlay.UpdateTxn(originalTx)
 		overlay.UpdateTxn(baseTx)
 		return purge(overlay)
 	}

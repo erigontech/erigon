@@ -419,7 +419,7 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 		purgeErr      error
 		wantHash      *common.Hash
 	}{
-		{name: "unknown parent", parent: posParent, canonicalHash: common.Hash{0x99}},
+		{name: "stored parent awaiting validation", parent: posParent},
 		{name: "canonical parent", parent: posParent, canonicalHash: posHash, wantHash: &posHash},
 		{name: "validated side-chain parent", parent: posParent, validatedHash: posHash, wantHash: &posHash},
 		{name: "proof-of-work parent", parent: powParent, canonicalHash: powParent.Hash(), wantHash: new(common.Hash)},
