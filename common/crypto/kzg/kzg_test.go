@@ -344,10 +344,8 @@ func TestRecoverBlob(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d: failed to recover blob with %d cells: %v", iter, numCells, err)
 		}
-		for i := range d.blobs {
-			if recovered[i] != d.blobs[i] {
-				t.Fatalf("iter %d: recovered blob %d does not match original", iter, i)
-			}
+		if !slices.Equal(recovered, d.blobs) {
+			t.Fatalf("iter %d: recovered blobs do not match the originals", iter)
 		}
 	}
 }
