@@ -385,6 +385,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					}
 				}
 			}
+			labNewPayloadStart := time.Now()
 			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, func() error {
 				_, _, admissionErr = f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
 				return admissionErr
@@ -402,6 +403,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				defer f.inFlightInvalidPayloads.Delete(publishedInvalidHash)
 			}
 			log.Trace("[OnBlock] NewPayload", "status", payloadStatus, "blockSlot", block.Block.Slot)
+			log.Debug("[lab25446] newPayload", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "ms", time.Since(labNewPayloadStart).Milliseconds(), "status", payloadStatus)
 			f.invalidateCachedHead()
 			// Report a stale block exactly as the post-EL recheck below does, so the same
 			// admission verdict does not answer gossip differently depending on timing.
@@ -690,6 +692,7 @@ func (f *ForkChoiceStore) checkPreGloasBlockDataAvailability(ctx context.Context
 						log.Warn("failed to schedule deferred column data sync", "slot", block.Block.Slot, "blockRoot", blockRoot, "err", err)
 					}
 				}
+				log.Debug("[lab25446] da miss", "slot", block.Block.Slot, "root", blockRoot)
 				return ErrEIP7594ColumnDataNotAvailable
 			}
 		} else if block.Version() >= clparams.DenebVersion {

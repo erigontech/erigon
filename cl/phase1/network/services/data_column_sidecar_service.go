@@ -298,6 +298,7 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	}
 
 	blockRoot, err := blockHeader.HashSSZ()
+	log.Debug("[lab25446] column", "slot", blockHeader.Slot, "root", common.Hash(blockRoot), "index", msg.Index)
 	if err != nil {
 		return fmt.Errorf("failed to get block root: %w", err)
 	}

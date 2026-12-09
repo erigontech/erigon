@@ -519,7 +519,9 @@ func (b *blockService) importColumnsFromELBlobsCore(ctx context.Context, block *
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
+	log.Debug("[lab25446] el getBlobs start", "slot", block.Block.Slot, "root", blockRoot, "blobs", len(versionedHashes))
 	blobs, proofs, err := b.engine.GetBlobs(ctx, versionedHashes, block.Version())
+	log.Debug("[lab25446] el getBlobs end", "slot", block.Block.Slot, "root", blockRoot, "got", len(blobs), "err", err)
 	if err != nil {
 		log.Debug("[blockService] engine_getBlobsV2 failed", "slot", block.Block.Slot, "blockRoot", blockRoot, "err", err)
 		return blockRoot, true
