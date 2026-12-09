@@ -1468,6 +1468,5 @@ func readGenesis(chain string) *types.Genesis {
 	if err != nil || spec.Genesis == nil {
 		panic(fmt.Errorf("genesis is nil. probably you passed wrong --chain: %w", err))
 	}
-	_ = spec.Genesis.Alloc // nil check
-	return spec.Genesis
+	return spec.Genesis()
 }
