@@ -68,13 +68,3 @@ func (c *MdbxCursor) PutBatcher() kv.PutBatcher {
 		return c.c.PutBatch(b, 0)
 	}}
 }
-
-// DupUpsertBatcher returns a batched writer for a table where the first
-// prefixLen bytes of a value work as a second part of the key. A pair replaces
-// the value of its key that starts with the same prefix, and is added when the
-// key has no such value.
-func (c *MdbxDupSortCursor) DupUpsertBatcher(prefixLen uint) kv.PutBatcher {
-	return &putBatcher{table: c.bucketName, write: func(b *mdbx.PutBatch) (int, error) {
-		return c.c.UpsertDupBatch(b, prefixLen)
-	}}
-}
