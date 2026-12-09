@@ -39,6 +39,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -108,6 +109,8 @@ type Aggregator struct {
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
+	deferredReceiptWarnings [kv.DomainLen]rate.Sometimes
+
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
@@ -160,6 +163,9 @@ func newAggregator(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*
 		workers:            workersCfg{merge: dbg.MergeWorkers, collateAndBuild: dbg.CollateWorkers},
 
 		produce: true,
+	}
+	for id := range a.deferredReceiptWarnings {
+		a.deferredReceiptWarnings[id].Interval = time.Minute
 	}
 	empty := &aggregatorVisible{}
 	a.visible.Store(empty)
@@ -1091,13 +1097,23 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 
 		g.Go(func() error {
 			if firstStepNotInFiles == 0 && step > 0 && (d.Name == kv.ReceiptDomain || d.Name == kv.RCacheDomain) {
-				var first kv.Step
+				var oldestStep kv.Step
 				err := db.View(workerCtx, func(tx kv.Tx) (err error) {
-					first, err = d.firstReceiptStepInDB(tx)
+					oldestStep, err = d.firstReceiptStepInDB(tx)
 					return err
 				})
-				if err != nil || first != step {
+				if err != nil {
 					return err
+				}
+				if oldestStep < step {
+					a.deferredReceiptWarnings[id].Do(func() {
+						a.logger.Warn("[snapshots] first receipt snapshot deferred because MDBX holds older receipts",
+							"domain", d.Name, "attemptedStep", step, "oldestPendingStep", oldestStep,
+							"action", "rebuild snapshots for this domain offline with integration stage_custom_trace (see cmd/integration/Readme.md)")
+					})
+				}
+				if oldestStep != step {
+					return nil
 				}
 			}
 			var collation Collation
