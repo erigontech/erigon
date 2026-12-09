@@ -24,6 +24,7 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -38,6 +39,13 @@ var (
 	_ ssz2.SizedObjectSSZ = (*BuilderPQRegistration)(nil)
 )
 
+const (
+	SizeValidatorPQRegistrationRequest = length.Addr + length.Bytes48 + length.Bytes64
+	SizeValidatorPQRegistration        = 8 + length.Bytes64
+	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Hash
+	SizeBuilderPQRegistration          = length.Bytes48 + length.Hash
+)
+
 type (
 	ValidatorPQRegistrationRequests = solid.ListSSZ[*ValidatorPQRegistrationRequest]
 	ValidatorPQRegistrations        = solid.ListSSZ[*ValidatorPQRegistration]
@@ -46,19 +54,19 @@ type (
 )
 
 func NewValidatorPQRegistrationRequests(decodeLimit int) *ValidatorPQRegistrationRequests {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistrationRequest](decodeLimit, 132)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistrationRequest](decodeLimit, SizeValidatorPQRegistrationRequest)
 }
 
 func NewValidatorPQRegistrations(decodeLimit int) *ValidatorPQRegistrations {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](decodeLimit, 72)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](decodeLimit, SizeValidatorPQRegistration)
 }
 
 func NewBuilderPQRegistrationRequests(decodeLimit int) *BuilderPQRegistrationRequests {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistrationRequest](decodeLimit, 100)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistrationRequest](decodeLimit, SizeBuilderPQRegistrationRequest)
 }
 
 func NewBuilderPQRegistrations(decodeLimit int) *BuilderPQRegistrations {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](decodeLimit, 80)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](decodeLimit, SizeBuilderPQRegistration)
 }
 
 type ValidatorPQRegistrationRequest struct {
@@ -70,8 +78,10 @@ type ValidatorPQRegistrationRequest struct {
 func (r *ValidatorPQRegistrationRequest) Clone() clonable.Clonable {
 	return &ValidatorPQRegistrationRequest{}
 }
-func (r *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int { return 132 }
-func (*ValidatorPQRegistrationRequest) Static() bool           { return true }
+func (r *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int {
+	return SizeValidatorPQRegistrationRequest
+}
+func (*ValidatorPQRegistrationRequest) Static() bool { return true }
 func (r *ValidatorPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
 }
@@ -93,7 +103,7 @@ type ValidatorPQRegistration struct {
 }
 
 func (r *ValidatorPQRegistration) Clone() clonable.Clonable { return &ValidatorPQRegistration{} }
-func (r *ValidatorPQRegistration) EncodingSizeSSZ() int     { return 72 }
+func (r *ValidatorPQRegistration) EncodingSizeSSZ() int     { return SizeValidatorPQRegistration }
 func (*ValidatorPQRegistration) Static() bool               { return true }
 func (r *ValidatorPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.ValidatorIndex, r.PQData[:])
@@ -119,7 +129,7 @@ type BuilderPQRegistrationRequest struct {
 func (r *BuilderPQRegistrationRequest) Clone() clonable.Clonable {
 	return &BuilderPQRegistrationRequest{}
 }
-func (r *BuilderPQRegistrationRequest) EncodingSizeSSZ() int { return 100 }
+func (r *BuilderPQRegistrationRequest) EncodingSizeSSZ() int { return SizeBuilderPQRegistrationRequest }
 func (*BuilderPQRegistrationRequest) Static() bool           { return true }
 func (r *BuilderPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
@@ -142,7 +152,7 @@ type BuilderPQRegistration struct {
 }
 
 func (r *BuilderPQRegistration) Clone() clonable.Clonable { return &BuilderPQRegistration{} }
-func (r *BuilderPQRegistration) EncodingSizeSSZ() int     { return 80 }
+func (r *BuilderPQRegistration) EncodingSizeSSZ() int     { return SizeBuilderPQRegistration }
 func (*BuilderPQRegistration) Static() bool               { return true }
 func (r *BuilderPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.BuilderPubkey[:], r.PQData[:])

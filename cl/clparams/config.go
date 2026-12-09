@@ -818,6 +818,9 @@ type BeaconChainConfig struct {
 	BuilderExitRequestType         ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                          // BuilderExitRequestType is the type for builder exit requests.
 	PayloadBuilderVersion          uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                       // PayloadBuilderVersion is the version for execution payload builders.
 
+	ValidatorPqRegistrationRequestType ConfigByte `yaml:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"`
+	BuilderPqRegistrationRequestType   ConfigByte `yaml:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE"`
+
 	// EIP7892 - Blob Schedule
 	BlobSchedule []BlobParameters `yaml:"BLOB_SCHEDULE" spec:"true" json:"BLOB_SCHEDULE"` // Schedule of blob limits per epoch
 
@@ -1326,6 +1329,9 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	BuilderDepositRequestType:      0x03,
 	BuilderExitRequestType:         0x04,
 	PayloadBuilderVersion:          0,
+
+	ValidatorPqRegistrationRequestType: 0x05,
+	BuilderPqRegistrationRequestType:   0x06,
 
 	// Fulu
 	ValidatorCustodyRequirement:      8,

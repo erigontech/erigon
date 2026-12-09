@@ -21,8 +21,8 @@ var (
 )
 
 // ExecutionRequests groups execution-layer requests carried by a payload.
-// Electra defines deposits, withdrawals, and consolidations; Gloas adds builder
-// deposits and exits.
+// Electra defines deposits, withdrawals, and consolidations. Gloas adds builder
+// deposits and exits. EIP-8483 adds validator and builder PQ registrations.
 type ExecutionRequests struct {
 	Deposits                        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
 	Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
@@ -93,10 +93,10 @@ func (e *ExecutionRequests) ensureLists() {
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
 		if e.ValidatorPQRegistrationRequests == nil {
-			e.ValidatorPQRegistrationRequests = NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(132))
+			e.ValidatorPQRegistrationRequests = NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(SizeValidatorPQRegistrationRequest))
 		}
 		if e.BuilderPQRegistrationRequests == nil {
-			e.BuilderPQRegistrationRequests = NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(100))
+			e.BuilderPQRegistrationRequests = NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(SizeBuilderPQRegistrationRequest))
 		}
 	}
 }
@@ -385,10 +385,10 @@ func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if err := e.ValidatorPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(132)); err != nil {
+		if err := e.ValidatorPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(SizeValidatorPQRegistrationRequest)); err != nil {
 			return fmt.Errorf("validator PQ registrations exceed decoder resource limit: %w", err)
 		}
-		if err := e.BuilderPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(100)); err != nil {
+		if err := e.BuilderPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(SizeBuilderPQRegistrationRequest)); err != nil {
 			return fmt.Errorf("builder PQ registrations exceed decoder resource limit: %w", err)
 		}
 	}
@@ -432,8 +432,8 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 		Consolidations:                  newConsolidations,
 		BuilderDeposits:                 newBuilderDeposits,
 		BuilderExits:                    newBuilderExits,
-		ValidatorPQRegistrationRequests: NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(132)),
-		BuilderPQRegistrationRequests:   NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(100)),
+		ValidatorPQRegistrationRequests: NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(SizeValidatorPQRegistrationRequest)),
+		BuilderPQRegistrationRequests:   NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(SizeBuilderPQRegistrationRequest)),
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return err
@@ -588,14 +588,14 @@ func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hex
 			if err := out.BuilderExits.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
-		case 0x05:
+		case byte(cfg.ValidatorPqRegistrationRequestType):
 			if version != clparams.EIP8483Version {
 				return nil, errors.New("validator PQ registration request outside eip8483")
 			}
 			if err := out.ValidatorPQRegistrationRequests.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
-		case 0x06:
+		case byte(cfg.BuilderPqRegistrationRequestType):
 			if version != clparams.EIP8483Version {
 				return nil, errors.New("builder PQ registration request outside eip8483")
 			}
