@@ -4165,7 +4165,7 @@ func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
 	batch.txns[1].reason = txpoolcfg.Spammer
 	batch.txns[1].plannedEviction = true
 
-	err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, state kvcache.CacheView) error {
+	err := pool.withLockedState(ctx, &slots, func(state kvcache.CacheView) error {
 		// The eviction names the original entry. Insertion installs its replacement first.
 		batch.evictions = []senderEviction{{inputIndex: 1, entry: pool.byHash[string(original.IDHash[:])]}}
 		_, err := pool.addTxns(state, &batch, false)
@@ -4539,7 +4539,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	slots.Append(remoteSetCodeTxn(t, 0, 1), other[:], false)
 	slots.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
 	batch := newAdmissionBatch(slots, nil)
-	err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	err := pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 		// Admission has already found the blob eligible when it reads the next
 		// sender. The updated nonce makes the blob ineligible in the final gap check.
 		publish := func() { cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{2}, 1, sender, other)) }
@@ -4550,7 +4550,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	require.ErrorIs(t, err, errPreparationRequired, "a partial pass must retry even when the final nonce check leaves nothing to prepare")
 
 	require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
-	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	require.NoError(t, pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	}))
 	require.Equal(t, want, batch.reasons())

@@ -31,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -428,7 +427,7 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 	batch := newAdmissionBatch(slots, []remoteSource{peer, peer, otherPeer, otherPeer, otherPeer})
 	skippedPenalty, dependentBlob := &batch.txns[1], &batch.txns[4]
 	admit := func() error {
-		return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 			if err := pool.validateTxns(&batch, view); err != nil {
 				return err
 			}
@@ -676,7 +675,7 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		var slots TxnSlots
 		slots.Append(&bad, a0[:], false)
 		batch := newAdmissionBatch(slots, nil)
-		err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		err := pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 			require.ErrorIs(t, pool.validateTxns(&batch, view), errPreparationRequired)
 			// Bypass preparation with a bad proof. If the locked pass verifies this
 			// type-3 sidecar, it will record UnmatchedBlobTxExt for this input.

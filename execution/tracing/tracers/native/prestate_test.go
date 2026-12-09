@@ -88,6 +88,7 @@ func (c *fakeOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (c *fakeOpContext) CallInput() []byte           { return nil }
 func (c *fakeOpContext) Code() []byte                { return nil }
 func (c *fakeOpContext) CodeHash() accounts.CodeHash { return accounts.EmptyCodeHash }
+func (c *fakeOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // TestPrestateTracerOnOpcodeFaultedSkipsLookup verifies that an opcode invoked
 // with a non-nil err (fault path, e.g. out-of-gas at the opcode itself) does not
