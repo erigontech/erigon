@@ -1318,6 +1318,38 @@ func TestInvalidInlinePayloadSurvivesCacheEviction(t *testing.T) {
 	}
 }
 
+func TestInvalidInlinePayloadVerdictOnRootRemap(t *testing.T) {
+	verdictRoot, carrierRoot := common.Hash{1}, common.Hash{2}
+	hash, replacementHash := common.Hash{11}, common.Hash{12}
+	for _, tc := range []struct {
+		name        string
+		carriedHash common.Hash
+		wantInvalid bool
+	}{
+		{"retained block carries the hash", hash, true},
+		{"retained block carries another hash", common.Hash{13}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasPayloadTestStore(t)
+			g := newOptimisticTestGraph(f)
+			block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+			block.Block.Slot = 1
+			block.Block.Body.ExecutionPayload.BlockHash = tc.carriedHash
+			g.blocks[carrierRoot] = block
+
+			f.MarkPayloadInvalid(verdictRoot, hash)
+			f.executionPayloadStatus.Remove(hash)
+			f.queuePrune(1)
+			f.drainQueuedWork()
+			require.True(t, f.executionHashMarkedInvalid(hash), "the cached root keeps the verdict through pruning")
+
+			f.MarkPayloadStatus(verdictRoot, replacementHash, execution_client.PayloadStatusNotValidated)
+			require.Empty(t, f.executionPayloadRoots[hash])
+			require.Equal(t, tc.wantInvalid, f.executionHashMarkedInvalid(hash))
+		})
+	}
+}
+
 func TestPruneOptimisticPayloadsKeepsAncestorsOfRetainedEmptyNode(t *testing.T) {
 	f := newPayloadVoteTestStore(t, common.Hash{}, true, false)
 	g := newOptimisticTestGraph(f)

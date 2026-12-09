@@ -149,8 +149,10 @@ type ForkChoiceStore struct {
 	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
 	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
 	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
-	// Keyed by execution hash. A nil value marks an INVALID verdict with no parent link.
-	// Pruning keeps parent links reachable from retained blocks.
+	// Keyed by execution hash. A nil value records INVALID without a parent link.
+	// A cached root keeps the verdict. Removing the last cached root drops it unless a
+	// retained block carries the same inline payload. Pruning also keeps verdicts and
+	// parent links along the execution ancestry of retained blocks.
 	invalidatedExecutionPayloads *sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
@@ -1316,7 +1318,6 @@ func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, execution
 	if link, invalid := f.invalidatedExecutionPayloads.Load(executionBlockHash); !invalid || link != nil {
 		return
 	}
-	// A retained inline block can still carry this hash under an uncached root.
 	if f.forkGraph != nil {
 		retained := false
 		f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
