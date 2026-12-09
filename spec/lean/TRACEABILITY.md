@@ -261,6 +261,24 @@ resolve against. An earlier draft of this work made the fragment
 content-addressed, which was wrong in the load-bearing direction — it pins the
 material, so every roll would invalidate every grant naming it.
 
+`spec/scenario` is the framework config these rules imply: every combination
+the admission rules admit, each carrying the outcome the rules give it, so a
+test harness configures itself from the spec rather than from whoever wrote the
+test. 864 cases over seven dimensions — grant, window, format, override,
+provenance, grant start, revote — with two outcomes apiece, because *may this
+identity admit* and *does it enter this coordinate's denominator* are different
+questions and a case can answer them differently.
+
+Three properties the matrix holds itself to: every case has a defined outcome
+(optionality with no outcome is a spec fault); denominator membership never
+moves with the window or a revote, which is era pinning and non-lapsing stated
+as a test; and the override dimension is checked against
+`node/components/snapshotauth/admission.go` rather than given a second opinion
+about it. Cases turning on a second identity or an era boundary are marked
+`NeedsSwarm` — a single-publisher swarm is quorum 1 over the dev root
+(`--snapshot.quorum=1 --snapshot.trust-roots=dev`), which is a legitimate
+denominator of one and still cannot show them.
+
 Nothing yet records that an admission, once validly made, stands until a
 revote. The implementation's only retraction path is
 `db/snapshotsync/canonical_view.go` `CanonicalView.Demote` on a chain rewind,
