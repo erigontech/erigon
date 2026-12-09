@@ -373,6 +373,7 @@ func convertCommitmentFileV3(
 	valuesPath := d.kvNewFilePathIn(dstDir, stepFrom, stepTo)
 	// Staged, like the other two collation sites: buildFileRange opens the data
 	// at the staging path and publishSet renames it in beside its accessors.
+	d.logger.Info("[kv-origin] writing a domain values file", "site", "commitment-convert", "file", filepath.Base(valuesPath))
 	valuesComp, err := seg.NewCompressor(ctx, d.FilenameBase+".domain.convert", stagedPath(valuesPath), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger)
 	if err != nil {
 		return 0, ki, fmt.Errorf("convertCommitmentFileV3 %q: compressor: %w", file.Fullpath(), err)
