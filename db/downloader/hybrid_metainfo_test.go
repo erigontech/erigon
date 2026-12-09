@@ -77,8 +77,6 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 	}
 }
 
-// Releases whose torrent client lays a v2 single-file torrent out as a directory would misplace
-// hybrid snapshots, so hybrid generation is opt-in.
 func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
 	setHybridTorrents(t, false)
 	root := t.TempDir()
@@ -102,7 +100,6 @@ func TestBuildTorrentIfNeedNestedNameIsHybrid(t *testing.T) {
 	require.Equal(name, path.Join(append([]string{info.BestName()}, files[0].BestPath()...)...))
 }
 
-// chain.toml consumers on older nodes reject v2 metadata, so its torrent stays v1.
 func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 	setHybridTorrents(t, true)
 	require := require.New(t)

@@ -376,7 +376,7 @@ func verifyTorrentComplete(
 		// Wrap error for errgroup.Group return.
 		defer func() {
 			if err != nil {
-				err = fmt.Errorf("verifying %v: %w", t.Name(), err)
+				err = fmt.Errorf("verifying %v: %w", snapshotFileName(t.Info()), err)
 			}
 		}()
 		err = t.VerifyDataContext(ctx)
