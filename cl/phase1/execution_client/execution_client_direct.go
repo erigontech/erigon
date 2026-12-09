@@ -97,7 +97,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 		}
 		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
 		if blockErr != nil {
-			if purgeErr := cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber); purgeErr != nil {
+			if purgeErr := cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber); purgeErr != nil && hashErr == nil {
 				return PayloadStatusNone, purgeErr
 			}
 		}

@@ -293,7 +293,11 @@ func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Blo
 }
 
 func (c ChainReaderWriterEth1) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
-	return c.executionModule.PurgeBadBlock(ctx, hash, number)
+	err := c.executionModule.PurgeBadBlock(ctx, hash, number)
+	if err != nil {
+		log.Warn("[engine] Failed to purge bad block", "hash", hash, "number", number, "err", err)
+	}
+	return err
 }
 
 func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ExecutionStatus, *string, common.Hash, error) {

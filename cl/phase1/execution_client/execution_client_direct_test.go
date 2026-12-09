@@ -385,6 +385,22 @@ func TestDirectNewPayloadPurgesBlockWithInvalidBlobHashVersion(t *testing.T) {
 	require.Equal(t, []common.Hash{payload.BlockHash}, module.purged)
 }
 
+func TestDirectNewPayloadReturnsHashMismatchWhenPurgeFails(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	module.purgeErr = errors.New("bad block cleanup failed")
+	payload := gloasPayloadWithBlobTx(t, common.Hash{0x01})
+	payload.BlobGasUsed = 0
+	root := &common.Hash{}
+	hash, err := payload.ComputeBlockHash(root, cltypes.ComputeExecutionRequestHash(nil), nil)
+	require.NoError(t, err)
+	payload.BlockHash = hash
+
+	status, err := client.NewPayload(t.Context(), payload, root, []common.Hash{}, nil)
+	require.Equal(t, []common.Hash{hash}, module.purged)
+	require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+}
+
 func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 	hashes := []common.Hash{{0x01}}
 	posParent := &types.Header{}

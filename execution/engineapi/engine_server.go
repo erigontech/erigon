@@ -581,9 +581,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 				ancestor, lookupErr = e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
 			}
 			purgeErr := e.chainRW.PurgeBadBlock(ctx, blockHash, header.Number.Uint64())
-			// Forkchoice needs the block error even when newPayload must return the hash error.
+			// Forkchoice needs the block error. A hash error determines the newPayload response even if cleanup fails.
 			status, err := e.recordBadBlock(blockHash, req.ParentHash, blockErr.Error(), ancestor, errors.Join(lookupErr, purgeErr))
-			if err != nil || hashErr == nil {
+			if hashErr == nil {
 				return status, err
 			}
 		}

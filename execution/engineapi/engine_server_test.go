@@ -563,12 +563,14 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	lookupErr := errors.New("parent lookup failed")
-	stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-		require.Equal(t, header.ParentHash, hash)
-		return false, lookupErr
-	}}
-	t.Run("a hash mismatch needs no ancestor lookup", func(t *testing.T) {
+	t.Run("hash mismatch when cleanup fails", func(t *testing.T) {
+		stub := &stubExecutionModule{
+			purgeBadBlockErr: errors.New("bad block cleanup failed"),
+			isCanonicalHashFunc: func(context.Context, common.Hash) (bool, error) {
+				t.Error("unexpected ancestor lookup for a hash mismatch")
+				return false, nil
+			},
+		}
 		srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 		status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{{0x01}}, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
@@ -580,6 +582,11 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 		require.Contains(t, entry.ValidationErr, "blobGasUsed")
 	})
 
+	lookupErr := errors.New("parent lookup failed")
+	stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, header.ParentHash, hash)
+		return false, lookupErr
+	}}
 	srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 
 	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
