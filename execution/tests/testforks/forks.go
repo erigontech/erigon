@@ -59,15 +59,6 @@ var blobSchedule = map[string]*params.BlobConfig{
 // Forks table defines supported forks and their chain config.
 var Forks = map[string]*chain.Config{}
 
-// ChainConfig returns a shallow copy of the configuration for the named fixture fork.
-func ChainConfig(fork string) (*chain.Config, error) {
-	config, ok := Forks[fork]
-	if !ok {
-		return nil, UnsupportedForkError{Name: fork}
-	}
-	return config.Copy(), nil
-}
-
 func init() {
 	c := &chain.Config{ChainID: uint256.NewInt(1)}
 	Forks["Frontier"] = c

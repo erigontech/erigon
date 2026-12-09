@@ -366,14 +366,15 @@ func (extr *EngineXTestRunner) getOrCreateTester(test EngineXTestDefinition) (En
 // createTester starts a tester in its own temporary directory. The caller
 // must either cache the returned entry or close it.
 func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash) (testerEntry, error) {
-	forkConfig, err := testforks.ChainConfig(fork.String())
-	if err != nil {
-		return testerEntry{}, err
+	forkConfig, ok := testforks.Forks[fork.String()]
+	if !ok {
+		return testerEntry{}, testforks.UnsupportedForkError{Name: fork.String()}
 	}
 	alloc, ok := extr.preAllocs[preAllocHash]
 	if !ok {
 		return testerEntry{}, fmt.Errorf("pre_alloc %s not found", preAllocHash)
 	}
+	forkConfig = forkConfig.Copy()
 	var genesis types.Genesis
 	if alloc.Environment.GasLimit != 0 {
 		// Earlier builder format stores genesis inputs as environment fields.

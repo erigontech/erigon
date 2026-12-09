@@ -643,8 +643,8 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 	}
 }
 
-// SameTimestampRules reports whether the fork timestamps match.
-func (c *Config) SameTimestampRules(newcfg *Config) bool {
+// SameTimestampForks reports whether every time-based fork is scheduled identically.
+func (c *Config) SameTimestampForks(newcfg *Config) bool {
 	newTimes := newcfg.forkTimestamps()
 	for i, f := range c.forkTimestamps() {
 		if !numEqual(f.timestamp, newTimes[i].timestamp) {

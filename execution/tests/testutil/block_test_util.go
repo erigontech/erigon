@@ -296,9 +296,9 @@ func (bt *BlockTest) Run(t *testing.T) error {
 // newTester builds the ExecModuleTester for this block test. tb may be nil for
 // CLI usage, in which case the caller owns the tester's lifecycle and MUST Close it.
 func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletester.ExecModuleTester, error) {
-	config, err := testforks.ChainConfig(bt.json.Network)
-	if err != nil {
-		return nil, err
+	config, ok := testforks.Forks[bt.json.Network]
+	if !ok {
+		return nil, testforks.UnsupportedForkError{Name: bt.json.Network}
 	}
 	engine := rulesconfig.CreateRulesEngineBareBones(context.Background(), config, log.New())
 	mOpts := []execmoduletester.Option{
