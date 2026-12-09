@@ -1,11 +1,9 @@
 package stages
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -29,17 +27,13 @@ import (
 // The stage transition function should skip ForwardSync and go directly to ChainTipSync.
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
-// processDownloadedBlockBatches imports blocks in slot order and returns the updated download cursor.
-// Overlapping requests can include older slots. A retry can return initialProgress
-// even after fork choice has accepted part of the batch.
+// processDownloadedBlockBatches imports blocks and returns the updated download cursor.
+// The caller supplies blocks in ascending slot order. Overlapping requests can include older slots.
+// A retry can return initialProgress even after fork choice has accepted part of the batch.
 func processDownloadedBlockBatches(
 	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
 ) (uint64, error) {
-	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
-		return cmp.Compare(a.Block.Slot, b.Block.Slot)
-	})
-
 	progress := initialProgress
 	for _, block := range blocks {
 		blockRoot, err := block.Block.HashSSZ()
