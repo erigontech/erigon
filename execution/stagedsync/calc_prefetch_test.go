@@ -53,13 +53,13 @@ func TestAccumulateTouchedPrefetchesFirstTouchPerBlock(t *testing.T) {
 	slotValue := slot.Value()
 	want := [][]byte{payer[:], contract[:], append(contract[:], slotValue[:]...)}
 
-	cc.accumulateTouched(writes(1), nil)
-	cc.accumulateTouched(writes(2), nil)
+	cc.accumulateTouched(state.NewVersionMapWriteView(writes(1), nil, 0), nil)
+	cc.accumulateTouched(state.NewVersionMapWriteView(writes(2), nil, 0), nil)
 	require.ElementsMatch(t, want, got, "a key touched twice in one block is prefetched once")
 
 	got = nil
 	cc.clearTouched()
-	cc.accumulateTouched(writes(3), nil)
+	cc.accumulateTouched(state.NewVersionMapWriteView(writes(3), nil, 0), nil)
 	require.ElementsMatch(t, want, got, "the next block prefetches the key again")
 }
 

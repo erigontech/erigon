@@ -101,7 +101,7 @@ func newRawViewVM(firstTxNum uint64) *state.VersionMap {
 // carrying that version map plus a map-view over the tx's writes, from which the
 // calculator folds commitment, exactly as a production txResult does.
 func recordTx(vm *state.VersionMap, blockNum uint64, blockHash common.Hash, txNum uint64, rules *chain.Rules, ws *state.WriteSet) *txResult {
-	var writes state.WriteSetView
+	var writes state.VersionMapWriteView
 	if ws != nil {
 		vm.FlushWrites(ws, true)
 		txIdx := 0

@@ -501,7 +501,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		blockApplyCount := 0
 		// Collect per-tx writes to notify the accumulator AFTER StartChange (which
 		// arrives with the blockResult, after all txResults).
-		var pendingAccumulatorWrites []state.WriteSetView
+		var pendingAccumulatorWrites []state.VersionMapWriteView
 		// balBuilder holds the current block's access list up to its last published tx.
 		var balBuilder *state.BlockAccessListBuilder
 		// foldErr is the first per-tx fold error of the current block, surfaced at
@@ -1746,7 +1746,7 @@ type txResult struct {
 	logs                  []*types.Log
 	traceFroms            map[accounts.Address]struct{}
 	traceTos              map[accounts.Address]struct{}
-	writes                state.WriteSetView
+	writes                state.VersionMapWriteView
 	versionMap            *state.VersionMap
 	rules                 *chain.Rules
 	// txIO and balSealed hand over the block's sealed reads and writes, tx indexes
@@ -1877,7 +1877,7 @@ const (
 
 type execResult struct {
 	*exec.TxResult
-	writes                state.WriteSetView
+	writes                state.VersionMapWriteView
 	cumulativeBlobGasUsed uint64
 }
 
@@ -3362,10 +3362,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 			pe.lastExecutedTxNum.Store(int64(applyResult.txNum))
 			applyResult.versionMap = be.blockState.VersionMap
-			if result.writes != nil {
-				applyResult.writes = result.writes
-				be.applyCount += applyResult.writes.Count()
-			}
+			applyResult.writes = result.writes
+			be.applyCount += applyResult.writes.Count()
 
 			if err := be.sendResult(ctx, &applyResult, false); err != nil {
 				return nil, err
@@ -3449,7 +3447,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		// Block finalize: run engine.Finalize so finalize writes land in the
 		// versionMap and the block writeset.
-		var finalizeWrites state.WriteSetView
+		var finalizeWrites state.VersionMapWriteView
 		var blockEndLogs []*types.Log
 		if be.blockNum > 0 {
 			lastResult := be.results[len(be.results)-1]
@@ -3533,7 +3531,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		// indexes its block-end logs at block end. Sent when there are finalize
 		// writes OR block-end logs to index (a block-end syscall may emit logs
 		// without a net state change).
-		if (finalizeWrites != nil && !finalizeWrites.IsEmpty()) || len(blockEndLogs) > 0 {
+		if !finalizeWrites.IsEmpty() || len(blockEndLogs) > 0 {
 			lastResult := be.results[len(be.results)-1]
 			// The final virtual task has already published its receipt-cache update.
 			// Keep the block-end logs separate so folding them does not write receipts.

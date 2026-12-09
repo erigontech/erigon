@@ -58,6 +58,27 @@ func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	require.Equal(t, uint64(9), nonce)
 }
 
+func TestVersionMapWriteView_SourceKeepsItsValues(t *testing.T) {
+	t.Parallel()
+
+	const txIdx = 4
+	addr := getAddress(1)
+	keys := &WriteSet{}
+	keys.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: 1})
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
+	view := NewVersionMapWriteView(keys, vm, txIdx)
+
+	n := 0
+	for _, vw := range view.Incarnations() {
+		require.Equal(t, uint64(9), vw.Val)
+		n++
+	}
+	require.Equal(t, 1, n)
+	raw, _ := keys.GetIncarnation(addr)
+	require.Equal(t, uint64(1), raw.Val, "the key-set keeps its own values")
+}
+
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
 // base-complete: when the versionMap has no cell for a key at txIdx (e.g. a
 // normalize-filled field, or the 7702 SetCode short-circuit whose codeHash/code
@@ -304,7 +325,7 @@ func TestWithoutVanished_CreatedEmptyTouch(t *testing.T) {
 // no allocation per yielded element.
 func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 	code := accounts.NewCode([]byte{0x60, 0x00})
-	viewOf := func(n int) WriteSetView {
+	viewOf := func(n int) VersionMapWriteView {
 		keys := &WriteSet{}
 		for i := range n {
 			addr := getAddress(100 + i)
@@ -318,34 +339,90 @@ func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 		return NewVersionMapWriteView(keys, NewVersionMap(nil), 4)
 	}
 	small, large := viewOf(2), viewOf(16)
-	for name, rangeAll := range map[string]func(WriteSetView){
-		"Balances": func(v WriteSetView) {
+	for name, rangeAll := range map[string]func(VersionMapWriteView){
+		"Balances": func(v VersionMapWriteView) {
 			for range v.Balances() {
 			}
 		},
-		"Nonces": func(v WriteSetView) {
+		"Nonces": func(v VersionMapWriteView) {
 			for range v.Nonces() {
 			}
 		},
-		"Incarnations": func(v WriteSetView) {
+		"Incarnations": func(v VersionMapWriteView) {
 			for range v.Incarnations() {
 			}
 		},
-		"CodeHashes": func(v WriteSetView) {
+		"CodeHashes": func(v VersionMapWriteView) {
 			for range v.CodeHashes() {
 			}
 		},
-		"Codes": func(v WriteSetView) {
+		"Codes": func(v VersionMapWriteView) {
 			for range v.Codes() {
 			}
 		},
-		"SelfDestructs": func(v WriteSetView) {
+		"SelfDestructs": func(v VersionMapWriteView) {
 			for range v.SelfDestructs() {
 			}
 		},
 	} {
 		perElement := (testing.AllocsPerRun(20, func() { rangeAll(large) }) - testing.AllocsPerRun(20, func() { rangeAll(small) })) / 14
 		assert.Less(t, perElement, 0.5, "%s allocates %v per yielded element", name, perElement)
+	}
+}
+
+// Consumers range every category of every tx's writes, so a category the tx did not
+// write must cost no allocation. This holds only while each iterator inlines.
+func TestWriteSetIteratorsOverEmptyCategoriesDoNotAllocate(t *testing.T) {
+	ws := &WriteSet{}
+	allocs := testing.AllocsPerRun(20, func() {
+		for range ws.Balances() {
+		}
+		for range ws.Nonces() {
+		}
+		for range ws.Incarnations() {
+		}
+		for range ws.CodeHashes() {
+		}
+		for range ws.Codes() {
+		}
+		for range ws.SelfDestructs() {
+		}
+		for range ws.CreateContracts() {
+		}
+		for range ws.Storages() {
+		}
+		for range ws.StorageChanges() {
+		}
+		for range ws.AccountChanges() {
+		}
+	})
+	assert.Zero(t, allocs, "raw: ranging empty categories costs %v allocations", allocs)
+
+	for _, vm := range []*VersionMap{NewVersionMap(nil), nil} {
+		view := NewVersionMapWriteView(&WriteSet{}, vm, 0)
+		allocs := testing.AllocsPerRun(20, func() {
+			for range view.Balances() {
+			}
+			for range view.Nonces() {
+			}
+			for range view.Incarnations() {
+			}
+			for range view.CodeHashes() {
+			}
+			for range view.Codes() {
+			}
+			for range view.SelfDestructs() {
+			}
+			for range view.CreateContracts() {
+			}
+			for range view.Storages() {
+			}
+			for range view.StorageChanges() {
+			}
+			for range view.AccountChanges() {
+			}
+		})
+		assert.Zero(t, allocs, "view: ranging empty categories costs %v allocations", allocs)
 	}
 }
 
@@ -382,6 +459,24 @@ func TestVersionMapWriteView_NetZeroStorageWritePublishesItsValue(t *testing.T) 
 		changed += len(inner)
 	}
 	require.Equal(t, 0, changed, "net-zero write is filtered from StorageChanges")
+}
+
+func TestVersionMapWriteView_OverFilteredKeysKeepsVersionMapValues(t *testing.T) {
+	t.Parallel()
+	const txIdx = 4
+	addr := getAddress(8)
+	keys := &WriteSet{}
+	keys.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: 1})
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
+
+	view := NewVersionMapWriteView(keys.Filter(func(WriteHeader) bool { return true }), vm, txIdx)
+	n := 0
+	for _, vw := range view.Incarnations() {
+		require.Equal(t, uint64(9), vw.Val)
+		n++
+	}
+	require.Equal(t, 1, n)
 }
 
 func TestApplyWrites_SelfDestructAfterNonceWrite(t *testing.T) {
@@ -421,7 +516,7 @@ func TestApplyWrites_SelfDestructAfterNonceWrite(t *testing.T) {
 			ts.FlushWritesToVersionMap(ws)
 
 			domains.SetTxNum(2)
-			require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, vm, 0), domains, tx, 1, 2, false))
+			require.NoError(t, applyWrites(NewVersionMapWriteView(ws, vm, 0), domains, tx, 1, 2, false))
 			enc, _, err := domains.GetLatest(kv.AccountsDomain, tx, av[:])
 			require.NoError(t, err)
 			if tc.balance == 0 {
