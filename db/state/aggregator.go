@@ -1090,6 +1090,16 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 		}
 
 		g.Go(func() error {
+			if firstStepNotInFiles == 0 && step > 0 && (d.Name == kv.ReceiptDomain || d.Name == kv.RCacheDomain) {
+				var first kv.Step
+				err := db.View(workerCtx, func(tx kv.Tx) (err error) {
+					first, err = d.firstReceiptStepInDB(tx)
+					return err
+				})
+				if err != nil || first != step {
+					return err
+				}
+			}
 			var collation Collation
 			if err := db.View(workerCtx, func(tx kv.Tx) (err error) {
 				collation, err = d.collate(workerCtx, step, txFrom, txTo, tx)
