@@ -3,6 +3,7 @@ package rpc
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -71,19 +73,43 @@ func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {
 	}
 }
 
-// A chunk that declares more bytes than the requested item can have must be rejected before it is
-// decompressed: a small compressed chunk can declare up to MAX_PAYLOAD_SIZE.
-func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
-	client, _ := testClient(t, clparams.GloasVersion)
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
-	raw, err := envelope.EncodeSSZ(nil)
+func clientForForkResponse(t *testing.T, fork clparams.StateVersion, value ssz.Marshaler) (*BeaconRpcP2P, *blockResponseSentinel) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.EIP8483ForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.PQForkEpoch = cfg.EIP8483ForkEpoch + 1
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	digest, err := clock.ComputeForkDigest(cfg.GetForkEpochByVersion(fork))
 	require.NoError(t, err)
-	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
-		_, err = client.decodeExecutionPayloadEnvelopes(t.Context(), "test", "peer", []responseData{{version: version, raw: raw}}, nil)
-		require.ErrorIs(t, err, ErrInvalidResponse)
+	var response bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
+	sentinel := &blockResponseSentinel{response: response.Bytes()}
+	return &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock, sentinel: sentinel}, sentinel
+}
+
+func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	envelope.Message.BeaconBlockRoot = common.Hash{1}
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.EIP8483Version, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			client, sentinel := clientForForkResponse(t, version, envelope)
+			got, _, err := client.SendExecutionPayloadEnvelopesByRootReq(t.Context(), [][32]byte{envelope.Message.BeaconBlockRoot})
+			if version == clparams.GloasVersion {
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid peer response: unsupported execution payload envelope consensus version %d", version))
+			require.Empty(t, got)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
 	}
 }
 
+// A chunk that declares more bytes than the requested item can have must be rejected before it is
+// decompressed: a small compressed chunk can declare up to MAX_PAYLOAD_SIZE.
 func TestColumnSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {
 	client, digest := testClient(t, clparams.FuluVersion)
 	// Only the chunk header: the payload is never read.
@@ -116,28 +142,22 @@ func TestParseResponseDataBoundsEveryChunkByMaxPayloadSize(t *testing.T) {
 }
 
 func TestBlobSidecarsRequestRejectsUnimplementedForkVersions(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: clparams.MainnetBeaconConfig.DenebForkEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch}}
+	sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{1}, common.Bytes48{}, common.Bytes48{}, header, solid.NewHashVector(cltypes.CommitmentBranchSize))
+	root, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: sidecar.Index})
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.EIP8483Version, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
-			cfg.EIP8483ForkEpoch = math.MaxUint64
-			cfg.PQForkEpoch = math.MaxUint64
-			if version == clparams.EIP8483Version {
-				cfg.EIP8483ForkEpoch = 0
-			} else {
-				cfg.PQForkEpoch = 0
-			}
-			cfg.InitializeForkSchedule()
-			clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
-			digest, err := clock.ComputeForkDigest(0)
-			require.NoError(t, err)
-			client := &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock}
-			sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, blobSidecarRawBytes())}
-			client.sentinel = sentinel
-			req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
-			req.Append(&cltypes.BlobIdentifier{})
-
+			client, sentinel := clientForForkResponse(t, version, sidecar)
 			blobs, pid, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), req)
-			require.ErrorIs(t, err, ErrInvalidResponse)
+			if version == clparams.DenebVersion {
+				require.NoError(t, err)
+				require.Len(t, blobs, 1)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid peer response: unsupported blob sidecar consensus version %d", version))
 			require.Empty(t, blobs)
 			require.Equal(t, "malicious-peer", pid)
 			require.Equal(t, "malicious-peer", sentinel.bannedPeer)

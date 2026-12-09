@@ -590,7 +590,11 @@ func ParseExecutionPayloadEnvelopeVersion(header string) (clparams.StateVersion,
 
 // ValidateExecutionPayloadEnvelopeVersion rejects fork schemas unsupported by this build.
 func ValidateExecutionPayloadEnvelopeVersion(version clparams.StateVersion) error {
-	if version < clparams.GloasVersion || version > clparams.HighestImplementedStateVersion {
+	return validateExecutionPayloadEnvelopeVersion(int(version))
+}
+
+func validateExecutionPayloadEnvelopeVersion(version int) error {
+	if version < int(clparams.GloasVersion) || version > int(clparams.HighestImplementedStateVersion) {
 		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
 	}
 	return nil
@@ -908,10 +912,7 @@ func (s *SignedExecutionPayloadEnvelope) DecodeSSZStrict(buf []byte, version int
 }
 
 func (s *SignedExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, strict bool) error {
-	if version < 0 {
-		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
-	}
-	if err := ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(version)); err != nil {
+	if err := validateExecutionPayloadEnvelopeVersion(version); err != nil {
 		return err
 	}
 	if s.Message == nil {

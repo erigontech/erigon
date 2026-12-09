@@ -56,9 +56,9 @@ func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T
 	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
 	encoded, err := envelope.EncodeSSZ(nil)
 	require.NoError(t, err)
-	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion} {
-		decoded := &SignedExecutionPayloadEnvelope{}
-		require.Error(t, decoded.DecodeSSZStrict(encoded, int(version)))
+	for _, version := range []int{int(clparams.EIP8483Version), int(clparams.PQVersion), 256 + int(clparams.GloasVersion)} {
+		decoded := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+		require.EqualError(t, decoded.DecodeSSZStrict(encoded, version), fmt.Sprintf("unsupported execution payload envelope consensus version %d", version))
 	}
 }
 

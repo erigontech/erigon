@@ -40,7 +40,13 @@ func TestHezeLineage(t *testing.T) {
 		{EIP8483Version, false, true},
 		{PQVersion, false, true},
 	}
-	for _, fork := range forks {
+	if len(forks) != int(HighestStateVersion)+1 {
+		t.Fatal("missing lineage expectation for a state version")
+	}
+	for i, fork := range forks {
+		if fork.version != StateVersion(i) {
+			t.Fatalf("expected version %d in lineage table, got %d", i, fork.version)
+		}
 		if got := fork.version.IsHezeLineage(); got != fork.hezeLineage {
 			t.Errorf("%s.IsHezeLineage() = %t, want %t", fork.version, got, fork.hezeLineage)
 		}
