@@ -47,10 +47,9 @@ func processDownloadedBlockBatches(
 			return progress, fmt.Errorf("failed to hash block: %w", err)
 		}
 
-		var hasSignedHeaderInDB bool
-
+		var wasCanonicalBeforeImport bool
 		if err = cfg.indiciesDB.View(ctx, func(tx kv.Tx) error {
-			_, hasSignedHeaderInDB, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
+			_, wasCanonicalBeforeImport, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 			return err
 		}); err != nil {
 			return progress, fmt.Errorf("failed to read signed header: %w", err)
@@ -119,9 +118,9 @@ func processDownloadedBlockBatches(
 			}
 		}
 
-		// processBlock can write the header during import. Use the earlier lookup to avoid
-		// writing a restart checkpoint again when batches overlap.
-		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
+		// Overlapping batches can revisit a checkpoint slot with a different root.
+		// Skip the restart checkpoint if this root was canonical at that slot before import.
+		if !wasCanonicalBeforeImport && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			st, err := cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
 			if err != nil {
 				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)
