@@ -64,8 +64,6 @@ const FrameTxPayloadFields = 7
 
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
-var FrameRecentRootVerifier = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
-
 // Frame is a call with its own caller mode, approval scope and gas budgets.
 // A nil target denotes the transaction sender; creation happens inside a frame call.
 type Frame struct {
@@ -184,10 +182,6 @@ func (frame *Frame) IsStatic() bool {
 
 func (frame *Frame) IsExpiryVerifier() bool {
 	return frame.Mode == FrameVerify && frame.Target != nil && *frame.Target == FrameExpiryVerifier
-}
-
-func (frame *Frame) IsRecentRootVerifier() bool {
-	return frame.Mode == FrameVerify && frame.Flags == 0 && frame.Target != nil && *frame.Target == FrameRecentRootVerifier
 }
 
 // ExpiryFrame returns the expiry verifier if it is the first non-PROOF frame.

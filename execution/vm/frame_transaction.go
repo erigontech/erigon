@@ -25,6 +25,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -139,8 +140,9 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if frame.Mode == types.FrameSender {
 		caller = accounts.InternAddress(tx.SenderAddress)
 	}
+	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		// Native proofs, default approvals and early failures can finish without entering an EVM call.
 		defer func() {
 			if entered {
@@ -151,7 +153,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				typ = STATICCALL
 			}
 			input := frame.Data
-			if frame.Mode == types.FrameProof && len(input) >= types.FrameProofHeaderSize && tracer.HasEnterHook() {
+			if frame.Mode == types.FrameProof && len(input) >= types.FrameProofHeaderSize && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
 				input = proofCallData(input, ctx.SigningHash())
 			}
 			evm.captureBegin(0, typ, caller, target, false, input, frame.Limits, frame.Value, nil)
@@ -295,7 +297,7 @@ func proofCallData(data []byte, signingHash common.Hash) []byte {
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
 	var output []byte
 	tracer := evm.Config().Tracer
-	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
+	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
 			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, output, err)
@@ -310,7 +312,8 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
-	if !tracer.HasEnterHook() && !tracer.HasExitHook() {
+	traced := tracer.HasEnterHook() || tracer.HasExitHook()
+	if !traced && evm.traceFroms == nil {
 		return
 	}
 	tx := evm.FrameContext.Transaction
@@ -321,6 +324,11 @@ func (evm *EVM) TraceSkippedFrame(index int) {
 	} else if frame.IsStatic() {
 		typ = STATICCALL
 	}
-	tracer.EmitEnter(1, byte(typ), caller, accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress)), false, frame.Data, frame.Limits, frame.Value, nil)
+	target := accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))
+	evm.TraceFrame(caller, target)
+	if !traced {
+		return
+	}
+	tracer.EmitEnter(1, byte(typ), caller, target, false, frame.Data, frame.Limits, frame.Value, nil)
 	tracer.EmitExit(1, nil, mdgas.MdGasUsage{}, ErrFrameSkipped, true)
 }
