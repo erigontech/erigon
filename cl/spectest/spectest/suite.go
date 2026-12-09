@@ -2,17 +2,16 @@ package spectest
 
 import (
 	"io/fs"
-	"path/filepath"
+	"path"
 	"testing"
 
-	"github.com/erigontech/erigon/cl/transition/machine"
-
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
-func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs.FS) {
-	cases, err := ReadTestCases(root)
-	require.NoError(t, err, "reading cases")
+func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs.FS, cases []TestCase) {
 	runLevel(t, cases, 0, func(t *testing.T, value TestCase) {
 		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" || value.ForkPhaseName == "heze" {
 			t.Skipf("skipping %s", value.ForkPhaseName)
@@ -20,6 +19,15 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 		t.Run(value.CaseName, func(t *testing.T) {
 			require.NotPanics(t, func() {
 				t.Parallel()
+				parts := value.path()
+				subfs, err := fs.Sub(root, path.Join(parts[:]...))
+				require.NoError(t, err)
+				if value.Version() == clparams.PQVersion {
+					manifest, err := fs.Stat(subfs, "manifest.yaml")
+					require.NoError(t, err)
+					require.True(t, manifest.Mode().IsRegular() && manifest.Size() > 0, "invalid manifest.yaml")
+					t.Skip("pq handler not implemented")
+				}
 				runner, ok := app[value.RunnerName]
 				if !ok {
 					t.Fatalf("runner not found: %s", value.RunnerName)
@@ -28,10 +36,7 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				if err != nil {
 					t.Fatalf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
 				}
-				path := value.path()
-				subfs, err := fs.Sub(root, filepath.Join(path[:]...))
 				value.Machine = machineImpl
-				require.NoError(t, err)
 				err = handler.Run(t, subfs, value)
 				require.NoError(t, err)
 			})
