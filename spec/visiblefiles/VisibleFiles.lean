@@ -210,13 +210,21 @@ inductive Reachable : S → Prop
   | init : Reachable init
   | step {s t} : Reachable s → Step s t → Reachable t
 
+/-- Facts that hold in every reachable state. -/
 structure RInv (s : S) : Prop where
+  /-- reclaim never passes the current generation -/
   oldest_le : s.oldest ≤ s.cur
+  /-- a generation's refcount is at least its number of active readers -/
   counts    : ∀ g, s.active g ≤ s.refcnt g
+  /-- an active reader's generation is not reclaimed yet -/
   active_ok : ∀ g, 0 < s.active g → s.oldest ≤ g
+  /-- a generation not published yet has no files -/
   future    : ∀ g, s.cur < g → s.files g = []
+  /-- a file retired with generation r is in no generation after r -/
   retired   : ∀ g f r, f ∈ s.files g → s.retiredIn f = some r → g ≤ r
 
+/-- No step breaks `RInv`: one case per step, each shows the counters and lists it
+changes keep every fact. -/
 theorem inv_step {s t : S} (i : RInv s) (hs : Step s t) : RInv t := by
   obtain ⟨i1, i2, i3, i4, i5⟩ := i
   cases hs with
@@ -273,6 +281,7 @@ theorem inv_step {s t : S} (i : RInv s) (hs : Step s t) : RInv t := by
     have : g ≠ s.oldest := fun he => by subst he; omega
     omega
 
+/-- `RInv` holds at the start and every step keeps it, so it holds in every reachable state. -/
 theorem inv_reachable {s : S} (h : Reachable s) : RInv s := by
   induction h with
   | init => exact ⟨Nat.le_refl _, by simp [init], by simp [init], by simp [init], by simp [init]⟩
