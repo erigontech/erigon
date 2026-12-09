@@ -203,7 +203,8 @@ coordinate's denominator is pinned to the era it came into being.
 | `Admission.population`, `Admission.replication`, `Admission.replication_le_population`, `Admission.pruning_lowers_the_count_not_the_denominator` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
 | `Admission.population_depends_only_on_the_grants`, `Admission.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
-| `Admission.KeyRef`, `Admission.holder`, `Admission.exercises`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
+| `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `KeyFragment`, `ParseDIDURL`, `State.AuthorityByFragment` | — | **partial** |
+| `Admission.exercises`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.two_keys_of_one_identity_are_one_member` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 
 `CapAdmit` is **unwired on purpose** and says so in its own doc comment: the
 name is registered because an unrecognised capability is rejected at parse time,
@@ -225,10 +226,32 @@ assuming, and each one a prerequisite for a rule above:
 * `GC(now)` drops a whole entry after `DefaultCanonicalGCWindow` (24h) of
   nobody advertising it, which makes that map a liveness cache rather than the
   history an era needs.
-* `scid.ParseDID` accepts a bare `did:scid:<base58>` only — a `did#key`
-  fragment fails its length check, so the subject spelling the rule requires
-  cannot be parsed yet. `scid.State` carries `Authorities [][]byte` with no
-  role attached, so the root-held default has nowhere to say it either.
+* `scid.State` carries `Authorities [][]byte` with no role attached, so the
+  root-held default has nowhere to record itself.
+
+A DID URL can now be parsed and its fragment resolved to an authority key
+(`ParseDIDURL`, `KeyFragment`, `State.AuthorityByFragment`), which is what makes
+an authority nameable as a key inside a rotating identity — before it, the only
+spelling that pinned a key was `did:key`, whose identity can never rotate.
+
+Granting *to* a `did#key` is not wired, and deliberately so: a fragmented
+audience changes what a DID comparison means, and every site has to decide
+whether it compares identities or keys. The two that would break first are exact
+string comparisons on a whole DID — `node/components/snapshotauth/delegation_chain.go` `d.Audience ==
+w.claim.Audience`, which ends the chain walk, and `node/components/snapshotauth/invocation.go` `inv.Audience
+!= claim.Audience`, which refuses the invocation — so a fragmented audience
+would stop matching a bare claim and fail closed. `node/components/snapshotauth/ucan/invocation.go` also
+prefix-checks `DIDPrefix` on an audience. Alongside those, `ParseDID` is called
+on a DID that may now carry a fragment in eleven more places: three in
+`node/components/snapshotauth/forkcut.go`, and one each in
+`node/components/snapshotauth/revocation.go`,
+`node/components/snapshotauth/attestation.go`,
+`node/components/snapshotauth/trustroots.go`,
+`node/components/snapshotauth/authority.go` (`MintGrant`),
+`node/components/snapshotauth/logresolver.go`,
+`node/components/snapshotauth/ucanhttp/server.go` and
+`node/components/swarmauth/hello.go`. Each is an identity-level or key-level
+decision, not a mechanical substitution.
 
 Worth recording how both rows got here: the first draft of this section claimed
 `Holders` implemented `available` and that the lapsed-lease rule was
