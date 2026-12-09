@@ -904,7 +904,6 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	}
 	keepChain := func(hash common.Hash) {
 		for {
-			delete(uncachedInvalid, hash)
 			p, ok := unreferenced[hash]
 			if !ok {
 				return
@@ -923,6 +922,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
 		} else if payload := block.Body.ExecutionPayload; payload != nil {
+			delete(uncachedInvalid, payload.BlockHash)
 			keepChain(payload.BlockHash)
 			keepChain(payload.ParentHash)
 		}

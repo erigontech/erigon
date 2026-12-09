@@ -1286,14 +1286,14 @@ func TestInvalidInlinePayloadSurvivesCacheEviction(t *testing.T) {
 			f.forkGraph = g
 			f.verifiedExecutionPayloadHashes.Resize(1)
 			f.executionPayloadStatus.Resize(1)
-			f.payloadStatusByRoot.Resize(1)
-			f.eth2Roots.Resize(1)
 			for i, root := range []common.Hash{firstRoot, secondRoot} {
 				block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
 				block.Block.Slot = uint64(i + 1)
 				block.Block.Body.ExecutionPayload.BlockHash = hash
 				g.blocks[root] = block
 			}
+			child := &cltypes.Eth1Block{SlotNumber: 3, BlockHash: common.Hash{13}, ParentHash: hash}
+			g.addBlock(common.Hash{5}, child).Block.ParentRoot = secondRoot
 
 			f.MarkPayloadInvalid(tc.verdictRoot, hash)
 			f.MarkPayloadVerified(common.Hash{3}, common.Hash{12})
@@ -1313,7 +1313,7 @@ func TestInvalidInlinePayloadSurvivesCacheEviction(t *testing.T) {
 			require.True(t, f.executionHashMarkedInvalid(hash))
 			f.queuePrune(3)
 			f.drainQueuedWork()
-			require.False(t, f.executionHashMarkedInvalid(hash))
+			require.False(t, f.executionHashMarkedInvalid(hash), "only the child's parent hash still refers to the payload")
 		})
 	}
 }
@@ -1333,14 +1333,12 @@ func TestInvalidInlinePayloadVerdictOnRootRemap(t *testing.T) {
 			f := newGloasPayloadTestStore(t)
 			g := newOptimisticTestGraph(f)
 			block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
-			block.Block.Slot = 1
 			block.Block.Body.ExecutionPayload.BlockHash = tc.carriedHash
 			g.blocks[carrierRoot] = block
 
 			f.MarkPayloadInvalid(verdictRoot, hash)
 			f.executionPayloadStatus.Remove(hash)
-			f.queuePrune(1)
-			f.drainQueuedWork()
+			f.pruneOptimisticPayloads()
 			require.True(t, f.executionHashMarkedInvalid(hash), "the cached root keeps the verdict through pruning")
 
 			f.MarkPayloadStatus(verdictRoot, replacementHash, execution_client.PayloadStatusNotValidated)
