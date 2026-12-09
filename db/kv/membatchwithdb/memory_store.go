@@ -139,7 +139,7 @@ func (s *memStore) GetOne(table string, key []byte) ([]byte, error) {
 	if !found {
 		return nil, nil
 	}
-	return bytes.Clone(item.v), nil
+	return item.value(), nil
 }
 
 func (s *memStore) Rollback() {}
@@ -819,7 +819,7 @@ func (s *memStore) collectRange(t *memTable, fromPrefix, toPrefix []byte, asc bo
 			if toPrefix != nil && bytes.Compare(item.k, toPrefix) >= 0 {
 				break
 			}
-			entries = append(entries, memEntry{k: bytes.Clone(item.k), v: bytes.Clone(item.v)})
+			entries = append(entries, item)
 			valid = iter.Next()
 		}
 	} else {
@@ -843,7 +843,7 @@ func (s *memStore) collectRange(t *memTable, fromPrefix, toPrefix []byte, asc bo
 			if fromPrefix != nil && bytes.Compare(item.k, fromPrefix) < 0 {
 				break
 			}
-			entries = append(entries, memEntry{k: bytes.Clone(item.k), v: bytes.Clone(item.v)})
+			entries = append(entries, item)
 			valid = iter.Prev()
 		}
 	}
@@ -867,7 +867,7 @@ func (s *memStore) collectRangeDupSort(t *memTable, key []byte, fromPrefix, toPr
 			if toPrefix != nil && bytes.Compare(item.v, toPrefix) >= 0 {
 				break
 			}
-			entries = append(entries, memEntry{k: bytes.Clone(item.k), v: bytes.Clone(item.v)})
+			entries = append(entries, item)
 			valid = iter.Next()
 		}
 	} else {
@@ -905,7 +905,7 @@ func (s *memStore) collectRangeDupSort(t *memTable, key []byte, fromPrefix, toPr
 			if fromPrefix != nil && bytes.Compare(item.v, fromPrefix) < 0 {
 				break
 			}
-			entries = append(entries, memEntry{k: bytes.Clone(item.k), v: bytes.Clone(item.v)})
+			entries = append(entries, item)
 			valid = iter.Prev()
 		}
 	}
@@ -930,7 +930,7 @@ func (si *memStoreSliceIter) Next() ([]byte, []byte, error) {
 	}
 	e := si.entries[si.pos]
 	si.pos++
-	return e.k, e.v, nil
+	return e.pair()
 }
 
 func (si *memStoreSliceIter) Close() {}

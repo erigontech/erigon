@@ -649,21 +649,22 @@ func TestMemStore_EmptyTable(t *testing.T) {
 	assert.Nil(t, v)
 }
 
-func TestMemStore_DataIsolation(t *testing.T) {
-	// Verify returned slices are copies (not references to internal data)
+func TestMemStore_GetOneAppendKeepsStore(t *testing.T) {
 	s := newMemStore()
-	require.NoError(t, s.Put("test", []byte("key"), []byte("original")))
+	require.NoError(t, s.Put("test", []byte("key"), []byte("ab")))
 
-	v, err := s.GetOne("test", []byte("key"))
+	v1, err := s.GetOne("test", []byte("key"))
 	require.NoError(t, err)
-
-	// Mutate the returned slice
-	v[0] = 'X'
-
-	// Original should be unchanged
+	x := append(v1, 'x') //nolint:gocritic // a second slice over v1 is the point
 	v2, err := s.GetOne("test", []byte("key"))
 	require.NoError(t, err)
-	assert.Equal(t, []byte("original"), v2)
+	y := append(v2, 'y') //nolint:gocritic // a second slice over v2 is the point
+
+	assert.Equal(t, []byte("abx"), x)
+	assert.Equal(t, []byte("aby"), y)
+	v, err := s.GetOne("test", []byte("key"))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("ab"), v)
 }
 
 func TestMemStoreCursor_AppendToReturnedSliceKeepsStore(t *testing.T) {
