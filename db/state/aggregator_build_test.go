@@ -46,9 +46,11 @@ func writeSnapshotTestValues(ctx context.Context, db kv.RwDB, dt *DomainRoTx, en
 	})
 }
 
-func requireBuildStep(t *testing.T, db kv.RoDB, agg *Aggregator, step kv.Step) {
+func buildStepZeroThenEnableDomain(t *testing.T, db kv.RoDB, agg *Aggregator, domain kv.Domain) {
 	t.Helper()
-	require.NoError(t, agg.buildFiles(t.Context(), db, step, collateAll, nil))
+	agg.d[domain].Enabled = false
+	require.NoError(t, agg.buildFiles(t.Context(), db, 0, collateAll, nil))
+	agg.EnableDomain(domain)
 }
 
 func requireSnapshotTestValues(t *testing.T, db kv.RoDB, agg *Aggregator, domain kv.Domain, entries ...snapshotTestEntry) {
@@ -104,9 +106,7 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
-			agg.d[tc.domain].Enabled = false
-			requireBuildStep(t, db, agg, 0)
-			agg.EnableDomain(tc.domain)
+			buildStepZeroThenEnableDomain(t, db, agg, tc.domain)
 			require.Equal(t, stepSize, agg.EndTxNumMinimax())
 
 			at := agg.BeginFilesRo()
@@ -149,9 +149,7 @@ func TestFirstReceiptSnapshotKeepsHistoryAfterUnwind(t *testing.T) {
 
 	ctx := t.Context()
 	db, agg := testDbAndAggregatorv3(t, 10)
-	agg.d[kv.RCacheDomain].Enabled = false
-	requireBuildStep(t, db, agg, 0)
-	agg.EnableDomain(kv.RCacheDomain)
+	buildStepZeroThenEnableDomain(t, db, agg, kv.RCacheDomain)
 	at := agg.BeginFilesRo()
 	defer at.Close()
 	rcache := at.d[kv.RCacheDomain]
@@ -188,7 +186,7 @@ func TestFirstReceiptSnapshotKeepsHistoryAfterUnwind(t *testing.T) {
 		}))
 	}
 	requireReceipt()
-	requireBuildStep(t, db, agg, 1)
+	require.NoError(t, agg.buildFiles(ctx, db, 1, collateAll, nil))
 	testAggregatorPrune(t, db, agg)
 	requireReceipt()
 }
