@@ -1815,6 +1815,23 @@ func (o *Orchestrator) onDownloadComplete(e DownloadComplete) {
 	// the file stays at TrustNone, RecordFile still happens (the bytes
 	// are on disk and the inventory must track them) but TrustPromoted
 	// is suppressed so downstream consumers never see it as verified.
+	// A manifest root names the bytes, where the info-hash only says where to
+	// fetch them. Checked before the entry is recorded, so a file is never
+	// visible as verified against a root it does not match.
+	if localEntry.ContentRoot != "" && e.LocalPath != "" {
+		root, _, rootErr := snapshot.ContentRootFile(e.LocalPath)
+		switch {
+		case rootErr != nil:
+			o.log.Warn("[flow] content root unreadable; file demoted to TrustNone",
+				"file", e.FileName, "err", rootErr)
+			localEntry.Trust = snapshot.TrustNone
+		case root != localEntry.ContentRoot:
+			o.log.Warn("[flow] content root does not match the advertised root; file demoted to TrustNone",
+				"file", e.FileName, "advertised", localEntry.ContentRoot, "own", root)
+			localEntry.Trust = snapshot.TrustNone
+		}
+	}
+
 	if o.proofVerifier != nil && !localEntry.Anchors.IsZero() {
 		if err := o.proofVerifier.VerifyProofRoot(localEntry); err != nil {
 			o.log.Warn("[flow] proof-root re-verification failed; file demoted to TrustNone",

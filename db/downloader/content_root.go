@@ -18,46 +18,12 @@ package downloader
 
 import (
 	"context"
-	"encoding/hex"
-	"fmt"
-	"io"
 	"os"
 	"sync"
 	"time"
 
-	"github.com/anacrolix/torrent/merkle"
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
-
-// ContentRoot computes a file's content root: SHA-256 over 16 KiB blocks, the
-// last block hashed at its real length, and the leaf layer padded to a power of
-// two with zero hashes. It depends only on the bytes - no name, no piece
-// length - which is what makes it an identity rather than a locator, and what
-// lets two producers agree on it.
-//
-// A zero-length file is refused. It has no content to identify and the format
-// does not define a root for one, and an undefined state is a specification
-// fault rather than something to resolve here.
-func ContentRoot(r io.Reader) (rootHex string, size int64, err error) {
-	h := merkle.NewHash()
-	size, err = io.Copy(h, r)
-	if err != nil {
-		return "", 0, fmt.Errorf("content root: %w", err)
-	}
-	if size == 0 {
-		return "", 0, fmt.Errorf("content root: empty input has no root")
-	}
-	return hex.EncodeToString(h.Sum(nil)), size, nil
-}
-
-// ContentRootFile is ContentRoot for a file on disk.
-func ContentRootFile(path string) (rootHex string, size int64, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	return ContentRoot(f)
-}
 
 // ContentRootIndex computes content roots away from the publish path and
 // remembers them. A root costs a full read of the file, which over a whole
@@ -171,7 +137,7 @@ func (idx *ContentRootIndex) compute(path string) {
 	if err != nil {
 		return
 	}
-	root, size, err := ContentRootFile(path)
+	root, size, err := snapshotinv.ContentRootFile(path)
 	if err != nil {
 		return
 	}

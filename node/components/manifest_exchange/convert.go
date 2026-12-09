@@ -62,6 +62,7 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 					FromStep:    f.Range[0],
 					ToStep:      f.Range[1],
 					TorrentHash: hash,
+					ContentRoot: f.Root,
 					Trust:       trust,
 				})
 			}
@@ -101,6 +102,7 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 			entry := &snapshot.FileEntry{
 				Name:        b.Name,
 				TorrentHash: hash,
+				ContentRoot: b.Root,
 				FromStep:    from,
 				ToStep:      to,
 				Trust:       trust,
@@ -132,6 +134,7 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 				Kind:        snapshot.KindCaplin,
 				Name:        c.Name,
 				TorrentHash: hash,
+				ContentRoot: c.Root,
 				Trust:       trust,
 			})
 		}
