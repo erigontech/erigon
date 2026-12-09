@@ -181,7 +181,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 				return err
 			}
 			// A transaction stopped at its timeout leaves its state changes partial, so the rest are not traced.
-			if errors.Is(txnErr, transactions.ErrTraceTimeout) {
+			if errors.Is(txnErr, transactions.ErrTraceTimeout) || ctx.Err() != nil {
 				return txnErr
 			}
 			return nil

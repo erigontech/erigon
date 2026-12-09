@@ -3288,7 +3288,8 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 				err := tc.trace(m.Ctx, &tracersConfig.TraceConfig{Tracer: &counter})
 				// Without the stop the loop runs ~95% of its opcodes after the timeout.
 				for _, c := range opcodeCounts {
-					require.NotEqual(t, int64(-1), c.opsAtStop.Load())
+					// Stop runs on its own goroutine and can come after the trace returns.
+					require.Eventually(t, func() bool { return c.opsAtStop.Load() != -1 }, 5*time.Second, time.Millisecond)
 					require.Less(t, c.ops.Load()-c.opsAtStop.Load(), fullOps/10, "opcodes run after the timeout")
 				}
 				if tc.cpus != 16 {
@@ -3328,4 +3329,27 @@ func TestTraceCancelStopsTheTransaction(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, opcodeCounts, 1)
 	require.Less(t, opcodeCounts[0].ops.Load(), fullOps/2, "opcodes run after the cancel")
+}
+
+// TestTraceBlockCancelInLastTransaction cancels a block trace while its last transaction runs: the request fails
+// with the cancellation and does not answer the cut block as complete.
+func TestTraceBlockCancelInLastTransaction(t *testing.T) {
+	withReplayCPUs(t, 2) // two Ps, but too few to take the parallel path
+	m, block, _ := traceTimeoutChain(t)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	ctx, cancel := context.WithCancel(m.Ctx)
+	defer cancel()
+	var started atomic.Int32
+	cancelInLast := context.CancelFunc(func() {
+		if int(started.Add(1)) == len(block.Transactions()) {
+			cancel()
+		}
+	})
+	cancelAfterOps.Store(&cancelInLast)
+	defer cancelAfterOps.Store(nil)
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	err := api.TraceBlockByHash(ctx, block.Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, opcodeCounts, len(block.Transactions()))
 }
