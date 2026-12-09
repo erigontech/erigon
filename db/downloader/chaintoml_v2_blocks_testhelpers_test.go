@@ -53,8 +53,8 @@ func blockNames(b []BlockFileEntry) []string {
 		return nil
 	}
 	out := make([]string, len(b))
-	for i, e := range b {
-		out[i] = e.Name
+	for i := range b {
+		out[i] = b[i].Name
 	}
 	return out
 }
@@ -62,7 +62,8 @@ func blockNames(b []BlockFileEntry) []string {
 // blockHashByName looks up a block's hash by file name (test-only
 // convenience for assertions that previously read a map entry).
 func blockHashByName(b []BlockFileEntry, name string) string {
-	for _, e := range b {
+	for ei := range b {
+		e := &b[ei]
 		if e.Name == name {
 			return e.Hash
 		}

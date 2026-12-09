@@ -48,10 +48,12 @@ func BuildResidency(m *ChainTomlV2, pieces map[string]uint64, seq uint64, issuer
 			Expires: expires,
 		})
 	}
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		add(b.Name, b.Root)
 	}
-	for _, c := range m.Caplin {
+	for ci := range m.Caplin {
+		c := &m.Caplin[ci]
 		add(c.Name, c.Root)
 	}
 	for _, dm := range m.Domains {

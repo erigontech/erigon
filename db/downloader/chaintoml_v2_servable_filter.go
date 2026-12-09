@@ -55,31 +55,39 @@ func FilterManifestByServable(manifest *ChainTomlV2, servable map[metainfo.Hash]
 
 	dropped := 0
 	keptBlocks := manifest.Blocks[:0]
-	for _, b := range manifest.Blocks {
+	for bi := range manifest.Blocks {
+		b := &manifest.Blocks[bi]
 		if !canServe(b.Hash) {
 			dropped++
 			continue
 		}
-		keptBlocks = append(keptBlocks, b)
+		keptBlocks = append(keptBlocks, *b)
 	}
 	manifest.Blocks = keptBlocks
 
-	for _, m := range []map[string]string{manifest.Meta, manifest.Salt} {
-		for name, hash := range m {
-			if !canServe(hash) {
-				delete(m, name)
+	keepServable := func(entries []PlainFileEntry) []PlainFileEntry {
+		kept := entries[:0]
+		for ei := range entries {
+			e := &entries[ei]
+			if !canServe(e.Hash) {
 				dropped++
+				continue
 			}
+			kept = append(kept, *e)
 		}
+		return kept
 	}
+	manifest.Meta = keepServable(manifest.Meta)
+	manifest.Salt = keepServable(manifest.Salt)
 
 	keptCaplin := manifest.Caplin[:0]
-	for _, c := range manifest.Caplin {
+	for ci := range manifest.Caplin {
+		c := &manifest.Caplin[ci]
 		if !canServe(c.Hash) {
 			dropped++
 			continue
 		}
-		keptCaplin = append(keptCaplin, c)
+		keptCaplin = append(keptCaplin, *c)
 	}
 	manifest.Caplin = keptCaplin
 

@@ -54,13 +54,8 @@ func TestValidateForkManifestPostCutOnly_AcceptsCleanPostCutManifest(t *testing.
 			"v1.0-020001-020002-headers.seg": "aaaa",
 			"v1.0-020100-020200-headers.seg": "bbbb",
 		}),
-		Salt: map[string]string{
-			"salt-blocks.txt": "cccc",
-			"salt-state.txt":  "dddd",
-		},
-		Meta: map[string]string{
-			"erigondb.toml": "eeee",
-		},
+		Salt: []PlainFileEntry{{Name: "salt-blocks.txt", Hash: "cccc"}, {Name: "salt-state.txt", Hash: "dddd"}},
+		Meta: []PlainFileEntry{{Name: "erigondb.toml", Hash: "eeee"}},
 	}
 	require.NoError(t, ValidateForkManifestPostCutOnly(m, 20_000_000, nil))
 }
@@ -185,9 +180,7 @@ func TestValidateForkManifestPostCutOnly_PreservesProducerEmittedManifestOK(t *t
 			"v1.0-020000-020001-headers.seg": "bbbb", // straddle → filtered out
 			"v1.0-020001-020002-headers.seg": "cccc", // post-cut → kept
 		}),
-		Salt: map[string]string{
-			"salt-blocks.txt": "dddd",
-		},
+		Salt: []PlainFileEntry{{Name: "salt-blocks.txt", Hash: "dddd"}},
 		Domains: map[string]*DomainManifest{
 			"accounts": {
 				Files: []DomainFileEntry{

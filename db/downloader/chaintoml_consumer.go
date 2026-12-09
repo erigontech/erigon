@@ -62,18 +62,26 @@ func parseChainTomlAuto(tomlBytes []byte) (map[string]string, error) {
 // anchors are dropped — see parseChainTomlAuto for the rationale.
 func flattenV2Manifest(m *ChainTomlV2) map[string]string {
 	out := make(map[string]string, len(m.Blocks)+len(m.Meta)+len(m.Salt)+len(m.Caplin))
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		out[b.Name] = b.Hash
 	}
-	maps.Copy(out, m.Meta)
-	maps.Copy(out, m.Salt)
+	for fi := range m.Meta {
+		f := &m.Meta[fi]
+		out[f.Name] = f.Hash
+	}
+	for fi := range m.Salt {
+		f := &m.Salt[fi]
+		out[f.Name] = f.Hash
+	}
 	for _, dm := range m.Domains {
 		for fi := range dm.Files {
 			f := &dm.Files[fi]
 			out[f.Name] = f.Hash
 		}
 	}
-	for _, c := range m.Caplin {
+	for ci := range m.Caplin {
+		c := &m.Caplin[ci]
 		out[c.Name] = c.Hash
 	}
 	return out

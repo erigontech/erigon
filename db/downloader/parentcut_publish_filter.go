@@ -43,17 +43,19 @@ func FilterForkManifestPostCutOnly(manifest *ChainTomlV2, cutBlock uint64, stepT
 	}
 
 	keptBlocks := manifest.Blocks[:0]
-	for _, b := range manifest.Blocks {
+	for bi := range manifest.Blocks {
+		b := &manifest.Blocks[bi]
 		if keepRanged(b.Name) {
-			keptBlocks = append(keptBlocks, b)
+			keptBlocks = append(keptBlocks, *b)
 		}
 	}
 	manifest.Blocks = keptBlocks
 
 	kept := manifest.Caplin[:0]
-	for _, f := range manifest.Caplin {
+	for fi := range manifest.Caplin {
+		f := &manifest.Caplin[fi]
 		if keepRanged(f.Name) {
-			kept = append(kept, f)
+			kept = append(kept, *f)
 		}
 	}
 	manifest.Caplin = kept

@@ -91,12 +91,14 @@ func ValidateForkManifestPostCutOnly(manifest *ChainTomlV2, cutBlock uint64, ste
 		}
 	}
 
-	for _, b := range sortedBlocks(manifest.Blocks) {
-		if err := checkRanged(b.Name); err != nil {
+	sorted := sortedBlocks(manifest.Blocks)
+	for bi := range sorted {
+		if err := checkRanged(sorted[bi].Name); err != nil {
 			return err
 		}
 	}
-	for _, f := range manifest.Caplin {
+	for fi := range manifest.Caplin {
+		f := &manifest.Caplin[fi]
 		if err := checkRanged(f.Name); err != nil {
 			return err
 		}

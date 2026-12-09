@@ -27,14 +27,14 @@ func TestBuildResidencyClaimsEveryRootedFileWhole(t *testing.T) {
 	m := &ChainTomlV2{
 		Version: ChainTomlV2Version,
 		Blocks: []BlockFileEntry{
-			{Name: "v1.0-000000-000500-headers.seg", Hash: "aa", Root: "11", Size: 100},
+			{Name: "v1.0-000000-000500-headers.seg", Hash: "aa", FileIdentity: FileIdentity{Root: "11", Size: 100}},
 		},
 		Caplin: []CaplinFileEntry{
-			{Name: "v1.0-000000-000100-beaconblocks.seg", Hash: "bb", Root: "22", Size: 200},
+			{Name: "v1.0-000000-000100-beaconblocks.seg", Hash: "bb", FileIdentity: FileIdentity{Root: "22", Size: 200}},
 		},
 		Domains: map[string]*DomainManifest{
 			"accounts": {Files: []DomainFileEntry{
-				{Name: "v2.0-accounts.0-64.kv", Hash: "cc", Root: "33", Size: 300},
+				{Name: "v2.0-accounts.0-64.kv", Hash: "cc", FileIdentity: FileIdentity{Root: "33", Size: 300}},
 			}},
 		},
 	}
@@ -70,8 +70,8 @@ func TestBuildResidencySkipsEntriesWithoutARoot(t *testing.T) {
 	m := &ChainTomlV2{
 		Version: ChainTomlV2Version,
 		Blocks: []BlockFileEntry{
-			{Name: "rooted.seg", Hash: "aa", Root: "11", Size: 100},
-			{Name: "unrooted.seg", Hash: "bb", Size: 100},
+			{Name: "rooted.seg", Hash: "aa", FileIdentity: FileIdentity{Root: "11", Size: 100}},
+			{Name: "unrooted.seg", Hash: "bb", FileIdentity: FileIdentity{Size: 100}},
 		},
 	}
 	doc := BuildResidency(m, map[string]uint64{"rooted.seg": 2, "unrooted.seg": 2}, 1, "", time.Hour, time.Now())
@@ -85,7 +85,7 @@ func TestBuildResidencySkipsEntriesWithoutARoot(t *testing.T) {
 func TestBuildResidencySkipsFilesWithNoKnownPieceCount(t *testing.T) {
 	m := &ChainTomlV2{
 		Version: ChainTomlV2Version,
-		Blocks:  []BlockFileEntry{{Name: "a.seg", Hash: "aa", Root: "11", Size: 100}},
+		Blocks:  []BlockFileEntry{{Name: "a.seg", Hash: "aa", FileIdentity: FileIdentity{Root: "11", Size: 100}}},
 	}
 	require.Empty(t, BuildResidency(m, nil, 1, "", time.Hour, time.Now()).Entries)
 	require.Empty(t, BuildResidency(m, map[string]uint64{"a.seg": 0}, 1, "", time.Hour, time.Now()).Entries)
@@ -97,12 +97,12 @@ func TestBuildResidencyIsDeterministic(t *testing.T) {
 	m := &ChainTomlV2{
 		Version: ChainTomlV2Version,
 		Blocks: []BlockFileEntry{
-			{Name: "b.seg", Hash: "aa", Root: "11", Size: 100},
-			{Name: "a.seg", Hash: "bb", Root: "22", Size: 100},
+			{Name: "b.seg", Hash: "aa", FileIdentity: FileIdentity{Root: "11", Size: 100}},
+			{Name: "a.seg", Hash: "bb", FileIdentity: FileIdentity{Root: "22", Size: 100}},
 		},
 		Domains: map[string]*DomainManifest{
-			"storage":  {Files: []DomainFileEntry{{Name: "s.kv", Hash: "cc", Root: "33", Size: 1}}},
-			"accounts": {Files: []DomainFileEntry{{Name: "c.kv", Hash: "dd", Root: "44", Size: 1}}},
+			"storage":  {Files: []DomainFileEntry{{Name: "s.kv", Hash: "cc", FileIdentity: FileIdentity{Root: "33", Size: 1}}}},
+			"accounts": {Files: []DomainFileEntry{{Name: "c.kv", Hash: "dd", FileIdentity: FileIdentity{Root: "44", Size: 1}}}},
 		},
 	}
 	pieces := map[string]uint64{"a.seg": 1, "b.seg": 1, "s.kv": 1, "c.kv": 1}

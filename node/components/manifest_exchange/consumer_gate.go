@@ -120,30 +120,28 @@ func filterManifest(adv *downloader.ChainTomlV2, valid map[string]string) *downl
 		Version:           downloader.ChainTomlV2Version,
 		AuthorityUCANHash: adv.AuthorityUCANHash,
 	}
-	for _, b := range adv.Blocks {
+	for bi := range adv.Blocks {
+		b := &adv.Blocks[bi]
 		if vh, ok := valid[b.Name]; ok && vh == b.Hash {
-			out.Blocks = append(out.Blocks, b)
+			out.Blocks = append(out.Blocks, *b)
 		}
 	}
-	for name, h := range adv.Meta {
-		if vh, ok := valid[name]; ok && vh == h {
-			if out.Meta == nil {
-				out.Meta = map[string]string{}
-			}
-			out.Meta[name] = h
-		}
-	}
-	for name, h := range adv.Salt {
-		if vh, ok := valid[name]; ok && vh == h {
-			if out.Salt == nil {
-				out.Salt = map[string]string{}
-			}
-			out.Salt[name] = h
-		}
-	}
-	for _, f := range adv.Caplin {
+	for fi := range adv.Meta {
+		f := &adv.Meta[fi]
 		if vh, ok := valid[f.Name]; ok && vh == f.Hash {
-			out.Caplin = append(out.Caplin, f)
+			out.Meta = append(out.Meta, *f)
+		}
+	}
+	for fi := range adv.Salt {
+		f := &adv.Salt[fi]
+		if vh, ok := valid[f.Name]; ok && vh == f.Hash {
+			out.Salt = append(out.Salt, *f)
+		}
+	}
+	for fi := range adv.Caplin {
+		f := &adv.Caplin[fi]
+		if vh, ok := valid[f.Name]; ok && vh == f.Hash {
+			out.Caplin = append(out.Caplin, *f)
 		}
 	}
 	for domain, dm := range adv.Domains {

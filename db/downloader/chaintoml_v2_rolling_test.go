@@ -673,8 +673,8 @@ func TestChainTomlV2ToItems_Flatten(t *testing.T) {
 			"v1.1-000000-001000-bodies.seg":  "02",
 			"empty.seg":                      "", // skipped
 		}),
-		Meta:   map[string]string{"erigondb.toml": "ff"},
-		Salt:   map[string]string{"salt-state.txt": "aa"},
+		Meta:   []PlainFileEntry{{Name: "erigondb.toml", Hash: "ff"}},
+		Salt:   []PlainFileEntry{{Name: "salt-state.txt", Hash: "aa"}},
 		Caplin: []CaplinFileEntry{{Name: "caplin/x.seg", Hash: "c1"}, {Name: "caplin/empty.seg", Hash: ""}},
 		Domains: map[string]*DomainManifest{
 			"accounts": {Files: []DomainFileEntry{

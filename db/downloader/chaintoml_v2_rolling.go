@@ -645,14 +645,17 @@ func manifestFileNames(m *ChainTomlV2) map[string]struct{} {
 	if m == nil {
 		return out
 	}
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		out[b.Name] = struct{}{}
 	}
-	for name := range m.Meta {
-		out[name] = struct{}{}
+	for fi := range m.Meta {
+		f := &m.Meta[fi]
+		out[f.Name] = struct{}{}
 	}
-	for name := range m.Salt {
-		out[name] = struct{}{}
+	for fi := range m.Salt {
+		f := &m.Salt[fi]
+		out[f.Name] = struct{}{}
 	}
 	for _, dom := range m.Domains {
 		if dom == nil {
@@ -662,7 +665,8 @@ func manifestFileNames(m *ChainTomlV2) map[string]struct{} {
 			out[dom.Files[fi].Name] = struct{}{}
 		}
 	}
-	for _, c := range m.Caplin {
+	for ci := range m.Caplin {
+		c := &m.Caplin[ci]
 		out[c.Name] = struct{}{}
 	}
 	return out

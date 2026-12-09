@@ -1092,7 +1092,7 @@ func TestChainTomlV2ToCanonicalItems_FiltersPendingReplacement(t *testing.T) {
 				{Name: "v1.0-accounts.2048-2192.kv", Hash: "b2", PendingReplacement: true},
 			}},
 		},
-		Meta: map[string]string{"erigondb.toml": "c1"},
+		Meta: []PlainFileEntry{{Name: "erigondb.toml", Hash: "c1"}},
 	}
 
 	all := ChainTomlV2ToItems(m)

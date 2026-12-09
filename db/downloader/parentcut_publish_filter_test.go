@@ -68,13 +68,8 @@ func TestFilterForkManifestPostCutOnly_KeepsNonRangeChainWideFiles(t *testing.T)
 	// Salt + Meta files are chain-wide (no block range): classifier
 	// routes them to CopyUnknown, which the filter keeps.
 	m := &ChainTomlV2{
-		Salt: map[string]string{
-			"salt-blocks.txt": "aaaa",
-			"salt-state.txt":  "bbbb",
-		},
-		Meta: map[string]string{
-			"erigondb.toml": "cccc",
-		},
+		Salt: []PlainFileEntry{{Name: "salt-blocks.txt", Hash: "aaaa"}, {Name: "salt-state.txt", Hash: "bbbb"}},
+		Meta: []PlainFileEntry{{Name: "erigondb.toml", Hash: "cccc"}},
 	}
 	FilterForkManifestPostCutOnly(m, 20_000_000, nil)
 
@@ -174,13 +169,8 @@ func TestFilterForkManifestPostCutOnly_KeepsMetaAndSaltUnconditionally(t *testin
 	// flag as unparseable on a ranged bucket. Mirrors the
 	// consumer-side validator's accept-by-bucket rule.
 	m := &ChainTomlV2{
-		Meta: map[string]string{
-			"erigondb.toml": "aaaa",
-		},
-		Salt: map[string]string{
-			"salt-blocks.txt": "bbbb",
-			"salt-state.txt":  "cccc",
-		},
+		Meta: []PlainFileEntry{{Name: "erigondb.toml", Hash: "aaaa"}},
+		Salt: []PlainFileEntry{{Name: "salt-blocks.txt", Hash: "bbbb"}, {Name: "salt-state.txt", Hash: "cccc"}},
 	}
 	FilterForkManifestPostCutOnly(m, 20_000_000, nil)
 	require.Len(t, m.Meta, 1, "meta files survive regardless of parseability")

@@ -630,19 +630,26 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 ### N1 — Format room and versioning rule
 
 - Define the optional entry fields now: `root`, `size`, `piece_length`, `hash_v2`, the `da` block (§8.1) and the
-  history anchor fields (§7). `ParseV2` already ignores unknown fields.
+  history anchor fields (§7).
 - `meta` and `salt` are `name → infohash` maps today; they become entry lists like the others
   (the one shape change, so it goes first).
 - Versioning rule: an optional field does not change the format version; only a breaking change
   does. `ParseV2` rejects any version other than its own, so a bump for an additive field would
   cut older nodes off.
-- **Test:** a consumer accepts a manifest carrying fields it does not know and treats the file as
-  if they were absent.
+- **Why the fields have to exist up front.** `ParseV2` refuses a key it does not know, so a field
+  cannot be introduced by one producer and ignored by consumers until they catch up. That is the
+  intended posture - every manifest is ours, and an unrecognised key is a producer we do not
+  control or a skewed pair - but it means room in the format is made now or not at all.
+- **Test:** a manifest naming a field no version defines is refused, and every field this section
+  lists round-trips.
 
-### N2 — Record and check the root on v1
+### N2 — Record and check the root on v1 — **done**
 
-- Producers compute `root` (§4) with `merkle.NewHash` while building the torrent and write
-  `root`/`size` into entries. No v2 torrent is needed to compute it.
+- Producers compute `root` (§4) with `merkle.NewHash` and write `root`/`size` into entries. No v2
+  torrent is needed to compute it. Hashing runs off the publish path: a whole snapshot directory
+  is minutes of reading, so a publish round advertises the roots that are ready and the rest
+  arrive in a later round. A record is keyed by length and modification time, not path, because an
+  adoption cutover rebuilds a file in place under the same name.
 - Consumers check the downloaded file against `root` and `size` when present, after the v1 piece
   check. A mismatch demotes the file like any other verification failure.
 - The quorum still keys on the v1 infohash. This phase only proves, in the soak, that roots are

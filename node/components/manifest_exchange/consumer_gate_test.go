@@ -38,8 +38,8 @@ func advertising(segs ...string) *downloader.ChainTomlV2 {
 	adv := &downloader.ChainTomlV2{
 		Version:           downloader.ChainTomlV2Version,
 		AuthorityUCANHash: "bundle",
-		Meta:              map[string]string{"erigondb.toml": "m1"},
-		Salt:              map[string]string{"salt-state.txt": "s1"},
+		Meta:              []downloader.PlainFileEntry{{Name: "erigondb.toml", Hash: "m1"}},
+		Salt:              []downloader.PlainFileEntry{{Name: "salt-state.txt", Hash: "s1"}},
 		Domains: map[string]*downloader.DomainManifest{"accounts": {
 			Coverage: [2]uint64{0, 64},
 			Files:    []downloader.DomainFileEntry{{Name: "v1.0-accounts.0-64.kv", Range: [2]uint64{0, 64}, Hash: "a1"}},
@@ -65,7 +65,7 @@ func TestCanonicalValidatorKeepsOnlyCanonicalEntries(t *testing.T) {
 
 	require.NotNil(t, got)
 	require.Equal(t, []downloader.BlockFileEntry{{Name: pinnedSeg, Hash: "h-" + pinnedSeg}}, got.Blocks)
-	require.Equal(t, map[string]string{"erigondb.toml": "m1"}, got.Meta)
+	require.Equal(t, []downloader.PlainFileEntry{{Name: "erigondb.toml", Hash: "m1"}}, got.Meta)
 	require.Empty(t, got.Salt)
 	require.Empty(t, got.Domains)
 	require.Equal(t, "bundle", got.AuthorityUCANHash)

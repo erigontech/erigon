@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -117,13 +118,13 @@ type ChainTomlV2 struct {
 	// derived from the filename.
 	Blocks []BlockFileEntry `toml:"blocks,omitempty"`
 
-	// Chain-config metadata files (erigondb.toml). Single flat map.
-	Meta map[string]string `toml:"meta,omitempty"`
+	// Chain-config metadata files (erigondb.toml).
+	Meta []PlainFileEntry `toml:"meta,omitempty"`
 
 	// Hash-derivation salts (salt-blocks.txt, salt-state.txt). Separated
 	// from meta because semantics differ — salts feed the deterministic
 	// rebuild of accessors, meta is human-edited config.
-	Salt map[string]string `toml:"salt,omitempty"`
+	Salt []PlainFileEntry `toml:"salt,omitempty"`
 
 	// Per-domain state snapshot sections (covers kv + history + idx kinds).
 	Domains map[string]*DomainManifest `toml:"domains,omitempty"`
@@ -170,16 +171,7 @@ type DomainFileEntry struct {
 	Hash  string `toml:"hash"`
 	Trust string `toml:"trust"`
 
-	// Root is the hex-encoded content root: SHA-256 over 16 KiB blocks with
-	// the leaf layer zero-padded to a power of two. Hash says where to fetch
-	// the bytes; Root says which bytes they are. Being a function of content
-	// alone is what lets two producers record the same value without
-	// coordinating, and what a residency claim keys on. Empty when the
-	// producer has not computed it yet.
-	Root string `toml:"root,omitempty"`
-
-	// Size is the file's length in bytes, which Root does not carry.
-	Size uint64 `toml:"size,omitempty"`
+	FileIdentity
 
 	// ProofRoot is the hex-encoded state-trie root recorded inside this
 	// file (currently populated for commitment-domain primaries — the
@@ -229,10 +221,7 @@ type BlockFileEntry struct {
 	Range [2]uint64 `toml:"range,omitempty"`
 	Hash  string    `toml:"hash"`
 	Trust string    `toml:"trust,omitempty"`
-	// Root and Size are the content root and length; see
-	// DomainFileEntry.Root.
-	Root string `toml:"root,omitempty"`
-	Size uint64 `toml:"size,omitempty"`
+	FileIdentity
 	// ProofRoot is hex-encoded; empty for the canonical block files
 	// today. Reserved for a future history-proof commitment.
 	ProofRoot string `toml:"proof_root,omitempty"`
@@ -251,10 +240,84 @@ type CaplinFileEntry struct {
 	Name  string `toml:"name"`
 	Hash  string `toml:"hash"`
 	Trust string `toml:"trust,omitempty"`
-	// Root and Size are the content root and length; see
-	// DomainFileEntry.Root.
-	Root string `toml:"root,omitempty"`
+	FileIdentity
+}
+
+// FileIdentity is what a manifest entry says about a file's bytes, as opposed
+// to where to fetch them. Shared by every section because every one of them
+// names files, and because a field defined in only some of them is a field a
+// producer cannot use.
+//
+// Hash and HashV2 are locators; everything here is identity. A consumer that
+// downloaded a file checks it against Root and Size. A node that could *build*
+// the file needs more than that: the bytes are a function of production
+// parameters, so Encoding names the compression profile it was written under
+// and Salt the salt an accessor was built with. Without those a rebuild that
+// differs is unattributable - which is the gap the chain.toml self-check kept
+// reporting and could not interpret.
+type FileIdentity struct {
+	// Size is the file's length in bytes, which Root does not carry.
 	Size uint64 `toml:"size,omitempty"`
+
+	// Root is the hex-encoded content root: SHA-256 over 16 KiB blocks with
+	// the leaf layer zero-padded to a power of two. Being a function of
+	// content alone is what lets two producers record the same value without
+	// coordinating, and what a residency claim keys on. Empty when the
+	// producer has not computed it yet.
+	Root string `toml:"root,omitempty"`
+
+	// PieceLength is the torrent piece length, a power of two at least
+	// 16 KiB. It is the unit a residency claim counts in and the unit a
+	// sampler addresses.
+	PieceLength uint64 `toml:"piece_length,omitempty"`
+
+	// HashV2 is the BitTorrent v2 locator, for when the swarm carries one.
+	HashV2 string `toml:"hash_v2,omitempty"`
+
+	// Encoding names the compression profile the bytes were written under, or
+	// "none". It is per entry rather than per manifest because a set can hold
+	// files written by different producers.
+	Encoding string `toml:"encoding,omitempty"`
+
+	// Salt is the salt an accessor was built with, and is meaningless for
+	// anything else. One salt per chain, distributed with the snapshots.
+	Salt string `toml:"salt,omitempty"`
+
+	// DA states the file's erasure coding, when it has any.
+	DA *DABlock `toml:"da,omitempty"`
+}
+
+// DABlock states a file's erasure coding. Parity is its own file with its own
+// torrent and its own root, so a file that gains parity keeps its info-hash
+// and its swarm, and a consumer that only wants data never touches it.
+type DABlock struct {
+	ParityRoot string `toml:"parity_root"`
+	ParitySize uint64 `toml:"parity_size"`
+
+	// K data pieces and M parity pieces per stripe. Striped rather than one
+	// code over the whole file so serving or rebuilding one parity piece
+	// reads K pieces, not everything.
+	K uint64 `toml:"k"`
+	M uint64 `toml:"m"`
+
+	// Field is the Galois field the code is over.
+	Field string `toml:"field"`
+
+	// ProofCID and ProofHash name the encoding proof: what says the data and
+	// parity pieces form a codeword, so that sampling means something without
+	// trusting the parity root.
+	ProofCID  string `toml:"proof_cid,omitempty"`
+	ProofHash string `toml:"proof_hash,omitempty"`
+}
+
+// PlainFileEntry is a file the manifest names with no coverage range: the
+// chain config and the hash-derivation salts. They were name-to-hash maps,
+// which left them the only sections that could not carry a root.
+type PlainFileEntry struct {
+	Name  string `toml:"name"`
+	Hash  string `toml:"hash"`
+	Trust string `toml:"trust,omitempty"`
+	FileIdentity
 }
 
 // ForkActivation is one entry in the manifest's activated continuous fork
@@ -492,8 +555,6 @@ func manifestSize(f *snapshotinv.FileEntry) uint64 {
 func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	manifest := &ChainTomlV2{
 		Version: ChainTomlV2Version,
-		Meta:    make(map[string]string),
-		Salt:    make(map[string]string),
 		Domains: make(map[string]*DomainManifest),
 	}
 
@@ -509,8 +570,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Range: [2]uint64{f.FromBlock, f.ToBlock},
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
-			Root:  f.ContentRoot,
-			Size:  manifestSize(f),
+
+			FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
 		}
 		if !f.Anchors.IsZero() {
 			entry.ProofRoot = fmt.Sprintf("%x", f.Anchors.Root)
@@ -524,16 +585,22 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	// Meta files (chain config).
 	for _, f := range inv.MetaFiles() {
 		if f.TorrentHash != [20]byte{} {
-			manifest.Meta[f.Name] = fmt.Sprintf("%x", f.TorrentHash)
+			manifest.Meta = append(manifest.Meta, plainEntry(f))
 		}
 	}
 
 	// Salt files (hash-derivation seeds).
 	for _, f := range inv.SaltFiles() {
 		if f.TorrentHash != [20]byte{} {
-			manifest.Salt[f.Name] = fmt.Sprintf("%x", f.TorrentHash)
+			manifest.Salt = append(manifest.Salt, plainEntry(f))
 		}
 	}
+
+	// Both sections are sorted by name: the entry list keeps the order it is
+	// given, where the map these replaced was sorted by the encoder, and the
+	// manifest's genID is its content hash.
+	sortPlainEntries(manifest.Meta)
+	sortPlainEntries(manifest.Salt)
 
 	// Caplin beacon archive — sorted by name for deterministic output.
 	caplin := inv.CaplinFiles()
@@ -546,8 +613,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Name:  f.Name,
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
-			Root:  f.ContentRoot,
-			Size:  manifestSize(f),
+
+			FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
 		})
 	}
 
@@ -584,8 +651,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 				Kind:  kind,
 				Hash:  fmt.Sprintf("%x", f.TorrentHash),
 				Trust: f.Trust.String(),
-				Root:  f.ContentRoot,
-				Size:  manifestSize(f),
+
+				FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
 			}
 			// Carry the per-file step-header anchors when the validator
 			// has populated them. Zero ProofRoot means no validator has
@@ -692,8 +759,8 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		IdentityLogHash   string                     `toml:"identity_log_hash,omitempty"`
 		IdentityLogCID    string                     `toml:"identity_log_cid,omitempty"`
 		Blocks            any                        `toml:"blocks,omitempty"`
-		Meta              map[string]string          `toml:"meta,omitempty"`
-		Salt              map[string]string          `toml:"salt,omitempty"`
+		Meta              []PlainFileEntry           `toml:"meta,omitempty"`
+		Salt              []PlainFileEntry           `toml:"salt,omitempty"`
 		Domains           map[string]*DomainManifest `toml:"domains,omitempty"`
 		Caplin            []CaplinFileEntry          `toml:"caplin,omitempty"`
 		Auxiliary         []AuxiliaryFileEntry       `toml:"auxiliary,omitempty"`
@@ -711,7 +778,7 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 	dec := toml.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("parsing chain.toml V2: %w", err)
+		return nil, fmt.Errorf("parsing chain.toml V2: %s", describeTomlError(err))
 	}
 	if raw.Version != ChainTomlV2Version {
 		return nil, fmt.Errorf("expected chain.toml version %d, got %d", ChainTomlV2Version, raw.Version)
@@ -838,6 +905,11 @@ var blockEntryKeys = map[string]struct{}{
 	"pending_replacement": {},
 	"root":                {},
 	"size":                {},
+	"piece_length":        {},
+	"hash_v2":             {},
+	"encoding":            {},
+	"salt":                {},
+	"da":                  {},
 }
 
 func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
@@ -895,6 +967,23 @@ func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
 			if n, ok := tomlToUint64(m["size"]); ok {
 				entry.Size = n
 			}
+			if n, ok := tomlToUint64(m["piece_length"]); ok {
+				entry.PieceLength = n
+			}
+			if s, ok := m["hash_v2"].(string); ok {
+				entry.HashV2 = s
+			}
+			if s, ok := m["encoding"].(string); ok {
+				entry.Encoding = s
+			}
+			if s, ok := m["salt"].(string); ok {
+				entry.Salt = s
+			}
+			da, daErr := blockDA(m["da"])
+			if daErr != nil {
+				return nil, daErr
+			}
+			entry.DA = da
 			if b, ok := m["pending_replacement"].(bool); ok {
 				entry.PendingReplacement = b
 			}
@@ -1137,7 +1226,8 @@ func FindPartialBlockCommitmentsWithoutCoverage(m *ChainTomlV2) []PartialBlockWi
 	}
 	type blockRange struct{ from, to uint64 }
 	var ranges []blockRange
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		from, to := b.Range[0], b.Range[1]
 		if from == 0 && to == 0 {
 			// Legacy entry without explicit range; derive from name.
@@ -1256,17 +1346,19 @@ func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
 	}
 
 	blocks := m.Blocks[:0]
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		if !drop(b.Name) {
-			blocks = append(blocks, b)
+			blocks = append(blocks, *b)
 		}
 	}
 	m.Blocks = blocks
 
 	caplin := m.Caplin[:0]
-	for _, c := range m.Caplin {
+	for ci := range m.Caplin {
+		c := &m.Caplin[ci]
 		if !drop(c.Name) {
-			caplin = append(caplin, c)
+			caplin = append(caplin, *c)
 		}
 	}
 	m.Caplin = caplin
@@ -1285,16 +1377,8 @@ func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
 		dm.Files = files
 	}
 
-	for name := range m.Meta {
-		if drop(name) {
-			delete(m.Meta, name)
-		}
-	}
-	for name := range m.Salt {
-		if drop(name) {
-			delete(m.Salt, name)
-		}
-	}
+	m.Meta = dropPlainEntries(m.Meta, drop)
+	m.Salt = dropPlainEntries(m.Salt, drop)
 
 	return removed
 }
@@ -1333,7 +1417,8 @@ func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.Pre
 		return nil
 	}
 	var out snapcfg.PreverifiedItems
-	for _, b := range m.Blocks {
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
 		if b.Hash == "" {
 			continue
 		}
@@ -1342,17 +1427,20 @@ func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.Pre
 		}
 		out = append(out, preverified.Item{Name: b.Name, Hash: b.Hash})
 	}
-	for name, hash := range m.Meta {
-		if hash != "" {
-			out = append(out, preverified.Item{Name: name, Hash: hash})
+	for fi := range m.Meta {
+		f := &m.Meta[fi]
+		if f.Hash != "" {
+			out = append(out, preverified.Item{Name: f.Name, Hash: f.Hash})
 		}
 	}
-	for name, hash := range m.Salt {
-		if hash != "" {
-			out = append(out, preverified.Item{Name: name, Hash: hash})
+	for fi := range m.Salt {
+		f := &m.Salt[fi]
+		if f.Hash != "" {
+			out = append(out, preverified.Item{Name: f.Name, Hash: f.Hash})
 		}
 	}
-	for _, f := range m.Caplin {
+	for fi := range m.Caplin {
+		f := &m.Caplin[fi]
 		if f.Hash != "" {
 			out = append(out, preverified.Item{Name: f.Name, Hash: f.Hash})
 		}
@@ -1373,4 +1461,79 @@ func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.Pre
 		}
 	}
 	return out
+}
+
+// plainEntry is a meta or salt file as the manifest names it.
+func plainEntry(f *snapshotinv.FileEntry) PlainFileEntry {
+	return PlainFileEntry{
+		Name: f.Name,
+		Hash: fmt.Sprintf("%x", f.TorrentHash),
+
+		FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+	}
+}
+
+func sortPlainEntries(entries []PlainFileEntry) {
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+}
+
+func dropPlainEntries(entries []PlainFileEntry, drop func(string) bool) []PlainFileEntry {
+	kept := entries[:0]
+	for ei := range entries {
+		e := &entries[ei]
+		if !drop(e.Name) {
+			kept = append(kept, *e)
+		}
+	}
+	return kept
+}
+
+// blockDA reads the DA block of a typed [[blocks]] table. The section decodes
+// into an untyped value, so this stands in for the strict decode the rest of
+// the manifest gets.
+func blockDA(raw any) (*DABlock, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("typed blocks entry: da is not a table (got %T)", raw)
+	}
+	da := &DABlock{}
+	for key, v := range m {
+		switch key {
+		case "parity_root":
+			da.ParityRoot, _ = v.(string)
+		case "parity_size":
+			da.ParitySize, _ = tomlToUint64(v)
+		case "k":
+			da.K, _ = tomlToUint64(v)
+		case "m":
+			da.M, _ = tomlToUint64(v)
+		case "field":
+			da.Field, _ = v.(string)
+		case "proof_cid":
+			da.ProofCID, _ = v.(string)
+		case "proof_hash":
+			da.ProofHash, _ = v.(string)
+		default:
+			return nil, fmt.Errorf("typed blocks entry: unknown da field %q", key)
+		}
+	}
+	return da, nil
+}
+
+// describeTomlError names the keys a strict decode refused. The decoder's own
+// message says only that something was unrecognised, and an unrecognised key
+// is a fault to report: which one it was is the whole content of the report.
+func describeTomlError(err error) string {
+	var strict *toml.StrictMissingError
+	if !errors.As(err, &strict) {
+		return err.Error()
+	}
+	keys := make([]string, 0, len(strict.Errors))
+	for i := range strict.Errors {
+		keys = append(keys, strings.Join(strict.Errors[i].Key(), "."))
+	}
+	return fmt.Sprintf("unknown field(s): %s", strings.Join(keys, ", "))
 }

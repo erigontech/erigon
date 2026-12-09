@@ -98,8 +98,8 @@ func TestFilterManifestByRetentionFloor_LeavesNonDomainBucketsAlone(t *testing.T
 		Blocks: blocksFromMap(map[string]string{
 			"v1.0-000000-001000-headers.seg": "aa",
 		}),
-		Meta:   map[string]string{"erigondb.toml": "bb"},
-		Salt:   map[string]string{"salt-state.txt": "cc"},
+		Meta:   []PlainFileEntry{{Name: "erigondb.toml", Hash: "bb"}},
+		Salt:   []PlainFileEntry{{Name: "salt-state.txt", Hash: "cc"}},
 		Caplin: []CaplinFileEntry{{Name: "v1.0-000000-001000-caplin.seg", Hash: "dd"}},
 	}
 	FilterManifestByRetentionFloor(m, 1_000_000)

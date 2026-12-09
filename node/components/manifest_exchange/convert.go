@@ -81,7 +81,8 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 
 	if len(m.Blocks) > 0 {
 		out.Blocks = make([]*snapshot.FileEntry, 0, len(m.Blocks))
-		for _, b := range m.Blocks {
+		for bi := range m.Blocks {
+			b := &m.Blocks[bi]
 			hash, ok := decodeHash(b.Hash)
 			if !ok {
 				continue
@@ -122,7 +123,8 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 
 	if len(m.Caplin) > 0 {
 		out.Caplin = make([]*snapshot.FileEntry, 0, len(m.Caplin))
-		for _, c := range m.Caplin {
+		for ci := range m.Caplin {
+			c := &m.Caplin[ci]
 			hash, ok := decodeHash(c.Hash)
 			if !ok {
 				continue
@@ -141,29 +143,31 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 		}
 	}
 
-	out.Meta = flatHashMapToEntries(m.Meta, snapshot.KindMeta)
-	out.Salt = flatHashMapToEntries(m.Salt, snapshot.KindSalt)
+	out.Meta = plainEntriesToPeerEntries(m.Meta, snapshot.KindMeta)
+	out.Salt = plainEntriesToPeerEntries(m.Salt, snapshot.KindSalt)
 
 	return out
 }
 
-// flatHashMapToEntries converts a name→hex-hash map (used by Meta and
-// Salt sections) into peer FileEntry slices tagged with the given Kind.
-// Entries with malformed hex are skipped silently.
-func flatHashMapToEntries(m map[string]string, kind snapshot.FileKind) []*snapshot.FileEntry {
-	if len(m) == 0 {
+// plainEntriesToPeerEntries converts the meta and salt sections into peer
+// FileEntry slices tagged with the given Kind. Entries with malformed hex are
+// skipped silently.
+func plainEntriesToPeerEntries(entries []downloader.PlainFileEntry, kind snapshot.FileKind) []*snapshot.FileEntry {
+	if len(entries) == 0 {
 		return nil
 	}
-	out := make([]*snapshot.FileEntry, 0, len(m))
-	for name, hashStr := range m {
-		hash, ok := decodeHash(hashStr)
+	out := make([]*snapshot.FileEntry, 0, len(entries))
+	for ei := range entries {
+		e := &entries[ei]
+		hash, ok := decodeHash(e.Hash)
 		if !ok {
 			continue
 		}
 		out = append(out, &snapshot.FileEntry{
 			Kind:        kind,
-			Name:        name,
+			Name:        e.Name,
 			TorrentHash: hash,
+			ContentRoot: e.Root,
 			Trust:       snapshot.TrustNone,
 		})
 	}

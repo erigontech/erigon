@@ -64,8 +64,8 @@ func TestFilterManifestByServable_DropsUnservableAcrossEverySection(t *testing.T
 			{Name: "servable.seg", Hash: hashA},
 			{Name: "dropped.seg", Hash: hashB},
 		},
-		Meta:   map[string]string{"servable-meta": hashA, "dropped-meta": hashB},
-		Salt:   map[string]string{"servable-salt": hashA, "dropped-salt": hashB},
+		Meta:   []PlainFileEntry{{Name: "servable-meta", Hash: hashA}, {Name: "dropped-meta", Hash: hashB}},
+		Salt:   []PlainFileEntry{{Name: "servable-salt", Hash: hashA}, {Name: "dropped-salt", Hash: hashB}},
 		Caplin: []CaplinFileEntry{{Name: "servable-cl.seg", Hash: hashA}, {Name: "dropped-cl.seg", Hash: hashB}},
 		Domains: map[string]*DomainManifest{
 			"accounts": {
@@ -82,8 +82,8 @@ func TestFilterManifestByServable_DropsUnservableAcrossEverySection(t *testing.T
 
 	require.Len(t, m.Blocks, 1)
 	require.Equal(t, "servable.seg", m.Blocks[0].Name)
-	require.Equal(t, map[string]string{"servable-meta": hashA}, m.Meta)
-	require.Equal(t, map[string]string{"servable-salt": hashA}, m.Salt)
+	require.Equal(t, []PlainFileEntry{{Name: "servable-meta", Hash: hashA}}, m.Meta)
+	require.Equal(t, []PlainFileEntry{{Name: "servable-salt", Hash: hashA}}, m.Salt)
 	require.Len(t, m.Caplin, 1)
 	require.Equal(t, "servable-cl.seg", m.Caplin[0].Name)
 	require.Len(t, m.Domains["accounts"].Files, 1)

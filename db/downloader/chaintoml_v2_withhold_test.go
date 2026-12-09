@@ -35,8 +35,8 @@ func TestChainTomlV2Withhold(t *testing.T) {
 		Caplin: []CaplinFileEntry{
 			{Name: "v1.0-000000-000100-beaconblocks.seg", Hash: "c1"},
 		},
-		Meta: map[string]string{"erigondb.toml": "m1"},
-		Salt: map[string]string{"salt-blocks.txt": "s1"},
+		Meta: []PlainFileEntry{{Name: "erigondb.toml", Hash: "m1"}},
+		Salt: []PlainFileEntry{{Name: "salt-blocks.txt", Hash: "s1"}},
 		Domains: map[string]*DomainManifest{
 			"accounts": {Files: []DomainFileEntry{
 				{Name: "domain/v2.0-accounts.256-384.kv", Hash: "d1"},
