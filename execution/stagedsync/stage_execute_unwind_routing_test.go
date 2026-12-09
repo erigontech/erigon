@@ -155,7 +155,11 @@ func TestRenderExecOutcome(t *testing.T) {
 		cfg := ExecuteBlockCfg{badBlockHalt: true}
 		out := execV3Outcome{verdict: &blockVerdict{blockNum: 20, blockHash: common.HexToHash("0xbad20"), err: wrongRoot}}
 		got := renderExecOutcome(nil, out, cfg, s, u, logger)
-		require.Same(t, wrongRoot, got)
+		var rejected *RejectedBlockError
+		require.ErrorAs(t, got, &rejected, "a hash-identified invalid block is wrapped so callers can tell it from an infra error")
+		require.Same(t, wrongRoot, rejected.Err)
+		require.Equal(t, uint64(20), rejected.Number)
+		require.Equal(t, common.HexToHash("0xbad20"), rejected.Hash)
 		require.Empty(t, u.calls)
 	})
 

@@ -58,7 +58,12 @@ func RederiveBlockAccessList(
 ) (*state.BlockAccessListBuilder, error) {
 	blockNum := header.Number.Uint64()
 	balBuilder := state.NewBlockAccessListBuilder()
-	hashFn := protocol.GetHashFn(header, getHeader)
+	var hashFn func(uint64) (common.Hash, error)
+	if getHeader != nil {
+		hashFn = protocol.GetHashFn(header, getHeader)
+	} else {
+		hashFn = protocol.GetHashFnFromChain(header, chainReader)
+	}
 	// phaseErr returns the error of the phase that just ran. The node's own
 	// failures come first: the EVM folds failed state reads and header lookups
 	// into failed calls, and the executor recovers panics into errors.
@@ -108,7 +113,7 @@ func RederiveBlockAccessList(
 	}
 
 	if err := runPhase(-1, func(cur *state.TransactionState) error {
-		return protocol.InitializeBlockExecution(engine, chainReader, header, cfg, cur, logger, nil)
+		return protocol.InitializeBlockExecutionWithHash(engine, chainReader, header, cfg, cur, logger, nil, hashFn)
 	}); err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: initialize block %d: %w", blockNum, err)
 	}
@@ -132,7 +137,7 @@ func RederiveBlockAccessList(
 	}
 	finState := state.AcquireExec(reader, bs, blockNum, len(txns))
 	defer state.ReleaseExec(finState)
-	_, _, err := protocol.FinalizeBlockExecution(engine, header, txns, uncles, cfg, finState, receipts, withdrawals, chainReader, false, logger)
+	_, _, err := protocol.FinalizeBlockExecutionWithHash(engine, header, txns, uncles, cfg, finState, receipts, withdrawals, chainReader, false, logger, hashFn)
 	if err = phaseErr(finState, err); err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}

@@ -1521,6 +1521,7 @@ func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ts *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
 	entry := ts.journal.codeChange(addr, prevCode, prevHash, wasCommited)
+	entry.aux = uint64(reason)
 	if tracker, ok := ts.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {

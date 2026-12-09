@@ -26,6 +26,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -358,21 +359,10 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		if je.extra != nil {
 			prevcode, prevhash = je.extra.prevcode, je.extra.prevhash
 		}
-		if je.committed() {
-			s.writes.DelCodeHash(je.account)
-			s.writes.DelCode(je.account)
-			s.writes.DelCodeSize(je.account)
-		} else {
-			if _, ok := s.writes.GetCode(je.account); ok {
-				s.writes.updateCode(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode})
-			}
-			if _, ok := s.writes.GetCodeHash(je.account); ok {
-				s.writes.updateCodeHash(je.account, prevhash)
-			}
-			if _, ok := s.writes.GetCodeSize(je.account); ok {
-				s.writes.updateCodeSize(je.account, len(prevcode))
-			}
-		}
+		// Restoring the transaction's original code can remove its pending code writes.
+		// Undoing that change must recreate the earlier writes, so re-record the cells
+		// (writeCodeCells drops them again when the code is unchanged).
+		s.writeCodeCells(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode}, je.committed(), tracing.CodeChangeReason(je.aux))
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()
 		}

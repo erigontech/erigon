@@ -540,11 +540,15 @@ func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s 
 				return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
 			}
 		}
-		// A plain invalid block propagates the error without setting a stage unwind
-		// point — the caller owns the unwind. Setting one here would leave a stale
-		// bad-block verdict that blocks a fresh canonical block at the same height
-		// from being re-executed on the next fork-choice.
-		return v.err
+		// A zero hash can't identify the block for recovery, so propagate the raw error;
+		// otherwise wrap it as a RejectedBlockError so the caller can tell a consensus-invalid
+		// block from an infrastructure error. Either way no stage unwind point is set — the
+		// caller owns the unwind; setting one here would leave a stale bad-block verdict that
+		// blocks a fresh canonical block at the same height from re-executing on the next fork-choice.
+		if v.blockHash == (common.Hash{}) {
+			return v.err
+		}
+		return &RejectedBlockError{Number: v.blockNum, Hash: v.blockHash, Err: v.err}
 	}
 
 	if out.exhausted != nil {
