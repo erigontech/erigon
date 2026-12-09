@@ -28,7 +28,7 @@ import (
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
 
-const evicted = "eez.proof_signer.session_evicted"
+const sessionEvicted = "eez.proof_signer.session_evicted"
 
 // session is a prover session: an anchor and the blocks validated on it.
 // It answers one stream at a time and is retained between them for Resume
@@ -220,7 +220,7 @@ func (s *Service) reclaim(n uint64) error {
 		if b == 0 {
 			continue
 		}
-		s.retire(o, evicted)
+		s.retire(o, sessionEvicted)
 		if b >= over {
 			break
 		}
@@ -274,7 +274,7 @@ func (s *Service) retain(sess *session) {
 // with s.mu held.
 func (s *Service) expire(sess *session, evict *time.Timer) {
 	if sess.evict == evict {
-		s.retire(sess, evicted)
+		s.retire(sess, sessionEvicted)
 	}
 }
 
@@ -321,7 +321,7 @@ func (a *attachment) detach(panicked bool) {
 		return
 	}
 	if panicked {
-		s.retire(a.sess, evicted)
+		s.retire(a.sess, sessionEvicted)
 		return
 	}
 	s.retain(a.sess)
@@ -339,7 +339,7 @@ func (a *attachment) hold(sess *session) bool {
 		if len(r) == 0 {
 			return false
 		}
-		s.retire(r[0], evicted)
+		s.retire(r[0], sessionEvicted)
 	}
 	s.sessions[sess.id] = sess
 	sess.attach(a)
