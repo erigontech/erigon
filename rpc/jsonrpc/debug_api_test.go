@@ -481,6 +481,72 @@ func TestTraceCallStructLoggerHaltedStep(t *testing.T) {
 	}
 }
 
+// The struct logger reports at each step the refund counter from before the step. A step that
+// halts reports it without the change its gas attempted, and the frame's failure undoes that change.
+func TestTraceCallStructLoggerRefundBeforeStep(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	block := rpc.BlockNumberOrHashWithNumber(1)
+	call := calls[0]
+	call.Nonce, call.Data = nil, nil
+	callee := common.HexToAddress("0x3000")
+	caller := hexutil.Bytes{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.SSTORE), // clears slot 0
+		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), // restores it
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+		byte(vm.PUSH2), 0x30, 0x00, byte(vm.PUSH2), 0x09, 0x60, byte(vm.CALL), // 2400 gas
+		byte(vm.POP), byte(vm.STOP),
+	}
+	clear := hexutil.Bytes{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}
+	slots := map[common.Hash]common.Hash{{}: common.BigToHash(big.NewInt(1))}
+	overrides := ethapi.StateOverrides{
+		accounts.InternAddress(*call.To): {Code: &caller, StateDiff: &slots},
+		accounts.InternAddress(callee):   {Code: &clear, StateDiff: &slots},
+	}
+	var trace struct {
+		StructLogs []map[string]json.RawMessage `json:"structLogs"`
+	}
+	readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
+		return api.TraceCall(m.Ctx, call, &block, &DebugTraceCallConfig{StateOverrides: &overrides}, stream)
+	})
+	var sstores []int
+	for i, step := range trace.StructLogs {
+		if string(step["op"]) == `"SSTORE"` {
+			sstores = append(sstores, i)
+		}
+	}
+	require.Len(t, sstores, 3)
+	refund := func(i int) string { return string(trace.StructLogs[i]["refund"]) }
+	cleared, restored, failed := sstores[0], sstores[1], sstores[2]
+	require.Empty(t, refund(cleared))
+	require.NotEmpty(t, refund(cleared+1))
+	require.Equal(t, refund(cleared+1), refund(restored))
+	require.NotEqual(t, refund(restored), refund(restored+1))
+	require.NotEmpty(t, refund(restored+1))
+	require.Contains(t, trace.StructLogs[failed], "error")
+	require.Equal(t, refund(restored+1), refund(failed))
+	require.Equal(t, refund(restored+1), refund(failed+1), "the step after the call")
+}
+
+// Opcode 0x44 is PREVRANDAO after the merge.
+func TestTraceCallStructLoggerNamesPrevRandao(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	block := rpc.BlockNumberOrHashWithNumber(1)
+	call := calls[0]
+	call.Nonce, call.Data = nil, nil
+	code := hexutil.Bytes{byte(vm.DIFFICULTY), byte(vm.POP), byte(vm.STOP)}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(*call.To): {Code: &code}}
+	var trace struct {
+		StructLogs []map[string]json.RawMessage `json:"structLogs"`
+	}
+	readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
+		return api.TraceCall(m.Ctx, call, &block, &DebugTraceCallConfig{StateOverrides: &overrides}, stream)
+	})
+	require.NotEmpty(t, trace.StructLogs)
+	require.JSONEq(t, `"PREVRANDAO"`, string(trace.StructLogs[0]["op"]))
+}
+
 func TestTraceCallManySeesStateOverrides(t *testing.T) {
 	m, _, calls := gasTracingTestChain(t)
 	api := newDebugApiForTest(m)
