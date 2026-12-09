@@ -444,6 +444,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 		return &TxResult{
 			TxTask: txTask,
 			Err:    err,
+			Dep:    state.UnknownDep,
 		}
 	}
 	// Task reset may clear EVM cancellation, so check the worker context afterward.

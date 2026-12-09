@@ -227,6 +227,7 @@ func ExecuteBlockEphemerally(
 			state.ReleaseExec(endState)
 			return nil, fmt.Errorf("finalize of block %d: %w", blockNum, err)
 		}
+		endState.EndTransaction()
 		state.ReleaseExec(endState)
 	}
 	newRoot := newBlock.Root()
