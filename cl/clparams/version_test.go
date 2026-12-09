@@ -19,6 +19,10 @@ package clparams
 import "testing"
 
 func TestHezeLineage(t *testing.T) {
+	if EIP8483Version != 9 || PQVersion != 10 || HighestStateVersion != PQVersion {
+		t.Fatalf("fork IDs changed: EIP8483=%d PQ=%d highest=%d", EIP8483Version, PQVersion, HighestStateVersion)
+	}
+
 	want := [...]bool{
 		Phase0Version:    false,
 		AltairVersion:    false,
@@ -39,6 +43,18 @@ func TestHezeLineage(t *testing.T) {
 		v := StateVersion(i)
 		if got := v.IsHezeLineage(); got != expected {
 			t.Errorf("%s.IsHezeLineage() = %t, want %t", v, got, expected)
+		}
+		if got := v >= GloasVersion; got != (i >= int(GloasVersion)) {
+			t.Errorf("%s Gloas-or-later = %t, want %t", v, got, i >= int(GloasVersion))
+		}
+	}
+	for v, name := range map[StateVersion]string{EIP8483Version: "eip8483", PQVersion: "pq"} {
+		if got := v.String(); got != name {
+			t.Errorf("%d.String() = %q, want %q", v, got, name)
+		}
+		parsed, err := StringToClVersion(name)
+		if err != nil || parsed != v {
+			t.Errorf("StringToClVersion(%q) = %d, %v; want %d", name, parsed, err, v)
 		}
 	}
 	if (HighestStateVersion + 1).IsHezeLineage() {

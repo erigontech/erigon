@@ -1536,6 +1536,7 @@ func TestMetadataFreeBlobRecoveryRechecksConcurrentCompletionBeforeWrite(t *test
 	).AnyTimes()
 	d := &peerdas{
 		beaconConfig:      &cfg,
+		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
 		recoverBlobsQueue: make(chan recoverBlobsRequest, 1),
@@ -2376,6 +2377,7 @@ const recoveryTestSlot = uint64(9_999)
 
 type recoveryOptions struct {
 	caplinConfig *clparams.CaplinConfig
+	lazy         bool
 	supernode    bool
 	// blobs is the blob count of the block; zero means two.
 	blobs int
@@ -2407,11 +2409,28 @@ func (r *recoveryRun) unstoredColumns() []*cltypes.DataColumnSidecar {
 func startRecoveryWithPublisher(t *testing.T, opts recoveryOptions) *recoveryRun {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
 	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = math.MaxUint64
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
 	cfg.InitializeForkSchedule()
 	initTestBeaconConfig(&cfg)
 	block, root, blobs, columns := recoverableFuluDataWithBlobs(t, &cfg, recoveryTestSlot, common.Hash{}, cmp.Or(opts.blobs, 2))
 
+	if opts.caplinConfig == nil {
+		opts.caplinConfig = &clparams.CaplinConfig{}
+	}
+	if !opts.lazy {
+		caplinConfig := *opts.caplinConfig
+		caplinConfig.ColumnKeepSlots = 1
+		opts.caplinConfig = &caplinConfig
+	}
 	d := newELBlobsTestPeerDas(t, &cfg, opts.caplinConfig)
 	if opts.supernode {
 		d.state.SetCustodyGroupCount(cfg.NumberOfCustodyGroups, func() uint64 { return 0 })
@@ -3501,7 +3520,7 @@ func startGossipRecoveryWithBlobs(t *testing.T, gated bool, blobs int, configure
 	}
 	g.slotStart.Store(time.Now().Add(time.Hour).UnixNano())
 	g.recoveryRun = startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{},
+		caplinConfig: &clparams.CaplinConfig{ColumnKeepSlots: 1},
 		supernode:    true,
 		unscheduled:  true,
 		blobs:        blobs,
@@ -3999,7 +4018,7 @@ func atFuluFromGenesis(r *recoveryRun) {
 }
 
 func TestLazyBlobRecoveryStoresColumnsWithoutBlobSidecars(t *testing.T) {
-	g := startGossipRecovery(t, false, atFuluFromGenesis)
+	g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{} })
 
 	g.schedule(t)
 	requireBlobRecoveryReleased(t, g.d, g.root)
@@ -4019,7 +4038,7 @@ func TestLazyBlobRecoveryStoresColumnsWithoutBlobSidecars(t *testing.T) {
 // TestLazyBlobRecoverySkipsABlockWithAllColumnsStored checks that a request without metadata for a block whose columns
 // are all stored needs no recovery, so the worker reads no column.
 func TestLazyBlobRecoverySkipsABlockWithAllColumnsStored(t *testing.T) {
-	g := startGossipRecovery(t, false, atFuluFromGenesis)
+	g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{} })
 	g.schedule(t)
 	requireBlobRecoveryReleased(t, g.d, g.root)
 	g.requireAllColumnsStored(t)
@@ -4040,6 +4059,7 @@ func TestLazyBlobRecoveryRepairsAMalformedGloasColumnWithoutBlobSidecars(t *test
 	var removals *removalRecordingColumnStorage
 	r := startRecoveryWithPublisher(t, recoveryOptions{
 		caplinConfig: &clparams.CaplinConfig{},
+		lazy:         true,
 		supernode:    true,
 		instrument: func(r *recoveryRun) {
 			r.storeColumn(t, r.d.beaconConfig.NumberOfColumns/2)
@@ -4120,6 +4140,7 @@ func TestLazyBlobRecoveryEndsAfterOneStoreAttempt(t *testing.T) {
 			var columns *dropColumnStorage
 			r := startRecoveryWithPublisher(t, recoveryOptions{
 				caplinConfig: &clparams.CaplinConfig{},
+				lazy:         true,
 				supernode:    true,
 				unscheduled:  true,
 				instrument: func(r *recoveryRun) {
@@ -4220,7 +4241,7 @@ func TestRecoveryDone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var removeFile func(index uint64) error
-			r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &tc.caplinConfig, supernode: tc.supernode, unscheduled: true, instrument: func(r *recoveryRun) {
+			r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &tc.caplinConfig, lazy: tc.name == "lazy with some columns" || tc.name == "lazy with every column", supernode: tc.supernode, unscheduled: true, instrument: func(r *recoveryRun) {
 				atFuluFromGenesis(r)
 				removeFile = useBlobFiles(t, r)
 			}})

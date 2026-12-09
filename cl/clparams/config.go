@@ -945,15 +945,10 @@ func (b *BeaconChainConfig) RoundSlotToVotePeriod(slot uint64) uint64 {
 }
 
 func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
-	genesisEpoch := uint64(0)
-	if b.SlotsPerEpoch != 0 {
-		genesisEpoch = b.GenesisSlot / b.SlotsPerEpoch
-	}
 	forks := []struct {
 		epoch   uint64
 		version StateVersion
 	}{
-		{genesisEpoch, Phase0Version},
 		{b.AltairForkEpoch, AltairVersion},
 		{b.BellatrixForkEpoch, BellatrixVersion},
 		{b.CapellaForkEpoch, CapellaVersion},
@@ -968,7 +963,10 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 	stateVersion := Phase0Version
 	latestEpoch := uint64(0)
 	for _, fork := range forks {
-		if fork.epoch <= epoch && fork.epoch >= latestEpoch {
+		if fork.epoch == math.MaxUint64 || fork.epoch > epoch {
+			continue
+		}
+		if fork.epoch >= latestEpoch {
 			stateVersion = fork.version
 			latestEpoch = fork.epoch
 		}
@@ -981,7 +979,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 // so the two are independent inputs; Gloas and Heze changed which fields BeaconBody
 // and DataColumnSidecar carry, so a disagreement reaches a field left unset.
 func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion StateVersion) bool {
-	if decodedVersion > HighestStateVersion {
+	if decodedVersion > HighestStateVersion || decodedVersion >= EIP8483Version || b.SlotsPerEpoch == 0 {
 		return false
 	}
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
@@ -992,10 +990,12 @@ func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():
 		return HezeVersion
-	case v >= GloasVersion:
+	case v >= GloasVersion && v < EIP8483Version:
 		return GloasVersion
-	default:
+	case v < GloasVersion:
 		return Phase0Version
+	default:
+		return HighestStateVersion + 1
 	}
 }
 

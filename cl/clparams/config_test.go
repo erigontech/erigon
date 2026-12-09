@@ -554,6 +554,40 @@ func TestForkSchemaMatchesSlot(t *testing.T) {
 	}
 }
 
+func TestCurrentStateVersionKeepsScheduledDescendantsAfterGenesis(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+GENESIS_SLOT: 64
+GENESIS_EPOCH: 2
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
+	cfg, _, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(1))
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(2))
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(3))
+}
+
+func TestCurrentStateVersionSkipsUnscheduledSentinels(t *testing.T) {
+	cfg := BeaconConfigs[chainspec.HoodiChainID]
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(math.MaxUint64))
+}
+
+func TestForkSchemaMatchesSlotRejectsUnsupportedForkLayouts(t *testing.T) {
+	cfg := BeaconConfigs[chainspec.HoodiChainID]
+	gloasSlot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
+	require.True(t, cfg.ForkSchemaMatchesSlot(gloasSlot, GloasVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(gloasSlot, EIP8483Version))
+	require.False(t, cfg.ForkSchemaMatchesSlot(gloasSlot, PQVersion))
+}
+
 // Mainnet keeps Gloas at FAR_FUTURE_EPOCH, so no slot maps to it and every
 // Gloas-schema object is inconsistent whatever slot it claims.
 func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
@@ -588,19 +622,50 @@ func TestHezeForkConfig(t *testing.T) {
 }
 
 func TestPQForkSchedule(t *testing.T) {
-	cfg := MainnetBeaconConfig
-	cfg.GloasForkEpoch = 0
-	cfg.HezeForkEpoch = math.MaxUint64
-	cfg.EIP8483ForkEpoch = 3
-	cfg.PQForkEpoch = 5
-	cfg.InitializeForkSchedule()
+	for _, tc := range []struct {
+		name     string
+		eipEpoch uint64
+		pqEpoch  uint64
+		atEpoch  uint64
+		want     StateVersion
+	}{
+		{name: "gap", eipEpoch: 3, pqEpoch: 5, atEpoch: 2, want: GloasVersion},
+		{name: "eip", eipEpoch: 3, pqEpoch: 5, atEpoch: 3, want: EIP8483Version},
+		{name: "pq", eipEpoch: 3, pqEpoch: 5, atEpoch: 5, want: PQVersion},
+		{name: "tie", eipEpoch: 3, pqEpoch: 3, atEpoch: 3, want: PQVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			yamlContent := fmt.Sprintf(`
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+EIP8483_FORK_EPOCH: %d
+PQ_FORK_EPOCH: %d
+`, tc.eipEpoch, tc.pqEpoch)
+			require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
 
-	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(2))
-	require.Equal(t, EIP8483Version, cfg.GetCurrentStateVersion(3))
-	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(5))
-
-	cfg.PQForkEpoch = 3
-	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(3))
+			cfg, _, err := CustomConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.GetCurrentStateVersion(tc.atEpoch))
+			for _, fork := range []struct {
+				version StateVersion
+				epoch   uint64
+			}{
+				{GloasVersion, 0},
+				{EIP8483Version, tc.eipEpoch},
+				{PQVersion, tc.pqEpoch},
+			} {
+				entry, ok := cfg.ForkVersionSchedule[utils.Uint32ToBytes4(cfg.GetForkVersionByVersion(fork.version))]
+				require.True(t, ok)
+				require.Equal(t, VersionScheduleEntry{Epoch: fork.epoch, StateVersion: fork.version}, entry)
+			}
+		})
+	}
 }
 
 func TestBuiltinConfigsLeavePQUnscheduled(t *testing.T) {
@@ -613,59 +678,100 @@ func TestBuiltinConfigsLeavePQUnscheduled(t *testing.T) {
 func TestPQConfigKeys(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	yamlContent := `
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
 EIP8483_FORK_VERSION: 0x12345678
+EIP8483_FORK_EPOCH: 3
 PQ_FORK_VERSION: 0x87654321
-UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 16384
-AGGREGATION_CUTOFF_BPS: 4000
-AGGREGATE_DUE_BPS_PQ: 6000
-AGGREGATOR_DELAY_BPS: 500
-X_MAX_COMMITTEE_COUNT_PER_SLOT: 16
-X_COMMITTEE_COUNTS: [1, 2, 4, 8, 16]
-ATTESTATION_SUBNET_COUNT_PQ: 16
-MAX_COMMITTEES_PER_SLOT_PQ: 16
-MIN_ATTESTATION_INCLUSION_DELAY_PQ: 2
-MAX_STARK_PROOF_SIZE: 1048576
-MAX_ATTESTATIONS_PQ: 16
-MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 64
-MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 4
-PREREGISTRATIONS_LIMIT: 524288
-PREREGISTRATION_EXPIRY_EPOCHS: 8192
-MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: 16
-MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: 1055231
-MAX_ATTESTER_SLASHING_SIZE_PQ: 2621720
-MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: 199240
-MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 1024
-MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 16
+PQ_FORK_EPOCH: 5
+UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 12345
+AGGREGATION_CUTOFF_BPS: 4321
+AGGREGATE_DUE_BPS_PQ: 5678
+AGGREGATOR_DELAY_BPS: 321
+X_MAX_COMMITTEE_COUNT_PER_SLOT: 12
+X_COMMITTEE_COUNTS: [3, 5]
+ATTESTATION_SUBNET_COUNT_PQ: 7
+MAX_COMMITTEES_PER_SLOT_PQ: 12
+MIN_ATTESTATION_INCLUSION_DELAY_PQ: 3
+MAX_STARK_PROOF_SIZE: 999999
+MAX_ATTESTATIONS_PQ: 11
+MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 33
+MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 5
+PREREGISTRATIONS_LIMIT: 123
+PREREGISTRATION_EXPIRY_EPOCHS: 77
+MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: 9
+MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: 1000000
+MAX_ATTESTER_SLASHING_SIZE_PQ: 2000000
+MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: 123000
+MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 99
+MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 8
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
 
 	cfg, _, err := CustomConfig(configPath)
 	require.NoError(t, err)
 	require.Equal(t, ConfigForkVersion(0x12345678), cfg.EIP8483ForkVersion)
+	require.Equal(t, uint64(3), cfg.EIP8483ForkEpoch)
 	require.Equal(t, ConfigForkVersion(0x87654321), cfg.PQForkVersion)
-	require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch)
-	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
-	require.Equal(t, uint64(16384), cfg.UnregisteredValidatorWithdrawabilityDelay)
-	require.Equal(t, uint64(4000), cfg.AggregationCutoffBps)
-	require.Equal(t, uint64(6000), cfg.AggregateDueBpsPq)
-	require.Equal(t, uint64(500), cfg.AggregatorDelayBps)
-	require.Equal(t, uint64(16), cfg.XMaxCommitteeCountPerSlot)
-	require.Equal(t, []uint64{1, 2, 4, 8, 16}, cfg.XCommitteeCounts)
-	require.Equal(t, uint64(16), cfg.AttestationSubnetCountPq)
-	require.Equal(t, uint64(16), cfg.MaxCommitteesPerSlotPq)
-	require.Equal(t, uint64(2), cfg.MinAttestationInclusionDelayPq)
-	require.Equal(t, uint64(1048576), cfg.MaxStarkProofSize)
-	require.Equal(t, uint64(16), cfg.MaxAttestationsPq)
-	require.Equal(t, uint64(64), cfg.MaxValidatorPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(4), cfg.MaxBuilderPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(524288), cfg.PreregistrationsLimit)
-	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
-	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
-	require.Equal(t, uint64(1055231), cfg.MaxSignedAggregateAndProofSizePq)
-	require.Equal(t, uint64(2621720), cfg.MaxAttesterSlashingSizePq)
-	require.Equal(t, uint64(199240), cfg.MaxSignedExecutionPayloadBidSizePq)
-	require.Equal(t, uint64(1024), cfg.MaxValidatorPqRegistrationRequestsPerPayload)
-	require.Equal(t, uint64(16), cfg.MaxBuilderPqRegistrationRequestsPerPayload)
+	require.Equal(t, uint64(5), cfg.PQForkEpoch)
+	require.Equal(t, uint64(12345), cfg.UnregisteredValidatorWithdrawabilityDelay)
+	require.Equal(t, uint64(4321), cfg.AggregationCutoffBps)
+	require.Equal(t, uint64(5678), cfg.AggregateDueBpsPq)
+	require.Equal(t, uint64(321), cfg.AggregatorDelayBps)
+	require.Equal(t, uint64(12), cfg.XMaxCommitteeCountPerSlot)
+	require.Equal(t, []uint64{3, 5}, cfg.XCommitteeCounts)
+	require.Equal(t, uint64(7), cfg.AttestationSubnetCountPq)
+	require.Equal(t, uint64(12), cfg.MaxCommitteesPerSlotPq)
+	require.Equal(t, uint64(3), cfg.MinAttestationInclusionDelayPq)
+	require.Equal(t, uint64(999999), cfg.MaxStarkProofSize)
+	require.Equal(t, uint64(11), cfg.MaxAttestationsPq)
+	require.Equal(t, uint64(33), cfg.MaxValidatorPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(5), cfg.MaxBuilderPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(123), cfg.PreregistrationsLimit)
+	require.Equal(t, uint64(77), cfg.PreregistrationExpiryEpochs)
+	require.Equal(t, uint64(9), cfg.MaxVoluntaryExitRequestsPerPayload)
+	require.Equal(t, uint64(1000000), cfg.MaxSignedAggregateAndProofSizePq)
+	require.Equal(t, uint64(2000000), cfg.MaxAttesterSlashingSizePq)
+	require.Equal(t, uint64(123000), cfg.MaxSignedExecutionPayloadBidSizePq)
+	require.Equal(t, uint64(99), cfg.MaxValidatorPqRegistrationRequestsPerPayload)
+	require.Equal(t, uint64(8), cfg.MaxBuilderPqRegistrationRequestsPerPayload)
+
+	omittedPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(omittedPath, []byte("PQ_FORK_VERSION: 0x87654321\n"), 0o644))
+	omitted, _, err := CustomConfig(omittedPath)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), omitted.EIP8483ForkEpoch)
+	require.Equal(t, uint64(math.MaxUint64), omitted.PQForkEpoch)
+
+	mainnet := MainnetBeaconConfig
+	require.Equal(t, ConfigForkVersion(0xe8483000), mainnet.EIP8483ForkVersion)
+	require.Equal(t, ConfigForkVersion(0xe0000000), mainnet.PQForkVersion)
+	require.Equal(t, uint64(16384), mainnet.UnregisteredValidatorWithdrawabilityDelay)
+	require.Equal(t, uint64(4000), mainnet.AggregationCutoffBps)
+	require.Equal(t, uint64(6000), mainnet.AggregateDueBpsPq)
+	require.Equal(t, uint64(500), mainnet.AggregatorDelayBps)
+	require.Equal(t, uint64(16), mainnet.XMaxCommitteeCountPerSlot)
+	require.Empty(t, mainnet.XCommitteeCounts)
+	require.Equal(t, uint64(16), mainnet.AttestationSubnetCountPq)
+	require.Equal(t, uint64(16), mainnet.MaxCommitteesPerSlotPq)
+	require.Equal(t, uint64(2), mainnet.MinAttestationInclusionDelayPq)
+	require.Equal(t, uint64(1048576), mainnet.MaxStarkProofSize)
+	require.Equal(t, uint64(16), mainnet.MaxAttestationsPq)
+	require.Equal(t, uint64(64), mainnet.MaxValidatorPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(4), mainnet.MaxBuilderPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(524288), mainnet.PreregistrationsLimit)
+	require.Equal(t, uint64(8192), mainnet.PreregistrationExpiryEpochs)
+	require.Equal(t, uint64(16), mainnet.MaxVoluntaryExitRequestsPerPayload)
+	require.Equal(t, uint64(1055231), mainnet.MaxSignedAggregateAndProofSizePq)
+	require.Equal(t, uint64(2621720), mainnet.MaxAttesterSlashingSizePq)
+	require.Equal(t, uint64(199240), mainnet.MaxSignedExecutionPayloadBidSizePq)
+	require.Equal(t, uint64(1024), mainnet.MaxValidatorPqRegistrationRequestsPerPayload)
+	require.Equal(t, uint64(16), mainnet.MaxBuilderPqRegistrationRequestsPerPayload)
 }
 
 func TestHezeForkSchedule(t *testing.T) {
