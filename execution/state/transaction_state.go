@@ -1506,14 +1506,14 @@ func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code)
 
 // writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
 // drops those writes when the code is unchanged.
-func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
+func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool, reason tracing.CodeChangeReason) {
 	if unchanged {
 		ts.writes.DelCode(addr)
 		ts.writes.DelCodeHash(addr)
 		ts.writes.DelCodeSize(addr)
 		return
 	}
-	ts.recordWriteCode(addr, code)
+	ts.recordWriteCode(addr, code, reason)
 	ts.recordWriteCodeHash(addr, code.Hash)
 	ts.recordWriteCodeSize(addr, code.Len())
 }
@@ -1561,7 +1561,7 @@ func (ts *TransactionState) setCreatedCode(addr accounts.Address, code accounts.
 		return nil
 	}
 	ts.journalCodeChange(addr, prev.Hash, prev.Bytes, code, !hadCode, reason)
-	ts.writeCodeCells(addr, code, code.Hash == prev.Hash)
+	ts.writeCodeCells(addr, code, code.Hash == prev.Hash, reason)
 	return nil
 }
 
@@ -1631,7 +1631,7 @@ func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code,
 				ts.blockNum, ts.txIndex, ts.version, addr, code.Hash, baseCodeHash, len(code.Bytes))
 		}
 	}
-	ts.writeCodeCells(addr, code, unchanged)
+	ts.writeCodeCells(addr, code, unchanged, reason)
 	return nil
 }
 
@@ -1704,7 +1704,7 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 		return err
 	}
 	if code.Len() > 0 {
-		ts.writeCodeCells(addr, code, false)
+		ts.writeCodeCells(addr, code, false, tracing.CodeChangeUnspecified)
 	}
 	for _, key := range ts.blockState.StorageKeys(addr) {
 		prev, _, _ := ts.blockState.ReadStorage(addr, key, ts.txIndex)
@@ -2645,16 +2645,17 @@ func (ts *TransactionState) recordWriteCreateContract(addr accounts.Address, val
 	traceWrite(ts, vw)
 }
 
-func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code) {
+func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code, reason tracing.CodeChangeReason) {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetCode(addr); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
+		vw.CodeReason = reason
 		traceWrite(ts, vw)
 		return
 	}
 	vw := ts.writes.newVWCode()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version()}
+	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version(), CodeReason: reason}
 	vw.Val = val
 	ts.writes.SetCode(addr, vw)
 	traceWrite(ts, vw)

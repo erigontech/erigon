@@ -23,6 +23,8 @@ is never lost.
 
 | `RelativeMode` single read op | One read operation ⇒ one field-read core. | Collapse the read outcome-switch duplicated across the balance + nonce readers into one generic `readFieldCore[T]` (warm fast-path → `readCore` → outcome resolution); per-field typed value via non-capturing accessor funcs (devirtualized → zero overhead), record via `readSetPut` on the map pointer (no method value → zero alloc). benchstat: converted paths neutral (balance p=0.368, nonce p=0.391), 0 alloc delta. Codesize (uses `warmField`), codehash (needs a distinct empty value), selfdestruct (special pre-checks) left as-is. | `9a0f988554`+ |
 
+| `BAL.CodeMode`, `BAL.codeChangeOf`, `BAL.adoption_records_hash_only`, `BAL.adoption_never_dropped`, `BAL.codeMode_exhaustive` | The BAL write-representation side (previously an omission). One local code write per (account, version) — the single authority the BAL is derived from and the version map validates in-line. A code write has two operating modes: `normal` records the bytecode, `adoption` (EIP-8298 SETCODEFROM) records the hash only; an adoption is never dropped by the net-zero filter. | Thread `CodeReason` through `recordWriteCode`/`writeCodeCells`; the code `fieldTracker` carries `types.CodeChange`; `applyToCode`'s net-zero filter guards `!value.IsAdoption()`. Restores #26570 (adoption → BAL hash not bytes). `// spec:BAL.*` tags at the chokepoints. | this PR |
+
 ## Definitional check — awskii deferred-credits verified against `RelativeMode` (PR2)
 
 The imported deferred-credit feature (`origin/awskii/parallel-eth-balance-delta`) is a concrete

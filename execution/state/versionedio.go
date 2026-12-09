@@ -22,6 +22,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -734,6 +735,9 @@ type WriteHeader struct {
 	Version   Version
 	Path      AccountPath
 	valStatus valueStatus
+	// spec:BAL.CodeMode (spec/cellstore/CellStore.lean) — the operating mode of a CodePath write:
+	// adoption records the hash, a normal write records the bytecode.
+	CodeReason tracing.CodeChangeReason
 }
 
 func (h WriteHeader) String() string {
@@ -2630,7 +2634,13 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetVie
 			if tr, ok := rs.accountValues[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
-			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
+			// spec:BAL.codeChangeOf (spec/cellstore/CellStore.lean) — the mode selects the
+			// representation: an adoption records the hash and not the bytecode.
+			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
+			if w.CodeReason == tracing.CodeChangeAdoption {
+				change.Bytecode, change.CodeHash = nil, w.Val.Hash
+			}
+			account.applyWriteCode(change)
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
@@ -2742,7 +2752,7 @@ type accountState struct {
 	changes             types.AccountChanges
 	balance             fieldTracker[uint256.Int]
 	nonce               fieldTracker[uint64]
-	code                fieldTracker[accounts.Code]
+	code                fieldTracker[types.CodeChange]
 	balanceValue        g.Option[uint256.Int]               // tracks latest seen balance
 	initialBalanceValue g.Option[uint256.Int]               // tracks pre-block balance for net-zero detection
 	storageReadValues   map[accounts.StorageKey]uint256.Int // original read values for net-zero detection
@@ -2845,22 +2855,23 @@ func applyToNonce(nt *fieldTracker[uint64], ac *types.AccountChanges) {
 	})
 }
 
-func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, initialCodeEmpty bool) {
+func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, initialCodeEmpty bool) {
 	// A first code change back to empty when pre-block code was already empty
 	// (e.g. an EIP-7702 delegation set then cleared in the same tx) is a net-zero
 	// change and is omitted, matching EELS's post-vs-pre code-hash diff.
 	firstFiltered := false
-	ct.changes.apply(func(idx uint32, value accounts.Code) {
+	ct.changes.apply(func(_ uint32, value types.CodeChange) {
 		if !firstFiltered {
 			firstFiltered = true
-			if initialCodeEmpty && len(value.Bytes) == 0 {
+			// spec:BAL.adoption_never_dropped (spec/cellstore/CellStore.lean) — an adoption
+			// changes the code identity by hash though it carries no bytes, so it is never a
+			// net-zero diff and must not be filtered out.
+			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
 				return
 			}
 		}
-		ac.CodeChanges = append(ac.CodeChanges, &types.CodeChange{
-			Index:    idx,
-			Bytecode: bytes.Clone(value.Bytes),
-		})
+		value.Bytecode = bytes.Clone(value.Bytecode)
+		ac.CodeChanges = append(ac.CodeChanges, &value)
 	})
 }
 
@@ -2932,8 +2943,8 @@ func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
 }
 
-func (account *accountState) applyWriteCode(val accounts.Code, accessIndex uint32) {
-	account.code.recordWrite(accessIndex, val)
+func (account *accountState) applyWriteCode(change types.CodeChange) {
+	account.code.recordWrite(change.Index, change)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {

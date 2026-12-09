@@ -40,7 +40,7 @@ func matchTestBuilder() *BlockAccessListBuilder {
 	writer.applyWriteBalance(*uint256.NewInt(90), 1)
 	writer.applyWriteBalance(*uint256.NewInt(80), 3)
 	writer.applyWriteNonce(5, 1)
-	writer.applyWriteCode(accounts.Code{Bytes: []byte{0x60, 0x00}}, 2)
+	writer.applyWriteCode(types.CodeChange{Index: 2, Bytecode: []byte{0x60, 0x00}})
 
 	slots := ensureAccountState(b.ac, addr(3))
 	slots.updateReadStorage(key(3), *uint256.NewInt(1))
@@ -149,6 +149,25 @@ func TestBlockAccessListBuilderMatchesAgreesWithHash(t *testing.T) {
 		require.Equal(t, withEmpty.Hash(), withNil.Hash())
 		require.True(t, withEmpty[0].Equal(&withNil[0]))
 	})
+}
+
+func TestZZReview_AdoptedCodeBALRecordsHashOnly(t *testing.T) {
+	// spec:BAL.codeChangeOf / BAL.adoption_never_dropped (spec/cellstore/CellStore.lean) —
+	// an adoption (EIP-8298 SETCODEFROM) records the code hash and not the bytecode, and is
+	// never dropped by the net-zero filter, even into a fresh (initialCodeEmpty) account.
+	hash := accounts.InternCodeHash(common.Hash{1: 0xab})
+	b := NewBlockAccessListBuilder()
+	acct := ensureAccountState(b.ac, accounts.InternAddress(common.Address{19: 1}))
+	acct.initialCodeEmpty = true
+	acct.applyWriteCode(types.CodeChange{Index: 1, CodeHash: hash})
+
+	bal := b.Build()
+	require.Len(t, bal, 1)
+	require.Len(t, bal[0].CodeChanges, 1, "adoption into a fresh account must survive the net-zero filter")
+	cc := bal[0].CodeChanges[0]
+	require.True(t, cc.IsAdoption())
+	require.Equal(t, hash, cc.CodeHash)
+	require.Empty(t, cc.Bytecode)
 }
 
 func TestBlockAccessListBuilderMatchesAcrossWorkers(t *testing.T) {
