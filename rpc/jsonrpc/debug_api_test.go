@@ -26,6 +26,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2816,6 +2817,8 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 // TestTraceCancelStopsTheTransaction cancels the request while the traced loop runs: the request fails with the
 // cancellation, not as a timeout, and the loop stops soon after it.
 func TestTraceCancelStopsTheTransaction(t *testing.T) {
+	// The cancel stops the EVM from another goroutine; with one P that goroutine waits until the EVM is preempted.
+	withReplayCPUs(t, max(2, runtime.GOMAXPROCS(0)))
 	m, block, _ := traceTimeoutChain(t)
 	useOpcodeCounter()
 	counter := "opcodeCounter"

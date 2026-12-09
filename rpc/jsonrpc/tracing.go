@@ -167,25 +167,26 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var txnErr error
 		if err := func() error {
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
 			defer state.ReleasePooled(cur)
 			cur.SetNoConflictDetection()
 			api.shareCodeByHash(cur)
-			var usage mdgas.TxnGasUsage
-			usage, txnErr = api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
+			usage, txnErr := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
 			gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 			gasUsed.BlockState += usage.BlockStateGasUsed
 			// Trace output can fail after execution. Finalize even then so the next
 			// transaction starts with its own storage originals, journal and refunds.
-			return ethapi.FinalizeCallTx(cur, rules)
+			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+				return err
+			}
+			// A transaction stopped at its timeout leaves its state changes partial, so the rest are not traced.
+			if errors.Is(txnErr, transactions.ErrTraceTimeout) {
+				return txnErr
+			}
+			return nil
 		}(); err != nil {
 			return err
-		}
-		// A transaction stopped at its timeout leaves its state changes partial, so the rest are not traced.
-		if errors.Is(txnErr, transactions.ErrTraceTimeout) {
-			return txnErr
 		}
 
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
