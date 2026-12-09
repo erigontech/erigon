@@ -56,7 +56,6 @@ func TestPQCaseCounts(t *testing.T) {
 		"sanity":           70,
 		"ssz_static":       300,
 	}, byRunner)
-	require.Len(t, cases, 1334)
 	checkPQFileInventory(t, root)
 	t.Logf("%d PQ cases by runner: %v", len(cases), byRunner)
 	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, root, cases)
