@@ -95,3 +95,36 @@ func TestAdoptionGraceGate_ZeroGraceFiresSynchronously(t *testing.T) {
 	require.Equal(t, "a", got.Adopt[0].Name)
 	require.False(t, g.Clear(), "nothing pending after a synchronous fire")
 }
+
+// Recovery must be retried, not one-shot. A fetch can fail for reasons that
+// have nothing to do with this node - the only other holder being rebuilt, say
+// - and the node is left unable to serve names it withheld until it tries
+// again. So a fired window must leave the gate armable.
+func TestAdoptionGraceGate_ArmableAgainAfterFiring(t *testing.T) {
+	t.Parallel()
+
+	fired := make(chan *MinorityVerdict, 4)
+	g := NewAdoptionGraceGate(10*time.Millisecond, func(v *MinorityVerdict) { fired <- v })
+
+	first := &MinorityVerdict{Adopt: []AdvertisementMismatch{{Name: "a"}}}
+	require.True(t, g.Arm(first), "the first arm starts a window")
+
+	select {
+	case got := <-fired:
+		require.Equal(t, "a", got.Adopt[0].Name)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the window never fired")
+	}
+
+	// The fetch this fired has failed; the condition persists, so the next
+	// publish arms again and must start a fresh window.
+	second := &MinorityVerdict{Adopt: []AdvertisementMismatch{{Name: "b"}}}
+	require.True(t, g.Arm(second), "a fired gate must be armable again, or one failure strands the node")
+
+	select {
+	case got := <-fired:
+		require.Equal(t, "b", got.Adopt[0].Name)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second window never fired")
+	}
+}

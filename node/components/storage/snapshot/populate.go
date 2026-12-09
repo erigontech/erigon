@@ -188,6 +188,42 @@ func SetTorrentHash(inv *Inventory, name string, hash [20]byte) {
 	}
 }
 
+// SetContentRoot stamps a file's content root and length onto its entry,
+// across every bucket. A no-op for a name the inventory does not hold.
+func SetContentRoot(inv *Inventory, name, root string, size int64) {
+	if inv == nil || root == "" {
+		return
+	}
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+
+	stamp := func(e *FileEntry) {
+		e.ContentRoot = root
+		e.Size = size
+	}
+	if e := findByName(inv.blocks, name); e != nil {
+		stamp(e)
+		return
+	}
+	for _, entries := range inv.domains {
+		if e := findByName(entries, name); e != nil {
+			stamp(e)
+			return
+		}
+	}
+	if e := findByName(inv.caplin, name); e != nil {
+		stamp(e)
+		return
+	}
+	if e := findByName(inv.meta, name); e != nil {
+		stamp(e)
+		return
+	}
+	if e := findByName(inv.salt, name); e != nil {
+		stamp(e)
+	}
+}
+
 // ReplaceContent records that an inventory entry's bytes on disk have
 // changed — the canonical-adoption cutover swap renamed a new file
 // over the live one. It atomically updates the torrent hash, marks

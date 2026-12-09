@@ -255,6 +255,10 @@ type RollingV2Publisher struct {
 	torrentFS  *AtomicTorrentFS
 	downloader *Downloader
 
+	// contentRoots names the bytes of each advertised file. Hashing runs
+	// outside Publish, so early rounds advertise entries without a root.
+	contentRoots *ContentRootIndex
+
 	mu               sync.Mutex
 	history          []generationEntry // chronological, oldest first
 	delegationSource DelegationSource
@@ -597,10 +601,11 @@ func NewRollingV2Publisher(snapDir string, torrentFS *AtomicTorrentFS, dl *Downl
 	}
 
 	return &RollingV2Publisher{
-		snapDir:    snapDir,
-		torrentFS:  torrentFS,
-		downloader: dl,
-		history:    history,
+		contentRoots: NewContentRootIndex(),
+		snapDir:      snapDir,
+		torrentFS:    torrentFS,
+		downloader:   dl,
+		history:      history,
 	}, nil
 }
 
@@ -698,6 +703,7 @@ func (r *RollingV2Publisher) Publish(
 	// .torrent files on disk first so the published V2 manifest
 	// actually lists the node's files.
 	populateInventoryTorrentHashes(inv, r.snapDir)
+	populateInventoryContentRoots(inv, r.snapDir, r.contentRoots)
 
 	manifest := GenerateV2(inv)
 
@@ -1251,6 +1257,50 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 	// caplin/ is not in chainTomlScanSubdirs, which is V1's state-only
 	// scan list; scan it explicitly so caplin hashes land.
 	stamp(filepath.Join(snapDir, "caplin"))
+}
+
+// populateInventoryContentRoots stamps the content root of every local file
+// the index has already hashed. A name the index has no value for yet is left
+// without one and picked up by a later publish; GenerateV2 omits the field
+// rather than advertising a root it cannot stand behind.
+func populateInventoryContentRoots(inv *snapshotinv.Inventory, snapDir string, idx *ContentRootIndex) {
+	if inv == nil || snapDir == "" || idx == nil {
+		return
+	}
+	paths := map[string]string{}
+	index := func(d string) {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			paths[e.Name()] = filepath.Join(d, e.Name())
+		}
+	}
+	index(snapDir)
+	for _, sub := range chainTomlScanSubdirs {
+		index(filepath.Join(snapDir, sub))
+	}
+	index(filepath.Join(snapDir, "caplin"))
+
+	for _, e := range inv.AllLocalFiles() {
+		path, ok := paths[e.Name]
+		if !ok {
+			continue
+		}
+		if root, size, held := idx.Lookup(path); held {
+			snapshotinv.SetContentRoot(inv, e.Name, root, size)
+		}
+	}
+}
+
+// StartContentRoots begins hashing the files this publisher advertises, so
+// their roots can be published. Until it is called no entry carries one.
+func (r *RollingV2Publisher) StartContentRoots(ctx context.Context) {
+	r.contentRoots.Start(ctx)
 }
 
 // publishSidecar writes a content-addressed sidecar, builds its torrent

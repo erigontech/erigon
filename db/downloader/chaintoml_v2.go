@@ -479,6 +479,16 @@ func chainConfigForkFieldNames(cfg *chain.Config) (heightName, timeName map[uint
 //
 // Block, caplin, meta, and salt files are emitted as-is (no canonicity
 // filter — their alignment is implicit).
+// manifestSize is the length to advertise alongside a content root. Without a
+// root there is nothing for the length to describe, and an advertised length
+// that no root pins is a claim a consumer cannot check.
+func manifestSize(f *snapshotinv.FileEntry) uint64 {
+	if f.ContentRoot == "" || f.Size < 0 {
+		return 0
+	}
+	return uint64(f.Size)
+}
+
 func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	manifest := &ChainTomlV2{
 		Version: ChainTomlV2Version,
@@ -499,6 +509,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Range: [2]uint64{f.FromBlock, f.ToBlock},
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
+			Root:  f.ContentRoot,
+			Size:  manifestSize(f),
 		}
 		if !f.Anchors.IsZero() {
 			entry.ProofRoot = fmt.Sprintf("%x", f.Anchors.Root)
@@ -534,6 +546,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Name:  f.Name,
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
+			Root:  f.ContentRoot,
+			Size:  manifestSize(f),
 		})
 	}
 
@@ -570,6 +584,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 				Kind:  kind,
 				Hash:  fmt.Sprintf("%x", f.TorrentHash),
 				Trust: f.Trust.String(),
+				Root:  f.ContentRoot,
+				Size:  manifestSize(f),
 			}
 			// Carry the per-file step-header anchors when the validator
 			// has populated them. Zero ProofRoot means no validator has

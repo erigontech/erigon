@@ -109,6 +109,11 @@ type FileEntry struct {
 	// TorrentHash is the 20-byte BitTorrent info-hash. Zero if not yet computed.
 	TorrentHash [20]byte
 
+	// ContentRoot is the hex content root of the bytes on disk, which names
+	// them independently of how they are fetched. Empty until a producer has
+	// computed it; a consumer's copy carries the value it verified against.
+	ContentRoot string
+
 	// Trust indicates how this file's integrity has been established.
 	Trust TrustLevel
 
