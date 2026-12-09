@@ -77,15 +77,17 @@ type stubExecutionModule struct {
 	readyFunc              func(ctx context.Context) (bool, error)
 	isCanonicalHashFunc    func(ctx context.Context, hash common.Hash) (bool, error)
 	isValidatedFunc        func(hash common.Hash) bool
-	purgeBadBlockErr       error
+	scheduleBadBlockPurge  func(common.Hash, uint64)
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
 }
 
 var _ execmodule.ExecutionModule = (*stubExecutionModule)(nil)
 
-func (s *stubExecutionModule) PurgeBadBlock(context.Context, common.Hash, uint64) error {
-	return s.purgeBadBlockErr
+func (s *stubExecutionModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	if s.scheduleBadBlockPurge != nil {
+		s.scheduleBadBlockPurge(hash, number)
+	}
 }
 
 func (s *stubExecutionModule) GetHeader(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error) {

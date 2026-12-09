@@ -566,25 +566,21 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if version >= clparams.DenebVersion {
 		hashErr, blockErr := misc.ValidatePayloadBlobs(e.config, header.Time, req.BlobGasUsed.Uint64(), expectedBlobHashes, transactions)
 		if blockErr != nil {
-			var ancestor engine_block_downloader.ValidAncestor
-			var lookupErr error
+			// Cache the block error before cleanup so forkchoice and body lookups see the rejection.
+			defer e.chainRW.ScheduleBadBlockPurge(blockHash, header.Number.Uint64())
 			if hashErr == nil {
 				entry, _ := e.blockDownloader.BadHeader(blockHash)
-				ancestor, lookupErr = e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
+				ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
+				return e.recordBadBlock(blockHash, req.ParentHash, blockErr.Error(), ancestor, lookupErr)
 			}
-			purgeErr := e.chainRW.PurgeBadBlock(ctx, blockHash, header.Number.Uint64())
-			// Forkchoice needs the block error. A hash error determines the newPayload response even if cleanup fails.
-			status, err := e.recordBadBlock(blockHash, req.ParentHash, blockErr.Error(), ancestor, errors.Join(lookupErr, purgeErr))
-			if hashErr == nil {
-				return status, err
-			}
+			e.blockDownloader.ReportBadHeaderWithParent(blockHash, req.ParentHash, engine_block_downloader.ValidAncestor{}, blockErr.Error())
 		}
 		if hashErr != nil {
 			return invalidPayloadStatus(hashErr), nil
 		}
 	}
 
-	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, execmodule.DefaultReadinessWait)
+	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait)
 	if err != nil {
 		return nil, err
 	}
@@ -616,7 +612,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	block := types.NewBlockFromStorageWithBinaryTxs(blockHash, &header, transactions, txs, nil /* uncles */, withdrawals, blockAccessList)
 	if possibleStatus != nil {
 		// Decided without the lock: a forkchoice update or another payload may have changed the validated state since.
-		if possibleStatus, err = e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, execmodule.DefaultReadinessWait); err != nil {
+		if possibleStatus, err = e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait); err != nil {
 			return nil, err
 		}
 		if possibleStatus != nil {
@@ -661,6 +657,10 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	validated = onValid != nil && payloadStatus.Status == engine_types.ValidStatus
 	return payloadStatus, nil
 }
+
+// defaultReadinessWait is how long a request waits for a busy execution module before answering
+// SYNCING.
+const defaultReadinessWait = 500 * time.Millisecond
 
 // maxAttributesReadinessWait bounds the longer readiness wait used when payload attributes are
 // present (see forkchoiceUpdated). A full slot is too long on chains with long slot times: it can
@@ -901,7 +901,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 	}
 
 	e.logger.Debug("[ForkChoiceUpdated] processing new request", newReqLogInfoArgs...)
-	readinessWait := execmodule.DefaultReadinessWait
+	readinessWait := defaultReadinessWait
 	if payloadAttributes != nil {
 		// The module may still be committing or pruning after an earlier VALID response.
 		// A SYNCING response has no payload ID, so allow a longer readiness wait for builds.
@@ -1223,7 +1223,7 @@ func (e *EngineServer) validateChain(ctx context.Context, block *types.Block, wi
 		return e.executionService.ValidateChain(ctx, block)
 	}
 	blockHash := block.Hash()
-	result, view, err := e.executionService.ValidateChainAndView(ctx, block, execmodule.DefaultReadinessWait, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+	result, view, err := e.executionService.ValidateChainAndView(ctx, block, defaultReadinessWait, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
 		result, err := e.payloadWitnesses.BuildPayloadWitness(ctx, blockHash, func(ctx context.Context) (*jsonrpc.ExecutionWitnessResult, error) {
 			return e.witnessBuilder.ValidatedBlockWitness(ctx, blockTx, parentState, blockHash)
 		})
@@ -1255,12 +1255,12 @@ func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.
 	return resp, nil
 }
 
-func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, lookupOrPurgeErr error) (*engine_types.PayloadStatus, error) {
-	// Cache the rejection even if the ancestor lookup or block purge fails.
-	// Body lookups by hash must still report the rejected body as missing.
+func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, lookupErr error) (*engine_types.PayloadStatus, error) {
+	// Cache the rejection even if the ancestor lookup fails. Body lookups by hash
+	// use the cache to report rejected bodies as missing.
 	latestValidHash := e.blockDownloader.ReportBadHeaderWithParent(hash, parent, ancestor, reason)
-	if lookupOrPurgeErr != nil {
-		return nil, lookupOrPurgeErr
+	if lookupErr != nil {
+		return nil, lookupErr
 	}
 	status := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidHash}
 	if reason != "" {

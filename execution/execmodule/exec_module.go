@@ -56,6 +56,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/app/workerpool"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -225,6 +226,12 @@ type ExecModule struct {
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
 
+	badBlockPurges struct {
+		mu      sync.Mutex
+		pending map[common.Hash]struct{}
+		pool    *workerpool.WorkerPool
+	}
+
 	logger log.Logger
 	// Block building
 	nextPayloadId       uint64
@@ -356,6 +363,14 @@ func (e *ExecModule) WaitIdle(ctx context.Context) {
 // Callers must stop producers first because backing resources are unsafe to
 // close while execution still holds a transaction.
 func (e *ExecModule) Drain() {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	pool := q.pool
+	q.pool = nil
+	q.mu.Unlock()
+	if pool != nil {
+		pool.StopWait()
+	}
 	e.WaitIdle(context.Background())
 	e.resetMempoolWarmup()
 }
@@ -951,16 +966,42 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 	}, nil
 }
 
-func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
-	// An insertion can hold the semaphore before its header is visible to readers.
-	acquireCtx, cancel := context.WithTimeout(ctx, DefaultReadinessWait)
-	err := e.semaphore.Acquire(acquireCtx, 1)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("waiting to purge bad block: %w", err)
-	}
-	defer e.semaphore.Release(1)
+const maxPendingBadBlockPurges = 128
 
+func (e *ExecModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ctx := e.backgroundCtx
+	if _, pending := q.pending[hash]; pending || ctx.Err() != nil {
+		return
+	}
+	if len(q.pending) == maxPendingBadBlockPurges {
+		e.logger.Debug("Bad block purge queue full", "hash", hash, "number", number)
+		return
+	}
+	if q.pool == nil {
+		q.pool = workerpool.New(1)
+		q.pending = make(map[common.Hash]struct{})
+	}
+	q.pending[hash] = struct{}{}
+	q.pool.Submit(func() {
+		if err := e.semaphore.Acquire(ctx, 1); err == nil {
+			defer e.semaphore.Release(1)
+			if err := e.purgeBadBlock(ctx, hash, number); err != nil && ctx.Err() == nil {
+				e.logger.Warn("Failed to purge bad block", "hash", hash, "number", number, "err", err)
+			}
+		}
+		// Forget the hash before the next insertion can acquire the semaphore and store it again.
+		q.mu.Lock()
+		delete(q.pending, hash)
+		q.mu.Unlock()
+	})
+}
+
+// Check for the header under the execution semaphore. An insertion can hold it
+// before the header is visible to readers.
+func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
 	header, err := e.GetHeader(ctx, &hash, &number)
 	if err != nil || header == nil {
 		return err

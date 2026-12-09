@@ -76,8 +76,9 @@ func TestPurgeBadBlockPreservesUnexecutedCanonicalBlocks(t *testing.T) {
 		return nil
 	}))
 	for _, block := range blocks {
-		require.NoError(t, m.ExecModule.PurgeBadBlock(ctx, block.Hash(), block.NumberU64()))
+		m.ExecModule.ScheduleBadBlockPurge(block.Hash(), block.NumberU64())
 	}
+	m.ExecModule.Drain()
 
 	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{parent.Hash(), head.Hash(), sibling.Hash()})
 	require.NoError(t, err)

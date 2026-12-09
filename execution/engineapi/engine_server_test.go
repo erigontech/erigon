@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
+	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
@@ -546,7 +547,7 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 	require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
 }
 
-func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
+func TestNewPayloadBlobGasRejectionCachesBeforeCleanup(t *testing.T) {
 	t.Parallel()
 
 	header := makeParentHeader(1001)
@@ -558,23 +559,28 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	t.Run("hash mismatch when cleanup fails", func(t *testing.T) {
+	t.Run("hash mismatch caches the block before scheduling cleanup", func(t *testing.T) {
 		stub := &stubExecutionModule{
-			purgeBadBlockErr: errors.New("bad block cleanup failed"),
 			isCanonicalHashFunc: func(context.Context, common.Hash) (bool, error) {
 				t.Error("unexpected ancestor lookup for a hash mismatch")
 				return false, nil
 			},
 		}
 		srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
+		var scheduled []common.Hash
+		stub.scheduleBadBlockPurge = func(hash common.Hash, number uint64) {
+			scheduled = append(scheduled, hash)
+			require.Equal(t, header.Number.Uint64(), number)
+			entry, bad := srv.blockDownloader.BadHeader(hash)
+			require.True(t, bad)
+			require.Contains(t, entry.ValidationErr, "blobGasUsed")
+		}
 		status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{{0x01}}, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
 		require.Nil(t, status.LatestValidHash)
-		entry, bad := srv.blockDownloader.BadHeader(payload.BlockHash)
-		require.True(t, bad)
-		require.Contains(t, entry.ValidationErr, "blobGasUsed")
+		require.Equal(t, []common.Hash{payload.BlockHash}, scheduled)
 	})
 
 	lookupErr := errors.New("parent lookup failed")
@@ -584,22 +590,23 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 	}}
 	srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 
+	var scheduled []common.Hash
+	stub.scheduleBadBlockPurge = func(hash common.Hash, _ uint64) {
+		require.True(t, srv.isKnownBadBlock(hash))
+		scheduled = append(scheduled, hash)
+	}
 	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.ErrorIs(t, err, lookupErr)
 	require.Nil(t, status)
 
-	require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+	require.Equal(t, []common.Hash{payload.BlockHash}, scheduled)
 	srv.blockDownloader.ReportBadHeader(payload.BlockHash, new(common.Hash), "invalid blob gas")
-	stub.purgeBadBlockErr = errors.New("bad block cleanup failed")
-	status, err = srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
-	require.ErrorIs(t, err, stub.purgeBadBlockErr)
-	require.Nil(t, status)
-
-	stub.purgeBadBlockErr = nil
 	status, err = srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Equal(t, new(common.Hash), status.LatestValidHash)
+	require.ErrorContains(t, status.ValidationError.Error(), "blobGasUsed")
+	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash}, scheduled)
 }
 
 func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
@@ -794,8 +801,26 @@ func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 }
 
+type failingPurgeDB struct {
+	*temporal.DB
+	failNextWrite atomic.Bool
+}
+
+func (db *failingPurgeDB) UpdateNosync(ctx context.Context, f func(kv.RwTx) error) error {
+	if db.failNextWrite.Swap(false) {
+		return errors.New("bad block cleanup failed")
+	}
+	return db.DB.UpdateNosync(ctx, f)
+}
+
 func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}))
+	var db failingPurgeDB
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}),
+		execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
+			db.DB = store.(*temporal.DB)
+			return &db
+		}))
 	blocks, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
 	valid := blocks.Blocks[0]
@@ -820,6 +845,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, valid, []common.Hash{{0x01}})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
+		m.ExecModule.Drain()
 		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
 		require.Equal(t, []bool{true}, v1, "V1")
 		require.Equal(t, []bool{true}, v2, "V2")
@@ -840,6 +866,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrInvalidVersionedHash.Error())
 		require.Nil(t, status.LatestValidHash)
 
+		m.ExecModule.Drain()
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
 		v1, v2 := bodiesServedByHash(t, fresh, block.Hash())
 		require.Equal(t, []bool{false}, v1, "V1 with a fresh bad-block cache")
@@ -850,12 +877,26 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
 		require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
 		require.Nil(t, submit(t, block, hashes).LatestValidHash, "a cached ancestor cannot override the hash error")
+		m.ExecModule.Drain()
 	})
 
-	t.Run("blob-gas mismatch removes the stored block", func(t *testing.T) {
+	t.Run("blob-gas mismatch hides the body even if cleanup needs a retry", func(t *testing.T) {
+		db.failNextWrite.Store(true)
 		status := submit(t, invalid, []common.Hash{})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Equal(t, new(common.Hash), status.LatestValidHash)
+		m.ExecModule.Drain()
+		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+			body, err := rawdb.ReadRawBody(tx, invalid.Hash(), invalid.NumberU64())
+			require.NotNil(t, body, "the failed cleanup leaves the body on disk")
+			return err
+		}))
+		v1, v2 := bodiesServedByHash(t, srv, invalid.Hash())
+		require.Equal(t, []bool{false}, v1, "V1 with a cached rejection")
+		require.Equal(t, []bool{false}, v2, "V2 with a cached rejection")
+
+		require.Equal(t, engine_types.InvalidStatus, submit(t, invalid, []common.Hash{}).Status)
+		m.ExecModule.Drain()
 		requireNotStored(t, m, invalid)
 		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
 			body, err := rawdb.ReadRawBody(tx, invalid.Hash(), invalid.NumberU64())
@@ -870,7 +911,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 
 		// A fresh server reads the same storage with no cached rejection to hide the body.
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 := bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
+		v1, v2 = bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
 		require.Equal(t, []bool{true, false}, v1, "V1 with a fresh bad-block cache")
 		require.Equal(t, []bool{true, false}, v2, "V2 with a fresh bad-block cache")
 	})
@@ -881,6 +922,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, child, []common.Hash{})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
+		m.ExecModule.Drain()
 		requireNotStored(t, m, child)
 		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
 		require.Equal(t, []bool{true}, v1, "parent body in V1")
@@ -1776,7 +1818,7 @@ func TestQuickStatusHeaderLookup(t *testing.T) {
 			if test.newPayload {
 				knownParent = parent
 			}
-			_, err := srv.getQuickPayloadStatusIfPossible(ctx, blockHash, test.number, parentHash, knownParent, test.newPayload, execmodule.DefaultReadinessWait)
+			_, err := srv.getQuickPayloadStatusIfPossible(ctx, blockHash, test.number, parentHash, knownParent, test.newPayload, defaultReadinessWait)
 			require.NoError(t, err)
 			require.Equal(t, 1, lookups)
 		})
@@ -1810,7 +1852,7 @@ func TestQuickStatusCanonicalLookup(t *testing.T) {
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
 			srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, nil, 0, 0)
 
-			status, err := srv.getQuickPayloadStatusIfPossible(t.Context(), blockHash, header.Number.Uint64(), header.ParentHash, nil, test.newPayload, execmodule.DefaultReadinessWait)
+			status, err := srv.getQuickPayloadStatusIfPossible(t.Context(), blockHash, header.Number.Uint64(), header.ParentHash, nil, test.newPayload, defaultReadinessWait)
 			if test.newPayload {
 				require.ErrorIs(t, err, lookupErr)
 			} else {

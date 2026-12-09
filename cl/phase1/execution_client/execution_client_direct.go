@@ -96,15 +96,11 @@ func (cc *ExecutionClientDirect) NewPayload(
 			return PayloadStatusNone, misc.ErrNilBlobHashes
 		}
 		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
-		var purgeErr error
 		if blockErr != nil {
-			purgeErr = cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber)
+			cc.chainRW.ScheduleBadBlockPurge(payload.BlockHash, payload.BlockNumber)
 		}
 		if hashErr != nil {
 			return PayloadStatusInvalidated, hashErr
-		}
-		if purgeErr != nil {
-			return PayloadStatusNone, purgeErr
 		}
 		if blockErr != nil {
 			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)

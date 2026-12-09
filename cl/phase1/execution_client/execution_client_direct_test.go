@@ -41,8 +41,7 @@ import (
 
 type newPayloadModuleStub struct {
 	execmodule.ExecutionModule
-	purged          []common.Hash
-	purgeErr        error
+	scheduled       []common.Hash
 	inserted        []*types.Block
 	validationCalls int
 	recoveries      map[common.Hash]*exec.SendersRecovery
@@ -65,9 +64,8 @@ func (s *newPayloadModuleStub) InsertBlocks(_ context.Context, blocks []*types.B
 	return execmodule.ExecutionStatusSuccess, nil
 }
 
-func (s *newPayloadModuleStub) PurgeBadBlock(_ context.Context, hash common.Hash, _ uint64) error {
-	s.purged = append(s.purged, hash)
-	return s.purgeErr
+func (s *newPayloadModuleStub) ScheduleBadBlockPurge(hash common.Hash, _ uint64) {
+	s.scheduled = append(s.scheduled, hash)
 }
 
 func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, error) {
@@ -360,7 +358,7 @@ func TestDirectNewPayloadRejectsBlobHashesTheBidDidNotCommitTo(t *testing.T) {
 			require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 			require.EqualValues(t, PayloadStatusInvalidated, status)
 			require.Empty(t, module.inserted)
-			require.Empty(t, module.purged)
+			require.Empty(t, module.scheduled)
 		})
 	}
 }
@@ -376,7 +374,7 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 	require.Len(t, module.inserted, 1)
 }
 
-func TestDirectNewPayloadPurgesBlockWithInvalidBlobHashVersion(t *testing.T) {
+func TestDirectNewPayloadDefersPurgeForInvalidBlobHashVersion(t *testing.T) {
 	client, module := newDirectClientForNewPayload(t)
 	hashes := []common.Hash{{0x02}}
 	payload := gloasPayloadWithBlobTx(t, hashes...)
@@ -384,12 +382,11 @@ func TestDirectNewPayloadPurgesBlockWithInvalidBlobHashVersion(t *testing.T) {
 	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
 	require.EqualValues(t, PayloadStatusInvalidated, status)
 	require.ErrorIs(t, err, misc.ErrInvalidVersionedHash)
-	require.Equal(t, []common.Hash{payload.BlockHash}, module.purged)
+	require.Equal(t, []common.Hash{payload.BlockHash}, module.scheduled)
 }
 
-func TestDirectNewPayloadReturnsHashMismatchWhenPurgeFails(t *testing.T) {
+func TestDirectNewPayloadDefersPurgeOnHashMismatch(t *testing.T) {
 	client, module := newDirectClientForNewPayload(t)
-	module.purgeErr = errors.New("bad block cleanup failed")
 	payload := gloasPayloadWithBlobTx(t, common.Hash{0x01})
 	payload.BlobGasUsed = 0
 	root := &common.Hash{}
@@ -398,7 +395,7 @@ func TestDirectNewPayloadReturnsHashMismatchWhenPurgeFails(t *testing.T) {
 	payload.BlockHash = hash
 
 	status, err := client.NewPayload(t.Context(), payload, root, []common.Hash{}, nil)
-	require.Equal(t, []common.Hash{hash}, module.purged)
+	require.Equal(t, []common.Hash{hash}, module.scheduled)
 	require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 	require.EqualValues(t, PayloadStatusInvalidated, status)
 }
@@ -416,7 +413,6 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 		canonicalHash common.Hash
 		validatedHash common.Hash
 		canonicalErr  error
-		purgeErr      error
 		wantHash      *common.Hash
 	}{
 		{name: "stored parent awaiting validation", parent: posParent},
@@ -424,7 +420,6 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 		{name: "validated side-chain parent", parent: posParent, validatedHash: posHash, wantHash: &posHash},
 		{name: "proof-of-work parent", parent: powParent, canonicalHash: powParent.Hash(), wantHash: new(common.Hash)},
 		{name: "parent lookup failed", parent: posParent, canonicalErr: context.Canceled},
-		{name: "cleanup failed", parent: posParent, purgeErr: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, module := newDirectClientForNewPayload(t)
@@ -432,7 +427,6 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 			module.canonicalHash = tc.canonicalHash
 			module.validatedHash = tc.validatedHash
 			module.canonicalErr = tc.canonicalErr
-			module.purgeErr = tc.purgeErr
 			payload := gloasPayloadWithBlobTx(t, hashes...)
 			payload.ParentHash = tc.parent.Hash()
 			payload.BlobGasUsed = 0
@@ -442,8 +436,8 @@ func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 
 			status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
 			require.Empty(t, module.inserted)
-			require.Equal(t, []common.Hash{blockHash}, module.purged)
-			if tc.canonicalErr != nil || tc.purgeErr != nil {
+			require.Equal(t, []common.Hash{blockHash}, module.scheduled)
+			if tc.canonicalErr != nil {
 				require.ErrorIs(t, err, context.Canceled)
 				require.EqualValues(t, PayloadStatusNone, status)
 				return

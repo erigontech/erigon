@@ -326,7 +326,7 @@ func (s *getPayloadStubModule) ValidateChain(_ context.Context, _ *types.Block) 
 	panic("not implemented")
 }
 
-func (s *getPayloadStubModule) PurgeBadBlock(context.Context, common.Hash, uint64) error {
+func (s *getPayloadStubModule) ScheduleBadBlockPurge(common.Hash, uint64) {
 	panic("not implemented")
 }
 
