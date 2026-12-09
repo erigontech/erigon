@@ -582,15 +582,19 @@ func ParseExecutionPayloadEnvelopeVersion(header string) (clparams.StateVersion,
 	if err != nil {
 		return 0, err
 	}
-	if version < clparams.GloasVersion {
-		return 0, fmt.Errorf("execution payload envelope consensus version %s predates Gloas", header)
+	if err := ValidateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return 0, err
 	}
 	return version, nil
 }
 
 // ValidateExecutionPayloadEnvelopeVersion rejects fork schemas unsupported by this build.
 func ValidateExecutionPayloadEnvelopeVersion(version clparams.StateVersion) error {
-	if version < clparams.GloasVersion || version > clparams.HighestStateVersion {
+	return validateExecutionPayloadEnvelopeVersion(int(version))
+}
+
+func validateExecutionPayloadEnvelopeVersion(version int) error {
+	if version < int(clparams.GloasVersion) || version > int(clparams.HighestImplementedStateVersion) {
 		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
 	}
 	return nil
@@ -908,6 +912,9 @@ func (s *SignedExecutionPayloadEnvelope) DecodeSSZStrict(buf []byte, version int
 }
 
 func (s *SignedExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, strict bool) error {
+	if err := validateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return err
+	}
 	if s.Message == nil {
 		s.Message = NewExecutionPayloadEnvelope(s.beaconCfg)
 	}

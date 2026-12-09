@@ -30,8 +30,11 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
+	EIP8483Version   StateVersion = 9
+	PQVersion        StateVersion = 10
 
-	HighestStateVersion = HezeVersion
+	HighestStateVersion            = PQVersion
+	HighestImplementedStateVersion = HezeVersion
 )
 
 func (v StateVersion) IsHezeLineage() bool {
@@ -58,6 +61,10 @@ func (v StateVersion) String() string {
 		return "gloas"
 	case HezeVersion:
 		return "heze"
+	case EIP8483Version:
+		return "eip8483"
+	case PQVersion:
+		return "pq"
 	default:
 		panic("unsupported fork version")
 	}
@@ -104,6 +111,10 @@ func StringToClVersion(s string) (StateVersion, error) {
 		return GloasVersion, nil
 	case "heze":
 		return HezeVersion, nil
+	case "eip8483":
+		return EIP8483Version, nil
+	case "pq":
+		return PQVersion, nil
 	default:
 		return 0, fmt.Errorf("unsupported fork version %s", s)
 	}

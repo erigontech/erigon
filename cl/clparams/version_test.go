@@ -19,24 +19,48 @@ package clparams
 import "testing"
 
 func TestHezeLineage(t *testing.T) {
-	want := [...]bool{
-		Phase0Version:    false,
-		AltairVersion:    false,
-		BellatrixVersion: false,
-		CapellaVersion:   false,
-		DenebVersion:     false,
-		ElectraVersion:   false,
-		FuluVersion:      false,
-		GloasVersion:     false,
-		HezeVersion:      true,
+	if EIP8483Version != 9 || PQVersion != 10 || HighestStateVersion != PQVersion || HighestImplementedStateVersion != HezeVersion {
+		t.Fatalf("fork IDs changed: EIP8483=%d PQ=%d highest=%d implemented=%d", EIP8483Version, PQVersion, HighestStateVersion, HighestImplementedStateVersion)
 	}
-	if len(want) != int(HighestStateVersion)+1 {
+
+	forks := [...]struct {
+		version      StateVersion
+		hezeLineage  bool
+		gloasOrLater bool
+	}{
+		{Phase0Version, false, false},
+		{AltairVersion, false, false},
+		{BellatrixVersion, false, false},
+		{CapellaVersion, false, false},
+		{DenebVersion, false, false},
+		{ElectraVersion, false, false},
+		{FuluVersion, false, false},
+		{GloasVersion, false, true},
+		{HezeVersion, true, true},
+		{EIP8483Version, false, true},
+		{PQVersion, false, true},
+	}
+	if len(forks) != int(HighestStateVersion)+1 {
 		t.Fatal("missing lineage expectation for a state version")
 	}
-	for i, expected := range want {
-		v := StateVersion(i)
-		if got := v.IsHezeLineage(); got != expected {
-			t.Errorf("%s.IsHezeLineage() = %t, want %t", v, got, expected)
+	for i, fork := range forks {
+		if fork.version != StateVersion(i) {
+			t.Fatalf("expected version %d in lineage table, got %d", i, fork.version)
+		}
+		if got := fork.version.IsHezeLineage(); got != fork.hezeLineage {
+			t.Errorf("%s.IsHezeLineage() = %t, want %t", fork.version, got, fork.hezeLineage)
+		}
+		if got := fork.version >= GloasVersion; got != fork.gloasOrLater {
+			t.Errorf("%s Gloas-or-later = %t, want %t", fork.version, got, fork.gloasOrLater)
+		}
+	}
+	for v, name := range map[StateVersion]string{EIP8483Version: "eip8483", PQVersion: "pq"} {
+		if got := v.String(); got != name {
+			t.Errorf("%d.String() = %q, want %q", v, got, name)
+		}
+		parsed, err := StringToClVersion(name)
+		if err != nil || parsed != v {
+			t.Errorf("StringToClVersion(%q) = %d, %v; want %d", name, parsed, err, v)
 		}
 	}
 	if (HighestStateVersion + 1).IsHezeLineage() {
