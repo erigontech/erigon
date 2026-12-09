@@ -312,6 +312,33 @@ So the requirement is:
   today a node silently advertises bytes it produced in an era the manifest did
   not name.
 
+### 6.3a Withholding is not a vote against
+
+One document carries both roles: `chain.toml.v2` is the offer (what this node
+can serve) and, through `ChainTomlV2ToCanonicalItems` at the consumer gate, the
+vote (what it attests is canonical). So withholding an entry from it has to be
+checked against the vote, not only the offer - a node behind the archive
+consensus tip must not look like a node that disagrees.
+
+It does not. `CanonicalView.Observe` moves an issuer's vote off a hash only
+when that same issuer advertises a **different** hash for that name:
+
+```go
+if h, ok := advertised[k.name]; ok && h != k.hash { delete(set, issuerKey) }
+```
+
+An absent name leaves `ok` false, so prior support for the canonical hash
+stands. Demotion is only ever an explicit act on rewind, never a consequence of
+absence. So omission is neutral: it adds nothing and takes nothing away.
+
+The down-vote was the previous behaviour. Advertising a locally rebuilt hash
+under a canonical name moved this node's vote onto a competing binding -
+actively voting against canonical while also promising bytes it could not
+deliver. Withholding removes the competing vote and keeps the support.
+
+Quorum therefore counts support, not attendance, and being behind costs a node
+nothing but its ability to serve that name.
+
 ### 6.4 A consumer does not build what the canonical set provides
 
 An accessor is derived, so building one looks free. It is not: the bytes depend
