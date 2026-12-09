@@ -114,6 +114,10 @@ type Provider struct {
 	// subset before publishing. Nil disables the check (default).
 	canonicalValidator CanonicalValidatorFn
 
+	// residency records what peers say they hold. Separate from the
+	// catalogue: holding a piece is not a claim about what is canonical.
+	residency *downloader.ResidencyView
+
 	// cacheDir, if set, is the directory where Provider writes each
 	// validated peer manifest as chain.<peer_id>.toml on disk. Lets
 	// peers persist for re-seeding and lets the node survive restarts
@@ -159,6 +163,17 @@ func (p *Provider) SetCanonicalValidator(fn CanonicalValidatorFn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.canonicalValidator = fn
+}
+
+// SetResidencyView attaches the view that collects what peers hold. Without
+// one, residency documents are not fetched at all.
+func (p *Provider) SetResidencyView(v *downloader.ResidencyView) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.residency = v
 }
 
 // ForkIDFilterFn validates whether a received peer manifest is on a
@@ -579,7 +594,7 @@ func (p *Provider) onPeerConnected(e sentry.PeerConnected) {
 
 	go func() {
 		defer p.fetchWG.Done()
-		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.AttestationHash, claimedSCID, peerIP, uint16(btPort), peerPub)
+		p.fetchAndPublish(ctx, peerID, ct.InfoHash, ct.AttestationHash, ct.ResidencyHash, claimedSCID, peerIP, uint16(btPort), peerPub)
 	}()
 }
 
@@ -596,7 +611,12 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 	bus := p.bus
 	state := p.trustState
 	cfg := p.trust
+	residency := p.residency
 	p.mu.Unlock()
+	// A residency claim is about now, and a peer that has gone says nothing
+	// about now. Unlike its manifest, which other peers also advertise, only
+	// this peer could speak for its own holdings.
+	residency.Forget(e.PeerID)
 	if bus == nil {
 		return
 	}
@@ -617,7 +637,7 @@ func (p *Provider) onPeerDisconnected(e sentry.PeerDisconnected) {
 // PeerManifestReceived on success. Failures are warn-logged and the
 // peer is added to the in-memory blacklist for
 // trust.BlacklistDuration.
-func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, attestationHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
+func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash, attestationHash, residencyHash [20]byte, claimed enr.SCID, peerIP net.IP, peerPort uint16, peerPub *ecdsa.PublicKey) {
 	defer p.clearInflight(peerID)
 
 	p.mu.Lock()
@@ -628,6 +648,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	state := p.trustState
 	now := p.nowFn
 	validator := p.canonicalValidator
+	residency := p.residency
 	cacheDir := p.cacheDir
 	p.mu.Unlock()
 	if fetcher == nil || bus == nil {
@@ -738,7 +759,52 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 		}
 	}
 
+	// Residency last: it is worth a fetch only for a peer whose
+	// advertisement is being kept, and a peer that names no document says
+	// nothing about what it holds rather than saying it holds nothing.
+	if residency != nil && residencyHash != ([20]byte{}) {
+		if resErr := p.observeResidency(ctx, fetcher, residency, peerID, residencyHash, peerIP, peerPort); resErr != nil {
+			logger.Warn("[manifest_exchange] peer manifest dropped — residency", "peer", peerID, "err", resErr)
+			refuse("residency: " + resErr.Error())
+			return
+		}
+	}
+
 	bus.Publish(v2ToPeerManifest(peerID, hex.EncodeToString(infoHash[:]), manifest))
+}
+
+// residencyFetcher fetches a peer's residency document by the locator in its
+// record.
+type residencyFetcher interface {
+	FetchPeerResidency(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error)
+}
+
+// observeResidency takes in a peer's account of what it holds. A document it
+// named but cannot deliver, or one that does not parse, is a fault in the
+// peer: naming a document is a claim that it exists and is readable.
+func (p *Provider) observeResidency(
+	ctx context.Context,
+	fetcher any,
+	view *downloader.ResidencyView,
+	peerID string,
+	hash [20]byte,
+	peerIP net.IP,
+	peerPort uint16,
+) error {
+	resFetcher, ok := fetcher.(residencyFetcher)
+	if !ok {
+		return nil
+	}
+	body, err := resFetcher.FetchPeerResidency(ctx, peerID, hash, peerIP, peerPort)
+	if err != nil {
+		return fmt.Errorf("fetch: %w", err)
+	}
+	doc, err := downloader.ParseResidency(body)
+	if err != nil {
+		return err
+	}
+	view.Observe(peerID, doc)
+	return nil
 }
 
 // writePeerManifestCache atomically writes a peer's chain.toml bytes

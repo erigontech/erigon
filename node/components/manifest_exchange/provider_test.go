@@ -89,6 +89,10 @@ func (m *mockFetcher) FetchPeerContentUCAN(_ context.Context, _ string, infoHash
 	return m.sidecar(infoHash, "attestation")
 }
 
+func (m *mockFetcher) FetchPeerResidency(_ context.Context, _ string, infoHash [20]byte, _ net.IP, _ uint16) ([]byte, error) {
+	return m.sidecar(infoHash, "residency")
+}
+
 func (m *mockFetcher) sidecar(infoHash [20]byte, kind string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

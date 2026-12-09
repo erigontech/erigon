@@ -134,6 +134,14 @@ func (p *Provider) FetchPeerIdentityLog(ctx context.Context, peerID string, info
 	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarIdentityLog)
 }
 
+// FetchPeerResidency downloads a peer's residency document, by the infohash
+// in its ENR manifest entry. The document says which pieces that peer holds,
+// which is a claim about itself and verified as such - not against the
+// catalogue, which is a different axis.
+func (p *Provider) FetchPeerResidency(ctx context.Context, peerID string, infoHash [20]byte, peerIP net.IP, peerPort uint16) ([]byte, error) {
+	return p.fetchPeerSidecar(ctx, peerID, infoHash, peerIP, peerPort, sidecarResidency)
+}
+
 // peerSidecarKind identifies which sidecar artefact a fetch is
 // requesting so the file-name predicate matches and error messages
 // say what they're looking for.
@@ -144,6 +152,7 @@ const (
 	sidecarUCAN
 	sidecarContentUCAN
 	sidecarIdentityLog
+	sidecarResidency
 )
 
 func (k peerSidecarKind) label() string {
@@ -156,6 +165,8 @@ func (k peerSidecarKind) label() string {
 		return "chain.v2.<genID>.ucan"
 	case sidecarIdentityLog:
 		return "chain.identity.log.<rev>.bin"
+	case sidecarResidency:
+		return "chain.residency.<fp>.<rev>.bin"
 	}
 	return "?"
 }
@@ -176,6 +187,9 @@ func (k peerSidecarKind) parseName(name string) bool {
 	case sidecarIdentityLog:
 		kind, _, _, ok := dl.ParseChainSidecarFileName(name)
 		return ok && kind == dl.SidecarKindIdentityLog
+	case sidecarResidency:
+		kind, _, _, ok := dl.ParseChainSidecarFileName(name)
+		return ok && kind == dl.SidecarKindResidency
 	}
 	return false
 }

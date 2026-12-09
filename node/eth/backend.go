@@ -649,6 +649,10 @@ func New(
 	// reason to fall back to guessing canonicity from connected peers.
 	var canonicalView *snapshotsync.CanonicalView
 	var canonicalGenesis snapcfg.PreverifiedItems
+	// What peers say they hold, kept apart from what they say is canonical.
+	// Nothing selects sources from it yet; collecting it is what lets that
+	// be built against real documents rather than an assumed shape.
+	residencyView := downloader.NewResidencyView()
 	if config.Snapshot.P2PManifest || config.Snapshot.LifecycleDrivenByStorage {
 		canonicalGenesis, err = snapcfg.EnsurePinnedGenesis(dirs.Snap, chainConfig.ChainName)
 		if err != nil {
@@ -1152,6 +1156,7 @@ func New(
 			})
 
 			mx.SetCanonicalValidator(manifestexchange.CanonicalValidator(canonicalView, logger))
+			mx.SetResidencyView(residencyView)
 			mx.SetCacheDir(filepath.Join(stack.Config().Dirs.Snap, "peer-manifests"))
 
 			// Consumer-side fork-ID early-reject (fork-spec.md
