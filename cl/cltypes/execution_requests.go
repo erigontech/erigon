@@ -271,11 +271,11 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	if e.effectiveVersion() != clparams.EIP8483Version {
 		return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
 	}
-	validatorPQRegistrations, err := e.ValidatorPQRegistrationRequests.HashSSZ()
+	validatorPQRegistrations, err := e.ValidatorPQRegistrationRequests.HashSSZProgressive(nil)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	builderPQRegistrations, err := e.BuilderPQRegistrationRequests.HashSSZ()
+	builderPQRegistrations, err := e.BuilderPQRegistrationRequests.HashSSZProgressive(nil)
 	if err != nil {
 		return [32]byte{}, err
 	}
