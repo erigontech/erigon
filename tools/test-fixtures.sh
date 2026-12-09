@@ -16,7 +16,7 @@
 #   --download-only   download & sha256-verify the tarballs, skip extraction
 #   MANIFEST defaults to test-fixtures.json
 #   CACHE_DIR defaults to test-fixtures-cache
-#   KEY...    optional manifest keys; default = all keys
+#   KEY...    optional manifest keys; default excludes opt-in entries
 set -euo pipefail
 
 download_only=false
@@ -57,14 +57,15 @@ fi
 if ! manifest_entries=$(jq -r --argjson keys "$keys_json" '
 	to_entries
 	| sort_by(.key)
-	| map(select(($keys | length) == 0 or (.key as $k | $keys | index($k))))
 	| .[]
+	| select(if ($keys | length) == 0 then .value.opt_in != true else .key as $k | $keys | index($k) end)
 	| "\(.key)\t\(.value.url)\t\(.value.sha256)"
 ' "$manifest" | tr -d '\r'); then
 	echo "test-fixtures: failed to parse manifest $manifest" >&2
 	exit 1
 fi
-if [[ -z "$manifest_entries" ]] && (( ${#keys[@]} > 0 )); then
+if [[ -z "$manifest_entries" ]]; then
+	(( ${#keys[@]} > 0 )) || exit 0
 	echo "test-fixtures: no manifest entries matched keys: ${keys[*]}" >&2
 	exit 1
 fi

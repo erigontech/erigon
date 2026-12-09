@@ -41,4 +41,4 @@ pq_leaf_skips = map(select(.Test? | strings | split("/") | length == 7)) | group
 pq: SHELL := bash
 pq: .SHELLFLAGS := -o pipefail -c
 pq:
-	go test -count=1 -tags=spectest -run='^TestPQCaseCounts$$' -json . | jq -es '$(pq_leaf_skips)'
+	go test -count=1 -tags=spectest,spectest_pq -run='^TestPQCaseCounts$$' -json . | jq -es '$(pq_leaf_skips)'
