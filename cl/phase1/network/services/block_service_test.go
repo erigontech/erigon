@@ -2486,6 +2486,52 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
 }
 
+func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		validatorCount int
+		builderCount   int
+		wantError      string
+	}{
+		{"at limits", 1024, 16, ""},
+		{"validator over limit", 1025, 16, "validator PQ registrations"},
+		{"builder over limit", 1024, 17, "builder PQ registrations"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			serviceInterface, syncedData, ethClock, forkchoiceStore := setupBlockService(t, ctrl)
+			service := serviceInterface.(*blockService)
+			service.beaconCfg.GloasForkEpoch = 0
+			service.beaconCfg.EIP8483ForkEpoch = 0
+			service.beaconCfg.PQForkEpoch = service.beaconCfg.FarFutureEpoch
+			cfg := *service.beaconCfg
+			_, _, headState := tests.GetBellatrixRandom()
+			require.NoError(t, syncedData.OnHeadState(headState))
+			ethClock.EXPECT().GetCurrentSlot().Return(uint64(0))
+			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.EIP8483Version)
+			for range tc.validatorCount {
+				block.Block.Body.ParentExecutionRequests.ValidatorPQRegistrationRequests.Append(&cltypes.ValidatorPQRegistrationRequest{})
+			}
+			for range tc.builderCount {
+				block.Block.Body.ParentExecutionRequests.BuilderPQRegistrationRequests.Append(&cltypes.BuilderPQRegistrationRequest{})
+			}
+			encoded, err := block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			decoded, err := service.DecodeGossipMessage("peer", encoded, clparams.EIP8483Version)
+			require.NoError(t, err)
+			if tc.wantError == "" {
+				forkchoiceStore.FinalizedCheckpointVal = solid.Checkpoint{}
+				err = service.ProcessMessage(context.Background(), nil, decoded)
+				require.ErrorContains(t, err, "not after finalized slot")
+				require.NotContains(t, err.Error(), "request count")
+			} else {
+				err = service.ProcessMessage(context.Background(), nil, decoded)
+				require.ErrorContains(t, err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestValidateGloasBlockBodyLimitsRejectsDeposit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)
