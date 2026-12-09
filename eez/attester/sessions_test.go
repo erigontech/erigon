@@ -465,16 +465,14 @@ func TestReclaim(t *testing.T) {
 	svc := newService(t, w, limits)
 	bound := anchored(0, 1)
 	bound.live = &attachment{}
-	// Retained in this order, holding 0, 2, 1, 2 and 1 bytes.
-	empty, r1, r2, r3, r4 := anchored(0, 0), anchored(0, 2), anchored(0, 1), anchored(0, 2), anchored(0, 1)
-	now := time.Now()
+	// Retained in this order, holding 0, 2, 3, 1 and 1 bytes.
+	empty, r1, r2, r3, r4 := anchored(0, 0), anchored(0, 2), anchored(0, 3), anchored(0, 1), anchored(0, 1)
 	for i, sess := range []*session{empty, r1, r2, r3, r4} {
-		sess.detached = now.Add(time.Duration(i) * time.Second)
+		sess.detached = time.Unix(int64(i), 0)
 	}
 	kept := func() []*session { return slices.Collect(maps.Values(svc.sessions)) }
 	svc.locked(func() {
-		// No rotation of this order, as Go iterates a small map, is the
-		// retention order.
+		// Registered against their retention order.
 		for i, sess := range []*session{bound, r4, r3, r2, r1, empty} {
 			sess.id = common.Hash{byte(i)}
 			svc.sessions[sess.id] = sess
@@ -482,12 +480,16 @@ func TestReclaim(t *testing.T) {
 		require.Equal(t, []*session{empty, r1, r2, r3, r4}, svc.retained())
 		require.Error(t, svc.reclaim(10))
 		require.Len(t, svc.sessions, 6)
-		require.NoError(t, svc.reclaim(2))
+		require.NoError(t, svc.reclaim(1))
 		require.Len(t, svc.sessions, 6, "with room to spare none is evicted")
-		require.NoError(t, svc.reclaim(4))
-		require.ElementsMatch(t, []*session{bound, empty, r2, r3, r4}, kept(), "one session frees more than the excess")
+		require.NoError(t, svc.reclaim(2))
+		require.Len(t, svc.sessions, 6, "filling the sessions evicts none")
+		require.NoError(t, svc.reclaim(3))
+		require.ElementsMatch(t, []*session{bound, empty, r2, r3, r4}, kept(), "the one retained longest frees more than the excess")
 		require.NoError(t, svc.reclaim(8))
 		require.ElementsMatch(t, []*session{bound, empty, r4}, kept(), "two sessions free the excess")
+		require.NoError(t, svc.reclaim(9))
+		require.ElementsMatch(t, []*session{bound, empty}, kept(), "a block may fill what the bound sessions leave")
 	})
 }
 
