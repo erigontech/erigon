@@ -516,6 +516,7 @@ func newStrictTopicSubscriptions(t *testing.T) (*TopicSubscriptions, *pubsub.Pub
 	ps, err := pubsub.NewGossipSub(t.Context(), h)
 	require.NoError(t, err)
 	mockP2P := mock_services.NewMockP2PManager(gomock.NewController(t))
+	mockP2P.EXPECT().Pubsub().Return(ps).AnyTimes()
 	return NewTopicSubscriptions(t.Context(), mockP2P), ps, mockP2P
 }
 

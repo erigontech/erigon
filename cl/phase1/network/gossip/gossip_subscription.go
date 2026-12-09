@@ -120,6 +120,7 @@ func (t *TopicSubscriptions) Remove(topic string) error {
 	}
 	sub.topic.Close()
 	sub.topic = nil
+	_ = t.p2p.Pubsub().UnregisterTopicValidator(topic)
 	delete(t.subs, topic)
 	return nil
 }

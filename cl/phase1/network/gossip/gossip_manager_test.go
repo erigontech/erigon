@@ -814,6 +814,21 @@ func (s *subscribeUpcomingTopicsTestSuite) TestJoinTopicCanBeRetriedAfterJoinFai
 	s.NotNil(s.gm.subscriptions.Get(topic))
 }
 
+func (s *subscribeUpcomingTopicsTestSuite) TestJoinTopicAfterRemove() {
+	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	topicName := "unknown_topic"
+	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+
+	topic, err := s.gm.joinTopic(forkDigest, topicName, validator)
+	s.Require().NoError(err)
+	s.Require().NoError(s.gm.subscriptions.Remove(topic))
+
+	_, err = s.gm.joinTopic(forkDigest, topicName, validator)
+	s.Require().NoError(err)
+}
+
 func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_SameForkDigest() {
 	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	// Use a topic that doesn't match any score params case (returns nil)
