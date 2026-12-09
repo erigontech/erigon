@@ -264,9 +264,13 @@ func decodeBlockAccessListsResponse(payload []byte, requested int) ([]rlp.RawVal
 		if len(entries) == requested {
 			return nil, fmt.Errorf("%w: response exceeds requested count %d", ErrBadBALResponse, requested)
 		}
+		offset := len(payload) - int(stream.Remaining())
 		entry, err := stream.Raw()
 		if err != nil {
-			return nil, fmt.Errorf("decode block access list entry %d: %w", len(entries), err)
+			// An entry that is not an RLP item has no length, so it can only be the
+			// rest of the list. Its header commitment decides whether it is a block
+			// fault or a bad response.
+			return append(entries, payload[offset:]), nil
 		}
 		entries = append(entries, entry)
 	}
