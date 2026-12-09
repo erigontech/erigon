@@ -110,7 +110,72 @@ set's encoding is open (§7).
 | R-A5 absence of either claim is neutral | unchanged for belief; a missing or expired residency claim says only that this node is not offering those bytes |
 | R-A6 availability is a population property | residency claims across issuers are what makes piece coverage measurable at all |
 
-## 7. Open
+## 7. What a CDN cache advertises, and what it cannot
+
+CDNs have solved the "what does this cache hold, and how well does it serve
+it" problem in the open, and the vocabulary maps closely. It also shows which
+parts we do not need.
+
+| CDN mechanism | what it says | our equivalent |
+| --- | --- | --- |
+| `CF-Cache-Status`: HIT / MISS / EXPIRED / STALE / UPDATING / REVALIDATED / DYNAMIC / BYPASS | **which level answered** | residency, per piece. `LOOKUP.md` already says a level answers value, absent or unreadable - this is the same report, and the single most useful thing a consumer can be told |
+| `Age` | how long this cache has held the object | how long this holder has held the piece - a stability signal, since a piece acquired a minute ago is less proven than one held for weeks |
+| `Cache-Control: immutable` | skip revalidation; the bytes for this name never change | **our normal case.** Snapshot files are content-addressed and immutable, so there is nothing to revalidate |
+| `stale-while-revalidate` | serve the stale copy while refreshing behind it | serve the superseded generation while its replacement earns quorum - which is `learn_never_forgets`, already proved in `spec/lean/Archival/Quorum.lean` |
+| `Surrogate-Control` taking precedence over `Cache-Control` | the intermediary's own policy, distinct from the origin's | a carrier's residency and lease are its own statement, not the publisher's |
+| `Server-Timing` | how long this cache took | the responsiveness measure Otto wants |
+
+**Immutability collapses most of it.** `ETag`, `Last-Modified`, `Vary`,
+conditional revalidation and the whole freshness axis exist because an origin's
+bytes change under a stable name. Ours do not: (name, root) is the artefact.
+What survives is exactly three things - *do you hold it*, *how long have you
+held it*, and *how fast do you serve it*.
+
+### Claimed versus observed - and only the first can be a UCAN property
+
+The split matters more than the vocabulary:
+
+- **Claimed** properties are what a holder asserts and can sign: which pieces,
+  the lease, and scope such as a region or a chain. These belong in the serve
+  grant as caveats - a grant with conditions, not a flag.
+- **Observed** properties are what a consumer measures: hit or miss in
+  practice, latency, throughput, how often a claim held up. **These cannot be
+  self-attested.** A holder signing "I am fast" means nothing; a CDN's timing
+  headers are credible only because the client is talking to that cache
+  directly and can time it itself.
+
+So responsiveness is not a manifest field and not a UCAN caveat. It is measured
+by whoever cares, held locally, and never propagated - the same shape, and for
+the same reason, as the local slow residency hint: a measurement nobody can
+prove to a third party must not become a claim anybody has to trust.
+
+### Otto's element
+
+Otto wants base availability *plus* a responsiveness measure, to choose where
+to read from. This design gives it the first as a claim it can check and the
+second as a measurement it takes:
+
+- the residency document says who claims to hold which pieces - a candidate set
+  Otto can compute against, instead of discovering holders by trying them;
+- a challenge (produce piece *i*, verify against `root`) turns a claim into a
+  confirmed hit, which is also a timing sample;
+- Otto keeps its own per-holder scores, exactly as a CDN client would, and no
+  score needs to leave the node.
+
+That is why the same mechanism serves both: availability wants to know *whether*
+the bytes exist somewhere, Otto wants to know *which holder to ask first*, and
+both are answered by a per-piece claim plus a local measurement.
+
+## 8. Sequencing
+
+**Foundational, and before the first release.** The format carries the
+distinction; a release that ships the fused shape has to be migrated later,
+and every consumer written against it inherits the conflation. The failure and
+payment mechanisms stay a follow-up (§ in the two-axes doc) - what is needed
+pre-release is that belief and residency are *separable claims*, so the rest
+can be added without a format break.
+
+## 9. Open
 
 - **Piece-set encoding.** A bitmap is compact and awkward past a few thousand
   pieces; ranges suit the common contiguous case. Not decided.
