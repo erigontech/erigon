@@ -1290,7 +1290,7 @@ func clientLimitExceededError(message string) error {
 	return &rpc.CustomError{Message: message, Code: rpc.ErrCodeClientLimitExceeded}
 }
 
-// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1.
+// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1 and debug_intermediateRoots.
 //
 // WithHistory()=false enables PutBranch to write modified trie branches to sd.mem.
 // This is critical for multi-block simulations: after block N's ComputeCommitment,
@@ -1333,7 +1333,7 @@ func (r *simulationStateReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader
 	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
-// CloneForWorker mirrors Clone. eth_simulation runs commitment single-threaded
+// CloneForWorker mirrors Clone. Both callers run commitment single-threaded
 // (no concurrent warmup), so worker metering isn't needed here.
 func (r *simulationStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
 	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
