@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"reflect"
 	"testing"
 	"time"
 
@@ -174,21 +175,24 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	require.ErrorIs(t, err, pubsub.ErrTooManySubscriptions)
 }
 
-func TestPubsubOptionsRefuseNonGossipTopics(t *testing.T) {
-	t.Parallel()
+func newTestGossipSub(t *testing.T, network string) *pubsub.PubSub {
 	mn := mocknet.New()
 	t.Cleanup(func() { require.NoError(t, mn.Close()) })
 	host, err := mn.GenPeer()
 	require.NoError(t, err)
-	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
 	require.NoError(t, err)
 	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
 	ps, err := pubsub.NewGossipSub(t.Context(), host, psOpts...)
 	require.NoError(t, err)
+	return ps
+}
 
-	_, err = ps.Join("/junk/topic")
+func TestPubsubOptionsRefuseNonGossipTopics(t *testing.T) {
+	t.Parallel()
+	_, err := newTestGossipSub(t, "mainnet").Join("/junk/topic")
 	require.ErrorContains(t, err, "subscription filter")
 }
 
@@ -333,5 +337,28 @@ func TestScheduledForkDigestsFollowForksAndBlobParameters(t *testing.T) {
 		digest, err := clock.ComputeForkDigest(epoch)
 		require.NoError(t, err)
 		require.Contains(t, digests, hex.EncodeToString(digest[:]), "epoch %d", epoch)
+	}
+}
+
+func TestSeenMessagesTTLIsTwoEpochs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		network string
+		ttl     time.Duration
+	}{
+		{"mainnet", 768 * time.Second},
+		{"sepolia", 768 * time.Second},
+		{"hoodi", 768 * time.Second},
+		{"gnosis", 160 * time.Second},
+		{"chiado", 160 * time.Second},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			t.Parallel()
+			// go-libp2p-pubsub has no getter for either TTL.
+			ps := reflect.ValueOf(newTestGossipSub(t, tc.network)).Elem()
+			require.Equal(t, tc.ttl, time.Duration(ps.FieldByName("seenMsgTTL").Int()), "seen messages cache")
+			deliveries := ps.FieldByName("rt").Elem().Elem().FieldByName("score").Elem().FieldByName("deliveries").Elem()
+			require.Equal(t, tc.ttl, time.Duration(deliveries.FieldByName("seenMsgTTL").Int()), "peer score deliveries")
+		})
 	}
 }

@@ -101,6 +101,9 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 		{"eth_simulateV1", func(hash common.Hash) (any, error) {
 			return eth.SimulateV1(m.Ctx, SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, rpc.BlockNumberOrHashWithHash(hash, false))
 		}, blockNotFound, nonCanonical},
+		{"debug_intermediateRoots", func(hash common.Hash) (any, error) {
+			return debugAPI.IntermediateRoots(m.Ctx, hash, nil)
+		}, blockNotFound, nonCanonical},
 	}
 
 	for _, e := range endpoints {
