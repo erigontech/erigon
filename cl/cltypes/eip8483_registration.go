@@ -70,6 +70,7 @@ type ValidatorPQRegistrationRequest struct {
 func (r *ValidatorPQRegistrationRequest) Clone() clonable.Clonable {
 	return &ValidatorPQRegistrationRequest{}
 }
+
 func (r *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int {
 	return SizeValidatorPQRegistrationRequest
 }
@@ -121,6 +122,7 @@ type BuilderPQRegistrationRequest struct {
 func (r *BuilderPQRegistrationRequest) Clone() clonable.Clonable {
 	return &BuilderPQRegistrationRequest{}
 }
+
 func (r *BuilderPQRegistrationRequest) EncodingSizeSSZ() int { return SizeBuilderPQRegistrationRequest }
 func (*BuilderPQRegistrationRequest) Static() bool           { return true }
 func (r *BuilderPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
