@@ -816,6 +816,9 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 	if err := verifyParentEnvelopeDigests(manifest.Parent); err != nil {
 		return nil, err
 	}
+	if err := validateManifestIdentities(manifest); err != nil {
+		return nil, fmt.Errorf("parsing chain.toml V2: %w", err)
+	}
 	return manifest, nil
 }
 

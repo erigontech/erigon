@@ -78,6 +78,12 @@ func TestGenerateV2AdvertisesTheContentRootTheIndexComputed(t *testing.T) {
 	require.Len(t, dm.Files, 1)
 	require.Equal(t, wantRoot, dm.Files[0].Root)
 	require.Equal(t, uint64(len(body)), dm.Files[0].Size)
+
+	raw, err := MarshalV2(manifest)
+	require.NoError(t, err)
+	parsed, err := ParseV2(raw)
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, parsed.Domains["accounts"].Files[0].Root)
 }
 
 // A file rebuilt in place keeps its name and can keep its length, so a root

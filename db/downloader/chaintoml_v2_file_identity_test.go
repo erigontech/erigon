@@ -51,12 +51,14 @@ proof_hash = "cc"
 [[meta]]
 name = "chain-config.json"
 hash = "dd"
+root = "3333333333333333333333333333333333333333333333333333333333333333"
 piece_length = 16384
 encoding = "none"
 
 [[caplin]]
 name = "v1.0-000000-000100-beaconblocks.seg"
 hash = "ee"
+root = "4444444444444444444444444444444444444444444444444444444444444444"
 piece_length = 32768
 
 [[domains.accounts.files]]
@@ -65,6 +67,7 @@ range = [0, 64]
 kind = "kv"
 hash = "ff"
 trust = "verified"
+root = "5555555555555555555555555555555555555555555555555555555555555555"
 piece_length = 65536
 encoding = "profile-v1"
 `
@@ -99,9 +102,9 @@ func TestMarshalV2RoundTripsFileIdentity(t *testing.T) {
 			Name: "a.seg",
 			Hash: "aa",
 			FileIdentity: FileIdentity{
-				Size: 10, Root: "r1", PieceLength: 16384, HashV2: "bb",
+				Size: 10, Root: testRoot, PieceLength: 16384, HashV2: "bb",
 				Encoding: "none", Salt: "cafe",
-				DA: &DABlock{ParityRoot: "p1", ParitySize: 5, K: 4, M: 2, Field: "gf2^8"},
+				DA: &DABlock{ParityRoot: testParityRoot, ParitySize: 5, K: 4, M: 2, Field: "gf2^8"},
 			},
 		}},
 	}

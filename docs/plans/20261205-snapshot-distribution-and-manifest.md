@@ -157,6 +157,19 @@ The quorum key becomes `(name, root)`. A set is accepted only when every member 
 as the set lifecycle spec already requires. The serialization rules of the UCAN flow spec
 (sorted keys, total order of slices, one encoder) apply unchanged.
 
+**Which fields may stand alone.** Every field above is optional in the wire format, because a v1
+file has no root yet — so the format allows combinations the table does not describe. The rule
+that resolves them: a field voted under the `(name, root)` key needs the root to be voted at all.
+`size`, `piece_length`, `encoding`, `salt` and `da` describe the bytes, so without a root nothing
+names what they describe and the entry is refused. `hash` and `hash_v2` are exempt by nature, not
+by exception — a locator says where to fetch, not which bytes. So is the chain anchor: it is
+checked against the chain without reading the file (§7).
+
+Well-formedness, where the fields are present: `root` and `parity_root` are 64 hex characters
+(§4); `piece_length` is a power of two of at least 16 KiB, the block the root is built from; a
+`da` block carries all of `parity_root`, `parity_size`, `k`, `m` and the field, because the codec
+and the sampler take them from the entry and assume nothing from the file's class (§8).
+
 ### 6.1 Production parameters
 
 `(name, size, root)` lets a consumer verify a file it **downloaded**. It does
