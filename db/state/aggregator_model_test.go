@@ -461,6 +461,7 @@ func (r *aggModelRun) reads(tx kv.TemporalTx) string {
 // check compares what the batch and a new reader see with the model: the reader sees only committed data.
 func (r *aggModelRun) check() {
 	r.t.Helper()
+	r.noErr(state.CheckVisibleFilesForTest(r.agg))
 	if r.tx == nil {
 		r.checkReader(&r.model)
 		return
