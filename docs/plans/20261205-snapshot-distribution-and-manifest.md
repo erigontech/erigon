@@ -312,6 +312,44 @@ So the requirement is:
   today a node silently advertises bytes it produced in an era the manifest did
   not name.
 
+### 6.4 A consumer does not build what the canonical set provides
+
+An accessor is derived, so building one looks free. It is not: the bytes depend
+on the salt and on the builder's era, so a local build of a coordinate the
+canonical set already names produces a *different artefact under the same
+name*. The consumer then advertises bytes nobody else can verify, and the
+self-check reports a divergence it has no way to interpret.
+
+The rule, in two branches:
+
+1. **If the canonical set provides the accessor, the consumer does not build
+   it.** It fetches it, and waits if it is in flight. This is
+   `cdecb74a02`'s "a published range is fetched, never rebuilt", extended from
+   primaries to accessors.
+2. **If it builds one anyway, it may only use it if the bytes match the
+   downloadable hash.** A local build is then an optimisation - avoiding a
+   fetch - and never a source of divergence, because a mismatch means the
+   build is discarded and the file fetched. This is the same shape as
+   verification being the promotion gate (§9.1): a locally built member of a
+   canonical coordinate is a part until it matches.
+
+Branch 2 is what makes branch 1 safe to relax. Without it, "build only when the
+download is late" silently publishes a second artefact under a canonical name,
+which is what a 10-minute wait bound would do if it ever gave up.
+
+**Measured, 2026-12-09.** On hoodi range 004110-004120 the primary is
+byte-identical between publisher and consumer, so it was fetched, while the two
+transactions accessors differ. Rebuilding from that primary under the datadir
+salt reproduces the consumer's copy exactly, so the consumer built them. The
+guarded path is not the one that did it: `indexJobsToBuild` waits indefinitely
+on an index the downloader owns and logs every local build, and no such line
+exists. The unguarded callers of the index builder are
+`db/snapshotsync/merger.go`, `db/snaptype/type.go`'s own helper, and
+`node/components/storage/provider_unwind_snapshot_rebuild.go`. Which of them
+produced these two files is **not yet established** - a straddle rebuild
+creates a new range that cannot be canonical, so it is not the obvious
+candidate.
+
 ## 7. Chain anchors — is it the right data?
 
 A root proves the bytes are the ones named. It does not prove they are the right chain data.
