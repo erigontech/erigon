@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
 
+const evicted = "eez.proof_signer.session_evicted"
+
 // session is a prover session: an anchor and the blocks validated on it.
 // It answers one stream at a time and is retained between them for Resume
 // (control-RPC SPEC §4). Service.mu guards it, but for id and owner.
@@ -216,7 +218,7 @@ func (s *Service) reclaim(n uint64) error {
 		}
 		if b := sum(o.blocks).bytes; b > 0 {
 			total -= b
-			s.retire(o, "eez.proof_signer.session_evicted")
+			s.retire(o, evicted)
 		}
 	}
 	return nil
@@ -258,7 +260,7 @@ func (s *Service) retain(sess *session) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if sess.evict == evict {
-			s.retire(sess, "eez.proof_signer.session_evicted")
+			s.retire(sess, evicted)
 		}
 	})
 	sess.evict = evict
@@ -274,9 +276,6 @@ func (s *Service) retire(sess *session, event string) {
 	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
 }
 
-// The methods below hold s.mu until they return, however they end: run
-// recovers a stream's panic, which must leave the lock to the other streams.
-
 // fence refuses the operations of a binding another stream fenced, which a
 // composer may have pipelined before it resumed the session elsewhere.
 // Called with s.mu held.
@@ -286,6 +285,9 @@ func (a *attachment) fence() error {
 	}
 	return nil
 }
+
+// The methods below hold s.mu until they return, however they end: run
+// recovers a stream's panic, which must leave the lock to the other streams.
 
 // current is fence, locked.
 func (a *attachment) current() error {
@@ -303,13 +305,14 @@ func (a *attachment) detach(panicked bool) {
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch {
-	case a.sess.live != a:
-	case panicked:
-		s.retire(a.sess, "eez.proof_signer.session_evicted")
-	default:
-		s.retain(a.sess)
+	if a.fence() != nil {
+		return
 	}
+	if panicked {
+		s.retire(a.sess, evicted)
+		return
+	}
+	s.retain(a.sess)
 }
 
 // hold registers sess and binds the stream to it, evicting the session
@@ -324,15 +327,15 @@ func (a *attachment) hold(sess *session) bool {
 		if len(r) == 0 {
 			return false
 		}
-		s.retire(r[0], "eez.proof_signer.session_evicted")
+		s.retire(r[0], evicted)
 	}
 	s.sessions[sess.id] = sess
 	sess.attach(a)
 	return true
 }
 
-// take binds the stream to its client's session id, and returns its tip; ok
-// is false without one.
+// take binds the stream to session id if its client owns it, and returns the
+// session's tip; ok is false otherwise.
 func (a *attachment) take(id common.Hash) (tip uint64, hash common.Hash, ok bool) {
 	s := a.svc
 	s.mu.Lock()
@@ -346,9 +349,9 @@ func (a *attachment) take(id common.Hash) (tip uint64, hash common.Hash, ok bool
 	return tip, hash, true
 }
 
-// parent is the hash and state root of block n's parent, the session's tip,
-// if h fits; prev is the validated block n, if any.
-func (a *attachment) parent(n uint64, h held) (prev *held, hash, root common.Hash, err error) {
+// parent is the validated block n, if any, else the hash and state root of
+// its parent, the session's tip, if h fits.
+func (a *attachment) parent(n uint64, h held) (*held, common.Hash, common.Hash, error) {
 	s, sess := a.svc, a.sess
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,9 +391,8 @@ func (a *attachment) add(h held) error {
 // truncate rewinds the session to ancestor, the anchor or a validated
 // block, unless another stream fenced the binding, and returns its number.
 func (a *attachment) truncate(ancestor common.Hash) (uint64, error) {
-	s := a.svc
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	a.svc.mu.Lock()
+	defer a.svc.mu.Unlock()
 	if err := a.fence(); err != nil {
 		return 0, err
 	}
@@ -402,15 +404,16 @@ func (a *attachment) truncate(ancestor common.Hash) (uint64, error) {
 	return n, nil
 }
 
-// retire retires the session, unless another stream fenced the binding.
-func (a *attachment) retire(event string) error {
+// retire retires the session at its client's Cancel, unless another stream
+// fenced the binding.
+func (a *attachment) retire() error {
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := a.fence(); err != nil {
 		return err
 	}
-	s.retire(a.sess, event)
+	s.retire(a.sess, "eez.proof_signer.session_cancelled")
 	return nil
 }
 
@@ -425,16 +428,14 @@ func (a *attachment) window(from, to uint64) ([]*checked, common.Hash, error) {
 // sign signs hash, the public-inputs hash of the session's blocks from..to,
 // and makes them its proof, unless another stream fenced the binding: its
 // finalization is superseded. The signature is nil in shadow mode.
-func (a *attachment) sign(from, to uint64, hash common.Hash) ([]byte, error) {
+func (a *attachment) sign(from, to uint64, hash common.Hash) (sig []byte, err error) {
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := a.fence(); err != nil {
 		return nil, err
 	}
-	var sig []byte
 	if s.signer != nil {
-		var err error
 		if sig, err = s.signer.sign(hash); err != nil {
 			return nil, refuse(codes.Internal, "signing: %w", err)
 		}
@@ -443,12 +444,11 @@ func (a *attachment) sign(from, to uint64, hash common.Hash) ([]byte, error) {
 	return sig, nil
 }
 
-// refer refers out, a rejection, to the stream's binding and the session's
+// refer stamps out, a rejection, with the stream's binding and the session's
 // validated cursor, unless another stream fenced the binding.
 func (a *attachment) refer(out *provepb.ServerFrame) {
-	s := a.svc
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	a.svc.mu.Lock()
+	defer a.svc.mu.Unlock()
 	if a.fence() != nil {
 		return
 	}

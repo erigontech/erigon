@@ -486,7 +486,7 @@ func (a *attachment) rewind(f *provepb.ClientFrame, r *provepb.Rewind) *provepb.
 
 // cancel retires the session and ends the stream (control-RPC SPEC §4).
 func (a *attachment) cancel(f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
-	if err := a.retire("eez.proof_signer.session_cancelled"); err != nil {
+	if err := a.retire(); err != nil {
 		return a.reject(f, true, err), false
 	}
 	return a.reply(f, &provepb.ServerFrame_Cancelled{Cancelled: &provepb.Cancelled{}}), true
