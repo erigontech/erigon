@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
@@ -2907,8 +2908,20 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	delete(be.wakeAt, tx)
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
-	for _, pt := range waiters {
+	be.pushWoken(waiters...)
+}
+
+// pushWoken queues the woken tasks. When one of them runs the lowest uncommitted tx, the exec loop yields:
+// the wake put that worker into this P's runnext slot, where it would wait until the loop blocks.
+func (be *blockExecutor) pushWoken(pts ...*poolTask) {
+	next := be.frontier() + 1
+	crit := false
+	for _, pt := range pts {
 		be.pool.push(pt)
+		crit = crit || pt.tv.Index == next
+	}
+	if crit {
+		runtime.Gosched()
 	}
 }
 
@@ -2930,7 +2943,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		pt.mu.Unlock()
 		be.pool.pe.reruns[rerunInvalid].Add(1)
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
-			be.pool.push(pt)
+			be.pushWoken(pt)
 		}
 		return
 	}
@@ -2957,9 +2970,7 @@ func (be *blockExecutor) signalValidated(tx int) {
 	waiters := be.wakeValidated[tx]
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
-	for _, pt := range waiters {
-		be.pool.push(pt)
-	}
+	be.pushWoken(waiters...)
 }
 
 func (be *blockExecutor) frontier() int {
