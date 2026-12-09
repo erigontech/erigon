@@ -17,6 +17,8 @@
 package cltypes
 
 import (
+	"fmt"
+
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
@@ -36,10 +38,28 @@ var (
 	_ ssz2.SizedObjectSSZ = (*BuilderPQRegistration)(nil)
 )
 
-type ValidatorPQRegistrationRequests = solid.ListSSZ[*ValidatorPQRegistrationRequest]
-type ValidatorPQRegistrations = solid.ListSSZ[*ValidatorPQRegistration]
-type BuilderPQRegistrationRequests = solid.ListSSZ[*BuilderPQRegistrationRequest]
-type BuilderPQRegistrations = solid.ListSSZ[*BuilderPQRegistration]
+type (
+	ValidatorPQRegistrationRequests = solid.ListSSZ[*ValidatorPQRegistrationRequest]
+	ValidatorPQRegistrations        = solid.ListSSZ[*ValidatorPQRegistration]
+	BuilderPQRegistrationRequests   = solid.ListSSZ[*BuilderPQRegistrationRequest]
+	BuilderPQRegistrations          = solid.ListSSZ[*BuilderPQRegistration]
+)
+
+func NewValidatorPQRegistrationRequests(decodeLimit int) *ValidatorPQRegistrationRequests {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistrationRequest](decodeLimit, 132)
+}
+
+func NewValidatorPQRegistrations(decodeLimit int) *ValidatorPQRegistrations {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](decodeLimit, 72)
+}
+
+func NewBuilderPQRegistrationRequests(decodeLimit int) *BuilderPQRegistrationRequests {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistrationRequest](decodeLimit, 100)
+}
+
+func NewBuilderPQRegistrations(decodeLimit int) *BuilderPQRegistrations {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](decodeLimit, 80)
+}
 
 type ValidatorPQRegistrationRequest struct {
 	SourceAddress   common.Address `json:"source_address"`
@@ -55,9 +75,14 @@ func (*ValidatorPQRegistrationRequest) Static() bool           { return true }
 func (r *ValidatorPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
 }
+
 func (r *ValidatorPQRegistrationRequest) DecodeSSZ(buf []byte, version int) error {
+	if len(buf) != r.EncodingSizeSSZ() {
+		return fmt.Errorf("invalid ValidatorPQRegistrationRequest size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
+	}
 	return ssz2.UnmarshalSSZ(buf, version, r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
 }
+
 func (r *ValidatorPQRegistrationRequest) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
 }
@@ -73,9 +98,14 @@ func (*ValidatorPQRegistration) Static() bool               { return true }
 func (r *ValidatorPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.ValidatorIndex, r.PQData[:])
 }
+
 func (r *ValidatorPQRegistration) DecodeSSZ(buf []byte, version int) error {
+	if len(buf) != r.EncodingSizeSSZ() {
+		return fmt.Errorf("invalid ValidatorPQRegistration size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
+	}
 	return ssz2.UnmarshalSSZ(buf, version, &r.ValidatorIndex, r.PQData[:])
 }
+
 func (r *ValidatorPQRegistration) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(r.ValidatorIndex, r.PQData[:])
 }
@@ -94,9 +124,14 @@ func (*BuilderPQRegistrationRequest) Static() bool           { return true }
 func (r *BuilderPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
 }
+
 func (r *BuilderPQRegistrationRequest) DecodeSSZ(buf []byte, version int) error {
+	if len(buf) != r.EncodingSizeSSZ() {
+		return fmt.Errorf("invalid BuilderPQRegistrationRequest size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
+	}
 	return ssz2.UnmarshalSSZ(buf, version, r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
 }
+
 func (r *BuilderPQRegistrationRequest) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
 }
@@ -112,9 +147,14 @@ func (*BuilderPQRegistration) Static() bool               { return true }
 func (r *BuilderPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, r.BuilderPubkey[:], r.PQData[:])
 }
+
 func (r *BuilderPQRegistration) DecodeSSZ(buf []byte, version int) error {
+	if len(buf) != r.EncodingSizeSSZ() {
+		return fmt.Errorf("invalid BuilderPQRegistration size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
+	}
 	return ssz2.UnmarshalSSZ(buf, version, r.BuilderPubkey[:], r.PQData[:])
 }
+
 func (r *BuilderPQRegistration) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(r.BuilderPubkey[:], r.PQData[:])
 }
