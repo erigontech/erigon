@@ -232,7 +232,8 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 		var mu sync.Mutex
 		var penalized, early []PeerId
 		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				require.NoError(t, ctx.Err())
 				mu.Lock()
 				defer mu.Unlock()
 				peerId := *PeerIdFromH512(req.PeerId)
@@ -285,6 +286,42 @@ func TestBackwardBlockDownloader_BoundsBALPenaltyWait(t *testing.T) {
 		require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), newTestHeaderChain(1, &balHash), peersContext{}, config, ticker, feed))
 		require.LessOrEqual(t, time.Since(start), config.BALsRequestTimeout, "a stalled penalty call holds the round's bodies")
 	})
+}
+
+type badOnceBALFetcher struct {
+	bad       PeerId
+	fetched   chan struct{}
+	penalized []PeerId
+}
+
+func (f *badOnceBALFetcher) Fetch(context.Context, []BALRequest, *PeerId, []PeerId, time.Duration, time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	select {
+	case <-f.fetched:
+		return nil, nil
+	default:
+		close(f.fetched)
+		return nil, []PeerId{f.bad}
+	}
+}
+
+func (f *badOnceBALFetcher) Penalize(_ context.Context, peerIds []PeerId) {
+	f.penalized = append(f.penalized, peerIds...)
+}
+
+func TestBackwardBlockDownloader_PenalizesBadBALPeersOfFailedBodyBatch(t *testing.T) {
+	peer2 := *PeerIdFromUint64(2)
+	balFetcher := &badOnceBALFetcher{bad: peer2, fetched: make(chan struct{})}
+	bodies := &retryingBbdFetcher{balStarted: balFetcher.fetched}
+	bbd := newTestBbd(t, bodies)
+	bbd.peerTracker.PeerConnected(&peer2)
+	bbd.balFetcher = balFetcher
+	balHash := common.HexToHash("0xbb")
+	feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), newTestHeaderChain(1, &balHash), peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
+	require.Len(t, bodies.peers, 2)
+	require.Equal(t, []PeerId{peer2}, balFetcher.penalized)
 }
 
 func TestBackwardBlockDownloader_CancelsBALFetchOnBodyFailure(t *testing.T) {
