@@ -302,11 +302,6 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
 
-	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
 	if msg.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
 		log.Warn("invalid column sidecar length", "blockRoot", blockRoot, "columnIndex", msg.Index, "columnLen", msg.Column.Len())
@@ -387,6 +382,13 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		if blockHeader.ProposerIndex != expectedProposer {
 			return fmt.Errorf("data column sidecar proposer index %d does not match expected proposer %d", blockHeader.ProposerIndex, expectedProposer)
 		}
+	}
+
+	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
+	// comes later, so that a failed lookup does not mark the sidecar as seen.
+	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
 	}
 
 	// Claim the tuple atomically: columns built from EL blobs may have claimed it during validation.

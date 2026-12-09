@@ -71,6 +71,19 @@ func TestStateChangesSubscriptionStartsIncomplete(t *testing.T) {
 	}
 }
 
+func TestStateChangesHasSubscribers(t *testing.T) {
+	server := NewKvServer(t.Context(), nil, nil, nil, log.New())
+	require.False(t, server.HasStateChangeSubscribers())
+	ctx, cancel := context.WithCancel(t.Context())
+	stream, err := direct.NewStateDiffClientDirect(server).StateChanges(ctx, &remoteproto.StateChangeRequest{})
+	require.NoError(t, err)
+	require.True(t, server.HasStateChangeSubscribers())
+	cancel()
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Eventually(t, func() bool { return !server.HasStateChangeSubscribers() }, 5*time.Second, time.Millisecond)
+}
+
 func TestStateChangesReconnectReceivesCurrentHead(t *testing.T) {
 	server := NewKvServer(t.Context(), nil, nil, nil, log.New())
 	first, remove, retry := server.stateChangeStreams.Sub(nil, 0)

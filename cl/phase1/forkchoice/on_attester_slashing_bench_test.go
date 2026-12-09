@@ -63,7 +63,7 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 	for b.Loop() {
 		store.equivocatingIndicies = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
-		require.NoError(b, store.OnAttesterSlashing(slashing, false))
+		require.NoError(b, store.OnAttesterSlashing(slashing, false, false))
 	}
 }
 
@@ -79,7 +79,7 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	var inputs *slashingSigningInputs
 	require.NoError(b, store.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
 		var err error
-		inputs, err = store.prepareSlashingInputsLocked(s, slashing, intersection)
+		inputs, err = store.prepareSlashingInputsLocked(s, slashing, intersection, false)
 		if err != nil {
 			return err
 		}
@@ -95,7 +95,7 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 		store.equivocatingIndicies = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
 		b.StartTimer()
-		if err := store.finishAttesterSlashing(slashing, intersection, inputs); err != nil {
+		if err := store.finishAttesterSlashing(slashing, intersection, inputs, false); err != nil {
 			b.Fatal(err)
 		}
 		if !store.operationsPool.AttesterSlashingsPool.Has(key) {

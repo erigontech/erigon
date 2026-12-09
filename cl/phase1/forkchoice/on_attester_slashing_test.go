@@ -100,7 +100,7 @@ func TestColdJustifiedStateReplayedOnce(t *testing.T) {
 				replays++
 				return s
 			}}
-			err := store.OnAttesterSlashing(slashing, false)
+			err := store.OnAttesterSlashing(slashing, false, false)
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
@@ -125,7 +125,7 @@ func TestAttesterSlashingRejectsInvalidSignatureOnSyncedHead(t *testing.T) {
 			tc.corrupt(slashing)
 			require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
 
-			require.EqualError(t, store.OnAttesterSlashing(slashing, false), "invalid aggregate signature")
+			require.EqualError(t, store.OnAttesterSlashing(slashing, false, false), "invalid aggregate signature")
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 			require.False(t, store.isUnequivocating(1))
 		})
@@ -160,7 +160,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false)
+			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
 			require.NoError(t, err)
 			require.False(t, done)
 			require.NotNil(t, inputs)
@@ -168,7 +168,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 
 			tc.change(t, s)
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
-			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs), tc.want)
+			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false), tc.want)
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
 	}
@@ -180,7 +180,7 @@ func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 	intersection, err := attesterSlashingIntersection(slashing)
 	require.NoError(t, err)
-	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false)
+	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
 	require.NoError(t, err)
 	require.False(t, done)
 	require.NoError(t, inputs.verify(slashing))
@@ -189,7 +189,7 @@ func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
 	// only a repeated BLS pass would see the corrupted signature.
 	slashing.Attestation_1.Signature = slashing.Attestation_2.Signature
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
-	require.NoError(t, store.finishAttesterSlashing(slashing, intersection, inputs))
+	require.NoError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false))
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 }
 
@@ -203,7 +203,7 @@ func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
 	func() {
 		store.mu.RLock()
 		defer store.mu.RUnlock()
-		go func() { result <- store.OnAttesterSlashing(slashing, false) }()
+		go func() { result <- store.OnAttesterSlashing(slashing, false, false) }()
 		assert.Eventually(t, func() bool {
 			if store.attesterSlashingMu.TryLock() {
 				store.attesterSlashingMu.Unlock()
@@ -229,7 +229,7 @@ func TestAttesterSlashingConcurrentSubmissionsStoreOnce(t *testing.T) {
 	for range submissions {
 		go func() {
 			<-start
-			results <- store.OnAttesterSlashing(slashing, false)
+			results <- store.OnAttesterSlashing(slashing, false, false)
 		}()
 	}
 	close(start)
@@ -258,7 +258,7 @@ func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
 	for range submissions {
 		go func() {
 			<-start
-			results <- store.OnAttesterSlashing(slashing, true)
+			results <- store.OnAttesterSlashing(slashing, true, false)
 		}()
 	}
 	close(start)

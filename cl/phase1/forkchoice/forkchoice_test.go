@@ -1405,7 +1405,7 @@ func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 		},
 	}
 
-	err := store.OnAttesterSlashing(slashing, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrAttesterSlashingEmptyIntersection)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -1424,7 +1424,7 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 		},
 	}
 
-	err := store.OnAttesterSlashing(slashing, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
@@ -1447,7 +1447,7 @@ func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 	}
 	store.mu.RLock()
 	done := make(chan error, 1)
-	go func() { done <- store.OnAttesterSlashing(slashing, false) }()
+	go func() { done <- store.OnAttesterSlashing(slashing, false, false) }()
 	select {
 	case err := <-done:
 		store.mu.RUnlock()
@@ -1470,7 +1470,7 @@ func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 		},
 	}
 
-	err := store.OnAttesterSlashing(slashing, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
@@ -1488,7 +1488,7 @@ func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 		},
 	}
 
-	err := store.OnAttesterSlashing(slashing, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -1508,7 +1508,7 @@ func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 
 	var err error
 	require.NotPanics(t, func() {
-		err = store.OnAttesterSlashing(slashing, false)
+		err = store.OnAttesterSlashing(slashing, false, false)
 	})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -1517,7 +1517,7 @@ func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
 	store, _, slashing := attesterSlashingFixture(t, true)
 
-	err := store.OnAttesterSlashing(slashing, true)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
 	require.EqualError(t, err, "no slashable validators in intersection")
 	require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
@@ -1528,10 +1528,43 @@ func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
 func TestAttesterSlashingAcceptsWhenAnyValidatorIsSlashable(t *testing.T) {
 	store, _, slashing := attesterSlashingFixture(t, false)
 
-	err := store.OnAttesterSlashing(slashing, true)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
 	require.NoError(t, err)
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+}
+
+func TestAttesterSlashingIgnoresPooledSlashingBeforeValidation(t *testing.T) {
+	store, _, valid := attesterSlashingFixture(t, false)
+	invalid := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
+		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
+	}
+	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(invalid), valid)
+
+	require.ErrorIs(t, store.OnAttesterSlashing(invalid, false, false), ErrIgnore)
+}
+
+func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
+	store, _, valid := attesterSlashingFixture(t, false)
+	invalid := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
+		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
+	}
+	store.setUnequivocating(0)
+	store.setUnequivocating(1)
+
+	require.EqualError(t, store.OnAttesterSlashing(invalid, false, true), "invalid attester slashing data")
+	require.ErrorIs(t, store.OnAttesterSlashing(valid, true, true), ErrIgnore)
+	require.Empty(t, store.operationsPool.AttesterSlashingsPool.Raw())
+}
+
+func TestAttesterSlashingRejectsKnownSlashingWithoutSlashableValidators(t *testing.T) {
+	store, _, slashing := attesterSlashingFixture(t, true)
+	store.setUnequivocating(0)
+	store.setUnequivocating(1)
+
+	require.EqualError(t, store.OnAttesterSlashing(slashing, true, true), "no slashable validators in intersection")
 }
 
 func attesterSlashingFixture(t testing.TB, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
@@ -1577,7 +1610,7 @@ func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		require.Error(t, store.OnAttesterSlashing(&cltypes.AttesterSlashing{}, false))
+		require.Error(t, store.OnAttesterSlashing(&cltypes.AttesterSlashing{}, false, false))
 	})
 }
 
@@ -1639,7 +1672,7 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 
 			for _, slashingCase := range slashings {
 				t.Run(slashingCase.name, func(t *testing.T) {
-					err := store.OnAttesterSlashing(slashingCase.slashing, true)
+					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
 					require.ErrorIs(t, err, synced_data.ErrNotSynced)
 				})
 			}
@@ -1714,7 +1747,7 @@ func TestOnAttesterSlashingRejectsInvalidSlashingWhileSyncing(t *testing.T) {
 					}
 					store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
 
-					err := store.OnAttesterSlashing(slashingCase.slashing, true)
+					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
 					require.ErrorContains(t, err, slashingCase.errorContains)
 					require.NotErrorIs(t, err, ErrIgnore)
 					require.NotErrorIs(t, err, synced_data.ErrNotSynced)
@@ -2266,6 +2299,10 @@ func (g *getFinalizedExecutionHashForkGraph) CommitChainSegment(*fork_graph.Chai
 func (g *getFinalizedExecutionHashForkGraph) SetNextEpochState(common.Hash, *state.CachingBeaconState) {
 }
 
+func (g *getFinalizedExecutionHashForkGraph) ViewNextEpochState(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error) {
+	return false, nil
+}
+
 func (g *getFinalizedExecutionHashForkGraph) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool) {
 	g.getStateMu.Lock()
 	g.getHeaderCalls++
@@ -2520,7 +2557,7 @@ func newViabilityTree(t testing.TB) *viabilityTree {
 	graph.blocks[justified.Root].Block.Slot = 32
 	graph.headers[justified.Root].Slot = 32
 	store.justifiedCheckpoint.Store(justified)
-	store.timeMs.Store(128 * store.beaconCfg.SecondsPerSlot * 1000)
+	store.setTimeWithSlotStartsRun(128 * store.beaconCfg.SecondsPerSlot * 1000)
 	store.checkpointStates.Store(justified, &checkpointState{
 		beaconConfig: store.beaconCfg, validatorSetSize: 1,
 		balances: []uint64{32}, actives: []byte{1}, slasheds: []byte{0},

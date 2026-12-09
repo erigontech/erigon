@@ -30,7 +30,12 @@ type CallTracer struct {
 	hooks *tracing.Hooks
 	froms map[accounts.Address]struct{}
 	tos   map[accounts.Address]struct{}
+	// The last two recorded pairs: a repeated call, also one that alternates with another call
+	// (caller -> proxy, proxy -> implementation), skips the two map writes.
+	recent [2]callPair
 }
+
+type callPair struct{ from, to accounts.Address }
 
 func NewCallTracer(hooks *tracing.Hooks) *CallTracer {
 	return &CallTracer{
@@ -63,9 +68,14 @@ func (ct *CallTracer) Froms() map[accounts.Address]struct{} { return ct.froms }
 func (ct *CallTracer) Tos() map[accounts.Address]struct{}   { return ct.tos }
 
 func (ct *CallTracer) OnEnterV2(from accounts.Address, to accounts.Address) {
+	pair := callPair{from, to}
 	if ct.froms == nil {
 		ct.froms = map[accounts.Address]struct{}{}
 		ct.tos = map[accounts.Address]struct{}{}
+		ct.recent[0] = pair // the shift below copies it to recent[1]: no zero pair or pair from before Reset stays
+	} else if pair == ct.recent[0] || pair == ct.recent[1] {
+		return
 	}
 	ct.froms[from], ct.tos[to] = struct{}{}, struct{}{}
+	ct.recent = [2]callPair{pair, ct.recent[0]}
 }

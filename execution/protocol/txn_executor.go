@@ -206,6 +206,22 @@ type upfrontTxnFees struct {
 	blobGasVal uint256.Int
 }
 
+// UpfrontFees returns the fees debited from the sender before execution: the gas limit times the gas price
+// and the blob gas times the blob base fee.
+func UpfrontFees(msg Message, blobBaseFee uint256.Int) (gasFee, blobFee uint256.Int, err error) {
+	gasFee, overflow := u256.MulOverflow(u256.U64(msg.Gas()), *msg.GasPrice())
+	if overflow {
+		return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, msg.From())
+	}
+	if blobGas := msg.BlobGas(); blobGas > 0 {
+		blobFee, overflow = u256.MulOverflow(blobBaseFee, u256.U64(blobGas))
+		if overflow {
+			return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, blobFee.String())
+		}
+	}
+	return gasFee, blobFee, nil
+}
+
 // buyGas reserves blob gas and, unless gas bailout is enabled, debits the
 // precomputed gas and blob fees. It assumes preCheck has validated the
 // transaction.
@@ -329,12 +345,13 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 	// EIP-4844.
 	var maxFeePerBlobGas uint256.Int
 	hasBlobGas := rules.IsCancun && blobGas > 0
+	var skipBlobCheck bool
 	if hasBlobGas {
 		blobGasPrice := st.evm.Context.BlobBaseFee
 		if feeCap := st.msg.MaxFeePerBlobGas(); feeCap != nil {
 			maxFeePerBlobGas.Set(feeCap)
 		}
-		skipBlobCheck := st.evm.Config().NoBaseFee && maxFeePerBlobGas.IsZero()
+		skipBlobCheck = st.evm.Config().NoBaseFee && maxFeePerBlobGas.IsZero()
 		if !skipBlobCheck && blobGasPrice.Cmp(&maxFeePerBlobGas) > 0 {
 			return upfrontTxnFees{}, fmt.Errorf("%w: address %v, maxFeePerBlobGas: %s < blobGasPrice: %s",
 				ErrMaxFeePerBlobGas, from, maxFeePerBlobGas.String(), blobGasPrice.String())
@@ -361,17 +378,17 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 	var (
 		fees     upfrontTxnFees
 		overflow bool
+		err      error
 	)
-	fees.gasVal, overflow = u256.MulOverflow(u256.U64(gas), *st.gasPrice)
-	if overflow {
-		return upfrontTxnFees{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, from)
+	// With NoBaseFee and a zero blob fee cap the blob fee check is skipped, so no blob fee is charged,
+	// as no gas fee is charged for zero fee fields.
+	blobBaseFee := st.evm.Context.BlobBaseFee
+	if skipBlobCheck {
+		blobBaseFee.Clear()
 	}
-
-	if hasBlobGas {
-		fees.blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(blobGas))
-		if overflow {
-			return upfrontTxnFees{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, fees.blobGasVal.String())
-		}
+	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, blobBaseFee)
+	if err != nil {
+		return upfrontTxnFees{}, err
 	}
 
 	if !gasBailout && !st.chargeSenderAtValidation {
