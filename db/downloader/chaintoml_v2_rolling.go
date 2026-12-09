@@ -261,11 +261,10 @@ type RollingV2Publisher struct {
 
 	// residency is what the last publish left for the residency loop, which
 	// renews on the lease period rather than per generation.
-	residency        *residencyInput
-	residencyRev     string
-	residencyHash    [20]byte
-	residencySeq     uint64
-	residencyStarted bool
+	residency     *residencyInput
+	residencyRev  string
+	residencyHash [20]byte
+	residencySeq  uint64
 
 	mu               sync.Mutex
 	history          []generationEntry // chronological, oldest first
@@ -1332,6 +1331,18 @@ func populateInventoryContentRoots(inv *snapshotinv.Inventory, snapDir string, i
 // their roots can be published. Until it is called no entry carries one.
 func (r *RollingV2Publisher) StartContentRoots(ctx context.Context) {
 	r.contentRoots.Start(ctx)
+}
+
+// SetContentRootIndex adopts an index that outlives this publisher. A round's
+// publisher is built and discarded, so hashing only ever completes in an index
+// owned by something longer-lived.
+func (r *RollingV2Publisher) SetContentRootIndex(idx *ContentRootIndex) {
+	if idx == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.contentRoots = idx
 }
 
 // publishSidecar writes a content-addressed sidecar, builds its torrent

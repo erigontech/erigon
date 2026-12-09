@@ -244,6 +244,17 @@ type Downloader struct {
 	// to one run — PublishLocalChainTomlV2 builds a fresh publisher per call.
 	resumeSeedingOnce sync.Once
 
+	// contentRoots hashes the files this node advertises. It lives here rather
+	// than on the publisher for the same reason as resumeSeedingOnce: a
+	// per-round publisher would discard the work before it finished.
+	contentRootsOnce sync.Once
+	contentRoots     *ContentRootIndex
+
+	// residency and residencyLoopRunning are guarded by lock. Same reason as
+	// contentRoots: the claim and its sequence have to outlive the round.
+	residency            residencyCarry
+	residencyLoopRunning bool
+
 	// onPeerWithChainTomlDiscovered is called whenever the legacy
 	// chain.toml discovery loop finds a peer advertising a manifest
 	// ENR entry. Production wiring (backend.go) plugs in a function
@@ -1091,6 +1102,7 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	if err != nil {
 		return fmt.Errorf("publishing chain.toml.v2: %w", err)
 	}
+	pub.SetContentRootIndex(d.ContentRootIndex())
 	// Wire the producer-side self-check + Content UCAN minter +
 	// Authority UCAN source (if configured externally). The self-check
 	// fail-loud halts the publish (caller logs Warn; node continues
@@ -1157,10 +1169,13 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 			d.log(log.LvlWarn, "resume-seeding retained chain.v2 generations failed", "err", rerr)
 		}
 	})
+	d.giveResidencyCarry(pub)
 	hash, err := pub.Publish(context.Background(), inv, authoritativeBlocks, updater)
 	if err != nil {
 		return fmt.Errorf("publishing chain.toml.v2: %w", err)
 	}
+	d.takeResidencyCarry(pub)
+	d.startResidencyLoop()
 	d.lock.Lock()
 	d.lastV2InfoHash = hash
 	d.lock.Unlock()
@@ -3199,4 +3214,19 @@ func (d *Downloader) afterAdd(t *torrent.Torrent) {
 
 func (d *Downloader) log(level log.Lvl, msg string, ctx ...any) {
 	d.logger.Log(level, d.cfg.LogPrefix+msg, ctx...)
+}
+
+// ContentRootIndex returns this node's content-root index, hashing started.
+// One per Downloader: each publish round gets the roots earlier rounds
+// finished rather than an index that starts empty.
+func (d *Downloader) ContentRootIndex() *ContentRootIndex {
+	d.contentRootsOnce.Do(func() {
+		d.contentRoots = NewContentRootIndex()
+		ctx := d.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		d.contentRoots.Start(ctx)
+	})
+	return d.contentRoots
 }

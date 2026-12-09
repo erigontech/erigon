@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -58,38 +57,6 @@ type residencyInput struct {
 	enrFP    string
 	entry    enr.Manifest
 	updater  func(enr.Manifest)
-}
-
-// StartResidency publishes this node's residency document and renews it on
-// the lease period. It runs apart from manifest publication because the two
-// change on different cadences: a lease has to be renewed whether or not a
-// generation was cut, and a generation is cut whether or not holdings moved.
-func (r *RollingV2Publisher) StartResidency(ctx context.Context) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	if r.residencyStarted {
-		r.mu.Unlock()
-		return
-	}
-	r.residencyStarted = true
-	r.mu.Unlock()
-
-	go func() {
-		ticker := time.NewTicker(ResidencyRenewal / 4)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := r.PublishResidency(ctx, time.Now()); err != nil && r.downloader != nil {
-					r.downloader.log(log.LvlWarn, "[chaintoml] publishing residency failed", "err", err)
-				}
-			}
-		}
-	}()
 }
 
 // PublishResidency writes, seeds and advertises the residency document for
