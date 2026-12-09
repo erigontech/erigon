@@ -83,29 +83,44 @@ behaviour change on the consumer path and is left as a decision, not made here:
 fault.** The existing leniency test is kept as a record of current behaviour,
 not as an endorsement of it.
 
-## 3. Capabilities: the split already exists
+## 3. The split already exists, and is already enforced
 
-An earlier draft proposed splitting `snapshot.publish` into vote and serve
-rights. That was wrong about the starting point. `node/components/snapshotauth/capabilities.go`
-already distinguishes them, with better names:
+Two earlier drafts got this wrong, each less wrong than the last. The first
+proposed inventing `snapshot.vote` / `snapshot.serve`. The second noticed
+`snapshot:advertise` / `snapshot:serve` already existed and said the
+authorisation layer was two-axis but unenforced. Both were wrong: the split is
+enforced, through UCAN **commands** rather than those constants.
 
-| capability | what it authorises | axis |
-| --- | --- | --- |
-| `snapshot:advertise` | "advertise V2 manifests the verifier should treat as trusted source claims" | **belief** |
-| `snapshot:serve` | "serve snapshot file bytes to the verifier (i.e. be picked as a download source)" | **residency** |
-| `snapshot:delegate` | pass authority on; without it the audience is a leaf | neither |
+`node/components/manifest_exchange/consumer_gate.go` admits a peer on one of
+three authorities:
 
-So the authorisation layer has been two-axis all along. **The gap is that the
-document is not.** A node holding only `snapshot:serve` has nothing it may
-publish: the sole publishable document is the manifest, which is gated by
-`snapshot:advertise` and whose entries count toward quorum. Holding serve
-without advertise therefore authorises a node to be chosen as a download
-source while giving it no way to say what it holds - which is why §8.2's
-carrier cannot speak.
+| command | effect |
+| --- | --- |
+| `/snapshot/advertise` (`RequiredCommand`) | vote-capable: this peer's manifest counts toward quorum |
+| `/activate/snapshot` (`ServeCommand`) | **serve-only**: admitted as a download source, and in the gate's own words "its manifest is used for what it can serve and never counted as a vote" |
+| `/activate/track` (`TrackCommand`) | may be told what we hold; checked separately, because "a peer worth downloading from is not thereby worth telling what we hold" |
 
-Nothing to add here, then. What the residency document does is give
-`snapshot:serve` something to sign, and the gate must accept that document from
-a holder of serve alone.
+So at the **peer** level the two axes are implemented: a node can offer
+residency without belief, and a serve-only peer's entries never become votes.
+R-A1 and R-A4 hold there already.
+
+The `CapAdvertise` / `CapServe` constants, by contrast, have **no non-test
+callers** - they are vestigial, and reading them was what produced the second
+wrong draft.
+
+**What is actually missing is per-entry and per-piece.** Peer-level separation
+cannot express:
+
+- *this* name is canonical but I hold none of it - a node publishes one
+  manifest, and withholding (`00ad577d9d`) removes the entry from both readings
+  at once;
+- I hold *part* of this artefact, which is §8.2's carrier and R-A2;
+- here is what you may challenge me to produce, which is R-A3 and what §8.3
+  needs.
+
+So the residency document needs no new authorisation concept. A serve-only peer
+already exists and is already admitted; what it lacks is a document with
+per-piece granularity. That narrows this work considerably.
 
 ## 4. UCANs: one per document, plus the unchanged authority chain
 
