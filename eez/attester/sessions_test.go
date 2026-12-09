@@ -103,8 +103,8 @@ func TestSessionsAtCapacity(t *testing.T) {
 }
 
 // TestRetainedSessionsExpire: a session whose stream ended resumes, at the
-// tip it reached and a fresh epoch, for Limits.Retain, then is evicted. The
-// timer of a retention a Resume ended evicts nothing, even if it runs.
+// tip it reached and a fresh epoch, for Limits.Retain, then is evicted. A
+// retention timer that runs after a Resume stopped it evicts nothing.
 func TestRetainedSessionsExpire(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	synctest.Test(t, func(t *testing.T) {
@@ -396,7 +396,7 @@ func TestPanicLeavesTheServiceUp(t *testing.T) {
 }
 
 // TestLastBlockHasNoChild: a session through block 2^64-1 finalizes it and
-// refuses a block after it.
+// refuses a block after it, unexecuted.
 func TestLastBlockHasNoChild(t *testing.T) {
 	s := anchored(math.MaxUint64-1, 1)
 	window, pre, err := s.window(math.MaxUint64, math.MaxUint64, DefaultLimits)
@@ -417,10 +417,10 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	require.Equal(t, executed, samples(t, svc.metrics.replay), "block 0 does not follow 2^64-1")
 }
 
-// TestSessionsSize: a block past Limits.SessionsSize is refused while the
-// sessions bound to streams fill it; added, it evicts retained sessions
-// holding blocks, the one retained longest first, until they fit. A refused
-// or invalid block evicts none.
+// TestSessionsSize: a block past Limits.SessionsSize is refused, unexecuted,
+// while the sessions bound to streams fill it; added, it evicts retained
+// sessions holding blocks, the one retained longest first, until they fit. A
+// refused or invalid block evicts none.
 func TestSessionsSize(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	size := func(i int) uint64 { return uint64(proto.Size(w.frame(i))) }
