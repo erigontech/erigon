@@ -297,3 +297,50 @@ func TestCallTracerFastJSONWritesNullForExcludedPrecompileRoot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "null", string(got))
 }
+
+func TestFlatCallTracerBlockContext(t *testing.T) {
+	block := &tracers.Context{BlockHash: common.HexToHash("0xb1"), TxHash: common.HexToHash("0x71"), TxIndex: 7, BlockNumber: uint256.NewInt(99)}
+	tracer, err := tracers.New("flatCallTracer", block, json.RawMessage(`{}`))
+	require.NoError(t, err)
+	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
+		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 1000}, uint256.Int{}, nil)
+	tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 900}, uint256.Int{}, nil)
+	tracer.EmitExit(1, nil, mdgas.MdGasUsage{Execution: 30}, nil, false)
+	tracer.EmitExit(0, nil, mdgas.MdGasUsage{Execution: 100}, nil, false)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: 21_000}, mdgas.TxnGasUsage{}, nil)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	type blockFields struct {
+		BlockHash           common.Hash `json:"blockHash"`
+		BlockNumber         uint64      `json:"blockNumber"`
+		TransactionHash     common.Hash `json:"transactionHash"`
+		TransactionPosition uint64      `json:"transactionPosition"`
+	}
+	var frames []blockFields
+	require.NoError(t, json.Unmarshal(res, &frames))
+	want := blockFields{block.BlockHash, 99, block.TxHash, 7}
+	require.Equal(t, []blockFields{want, want}, frames)
+}
+
+func TestFlatCallTracerFastJSONStopped(t *testing.T) {
+	stopped := errors.New("stopped")
+	tracer, err := tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage(`{}`))
+	require.NoError(t, err)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.Stop(stopped)
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, stopped)
+	s := jsonstream.New(nil)
+	require.ErrorIs(t, tracer.MarshalFastJSONTo(s), stopped)
+	require.Empty(t, s.Buffer(), "a stopped tracer writes nothing")
+
+	// Without calls, the stream returns the same error as GetResult.
+	tracer, err = tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage(`{}`))
+	require.NoError(t, err)
+	tracer.Stop(stopped)
+	_, want := tracer.GetResult()
+	require.Error(t, want)
+	require.EqualError(t, tracer.MarshalFastJSONTo(s), want.Error())
+	require.Empty(t, s.Buffer(), "a trace without calls writes nothing")
+}
