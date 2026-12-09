@@ -141,6 +141,30 @@ Silence needs no mechanism because it earns nothing. Wrong bytes need a fault
 proof because a holder who is paid while serving garbage has to be stoppable by
 whoever noticed.
 
+### Near term: the state machine stays local, and slow
+
+Before any contract exists, each node keeps its own view of which holders are
+worth asking. That is the same shape as the existing peer penalties, with two
+differences that matter:
+
+- **A much longer time constant.** A transport penalty resolves in seconds: a
+  bad message, a disconnect. Absence of data resolves in hours or days - a
+  holder may be mid-download, throttled, or restarting, and a holder that has
+  genuinely lost a file takes as long again to re-acquire it. A residency
+  judgement made on a p2p timescale would be wrong almost every time.
+- **"In flight" is not "absent".** The same distinction the index builder
+  already makes - an index the downloader has been asked for is in flight, not
+  missing - applies to judging a holder. A node that does not have a piece yet
+  is not a node that will not have it.
+
+What makes this safe to run without any of the proof machinery is that it is
+**only a scheduling hint**: it changes which holder this node asks first, and
+nothing else. It does not exclude anyone from availability, does not affect
+belief, and is not propagated, so being wrong costs a slower fetch rather than
+someone else's standing. The requirements below are what a verdict would need
+to be worth more than that - and they are what the contract, not the node,
+would provide.
+
 ### What that requires of the model
 
 - **R-B1. Residency is proved against an anchored root.** A proof is only
@@ -175,6 +199,7 @@ whoever noticed.
 | fault proof and its verification | - | **absent** |
 | proof feeding repair | - | **absent**; §8.3 has sampling and repair with nothing to fire from |
 | availability contract, payment | - | **absent**, and deliberately outside the node |
+| local, slow holder-preference state | - | **absent**; the near-term step, and only a scheduling hint |
 
 ## Open, deliberately
 
