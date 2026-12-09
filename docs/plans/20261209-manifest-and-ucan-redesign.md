@@ -34,9 +34,37 @@ Two documents rather than two sections of one, because the thing that differs
 is not only the content but **who may sign it and how often**. Sections would
 still share a signer and a signing cadence, which is the problem.
 
-The catalogue keeps its current name and shape, minus the implied residency.
-That matters for migration: an existing consumer reading a catalogue sees what
-it saw before, less a claim it was already unable to verify.
+The catalogue keeps its current name and shape minus the implied residency -
+not for compatibility, but because that content is already right.
+
+## 2a. This is a cutover, not a migration
+
+An earlier draft treated backwards compatibility as a constraint. It is not one,
+and saying so changes what the design is allowed to do.
+
+- **Nothing has shipped.** Release 1 is 3.11/3.12; the snapshot-flow work is
+  flag-gated and unreleased.
+- **We are the only producer and the only consumer.** `chain.toml.v2` is
+  written by our publishers and read by our nodes, rebuilt from the same commit
+  together - which is the normal way the soak runs.
+- **The precedent here is a hard cutover.** `.sig` was replaced by the Content
+  UCAN in one commit with "no migration window", on the grounds that it had no
+  production users. The same grounds apply.
+- **The external document is a different one.** What we must keep reading is
+  the upstream *preverified* `chain.toml` fetched by `LoadRemotePreverified`.
+  That format is untouched by this redesign.
+
+So the format can change cleanly: no reserved-but-unused fields for the sake of
+old readers, no dual read paths, no carrying the fused shape forward. The only
+real constraint is operational - a publisher and a consumer must be rebuilt
+together, because a mixed pair is the only way to produce a version skew at
+all.
+
+This does not change the **auxiliary section** decision, which stands on a
+different footing: mistaking derived data for chain data is a correctness
+hazard whatever the versions, and a section is skipped by a reader that does
+not know it while an unknown field leaves the entry looking canonical. That
+argument is about safety, not about old consumers.
 
 ## 3. Capabilities: the split already exists
 
@@ -258,7 +286,5 @@ can be added without a format break.
   field. Either is additive but neither is free.
 - **Whether `serve` is chain-scoped at all.** A carrier holding pieces of many
   chains may want one grant, not one per chain.
-- **Migration.** A consumer that knows only the catalogue must keep working,
-  seeing residency as absent rather than as a parse error. The catalogue's
-  shape is unchanged, so this should hold, but it needs stating as a
-  compatibility rule and testing.
+- **Nothing about migration.** See the cutover note above: there is nothing to
+  migrate from.
