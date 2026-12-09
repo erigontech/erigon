@@ -56,9 +56,14 @@ trust = "verified"
 	require.Equal(t, uint64(4), m.Salt[0].Size)
 }
 
+// The old shape refuses as a pile of unknown keys, which reads as a rogue
+// producer rather than a peer on the earlier format. The report has to say
+// which it is.
 func TestParseV2RefusesTheOldMetaMapShape(t *testing.T) {
-	_, err := ParseV2([]byte("version = 2\n\n[meta]\n\"chain-config.json\" = \"aa\"\n"))
+	_, err := ParseV2([]byte("version = 2\n\n[meta]\n\"chain-config.json\" = \"aa\"\n[salt]\n\"salt-state.txt\" = \"bb\"\n"))
 	require.Error(t, err)
+	require.Contains(t, err.Error(), "meta/salt as tables")
+	require.Contains(t, err.Error(), "chain-config.json")
 }
 
 // Flattening to items is what the canonical view and the download planner

@@ -1527,8 +1527,16 @@ func describeTomlError(err error) string {
 		return err.Error()
 	}
 	keys := make([]string, 0, len(strict.Errors))
+	plainSection := 0
 	for i := range strict.Errors {
-		keys = append(keys, strings.Join(strict.Errors[i].Key(), "."))
+		key := strict.Errors[i].Key()
+		keys = append(keys, strings.Join(key, "."))
+		if len(key) == 2 && (key[0] == "meta" || key[0] == "salt") {
+			plainSection++
+		}
+	}
+	if plainSection == len(keys) && plainSection > 0 {
+		return fmt.Sprintf("writes meta/salt as tables of name = hash, which this version reads as entry lists: %s", strings.Join(keys, ", "))
 	}
 	return fmt.Sprintf("unknown field(s): %s", strings.Join(keys, ", "))
 }

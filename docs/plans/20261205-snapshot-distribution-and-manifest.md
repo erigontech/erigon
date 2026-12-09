@@ -656,6 +656,22 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 - **Test:** a manifest naming a field no version defines is refused, and every field this section
   lists round-trips.
 
+### N1a — `meta`/`salt` became entry lists: a total break on v2
+
+`meta` and `salt` were tables of `name = hash`; they are now entry lists, so they can carry a
+root like every other section. Under strict parsing the consequence is total rather than local: a
+manifest in the old shape is refused whole, because every one of its `meta.*` and `salt.*` keys is
+an unknown field. Every v2 manifest published before this change is unreadable by this version,
+and the reverse.
+
+This is allowed only because v2 has never shipped - Release 1 is the first - and it is the clearest
+case of the N1 premise that format room is made now or not at all. It is written down because the
+failure does not look like a format change: a reader seeing `unknown field(s): meta.erigondb.toml`
+hunts for a rogue producer. `describeTomlError` now names the shape instead when every refused key
+is one of these, so the report says which it is.
+
+Nothing in the field is affected. A mixed fleet across this commit is, totally - rebuild both sides.
+
 ### N2 — Record and check the root on v1 — **done**
 
 - Producers compute `root` (§4) with `merkle.NewHash` and write `root`/`size` into entries. No v2
