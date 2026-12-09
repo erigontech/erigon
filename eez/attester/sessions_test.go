@@ -120,13 +120,17 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
 		require.Equal(t, ready.SessionId, r.SessionId)
 		require.Equal(t, uint64(2), r.Epoch)
-		b.detach(false)
-		// The first retention's timer, run despite the Resume's Stop, ends nothing.
-		svc.locked(func() { svc.expire(b.sess, stale) })
 		retained := func() bool {
 			synctest.Wait()
 			return svc.holds(ready.SessionId)
 		}
+		// The first retention's timer, run despite the Resume's Stop, ends
+		// neither the binding nor the next retention.
+		stale.Reset(0)
+		require.True(t, retained())
+		b.detach(false)
+		stale.Reset(0)
+		require.True(t, retained())
 		time.Sleep(DefaultLimits.Retain - time.Nanosecond)
 		require.True(t, retained())
 		time.Sleep(time.Nanosecond)

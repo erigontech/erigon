@@ -264,18 +264,12 @@ func (s *Service) retain(sess *session) {
 	evict = time.AfterFunc(s.limits.Retain, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.expire(sess, evict)
+		// Stop does not cancel a callback already waiting for s.mu.
+		if sess.evict == evict {
+			s.retire(sess, sessionEvicted)
+		}
 	})
 	sess.evict = evict
-}
-
-// expire evicts sess at the end of the retention evict times, unless a
-// binding ended it: a stopped timer may already be waiting for s.mu. Called
-// with s.mu held.
-func (s *Service) expire(sess *session, evict *time.Timer) {
-	if sess.evict == evict {
-		s.retire(sess, sessionEvicted)
-	}
 }
 
 // retire forgets sess, fencing any stream bound to it. Called with s.mu
