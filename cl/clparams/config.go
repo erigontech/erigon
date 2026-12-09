@@ -979,13 +979,13 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 // so the two are independent inputs; Gloas and Heze changed which fields BeaconBody
 // and DataColumnSidecar carry, so a disagreement reaches a field left unset.
 func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion StateVersion) bool {
-	if decodedVersion > HighestStateVersion || decodedVersion >= EIP8483Version || b.SlotsPerEpoch == 0 {
+	if decodedVersion > HighestImplementedStateVersion || b.SlotsPerEpoch == 0 {
 		return false
 	}
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
 }
 
-// bodySchema returns the first fork of the body layout that v uses.
+// bodySchema returns the first fork of the body layout that v uses, or a value that matches no fork for a layout this build does not implement.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():

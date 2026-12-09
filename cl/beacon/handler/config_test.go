@@ -26,7 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -278,4 +280,24 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 	} {
 		require.JSONEq(t, string(mainnetSpec[key]), string(spec[key]), key)
 	}
+}
+
+func TestGetForkScheduleListsImplementedForks(t *testing.T) {
+	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	response, err := (&ApiHandler{beaconChainCfg: cfg}).getForkSchedule(nil, nil)
+	require.NoError(t, err)
+	forks, ok := response.Data.([]cltypes.Fork)
+	require.True(t, ok)
+	got := make([]common.Bytes4, 0, len(forks))
+	for _, fork := range forks {
+		got = append(got, fork.CurrentVersion)
+	}
+	var want []common.Bytes4
+	for version, entry := range cfg.ForkVersionSchedule {
+		if entry.StateVersion <= clparams.HighestImplementedStateVersion {
+			want = append(want, version)
+		}
+	}
+	require.NotEmpty(t, want)
+	require.ElementsMatch(t, want, got)
 }
