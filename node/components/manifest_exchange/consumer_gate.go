@@ -84,6 +84,7 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 	}, nil
 }
 
+// spec:Quorum.offer_does_not_confer_quorum
 // CanonicalValidator filters each peer manifest to its entries the ledger holds canonical, after
 // counting it as a vote when its issuer was verified. A manifest with nothing canonical is
 // rejected whole.

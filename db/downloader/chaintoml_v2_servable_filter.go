@@ -22,6 +22,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
+// spec:Quorum.mayAdvertise
 // FilterManifestByServable drops every manifest entry whose info-hash
 // the torrent client is not currently able to serve — the V2 half of
 // the "validate before advertise" rule GenerateChainToml applies to V1
