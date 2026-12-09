@@ -261,8 +261,9 @@ func TestPruneStateBalancesForwardAndReverseDumpPaths(t *testing.T) {
 			put(kv.ValidatorBalance, i, epochDiff(i-cfg.SlotsPerEpoch, i))
 		}
 		put(kv.ValidatorBalance, reverseSlot, epochDiff(cfg.RoundSlotToEpoch(reverseSlot), reverseSlot))
-		put(kv.SlotData, forwardSlot, slotData())
-		put(kv.SlotData, reverseSlot, slotData())
+		for _, slot := range []uint64{0, forwardSlot, reverseSlot, clparams.SlotsPerDump} {
+			put(kv.SlotData, slot, slotData())
+		}
 		// progress past the next dump is what selects the reverse path for
 		// slots deep in the dump window
 		return state_accessors.SetStateProcessingProgress(tx, clparams.SlotsPerDump+forwardSlot)
@@ -292,7 +293,7 @@ func TestPruneStateBalancesForwardAndReverseDumpPaths(t *testing.T) {
 		view := stateSn.View()
 		defer view.Close()
 
-		hr := historical_states_reader.NewHistoricalStatesReader(cfg, nil, nil, nil, stateSn, nil)
+		hr := historical_states_reader.NewHistoricalStatesReader(cfg, nil, nil, state.New(cfg), stateSn, nil)
 		balances, err := hr.ReadValidatorsBalances(tx, state_accessors.GetValFnTxAndSnapshot(tx, view), slot)
 		require.NoError(t, err)
 		require.NotNil(t, balances)

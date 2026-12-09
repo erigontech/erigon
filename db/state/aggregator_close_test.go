@@ -39,26 +39,6 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
-func TestJoinFileJobsIncludesQueuedMerge(t *testing.T) {
-	testMaintenanceObserver(t, func(t *testing.T, agg *Aggregator) {
-		// A completed build has scheduled its merge, but the merge has not set mergingFiles yet.
-		release := make(chan struct{})
-		defer close(release)
-		require.True(t, agg.background.TryGo(func() { <-release }))
-		done := make(chan struct{})
-		go func() {
-			agg.JoinFileJobs()
-			close(done)
-		}()
-		synctest.Wait()
-		select {
-		case <-done:
-			t.Fatal("JoinFileJobs returned while the merge was queued")
-		default:
-		}
-	})
-}
-
 func TestAggregatorCloseWaitsForMaintenance(t *testing.T) {
 	testMaintenanceObserver(t, func(t *testing.T, agg *Aggregator) {
 		finishWork := make(chan struct{})
