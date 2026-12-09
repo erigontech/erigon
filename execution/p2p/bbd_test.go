@@ -259,6 +259,34 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 	})
 }
 
+type stalledPenaltyBALFetcher struct{}
+
+func (stalledPenaltyBALFetcher) Fetch(_ context.Context, _ []BALRequest, peerId *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	return nil, []PeerId{*peerId}
+}
+
+func (stalledPenaltyBALFetcher) Penalize(ctx context.Context, _ []PeerId) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Hour):
+	}
+}
+
+func TestBackwardBlockDownloader_BoundsBALPenaltyWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bbd := newTestBbd(t, &bodyServingBbdFetcher{})
+		bbd.balFetcher = stalledPenaltyBALFetcher{}
+		balHash := common.HexToHash("0xbb")
+		feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		config := applyBbdOptions(p2pcfg.DefaultBlockDownload)
+		start := time.Now()
+		require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), newTestHeaderChain(1, &balHash), peersContext{}, config, ticker, feed))
+		require.LessOrEqual(t, time.Since(start), config.BALsRequestTimeout, "a stalled penalty call holds the round's bodies")
+	})
+}
+
 func TestBackwardBlockDownloader_CancelsBALFetchOnBodyFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
