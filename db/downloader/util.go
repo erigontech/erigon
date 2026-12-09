@@ -173,7 +173,7 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, downloadercfg.PieceSize)
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
@@ -182,8 +182,8 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 
 // newMetaInfoFromFile is the only place that builds metainfo from local data, so that every such
 // torrent has the same fields.
-func newMetaInfoFromFile(fPath, name string, pieceLength int64) (*metainfo.MetaInfo, error) {
-	info := metainfo.Info{PieceLength: pieceLength}
+func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
+	info := metainfo.Info{PieceLength: downloadercfg.PieceSize}
 	if err := info.BuildFromFilePath(fPath); err != nil {
 		return nil, err
 	}
