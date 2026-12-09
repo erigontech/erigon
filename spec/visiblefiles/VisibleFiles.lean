@@ -19,10 +19,11 @@ file may be a proper subset of a dirty file that failed a filter (a merged file
 whose index is not built yet).
 
 `Readers`: a live reader's files are never closed or deleted (db/state/aggregator.go:
-acquireVisibleFiles, releaseVisibleFiles, recalcVisibleFiles, reclaimRetiredLocked).
+acquireVisibleFiles, releaseVisibleFiles, recalcVisibleFiles, reclaimRetiredLocked, Pin).
 Generations 0..cur are published bundles; `cur` is `a.visible`. A reader pins with
-Load, refcnt.Add(1), re-Load, and releases and retries on a mismatch. Not modeled:
-`Pin` and `AggregatorFilesPin.BeginFilesRo`. A file removed from dirty files is retired with the generation current at removal and
+Load, refcnt.Add(1), re-Load, and releases and retries on a mismatch. `Pin` and
+`AggregatorFilesPin.BeginFilesRo` add a holder to a generation the caller already holds.
+A file removed from dirty files is retired with the generation current at removal and
 closed once `oldestVisible` walks past it. Steps fire in any order, so every
 reader/writer interleaving is covered. Assumed, not modeled: a removed `FilesItem` never
 comes back and is retired once (retire skips items no longer in dirty files); no file
@@ -289,7 +290,11 @@ inductive Step : S → S → Prop
   /-- re-Load sees a newer generation: release and retry -/
   | checkFail (s g) (hp : s.active g < s.refcnt g) (hc : g ≠ s.cur) :
       Step s { s with refcnt := upd s.refcnt g (s.refcnt g - 1) }
-  /-- RoTx.Close -/
+  /-- Pin, AggregatorFilesPin.BeginFilesRo: a holder of g adds a holder, no re-Load -/
+  | hold (s g) (ha : 0 < s.active g) :
+      Step s { s with active := upd s.active g (s.active g + 1),
+                      refcnt := upd s.refcnt g (s.refcnt g + 1) }
+  /-- RoTx.Close, AggregatorFilesPin.Close -/
   | close (s g) (ha : 0 < s.active g) :
       Step s { s with active := upd s.active g (s.active g - 1),
                       refcnt := upd s.refcnt g (s.refcnt g - 1) }
@@ -341,6 +346,14 @@ theorem inv_step {s t : S} (i : RInv s) (hs : Step s t) : RInv t := by
     have := i2 x; by_cases hx : x = g
     · subst hx; simp [upd]; omega
     · simp [upd, hx]; omega
+  | hold g ha =>
+    refine ⟨i1, fun x => ?_, fun x hx' => ?_, i4, i5⟩
+    · have := i2 x; by_cases hx : x = g
+      · subst hx; simp [upd]; omega
+      · simp [upd, hx]; omega
+    · by_cases hx : x = g
+      · subst hx; exact i3 x ha
+      · simp [upd, hx] at hx'; exact i3 x hx'
   | close g ha =>
     refine ⟨i1, fun x => ?_, fun x hx' => ?_, i4, i5⟩
     · have := i2 x; by_cases hx : x = g
