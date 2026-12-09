@@ -38,6 +38,15 @@ const (
 	// to the verifier (i.e. be picked as a download source).
 	CapServe Capability = "snapshot:serve"
 
+	// CapAuxServe authorises the audience to serve **auxiliary** (derived)
+	// data - analytics extracts, app datasets - rather than chain bytes.
+	// Reserved and granted to nobody: derived data is trusted through its
+	// provenance rather than through quorum, so serving it is a different
+	// right from CapServe and must not be implied by it. Registered here
+	// because an unrecognised capability is rejected at parse time, which
+	// would otherwise make the name undelegatable later.
+	CapAuxServe Capability = "aux:serve"
+
 	// CapDelegate authorises the audience to issue further
 	// delegations under a chain rooted at this delegation. Without
 	// this, the audience is a leaf authority — it can advertise/serve
@@ -71,6 +80,7 @@ const (
 var AllCapabilities = []Capability{
 	CapAdvertise,
 	CapServe,
+	CapAuxServe,
 	CapDelegate,
 }
 

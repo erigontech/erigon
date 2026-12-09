@@ -130,6 +130,18 @@ type ChainTomlV2 struct {
 
 	// Caplin beacon archive files (caplin/v*.seg).
 	Caplin []CaplinFileEntry `toml:"caplin,omitempty"`
+
+	// Auxiliary is **reserved and unimplemented**: derived data - analytics
+	// extracts, app datasets - rather than chain data. Nothing writes it and
+	// no consumer reads it yet.
+	//
+	// It is a section rather than a flag on an existing entry so that a reader
+	// which predates it skips the whole thing; a reader ignoring an unknown
+	// *field* would still parse the entry and treat it as chain data.
+	//
+	// Derived data is trusted through Provenance, not through quorum, so these
+	// entries never reach either items view.
+	Auxiliary []AuxiliaryFileEntry `toml:"auxiliary,omitempty"`
 }
 
 // DomainManifest describes the available files for a single state domain.
@@ -1202,6 +1214,35 @@ func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
 	}
 
 	return removed
+}
+
+// AuxiliaryFileEntry claims derived data: produced from canonical inputs
+// rather than being chain data itself. Reserved; see ChainTomlV2.Auxiliary.
+type AuxiliaryFileEntry struct {
+	Name string `toml:"name"`
+	Hash string `toml:"hash"`
+	// Root is the content root of the derived bytes (§4), when one is
+	// recorded.
+	Root string `toml:"root,omitempty"`
+	Size uint64 `toml:"size,omitempty"`
+	// Provenance is how a consumer decides whether to trust these bytes:
+	// either it trusts the deriver, or it recomputes from the inputs.
+	Provenance *Provenance `toml:"provenance,omitempty"`
+}
+
+// Provenance records how derived data was produced. The inputs are canonical
+// and content-addressed, which is what makes the derivation checkable at all.
+type Provenance struct {
+	Inputs    []ProvenanceInput `toml:"inputs,omitempty"`
+	Transform string            `toml:"transform,omitempty"`
+	Version   string            `toml:"version,omitempty"`
+	Deriver   string            `toml:"deriver,omitempty"`
+}
+
+// ProvenanceInput references a canonical artefact by name and content root.
+type ProvenanceInput struct {
+	Name string `toml:"name"`
+	Root string `toml:"root"`
 }
 
 func chainTomlV2ToItems(m *ChainTomlV2, dropPendingReplacement bool) snapcfg.PreverifiedItems {
