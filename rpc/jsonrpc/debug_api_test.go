@@ -32,6 +32,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -3237,14 +3238,18 @@ var (
 	registerOpcodeCounter sync.Once
 	opcodeCountsMu        sync.Mutex
 	opcodeCounts          []*opcodeCount
-	// cancelAfterOps cancels the request once the traced transaction has run 100 opcodes, when set.
-	cancelAfterOps atomic.Pointer[context.CancelFunc]
 )
+
+type opcodeHookKey struct{}
+
+func onHundredthOpcode(ctx context.Context, run func()) context.Context {
+	return context.WithValue(ctx, opcodeHookKey{}, run)
+}
 
 // useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
 func useOpcodeCounter() {
 	registerOpcodeCounter.Do(func() {
-		tracers.RegisterLookup(false, func(name string, _ *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
+		tracers.RegisterLookup(false, func(name string, ctx *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
 			if name != "opcodeCounter" {
 				return nil, errors.New("not opcodeCounter")
 			}
@@ -3253,12 +3258,11 @@ func useOpcodeCounter() {
 			opcodeCountsMu.Lock()
 			opcodeCounts = append(opcodeCounts, c)
 			opcodeCountsMu.Unlock()
+			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
 			return &tracers.Tracer{
 				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
-					if c.ops.Add(1) == 100 {
-						if cancel := cancelAfterOps.Load(); cancel != nil {
-							(*cancel)()
-						}
+					if c.ops.Add(1) == 100 && onOpcode != nil {
+						onOpcode()
 					}
 				}},
 				GetResult: func() (json.RawMessage, error) {
@@ -3302,9 +3306,15 @@ func traceTimeoutChain(t *testing.T) (*execmoduletester.ExecModuleTester, *types
 	return m, pack.TopBlock, bank
 }
 
-// TestTraceTimeoutStopsTheTransaction runs every debug trace method on a loop that runs until its gas limit, with a
-// 20 ms trace timeout. The request fails with the timeout, the loop stops soon after it, and a block trace stops at
-// the transaction that timed out, whose state changes are partial.
+type slowTraceWriter struct{ delay time.Duration }
+
+func (w slowTraceWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return len(p), nil
+}
+
+// A trace timeout must stop the running transaction. Sequential replay must stop there too,
+// because the transaction that timed out leaves partial state.
 func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	m, block, bank := traceTimeoutChain(t)
 	useOpcodeCounter()
@@ -3313,9 +3323,13 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	require.NoError(t, full.TraceTransaction(m.Ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)))
 	require.Len(t, opcodeCounts, 1)
 	fullOps := opcodeCounts[0].ops.Load()
-	require.Greater(t, fullOps, int64(1000), "the loop must run long enough to outlast the timeout")
+	require.Greater(t, fullOps, int64(1000), "the control trace must run well past the 100th opcode")
 
-	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 20 * time.Millisecond}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	const timeout = 20 * time.Millisecond
+	// Fake time advances while the trace is blocked. Sleeping past the deadline lets
+	// the cancellation callbacks finish before the EVM resumes.
+	const tracePause = 2 * timeout
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: timeout}), m.DB, nil, &rpccfg.DebugApiConfig{})
 	gas := hexutil.Uint64(params.MaxTxnGasLimit)
 	data := hexutil.Bytes(traceTimeoutLoop)
 	call := ethapi.CallArgs{From: &bank, Gas: &gas, Data: &data}
@@ -3323,26 +3337,25 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		cpus  int // block methods: 1 traces the transactions in turn, 16 in parallel
-		block bool
-		trace func(ctx context.Context, config *tracersConfig.TraceConfig) error
+		trace func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	}{
-		{name: "debug_traceTransaction", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceTransaction(ctx, block.Transactions()[0].Hash(), config, jsonstream.New(io.Discard))
+		{name: "debug_traceTransaction", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceTransaction(ctx, block.Transactions()[0].Hash(), config, stream)
 		}},
-		{name: "debug_traceCall", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceCall(ctx, call, &at, (*DebugTraceCallConfig)(config), jsonstream.New(io.Discard))
+		{name: "debug_traceCall", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCall(ctx, call, &at, (*DebugTraceCallConfig)(config), stream)
 		}},
-		{name: "debug_traceCallMany", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{call, call}}}, StateContext{BlockNumber: at}, config, jsonstream.New(io.Discard))
+		{name: "debug_traceCallMany", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{call, call}}}, StateContext{BlockNumber: at}, config, stream)
 		}},
-		{name: "debug_traceBlockByNumber", cpus: 1, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByNumber", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
 		}},
-		{name: "debug_traceBlockByHash", cpus: 1, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByHash(ctx, block.Hash(), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByHash", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByHash(ctx, block.Hash(), config, stream)
 		}},
-		{name: "debug_traceBlockByNumber parallel", cpus: 16, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByNumber parallel", cpus: 16, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3351,23 +3364,28 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 			}
 			t.Run("opcodeCounter", func(t *testing.T) {
 				useOpcodeCounter()
-				err := tc.trace(m.Ctx, &tracersConfig.TraceConfig{Tracer: &counter})
-				// Without the stop the loop runs ~95% of its opcodes after the timeout.
+				synctest.Test(t, func(t *testing.T) {
+					ctx := onHundredthOpcode(t.Context(), func() { time.Sleep(tracePause) })
+					require.EqualError(t, tc.trace(ctx, &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)), "execution timeout")
+				})
+				// Stop runs on a separate goroutine. synctest waits for it before returning.
 				for _, c := range opcodeCounts {
-					// Stop runs on its own goroutine and can come after the trace returns.
-					require.Eventually(t, func() bool { return c.opsAtStop.Load() != -1 }, 5*time.Second, time.Millisecond)
+					require.NotEqual(t, int64(-1), c.opsAtStop.Load(), "the tracer must receive Stop")
 					require.Less(t, c.ops.Load()-c.opsAtStop.Load(), fullOps/10, "opcodes run after the timeout")
 				}
 				if tc.cpus != 16 {
 					require.Len(t, opcodeCounts, 1, "no transaction is traced after the one that timed out")
+					require.Equal(t, int64(100), opcodeCounts[0].opsAtStop.Load(), "the deadline must fire during the first transaction")
 				}
-				require.EqualError(t, err, "execution timeout")
 			})
 			if tc.cpus == 16 { // the struct logger never takes the parallel path
 				return
 			}
 			t.Run("structLogger", func(t *testing.T) {
-				require.EqualError(t, tc.trace(m.Ctx, nil), "execution timeout")
+				synctest.Test(t, func(t *testing.T) {
+					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
+					require.EqualError(t, tc.trace(t.Context(), nil, stream), "execution timeout")
+				})
 			})
 		})
 	}
@@ -3389,8 +3407,7 @@ func TestTraceCancelStopsTheTransaction(t *testing.T) {
 	useOpcodeCounter()
 	ctx, cancel := context.WithCancel(m.Ctx)
 	defer cancel()
-	cancelAfterOps.Store(&cancel)
-	defer cancelAfterOps.Store(nil)
+	ctx = onHundredthOpcode(ctx, cancel)
 	err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, opcodeCounts, 1)
@@ -3407,13 +3424,11 @@ func TestTraceBlockCancelInLastTransaction(t *testing.T) {
 	ctx, cancel := context.WithCancel(m.Ctx)
 	defer cancel()
 	var started atomic.Int32
-	cancelInLast := context.CancelFunc(func() {
+	ctx = onHundredthOpcode(ctx, func() {
 		if int(started.Add(1)) == len(block.Transactions()) {
 			cancel()
 		}
 	})
-	cancelAfterOps.Store(&cancelInLast)
-	defer cancelAfterOps.Store(nil)
 	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
 	err := api.TraceBlockByHash(ctx, block.Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 	require.ErrorIs(t, err, context.Canceled)
