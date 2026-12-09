@@ -714,7 +714,6 @@ func calculateRate(current, previous uint64, interval time.Duration) uint64 {
 func (d *Downloader) VerifyData(
 	ctx context.Context,
 	whiteList []string,
-	failFast bool,
 ) error {
 	var totalBytes int64
 	allTorrents := d.torrentClient.Torrents()
@@ -743,46 +742,6 @@ func (d *Downloader) VerifyData(
 		verifiedBytes  atomic.Int64
 		completedFiles atomic.Uint64
 	)
-
-	if failFast {
-		var completedBytes atomic.Uint64
-		g, ctx := errgroup.WithContext(ctx)
-
-		{
-			logEvery := time.NewTicker(10 * time.Second)
-			defer logEvery.Stop()
-			go func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-logEvery.C:
-						d.log(
-							log.LvlInfo, "Verify",
-							"progress", fmt.Sprintf("%.2f%%", 100*float64(completedBytes.Load())/float64(totalBytes)),
-							"files", fmt.Sprintf("%d/%d", completedFiles.Load(), len(toVerify)),
-							"sz_gib", completedBytes.Load()>>30,
-						)
-					}
-				}
-			}()
-		}
-
-		// torrent lib internally limiting amount of hashers per file
-		// set limit here just to make load predictable, not to control Disk/CPU consumption
-		g.SetLimit(runtime.GOMAXPROCS(-1) * 4)
-		for _, t := range toVerify {
-			g.Go(func() error {
-				defer completedFiles.Add(1)
-				return VerifyFileFailFast(ctx, t, d.snapDir(), &completedBytes)
-			})
-		}
-
-		if err := g.Wait(); err != nil {
-			return err
-		}
-		return nil
-	}
 
 	{
 		logEvery := time.NewTicker(20 * time.Second)

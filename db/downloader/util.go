@@ -19,12 +19,8 @@ package downloader
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	//nolint:gosec
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -367,49 +363,4 @@ func verifyTorrentComplete(
 		}
 		return
 	})
-}
-
-func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, completeBytes *atomic.Uint64) error {
-	info := t.Info()
-	file := info.UpvertedFiles()[0]
-	fPath := filepath.Join(append([]string{root, info.Name}, file.Path...)...)
-	f, err := os.Open(fPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	stat, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if stat.Size() != info.TotalLength() {
-		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", t.Name(), stat.Size(), info.TotalLength())
-		log.Warn("[verify.failfast] ", "err", err)
-		return err
-	}
-
-	hasher := sha1.New()
-	for i := 0; i < info.NumPieces(); i++ {
-		p := info.Piece(i)
-		hasher.Reset()
-		_, err := io.Copy(hasher, io.NewSectionReader(f, p.Offset(), p.Length()))
-		if err != nil {
-			return err
-		}
-		good := bytes.Equal(hasher.Sum(nil), p.V1Hash().Value.Bytes())
-		if !good {
-			err := fmt.Errorf("hash mismatch at piece %d, file: %s", i, t.Name())
-			log.Warn("[verify.failfast] ", "err", err)
-			return err
-		}
-
-		completeBytes.Add(uint64(p.V1Length()))
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-	}
-	return nil
 }
