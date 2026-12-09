@@ -986,6 +986,10 @@ func (pe *parallelExecutor) prevBlockBase(raw state.StateReader, blockNum uint64
 	return state.PrevBlockBase(raw, pe.prevBlocks, blockNum)
 }
 
+// errBlockRejectionSent signals that an invalid-block result was already sent to the apply loop,
+// so the exec loop should exit without reporting a further error.
+var errBlockRejectionSent = errors.New("block rejection sent to apply loop")
+
 func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(ctx, pprof.Labels("sub", "exec-loop")))
 	// The exec loop owns shutdown sequencing: on exit it closes commitResults then
@@ -1001,7 +1005,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		}
 	}()
 	defer func() {
-		if rec := recover(); rec != nil {
+		rec := recover()
+		switch {
+		case rec != nil:
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop panic", "rec", rec, "stack", dbg.Stack())
 			// Propagate the panic as the loop's error; otherwise execLoopGroup.Wait
 			// returns nil and the apply-loop heuristics can mistake it for a resumable
@@ -1010,9 +1016,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			if err == nil {
 				err = fmt.Errorf("exec loop panic: %v", rec)
 			}
-		} else if err != nil && !errors.Is(err, context.Canceled) {
+		case errors.Is(err, errBlockRejectionSent):
+			err = nil
+		case err != nil && !errors.Is(err, context.Canceled):
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
-		} else {
+		default:
 			pe.logger.Debug("[" + pe.logPrefix + "] exec loop exit")
 		}
 		// The errgroup cancels with err only after closeApplyChannels; publish it first
@@ -1413,10 +1421,33 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 	if be.execStarted.IsZero() && be.blockState.HasBAL {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
-		if first := be.tasks[0]; first.IsHistoric() {
-			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), first.Version().TxNum)
+		first := be.tasks[0]
+		v := first.Version()
+		blockStartTxNum := v.BlockStartTxNum()
+		// spec:deprecated:dependency_validation_sound (spec/cellstore/CellStore.lean) — seeding a
+		// resumed block from block-start history to RE-DERIVE and post-check the block access list
+		// is a redundant second copy of the in-line reader-catches-writer validation that is the
+		// real authority (execution should fail in-line, not via a post-check). Restored to match
+		// main pending removal; see #27630.
+		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
+			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
+			}
+		}
+		if first.IsHistoric() || v.TxIndex >= 0 {
+			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
+		if err := be.blockState.SeedAdoptedCode(base); err != nil {
+			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
+				return fmt.Errorf("seed adopted code for block %d: %w", be.blockNum, err)
+			}
+			result := be.invalidBlockResult(fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err))
+			if err := be.sendResult(pe.workersCtx, result, false); err != nil {
+				return err
+			}
+			return errBlockRejectionSent
+		}
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),
 			pe.cfg.chainConfig.Aura != nil,
