@@ -4154,6 +4154,37 @@ func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the earlier copy must stay evicted")
 }
 
+func TestRemoteCopiesBetweenSenderPenalties(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	senderA, senderB := common.Address{1}, common.Address{2}
+	block := newBlockChangeForAccounts(common.Hash{1}, 0, senderA, senderB)
+	require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+
+	slot := func(sender common.Address, nonce uint64) *TxnSlot {
+		feeCap := uint64(sender[0]) + 1 // Unsigned transactions need distinct bodies to have distinct hashes.
+		return encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 1, feeCap, 100_000))
+	}
+	for _, sender := range []common.Address{senderA, senderB} {
+		reasons := submitRemoteTxns(t, pool, sender, slot(sender, 0), slot(sender, 1))
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	}
+
+	// Each copy sees only the penalties that came before it.
+	copyA, copyB := slot(senderA, 1), slot(senderB, 1)
+	var inputs TxnSlots
+	inputs.Append(slot(senderA, 2), senderA[:], false)
+	inputs.Append(copyA, senderA[:], false)
+	inputs.Append(copyB, senderB[:], false)
+	inputs.Append(slot(senderB, 2), senderB[:], false)
+	pool.AddRemoteTxns(ctx, inputs, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
+	require.Contains(t, pool.byHash, string(copyA.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(copyB.IDHash[:]))
+}
+
 func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	original := seedRemoteNonceChain(t, pool, sender, 2)[1]
@@ -4163,12 +4194,11 @@ func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
 	slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
 	batch := newAdmissionBatch(slots, nil)
 	batch.txns[1].reason = txpoolcfg.Spammer
-	batch.txns[1].plannedEviction = true
 
 	err := pool.withLockedState(ctx, &slots, func(state kvcache.CacheView) error {
 		// The eviction names the original entry. Insertion installs its replacement first.
-		batch.evictions = []senderEviction{{inputIndex: 1, entry: pool.byHash[string(original.IDHash[:])]}}
-		_, err := pool.addTxns(state, &batch, false)
+		batch.txns[1].evictions = []*metaTxn{pool.byHash[string(original.IDHash[:])]}
+		_, err := pool.addTxns(state, batch.txns, batch.cellsByHash, false)
 		return err
 	})
 	require.NoError(t, err)

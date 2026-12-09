@@ -431,14 +431,14 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 			if err := pool.validateTxns(&batch, view); err != nil {
 				return err
 			}
-			_, err := pool.addTxns(view, &batch, false)
+			_, err := pool.addTxns(view, batch.txns, batch.cellsByHash, false)
 			return err
 		})
 	}
 
 	pool.blockGasLimit.Store(limit)
 	require.ErrorIs(t, admit(), errPreparationRequired)
-	require.True(t, skippedPenalty.plannedEviction)
+	require.NotEmpty(t, skippedPenalty.evictions)
 	require.Equal(t, txpoolcfg.NotSet, dependentBlob.reason, "the planned eviction frees a slot for this blob")
 	require.Equal(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason)
 
@@ -452,7 +452,7 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
 
 	err := admit()
-	require.False(t, skippedPenalty.plannedEviction, "the skipped input must release its planned eviction")
+	require.Empty(t, skippedPenalty.evictions, "the skipped input must release its planned eviction")
 	require.NotEqual(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason, "the ordinary input now fits the block gas limit")
 	if err != nil {
 		require.ErrorIs(t, err, errPreparationRequired)
