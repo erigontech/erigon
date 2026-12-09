@@ -189,8 +189,16 @@ func (s *Service) fits(sess *session, h held) error {
 	if sum(sess.span(sess.unproved(), tip)).add(h).exceeds(l) {
 		return refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems)
 	}
-	_, err := s.excess(h.size)
-	return err
+	return s.room(s.bound(), h.size)
+}
+
+// room refuses n more bytes past Limits.SessionsSize with every retained
+// session evicted, the sessions bound to streams holding bound.
+func (s *Service) room(bound, n uint64) error {
+	if bound+n > s.limits.SessionsSize {
+		return expect(codes.ResourceExhausted, "%d bytes of sessions bound to streams", s.limits.SessionsSize)
+	}
+	return nil
 }
 
 // excess is the bytes retained sessions must free for n more; it refuses n
@@ -198,8 +206,8 @@ func (s *Service) fits(sess *session, h held) error {
 // s.mu held.
 func (s *Service) excess(n uint64) (uint64, error) {
 	total, bound := s.size()
-	if bound+n > s.limits.SessionsSize {
-		return 0, expect(codes.ResourceExhausted, "%d bytes of sessions bound to streams", s.limits.SessionsSize)
+	if err := s.room(bound, n); err != nil {
+		return 0, err
 	}
 	return total + n - min(total+n, s.limits.SessionsSize), nil
 }
@@ -250,6 +258,18 @@ func (s *Service) size() (total, bound uint64) {
 		}
 	}
 	return total, bound
+}
+
+// bound is the bytes of the blocks the sessions bound to streams hold.
+// Called with s.mu held.
+func (s *Service) bound() uint64 {
+	var b uint64
+	for _, sess := range s.sessions {
+		if sess.live != nil {
+			b += sum(sess.blocks).bytes
+		}
+	}
+	return b
 }
 
 // retain keeps sess, whose stream ended, for Retain. Called with s.mu held.
