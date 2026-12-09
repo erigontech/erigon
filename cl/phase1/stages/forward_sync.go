@@ -30,8 +30,8 @@ import (
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
 // processDownloadedBlockBatches imports blocks in slot order and returns the updated download cursor.
-// Overlapping requests can include slots at or below initialProgress. Returning an earlier
-// slot for a retry leaves previously accepted blocks in fork choice.
+// Overlapping requests can include older slots. A retry can return initialProgress
+// even after fork choice has accepted part of the batch.
 func processDownloadedBlockBatches(
 	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
@@ -67,15 +67,6 @@ func processDownloadedBlockBatches(
 					cfg.pendingBlockWrite.collectExecution = true
 				}
 				return progress, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
-			}
-			if errors.Is(err, forkchoice.ErrEIP4844DataNotAvailable) || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
-				// Blob sidecars or data columns can arrive after the block. Report the previous slot
-				// when possible so the downloader can revisit the last processed slot.
-				logger.Trace("[Caplin] forward sync data not available", "blockSlot", block.Block.Slot, "err", err)
-				if progress == 0 {
-					return 0, nil
-				}
-				return progress - 1, nil
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
 				// Retry from the original cursor when the parent state is missing, even if earlier
