@@ -18,6 +18,7 @@ package attester
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"math"
@@ -362,27 +363,63 @@ func anchored(at uint64, n int) *session {
 }
 
 // TestFencedBlockOnARetiredSession: a block after the anchor of a proved
-// session, sent before another stream resumed and cancelled the session, is
-// refused ABORTED, unexecuted.
+// session, sent before another stream resumed the session and it was retired,
+// cancelled or evicted, is refused ABORTED, unexecuted.
 func TestFencedBlockOnARetiredSession(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		retire func(t *testing.T, svc *Service, b *attachment)
+	}{
+		{"cancelled", func(t *testing.T, _ *Service, b *attachment) { require.NoError(t, b.retire()) }},
+		{"evicted", func(t *testing.T, svc *Service, b *attachment) {
+			b.detach(false)
+			n := anchored(0, 0)
+			n.id = common.Hash{2}
+			require.True(t, streamOf(t, svc, "").hold(n))
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := loadWindow(t, "captured-devnet-outbound-630")
+			limits := DefaultLimits
+			limits.Sessions = 1
+			svc := newService(t, w, limits)
+			s := anchored(10, 6)
+			s.promote(11, 16)
+			s.id = common.Hash{1}
+			a := streamOf(t, svc, "")
+			require.True(t, a.hold(s))
+			b := streamOf(t, svc, "")
+			r, _ := b.handle(t.Context(), resume(s.id[:], 1))
+			require.NotNil(t, r.GetReady(), "%v", r)
+			c.retire(t, svc, b)
+			require.False(t, svc.holds(s.id[:]))
+			f := w.block(s.id[:], a.epoch, 2, 0)
+			f.GetBlock().GetData().Number = 11
+			executed := samples(t, svc.metrics.replay)
+			// What handle runs once current() passed, before the Resume.
+			r = a.block(t.Context(), f, f.GetBlock())
+			require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+			require.Equal(t, executed, samples(t, svc.metrics.replay))
+		})
+	}
+}
+
+// TestSupersededRejectionHasNoDetails: a refusal naming an effect the
+// composer can drop loses its ProveFailure when answered ABORTED: the
+// superseded operation must not change the composer's candidate.
+func TestSupersededRejectionHasNoDetails(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	svc := newService(t, w, DefaultLimits)
-	s := anchored(10, 6)
-	s.promote(11, 16)
+	s := anchored(10, 1)
 	s.id = common.Hash{1}
 	a := streamOf(t, svc, "")
 	require.True(t, a.hold(s))
-	b := streamOf(t, svc, "")
-	_, _, ok := b.take(s.id)
-	require.True(t, ok)
-	require.NoError(t, b.retire())
-	f := w.block(s.id[:], a.epoch, 2, 0)
-	f.GetBlock().GetData().Number = 11
-	executed := samples(t, svc.metrics.replay)
-	// What handle runs once current() passed, before the Resume.
-	r := a.block(t.Context(), f, f.GetBlock())
+	r, _ := streamOf(t, svc, "").handle(t.Context(), resume(s.id[:], 1))
+	require.NotNil(t, r.GetReady(), "%v", r)
+	failure := &provepb.ProveFailure{ActionableFailure: &provepb.ProveFailure_Outbound{Outbound: &provepb.OutboundFailure{TransactionIndex: 1}}}
+	r = a.reject(w.finalize(s.id[:], 2, w.terminal().Time), true, &refusal{code: codes.FailedPrecondition, err: errors.New("reverted"), detail: failure})
 	require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
-	require.Equal(t, executed, samples(t, svc.metrics.replay))
+	require.Empty(t, r.GetRejected().GetDetails())
 }
 
 // TestRewindChargesReplacements: blocks a rewind replaces are unproved, even
