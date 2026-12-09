@@ -209,6 +209,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		beaconConfig = &customBeaconCfg
 		networkConfig = &customNetworkCfg
 	} else {
+		if _, ok := clparams.BeaconConfigs[config.NetworkId]; !ok {
+			return fmt.Errorf("unknown Caplin network ID: %d", config.NetworkId)
+		}
 		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
 	}
 	if err := beaconConfig.CheckForkSupport(); err != nil {
