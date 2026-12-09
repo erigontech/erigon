@@ -48,7 +48,7 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 		// Readahead would fill the page cache on its own and hide the faults.
 		return mdbx.New(dbcfg.ChainDB, log.New()).Path(dir).MapSize(256 * datasize.MB).AddFlags(mdbxgo.NoReadahead).
 			WithTableCfg(func(kv.TableCfg) kv.TableCfg {
-				return kv.TableCfg{"plain": {}, "dup": {Flags: kv.DupSort}}
+				return kv.TableCfg{"plain": {}, "dup": {Flags: kv.DupSort}, "other": {}}
 			}).MustOpen()
 	}
 	var plain, dupKeys, dupVals [][]byte
@@ -153,16 +153,18 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 		}
 		t.Logf("DBG fault %d at %s put %d: %d newly resident pages in watched files", d, what, i, found)
 	}
-	before := majorFaults(t)
-	for i, k := range plain {
+	{
 		f0 := majorFaults(t)
+		require.NoError(t, tx.Put("other", []byte{0}, []byte{0}))
+		t.Logf("DBG warm-up put faults %d", majorFaults(t)-f0)
+		diag("other", 0, f0)
+	}
+	before := majorFaults(t)
+	for _, k := range plain {
 		require.NoError(t, tx.Put("plain", k, make([]byte, 100)))
-		diag("plain", i, f0)
 	}
 	for i, k := range dupKeys {
-		f0 := majorFaults(t)
 		require.NoError(t, tx.Put("dup", k, dupVals[i]))
-		diag("dup", i, f0)
 	}
 	require.Zero(t, majorFaults(t)-before)
 }
