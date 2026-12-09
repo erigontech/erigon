@@ -65,6 +65,12 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 	}
 
 	workers = min(workers, len(storage))
+	// largest tasks start first, so the longest one does not start last and hold back the accounts that wait on it
+	order := make([]int, len(storage))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return len(storage[b].entries) - len(storage[a].entries) })
 	var next atomic.Int64
 	g, gCtx := errgroup.WithContext(ctx)
 	if fanOutMin <= 0 {
@@ -81,10 +87,11 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 				if err := gCtx.Err(); err != nil {
 					return err
 				}
-				i := int(next.Add(1)) - 1
-				if i >= len(storage) {
+				k := int(next.Add(1)) - 1
+				if k >= len(storage) {
 					return nil
 				}
+				i := order[k]
 				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
 				if err != nil {
 					return err
