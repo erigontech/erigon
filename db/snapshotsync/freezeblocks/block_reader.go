@@ -333,6 +333,16 @@ func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx
 	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
+// BlockTxnHashes takes the block from BlockWithSenders: the backend sends it as RLP.
+func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
+	block, _, err := r.BlockWithSenders(ctx, tx, hash, blockHeight)
+	if err != nil || block == nil {
+		return nil, nil, 0, err
+	}
+	block, txnHashes, size := types.SplitTxnHashes(block)
+	return block, txnHashes, size, nil
+}
+
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
 	if err != nil {
@@ -1013,6 +1023,61 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 // Hash() call.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
+}
+
+// BlockTxnHashes reads a block without decoding its txns: the block holds its header, uncles and
+// withdrawals but no txns, txnHashes are the hashes of the stored txn encodings and size is the
+// encoded size of the whole block. The block is nil when it is not found.
+func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
+	maxBlockNumInFiles := r.FrozenBlocksInView(tx)
+	if blockHeight == 0 || maxBlockNumInFiles == 0 || blockHeight > maxBlockNumInFiles {
+		return rawdb.ReadBlockTxnHashes(tx, hash, blockHeight)
+	}
+	if r.sn == nil {
+		return nil, nil, 0, nil
+	}
+	seg, ok := r.viewSingleFile(tx, snaptype2.Headers, blockHeight)
+	if !ok {
+		return nil, nil, 0, nil
+	}
+	var buf []byte
+	h, buf, err := r.headerFromSnapshot(blockHeight, seg, buf)
+	if err != nil || h == nil {
+		return nil, nil, 0, err
+	}
+	if hash != emptyHash && h.Hash() != hash {
+		// see blockWithSenders: the requested block can still be in the db until this height is pruned
+		return rawdb.ReadBlockTxnHashes(tx, hash, blockHeight)
+	}
+	bodySeg, ok := r.viewSingleFile(tx, snaptype2.Bodies, blockHeight)
+	if !ok {
+		return nil, nil, 0, nil
+	}
+	b, baseTxnId, txCount, buf, err := r.bodyFromSnapshot(blockHeight, bodySeg, buf)
+	if err != nil || b == nil {
+		return nil, nil, 0, err
+	}
+	encodings := types.NewTxnEncodings(int(txCount))
+	defer encodings.Release()
+	txsLen := 0
+	if txCount != 0 {
+		txnSeg, ok := r.viewSingleFile(tx, snaptype2.Transactions, blockHeight)
+		if !ok {
+			return nil, nil, 0, fmt.Errorf("no transactions snapshot file for blockNum=%d, BlocksAvailableInView=%d", blockHeight, maxBlockNumInFiles)
+		}
+		ok, err = frozenTxns(baseTxnId, txCount, txnSeg, buf, func(_ uint32, _, txRlp []byte) error {
+			txsLen += types.TxnLenInBlock(txRlp)
+			return encodings.Add(txRlp)
+		})
+		if err != nil || !ok {
+			return nil, nil, 0, err
+		}
+	}
+	if h.WithdrawalsHash == nil && len(b.Withdrawals) == 0 {
+		b.Withdrawals = nil // see blockWithSenders
+	}
+	block = types.NewBlockFromStorage(h.Hash(), h, nil, b.Uncles, b.Withdrawals, nil)
+	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(h, txsLen, b.Uncles, b.Withdrawals), nil
 }
 
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {

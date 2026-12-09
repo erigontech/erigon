@@ -1694,3 +1694,39 @@ func TestReadBlockWithSendersAndTxnHashes(t *testing.T) {
 		require.Equal(t, txs[i].Hash(), txn.Hash(), "txn %d", i)
 	}
 }
+
+// A block read without decoding its txns has the hashes and size of the full block, and its
+// header, uncles and withdrawals.
+func TestReadBlockTxnHashes(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	defer tx.Rollback()
+
+	to := common.HexToAddress("0x1234")
+	txs := []types.Transaction{
+		types.NewTransaction(0, to, uint256.NewInt(100), 21000, uint256.NewInt(1000000000), []byte("legacy")),
+		&types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("dynamic fee")},
+			ChainID:  u256.Num1,
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		},
+	}
+	uncles := []*types.Header{{Number: *common.Num1, Extra: []byte("uncle")}}
+	withdrawals := []*types.Withdrawal{{Index: 1, Validator: 2, Address: to, Amount: 3}}
+	block := types.NewBlock(&types.Header{Number: *common.Num1, Extra: []byte("txn hashes")}, txs, uncles, nil, withdrawals, nil)
+	require.NoError(t, rawdb.WriteBlock(tx, block))
+
+	read, txnHashes, size, err := rawdb.ReadBlockTxnHashes(tx, block.Hash(), block.NumberU64())
+	require.NoError(t, err)
+	require.NotNil(t, read)
+	require.Equal(t, block.Hash(), read.Hash())
+	require.Empty(t, read.Transactions())
+	require.Equal(t, []common.Hash{txs[0].Hash(), txs[1].Hash()}, txnHashes)
+	require.Equal(t, uint64(block.Size()), size)
+	require.Equal(t, block.Uncles()[0].Hash(), read.Uncles()[0].Hash())
+	require.Equal(t, block.Withdrawals(), read.Withdrawals())
+
+	missing, _, _, err := rawdb.ReadBlockTxnHashes(tx, common.Hash{1}, 1)
+	require.NoError(t, err)
+	require.Nil(t, missing)
+}

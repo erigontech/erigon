@@ -104,6 +104,9 @@ type FullBlockReader interface {
 
 	// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash.
 	BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error)
+	// BlockTxnHashes reads a block without decoding its txns: the block holds no txns, txnHashes
+	// are their hashes and size is the encoded size of the whole block. The block is nil when not found.
+	BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error)
 
 	FrozenBlocks() uint64
 	// FrozenBlocksObserved reports the count and whether it was observed rather than defaulted.

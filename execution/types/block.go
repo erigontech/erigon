@@ -1304,25 +1304,50 @@ func (b *Block) DecodeRLP(s *rlp.Stream) error {
 }
 
 func (b *Block) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
-	// size of Header
-	headerLen := b.header.EncodingSize()
-	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
+	txsLen = EncodingSizeGenericList(b.transactions)
+	payloadSize, unclesLen, withdrawalsLen = blockPayloadSize(b.header, txsLen, b.uncles, b.withdrawals)
+	return payloadSize, txsLen, unclesLen, withdrawalsLen
+}
 
-	// size of Transactions
-	txsLen += EncodingSizeGenericList(b.transactions)
+// blockPayloadSize is the payload size of a block whose txn list content takes txsLen bytes.
+func blockPayloadSize(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) (payloadSize, unclesLen, withdrawalsLen int) {
+	headerLen := header.EncodingSize()
+	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
 	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
 
-	// size of Uncles
-	unclesLen += EncodingSizeGenericList(b.uncles)
+	unclesLen = EncodingSizeGenericList(uncles)
 	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
 
-	// size of Withdrawals
-	if b.withdrawals != nil {
-		withdrawalsLen += EncodingSizeGenericList(b.withdrawals)
+	if withdrawals != nil {
+		withdrawalsLen = EncodingSizeGenericList(withdrawals)
 		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
 	}
+	return payloadSize, unclesLen, withdrawalsLen
+}
 
-	return payloadSize, txsLen, unclesLen, withdrawalsLen
+// BlockSizeWithTxnsLen is Size for a block read without its txns, whose encodings in the block's
+// txn list take txsLen bytes (see TxnLenInBlock).
+func BlockSizeWithTxnsLen(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) uint64 {
+	payloadSize, _, _ := blockPayloadSize(header, txsLen, uncles, withdrawals)
+	return uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+}
+
+// SplitTxnHashes returns b without its txns, the hashes of its txns and its size.
+func SplitTxnHashes(b *Block) (*Block, []common.Hash, uint64) {
+	txnHashes := make([]common.Hash, len(b.transactions))
+	for i, txn := range b.transactions {
+		txnHashes[i] = txn.Hash()
+	}
+	return NewBlockFromStorage(b.Hash(), b.header, nil, b.uncles, b.withdrawals, nil), txnHashes, uint64(b.Size())
+}
+
+// TxnLenInBlock is the length that the stored encoding of a txn takes in a block's txn list: a
+// typed txn stored in its binary encoding is wrapped in an RLP string there.
+func TxnLenInBlock(stored []byte) int {
+	if len(stored) == 0 || stored[0] >= 0x80 {
+		return len(stored)
+	}
+	return rlp.StringLen(stored)
 }
 
 func (b *Block) EncodingSize() int {

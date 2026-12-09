@@ -683,3 +683,42 @@ func TestRemoteBackendBlockWithSendersAndTxnHashes(t *testing.T) {
 		}
 	}
 }
+
+// Without full transactions a block is served from its txn hashes, which are cached apart from the
+// decoded blocks: the response does not change, and the read does not put the decoded block in
+// blocksLRU, so it does not take the room of the callers that need the txns.
+func TestGetBlockWithoutFullTxnsUsesTxnHashesCache(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	marshal := func(b *ethapi.RPCBlock) string {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		return string(enc)
+	}
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := marshal(ethapi.RPCMarshalBlock(block, true, false))
+
+		byNumber, err := api.GetBlockByNumber(ctx, rpc.BlockNumber(num), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byNumber), "block %d by number", num)
+		byHash, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byHash), "block %d by hash", num)
+
+		_, inBlocks := api.blocksLRU.Get(block.Hash())
+		require.False(t, inBlocks, "block %d in blocksLRU", num)
+		if len(block.Transactions()) > 0 {
+			_, inHashes := api.blockTxnHashesLRU.Get(block.Hash())
+			require.True(t, inHashes, "block %d not in blockTxnHashesLRU", num)
+		}
+	}
+}

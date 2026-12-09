@@ -907,6 +907,33 @@ func readBlock(tx kv.Getter, hash common.Hash, number uint64, txnHashes bool) *t
 	return types.NewBlockFromStorage(hash, header, body.Transactions, body.Uncles, body.Withdrawals, nil)
 }
 
+// ReadBlockTxnHashes reads a block without decoding its txns: the block holds its header, uncles and
+// withdrawals but no txns, txnHashes are the hashes of the stored txn encodings and size is the
+// encoded size of the whole block. The block is nil when the header or body is unavailable.
+func ReadBlockTxnHashes(db kv.Getter, hash common.Hash, number uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
+	header := ReadHeader(db, hash, number)
+	if header == nil {
+		return nil, nil, 0, nil
+	}
+	body, firstTxId, txCount := ReadBody(db, hash, number)
+	if body == nil {
+		return nil, nil, 0, nil
+	}
+	encodings := types.NewTxnEncodings(int(txCount))
+	defer encodings.Release()
+	txsLen := 0
+	if txCount > 0 {
+		if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, v []byte) error {
+			txsLen += types.TxnLenInBlock(v)
+			return encodings.Add(v)
+		}); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	block = types.NewBlockFromStorage(hash, header, nil, body.Uncles, body.Withdrawals, nil)
+	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(header, txsLen, body.Uncles, body.Withdrawals), nil
+}
+
 // ReadBlock retrieves an entire block corresponding to the hash, assembling it
 // back from the stored header and body. If either part is unavailable, it returns nil.
 func ReadBlock(tx kv.Getter, hash common.Hash, number uint64) *types.Block {
