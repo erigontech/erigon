@@ -464,15 +464,17 @@ func (a *attachment) sign(from, to uint64, hash common.Hash) (sig []byte, err er
 }
 
 // refer stamps out, a rejection, with the stream's binding and the session's
-// validated cursor, unless another stream fenced the binding.
-func (a *attachment) refer(out *provepb.ServerFrame) {
+// validated cursor, or returns fence's refusal if another stream fenced the
+// binding.
+func (a *attachment) refer(out *provepb.ServerFrame) error {
 	a.svc.mu.Lock()
 	defer a.svc.mu.Unlock()
-	if a.fence() != nil {
-		return
+	if err := a.fence(); err != nil {
+		return err
 	}
 	tip, hash, _ := a.sess.tip()
 	r := out.GetRejected()
 	out.SessionId, out.Epoch = bytes.Clone(a.sess.id[:]), a.epoch
 	r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
+	return nil
 }

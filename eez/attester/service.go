@@ -580,21 +580,26 @@ func (a *attachment) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFram
 }
 
 // reject answers f with err's code; bound refers the rejection to the
-// stream's binding and the session's validated cursor, unless fenced.
+// stream's binding and the session's validated cursor, or, another stream
+// having fenced the binding, answers ABORTED: the operation is superseded,
+// however it failed (control-RPC SPEC §4).
 func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
 	rf := refusalOf(err)
 	if rf.malformed {
 		a.client.malformed(time.Now())
 	}
-	r := &provepb.Rejected{Code: int32(rf.code), Message: truncate(err.Error())}
+	r := &provepb.Rejected{}
+	out := &provepb.ServerFrame{RequestId: f.GetRequestId(), Kind: &provepb.ServerFrame_Rejected{Rejected: r}}
+	if bound && a.sess != nil {
+		if fenced := a.refer(out); fenced != nil {
+			err, rf = fenced, refusalOf(fenced)
+		}
+	}
+	r.Code, r.Message = int32(rf.code), truncate(err.Error())
 	if rf.detail != nil {
 		if d, merr := proto.Marshal(rf.detail); merr == nil {
 			r.Details = d
 		}
-	}
-	out := &provepb.ServerFrame{RequestId: f.GetRequestId(), Kind: &provepb.ServerFrame_Rejected{Rejected: r}}
-	if bound && a.sess != nil {
-		a.refer(out)
 	}
 	logf := a.svc.logger.Debug
 	if !rf.expected {

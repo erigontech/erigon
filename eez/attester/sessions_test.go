@@ -161,10 +161,12 @@ func TestOnlyTheOwnerResumes(t *testing.T) {
 	require.NotNil(t, r.GetReady())
 }
 
-// gated is an L1 whose first call waits for release.
+// gated is an L1 whose first call waits for release, then fails with err if
+// set.
 type gated struct {
 	*recording.MemoryChain
 	entered, release chan struct{}
+	err              error
 	once             sync.Once
 }
 
@@ -175,6 +177,9 @@ func (g *gated) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byt
 		close(g.entered)
 		select {
 		case <-g.release:
+			if g.err != nil {
+				return nil, g.err
+			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -183,38 +188,46 @@ func (g *gated) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byt
 }
 
 // TestFencedFinalizeSignsNothing: a finalization that a Resume on another
-// stream supersedes while it runs signs nothing and leaves the session as
-// it was, to finalize on the new stream.
+// stream supersedes while it runs is refused ABORTED, however its L1 check
+// ends, signs nothing and leaves the session as it was, to finalize on the
+// new stream.
 func TestFencedFinalizeSignsNothing(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
-	cfg := w.config(t)
-	l1 := &gated{MemoryChain: cfg.L1.(*recording.MemoryChain), entered: make(chan struct{}), release: make(chan struct{})}
-	cfg.L1 = l1
-	svc, err := New(t.Context(), cfg)
-	require.NoError(t, err)
-	a := streamOf(t, svc, "")
-	ready, _ := a.handle(t.Context(), w.begin(t))
-	w.validate(t, a, ready.SessionId, 1)
-	signed := svc.metrics.signed.GetValueUint64()
-	superseded := make(chan *provepb.ServerFrame)
-	go func() {
-		r, _ := a.handle(t.Context(), w.finalize(ready.SessionId, 50, w.terminal().Time))
-		superseded <- r
-	}()
-	<-l1.entered
-	b := streamOf(t, svc, "")
-	r, _ := b.handle(t.Context(), resume(ready.SessionId, 51))
-	require.NotNil(t, r.GetReady())
-	close(l1.release)
-	r = <-superseded
-	require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
-	require.Empty(t, r.SessionId)
-	require.Equal(t, signed, svc.metrics.signed.GetValueUint64())
-	f := w.finalize(ready.SessionId, 52, w.terminal().Time)
-	f.Epoch = 2
-	r, done := b.handle(t.Context(), f)
-	require.True(t, done)
-	require.Equal(t, w.minedProof, r.GetProof().GetProof())
+	for _, c := range []struct {
+		name string
+		err  error
+	}{{"check passes", nil}, {"check fails", l1.ErrReverted}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := loadWindow(t, "captured-devnet-mixed-774")
+			cfg := w.config(t)
+			chain := &gated{MemoryChain: cfg.L1.(*recording.MemoryChain), entered: make(chan struct{}), release: make(chan struct{}), err: c.err}
+			cfg.L1 = chain
+			svc, err := New(t.Context(), cfg)
+			require.NoError(t, err)
+			a := streamOf(t, svc, "")
+			ready, _ := a.handle(t.Context(), w.begin(t))
+			w.validate(t, a, ready.SessionId, 1)
+			signed := svc.metrics.signed.GetValueUint64()
+			superseded := make(chan *provepb.ServerFrame)
+			go func() {
+				r, _ := a.handle(t.Context(), w.finalize(ready.SessionId, 50, w.terminal().Time))
+				superseded <- r
+			}()
+			<-chain.entered
+			b := streamOf(t, svc, "")
+			r, _ := b.handle(t.Context(), resume(ready.SessionId, 51))
+			require.NotNil(t, r.GetReady())
+			close(chain.release)
+			r = <-superseded
+			require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+			require.Empty(t, r.SessionId)
+			require.Equal(t, signed, svc.metrics.signed.GetValueUint64())
+			f := w.finalize(ready.SessionId, 52, w.terminal().Time)
+			f.Epoch = 2
+			r, done := b.handle(t.Context(), f)
+			require.True(t, done)
+			require.Equal(t, w.minedProof, r.GetProof().GetProof())
+		})
+	}
 }
 
 // TestComposerResumes: Erigon's composer proves its next window on the
