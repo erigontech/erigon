@@ -635,6 +635,11 @@ func (dt *DomainRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *Domain
 		name:      dt.d.Name,
 		h:         dt.ht.newWriter(db, tmpdir, discardHistory),
 	}
+	// Receipt backfill can run behind execution. Even a writer that saw files
+	// must check for a newer reservation in its write transaction.
+	if isReceiptDomain(w.name) {
+		w.visibleEnd = dt.files.EndTxNum()
+	}
 	return w
 }
 
@@ -642,7 +647,9 @@ type DomainBufferedWriter struct {
 	values *etl.Collector
 	name   kv.Domain
 
-	discard bool
+	discard      bool
+	minWriteStep kv.Step
+	visibleEnd   uint64
 
 	valsTable string
 
@@ -686,6 +693,12 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return nil
 	}
 
+	if isReceiptDomain(w.name) {
+		if err := w.checkSnapshotWrite(tx); err != nil {
+			return err
+		}
+	}
+
 	valuesCursor, err := tx.RwCursor(w.valsTable)
 	if err != nil {
 		return err
@@ -712,6 +725,9 @@ func (w *DomainBufferedWriter) valsCollector() *etl.Collector {
 func (w *DomainBufferedWriter) addValue(k, value []byte, step kv.Step) error {
 	if w.discard {
 		return nil
+	}
+	if isReceiptDomain(w.name) && (w.values == nil || step < w.minWriteStep) {
+		w.minWriteStep = step
 	}
 	w.aux = append(binary.BigEndian.AppendUint64(w.aux[:0], ^uint64(step)), value...)
 	return w.valsCollector().Collect(k, w.aux)

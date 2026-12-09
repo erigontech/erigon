@@ -522,7 +522,7 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 	// TblPruningValsProg survives and would make the post-rebuild prune short-circuit
 	// (prs.TxTo >= txTo && Done), so the re-written history never gets pruned.
 	for _, table := range tables {
-		if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
+		if err := dbstate.ResetSnapshotProgress(tx, table); err != nil {
 			return err
 		}
 	}

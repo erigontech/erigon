@@ -1053,17 +1053,47 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 
 var errStepNotReady = errors.New("step not ready")
 
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
-	// Pin worker counts while collation and building read compressor settings.
-	a.LockWorkersEditing()
-	defer a.UnlockWorkersEditing()
-
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RwDB, step kv.Step, collateToTxNum uint64, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
 	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
 		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
 			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
 			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
 		return errStepNotReady
 	}
+	ac := a.BeginFilesRo()
+	defer ac.Close()
+	var domains [kv.DomainLen]*Domain
+	for id, d := range a.d {
+		if !d.Enabled {
+			continue
+		}
+		next := ac.d[id].FirstStepNotInFiles()
+		if step < next {
+			continue
+		}
+		if isReceiptDomain(d.Name) {
+			ready, err := d.prepareReceiptStep(ctx, db, next, step)
+			if err != nil {
+				return fmt.Errorf("preparing %s snapshot: %w", d.Name, err)
+			}
+			if !ready {
+				continue
+			}
+		}
+		domains[id] = d
+	}
+	// A late first file may wait for the MDBX writer. Keep the shared build
+	// permit available to block snapshots until collation can start.
+	if limiter != nil {
+		if err := limiter.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer limiter.Release(1)
+	}
+	// Pin worker counts while collation and building read compressor settings.
+	a.LockWorkersEditing()
+	defer a.UnlockWorkersEditing()
+
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
 
 	var (
@@ -1077,29 +1107,11 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	g, workerCtx := errgroup.WithContext(ctx)
 	g.SetLimit(a.workers.getCollateAndBuild())
 
-	ac := a.BeginFilesRo()
-	defer ac.Close()
-	for id, d := range a.d {
-		if !d.Enabled {
+	for _, d := range domains {
+		if d == nil {
 			continue
 		}
-
-		firstStepNotInFiles := ac.d[id].FirstStepNotInFiles()
-		if step < firstStepNotInFiles {
-			continue
-		}
-
 		g.Go(func() error {
-			if firstStepNotInFiles == 0 && step > 0 && (d.Name == kv.ReceiptDomain || d.Name == kv.RCacheDomain) {
-				var first kv.Step
-				err := db.View(workerCtx, func(tx kv.Tx) (err error) {
-					first, err = d.firstReceiptStepInDB(tx)
-					return err
-				})
-				if err != nil || first != step {
-					return err
-				}
-			}
 			var collation Collation
 			if err := db.View(workerCtx, func(tx kv.Tx) (err error) {
 				collation, err = d.collate(workerCtx, step, txFrom, txTo, tx)
@@ -1167,7 +1179,7 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	return nil
 }
 
-func (a *Aggregator) BuildFiles(db kv.RoDB, toTxNum, collateToTxNum uint64) error {
+func (a *Aggregator) BuildFiles(db kv.RwDB, toTxNum, collateToTxNum uint64) error {
 	finished, _ := a.buildFilesInBackground(db, toTxNum, true, collateToTxNum)
 	if !(a.buildingFiles.Load() || a.mergingFiles.Load()) {
 		return nil
@@ -1196,7 +1208,7 @@ Loop:
 }
 
 // [from, to)
-func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
+func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RwDB, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
 	if ok := a.buildingFiles.CompareAndSwap(false, true); !ok {
 		return nil
 	}
@@ -1206,7 +1218,7 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil); err != nil {
+			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil, nil); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2268,14 +2280,14 @@ func (a *Aggregator) SetProduceMod(produce bool) {
 	a.produce = produce
 }
 
-func (a *Aggregator) BuildFilesInBackground(db kv.RoDB, toTxNum, collateToTxNum uint64) chan struct{} {
+func (a *Aggregator) BuildFilesInBackground(db kv.RwDB, toTxNum, collateToTxNum uint64) chan struct{} {
 	finished, _ := a.buildFilesInBackground(db, toTxNum, true, collateToTxNum)
 	return finished
 }
 
 // Returns a channel which is closed when aggregation is done and whether it started.
 // toTxNum only gates the "enough new data" early exit; collateToTxNum caps each built step.
-func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge bool, collateToTxNum uint64) (chan struct{}, bool) {
+func (a *Aggregator) buildFilesInBackground(db kv.RwDB, toTxNum uint64, doMerge bool, collateToTxNum uint64) (chan struct{}, bool) {
 	fin := make(chan struct{})
 
 	if dbg.NoBackgroundMaintenance() {
@@ -2304,20 +2316,9 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 
 	step := kv.Step(a.EndTxNumMinimax() / a.StepSize())
 
+	limiter := a.snapshotBuildSema
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
-
-		if a.snapshotBuildSema != nil {
-			// we are inside own goroutine - it's fine to block here
-			if err := a.snapshotBuildSema.Acquire(a.ctx, 1); err != nil { // TODO: not sure if this ctx is correct
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, common.ErrStopped) {
-					a.logger.Warn("[snapshots] buildFilesInBackground", "err", err)
-				}
-				close(fin)
-				return //nolint
-			}
-			defer a.snapshotBuildSema.Release(1)
-		}
 
 		lastInDB := max(
 			lastIdInDB(db, a.d[kv.AccountsDomain]),
@@ -2400,7 +2401,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 		// - to remove old data from db as early as possible
 		// - during files build, may happen commit of new data. on each loop step getting latest id in db
 		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, fin); err != nil {
+			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, limiter, fin); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2973,6 +2974,18 @@ func (at *AggregatorRoTx) DebugTraceKey(ctx context.Context, domain kv.Domain, k
 }
 
 func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) error {
+	// Check both receipt reservations before changing any domain. A late first
+	// snapshot freezes its range before its file is visible.
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		reservation, _, err := readReceiptSnapshotReservation(tx, at.d[domain].d.ValuesTable)
+		if err != nil {
+			return err
+		}
+		if txNumUnwindTo < reservation.frozenEnd {
+			return fmt.Errorf("cannot unwind to txNum %d: %s snapshot reservation ends at %d", txNumUnwindTo, domain, reservation.frozenEnd)
+		}
+	}
+
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 
