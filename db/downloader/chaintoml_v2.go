@@ -170,6 +170,17 @@ type DomainFileEntry struct {
 	Hash  string `toml:"hash"`
 	Trust string `toml:"trust"`
 
+	// Root is the hex-encoded content root: SHA-256 over 16 KiB blocks with
+	// the leaf layer zero-padded to a power of two. Hash says where to fetch
+	// the bytes; Root says which bytes they are. Being a function of content
+	// alone is what lets two producers record the same value without
+	// coordinating, and what a residency claim keys on. Empty when the
+	// producer has not computed it yet.
+	Root string `toml:"root,omitempty"`
+
+	// Size is the file's length in bytes, which Root does not carry.
+	Size uint64 `toml:"size,omitempty"`
+
 	// ProofRoot is the hex-encoded state-trie root recorded inside this
 	// file (currently populated for commitment-domain primaries — the
 	// `state` key carries this for every step boundary regardless of
@@ -218,6 +229,10 @@ type BlockFileEntry struct {
 	Range [2]uint64 `toml:"range,omitempty"`
 	Hash  string    `toml:"hash"`
 	Trust string    `toml:"trust,omitempty"`
+	// Root and Size are the content root and length; see
+	// DomainFileEntry.Root.
+	Root string `toml:"root,omitempty"`
+	Size uint64 `toml:"size,omitempty"`
 	// ProofRoot is hex-encoded; empty for the canonical block files
 	// today. Reserved for a future history-proof commitment.
 	ProofRoot string `toml:"proof_root,omitempty"`
@@ -236,6 +251,10 @@ type CaplinFileEntry struct {
 	Name  string `toml:"name"`
 	Hash  string `toml:"hash"`
 	Trust string `toml:"trust,omitempty"`
+	// Root and Size are the content root and length; see
+	// DomainFileEntry.Root.
+	Root string `toml:"root,omitempty"`
+	Size uint64 `toml:"size,omitempty"`
 }
 
 // ForkActivation is one entry in the manifest's activated continuous fork
@@ -790,6 +809,20 @@ func NewParentCutSection(jsonBytes []byte) *ParentCutSection {
 //     fields
 //
 // Output is sorted by Name for deterministic comparison.
+// blockEntryKeys is every field a typed [[blocks]] table may carry. The
+// section decodes into an untyped value, so the manifest-wide strict decode
+// never sees it and a misspelled key would otherwise be read as absent.
+var blockEntryKeys = map[string]struct{}{
+	"name":                {},
+	"range":               {},
+	"hash":                {},
+	"trust":               {},
+	"proof_root":          {},
+	"pending_replacement": {},
+	"root":                {},
+	"size":                {},
+}
+
 func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
 	if raw == nil {
 		return nil, nil
@@ -821,6 +854,11 @@ func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
 			if !ok {
 				return nil, fmt.Errorf("typed blocks entry: not a table (got %T)", item)
 			}
+			for key := range m {
+				if _, known := blockEntryKeys[key]; !known {
+					return nil, fmt.Errorf("typed blocks entry: unknown field %q", key)
+				}
+			}
 			entry := BlockFileEntry{}
 			if s, ok := m["name"].(string); ok {
 				entry.Name = s
@@ -833,6 +871,15 @@ func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
 			}
 			if s, ok := m["proof_root"].(string); ok {
 				entry.ProofRoot = s
+			}
+			if s, ok := m["root"].(string); ok {
+				entry.Root = s
+			}
+			if n, ok := tomlToUint64(m["size"]); ok {
+				entry.Size = n
+			}
+			if b, ok := m["pending_replacement"].(bool); ok {
+				entry.PendingReplacement = b
 			}
 			if rng, ok := m["range"].([]any); ok && len(rng) == 2 {
 				if from, ok := tomlToUint64(rng[0]); ok {
