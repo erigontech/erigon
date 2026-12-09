@@ -411,12 +411,6 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	newConsolidations := solid.NewStaticListSSZ[*solid.ConsolidationRequest](int(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	newBuilderDeposits := solid.NewStaticListSSZ[*solid.BuilderDepositRequest](int(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	newBuilderExits := solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
-	var newValidatorPQRegistrations *ValidatorPQRegistrationRequests
-	var newBuilderPQRegistrations *BuilderPQRegistrationRequests
-	if e.effectiveVersion() == clparams.EIP8483Version {
-		newValidatorPQRegistrations = NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(132))
-		newBuilderPQRegistrations = NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(100))
-	}
 	if e.effectiveVersion() >= clparams.GloasVersion {
 		newDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.DepositRequest](progressiveRequestDecodeLimit(solid.SizeDepositRequest), solid.SizeDepositRequest)
 		newWithdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)
@@ -438,11 +432,21 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 		Consolidations:                  newConsolidations,
 		BuilderDeposits:                 newBuilderDeposits,
 		BuilderExits:                    newBuilderExits,
-		ValidatorPQRegistrationRequests: newValidatorPQRegistrations,
-		BuilderPQRegistrationRequests:   newBuilderPQRegistrations,
+		ValidatorPQRegistrationRequests: NewValidatorPQRegistrationRequests(progressiveRequestDecodeLimit(132)),
+		BuilderPQRegistrationRequests:   NewBuilderPQRegistrationRequests(progressiveRequestDecodeLimit(100)),
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return err
+	}
+	if e.effectiveVersion() != clparams.EIP8483Version {
+		if c.ValidatorPQRegistrationRequests != nil && c.ValidatorPQRegistrationRequests.Len() > 0 {
+			return errors.New("validator_pq_registrations must be empty outside EIP-8483")
+		}
+		if c.BuilderPQRegistrationRequests != nil && c.BuilderPQRegistrationRequests.Len() > 0 {
+			return errors.New("builder_pq_registrations must be empty outside EIP-8483")
+		}
+		c.ValidatorPQRegistrationRequests = nil
+		c.BuilderPQRegistrationRequests = nil
 	}
 	c.Deposits = coalesceExecutionRequestList(c.Deposits, newDeposits)
 	c.Withdrawals = coalesceExecutionRequestList(c.Withdrawals, newWithdrawals)
