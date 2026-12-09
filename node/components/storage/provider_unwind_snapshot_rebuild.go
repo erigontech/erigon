@@ -273,6 +273,7 @@ func sliceStraddleSeg(ctx context.Context, oldFI snaptype.FileInfo, newToBlock u
 // recomputes header.Hash() from the RLP it iterates).
 func buildStraddleAccessor(ctx context.Context, newFI snaptype.FileInfo, chainCfg *chain.Config, tmpDir string, logger log.Logger) error {
 	prog := &background.Progress{}
+	logger.Info("[accessor-origin] building an accessor", "site", "unwind-straddle", "file", newFI.Name())
 	if err := newFI.Type.BuildIndexes(ctx, newFI, nil, chainCfg, tmpDir, prog, log.LvlInfo, logger); err != nil {
 		return fmt.Errorf("BuildIndexes(%s): %w", newFI.Name(), err)
 	}

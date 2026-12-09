@@ -1214,6 +1214,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, salt 
 
 	p := &background.Progress{}
 
+	logger.Info("[accessor-origin] building an accessor", "site", "block-dump", "file", f.Name())
 	if err := f.Type.BuildIndexesWithSalt(ctx, f, salt, nil, chainConfig, tmpDir, p, lvl, logger); err != nil {
 		// Compress succeeded, .seg is on disk, .idx build failed
 		// (including ctx.Canceled from CancelInFlight). Remove the .seg

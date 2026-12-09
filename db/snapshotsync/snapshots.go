@@ -2434,6 +2434,7 @@ func (s *BaseRoSnapshots) IndexMissed(ctx context.Context, logPrefix, tmpDir str
 			p := &background.Progress{}
 			ps.Add(p)
 			defer ps.Delete(p)
+			logger.Info("[accessor-origin] building an accessor", "site", "index-missed", "file", job.info.Name())
 			if err := job.t.BuildIndexes(gCtx, job.info, job.indexBuilder, chainConfig, tmpDir, p, log.LvlInfo, logger); err != nil {
 				// unsuccessful indexing should allow other indexing to finish
 				fmu.Lock()

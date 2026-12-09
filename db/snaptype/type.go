@@ -720,6 +720,7 @@ func ExtractRange(ctx context.Context, f FileInfo, extractor RangeExtractor, ind
 
 	p := &background.Progress{}
 
+	logger.Info("[accessor-origin] building an accessor", "site", "snaptype.ExtractRange", "file", f.Name())
 	if err := f.Type.BuildIndexes(ctx, f, indexBuilder, chainConfig, tmpDir, p, lvl, logger); err != nil {
 		return lastKeyValue, err
 	}
