@@ -134,13 +134,19 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, fmt.Errorf("%w: slot %d, decoded version %s", errBlockForkSchemaSlotMismatch, slot, responseChunk.Version())
 		}
-		// By-root requests have no slot range. For range requests, compare offsets
-		// because start + count can overflow uint64.
-		if rangeStart != nil && (slot < *rangeStart || slot-*rangeStart >= count) {
-			// Some peers fill empty slots with later blocks. Let Sentinel keep
-			// them connected when few peers are available.
-			b.banPeer(ctx, pid)
-			return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
+		// By-root requests can list roots in any slot order.
+		if rangeStart != nil {
+			// Compare offsets because start + count can overflow uint64.
+			if slot < *rangeStart || slot-*rangeStart >= count {
+				// Some peers fill empty slots with later blocks. Let Sentinel keep
+				// them connected when few peers are available.
+				b.banPeer(ctx, pid)
+				return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
+			}
+			if i > 0 && slot <= responsePacket[i-1].Block.Slot {
+				b.banPeer(ctx, pid)
+				return nil, fmt.Errorf("%w: block slots not strictly increasing (%d then %d)", ErrInvalidResponse, responsePacket[i-1].Block.Slot, slot)
+			}
 		}
 		responsePacket[i] = responseChunk
 	}
@@ -354,7 +360,8 @@ func (b *BeaconRpcP2P) SendBlobsSidecarByRangerReq(ctx context.Context, start, c
 }
 
 // SendBeaconBlocksByRangeReq requests blocks for count slots beginning at start.
-// Empty slots are skipped. A block outside the range invalidates the whole response.
+// Slots must be in range and strictly increasing, with gaps for empty slots.
+// A violation invalidates the whole reply.
 func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 	data, err := encodeBlocksByRangeRequest(start, count)
 	if err != nil {

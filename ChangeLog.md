@@ -14,7 +14,7 @@
 
 ### Changed
 
-- Caplin discards the entire block-range reply if any block falls outside the requested slots. Peers running Caplin v3.0.0 through v3.7.1 can send such replies when a slot is empty. Sentinel bans the sender for 30 minutes if at least 32 peers are active (#27510).
+- Caplin discards the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty (#27510).
 
 # Erigon v3.9.0 — TBD
 

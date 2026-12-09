@@ -1137,15 +1137,17 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
 	const count = 3
 	for _, tc := range []struct {
-		name  string
-		start uint64
-		slots []uint64
-		valid bool
+		name    string
+		start   uint64
+		slots   []uint64
+		wantErr string
 	}{
-		{name: "before start", start: start, slots: []uint64{start - 1}},
-		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}},
-		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}, valid: true},
-		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}, valid: true},
+		{name: "before start", start: start, slots: []uint64{start - 1}, wantErr: "outside requested range"},
+		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}, wantErr: "outside requested range"},
+		{name: "duplicate slot", start: start, slots: []uint64{start, start + 1, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "descending slots", start: start, slots: []uint64{start, start + 2, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}},
+		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var response bytes.Buffer
@@ -1161,13 +1163,14 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 			client.sentinel = sentinel
 			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
 			require.Equal(t, "malicious-peer", peer)
-			if tc.valid {
+			if tc.wantErr == "" {
 				require.NoError(t, err)
 				require.Len(t, blocks, len(tc.slots))
 				require.Equal(t, []string{peer}, sentinel.rewardedPeers)
 				return
 			}
 			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.ErrorContains(t, err, tc.wantErr)
 			require.Nil(t, blocks)
 			require.Equal(t, peer, sentinel.softBannedPeer)
 			require.Empty(t, sentinel.bannedPeer)
@@ -1369,11 +1372,19 @@ func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
 
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
+	earlier := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+	earlier.Block.Slot = slot - 1
+	earlierRoot, err := earlier.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, valid.WriteByte(0))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&valid, earlier, fuluDigest[:]...))
 	blockSentinel := &blockResponseSentinel{response: valid.Bytes()}
 	blockClient := &BeaconRpcP2P{ctx: t.Context(), sentinel: blockSentinel, beaconConfig: &cfg, ethClock: clock}
-	blocks, blockPeer, err := blockClient.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{blockRoot})
+	blocks, blockPeer, err := blockClient.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{blockRoot, earlierRoot})
 	require.NoError(t, err)
-	require.Len(t, blocks, 1)
+	require.Len(t, blocks, 2)
+	require.Equal(t, slot, blocks[0].Block.Slot)
+	require.Equal(t, earlier.Block.Slot, blocks[1].Block.Slot)
 	require.Equal(t, []string{blockPeer}, blockSentinel.rewardedPeers)
 
 	denebDigest, err := clock.ComputeForkDigest(cfg.DenebForkEpoch)

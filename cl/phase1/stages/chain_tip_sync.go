@@ -1,7 +1,6 @@
 package stages
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -129,10 +128,6 @@ func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count ui
 	if len(blocks) == 0 {
 		return nil, nil
 	}
-
-	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
-		return cmp.Compare(a.Block.Slot, b.Block.Slot)
-	})
 
 	// Return the blocks and the peer ID wrapped in a PeeredObject
 	return &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{
@@ -352,8 +347,6 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsStrictlyIncreasing(blocks):
-			return nil, errors.New("response slots not increasing")
 		}
 		fetched = append(fetched, blocks...)
 		if linked, ok := linkedAncestors(cfg, fetched, orphan.Block.ParentRoot); ok {
@@ -365,15 +358,6 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 		return nil, fmt.Errorf("request cap of %d reached", maxAncestorLookupRequests)
 	}
 	return nil, errors.New("window does not link the orphan to a known block")
-}
-
-func slotsStrictlyIncreasing(blocks []*cltypes.SignedBeaconBlock) bool {
-	for i := 1; i < len(blocks); i++ {
-		if blocks[i].Block.Slot <= blocks[i-1].Block.Slot {
-			return false
-		}
-	}
-	return true
 }
 
 // linkedAncestors returns the blocks that chain by parent root from missing down to a block fork

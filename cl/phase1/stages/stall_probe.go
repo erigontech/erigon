@@ -56,7 +56,7 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 					cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
 				}
 				emptyPeer = pid
-			case slotsStrictlyIncreasing(blocks):
+			default:
 				cfg.forkChoice.ClearStallObserved()
 			}
 		}
