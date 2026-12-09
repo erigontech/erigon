@@ -584,7 +584,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
-	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait)
+	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, execmodule.DefaultReadinessWait)
 	if err != nil {
 		return nil, err
 	}
@@ -616,7 +616,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	block := types.NewBlockFromStorageWithBinaryTxs(blockHash, &header, transactions, txs, nil /* uncles */, withdrawals, blockAccessList)
 	if possibleStatus != nil {
 		// Decided without the lock: a forkchoice update or another payload may have changed the validated state since.
-		if possibleStatus, err = e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait); err != nil {
+		if possibleStatus, err = e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, execmodule.DefaultReadinessWait); err != nil {
 			return nil, err
 		}
 		if possibleStatus != nil {
@@ -661,10 +661,6 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	validated = onValid != nil && payloadStatus.Status == engine_types.ValidStatus
 	return payloadStatus, nil
 }
-
-// defaultReadinessWait is how long a request waits for a busy execution module before answering
-// SYNCING.
-const defaultReadinessWait = 500 * time.Millisecond
 
 // maxAttributesReadinessWait bounds the longer readiness wait used when payload attributes are
 // present (see forkchoiceUpdated). A full slot is too long on chains with long slot times: it can
@@ -905,7 +901,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 	}
 
 	e.logger.Debug("[ForkChoiceUpdated] processing new request", newReqLogInfoArgs...)
-	readinessWait := defaultReadinessWait
+	readinessWait := execmodule.DefaultReadinessWait
 	if payloadAttributes != nil {
 		// The module may still be committing or pruning after an earlier VALID response.
 		// A SYNCING response has no payload ID, so allow a longer readiness wait for builds.
@@ -1227,7 +1223,7 @@ func (e *EngineServer) validateChain(ctx context.Context, block *types.Block, wi
 		return e.executionService.ValidateChain(ctx, block)
 	}
 	blockHash := block.Hash()
-	result, view, err := e.executionService.ValidateChainAndView(ctx, block, defaultReadinessWait, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+	result, view, err := e.executionService.ValidateChainAndView(ctx, block, execmodule.DefaultReadinessWait, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
 		result, err := e.payloadWitnesses.BuildPayloadWitness(ctx, blockHash, func(ctx context.Context) (*jsonrpc.ExecutionWitnessResult, error) {
 			return e.witnessBuilder.ValidatedBlockWitness(ctx, blockTx, parentState, blockHash)
 		})

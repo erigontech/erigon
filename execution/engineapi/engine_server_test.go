@@ -1776,7 +1776,7 @@ func TestQuickStatusHeaderLookup(t *testing.T) {
 			if test.newPayload {
 				knownParent = parent
 			}
-			_, err := srv.getQuickPayloadStatusIfPossible(ctx, blockHash, test.number, parentHash, knownParent, test.newPayload, defaultReadinessWait)
+			_, err := srv.getQuickPayloadStatusIfPossible(ctx, blockHash, test.number, parentHash, knownParent, test.newPayload, execmodule.DefaultReadinessWait)
 			require.NoError(t, err)
 			require.Equal(t, 1, lookups)
 		})
@@ -1810,7 +1810,7 @@ func TestQuickStatusCanonicalLookup(t *testing.T) {
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
 			srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, nil, 0, 0)
 
-			status, err := srv.getQuickPayloadStatusIfPossible(t.Context(), blockHash, header.Number.Uint64(), header.ParentHash, nil, test.newPayload, defaultReadinessWait)
+			status, err := srv.getQuickPayloadStatusIfPossible(t.Context(), blockHash, header.Number.Uint64(), header.ParentHash, nil, test.newPayload, execmodule.DefaultReadinessWait)
 			if test.newPayload {
 				require.ErrorIs(t, err, lookupErr)
 			} else {

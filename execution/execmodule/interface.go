@@ -30,6 +30,9 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
+// DefaultReadinessWait is how long payload and forkchoice requests normally wait for a busy execution module.
+const DefaultReadinessWait = 500 * time.Millisecond
+
 // ExecutionStatus is a native equivalent of the proto ExecutionStatus enum.
 // The numeric values intentionally match the proto constants for easy conversion.
 type ExecutionStatus int32
@@ -147,6 +150,7 @@ type ExecutionModule interface {
 	// Verify the header hash against the payload's claimed block hash and pass the header's hash and number.
 	// Call it only for an error in the block itself. A caller can supply the wrong expected blob hashes
 	// for a valid block.
+	// It waits up to [DefaultReadinessWait] for a busy module. Once cleanup starts, it uses ctx.
 	PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error
 
 	// ValidateChain validates the chain ending at block.

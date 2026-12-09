@@ -953,8 +953,11 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 
 func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
 	// An insertion can hold the semaphore before its header is visible to readers.
-	if err := e.semaphore.Acquire(ctx, 1); err != nil {
-		return err
+	acquireCtx, cancel := context.WithTimeout(ctx, DefaultReadinessWait)
+	err := e.semaphore.Acquire(acquireCtx, 1)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("waiting to purge bad block: %w", err)
 	}
 	defer e.semaphore.Release(1)
 

@@ -17,8 +17,10 @@
 package execmodule
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -56,6 +58,24 @@ func TestPurgeBadBlockWaitsForInsertion(t *testing.T) {
 		bodies, err := e.GetBodiesByHashes(ctx, []common.Hash{block.Hash()})
 		require.NoError(t, err)
 		require.Equal(t, []*types.RawBody{nil}, bodies)
+	})
+}
+
+func TestPurgeBadBlockBoundsWaitForBusyModule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &ExecModule{semaphore: semaphore.NewWeighted(1)}
+		require.True(t, e.semaphore.TryAcquire(1))
+		defer e.semaphore.Release(1)
+
+		for _, callerTimeout := range []time.Duration{time.Second, 100 * time.Millisecond} {
+			ctx, cancel := context.WithTimeout(t.Context(), callerTimeout)
+			start := time.Now()
+			err := e.PurgeBadBlock(ctx, common.Hash{1}, 1)
+			cancel()
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, min(500*time.Millisecond, callerTimeout), time.Since(start))
+		}
 	})
 }
 
