@@ -193,7 +193,7 @@ func TestGloasELImportPublishesClaimedColumnsAfterAFailedWrite(t *testing.T) {
 
 func TestGloasELImportRetriesAClaimedColumnWhosePublishFailed(t *testing.T) {
 	b, engine, peerDas, _ := setupELBlobsBlockService(t)
-	service, publisher, _ := newColumnClaimTestService(t)
+	service, publisher, _ := newGloasClaimTestService(t)
 	b.dataColumns = service
 	published := recordPublishes(publisher, errors.New("topic not found"))
 	block, root, hashes := elBlobsTestBlock(t, clparams.GloasVersion, 2)

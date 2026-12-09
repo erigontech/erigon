@@ -43,9 +43,9 @@ func gloasSeenKey(sidecar *cltypes.DataColumnSidecar) seenGloasSidecarKey {
 	return seenGloasSidecarKey{beaconBlockRoot: sidecar.BeaconBlockRoot, index: sidecar.Index}
 }
 
-// newColumnClaimTestService returns an EL publish test service that maps column indices to subnets modulo the subnet
+// newGloasClaimTestService returns an EL publish test service that maps column indices to subnets modulo the subnet
 // count and answers every fork digest with elTestDigest.
-func newColumnClaimTestService(t *testing.T) (*dataColumnSidecarService, *gossipmock.MockGossip, *eth_clock.MockEthereumClock) {
+func newGloasClaimTestService(t *testing.T) (*dataColumnSidecarService, *gossipmock.MockGossip, *eth_clock.MockEthereumClock) {
 	t.Helper()
 	service, publisher, clock, _ := newELPublishTestService(t)
 	original := computeSubnetForDataColumnSidecar
@@ -109,12 +109,9 @@ func TestPublishColumnsPublishesUnseenColumnsAndMarksThemSeen(t *testing.T) {
 	fresh, seen := elBuiltSidecar(100, 3), elBuiltSidecar(100, 70)
 	// A sidecar for (slot, proposer, index) already arrived on gossip.
 	service.seenSidecar.Add(seenSidecarKey{slot: 100, proposerIndex: 7, index: 70}, struct{}{})
-	encoded, err := fresh.EncodeSSZ(nil)
-	require.NoError(t, err)
 	// The digest comes from the sidecar's epoch, not the current one.
-	digest := common.Bytes4{1, 2, 3, 4}
-	clock.EXPECT().ComputeForkDigest(uint64(100)/service.cfg.SlotsPerEpoch).Return(digest, nil).AnyTimes()
-	publisher.EXPECT().PublishToForkDigest(gomock.Any(), digest, gossip.TopicNameDataColumnSidecar(3), encoded).Return(nil).Times(1)
+	clock.EXPECT().ComputeForkDigest(uint64(100)/service.cfg.SlotsPerEpoch).Return(elTestDigest, nil).AnyTimes()
+	published := recordPublishes(publisher)
 
 	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{fresh, seen})
 
@@ -122,6 +119,13 @@ func TestPublishColumnsPublishesUnseenColumnsAndMarksThemSeen(t *testing.T) {
 	require.True(t, ok)
 	// A second import of the same columns publishes nothing.
 	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{fresh, seen})
+
+	second, third := elBuiltSidecar(100, 4), elBuiltSidecar(100, 5)
+	second.SignedBlockHeader.Header.BodyRoot[0] = 1
+	third.SignedBlockHeader.Header.BodyRoot[0] = 2
+	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{second})
+	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{third})
+	requirePublished(t, *published, fresh, second)
 }
 
 func TestPublishColumnsSkipsColumnsFinalityNoLongerAllows(t *testing.T) {
@@ -142,30 +146,6 @@ func TestPublishColumnsSkipsColumnsFinalityNoLongerAllows(t *testing.T) {
 			require.False(t, ok)
 		})
 	}
-}
-
-func TestPublishColumnsLimitsFuluRootsPerSlotAndProposer(t *testing.T) {
-	service, publisher, _ := newColumnClaimTestService(t)
-	published := recordPublishes(publisher)
-	publish := func(slot, proposer, index uint64, body byte) bool {
-		column := elBuiltSidecar(slot, index)
-		header := column.SignedBlockHeader.Header
-		header.ProposerIndex = proposer
-		header.BodyRoot[0] = body
-		before := len(*published)
-		service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{column})
-		return len(*published) > before
-	}
-
-	require.True(t, publish(100, 7, 0, 1))
-	require.False(t, publish(100, 7, 0, 9))
-	require.True(t, publish(100, 7, 1, 2))
-	require.False(t, publish(100, 7, 2, 3))
-	require.True(t, publish(100, 7, 2, 1))
-	require.True(t, publish(100, 7, 3, 2))
-	require.False(t, publish(100, 7, 3, 1))
-	require.True(t, publish(100, 8, 2, 3))
-	require.True(t, publish(101, 7, 2, 3))
 }
 
 // A column that could not be published stays unclaimed, so a copy from gossip is still processed and relayed.
@@ -215,7 +195,7 @@ func TestSeenGloasReleaseKeepsANewerMark(t *testing.T) {
 }
 
 func TestClaimColumnsMarksWithoutPublishing(t *testing.T) {
-	service, _, _ := newColumnClaimTestService(t)
+	service, _, _ := newGloasClaimTestService(t)
 	sidecars := []*cltypes.DataColumnSidecar{elBuiltGloasSidecar(100, 3), elBuiltGloasSidecar(100, 5)}
 
 	service.ClaimColumns(sidecars)
@@ -226,7 +206,7 @@ func TestClaimColumnsMarksWithoutPublishing(t *testing.T) {
 }
 
 func TestClaimColumnsPublishPublishesTheClaimedColumns(t *testing.T) {
-	service, publisher, _ := newColumnClaimTestService(t)
+	service, publisher, _ := newGloasClaimTestService(t)
 	published := recordPublishes(publisher)
 	sidecars := []*cltypes.DataColumnSidecar{elBuiltGloasSidecar(100, 3), elBuiltGloasSidecar(100, 5)}
 
@@ -244,7 +224,7 @@ func TestClaimColumnsPublishReleasesOnlyAFailedColumn(t *testing.T) {
 		"first succeeds then second fails": {nil, failure},
 	} {
 		t.Run(name, func(t *testing.T) {
-			service, publisher, _ := newColumnClaimTestService(t)
+			service, publisher, _ := newGloasClaimTestService(t)
 			published := recordPublishes(publisher, outcomes...)
 			sidecars := []*cltypes.DataColumnSidecar{elBuiltGloasSidecar(100, 3), elBuiltGloasSidecar(100, 5)}
 
@@ -260,7 +240,7 @@ func TestClaimColumnsPublishReleasesOnlyAFailedColumn(t *testing.T) {
 }
 
 func TestClaimColumnsPublishFailureKeepsAMarkTakenAfterItsClaimWasReleasedAndRetaken(t *testing.T) {
-	service, publisher, _ := newColumnClaimTestService(t)
+	service, publisher, _ := newGloasClaimTestService(t)
 	recordPublishes(publisher, errors.New("topic not found"))
 	sidecar := elBuiltGloasSidecar(100, 3)
 	publish := service.ClaimColumns([]*cltypes.DataColumnSidecar{sidecar})
@@ -274,7 +254,7 @@ func TestClaimColumnsPublishFailureKeepsAMarkTakenAfterItsClaimWasReleasedAndRet
 }
 
 func TestClaimColumnsSkipsColumnsSeenBefore(t *testing.T) {
-	service, publisher, _ := newColumnClaimTestService(t)
+	service, publisher, _ := newGloasClaimTestService(t)
 	published := recordPublishes(publisher)
 	seen, fresh := elBuiltGloasSidecar(100, 3), elBuiltGloasSidecar(100, 5)
 	_, claimedBefore := service.seenGloas.claim(gloasSeenKey(seen))

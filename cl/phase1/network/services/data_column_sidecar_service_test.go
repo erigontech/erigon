@@ -662,6 +662,25 @@ func (t *dataColumnSidecarTestSuite) TestFuluGossipRechecksRootLimitAfterValidat
 	t.False(t.seenFuluSidecar(column))
 }
 
+func (t *dataColumnSidecarTestSuite) TestFuluClaimsLimitRootsPerSlotAndProposer() {
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	claim := func(slot, proposer, index uint64, root common.Hash) bool {
+		key := seenSidecarKey{slot: slot, proposerIndex: proposer, index: index}
+		return service.claimFuluSidecar(key, root)
+	}
+	first, second, third := common.Hash{1}, common.Hash{2}, common.Hash{3}
+
+	t.Require().True(claim(testSlot, 7, 0, first))
+	t.False(claim(testSlot, 7, 0, third))
+	t.Require().True(claim(testSlot, 7, 1, second))
+	t.False(claim(testSlot, 7, 2, third))
+	t.True(claim(testSlot, 7, 2, first))
+	t.True(claim(testSlot, 7, 3, second))
+	t.False(claim(testSlot, 7, 3, first))
+	t.True(claim(testSlot, 8, 2, third))
+	t.True(claim(testSlot+1, 7, 2, third))
+}
+
 func (t *dataColumnSidecarTestSuite) TestConcurrentFuluClaimsAdmitTwoRoots() {
 	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
 	start := make(chan struct{})
