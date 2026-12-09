@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -623,6 +624,112 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenClaimedDuringValidat
 	t.ErrorIs(err, ErrIgnore)
 }
 
+func (t *dataColumnSidecarTestSuite) TestFuluGossipAndLocalColumnsShareTheRootLimit() {
+	service := t.dataColumnSidecarService
+	t.expectFuluSidecarOutsideCustody(true)
+	first := createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion)
+	t.Require().NoError(service.ProcessMessage(t.T().Context(), nil, first))
+
+	second := createMockDataColumnSidecar(testSlot, 2, clparams.FuluVersion)
+	second.SignedBlockHeader.Header.BodyRoot[0] = 1
+	t.mockEthClock.EXPECT().ComputeForkDigest(testSlot/testSlotsPerEpoch).Return(common.Bytes4{}, nil)
+	service.ClaimColumns([]*cltypes.DataColumnSidecar{second})
+	t.Require().True(t.seenFuluSidecar(second))
+
+	third := createMockDataColumnSidecar(testSlot, 3, clparams.FuluVersion)
+	third.SignedBlockHeader.Header.BodyRoot[0] = 2
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	verifyDataColumnSidecar = func(*cltypes.DataColumnSidecar) bool {
+		t.T().Error("a third root reached sidecar validation")
+		return false
+	}
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, third), ErrIgnore)
+	t.False(t.seenFuluSidecar(third))
+}
+
+func (t *dataColumnSidecarTestSuite) TestFuluGossipRechecksRootLimitAfterValidation() {
+	t.expectFuluSidecarOutsideCustody(true)
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.expectedProposer = func(context.Context, common.Hash, uint64, uint64) (uint64, error) {
+		for i := range uint64(2) {
+			key := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: i}
+			t.Require().True(service.claimFuluSidecar(key, common.Hash{byte(i + 1)}))
+		}
+		return 1, nil
+	}
+	column := createMockDataColumnSidecar(testSlot, 2, clparams.FuluVersion)
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, column), ErrIgnore)
+	t.False(t.seenFuluSidecar(column))
+}
+
+func (t *dataColumnSidecarTestSuite) TestConcurrentFuluClaimsAdmitTwoRoots() {
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	start := make(chan struct{})
+	claims := make(chan bool, 3)
+	for i := range uint64(3) {
+		go func() {
+			<-start
+			key := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: i}
+			claims <- service.claimFuluSidecar(key, common.Hash{byte(i)})
+		}()
+	}
+	close(start)
+	admitted := 0
+	for range 3 {
+		if <-claims {
+			admitted++
+		}
+	}
+	t.Equal(2, admitted)
+}
+
+func TestFuluRootCheckWaitsForPendingValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		haveFirstRoot, pendingValid bool
+		waitingIndex                uint64
+		allowWaiting                bool
+	}{
+		{"failed validation", true, false, 2, true},
+		{"root limit reached", true, true, 2, false},
+		{"column already claimed", false, true, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _, _, _ := newELPublishTestService(t)
+			synctest.Test(t, func(t *testing.T) {
+				key := seenSidecarKey{slot: testSlot, proposerIndex: 1}
+				if tc.haveFirstRoot {
+					require.True(t, service.claimFuluSidecar(key, common.Hash{1}))
+				}
+				key.index = 1
+				finish, ok := service.beginFuluRootCheck(t.Context(), key, common.Hash{2})
+				require.True(t, ok)
+
+				waiting := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: tc.waitingIndex}
+				allowed := make(chan bool, 1)
+				go func() {
+					release, ok := service.beginFuluRootCheck(t.Context(), waiting, common.Hash{3})
+					if release != nil {
+						release()
+					}
+					allowed <- ok
+				}()
+				synctest.Wait()
+				select {
+				case <-allowed:
+					t.Fatal("another root started validation while the previous root was pending")
+				default:
+				}
+				if tc.pendingValid {
+					require.True(t, service.claimFuluSidecar(key, common.Hash{2}))
+				}
+				finish()
+				require.Equal(t, tc.allowWaiting, <-allowed)
+			})
+		})
+	}
+}
+
 // TestProcessMessage_WhenBackgroundWriteLimitReachedAndStorageFails_ReturnsError tests that a failed write the caller
 // waits for is reported to it.
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenBackgroundWriteLimitReachedAndStorageFails_ReturnsError() {
@@ -923,8 +1030,9 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenInvalidSidecarOutsid
 
 	t.ErrorContains(err, "invalid kzg proofs")
 	header := sidecar.SignedBlockHeader.Header
-	_, seen := t.dataColumnSidecarService.(*dataColumnSidecarService).seenSidecar.Get(seenSidecarKey{slot: header.Slot, proposerIndex: header.ProposerIndex, index: 1})
-	t.False(seen)
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	t.False(t.seenFuluSidecar(sidecar))
+	t.False(service.seenFuluRoots.Contains(proposerIndexAndSlot{slot: header.Slot, proposerIndex: header.ProposerIndex}))
 	t.Empty(events)
 }
 

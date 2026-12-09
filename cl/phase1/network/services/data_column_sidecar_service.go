@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,6 +36,8 @@ const (
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
 	maxPendingGloasVerificationsPerPass = 128
+
+	maxFuluRootsPerProposal = 2
 )
 
 var (
@@ -102,6 +105,9 @@ type dataColumnSidecarService struct {
 	forkChoice           forkchoice.ForkChoiceStorage
 	syncDataManager      synced_data.SyncedData
 	seenSidecar          *lru.Cache[seenSidecarKey, struct{}]
+	fuluMu               sync.Mutex
+	seenFuluRoots        *lru.Cache[proposerIndexAndSlot, []common.Hash]
+	fuluRootChecks       map[proposerIndexAndSlot]chan struct{}
 	seenGloas            *seenGloasSidecars
 	columnSidecarStorage blob_storage.DataColumnStorage
 	emitters             *beaconevents.EventEmitter
@@ -124,6 +130,10 @@ type seenSidecarKey struct {
 	slot          uint64
 	proposerIndex uint64
 	index         uint64
+}
+
+func (k seenSidecarKey) proposal() proposerIndexAndSlot {
+	return proposerIndexAndSlot{slot: k.slot, proposerIndex: k.proposerIndex}
 }
 
 // seenGloasSidecarKey is used for GLOAS seen tracking
@@ -189,12 +199,18 @@ func NewDataColumnSidecarService(
 	if err != nil {
 		panic(err)
 	}
+	seenFuluRoots, err := lru.New[proposerIndexAndSlot, []common.Hash]("seenFuluProposalRoots", int(size))
+	if err != nil {
+		panic(err)
+	}
 	s := &dataColumnSidecarService{
 		cfg:                  cfg,
 		ethClock:             ethClock,
 		forkChoice:           forkChoice,
 		syncDataManager:      syncDataManager,
 		seenSidecar:          seenSidecar,
+		seenFuluRoots:        seenFuluRoots,
+		fuluRootChecks:       make(map[proposerIndexAndSlot]chan struct{}),
 		seenGloas:            newSeenGloasSidecars("seenGloasDataColumnSidecar", int(size)),
 		columnSidecarStorage: columnSidecarStorage,
 		emitters:             emitters,
@@ -301,6 +317,13 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	if err != nil {
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
+	finishCheck, ok := s.beginFuluRootCheck(ctx, seenKey, blockRoot)
+	if !ok {
+		return ErrIgnore
+	}
+	if finishCheck != nil {
+		defer finishCheck()
+	}
 
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
 	if msg.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
@@ -391,9 +414,11 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return err
 	}
 
-	// Claim the tuple atomically: columns built from EL blobs may have claimed it during validation.
-	if seen, _ := s.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
+	if !s.claimFuluSidecar(seenKey, blockRoot) {
 		return ErrIgnore
+	}
+	if finishCheck != nil {
+		finishCheck()
 	}
 	msg.BlockRoot = blockRoot
 	msg.Slot = blockHeader.Slot
@@ -470,10 +495,18 @@ func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSi
 		log.Warn("[dataColumnSidecarService] failed to compute the fork digest of local columns", "slot", slot, "err", err)
 		return func(context.Context) {}
 	}
+	var fuluRoot common.Hash
+	if sidecars[0].Version() < clparams.GloasVersion {
+		fuluRoot, err = sidecars[0].SignedBlockHeader.Header.HashSSZ()
+		if err != nil {
+			log.Warn("[dataColumnSidecarService] failed to hash local column header", "slot", slot, "err", err)
+			return func(context.Context) {}
+		}
+	}
 	var claimed []*cltypes.DataColumnSidecar
 	var releases []func()
 	for _, sidecar := range sidecars {
-		if release, ok := s.claimSeen(sidecar); ok {
+		if release, ok := s.claimSeen(sidecar, fuluRoot); ok {
 			claimed = append(claimed, sidecar)
 			releases = append(releases, release)
 		}
@@ -511,17 +544,73 @@ func (s *dataColumnSidecarService) afterFinality(sidecar *cltypes.DataColumnSide
 	return header.Slot, s.forkChoice.Ancestor(header.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root == finalizedCheckpoint.Root
 }
 
-// claimSeen marks the sidecar as seen. It reports whether the sidecar was not seen before, and returns a function that
-// removes the mark.
-func (s *dataColumnSidecarService) claimSeen(sidecar *cltypes.DataColumnSidecar) (release func(), claimed bool) {
+// claimSeen returns a release function for a column admitted for publication.
+func (s *dataColumnSidecarService) claimSeen(sidecar *cltypes.DataColumnSidecar, fuluRoot common.Hash) (release func(), claimed bool) {
 	if sidecar.Version() >= clparams.GloasVersion {
 		key := seenGloasSidecarKey{beaconBlockRoot: sidecar.BeaconBlockRoot, index: sidecar.Index}
 		return s.seenGloas.claim(key)
 	}
 	header := sidecar.SignedBlockHeader.Header
 	key := seenSidecarKey{slot: header.Slot, proposerIndex: header.ProposerIndex, index: sidecar.Index}
-	seen, _ := s.seenSidecar.ContainsOrAdd(key, struct{}{})
-	return func() { s.seenSidecar.Remove(key) }, !seen
+	if !s.claimFuluSidecar(key, fuluRoot) {
+		return nil, false
+	}
+	return func() { s.seenSidecar.Remove(key) }, true
+}
+
+// Only one column needs to validate an unknown root before the other columns can proceed.
+// Waiters retry if that column fails validation.
+func (s *dataColumnSidecarService) beginFuluRootCheck(ctx context.Context, key seenSidecarKey, root common.Hash) (func(), bool) {
+	proposal := key.proposal()
+	for {
+		s.fuluMu.Lock()
+		roots, _ := s.seenFuluRoots.Peek(proposal)
+		known := slices.Contains(roots, root)
+		if known || len(roots) >= maxFuluRootsPerProposal {
+			s.fuluMu.Unlock()
+			return nil, known
+		}
+		done := s.fuluRootChecks[proposal]
+		if done == nil {
+			done = make(chan struct{})
+			s.fuluRootChecks[proposal] = done
+			s.fuluMu.Unlock()
+			return sync.OnceFunc(func() {
+				s.fuluMu.Lock()
+				delete(s.fuluRootChecks, proposal)
+				close(done)
+				s.fuluMu.Unlock()
+			}), true
+		}
+		s.fuluMu.Unlock()
+		select {
+		case <-done:
+			if s.seenSidecar.Contains(key) {
+				return nil, false
+			}
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+}
+
+// A failed write or publish releases the column for retry. Its verified root still counts for the proposal.
+func (s *dataColumnSidecarService) claimFuluSidecar(key seenSidecarKey, root common.Hash) bool {
+	s.fuluMu.Lock()
+	defer s.fuluMu.Unlock()
+	proposal := key.proposal()
+	roots, _ := s.seenFuluRoots.Get(proposal)
+	known := slices.Contains(roots, root)
+	if !known && len(roots) >= maxFuluRootsPerProposal {
+		return false
+	}
+	if seen, _ := s.seenSidecar.ContainsOrAdd(key, struct{}{}); seen {
+		return false
+	}
+	if !known {
+		s.seenFuluRoots.Add(proposal, append(roots, root))
+	}
+	return true
 }
 
 // processGloasMessage handles GLOAS data column sidecar validation
