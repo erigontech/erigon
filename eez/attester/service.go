@@ -582,7 +582,8 @@ func (a *attachment) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFram
 // reject answers f with err's code; bound refers the rejection to the
 // stream's binding and the session's validated cursor, or, another stream
 // having fenced the binding, answers ABORTED: the operation is superseded,
-// however it failed (control-RPC SPEC §4).
+// however it failed (control-RPC SPEC §4). A frame without an operation keeps
+// its code, being refused ahead of the session checks.
 func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
 	rf := refusalOf(err)
 	if rf.malformed {
@@ -591,7 +592,7 @@ func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *prov
 	r := &provepb.Rejected{}
 	out := &provepb.ServerFrame{RequestId: f.GetRequestId(), Kind: &provepb.ServerFrame_Rejected{Rejected: r}}
 	if bound && a.sess != nil {
-		if fenced := a.refer(out); fenced != nil {
+		if fenced := a.refer(out); fenced != nil && f.GetKind() != nil {
 			err, rf = fenced, refusalOf(fenced)
 		}
 	}

@@ -626,8 +626,9 @@ func newer(t *testing.T, f *provepb.ClientFrame) *provepb.ClientFrame {
 
 // TestFramesWithoutAnOperation: a frame of an operation added after this
 // build, which decodes without a kind but with unknown fields, is refused as
-// unsupported wherever it comes, within the session it names; a frame of no
-// operation at all is refused with the same code but counted as malformed.
+// unsupported wherever it comes, within the session it names or on a stream
+// another one superseded; a frame of no operation at all is refused with the
+// same code but counted as malformed.
 func TestFramesWithoutAnOperation(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	ss := newStream(t, w)
@@ -665,6 +666,19 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	require.Empty(t, r.SessionId)
 	require.False(t, full(unbound.client.client.malformed, now))
 	require.Equal(t, refused+2, rejections(codes.Unimplemented).GetValueUint64())
+
+	// Superseded by a Resume on another stream, they keep their code, without
+	// the envelope.
+	r, _ = streamOf(t, ss.svc, "").handle(t.Context(), resume(ready.SessionId, 6))
+	require.NotNil(t, r.GetReady(), "%v", r)
+	for _, f := range []*provepb.ClientFrame{
+		newer(t, &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 7}),
+		{SessionId: ready.SessionId, Epoch: 1, RequestId: 8},
+	} {
+		r, _ = ss.handle(t.Context(), f)
+		require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode(), "%v", r)
+		require.Empty(t, r.SessionId)
+	}
 }
 
 // TestOperationsOutsideTheSession: on a bound stream, an operation of
