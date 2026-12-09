@@ -199,10 +199,11 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 	require.Nil(t, batch.Blocks[0].BlockAccessListSidecar())
 }
 
-// inFlightBodyFetcher serves the bodies of peer N after N seconds and records
-// which peers have a body fetch in flight.
+// inFlightBodyFetcher serves bodies after a per-peer delay and records which
+// peers have a body fetch in flight.
 type inFlightBodyFetcher struct {
 	bodyServingBbdFetcher
+	delay    map[PeerId]time.Duration
 	mu       sync.Mutex
 	inFlight map[PeerId]bool
 }
@@ -210,7 +211,7 @@ type inFlightBodyFetcher struct {
 func (s *inFlightBodyFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
 	s.setInFlight(*peerId, true)
 	defer s.setInFlight(*peerId, false)
-	time.Sleep(time.Duration(peerId[7]) * time.Second)
+	time.Sleep(s.delay[*peerId])
 	return s.bodyServingBbdFetcher.FetchBodies(ctx, headers, peerId, opts...)
 }
 
@@ -234,7 +235,11 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 				return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil
 			}).
 			AnyTimes()
-		bodies := &inFlightBodyFetcher{inFlight: map[PeerId]bool{}}
+		peer1, peer2 := *PeerIdFromUint64(1), *PeerIdFromUint64(2)
+		bodies := &inFlightBodyFetcher{
+			delay:    map[PeerId]time.Duration{peer1: time.Second, peer2: 2 * time.Second},
+			inFlight: map[PeerId]bool{},
+		}
 		var penalized, early []PeerId
 		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
@@ -249,7 +254,7 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 			}).
 			AnyTimes()
 		bbd := newTestBbd(t, bodies)
-		bbd.peerTracker.PeerConnected(PeerIdFromUint64(2))
+		bbd.peerTracker.PeerConnected(&peer2)
 		bbd.balFetcher = NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
 		balHash := common.HexToHash("0xbb")
 		feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
@@ -259,7 +264,7 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 		batch, err := feed.Next(test.ctx)
 		require.NoError(t, err)
 		require.Len(t, batch.Blocks, 2)
-		require.Subset(t, penalized, []PeerId{*PeerIdFromUint64(1), *PeerIdFromUint64(2)})
+		require.ElementsMatch(t, []PeerId{peer1, peer2}, penalized)
 		require.Empty(t, early, "peers penalized while their body fetch was in flight")
 	})
 }

@@ -185,13 +185,15 @@ func TestDecodeEmptyBlockAccessListsResponseWithStalePooledStream(t *testing.T) 
 }
 
 func TestDecodeBlockAccessListsResponseKeepsUnreadableTail(t *testing.T) {
-	for _, tail := range []rlp.RawValue{
-		{0xc2, 0x01},
-		{0xb8, 0x01, 0x05},
+	for name, tail := range map[string]rlp.RawValue{
+		"truncated":          {0xc2, 0x01},
+		"non-canonical size": {0xb8, 0x01, 0x05},
 	} {
-		entries, err := decodeBlockAccessListsResponse(append([]byte{0x80}, tail...), 2)
-		require.NoError(t, err)
-		require.Equal(t, []rlp.RawValue{{0x80}, tail}, entries)
+		t.Run(name, func(t *testing.T) {
+			entries, err := decodeBlockAccessListsResponse(append([]byte{0x80}, tail...), 2)
+			require.NoError(t, err)
+			require.Equal(t, []rlp.RawValue{{0x80}, tail}, entries)
+		})
 	}
 }
 
