@@ -151,7 +151,7 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// been as high as 8 MiB unintentionally, but the piece size for all previous torrents has been
 	// 2 MiB. Therefore, 2 MiB is required to service those nodes. TODO: Reevaluate this in Erigon
 	// 3.2 when there are no 3.0 users.
-	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, 2<<20)
+	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, LegacyPieceSize)
 
 	// enable dht. TODO: We want DHT.
 	torrentConfig.NoDHT = true

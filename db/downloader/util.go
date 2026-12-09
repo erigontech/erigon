@@ -185,6 +185,9 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
 	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published && downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
+		if ctx.Err() != nil {
+			return false, context.Cause(ctx)
+		}
 		legacy, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.LegacyPieceSize)
 		if err != nil {
 			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)

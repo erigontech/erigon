@@ -1349,9 +1349,7 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 
 func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
 	setHybridTorrents(t, false)
-	configured := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 16 << 20
-	t.Cleanup(func() { downloadercfg.PieceSize = configured })
+	setPieceSize(t, 16<<20)
 	for _, tc := range []struct {
 		name            string
 		publishedPieces int64

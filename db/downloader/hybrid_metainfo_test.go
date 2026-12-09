@@ -23,6 +23,12 @@ func setHybridTorrents(t *testing.T, on bool) {
 	t.Cleanup(func() { dbg.DownloaderHybridTorrents = prev })
 }
 
+func setPieceSize(t *testing.T, size int64) {
+	prev := downloadercfg.PieceSize
+	downloadercfg.PieceSize = size
+	t.Cleanup(func() { downloadercfg.PieceSize = prev })
+}
+
 func writeSnapshot(t *testing.T, root, name string, size int) []byte {
 	data := make([]byte, size)
 	_, _ = rand.NewChaCha8([32]byte{byte(size)}).Read(data)
@@ -45,9 +51,7 @@ func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, m
 
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 	setHybridTorrents(t, true)
-	previous := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 32 << 10
-	t.Cleanup(func() { downloadercfg.PieceSize = previous })
+	setPieceSize(t, 32<<10)
 	pieceLength := int(downloadercfg.PieceSize)
 	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
 		require := require.New(t)
@@ -83,9 +87,7 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 
 func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
 	setHybridTorrents(t, false)
-	previous := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 32 << 10
-	t.Cleanup(func() { downloadercfg.PieceSize = previous })
+	setPieceSize(t, 32<<10)
 	root := t.TempDir()
 	const name = "v1.0-000000-000500-headers.seg"
 	writeSnapshot(t, root, name, 3)
@@ -127,6 +129,7 @@ func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 
 func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 	setHybridTorrents(t, true)
+	setPieceSize(t, 32<<10)
 	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
@@ -145,6 +148,7 @@ func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 
 func TestHybridSnapshotVerifyFindsCorruption(t *testing.T) {
 	setHybridTorrents(t, true)
+	setPieceSize(t, 32<<10)
 	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
