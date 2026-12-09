@@ -1113,7 +1113,7 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 	}
-	if r.effectiveVersion() >= clparams.EIP8483Version {
+	if r.effectiveVersion() == clparams.EIP8483Version {
 		if r.ValidatorPQRegistrationRequests != nil && !appendRequests(0x05, r.ValidatorPQRegistrationRequests) {
 			return nil
 		}

@@ -17,10 +17,12 @@
 package cltypes
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +54,23 @@ func TestEIP8483ExecutionRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, requests.ValidatorPQRegistrationRequests.Get(0), decodedList.ValidatorPQRegistrationRequests.Get(0))
 	require.Equal(t, requests.BuilderPQRegistrationRequests.Get(0), decodedList.BuilderPQRegistrationRequests.Get(0))
+
+	jsonData, err := json.Marshal(requests)
+	require.NoError(t, err)
+	require.Contains(t, string(jsonData), `"validator_pq_registrations"`)
+	require.Contains(t, string(jsonData), `"builder_pq_registrations"`)
+	require.NotContains(t, string(jsonData), `"validator_pq_registration_requests"`)
+	require.NotContains(t, string(jsonData), `"builder_pq_registration_requests"`)
+	jsonDecoded := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
+	require.NoError(t, json.Unmarshal(jsonData, jsonDecoded))
+	require.Equal(t, 1, jsonDecoded.ValidatorPQRegistrationRequests.Len())
+	require.Equal(t, 1, jsonDecoded.BuilderPQRegistrationRequests.Len())
+
+	pq := NewExecutionRequestsWithVersion(&cfg, clparams.PQVersion)
+	require.Nil(t, pq.ValidatorPQRegistrationRequests)
+	require.Nil(t, pq.BuilderPQRegistrationRequests)
+	_, err = DecodeExecutionRequestsList(&cfg, []hexutil.Bytes{requestList[0]}, clparams.PQVersion)
+	require.ErrorContains(t, err, "outside eip8483")
 }
 
 func TestEIP8483RequestLimits(t *testing.T) {

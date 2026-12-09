@@ -2486,6 +2486,41 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
 }
 
+func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	service := &blockService{beaconCfg: &cfg}
+	for _, tc := range []struct {
+		name           string
+		validatorCount int
+		builderCount   int
+		wantError      string
+	}{
+		{"at limits", 1024, 16, ""},
+		{"validator over limit", 1025, 16, "validator PQ registrations"},
+		{"builder over limit", 1024, 17, "builder PQ registrations"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.EIP8483Version)
+			for range tc.validatorCount {
+				block.Block.Body.ParentExecutionRequests.ValidatorPQRegistrationRequests.Append(&cltypes.ValidatorPQRegistrationRequest{})
+			}
+			for range tc.builderCount {
+				block.Block.Body.ParentExecutionRequests.BuilderPQRegistrationRequests.Append(&cltypes.BuilderPQRegistrationRequest{})
+			}
+			encoded, err := block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			decoded, err := service.DecodeGossipMessage("peer", encoded, clparams.EIP8483Version)
+			require.NoError(t, err)
+			err = validateGloasBlockBodyLimits(&cfg, decoded.Block.Body)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestValidateGloasBlockBodyLimitsRejectsDeposit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)

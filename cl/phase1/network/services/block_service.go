@@ -1126,6 +1126,10 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 		requests.BuilderDeposits == nil || requests.BuilderExits == nil {
 		return errors.New("missing execution request list")
 	}
+	if requests.Version() == clparams.EIP8483Version &&
+		(requests.ValidatorPQRegistrationRequests == nil || requests.BuilderPQRegistrationRequests == nil) {
+		return errors.New("missing EIP-8483 execution request list")
+	}
 	checks := []struct {
 		name  string
 		count int
@@ -1139,6 +1143,14 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 	for _, check := range checks {
 		if uint64(check.count) > check.limit {
 			return fmt.Errorf("%s count %d exceeds limit %d", check.name, check.count, check.limit)
+		}
+	}
+	if requests.Version() == clparams.EIP8483Version {
+		if uint64(requests.ValidatorPQRegistrationRequests.Len()) > cfg.MaxValidatorPqRegistrationRequestsPerPayload {
+			return fmt.Errorf("validator PQ registrations count %d exceeds limit %d", requests.ValidatorPQRegistrationRequests.Len(), cfg.MaxValidatorPqRegistrationRequestsPerPayload)
+		}
+		if uint64(requests.BuilderPQRegistrationRequests.Len()) > cfg.MaxBuilderPqRegistrationRequestsPerPayload {
+			return fmt.Errorf("builder PQ registrations count %d exceeds limit %d", requests.BuilderPQRegistrationRequests.Len(), cfg.MaxBuilderPqRegistrationRequestsPerPayload)
 		}
 	}
 	return nil
