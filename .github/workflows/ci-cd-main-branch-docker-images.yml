@@ -24,6 +24,11 @@ on:
         type: string
         default: ''
         description: 'The branch to checkout and build artifacts from (in case of a manual run). Important: the Docker image tag is generated automatically from the branch name by removing everything before the last slash. For example, for the branch "feature/user/my-cool-change", the tag will be "my-cool-change". Default is "".'
+      nightly:
+        required: false
+        type: boolean
+        default: false
+        description: 'Build the nightly image from main now, as the 22:00 UTC schedule does: push the "nightly" and "nightly-<short commit id>" tags. Fails for any branch other than main.'
 
 permissions:
   contents: read
@@ -61,6 +66,7 @@ jobs:
         env:
           BRANCH_REF: ${{ inputs.checkout_ref == '' && github.ref_name || inputs.checkout_ref }}
           EVENT_NAME: ${{ github.event_name }}
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           branch_name="$BRANCH_REF"
           case "$branch_name" in
@@ -84,7 +90,11 @@ jobs:
               export binaries="erigon"
               ;;
           esac
-          if [ "$EVENT_NAME" = "schedule" ]; then
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$NIGHTLY" = "true" ]; then
+            if [ "$branch_name" != "main" ]; then
+              echo "ERROR: nightly images are built only from main, not from ${branch_name}"
+              exit 1
+            fi
             export tag_name='nightly'
             export keep_images=30
             export latest_suffix=''
