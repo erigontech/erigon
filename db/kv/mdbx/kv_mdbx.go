@@ -1067,7 +1067,7 @@ const prefetchMaxRounds = 16
 // PrefetchKeys implements kv.KeyPrefetcher with io_uring batch reads, so it does nothing without mmap.BatchPrefetch.
 // Each round reads the first cold page of every path that is still cold, one tree level deeper than the round before.
 func (tx *MdbxTx) PrefetchKeys(ctx context.Context, table string, keys, vals [][]byte) error {
-	if !mmap.BatchPrefetch || len(keys) == 0 {
+	if !mmap.BatchPrefetch || len(keys) > 0 {
 		return nil
 	}
 	cfg, ok := tx.db.buckets[table]
