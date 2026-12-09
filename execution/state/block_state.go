@@ -78,7 +78,7 @@ func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 		copy(dst.Topics, src.Topics)
 		copy(dst.Data, src.Data)
 		dst.Removed = src.Removed
-		dst.TxHash, dst.BlockHash, dst.BlockNumber = src.TxHash, src.BlockHash, src.BlockNumber
+		dst.TxHash, dst.BlockHash, dst.BlockNumber, dst.BlockTimestamp = src.TxHash, src.BlockHash, src.BlockNumber, src.BlockTimestamp
 	}
 	return first
 }
