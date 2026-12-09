@@ -96,12 +96,48 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 	require.NoError(t, prefetcher.PrefetchKeys(t.Context(), "plain", plain, nil))
 	require.NoError(t, prefetcher.PrefetchKeys(t.Context(), "dup", dupKeys, dupVals))
 
+	st, err := f.Stat()
+	require.NoError(t, err)
+	m, err := unix.Mmap(int(f.Fd()), 0, int(st.Size()), unix.PROT_READ, unix.MAP_SHARED)
+	require.NoError(t, err)
+	defer unix.Munmap(m)
+	vec := make([]byte, len(m)/4096)
+	res := func() []byte {
+		v := make([]byte, len(vec))
+		require.NoError(t, unix.Mincore(m, v))
+		return v
+	}
+	prev2 := res()
+	cold := 0
+	for _, b := range prev2 {
+		if b&1 == 0 {
+			cold++
+		}
+	}
+	t.Logf("DBG file pages %d cold %d", len(vec), cold)
+	diag := func(what string, i int, f0 int64) {
+		if d := majorFaults(t) - f0; d != 0 {
+			now := res()
+			for p := range now {
+				if now[p]&1 == 1 && prev2[p]&1 == 0 {
+					pg := m[p*4096 : p*4096+64]
+					t.Logf("DBG fault %d at %s put %d: page %d txnid %d flags %#x pgno %d hdr %x", d, what, i, p,
+						binary.LittleEndian.Uint64(pg[0:8]), binary.LittleEndian.Uint16(pg[10:12]), binary.LittleEndian.Uint32(pg[16:20]), pg)
+				}
+			}
+			prev2 = now
+		}
+	}
 	before := majorFaults(t)
-	for _, k := range plain {
+	for i, k := range plain {
+		f0 := majorFaults(t)
 		require.NoError(t, tx.Put("plain", k, make([]byte, 100)))
+		diag("plain", i, f0)
 	}
 	for i, k := range dupKeys {
+		f0 := majorFaults(t)
 		require.NoError(t, tx.Put("dup", k, dupVals[i]))
+		diag("dup", i, f0)
 	}
 	require.Zero(t, majorFaults(t)-before)
 }
