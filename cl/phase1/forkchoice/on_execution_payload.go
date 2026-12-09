@@ -885,9 +885,13 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	defer f.mu.Unlock()
 
 	unreferenced := make(map[common.Hash]*optimisticPayload)
+	uncachedInvalid := make(map[common.Hash]struct{})
 	collect := func(hash, entry any) bool {
+		h := hash.(common.Hash)
 		if p, ok := entry.(*optimisticPayload); ok {
-			unreferenced[hash.(common.Hash)] = p
+			unreferenced[h] = p
+		} else if entry == nil && len(f.executionPayloadRoots[h]) == 0 {
+			uncachedInvalid[h] = struct{}{}
 		}
 		return true
 	}
@@ -895,11 +899,12 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	if f.invalidatedExecutionPayloads != nil {
 		f.invalidatedExecutionPayloads.Range(collect)
 	}
-	if len(unreferenced) == 0 {
+	if len(unreferenced) == 0 && len(uncachedInvalid) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
+			delete(uncachedInvalid, hash)
 			p, ok := unreferenced[hash]
 			if !ok {
 				return
@@ -932,14 +937,15 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			}
 		}
 	}
+	for hash := range uncachedInvalid {
+		f.invalidatedExecutionPayloads.Delete(hash)
+	}
 	for hash, p := range unreferenced {
 		switch {
 		case p.roots != nil:
 			f.optimisticPayloads.Delete(hash)
 		case len(f.executionPayloadRoots[hash]) != 0:
-			// Drop the parent link but keep the verdict while a beacon root still carries the
-			// payload: an import of that root can be in flight, and the bounded status caches
-			// can evict it. Evicting the last root from verifiedExecutionPayloadHashes removes it.
+			// A cached root can still have an import in flight that needs the verdict.
 			f.invalidatedExecutionPayloads.Store(hash, nil)
 		default:
 			f.invalidatedExecutionPayloads.Delete(hash)

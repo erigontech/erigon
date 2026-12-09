@@ -1269,6 +1269,55 @@ func (g optimisticTestGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock
 	}
 }
 
+func TestInvalidInlinePayloadSurvivesCacheEviction(t *testing.T) {
+	firstRoot, secondRoot := common.Hash{1}, common.Hash{2}
+	hash := common.Hash{11}
+	for _, tc := range []struct {
+		name        string
+		verdictRoot common.Hash
+	}{
+		{"retained verdict root", firstRoot},
+		{"only sibling roots retained", common.Hash{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasPayloadTestStore(t)
+			g := newOptimisticTestGraph(f)
+			g.invalidatedHeader = new(common.Hash)
+			f.forkGraph = g
+			f.verifiedExecutionPayloadHashes.Resize(1)
+			f.executionPayloadStatus.Resize(1)
+			f.payloadStatusByRoot.Resize(1)
+			f.eth2Roots.Resize(1)
+			for i, root := range []common.Hash{firstRoot, secondRoot} {
+				block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+				block.Block.Slot = uint64(i + 1)
+				block.Block.Body.ExecutionPayload.BlockHash = hash
+				g.blocks[root] = block
+			}
+
+			f.MarkPayloadInvalid(tc.verdictRoot, hash)
+			f.MarkPayloadVerified(common.Hash{3}, common.Hash{12})
+			require.False(t, f.verifiedExecutionPayloadHashes.Contains(tc.verdictRoot))
+			require.False(t, f.executionPayloadStatus.Contains(hash))
+			link, invalid := f.invalidatedExecutionPayloads.Load(hash)
+			require.True(t, invalid)
+			require.Nil(t, link, "a hash-only verdict does not establish the execution parent")
+			require.True(t, f.IsBlockInvalid(tc.verdictRoot))
+			status := f.MarkPayloadStatus(secondRoot, hash, execution_client.PayloadStatusNotValidated)
+			require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+			require.True(t, f.IsBlockInvalid(secondRoot))
+
+			f.MarkPayloadVerified(common.Hash{3}, common.Hash{12})
+			f.queuePrune(2)
+			f.drainQueuedWork()
+			require.True(t, f.executionHashMarkedInvalid(hash))
+			f.queuePrune(3)
+			f.drainQueuedWork()
+			require.False(t, f.executionHashMarkedInvalid(hash))
+		})
+	}
+}
+
 func TestPruneOptimisticPayloadsKeepsAncestorsOfRetainedEmptyNode(t *testing.T) {
 	f := newPayloadVoteTestStore(t, common.Hash{}, true, false)
 	g := newOptimisticTestGraph(f)
