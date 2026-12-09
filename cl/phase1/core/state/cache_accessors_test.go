@@ -30,24 +30,31 @@ import (
 )
 
 // TestComputeNextSyncCommittee_ZeroActiveValidators verifies that computing the
-// next sync committee on a state with no active validators returns an error
-// instead of panicking with an integer divide-by-zero (i % activeValidatorCount).
+// next sync committee on a state with no active validators returns the sentinel
+// error instead of panicking with an integer divide-by-zero (i % activeValidatorCount)
+// on the pre-Gloas path or an unclassified shuffling error on the Gloas path.
 func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
-	s := state.New(&clparams.MainnetBeaconConfig)
-	for i := range 100 {
-		var pk [48]byte
-		binary.BigEndian.PutUint64(pk[:], uint64(i))
-		v := solid.NewValidator()
-		v.SetActivationEpoch(0)
-		v.SetExitEpoch(0) // already exited → not active at any epoch
-		v.SetPublicKey(pk)
-		v.SetEffectiveBalance(2000000000)
-		require.NoError(t, s.AddValidator(v, 2000000000))
-	}
-	require.NoError(t, s.SetSlot(8160))
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			s := state.New(&clparams.MainnetBeaconConfig)
+			s.SetVersion(version)
+			for i := range 100 {
+				var pk [48]byte
+				binary.BigEndian.PutUint64(pk[:], uint64(i))
+				v := solid.NewValidator()
+				v.SetActivationEpoch(0)
+				v.SetExitEpoch(0) // already exited → not active at any epoch
+				v.SetPublicKey(pk)
+				v.SetEffectiveBalance(2000000000)
+				require.NoError(t, s.AddValidator(v, 2000000000))
+			}
+			require.NoError(t, s.SetSlot(8160))
 
-	_, err := s.ComputeNextSyncCommittee()
-	require.Error(t, err)
+			_, err := s.ComputeNextSyncCommittee()
+			require.ErrorIs(t, err, state.ErrNoActiveValidators)
+			require.ErrorContains(t, err, "cannot compute next sync committee")
+		})
+	}
 }
 
 func TestProposerIndexFromLookahead(t *testing.T) {
@@ -130,4 +137,31 @@ func TestGetIndexedPayloadAttestationLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetActiveValidatorsIndicesIsExactLength(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	var want []uint32
+	for i := range 100 {
+		var pk [48]byte
+		binary.BigEndian.PutUint64(pk[:], uint64(i))
+		v := solid.NewValidator()
+		v.SetPublicKey(pk)
+		v.SetEffectiveBalance(32_000_000_000)
+		v.SetActivationEpoch(0)
+		v.SetExitEpoch(^uint64(0))
+		switch {
+		case i%5 == 1:
+			v.SetActivationEpoch(10)
+		case i%5 == 2:
+			v.SetExitEpoch(1)
+		default:
+			want = append(want, uint32(i))
+		}
+		require.NoError(t, s.AddValidator(v, 32_000_000_000))
+	}
+
+	got := s.GetActiveValidatorsIndices(1)
+	require.Equal(t, want, got)
+	require.Equal(t, len(got), cap(got))
 }

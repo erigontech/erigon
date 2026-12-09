@@ -166,10 +166,12 @@ func TestAuthorizationRecoveryRevalidatesBalance(t *testing.T) {
 
 type stateViewProbe struct {
 	kvcache.Cache
+	views  int
 	onView func()
 }
 
 func (c *stateViewProbe) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	c.views++
 	view, err := c.Cache.View(ctx, tx)
 	if err == nil && c.onView != nil {
 		callback := c.onView
@@ -323,8 +325,8 @@ func TestRejectedUnwindKeepsPooledTransaction(t *testing.T) {
 			rejected.IDHash[0] = 2
 			var unwind TxnSlots
 			unwind.Append(rejected, sender[:], false)
-			err = pool.withLockedState(ctx, &unwind, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil)
+			err = pool.withLockedState(ctx, &unwind, func(view kvcache.CacheView) error {
+				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil, 0)
 				return addErr
 			})
 			require.NoError(t, err)
@@ -509,36 +511,30 @@ func TestRemoteAuthorizationRecoveryKeepsQueueOnError(t *testing.T) {
 	require.False(t, pool.hasUnprocessedRemoteTxns.Load())
 }
 
-func TestRemoteSenderPenaltyAfterStateRecovery(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	pool.cfg.AccountSlots = 2
-	highest := newTestSenderTxnSlot(t, sender, 2)
-	reasons := submitRemoteTxns(t, pool, sender,
-		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+func TestSetCodeChecksReservationBeforeLaterSenderPenalty(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	holderSender, candidateSender := common.Address{1}, common.Address{3}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, holderSender, candidateSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
 
-	// The first input's penalty could free a slot for SetCode. The state
-	// view can go stale while its signers are recovered outside the lock.
-	setCode, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 4)
-	setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: pool.MarkStateStale}
+	holder, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 1)
+	reasons := submitRemoteTxns(t, pool, holderSender, newTestSenderTxnSlot(t, holderSender, 0), holder)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Contains(t, pool.auths, auth)
+
+	candidate := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	candidate.Txn.(*types.SetCodeTransaction).Authorizations = holder.Txn.GetAuthorizations()
 	var batch TxnSlots
-	batch.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
-	batch.Append(setCode, sender[:], false)
+	batch.Append(encodeRemoteTxn(t, candidate), candidateSender[:], false)
+	batch.Append(newTestSenderTxnSlot(t, holderSender, 2), holderSender[:], false)
 	pool.AddRemoteTxns(ctx, batch, nil, nil)
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
-	require.Empty(t, reasons)
-	require.Equal(t, []AuthAndNonce{auth}, setCode.AuthAndNonces)
-	require.Equal(t, batch.Txns, pool.unprocessedRemoteTxns.Txns)
-	require.NotNil(t, pool.byHash[string(highest.IDHash[:])], "a queued batch must not have charged its penalty")
-
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	reasons, err = pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
-	require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
-	require.Len(t, pool.byHash, 3, "one penalty leaves two original transactions and the new SetCode")
-	require.Empty(t, pool.unprocessedRemoteTxns.Txns)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(candidate.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(holder.IDHash[:]))
+	require.NotContains(t, pool.auths, auth)
 }
 
 func TestAuthorizationRecoveryIsCached(t *testing.T) {

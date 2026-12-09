@@ -325,7 +325,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.Done,
 				TxFrom:           0,
@@ -366,7 +365,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.InProgress,
 				TxFrom:           0,
@@ -464,6 +462,86 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 			require.EqualValues(t, pruneTo, binary.BigEndian.Uint64(txn))
 		})
 	}) // scan_prune
+}
+
+// cancelledAfter is cancelled after n checks of Err.
+type cancelledAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelledAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
+func TestInvIndexScanPruneKeys(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const far = 3_000_000_000 // a gap much longer than one delete chunk
+	const last = 2*pruneKeysChunk + 10
+	put := func(txNum uint64) {
+		for key := range byte(3) {
+			require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, txNum), []byte{key}))
+		}
+	}
+	for txNum := range uint64(last) {
+		put(txNum)
+	}
+	for txNum := uint64(far); txNum < far+10; txNum++ {
+		put(txNum)
+	}
+	left := func() (txNums []uint64) {
+		c, err := tx.CursorDupSort(ii.KeysTable)
+		require.NoError(t, err)
+		defer c.Close()
+		for k, _, err := c.First(); k != nil; k, _, err = c.NextNoDup() {
+			require.NoError(t, err)
+			txNums = append(txNums, binary.BigEndian.Uint64(k))
+		}
+		return txNums
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	scanPrune := func(ctx context.Context) *InvertedIndexPruneStat {
+		stat, err := ic.TableScanningPrune(ctx, tx, 2, far+8, math.MaxUint64, logEvery, true, nil, nil, nil, prune.DefaultStorageMode)
+		require.NoError(t, err)
+		return stat
+	}
+
+	require.NotEqual(t, prune.Done, scanPrune(&cancelledAfter{t.Context(), 1}).Progress)
+	require.Len(t, left(), last+10-pruneKeysChunk)
+	require.NoError(t, tx.Commit())
+	tx = mdbxtest.BeginRw(t, db)
+
+	stat := scanPrune(&cancelledAfter{t.Context(), 10}) // too few chunks to walk through the gap
+	require.Equal(t, prune.Done, stat.Progress)
+	require.EqualValues(t, 3*(last-2+8-pruneKeysChunk), stat.PruneCountTx)
+	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())
+}
+
+// The end of a delete chunk must not overflow.
+func TestInvIndexPruneKeysNearMaxTxNum(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, math.MaxUint64-2), []byte{1}))
+	ic := ii.beginForTests()
+	defer ic.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rows, done, err := ic.pruneKeys(ctx, tx, 0, math.MaxUint64-1)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.EqualValues(t, 1, rows)
 }
 
 type throttleType string
@@ -1532,6 +1610,9 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				defer w.close()
 				w.prefetcher = newInvertedIndexPrefetcher(prefetchDB, ii.ValuesTable, workers)
 				w.prefetchBatchSize = batchSize
+				if spill {
+					w.groupRAM = 0
+				}
 				for i, e := range entries {
 					require.NoError(t, w.Add([]byte(e.key), e.txNum))
 					if spill && i%2 == 1 {
@@ -1775,7 +1856,10 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 			want = append(want, fmt.Sprintf("%x:%016x", k, n))
 		}
 	}
-	require.ElementsMatch(t, want, iiValuePairs(t, tx, table))
+	got := iiValuePairs(t, tx, table)
+	slices.Sort(want)
+	slices.Sort(got)
+	require.Equal(t, want, got)
 
 	var prevKey []byte
 	var prevMax uint64

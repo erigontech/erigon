@@ -81,18 +81,18 @@ func TestTraceTxnGasUsage(t *testing.T) {
 				if tc.tracer != "" {
 					cfg.Tracer = &tc.tracer
 				}
-				tracer, streaming, cancel, err := AssembleTracer(t.Context(), cfg, common.Hash{}, nil,
+				tracer, streaming, ctx, cancel, err := AssembleTracer(t.Context(), cfg, common.Hash{}, nil,
 					common.Hash{}, 0, stream, time.Second)
 				require.NoError(t, err)
 				defer cancel()
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
 				txnGasUsage := fork.txnGasUsage
 				chainConfig := *chain.AllProtocolChanges
 				if !fork.amsterdam {
 					chainConfig.AmsterdamTime = nil
 				}
-				err = ExecuteTraceTx(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, cfg,
+				err = ExecuteTraceTx(ctx, evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, cfg,
 					&chainConfig, stream, tracer, streaming, nil, func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
 						tracer.OnTxStart(evm.GetVMContext(), types.NewTransaction(0, common.Address{}, nil, 100_000, nil, nil), accounts.ZeroAddress)
 						tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
@@ -133,12 +133,13 @@ func TestTraceTxnGasUsage(t *testing.T) {
 					require.Len(t, calls, 1)
 					require.JSONEq(t, `"0x1f4"`, string(calls[0]["gasUsed"]))
 					require.NotContains(t, calls[0], "regularGasUsed")
-					if fork.amsterdam {
-						require.JSONEq(t, `"0x3e8"`, string(calls[0]["stateGasUsed"]))
-					} else {
-						require.NotContains(t, calls[0], "stateGasUsed")
-					}
+					require.NotContains(t, calls[0], "stateGasUsed")
 					require.NotContains(t, calls[0], "gasRefund")
+					if fork.amsterdam {
+						require.JSONEq(t, `"0x2710"`, string(calls[0]["stateGasReservoir"]))
+					} else {
+						require.NotContains(t, calls[0], "stateGasReservoir")
+					}
 				}
 			})
 		}
@@ -174,16 +175,16 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			completionErr = nil
 			sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 			recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetCode(recipient, []byte{
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(recipient, []byte{
 				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(0), gasLimit,
 				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
 			blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000}
 			txnGasUsage, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
-				uint256.NewInt(0), common.Hash{}, 0, ibs, &tracersConfig.TraceConfig{Tracer: &name},
+				uint256.NewInt(0), common.Hash{}, 0, ts, &tracersConfig.TraceConfig{Tracer: &name},
 				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil)
 			require.Equal(t, 1, calls)
 			require.Equal(t, received, txnGasUsage)
@@ -200,14 +201,14 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			require.EqualValues(t, params.StateGasPerStorageSet, received.BlockStateGasUsed)
 			require.Equal(t, receivedReceipt.GasUsed, received.BlockExecutionGasUsed+received.BlockStateGasUsed)
 			require.Zero(t, received.GasRefund)
-			require.False(t, ibs.AccessedAddr(recipient), "tracing does not build a block access list")
+			require.False(t, ts.AccessedAddr(recipient), "tracing does not build a block access list")
 		})
 	}
 }
 
 func assembleWithLogConfig(t *testing.T, cfg *logger.LogConfig, tracerName *string) error {
 	t.Helper()
-	_, _, cancel, err := AssembleTracer(
+	_, _, _, cancel, err := AssembleTracer(
 		t.Context(),
 		&tracersConfig.TraceConfig{LogConfig: cfg, Tracer: tracerName},
 		common.Hash{}, nil, common.Hash{}, 0,
@@ -255,21 +256,20 @@ func TestAssembleTracerIgnoresLimitForNamedTracer(t *testing.T) {
 func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0201"))
 	key := accounts.InternKey(common.HexToHash("0x11"))
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
-	ibs.SetNoConflictDetection()
-	ibs.SetTxContext(0, 0)
-	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(7)))
-	ibs.AddLog(&types.Log{Address: addr.Value()})
-	require.NoError(t, ethapi.FinalizeCallTx(ibs, &chain.Rules{}))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	ts.SetNoConflictDetection()
+	ts.WithTxContext(0, 0)
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(7)))
+	ts.AddLog(&types.Log{Address: addr.Value()})
+	require.NoError(t, ethapi.FinalizeCallTx(ts, &chain.Rules{}))
 
-	ibs.SetTxContext(0, 1)
-	got, err := ibs.GetState(addr, key)
+	ts.WithTxContext(0, 1)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)
-	ibs.AddLog(&types.Log{Address: addr.Value()})
-	require.Equal(t, hexutil.Uint(1), ibs.Logs()[1].Index)
+	ts.AddLog(&types.Log{Address: addr.Value()})
+	require.Equal(t, hexutil.Uint(1), ts.Logs()[1].Index)
 }
 
 type emptyAccountReader struct {
@@ -289,19 +289,18 @@ func (r emptyAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Ac
 // of the same request (EIP-161), as with FinalizeTx on the materializing path.
 func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0202"))
-	ibs := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
-	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
-	ibs.SetNoConflictDetection()
-	ibs.SetTxContext(1, 0)
-	exists, err := ibs.Exist(addr)
+	ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
+	defer ts.Close()
+	ts.SetNoConflictDetection()
+	ts.WithTxContext(1, 0)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists)
-	require.NoError(t, ibs.TouchAccount(addr))
-	require.NoError(t, ethapi.FinalizeCallTx(ibs, &chain.Rules{IsSpuriousDragon: true}))
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NoError(t, ethapi.FinalizeCallTx(ts, &chain.Rules{IsSpuriousDragon: true}))
 
-	ibs.SetTxContext(1, 1)
-	exists, err = ibs.Exist(addr)
+	ts.WithTxContext(1, 1)
+	exists, err = ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -310,26 +309,25 @@ func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 // call to a precompile) and deleted again, stays gone for the transaction after that.
 func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0203"))
-	ibs := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
-	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
-	ibs.SetNoConflictDetection()
+	ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
+	defer ts.Close()
+	ts.SetNoConflictDetection()
 	rules := &chain.Rules{IsSpuriousDragon: true}
 
-	ibs.SetTxContext(1, 0)
-	require.NoError(t, ibs.TouchAccount(addr))
-	require.NoError(t, ethapi.FinalizeCallTx(ibs, rules))
+	ts.WithTxContext(1, 0)
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NoError(t, ethapi.FinalizeCallTx(ts, rules))
 
-	ibs.SetTxContext(1, 1)
-	exists, err := ibs.Exist(addr)
+	ts.WithTxContext(1, 1)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
-	require.NoError(t, ibs.CreateAccount(addr, false))
-	require.NoError(t, ibs.TouchAccount(addr))
-	require.NoError(t, ethapi.FinalizeCallTx(ibs, rules))
+	require.NoError(t, ts.CreateAccount(addr, false))
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NoError(t, ethapi.FinalizeCallTx(ts, rules))
 
-	ibs.SetTxContext(1, 2)
-	exists, err = ibs.Exist(addr)
+	ts.WithTxContext(1, 2)
+	exists, err = ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -344,8 +342,8 @@ func BenchmarkTraceTxAccountReads(b *testing.B) {
 				code = append(code, byte(vm.PUSH2), byte((i+0x3000)>>8), byte(i+0x3000), byte(vm.BALANCE), byte(vm.POP))
 			}
 			code = append(code, byte(vm.STOP))
-			ibs := state.NewPooled(state.NewNoopReader())
-			defer state.ReleasePooled(ibs)
+			ts := state.NewPooled(state.NewNoopReader())
+			defer state.ReleasePooled(ts)
 			msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(0), 10_000_000,
 				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
 			txn := types.NewTransaction(0, recipient.Value(), uint256.NewInt(0), 10_000_000, uint256.NewInt(0), nil)
@@ -354,13 +352,13 @@ func BenchmarkTraceTxAccountReads(b *testing.B) {
 			config := &tracersConfig.TraceConfig{Tracer: &name}
 			b.ReportAllocs()
 			for b.Loop() {
-				ibs.Reset()
-				VersionedCallState(ibs)
-				if err := ibs.SetCode(recipient, code, tracing.CodeChangeUnspecified); err != nil {
+				ts.Reset()
+				VersionedCallState(ts)
+				if err := ts.SetCode(recipient, code, tracing.CodeChangeUnspecified); err != nil {
 					b.Fatal(err)
 				}
 				_, err := TraceTx(b.Context(), nil, txn, msg, blockCtx, protocol.NewEVMTxContext(msg),
-					uint256.NewInt(0), common.Hash{}, 0, ibs, config, chain.TestChainOsakaConfig,
+					uint256.NewInt(0), common.Hash{}, 0, ts, config, chain.TestChainOsakaConfig,
 					jsonstream.New(io.Discard), time.Minute, nil)
 				if err != nil {
 					b.Fatal(err)
@@ -375,7 +373,7 @@ func TestAssembleTracerStopsAJSConstructorAtTheTimeout(t *testing.T) {
 	code, timeout := "(function(){ while (true) {} })()", "50ms"
 	done := make(chan error, 1)
 	go func() {
-		_, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
+		_, _, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
 			common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Minute)
 		cancel()
 		done <- err
@@ -385,6 +383,26 @@ func TestAssembleTracerStopsAJSConstructorAtTheTimeout(t *testing.T) {
 		require.ErrorContains(t, err, "execution timeout")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the JS tracer constructor outlived its timeout")
+	}
+}
+
+func TestAssembleTracerStopsARegexpMatchSoonAfterTheTimeout(t *testing.T) {
+	t.Parallel()
+	code, timeout := "{fault: function() {}, result: function() { return /^(?=(a|aa)+b)/.test('a'.repeat(64)); }}", "500ms"
+	tracer, _, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
+		common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Minute)
+	require.NoError(t, err, "the timeout must come from GetResult, not from tracer setup")
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tracer.GetResult()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "timeout")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a regexp match outlived the trace timeout")
 	}
 }
 
@@ -415,7 +433,7 @@ func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
 	code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
 	config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
 
-	tracer, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
+	tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
 	require.NoError(t, err)
 	defer cancel()
 

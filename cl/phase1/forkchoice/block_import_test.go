@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,43 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common"
 )
+
+func TestOnBlockHighestSeenTracksAcceptedSegments(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	first, second := blocks[0], blocks[1]
+	store := newBlockTestStore(t, anchor)
+	store.OnTick(slotStartTimeMs(store, second.Block.Slot))
+
+	graph := store.forkGraph
+	header := anchor.LatestBlockHeader()
+	store.forkGraph = &getFinalizedExecutionHashForkGraph{
+		anchorSlot:            graph.AnchorSlot(),
+		headers:               map[common.Hash]*cltypes.BeaconBlockHeader{graph.AnchorRoot(): &header},
+		addChainSegmentStatus: fork_graph.MissingSegment,
+	}
+	require.ErrorIs(t, store.OnBlock(t.Context(), first, false, true, false), ErrMissingSegment)
+	assert.Equal(t, graph.AnchorSlot(), store.HighestSeen())
+	assert.Equal(t, graph.AnchorRoot(), store.HighestSeenRoot())
+
+	store.forkGraph = graph
+	require.NoError(t, store.OnBlock(t.Context(), first, false, true, false))
+	require.Equal(t, first.Block.Slot, store.HighestSeen())
+	require.Equal(t, mustRoot(t, first), store.HighestSeenRoot())
+
+	// Insert the second block directly into the graph so HighestSeen still reports the
+	// first block's slot. OnBlock must record the second block's slot and root when
+	// the graph returns PreValidated.
+	_, status, err := graph.AddChainSegment(second, true)
+	require.NoError(t, err)
+	require.Equal(t, fork_graph.Success, status)
+	require.NoError(t, store.OnBlock(t.Context(), second, false, true, false))
+	require.Equal(t, second.Block.Slot, store.HighestSeen())
+	require.Equal(t, mustRoot(t, second), store.HighestSeenRoot())
+
+	require.NoError(t, store.OnBlock(t.Context(), first, false, true, false))
+	assert.Equal(t, second.Block.Slot, store.HighestSeen())
+	assert.Equal(t, mustRoot(t, second), store.HighestSeenRoot())
+}
 
 func TestApplyBlockImportUsesCapturedStoreTime(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
@@ -67,7 +105,27 @@ func TestApplyBlockImportUsesCapturedStoreTime(t *testing.T) {
 	timeliness, ok := store.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
 	require.True(t, timeliness[clparams.AttestationTimelinessIndex])
-	require.Equal(t, common.Hash(blockRoot), store.ProposerBoostRoot())
+	require.Zero(t, store.ProposerBoostRoot(), "the store time has reached the next slot")
+}
+
+func TestBlockImportedAcrossEpochTickPromotesItsCheckpoints(t *testing.T) {
+	serial, serialBlock, nextEpochMs := importBeforeJustifyingBlockAndNextEpoch(t)
+	justifiedBefore := serial.JustifiedCheckpoint()
+	require.NoError(t, serial.OnBlock(t.Context(), serialBlock, false, true, false))
+	serial.OnTick(nextEpochMs)
+
+	f, block, _ := importBeforeJustifyingBlockAndNextEpoch(t)
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f.engine = engine
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	awaitSignal(t, elEntered, "NewPayload to start")
+	f.OnTick(nextEpochMs)
+	close(releaseEL)
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+
+	require.Greater(t, serial.JustifiedCheckpoint().Epoch, justifiedBefore.Epoch, "the fixture block must advance justification")
+	requireSameCheckpoints(t, serial, f)
 }
 
 // update_proposer_boost_root compares the block with the head right before the block is added. The
@@ -193,19 +251,115 @@ func importUntilHeadCountsVotes(t *testing.T) (*ForkChoiceStore, *cltypes.Signed
 	return nil, nil
 }
 
-// A block already past the attestation deadline gets no head before it, so its import does not build the
-// justified state for one.
-func TestLateBlockDoesNotWarmTheJustifiedState(t *testing.T) {
+// The import builds the justified state for the head before the block only when the block can get the boost:
+// it is timely at the store time of the call, and the store has not reached a later slot.
+func TestBlockWarmsTheJustifiedStateOnlyWhenItCanGetTheBoost(t *testing.T) {
 	f, block := importUntilHeadCountsVotes(t)
 	f.checkpointStates.Delete(f.JustifiedCheckpoint())
 	slot := block.Block.Slot
+	timelyMs := slotStartTimeMs(f, slot) + 100
 	deadlineMs := slotStartTimeMs(f, slot) + f.getAttestationDueMs(f.computeEpochAtSlot(slot))
 
-	_, warm := f.headCheckpointToWarmLocked(slot)
+	_, warm := f.headCheckpointToWarmLocked(slot, timelyMs)
 	require.True(t, warm)
+	_, warm = f.headCheckpointToWarmLocked(slot, deadlineMs)
+	require.False(t, warm, "a block late at its call time gets no head")
 	f.timeMs.Store(deadlineMs)
-	_, warm = f.headCheckpointToWarmLocked(slot)
-	require.False(t, warm)
+	_, warm = f.headCheckpointToWarmLocked(slot, timelyMs)
+	require.True(t, warm, "a block timely at its call time that takes f.mu after the deadline still gets a head")
+	f.timeMs.Store(slotStartTimeMs(f, slot+1))
+	_, warm = f.headCheckpointToWarmLocked(slot, timelyMs)
+	require.False(t, warm, "a block applied in a later slot gets no boost")
+}
+
+// The import decides from the time of the call whether it builds the justified state while f.mu is released. A
+// block called before the attestation deadline that takes f.mu after it still builds the state during the EL call.
+func TestBlockCalledBeforeTheDeadlineWarmsTheJustifiedStateOutsideTheLock(t *testing.T) {
+	f, block := importUntilHeadCountsVotes(t)
+	justified := f.JustifiedCheckpoint()
+	f.checkpointStates.Delete(justified)
+	slot := block.Block.Slot
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f.engine = engine
+
+	f.mu.Lock()
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	f.timeMs.Store(slotStartTimeMs(f, slot) + f.getAttestationDueMs(f.computeEpochAtSlot(slot)))
+	f.mu.Unlock()
+	awaitSignal(t, elEntered, "NewPayload to start")
+
+	// A read lock keeps the import from taking f.mu back after the EL call, so only the build that runs while f.mu is
+	// released can fill the cache.
+	f.mu.RLock()
+	close(releaseEL)
+	require.Eventually(t, func() bool { _, ok := f.checkpointStates.Load(justified); return ok }, lockScopeTimeout, time.Millisecond)
+	f.mu.RUnlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+}
+
+// onHeaderForkGraph runs onHeader once, when the store looks up the header of root.
+type onHeaderForkGraph struct {
+	productionTestForkGraph
+	root     common.Hash
+	onHeader func()
+}
+
+func (g *onHeaderForkGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	if root == g.root && g.onHeader != nil {
+		g.onHeader()
+		g.onHeader = nil
+	}
+	return g.productionTestForkGraph.GetHeader(root)
+}
+
+// A tick can advance the store time to the next slot while the block import holds f.mu: while the head
+// before the block is computed, or while the dependent roots of the boost are read. The block must not get
+// the boost then: the tick resets it once it takes f.mu, and a head computed before that must not count it.
+func TestTimeReachingNextSlotDuringBlockImportSetsNoBoost(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// lookedUpRoot returns the root whose header lookup moves the time to the next slot, or no root.
+		lookedUpRoot func(f *ForkChoiceStore, blockRoot common.Hash) common.Hash
+	}{
+		{name: "same slot"},
+		{
+			name:         "next slot during the head before the block",
+			lookedUpRoot: func(f *ForkChoiceStore, _ common.Hash) common.Hash { return f.JustifiedCheckpoint().Root },
+		},
+		{
+			name:         "next slot during the dependent roots",
+			lookedUpRoot: func(_ *ForkChoiceStore, blockRoot common.Hash) common.Hash { return blockRoot },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, block := importUntilHeadCountsVotes(t)
+			blockRoot := mustRoot(t, block)
+			graph := &onHeaderForkGraph{productionTestForkGraph: f.forkGraph.(productionTestForkGraph)}
+			if test.lookedUpRoot != nil {
+				graph.root = test.lookedUpRoot(f, blockRoot)
+				graph.onHeader = func() { f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot+1) + 100) }
+			}
+			func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				postState, status, err := f.forkGraph.AddChainSegment(block, true)
+				require.NoError(t, err)
+				require.Equal(t, fork_graph.Success, status)
+				prepared := preparePostState(postState, block.Block)
+				f.forkGraph = graph
+				_, err = f.applyBlockImportLocked(block.Block, blockRoot, common.Hash{}, f.timeMs.Load(), postState, prepared)
+				require.NoError(t, err)
+			}()
+			require.Nil(t, graph.onHeader, "the import must look up the header")
+			if test.lookedUpRoot != nil {
+				require.Zero(t, f.ProposerBoostRoot())
+			} else {
+				require.Equal(t, blockRoot, f.ProposerBoostRoot())
+			}
+		})
+	}
 }
 
 // epochStartBlock returns the anchor and a block of the epoch's first slot that advances the
@@ -247,7 +401,7 @@ func TestBlockAppliedBeforeEpochStartWorkKeepsItsCheckpointsUnrealized(t *testin
 	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
 	// The epoch tick's slot-start work takes f.mu only now.
 	f.timeMs.Store(tickMs - 200)
-	f.onTickPerSlot(tickMs)
+	f.advanceTime(tickMs)
 
 	requireSameCheckpoints(t, serial, f)
 }
@@ -305,26 +459,28 @@ func importBellatrixBeforeJustifyingBlock(t *testing.T) (*ForkChoiceStore, *stat
 	return f, anchor, block
 }
 
+// importBeforeJustifyingBlockAndNextEpoch returns the store of importBellatrixBeforeJustifyingBlock, its block,
+// and a time in the next epoch.
+func importBeforeJustifyingBlockAndNextEpoch(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock, uint64) {
+	t.Helper()
+	f, _, block := importBellatrixBeforeJustifyingBlock(t)
+	slotsPerEpoch := f.beaconCfg.SlotsPerEpoch
+	require.NotZero(t, block.Block.Slot%slotsPerEpoch)
+	return f, block, slotStartTimeMs(f, (block.Block.Slot/slotsPerEpoch+1)*slotsPerEpoch) + 100
+}
+
 // The epoch tick can advance the store time after the import captured it and before the block is
 // applied. The block must leave the checkpoints as on_block at the captured time followed by that
 // tick does: the tick promotes the block's advance.
 func TestEpochTickBetweenTimeCaptureAndApplyPromotesTheBlock(t *testing.T) {
-	importUpTo := func(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock, uint64) {
-		f, _, block := importBellatrixBeforeJustifyingBlock(t)
-		slotsPerEpoch := f.beaconCfg.SlotsPerEpoch
-		require.NotZero(t, block.Block.Slot%slotsPerEpoch)
-		nextEpochMs := slotStartTimeMs(f, (block.Block.Slot/slotsPerEpoch+1)*slotsPerEpoch) + 100
-		return f, block, nextEpochMs
-	}
-
-	serial, serialBlock, nextEpochMs := importUpTo(t)
+	serial, serialBlock, nextEpochMs := importBeforeJustifyingBlockAndNextEpoch(t)
 	justifiedBefore := serial.justifiedCheckpoint.Load().(solid.Checkpoint)
 	require.NoError(t, serial.OnBlock(t.Context(), serialBlock, false, true, false))
 	serial.OnTick(nextEpochMs)
 	require.Greater(t, serial.justifiedCheckpoint.Load().(solid.Checkpoint).Epoch, justifiedBefore.Epoch,
 		"the fixture block must advance justification")
 
-	f, block, _ := importUpTo(t)
+	f, block, _ := importBeforeJustifyingBlockAndNextEpoch(t)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	func() {
@@ -341,7 +497,7 @@ func TestEpochTickBetweenTimeCaptureAndApplyPromotesTheBlock(t *testing.T) {
 		require.NoError(t, err)
 	}()
 	f.timeMs.Store(nextEpochMs - 200)
-	f.onTickPerSlot(nextEpochMs)
+	f.advanceTime(nextEpochMs)
 
 	requireSameCheckpoints(t, serial, f)
 }
@@ -442,7 +598,58 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 	}
 	require.NoError(t, f.OnBlockWithEquivocationCheck(t.Context(), block, false, true, false))
 	f.timeMs.Store(tickMs(f) - 200)
-	f.onTickPerSlot(tickMs(f))
+	f.advanceTime(tickMs(f))
 
 	requireSameCheckpoints(t, serial, f)
+}
+
+func TestGloasEmptyBlockInvalidationFollowsOwnBidParentHash(t *testing.T) {
+	store, _, _ := newForkNodesTestStore(t)
+	store.beaconCfg.GloasForkEpoch = 0
+	store.beaconCfg.InitializeForkSchedule()
+	parentRoot, childRoot := common.Hash{1}, common.Hash{2}
+	parentPayloadHash, emptyParentHash := common.Hash{0xa1}, common.Hash{0xa2}
+	store.eth2Roots.Add(parentRoot, parentPayloadHash)
+	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	child.Block.ParentRoot = parentRoot
+	child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = emptyParentHash
+	store.mu.Lock()
+	store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
+	store.mu.Unlock()
+	store.invalidatedExecutionPayloads = &sync.Map{}
+
+	store.invalidatedExecutionPayloads.Store(parentPayloadHash, struct{}{})
+	require.False(t, store.payloadExecutionHashInvalidated(childRoot))
+
+	store.invalidatedExecutionPayloads.Store(emptyParentHash, struct{}{})
+	status, ok := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
+	require.True(t, ok)
+	require.True(t, status == execution_client.PayloadStatusInvalidated)
+}
+
+func TestGloasBlockWithoutBidKeepsParentExecutionHash(t *testing.T) {
+	bids := map[string]*cltypes.SignedExecutionPayloadBid{
+		"nil bid":         nil,
+		"bid without msg": {},
+	}
+	for name, bid := range bids {
+		t.Run(name, func(t *testing.T) {
+			store, _, _ := newForkNodesTestStore(t)
+			store.beaconCfg.GloasForkEpoch = 0
+			store.beaconCfg.InitializeForkSchedule()
+			parentRoot, childRoot := common.Hash{1}, common.Hash{2}
+			parentPayloadHash := common.Hash{0xa1}
+			store.eth2Roots.Add(parentRoot, parentPayloadHash)
+
+			child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+			child.Block.ParentRoot = parentRoot
+			child.Block.Body.SignedExecutionPayloadBid = bid
+
+			store.mu.Lock()
+			store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
+			store.mu.Unlock()
+
+			require.Equal(t, parentPayloadHash, store.GetEth1Hash(childRoot))
+		})
+	}
 }

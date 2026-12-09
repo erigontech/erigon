@@ -15,3 +15,31 @@ tests:
         - size(actual.data.total_rewards) > 0
         - actual.data.ideal_rewards.all(reward, has(reward.inclusion_delay) && reward.inclusion_delay == "0")
         - actual.data.total_rewards.all(reward, has(reward.inclusion_delay) && reward.inclusion_delay == "0")
+  - name: unknown and repeated validators
+    expect:
+      data: {}
+    actual:
+      handler: i
+      method: post
+      path: /eth/v1/beacon/rewards/attestations/{{.Vars.justified_epoch}}
+      body:
+        data: ["4","1","4","99999999","18446744073709551615"]
+    compare:
+      exprs:
+        - actual_code == 200
+        - actual.data.total_rewards.map(reward, reward.validator_index) == ["1", "4"]
+        - size(actual.data.ideal_rewards) == 2
+  - name: only unknown validators
+    expect:
+      data: {}
+    actual:
+      handler: i
+      method: post
+      path: /eth/v1/beacon/rewards/attestations/{{.Vars.justified_epoch}}
+      body:
+        data: ["99999999"]
+    compare:
+      exprs:
+        - actual_code == 200
+        - size(actual.data.total_rewards) == 0
+        - size(actual.data.ideal_rewards) == 0

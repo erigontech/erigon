@@ -138,10 +138,10 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 			if tc.change == nil {
 				for i, hash := range slot.GetBlobHashes() {
 					require.NotNil(t, verified[i].Cells)
-					require.True(t, verified[i].Cells == batch.preparedCells[hash], "cells for blob %d were recomputed", i)
+					require.Same(t, verified[i].Cells, batch.cellsByHash[hash], "cells for blob %d were recomputed", i)
 				}
 			} else {
-				require.Empty(t, batch.preparedCells)
+				require.Empty(t, batch.cellsByHash)
 			}
 		})
 	}
@@ -150,7 +150,7 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 	batch, err := pool.prepareTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
-	require.Zero(t, len(batch.preparedCells), "replaying a verified sidecar recomputed evicted cells")
+	require.Zero(t, len(batch.cellsByHash), "replaying a verified sidecar recomputed evicted cells")
 }
 
 func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {
@@ -243,23 +243,15 @@ func TestBlobCellsAddIsBoundedAndReplaces(t *testing.T) {
 }
 
 func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
-	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
 	batch, err := pool.prepareTxns(ctx, txns, nil)
 	require.NoError(t, err)
-	coreDB, cache := pool.chainDB()
-	coreTx, err := coreDB.BeginTemporalRo(ctx)
+	err = pool.withLockedState(ctx, &txns, func(view kvcache.CacheView) error {
+		return pool.validateTxns(&batch, view)
+	})
 	require.NoError(t, err)
-	defer coreTx.Rollback()
-	cacheView, err := cache.View(ctx, coreTx)
-	require.NoError(t, err)
-
-	pool.lock.Lock()
-	defer pool.lock.Unlock()
-	require.NoError(t, pool.senders.registerNewSenders(&txns, pool.logger))
-	require.NoError(t, pool.planPreparation(&batch, cacheView))
-	require.NoError(t, pool.validateAdmissionPolicy(&batch.txns[0], cacheView))
 	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
-	for i, bundle := range batch.txns[0].txn.BlobBundles {
+	for i, bundle := range slot.BlobBundles {
 		require.Nil(t, bundle.Cells, "validation attached cells for blob %d", i)
 	}
 }

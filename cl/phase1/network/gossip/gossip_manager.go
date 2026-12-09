@@ -532,6 +532,16 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 // 200. expiry, if non-zero, is the latest time this message is still worth
 // publishing - checked here and again just before the actual publish.
 func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error {
+	return g.publishBackground(g.ethClock.CurrentForkDigest, name, data, expiry, logCtx)
+}
+
+// PublishBackgroundToForkDigest is PublishBackground for the topic of an
+// explicit fork digest instead of the current one.
+func (g *GossipManager) PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
+	return g.publishBackground(func() (common.Bytes4, error) { return forkDigest, nil }, name, data, expiry, logCtx)
+}
+
+func (g *GossipManager) publishBackground(resolveForkDigest func() (common.Bytes4, error), name string, data []byte, expiry time.Time, logCtx []any) error {
 	if g.lifetimeCtx.Err() != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "shutdown").Inc()
 		fields := append([]any{"topic", name}, logCtx...)
@@ -544,7 +554,7 @@ func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.
 		log.Debug("[GossipManager] message already expired, dropping", fields...)
 		return ErrPublishJobExpired
 	}
-	forkDigest, err := g.ethClock.CurrentForkDigest()
+	forkDigest, err := resolveForkDigest()
 	if err != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "fork_digest_error").Inc()
 		fields := append([]any{"topic", name, "err", err}, logCtx...)
@@ -620,9 +630,8 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 
 	slotLookahead := uint64(8)
 	for {
-		// Wait for the next slot tick before checking. This ensures that
-		// RegisterGossipServices has completed before we attempt to
-		// re-subscribe topics for an upcoming fork.
+		// Wait for the next slot tick before checking. Topics registered after a
+		// tick are copied to the upcoming fork digest on a later tick.
 		select {
 		case <-ctx.Done():
 			return
@@ -665,12 +674,10 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 					}
 				}
 			}(oldForkDigest)
-
-			// subscribe new topics immediately
-			if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
-				log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
-			}
 			forkDigest = upcomingForkDigest
+		}
+		if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
+			log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 		}
 	}
 }

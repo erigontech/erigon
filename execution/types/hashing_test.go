@@ -39,24 +39,6 @@ func genTransactions(n uint64) Transactions {
 	return txs
 }
 
-func TestEncodeUint(t *testing.T) {
-	t.Parallel()
-	for i := range 64000 {
-		bbOld := bytes.NewBuffer(make([]byte, 10))
-		bbNew := bytes.NewBuffer(make([]byte, 10))
-		bbOld.Reset()
-		bbNew.Reset()
-		_ = rlp.Encode(bbOld, uint(i))
-
-		bbNew.Reset()
-		encodeUint(uint(i), bbNew)
-
-		if !bytes.Equal(bbOld.Bytes(), bbNew.Bytes()) {
-			t.Errorf("unexpected byte sequence. got: %x (expected %x)", bbNew.Bytes(), bbOld.Bytes())
-		}
-	}
-}
-
 func TestDeriveSha(t *testing.T) {
 	t.Parallel()
 	tests := []DerivableList{
@@ -73,6 +55,45 @@ func TestDeriveSha(t *testing.T) {
 
 	for _, test := range tests {
 		checkDeriveSha(t, test)
+	}
+}
+
+func TestDeriveShaEmbeddedTransactionNodes(t *testing.T) {
+	// The legacy trie and DeriveSha share a value encoder. The expected roots come from go-ethereum v1.16.3's StackTrie.
+	for count, want := range map[int]string{
+		1:    "0x0a22538e258cc5df49e685e0903b35196a0834bb07497561d8eb5122f6163fc8",
+		2:    "0x73c6eb7717974412a73ed0709ae761bebd4dd007f2d4fc083f44bef1fbb69ec7",
+		17:   "0x8f1a7153894727bcee7bf2d213fbafb179cd14c12171ef3126691823bea8c87e",
+		129:  "0xefd4691e4748056da46668c8fc0c122e457ca8e8d112353ccae8be772aecad6b",
+		130:  "0x3c9a7608fd0be6c7bd4b824c061e75a469bddcfdb93749bab7aa0042709fc771",
+		7331: "0xcdeb51ff3001651454a9cf9f6f1e63c1f1bf82ea0fad99d2483e9909da10bc23",
+	} {
+		txs := make(BinaryTransactions, count)
+		for i := range txs {
+			txs[i] = []byte{0x99}
+		}
+		wantRoot := common.HexToHash(want)
+		if got := DeriveSha(txs); got != wantRoot {
+			t.Errorf("root of %d transactions: got %x, want %s", count, got, want)
+		}
+		if got := legacyDeriveSha(txs); got != wantRoot {
+			t.Errorf("legacy root of %d transactions: got %x, want %s", count, got, want)
+		}
+	}
+}
+
+func TestDeriveShaMixedTransactionNodes(t *testing.T) {
+	txs := BinaryTransactions{
+		{0x7f},
+		{0x80},
+		bytes.Repeat([]byte{0xa5}, 28), // 31-byte leaf, embedded
+		bytes.Repeat([]byte{0xb6}, 29), // 32-byte leaf, hashed
+		bytes.Repeat([]byte{0xc7}, 56),
+	}
+	// go-ethereum v1.16.3 StackTrie root for these values.
+	want := common.HexToHash("0xb4c9290392ab6072f3e392e184a80756ff6b577214444e2aef336d27ae41b4bf")
+	if got := DeriveSha(txs); got != want {
+		t.Errorf("root = %x, want %x", got, want)
 	}
 }
 

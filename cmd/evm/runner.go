@@ -162,7 +162,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	var (
 		tracer        *tracers.Tracer
 		debugLogger   *logger.StructLogger
-		statedb       *state.IntraBlockState
+		statedb       *state.TransactionState
 		chainConfig   *chain.Config
 		sender        = accounts.InternAddress(common.BytesToAddress([]byte("sender")))
 		receiver      = accounts.InternAddress(common.BytesToAddress([]byte("receiver")))

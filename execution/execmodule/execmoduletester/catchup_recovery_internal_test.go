@@ -1,0 +1,212 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package execmoduletester
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/stagedsync"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+func TestForkchoiceRejectionUsesFinishedCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		executionErr error
+		wantReason   string
+	}{
+		{"invalid block without a hash", rules.ErrInvalidBlock, rules.ErrInvalidBlock.Error()},
+		{"head did not advance", nil, "headHash and blockHash mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m, chain := NewWithExecLag(t, 1, 1)
+			executed, parent, head := chain.Blocks[0], chain.Blocks[1], chain.TopBlock
+			requireBlocksInserted(t, m, head)
+			// Catch-up can persist the proposed head before execution reaches it.
+			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+				rawdb.WriteHeadBlockHash(tx, parent.Hash())
+				return rawdb.WriteHeadHeaderHash(tx, parent.Hash())
+			}))
+			m.posStagedSync.MockExecFunc(stages.Execution, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+				return tc.executionErr
+			})
+
+			result, err := m.UpdateForkChoice(ctx, head.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+			require.Contains(t, result.ValidationError, tc.wantReason)
+			require.Equal(t, executed.Hash(), result.LatestValidHash)
+		})
+	}
+}
+
+func TestRejectedCatchupRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		accepted      int
+		finalizedOnly bool
+	}{
+		{name: "first_proposal_extended"},
+		{name: "accepted_head", accepted: 2},
+		{name: "finalized_without_accepted_head", finalizedOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRejectedCatchupRetry(t, tc.accepted, tc.finalizedOnly)
+		})
+	}
+}
+
+func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
+	ctx := t.Context()
+	// One catch-up batch takes the checkpoint beyond the old head's validation window.
+	m := New(t, WithStepSize(16), WithLoopBlockLimit(8), WithMaxReorgDepth(4))
+	chain, err := m.GenerateChain(20, nil)
+	require.NoError(t, err)
+	var acceptedHead common.Hash
+	if accepted > 0 {
+		require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chain.Blocks[:accepted]))
+		m.ExecModule.WaitIdle(ctx)
+		acceptedHead = chain.Blocks[accepted-1].Hash()
+	} else {
+		// The tester selects genesis during setup. Start this case before any accepted forkchoice.
+		m.ExecModule.WaitIdle(ctx)
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.LastForkchoice) }))
+	}
+
+	withWrongGasUsed := func(block *types.Block) *types.Block {
+		header := block.Header()
+		header.GasUsed++
+		return block.WithSeal(header)
+	}
+	proposal := slices.Clone(chain.Blocks[accepted : len(chain.Blocks)-1])
+	validTip := proposal[len(proposal)-1]
+	badTip := withWrongGasUsed(validTip)
+	proposal[len(proposal)-1] = badTip
+	requireBlocksInserted(t, m, proposal...)
+
+	// Interrupt the second cycle before execution can reject the tip. The first
+	// cycle has already made the whole proposal canonical on disk.
+	interrupted := errors.New("interrupted catch-up")
+	cycle := 0
+	m.posStagedSync.MockExecFunc(stages.BlockHashes, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		cycle++
+		if cycle == 2 {
+			return interrupted
+		}
+		return stagedsync.SpawnBlockHashStage(s, tx)
+	})
+	_, err = m.UpdateForkChoice(ctx, badTip.Header())
+	m.ExecModule.WaitIdle(ctx)
+	require.ErrorIs(t, err, interrupted)
+
+	pendingCheckpoint := func() uint64 {
+		t.Helper()
+		var finish uint64
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			hash, err := rawdb.ReadCanonicalHash(tx, badTip.NumberU64())
+			require.NoError(t, err)
+			require.Equal(t, badTip.Hash(), hash)
+			finish, err = stages.GetStageProgress(tx, stages.Finish)
+			return err
+		}))
+		return finish
+	}
+	finish := pendingCheckpoint()
+	require.Greater(t, finish, uint64(accepted))
+	require.Less(t, finish, badTip.NumberU64())
+
+	if finalizedOnly {
+		finalized := chain.Blocks[finish] // first block above the checkpoint
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			rawdb.WriteForkchoiceFinalized(tx, finalized.Hash())
+			return nil
+		}))
+		result, err := m.UpdateForkChoice(ctx, badTip.Header())
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+		m.ExecModule.WaitIdle(ctx)
+		require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+			hash, err := rawdb.ReadCanonicalHash(tx, finalized.NumberU64())
+			require.NoError(t, err)
+			require.Equal(t, finalized.Hash(), hash, "the finalized block must remain canonical")
+			require.Equal(t, finalized.Hash(), rawdb.ReadForkchoiceFinalized(tx))
+			return nil
+		}))
+		return
+	}
+
+	checkpoint := chain.Blocks[finish-1].Hash()
+	child := chain.Blocks[finish]
+	// Rejecting a different child of the checkpoint must leave the pending proposal available for retry.
+	sibling := withWrongGasUsed(child)
+	requireBlocksInserted(t, m, sibling)
+	result, err := m.UpdateForkChoice(ctx, sibling.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, checkpoint, result.LatestValidHash)
+	m.ExecModule.WaitIdle(ctx)
+	require.Equal(t, finish, pendingCheckpoint())
+
+	retryHead := badTip
+	if accepted == 0 {
+		// The new request extends the proposal whose tip is still recorded on disk.
+		header := chain.TopBlock.Header()
+		header.ParentHash = badTip.Hash()
+		retryHead = chain.TopBlock.WithSeal(header)
+		requireBlocksInserted(t, m, retryHead)
+	}
+	result, err = m.UpdateForkChoice(ctx, retryHead.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	m.ExecModule.WaitIdle(ctx)
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		hash, err := rawdb.ReadCanonicalHash(tx, badTip.NumberU64())
+		require.NoError(t, err)
+		require.Zero(t, hash, "the rejected tip must no longer be canonical")
+		require.Equal(t, checkpoint, rawdb.ReadHeadBlockHash(tx))
+		require.Equal(t, checkpoint, rawdb.ReadHeadHeaderHash(tx))
+		require.Equal(t, acceptedHead, rawdb.ReadForkchoiceHead(tx))
+		return nil
+	}))
+	require.Equal(t, checkpoint, result.LatestValidHash)
+
+	validation, err := m.ValidateChain(ctx, child)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, "validate checkpoint child %d: %s", child.NumberU64(), validation.ValidationStatus)
+	require.Equal(t, child.Hash(), validation.LatestValidHash)
+	insertAndSwitchTo(t, m, []*types.Block{validTip})
+}
+
+func requireBlocksInserted(t *testing.T, m *ExecModuleTester, blocks ...*types.Block) {
+	t.Helper()
+	status, err := m.InsertBlocks(t.Context(), blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+}
