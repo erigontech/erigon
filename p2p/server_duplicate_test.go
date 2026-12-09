@@ -315,3 +315,27 @@ func TestServerKeepsThePeerWhenThePreferredDuplicateIsRefused(t *testing.T) {
 		})
 	}
 }
+
+func TestServerReplacementKeepsItsPeerSlotWhileWaitingForDrop(t *testing.T) {
+	remote, local := keysOrdered()
+	srv, conns := dupTestServer(t, local, func(c *Config) { c.MaxPeers = 1 })
+	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+	require.NoError(t, <-errc)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+	waitSupersededRemoved(t, srv)
+
+	otherErr := conns.connect(t, dynDialedConn, newkey(), []Cap{discard.cap()})
+	require.ErrorIs(t, otherErr, DiscTooManyPeers, "the waiting replacement holds the only peer slot")
+
+	go func() {
+		for range events {
+		}
+	}()
+	require.NoError(t, <-errc)
+}

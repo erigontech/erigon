@@ -733,9 +733,11 @@ func (srv *Server) run() {
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
 		// Connections waiting for the peer they supersede to be removed.
 		superseding = make(map[enode.ID]*conn)
+		// Replacements whose old peer has left peers; each keeps a MaxPeers slot.
+		waiting = 0
 	)
 	addPeer := func(c *conn) error {
-		if err := srv.postHandshakeChecks(peers, inboundCount, c); err != nil {
+		if err := srv.postHandshakeChecks(peers, inboundCount, waiting, c); err != nil {
 			return err
 		}
 		p := srv.launchPeer(c, c.pubkey)
@@ -803,7 +805,7 @@ running:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
 			id := c.node.ID()
-			if old := peers[id]; old != nil && superseding[id] == nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, old, c) {
+			if old := peers[id]; old != nil && superseding[id] == nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, waiting, old, c) {
 				superseding[id] = c
 				if c.is(inboundConn) {
 					inboundCount++ // reserve the slot until the old peer is removed
@@ -815,6 +817,7 @@ running:
 
 		case c := <-srv.replacementReady:
 			delete(superseding, c.node.ID())
+			waiting--
 			if c.is(inboundConn) {
 				inboundCount--
 			}
@@ -831,6 +834,7 @@ running:
 				inboundCount--
 			}
 			if c, ok := superseding[pd.ID()]; ok {
+				waiting++
 				// Subscribers track peers by node ID, so the replacement waits
 				// until the Drop event of the peer it replaces is published.
 				go func() {
@@ -890,19 +894,19 @@ func (srv *Server) dialledByLowerID(c *conn) bool {
 }
 
 // canReplace reports whether c passes the admission checks once old is removed.
-func (srv *Server) canReplace(peers map[enode.ID]*Peer, inboundCount int, old *Peer, c *conn) bool {
+func (srv *Server) canReplace(peers map[enode.ID]*Peer, inboundCount, waiting int, old *Peer, c *conn) bool {
 	id := c.node.ID()
 	delete(peers, id)
 	defer func() { peers[id] = old }()
 	if old.Inbound() {
 		inboundCount--
 	}
-	return srv.postHandshakeChecks(peers, inboundCount, c) == nil
+	return srv.postHandshakeChecks(peers, inboundCount, waiting, c) == nil
 }
 
-func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount, waiting int, c *conn) error {
 	switch {
-	case !c.is(trustedConn) && len(peers) >= srv.MaxPeers:
+	case !c.is(trustedConn) && len(peers)+waiting >= srv.MaxPeers:
 		return DiscTooManyPeers
 	case !c.is(trustedConn) && c.is(inboundConn) && inboundCount >= srv.maxInboundConns():
 		return DiscTooManyPeers
