@@ -513,6 +513,10 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		}
 		if buffered {
 			written += int64(tr.keptBytes())
+			budget.hold(written)
+			if !budget.reserve(0) {
+				return false, budget.err()
+			}
 		}
 		nExported++
 		if nExported == count {

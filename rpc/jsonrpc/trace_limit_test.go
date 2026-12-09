@@ -827,3 +827,25 @@ func deepCalls(calls int) []byte {
 	p.Push(1).Op(vm.SWAP1, vm.SUB, vm.DUP1).Push(loop).Op(vm.JUMPI)
 	return p.Op(vm.STOP).Bytes()
 }
+
+// Block reward traces in a held answer count towards the limit, though no transaction is traced after them.
+func TestTraceFilterRewardsCountTowardsLimit(t *testing.T) {
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(20, func(i int, gen *blockgen.BlockGen) {
+		gen.SetCoinbase(common.Address{1})
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+
+	const limit = 1000
+	server := rpc.NewServer(1, false, false, false, log.New(), 100)
+	defer server.Stop()
+	require.NoError(t, server.RegisterName("trace", newTraceLimitAPI(m, limit)))
+	client := rpc.DialInProc(server, log.New())
+	defer client.Close()
+
+	from, to := rpc.BlockNumber(1), rpc.BlockNumber(20)
+	var traces []json.RawMessage
+	err = client.CallContext(t.Context(), &traces, "trace_filter", TraceFilterRequest{FromBlock: &from, ToBlock: &to})
+	require.EqualError(t, err, newTraceBudget(context.Background(), limit).err().Error())
+}
