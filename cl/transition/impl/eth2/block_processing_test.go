@@ -23,12 +23,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -79,45 +80,18 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
 }
 
-type syncAggregateRecorder struct {
-	machine.BlockProcessor
-	called bool
-}
-
-func (p *syncAggregateRecorder) ProcessSyncAggregate(abstract.BeaconState, *cltypes.SyncAggregate) error {
-	p.called = true
-	return nil
-}
-
 func TestProcessSyncAggregateIgnoredBeforeAltair(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	s := state.New(cfg)
-	var publicKey [48]byte
-	var withdrawalCredentials [32]byte
-	validator := solid.NewValidatorFromParameters(
-		publicKey,
-		withdrawalCredentials,
-		cfg.MaxEffectiveBalance,
-		false,
-		0,
-		0,
-		cfg.FarFutureEpoch,
-		cfg.FarFutureEpoch,
-	)
-	require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
-	require.NoError(t, s.SetSlot(1))
-
-	block := cltypes.NewBeaconBlock(cfg, clparams.Phase0Version)
-	block.Slot = s.Slot()
-	block.ProposerIndex = 0
-	latestHeader := s.LatestBlockHeader()
-	parentRoot, err := (&latestHeader).HashSSZ()
+	blocks, s, post := tests.GetPhase0Random()
+	for _, block := range blocks {
+		var rewards eth2.BlockRewardsCollector
+		require.NoError(t, transition.TransitionState(s, block, &rewards, true))
+		require.Zero(t, rewards.SyncAggregate)
+	}
+	want, err := post.HashSSZ()
 	require.NoError(t, err)
-	block.ParentRoot = parentRoot
-	processor := &syncAggregateRecorder{BlockProcessor: transition.DefaultMachine}
-
-	require.NoError(t, machine.ProcessBlockWithSignatureValidation(processor, s, block, false))
-	require.False(t, processor.called)
+	got, err := s.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestProcessAttestationsRequiresAnAttesterPerCommittee(t *testing.T) {
