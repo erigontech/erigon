@@ -23,11 +23,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -76,6 +78,20 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.NoError(t, transition.ValidatingMachine.ProcessSlots(s, block.Block.Slot))
 	s.SetFork(nil)
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
+}
+
+func TestProcessSyncAggregateIgnoredBeforeAltair(t *testing.T) {
+	blocks, s, post := tests.GetPhase0Random()
+	for _, block := range blocks {
+		var rewards eth2.BlockRewardsCollector
+		require.NoError(t, transition.TransitionState(s, block, &rewards, true))
+		require.Zero(t, rewards.SyncAggregate)
+	}
+	want, err := post.HashSSZ()
+	require.NoError(t, err)
+	got, err := s.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestProcessAttestationsRequiresAnAttesterPerCommittee(t *testing.T) {

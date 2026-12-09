@@ -198,8 +198,10 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 
 	if b.version >= clparams.AltairVersion {
 		obj["inactivity_scores"] = b.inactivityScores
-		obj["current_sync_committee"] = b.currentSyncCommittee
-		obj["next_sync_committee"] = b.nextSyncCommittee
+		if b.version.HasSyncCommittee() {
+			obj["current_sync_committee"] = b.currentSyncCommittee
+			obj["next_sync_committee"] = b.nextSyncCommittee
+		}
 	}
 	if b.version >= clparams.BellatrixVersion {
 		obj["latest_execution_payload_header"] = b.latestExecutionPayloadHeader
