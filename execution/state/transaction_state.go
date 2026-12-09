@@ -1521,7 +1521,15 @@ func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ts *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
 	entry := ts.journal.codeChange(addr, prevCode, prevHash, wasCommited)
-	entry.aux = uint64(reason)
+	// aux is the reason a revert restores the prev code with — the prev write's own
+	// representation (still on its cell here, before this write overwrites it), not
+	// this write's reason. Reverting a SETCODEFROM adoption onto a normal (bytes) prev
+	// must restore it as normal; re-tagging it adoption records a hash in the BAL.
+	restoreReason := tracing.CodeChangeUnspecified
+	if vw, ok := ts.writes.GetCode(addr); ok {
+		restoreReason = vw.CodeReason
+	}
+	entry.aux = uint64(restoreReason)
 	if tracker, ok := ts.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
