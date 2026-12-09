@@ -247,11 +247,15 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 
 	case []any:
 		for _, val := range v {
-			if b, ok := val.(float64); ok {
-				startBytes = append(startBytes, byte(b))
-			} else {
+			b, ok := val.(float64)
+			if !ok {
 				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %T", val)
 			}
+			// byte(b) would wrap 339 to 0x53 and truncate 83.5 to 0x53
+			if float64(byte(b)) != b {
+				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %v", b)
+			}
+			startBytes = append(startBytes, byte(b))
 		}
 	default:
 		return state.IteratorDump{}, fmt.Errorf("invalid type for start parameter: %T", v)

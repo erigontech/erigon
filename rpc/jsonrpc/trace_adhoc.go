@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 
 	"github.com/holiman/uint256"
@@ -113,7 +115,10 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		return json.Unmarshal(data, (*config.TraceConfig)(c))
+		if err := checkKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+			return err
+		}
+		return (*DebugTraceCallConfig)(c).UnmarshalJSON(data)
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
@@ -321,6 +326,9 @@ func parseOeTracerConfig(traceConfig *config.TraceConfig) (OeTracerConfig, error
 		return OeTracerConfig{}, nil
 	}
 
+	if err := checkOverrideKeys(*traceConfig.TracerConfig, reflect.TypeFor[OeTracerConfig](), "tracerConfig"); err != nil {
+		return OeTracerConfig{}, &rpc.InvalidParamsError{Message: err.Error()}
+	}
 	var config OeTracerConfig
 	if err := json.Unmarshal(*traceConfig.TracerConfig, &config); err != nil {
 		return OeTracerConfig{}, err
@@ -602,7 +610,7 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		action.CreationMethod = strings.ToLower(typ.String())
 		action.Gas = hexutil.U256(*uint256.NewInt(gas.Execution))
 		if ot.isAmsterdam {
-			action.StateGas = (*hexutil.Uint64)(&gas.State)
+			action.StateGas = new(hexutil.Uint64(gas.State))
 		}
 		action.Init = bytes.Clone(input)
 		action.Value = hexutil.U256(*value)
@@ -630,6 +638,9 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		action.From = from.Value()
 		action.To = to.Value()
 		action.Gas = hexutil.U256(*uint256.NewInt(gas.Execution))
+		if ot.isAmsterdam {
+			action.StateGas = new(hexutil.Uint64(gas.State))
+		}
 		action.Input = bytes.Clone(input)
 		action.Value = hexutil.U256(*value)
 		trace.Action = &action

@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -34,6 +35,13 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
 )
+
+const stallProposerDutiesCacheSize = 32
+
+type stallDutiesKey struct {
+	headRoot common.Hash
+	epoch    uint64
+}
 
 type proposerDuties struct {
 	Pubkey         common.Bytes48 `json:"pubkey"`
@@ -72,40 +80,76 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		dependentRoot  common.Hash
 		recentRoot     common.Hash
 		duties         []proposerDuties
+		cacheKey       *stallDutiesKey
 		optimistic     bool
 		useHistory     bool
 		stateToAdvance *state.CachingBeaconState
+		advanceRoot    common.Hash
+		advanceSlot    uint64
+		headAdvance    bool
 	)
 
-	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
-		stateEpoch := state.Epoch(s)
-		if epoch > stateEpoch+maxEpochsLookaheadForDuties {
-			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
-		}
-		useHistory = epoch < stateEpoch && (isFinalized || expectedSlot < lowestAvailableSlot)
-		if useHistory {
-			return nil
-		}
-		dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2)
-		if err != nil {
-			return err
-		}
-		optimistic = !isFinalized && a.forkchoiceStore.IsRootOptimistic(headRoot)
-		duties = make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
-		if epoch < stateEpoch {
-			recentRoot, err = s.GetBlockRootAtSlot(expectedSlot + a.beaconChainCfg.SlotsPerEpoch - 1)
+	viewHead := func(copyState bool) error {
+		return a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+			stateEpoch := state.Epoch(s)
+			beyondSeed := epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1
+			if epoch > stateEpoch+maxEpochsLookaheadForDuties || (beyondSeed && !a.stallAdvanceAllowed(headRoot)) {
+				return proposerDutiesUnavailable(epoch, stateEpoch)
+			}
+			useHistory = epoch < stateEpoch && (isFinalized || expectedSlot < lowestAvailableSlot)
+			if useHistory {
+				return nil
+			}
+			dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, headRoot, headSlot, epoch, v2)
 			if err != nil {
 				return err
 			}
-			if recentRoot == (common.Hash{}) {
-				return fmt.Errorf("canonical block root not found for epoch %d", epoch)
+			optimistic = !isFinalized && a.forkchoiceStore.IsRootOptimistic(headRoot)
+			if beyondSeed && a.stallProposerDuties != nil {
+				key := stallDutiesKey{headRoot: headRoot, epoch: epoch}
+				if cached, ok := a.stallProposerDuties.Get(key); ok {
+					duties = cached
+					return nil
+				}
+				cacheKey = &key
 			}
-			return nil
-		}
-		stateToAdvance, err = a.prepareProposerDutiesForTarget(duties, s, targetVersion, epoch, expectedSlot, false)
-		return err
-	}); err != nil {
+			duties = make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
+			if epoch < stateEpoch {
+				recentRoot, err = s.GetBlockRootAtSlot(expectedSlot + a.beaconChainCfg.SlotsPerEpoch - 1)
+				if err != nil {
+					return err
+				}
+				if recentRoot == (common.Hash{}) {
+					return fmt.Errorf("canonical block root not found for epoch %d", epoch)
+				}
+				return nil
+			}
+			advanceEpoch := a.proposerAdvanceEpoch(stateEpoch, epoch)
+			if !copyState && advanceEpoch == stateEpoch+1 && a.proposerAdvanceNeeded(s.Version(), targetVersion, stateEpoch, epoch) &&
+				a.beaconChainCfg.GetCurrentStateVersion(advanceEpoch) >= clparams.FuluVersion {
+				headAdvance, advanceRoot, advanceSlot = true, headRoot, advanceEpoch*a.beaconChainCfg.SlotsPerEpoch
+				return nil
+			}
+			stateToAdvance, err = a.prepareProposerDutiesForTarget(duties, s, targetVersion, epoch, expectedSlot)
+			return err
+		})
+	}
+
+	if err := viewHead(false); err != nil {
 		return nil, err
+	}
+	if headAdvance {
+		precomputed, err := a.forkchoiceStore.ViewNextEpochState(advanceRoot, advanceSlot, func(s *state.CachingBeaconState) error {
+			return fillProposerDutiesFromState(duties, s, epoch, expectedSlot)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !precomputed {
+			if err := viewHead(true); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if useHistory {
@@ -134,7 +178,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 
 	if recentRoot != (common.Hash{}) {
 		if err := a.forkchoiceStore.ViewStateAtBlockRoot(recentRoot, func(s *state.CachingBeaconState) error {
-			stateToAdvance, err = a.prepareProposerDutiesForTarget(duties, s, targetVersion, epoch, expectedSlot, true)
+			stateToAdvance, err = a.prepareProposerDutiesForTarget(duties, s, targetVersion, epoch, expectedSlot)
 			return err
 		}); err != nil {
 			return nil, err
@@ -144,12 +188,20 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 	if stateToAdvance != nil {
 		stateEpoch := state.Epoch(stateToAdvance)
 		stateVersion := stateToAdvance.Version()
-		if err := transition.DefaultMachine.ProcessSlots(stateToAdvance, expectedSlot); err != nil {
+		advanceEpoch := a.proposerAdvanceEpoch(stateEpoch, epoch)
+		advanceSlot := advanceEpoch * a.beaconChainCfg.SlotsPerEpoch
+		if err := transition.DefaultMachine.ProcessSlots(stateToAdvance, advanceSlot); err != nil {
 			log.Warn("getDutiesProposer: failed to advance state", "epoch", epoch, "stateEpoch", stateEpoch, "stateVersion", stateVersion, "targetVersion", targetVersion, "err", err)
+			if errors.Is(err, state.ErrNoActiveValidators) || errors.Is(err, shuffling2.ErrNoUnslashedProposers) {
+				return nil, proposerDutiesUnavailable(epoch, stateEpoch)
+			}
 			return nil, err
 		}
 		if err := fillProposerDutiesFromState(duties, stateToAdvance, epoch, expectedSlot); err != nil {
 			return nil, err
+		}
+		if cacheKey != nil {
+			a.stallProposerDuties.Add(*cacheKey, duties)
 		}
 	}
 
@@ -160,9 +212,25 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		With("dependent_root", dependentRoot), nil
 }
 
-func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *state.CachingBeaconState, targetVersion clparams.StateVersion, epoch, expectedSlot uint64, recent bool) (*state.CachingBeaconState, error) {
+func proposerDutiesUnavailable(epoch, stateEpoch uint64) error {
+	return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
+}
+
+// stallAdvanceAllowed reports whether duties may be served past the head epoch because the chain
+// stalled at headRoot. The stall signal is read before the selected head, so a head selected meanwhile
+// closes the gate.
+func (a *ApiHandler) stallAdvanceAllowed(headRoot common.Hash) bool {
+	if !a.forkchoiceStore.StallObserved(a.ethClock.GetCurrentSlot()) {
+		return false
+	}
+	selectedRoot, _, ok := a.syncedData.SelectedHead()
+	return ok && selectedRoot == headRoot
+}
+
+func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *state.CachingBeaconState, targetVersion clparams.StateVersion, epoch, expectedSlot uint64) (*state.CachingBeaconState, error) {
 	stateEpoch := state.Epoch(s)
-	if targetVersion.Before(s.Version()) {
+	sVersion := s.Version()
+	if targetVersion.Before(sVersion) {
 		versionedState, err := a.copyHeadStateForDuties(s)
 		if err != nil {
 			return nil, err
@@ -171,13 +239,30 @@ func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *
 		s = versionedState
 	}
 
-	if targetVersion.After(s.Version()) || (s.Version() >= clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead) || (s.Version() < clparams.FuluVersion && stateEpoch < epoch && (recent || epoch <= stateEpoch+a.beaconChainCfg.MinSeedLookahead+1)) {
+	if a.proposerAdvanceNeeded(sVersion, targetVersion, stateEpoch, epoch) {
 		return a.copyHeadStateForDuties(s)
 	}
-	if !recent && s.Version() < clparams.FuluVersion && epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1 {
-		return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
-	}
 	return nil, fillProposerDutiesFromState(duties, s, epoch, expectedSlot)
+}
+
+// proposerAdvanceNeeded reports whether a state of sVersion at stateEpoch must be advanced before the duties of epoch can be read.
+func (a *ApiHandler) proposerAdvanceNeeded(sVersion, targetVersion clparams.StateVersion, stateEpoch, epoch uint64) bool {
+	if targetVersion.After(sVersion) {
+		return true
+	}
+	if targetVersion >= clparams.FuluVersion {
+		return epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead
+	}
+	return stateEpoch < epoch
+}
+
+// proposerAdvanceEpoch returns the first epoch after stateEpoch whose Fulu proposer lookahead covers epoch, else epoch.
+func (a *ApiHandler) proposerAdvanceEpoch(stateEpoch, epoch uint64) uint64 {
+	lookaheadEpoch := max(stateEpoch+1, epoch-min(epoch, a.beaconChainCfg.MinSeedLookahead))
+	if lookaheadEpoch < epoch && a.beaconChainCfg.GetCurrentStateVersion(lookaheadEpoch) >= clparams.FuluVersion {
+		return lookaheadEpoch
+	}
+	return epoch
 }
 
 // copyHeadStateForDuties copies a state using the handler's config to pick up fork schedule changes.
@@ -190,6 +275,9 @@ func (a *ApiHandler) copyHeadStateForDuties(s *state.CachingBeaconState) (*state
 }
 
 func fillProposerDutiesFromState(duties []proposerDuties, s *state.CachingBeaconState, epoch, expectedSlot uint64) error {
+	if len(s.GetActiveValidatorsIndices(epoch)) == 0 {
+		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("no active validators in epoch %d", epoch))
+	}
 	if s.Version() >= clparams.FuluVersion {
 		if _, ok := s.ProposerIndexFromLookahead(expectedSlot); !ok {
 			return fmt.Errorf("proposer lookahead does not cover epoch %d", epoch)

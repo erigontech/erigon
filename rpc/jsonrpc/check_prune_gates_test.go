@@ -943,12 +943,12 @@ func TestCallGateMatchesReaderAfterSystemTransaction(t *testing.T) {
 
 	apis.eth.db = historyFloorDB{TemporalRoDB: apis.eth.db, startTxNum: startTxNum + 1}
 	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
-	_, err = apis.eth.Call(ctx, pruneGatingCallArgs(), &block, nil, nil)
+	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
 	require.NoError(t, err, "the call reader starts after the initial system transaction")
 	_, err = apis.eth.GetBalance(ctx, testAddr, &block)
 	require.ErrorIs(t, err, state.ErrPruned, "account queries read before the initial system transaction")
 	block = rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber - 1))
-	_, err = apis.eth.Call(ctx, pruneGatingCallArgs(), &block, nil, nil)
+	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
 	require.ErrorIs(t, err, state.ErrPruned, "the preceding call position is below retained history")
 	require.Contains(t, err.Error(), fmt.Sprintf("requested block %d, history is available from block %d", blockNumber-1, blockNumber))
 }
