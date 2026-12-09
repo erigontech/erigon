@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
@@ -31,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestCustomTraceReceiptDomain(t *testing.T) {
@@ -187,13 +191,35 @@ func TestCustomTraceRebuildMatchesExecTraceIndexes(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	idxs := []kv.InvertedIdx{kv.TracesFromIdx, kv.TracesToIdx}
 
+	// The fixture's Poly contract creates a contract with CREATE2 (salt 0) and destroys it in the same tx, so the
+	// account domain never holds that address; add every such candidate address to the scan.
+	polyInitHash := accounts.InternCodeHash(crypto.Keccak256Hash(common.FromHex("60606000534360015360ff60025360036000f3")))
+	var addrs [][]byte
+	var liveAccounts int
+	require.NoError(m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		accs, err := tx.Debug().RangeLatest(kv.AccountsDomain, nil, nil, kv.Unlim)
+		require.NoError(err)
+		addrs, _, err = stream.ToArrayKV(accs)
+		require.NoError(err)
+		liveAccounts = len(addrs)
+		execProgress, err := stages.GetStageProgress(tx, stages.Execution)
+		require.NoError(err)
+		for blockNum := uint64(1); blockNum <= execProgress; blockNum++ {
+			block, err := m.BlockReader.BlockByNumber(ctx, tx, blockNum)
+			require.NoError(err)
+			for _, txn := range block.Transactions() {
+				if to := txn.GetTo(); to != nil {
+					created := types.CreateAddress2(*to, [32]byte{}, polyInitHash)
+					addrs = append(addrs, created[:])
+				}
+			}
+		}
+		return nil
+	}))
+
 	indexed := func() map[kv.InvertedIdx]map[string][]uint64 {
 		res := map[kv.InvertedIdx]map[string][]uint64{}
 		require.NoError(m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-			accs, err := tx.Debug().RangeLatest(kv.AccountsDomain, nil, nil, kv.Unlim)
-			require.NoError(err)
-			addrs, _, err := stream.ToArrayKV(accs)
-			require.NoError(err)
 			for _, idx := range idxs {
 				res[idx] = map[string][]uint64{}
 				for _, addr := range addrs {
@@ -214,6 +240,12 @@ func TestCustomTraceRebuildMatchesExecTraceIndexes(t *testing.T) {
 	byExec := indexed()
 	require.Greater(len(byExec[kv.TracesFromIdx]), 1)
 	require.Greater(len(byExec[kv.TracesToIdx]), 1)
+	destroyedIndexed := false
+	for _, addr := range addrs[liveAccounts:] {
+		_, indexed := byExec[kv.TracesToIdx][string(addr)]
+		destroyedIndexed = destroyedIndexed || indexed
+	}
+	require.True(destroyedIndexed, "a contract created and destroyed in one tx must have trace entries")
 
 	stageCfg := stagedsync.StageCustomTraceCfg([]string{kv.TracesFromIdx.String(), kv.TracesToIdx.String()}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
 	require.NoError(stagedsync.StageCustomTraceReset(ctx, m.DB, stageCfg.Produce))
