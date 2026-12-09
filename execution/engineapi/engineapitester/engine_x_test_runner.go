@@ -51,11 +51,12 @@ import (
 	"github.com/erigontech/erigon/rpc/requests"
 )
 
-// NewEngineXTestRunner builds a runner that lazily creates engine-api testers
-// per fork and pre-state. The supplied ctx is forwarded to each tester
-// at construction time. Options may be passed to customise the runner's
-// behaviour (see EngineXTestRunnerOption). The caller must call Close on the
-// returned runner to release the underlying testers and temp directories.
+// NewEngineXTestRunner creates a runner that shares a node among fixtures with
+// the same fork and pre-allocation hash (preHash). Before submitting a fixture's
+// payloads, the runner resets the node's canonical head to genesis.
+//
+// Nodes start on demand with the supplied context and options. Call Close to
+// release the cached nodes and their temporary directories.
 func NewEngineXTestRunner(ctx context.Context, logger log.Logger, preAllocsDir string, opts ...EngineXTestRunnerOption) (*EngineXTestRunner, error) {
 	preAllocs := make(map[PreAllocHash]*PreAlloc)
 	err := filepath.WalkDir(preAllocsDir, func(path string, info os.DirEntry, err error) error {
@@ -202,8 +203,8 @@ func (extr *EngineXTestRunner) Run(ctx context.Context, test EngineXTestDefiniti
 	return extr.execute(ctx, tester, test)
 }
 
-// EnsureTester pre-creates the tester for the given test's fork and pre-state.
-// Call before benchmark timing to exclude setup costs.
+// EnsureTester starts the fixture's node on a cache miss. Call it before
+// benchmark timing to exclude setup costs.
 func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
 	_, err := extr.getOrCreateTester(test)
 	return err
@@ -211,7 +212,6 @@ func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
 
 func (extr *EngineXTestRunner) execute(ctx context.Context, tester EngineApiTester, test EngineXTestDefinition) error {
 	name := testNameFromContext(ctx)
-	// reset back to genesis before test new payloads
 	var fcuVersion string
 	if len(test.NewPayloads) > 0 {
 		fcuVersion = test.NewPayloads[0].FcuVersion

@@ -63,8 +63,10 @@ type NonceChange struct {
 // the transaction's logs. A failed assertion ends the suffix, so the cache is never
 // reused after body rollback.
 //
-// A slot's Before value comes from its first journaled write. If contract creation
-// cleared a nonzero slot before that write, the trace reports zero for Before.
+// A slot's Before value comes from its first journaled write. Contract creation
+// can clear storage without journaling individual slots, so the clear alone adds
+// no entry to Slots. If a slot's first write follows the clear and its value is
+// nonzero at ASSERT, its entry has a Before value of zero.
 func (ctx *FrameContext) TransactionTrace(ts *TransactionState) (*TransactionTrace, error) {
 	if ctx.trace != nil {
 		return ctx.trace, nil
