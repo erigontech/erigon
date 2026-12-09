@@ -458,6 +458,24 @@ func (d *Domain) minStepInDB(tx kv.Tx) (lstInDb uint64) {
 	return binary.BigEndian.Uint64(lstIdx) / d.stepSize
 }
 
+// Reads and pruning treat everything below the first receipt file's end as frozen.
+// History can outlive an unwound value, and receipt cache values can outlive pruned history.
+func (d *Domain) firstReceiptStepInDB(tx kv.Tx) (kv.Step, error) {
+	value, err := kv.LastKey(tx, d.ValuesTable) // Value keys sort by descending step.
+	if err != nil {
+		return 0, err
+	}
+	first := kv.NoStepBound
+	if value != nil {
+		first = valsKeyStep(value)
+	}
+	history, err := kv.FirstKey(tx, d.History.KeysTable)
+	if err != nil || history == nil {
+		return first, err
+	}
+	return min(first, kv.Step(binary.BigEndian.Uint64(history)/d.stepSize)), nil
+}
+
 func (dt *DomainRoTx) NewWriter(db kv.RoDB) *DomainBufferedWriter {
 	return dt.newWriter(db, dt.d.dirs.Tmp, !dt.d.Enabled)
 }
@@ -540,15 +558,11 @@ func (d *Domain) dependentsPresent() func(startTxNum, endTxNum uint64) bool {
 	}
 }
 
-func (d *Domain) visibleValueFiles(toTxNum uint64) visibleFiles {
-	return calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum)
-}
-
 // calcVisibleFiles is pure — it does not mutate d, d.History, or d.History.InvertedIndex.
 // Aggregator.recalcVisibleFiles uses it to assemble a cross-entity consistent
 // snapshot that is published via a single atomic store.
 func (d *Domain) calcVisibleFiles(toTxNum uint64) (*domainVisible, visibleFiles, *iiVisible) {
-	dv := newDomainVisible(d.Name, d.visibleValueFiles(toTxNum))
+	dv := newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum))
 	hv, hiv := d.History.calcVisibleFiles(toTxNum)
 	return dv, hv, hiv
 }
@@ -621,11 +635,6 @@ func (dt *DomainRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *Domain
 		name:      dt.d.Name,
 		h:         dt.ht.newWriter(db, tmpdir, discardHistory),
 	}
-	// Receipt backfill can run behind execution. Even a writer that saw files
-	// must check for a newer reservation in its write transaction.
-	if isReceiptDomain(w.name) {
-		w.visibleEnd = dt.files.EndTxNum()
-	}
 	return w
 }
 
@@ -633,9 +642,7 @@ type DomainBufferedWriter struct {
 	values *etl.Collector
 	name   kv.Domain
 
-	discard      bool
-	minWriteStep kv.Step
-	visibleEnd   uint64
+	discard bool
 
 	valsTable string
 
@@ -679,12 +686,6 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return nil
 	}
 
-	if isReceiptDomain(w.name) {
-		if err := w.checkSnapshotWrite(tx); err != nil {
-			return err
-		}
-	}
-
 	valuesCursor, err := tx.RwCursor(w.valsTable)
 	if err != nil {
 		return err
@@ -711,9 +712,6 @@ func (w *DomainBufferedWriter) valsCollector() *etl.Collector {
 func (w *DomainBufferedWriter) addValue(k, value []byte, step kv.Step) error {
 	if w.discard {
 		return nil
-	}
-	if isReceiptDomain(w.name) && (w.values == nil || step < w.minWriteStep) {
-		w.minWriteStep = step
 	}
 	w.aux = append(binary.BigEndian.AppendUint64(w.aux[:0], ^uint64(step)), value...)
 	return w.valsCollector().Collect(k, w.aux)
@@ -1472,11 +1470,6 @@ func (dt *DomainRoTx) unwind(
 ) error {
 	d := dt.d
 	step := kv.Step(txNumUnwindTo / dt.stepSize)
-	if isReceiptDomain(d.Name) {
-		if err := unwindReceiptBackfill(rwTx, d.Name, txNumUnwindTo); err != nil {
-			return err
-		}
-	}
 
 	sf := time.Now()
 	defer mxUnwindTook.ObserveDuration(sf)
@@ -2132,16 +2125,6 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 	})
 }
 
-// deleteValueSteps deletes values in steps [first, last]. Newer steps sort first,
-// so a range that includes step zero extends to the end of the table.
-func (dt *DomainRoTx) deleteValueSteps(tx kv.RwTx, first, last kv.Step, limit int) (uint64, error) {
-	var stop []byte
-	if first > 0 {
-		stop = valsKey(nil, nil, first-1)
-	}
-	return tx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, last), stop, limit)
-}
-
 // pruneValuesBatch keeps one delete short: it can't be interrupted, and newPayload may wait for it.
 const pruneValuesBatch = 2_000
 
@@ -2169,7 +2152,11 @@ func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txT
 			return nil
 		}
 		step := valsKeyStep(k)
-		deleted, err := dt.deleteValueSteps(rwTx, step, step, pruneValuesBatch)
+		var to []byte
+		if step > 0 {
+			to = valsKey(nil, nil, step-1)
+		}
+		deleted, err := rwTx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
 		if err != nil {
 			return err
 		}

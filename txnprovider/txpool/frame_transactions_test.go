@@ -47,7 +47,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -100,9 +99,6 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		if first := &frame.Frames[0]; first.IsExpiryVerifier() {
 			expiry = binary.BigEndian.Uint64(first.Data)
 			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameExpiryVerifier))
-		}
-		if len(protocol.FrameTransactionRecentRoots(frame)) > 0 {
-			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier))
 		}
 	}
 	return &remoteproto.FrameValidationReply{
@@ -1157,7 +1153,7 @@ func TestFramePoolFailedBlockUpdateWakesWaiters(t *testing.T) {
 		readErr := errors.New("state read failed")
 		change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
 		change.ChangeBatch[0].BlockHeight = height + 1
-		_, err := pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil)
+		_, err := pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
 		require.ErrorIs(t, err, readErr)
 		require.Equal(t, height, pool.lastSeenBlock.Load())
 		synctest.Wait()
@@ -1414,7 +1410,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			pool.blockGasLimit.Store(setCode.GetGas())
 			generation := pool.prepareFrames(ctx, batch.txns)
 			validate := func() error {
-				return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+				return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
 						return err
 					}
@@ -2334,6 +2330,23 @@ func TestFramePoolStartupUsesAnnouncedHead(t *testing.T) {
 	}
 }
 
+func writePoolTransactionRow(t *testing.T, db kv.RwDB, hash common.Hash, sender common.Address, encoded []byte) {
+	t.Helper()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, hash[:], append(sender[:], encoded...))
+	}))
+}
+
+func hasPoolTransactionRow(t *testing.T, db kv.RoDB, hash common.Hash) bool {
+	t.Helper()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	present, err := tx.Has(kv.PoolTransaction, hash[:])
+	require.NoError(t, err)
+	return present
+}
+
 func TestFramePoolReloadDeletesInvalidEncoding(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	pool.chainID.SetUint64(1)
@@ -2347,20 +2360,43 @@ func TestFramePoolReloadDeletesInvalidEncoding(t *testing.T) {
 	require.NoError(t, err)
 	encoded := append([]byte{types.FrameTxType}, payload...)
 	hash := crypto.Keccak256Hash(encoded)
-	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
-		return tx.Put(kv.PoolTransaction, hash[:], append(sender[:], encoded...))
-	}))
+	writePoolTransactionRow(t, pool.poolDB, hash, sender, encoded)
 	pool.started.Store(false)
 	require.NoError(t, pool.start(ctx))
 	require.Empty(t, pool.byHash)
 	_, err = pool.flushNoFsync(ctx)
 	require.NoError(t, err)
-	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		present, err := tx.Has(kv.PoolTransaction, hash[:])
-		require.NoError(t, err)
-		require.False(t, present, "undecodable rows must not survive every restart")
-		return nil
-	}))
+	require.False(t, hasPoolTransactionRow(t, pool.poolDB, hash), "undecodable rows must not survive every restart")
+}
+
+func TestFramePoolReloadDeletesRecentRootTransaction(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.err = status.Error(codes.Unavailable, "validation backend unavailable")
+	recentRootVerifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+	oneRootReference := make([]byte, 72)
+	tx := &types.FrameTransaction{
+		ChainID:       pool.chainID,
+		SenderAddress: sender,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Target: &recentRootVerifier, Data: oneRootReference, Limits: mdgas.MdGas{Execution: 20_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		},
+		Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
+	}
+	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
+	frame := framePoolSlotFromTransaction(t, tx)
+	writePoolTransactionRow(t, pool.poolDB, frame.IDHash, sender, frame.Rlp)
+
+	pool.started.Store(false)
+	require.NoError(t, pool.start(ctx))
+	require.Empty(t, backend.calls, "the prefix must be rejected before simulation")
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	require.Empty(t, pool.all.senderIDFrameTxn)
+	require.Empty(t, pool.frameReservations)
+	_, err := pool.flushNoFsync(ctx)
+	require.NoError(t, err)
+	require.False(t, hasPoolTransactionRow(t, pool.poolDB, frame.IDHash), "the next restart must not load the rejected transaction again")
 }
 
 func TestFramePoolReloadDeletesRejectedRows(t *testing.T) {
@@ -2393,9 +2429,7 @@ func TestFramePoolReloadDeletesRejectedRows(t *testing.T) {
 				_, err = pool.flushNoFsync(ctx)
 				require.NoError(t, err)
 			} else {
-				require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
-					return tx.Put(kv.PoolTransaction, frame.IDHash[:], append(sender[:], frame.Rlp...))
-				}))
+				writePoolTransactionRow(t, pool.poolDB, frame.IDHash, sender, frame.Rlp)
 			}
 			backend.valid, backend.err = tc.valid, tc.backendErr
 			backend.calls = nil
@@ -2419,12 +2453,7 @@ func TestFramePoolReloadDeletesRejectedRows(t *testing.T) {
 			}
 			_, err := pool.flushNoFsync(ctx)
 			require.NoError(t, err)
-			require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-				persisted, err := tx.Has(kv.PoolTransaction, frame.IDHash[:])
-				require.NoError(t, err)
-				require.Equal(t, tc.wantKept, persisted, "rejected restored rows must be removed on flush")
-				return nil
-			}))
+			require.Equal(t, tc.wantKept, hasPoolTransactionRow(t, pool.poolDB, frame.IDHash), "rejected restored rows must be removed on flush")
 			if tc.backendErr != nil {
 				backend.err, backend.valid = nil, true
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -2821,7 +2850,6 @@ func TestFramePoolIncompleteNotifications(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Empty(t, frame.frameValidation.RecentRoots)
 
 	backend.valid, backend.calls = false, nil
 	backend.onValidate = func() {

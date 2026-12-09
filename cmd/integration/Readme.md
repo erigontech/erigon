@@ -124,35 +124,6 @@ integration stage_exec
 integration commitment rebuild
 ```
 
-## Resume an interrupted receipt backfill
-
-If an older version of `stage_custom_trace` stopped partway through a receipt
-backfill, finish it offline with the upgraded binary before starting Erigon.
-Older versions did not record the unfinished range, so the node can publish
-a snapshot while receipts are still missing from that range.
-
-```sh
-integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
-```
-
-Use the same domains as the interrupted run, for example `--domain=receipt,rcache`
-if it was rebuilding both. An ordinary node upgrade needs no receipt replay.
-
-For each receipt domain without a saved checkpoint, the first manual run starts
-after its visible snapshot files or its reservation, whichever ends later. It
-replays from there through the execution head, even if MDBX already holds those
-receipts. If the domain has no visible files or reservations, replay starts at genesis.
-
-The command commits each batch with its checkpoint. Pressing Ctrl-C stops replay.
-Before exiting, the command waits for any running snapshot build and its merges
-to finish. Rerun it to resume at the first unfinished step, which stays writable.
-Once the backfill completes, a rerun at the same head skips receipt replay.
-
-After a reset or an interruption, an aligned receipt domain with existing files
-holds the shared snapshot build at its first incomplete step. If Erigon logs
-`domain snapshot deferred`, resume the backfill for that domain. New state
-snapshots can advance as each step becomes complete.
-
 ## How to re-generate optional Domain/Index
 
 ```sh

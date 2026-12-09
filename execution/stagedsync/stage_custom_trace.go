@@ -62,34 +62,6 @@ type Produce struct {
 	TraceTo       bool
 }
 
-func (p Produce) receiptDomains() []kv.Domain {
-	var domains []kv.Domain
-	if p.ReceiptDomain {
-		domains = append(domains, kv.ReceiptDomain)
-	}
-	if p.RCacheDomain {
-		domains = append(domains, kv.RCacheDomain)
-	}
-	return domains
-}
-
-func (p Produce) indexes() []kv.InvertedIdx {
-	var indexes []kv.InvertedIdx
-	if p.LogAddr {
-		indexes = append(indexes, kv.LogAddrIdx)
-	}
-	if p.LogTopic {
-		indexes = append(indexes, kv.LogTopicIdx)
-	}
-	if p.TraceFrom {
-		indexes = append(indexes, kv.TracesFromIdx)
-	}
-	if p.TraceTo {
-		indexes = append(indexes, kv.TracesToIdx)
-	}
-	return indexes
-}
-
 func NewProduce(produceList []string) Produce {
 	var produce Produce
 	for _, p := range produceList {
@@ -136,13 +108,24 @@ func StageCustomTraceCfg(produce []string, db kv.TemporalRwDB, dirs datadir.Dirs
 }
 
 func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) {
-	domains, indexes := produce.receiptDomains(), produce.indexes()
-	undo := make([]func(), 0, len(domains)+len(indexes))
-	for _, domain := range domains {
-		undo = append(undo, agg.Unalign(domain))
+	var undo []func()
+	if produce.ReceiptDomain {
+		undo = append(undo, agg.Unalign(kv.ReceiptDomain))
 	}
-	for _, idx := range indexes {
-		undo = append(undo, agg.UnalignIdx(idx))
+	if produce.RCacheDomain {
+		undo = append(undo, agg.Unalign(kv.RCacheDomain))
+	}
+	if produce.LogAddr {
+		undo = append(undo, agg.UnalignIdx(kv.LogAddrIdx))
+	}
+	if produce.LogTopic {
+		undo = append(undo, agg.UnalignIdx(kv.LogTopicIdx))
+	}
+	if produce.TraceFrom {
+		undo = append(undo, agg.UnalignIdx(kv.TracesFromIdx))
+	}
+	if produce.TraceTo {
+		undo = append(undo, agg.UnalignIdx(kv.TracesToIdx))
 	}
 	return func() {
 		for _, f := range undo {
@@ -152,7 +135,6 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 }
 
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
-	agg := cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 	if cfg.Produce.RCacheDomain {
 		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
 			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
@@ -161,24 +143,77 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		}
 		// rcache is off in the default schema, and a disabled domain discards writes.
 		// Producing it is an explicit request, so turn it on for this run.
-		agg.EnableDomain(kv.RCacheDomain)
+		cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).EnableDomain(kv.RCacheDomain)
 	}
 
 	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
+	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
 
 	// what this re-derives lags the state until it finishes, and must not clamp the files it
 	// re-executes from
-	defer unalignProduced(agg, cfg.Produce)()
+	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
+
+	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
+	// 2. Require stage_exec > 0: means has enough state-history
+	var execProgress uint64
+	var startBlock, endBlock uint64
+	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		execProgress, err = stages.GetStageProgress(tx, stages.Execution)
+		if err != nil {
+			return err
+		}
+		if execProgress == 0 {
+			return errors.New("stage_exec progress is 0. please run `integration stage_exec --batchSize=1m` for couple minutes")
+		}
+
+		fromTxNum := progressOfDomains(tx, cfg.Produce)
+		var ok bool
+		startBlock, ok, err = txNumsReader.FindBlockNum(ctx, tx, fromTxNum)
+		if err != nil {
+			return fmt.Errorf("getting last executed block: %w", err)
+		}
+		if !ok {
+			panic(ok)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	endBlock = execProgress
 
 	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
-	if err := replayCustomTraceBatches(ctx, cfg, agg, logger); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+	//defer tx.(dbstate.HasAggTx).AggTx().(*dbstate.AggregatorRoTx).MadvNormal().DisableReadAhead()
+
+	log.Info("SpawnCustomTrace", "startBlock", startBlock, "endBlock", endBlock)
+	batchSize := uint64(50_000)
+	for startBlock < endBlock {
+		to := min(endBlock+1, startBlock+batchSize)
+		if err := customTraceBatchProduce(ctx, cfg.Produce, cfg.ExecArgs, cfg.db, cfg.maxReorgDepth, startBlock, to, "custom_trace", logger); err != nil {
+			return err
+		}
+		startBlock = to
 	}
 
-	tx, err := cfg.db.BeginTemporalRo(ctx)
+	logEvery := time.NewTicker(20 * time.Second)
+	defer logEvery.Stop()
+	chkEvery := time.NewTicker(3 * time.Second)
+	defer chkEvery.Stop()
+
+Loop:
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Warn("[snapshots] user has interrupted process, waiting for build & merge files")
+		case <-cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).WaitForBuildAndMerge(context.Background()):
+			break Loop // Here we don't quit due to ctx because it's not safe for files.
+		case <-logEvery.C:
+			alloc, sys := dbg.MemUsage()
+			// TODO: log progress and list of domains/files
+			logger.Info("[snapshots] Building files", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
+		}
+	}
+
+	tx, err := cfg.db.BeginTemporalRo(context.Background())
 	if err != nil {
 		return err
 	}
@@ -188,210 +223,112 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		"receipts", tx.Debug().DomainProgress(kv.ReceiptDomain),
 		"rcache", tx.Debug().DomainProgress(kv.RCacheDomain))
 
-	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
-	for _, domain := range cfg.Produce.receiptDomains() {
-		if err := integrity.ValidateDomainProgress(ctx, cfg.db, domain, txNumsReader); err != nil {
+	if cfg.Produce.ReceiptDomain {
+		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.ReceiptDomain, txNumsReader); err != nil {
 			return err
 		}
 	}
+	if cfg.Produce.RCacheDomain {
+		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.RCacheDomain, txNumsReader); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
-func replayCustomTraceBatches(ctx context.Context, cfg CustomTraceCfg, agg *dbstate.Aggregator, logger log.Logger) error {
-	// Keep the selected domains and indexes unaligned until all submitted builds
-	// and their merges finish, even if replay fails.
-	defer waitForCustomTraceFiles(ctx, agg, logger)
-	prune := func() error {
-		return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-			_, err := tx.PruneSmallBatches(ctx, 10*time.Hour)
+// stage_custom_trace input range is block based, and not txNum based.
+// it doesn't need to account for "half-block execution" case, because it
+// must have some stage_exec progress, which means it resumes from full blocks.
+// also, it appends/puts to db blockResults and not "txResult".
+func customTraceBatchProduce(ctx context.Context, produce Produce, cfg *exec.ExecArgs, db kv.TemporalRwDB, maxReorgDepth, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) error {
+	if err := db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		if _, err := tx.PruneSmallBatches(ctx, 10*time.Hour); err != nil {
 			return err
-		})
-	}
-	if err := prune(); err != nil {
-		return err
-	}
-	target := uint64(math.MaxUint64)
-	for indexCursor := uint64(0); ; {
-		batch, err := customTraceBatchProduce(ctx, cfg, indexCursor, target, logger)
-		if err != nil {
-			return err
-		}
-		// Publication can still be pending when replay is already complete. BuildFiles2
-		// ignores overlapping requests, so read the final range after the previous build publishes.
-		if batch.end == batch.target {
-			waitForCustomTraceFiles(ctx, agg, logger)
-		}
-		if err := buildCustomTraceFiles(ctx, cfg, batch.end); err != nil {
-			return err
-		}
-		if batch.from < batch.end {
-			if err := prune(); err != nil {
-				return err
-			}
-		}
-		if batch.end == batch.target {
-			return nil
-		}
-		target = batch.target
-		indexCursor = batch.end
-	}
-}
-
-type customTraceRange struct {
-	from, end, target  uint64 // transaction numbers, end and target exclusive
-	fromBlock, toBlock uint64 // whole blocks passed to map-reduce, toBlock exclusive
-	indexFrom          uint64
-	receipts           *dbstate.ReceiptBackfill
-}
-
-const maxIndexReplayBlocksPerBatch = 50_000
-
-// Choose the batch in the transaction that will replace its data. While receipts
-// still need replay, batches end at a step boundary or the current execution tip.
-// When only indexes remain, batches use a block limit.
-func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.TemporalRwTx, indexCursor, requestedEnd uint64) (b customTraceRange, err error) {
-	head, err := stages.GetStageProgress(tx, stages.Execution)
-	if err != nil {
-		return b, err
-	}
-	if head == 0 {
-		return b, errors.New("stage_exec progress is 0. please run `integration stage_exec --batchSize=1m` for couple minutes")
-	}
-	reader := cfg.ExecArgs.BlockReader.TxnumReader()
-	last, err := reader.Max(ctx, tx, head)
-	if err != nil {
-		return b, err
-	}
-	executionEnd := last + 1
-	b.target = min(requestedEnd, executionEnd)
-	domains := cfg.Produce.receiptDomains()
-	size := cfg.db.StepSize()
-	// If execution advances past a target inside a receipt step, include the
-	// newer transactions in that step so replay preserves their writes.
-	if rem := b.target % size; len(domains) > 0 && rem != 0 {
-		b.target += min(size-rem, executionEnd-b.target)
-	}
-	b.receipts, err = dbstate.BeginReceiptBackfill(tx, domains, b.target)
-	if err != nil {
-		return b, err
-	}
-	receiptFrom := b.receipts.FirstTxNum()
-	indexResumeFrom := max(indexCursor, progressOfIndexes(tx, cfg.Produce))
-	b.from = min(receiptFrom, indexResumeFrom)
-	b.indexFrom = indexCursor
-	if b.from >= b.target {
-		b.end = b.target
-		return b, nil
-	}
-	blockAt := func(n uint64) (uint64, error) {
-		block, ok, err := reader.FindBlockNum(ctx, tx, n)
-		if err == nil && !ok {
-			return 0, fmt.Errorf("no block contains backfill transaction %d", n)
-		}
-		return block, err
-	}
-	b.fromBlock, err = blockAt(b.from)
-	if err != nil {
-		return b, err
-	}
-	if receiptFrom < b.target {
-		b.end = b.from + min(size-b.from%size, b.target-b.from)
-	} else {
-		lastBlock := min(head, b.fromBlock+maxIndexReplayBlocksPerBatch-1)
-		last, err := reader.Max(ctx, tx, lastBlock)
-		if err != nil {
-			return b, err
-		}
-		b.end = min(last+1, b.target)
-	}
-	lastBlock, err := blockAt(b.end - 1)
-	if err != nil {
-		return b, err
-	}
-	b.toBlock = lastBlock + 1
-	return b, b.receipts.Replace(ctx, b.end, executionEnd)
-}
-
-func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCursor, requestedEnd uint64, logger log.Logger) (b customTraceRange, err error) {
-	tx, err := cfg.db.BeginTemporalRw(ctx)
-	if err != nil {
-		return b, err
-	}
-	defer tx.Rollback()
-	b, err = cfg.prepareCustomTraceRange(ctx, tx, indexCursor, requestedEnd)
-	if err != nil {
-		return b, err
-	}
-	if b.from == b.end {
-		return b, tx.Commit()
-	}
-
-	doms, err := newCustomTraceSharedDomains(ctx, cfg.db, tx, logger)
-	if err != nil {
-		return b, err
-	}
-	defer doms.Close()
-	if err := customTraceBatch(ctx, cfg.Produce, cfg.ExecArgs, tx, doms, b, logger); err != nil {
-		return b, err
-	}
-	return b, doms.Commit(ctx, tx, func(kv.RwTx) error {
-		if err := b.receipts.Finish(ctx, cfg.ExecArgs.BlockReader); err != nil {
-			return err
-		}
-		if dbg.AssertEnabled && b.receipts.Contains(kv.ReceiptDomain, b.end-1) {
-			last, err := cfg.ExecArgs.BlockReader.TxnumReader().Max(ctx, tx, b.toBlock-1)
-			if err != nil {
-				return err
-			}
-			endBlockExclusive := b.toBlock
-			if last >= b.end {
-				endBlockExclusive-- // The next batch completes this block.
-			}
-			return integrity.ReceiptsNoDupsRangeTx(ctx, b.fromBlock, endBlockExclusive, tx, cfg.ExecArgs.BlockReader, true)
 		}
 		return nil
-	})
-}
-
-func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uint64) error {
-	var fromStep kv.Step
-	var collateToTxNum uint64
-	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		fromStep = firstStepNotInFiles(tx, cfg.Produce)
-		var err error
-		collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, cfg.maxReorgDepth, false, cfg.ExecArgs.BlockReader.TxnumReader())
-		return err
 	}); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	var lastTxNum uint64
+	{
+		tx, err := db.BeginTemporalRw(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		doms, err := newCustomTraceSharedDomains(ctx, db, tx, logger)
+		if err != nil {
+			return err
+		}
+		defer doms.Close()
+
+		if err := customTraceBatch(ctx, produce, cfg, tx, doms, fromBlock, toBlock, logPrefix, logger); err != nil {
+			return err
+		}
+
+		// Commit runs the validate hook after flush, before the commit, so the
+		// asserts + SeekCommitment see the flushed state on tx exactly as the
+		// prior Flush-then-commit shape did.
+		if err := doms.Commit(ctx, tx, func(tx kv.RwTx) error {
+			if produce.ReceiptDomain {
+				return AssertReceipts(ctx, cfg, db, fromBlock, toBlock)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+	}
+
+	stepSize := db.StepSize()
+	var fromStep, toStep kv.Step
+	var collateToTxNum uint64
+	if err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		var err error
+		collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, maxReorgDepth, false, cfg.BlockReader.TxnumReader())
+		if err != nil {
+			return err
+		}
+		fromStep = firstStepNotInFiles(tx, produce)
+		// toStep must reflect what this batch actually re-derived, not the commitment
+		// frontier: when rebuilding a subset of domains, commitment can be ahead, which
+		// would build empty files past the domain's data and desync pruning.
+		lastTxNum, err = cfg.BlockReader.TxnumReader().Max(ctx, tx, toBlock-1)
+		if err != nil {
+			return err
+		}
+		if lastTxNum/stepSize > 0 {
+			toStep = kv.Step(lastTxNum / stepSize)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	toStep := kv.Step(endTxNum / cfg.db.StepSize())
-	// Replay may stop submitting batches while an accepted build is still publishing.
-	return cfg.db.BuildFiles2(context.WithoutCancel(ctx), fromStep, toStep, collateToTxNum, true)
-}
-
-func waitForCustomTraceFiles(ctx context.Context, agg *dbstate.Aggregator, logger log.Logger) {
-	done := agg.WaitForBuildAndMerge(context.WithoutCancel(ctx))
-	interrupted := ctx.Done()
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-interrupted:
-			logger.Warn("[snapshots] user has interrupted process, waiting for build & merge files")
-			interrupted = nil
-		case <-logEvery.C:
-			alloc, sys := dbg.MemUsage()
-			logger.Info("[snapshots] Building files", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
-		}
+	if err := db.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, true); err != nil {
+		return err
 	}
+	if err := db.Update(ctx, func(tx kv.RwTx) error {
+		if _, err := tx.(kv.TemporalRwTx).PruneSmallBatches(ctx, 10*time.Hour); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return nil
 }
 
-func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
+func AssertReceipts(ctx context.Context, cfg *exec.ExecArgs, db kv.TemporalRoDB, fromBlock, toBlock uint64) (err error) {
+	if !dbg.AssertEnabled {
+		return
+	}
+	return integrity.ReceiptsNoDupsRange(ctx, fromBlock, toBlock, db, cfg.BlockReader, true)
+}
+
+func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, fromBlock, toBlock uint64, logPrefix string, logger log.Logger) error {
 	const logPeriod = 5 * time.Second
 	logEvery := time.NewTicker(logPeriod)
 	defer logEvery.Stop()
@@ -400,50 +337,56 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 	// The reduce side runs on a single goroutine, so one writer serves the whole batch.
 	var receipts rawtemporaldb.ReceiptWriter
 
-	var putter kv.TemporalPutDel
-	var prevTxNumLog uint64
-	return exec.CustomTraceMapReduce(ctx, batch.fromBlock, batch.toBlock, exec.TraceConsumerFunc(
-		func(_ *exec.BlockResult, result *exec.TxResult, readTx kv.TemporalTx) error {
+	txNumsReader := cfg.BlockReader.TxnumReader()
+	fromTxNum, _ := txNumsReader.Min(ctx, tx, fromBlock)
+	prevTxNumLog := fromTxNum
+
+	if err := exec.CustomTraceMapReduce(ctx, fromBlock, toBlock, exec.TraceConsumerFunc(
+		func(blockResult *exec.BlockResult, result *exec.TxResult, tx kv.TemporalTx) error {
 			if result.Err != nil {
 				return result.Err
 			}
 
 			txTask := result.TxTask
-			if txTask.TxNum >= batch.end {
-				return nil
-			}
-			if txTask.TxIndex == -1 && batch.receipts.FirstTxNum() < batch.end {
-				putter = batch.receipts.WriterForBlock(doms, readTx, txTask.BlockNumber(), txTask.BlockHash())
-			}
 			if txTask.Tx() != nil {
 				cumulativeBlobGasUsedInBlock += txTask.Tx().GetBlobGas()
 			}
 
-			receipt := result.Receipt
-			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) {
+			putter := doms.AsPutDel(tx)
+
+			if produce.ReceiptDomain {
 				var logIndexAfterTx uint32
 				var cumGasUsed uint64
-				if receipt != nil {
-					logIndexAfterTx = receipt.FirstLogIndexWithinBlock + uint32(len(result.Logs))
-					cumGasUsed = receipt.CumulativeGasUsed
+
+				if !txTask.IsBlockEnd() {
+					if txTask.TxIndex >= 0 {
+						receipt := blockResult.Receipts[txTask.TxIndex]
+						if receipt != nil {
+							logIndexAfterTx = receipt.FirstLogIndexWithinBlock + uint32(len(result.Logs))
+							cumGasUsed = receipt.CumulativeGasUsed
+						}
+					}
 				}
+
 				if err := receipts.AppendMetadata(putter, logIndexAfterTx, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
 					return err
 				}
-			}
-			if txTask.IsBlockEnd() {
-				cumulativeBlobGasUsedInBlock = 0
+
+				if txTask.IsBlockEnd() { // block changed
+					cumulativeBlobGasUsedInBlock = 0
+				}
 			}
 
-			if batch.receipts.Contains(kv.RCacheDomain, txTask.TxNum) {
+			if produce.RCacheDomain {
+				var receipt *types.Receipt
+				if !txTask.IsBlockEnd() {
+					receipt = result.Receipt
+				}
 				if err := receipts.Append(putter, receipt, txTask.TxNum); err != nil {
 					return err
 				}
 			}
 
-			if txTask.TxNum < batch.indexFrom {
-				return nil
-			}
 			if produce.LogAddr {
 				for _, lg := range result.Logs {
 					if err := doms.IndexAdd(kv.LogAddrIdx, lg.Address[:], txTask.TxNum); err != nil {
@@ -482,22 +425,41 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				if prevTxNumLog > 0 {
 					alloc, sys := dbg.MemUsage()
 					txsPerSec := (txTask.TxNum - prevTxNumLog) / uint64(logPeriod.Seconds())
-					log.Info("[custom_trace] Scanned", "block", common.PrettyExact(txTask.BlockNumber()), "tx/s", common.PrettyCounter(txsPerSec), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
+					log.Info(fmt.Sprintf("[%s] Scanned", logPrefix), "block", common.PrettyExact(txTask.BlockNumber()), "tx/s", common.PrettyCounter(txsPerSec), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 				}
 				prevTxNumLog = txTask.TxNum
 			default:
 			}
 			return nil
 		},
-	), tx, cfg, logger)
+	), tx, cfg, logger); err != nil {
+		return err
+	}
+
+	return nil
 }
 
-func progressOfIndexes(tx kv.TemporalTx, produce Produce) uint64 {
+func progressOfDomains(tx kv.TemporalTx, produce Produce) uint64 {
 	// TODO: need better way to detect start point. What if domain/index is sparse (has rare events).
 	dbg := tx.Debug()
 	txNum := uint64(math.MaxUint64)
-	for _, idx := range produce.indexes() {
-		txNum = min(txNum, dbg.IIProgress(idx))
+	if produce.ReceiptDomain {
+		txNum = min(txNum, dbg.DomainProgress(kv.ReceiptDomain))
+	}
+	if produce.RCacheDomain {
+		txNum = min(txNum, dbg.DomainProgress(kv.RCacheDomain))
+	}
+	if produce.LogAddr {
+		txNum = min(txNum, dbg.IIProgress(kv.LogAddrIdx))
+	}
+	if produce.LogTopic {
+		txNum = min(txNum, dbg.IIProgress(kv.LogTopicIdx))
+	}
+	if produce.TraceFrom {
+		txNum = min(txNum, dbg.IIProgress(kv.TracesFromIdx))
+	}
+	if produce.TraceTo {
+		txNum = min(txNum, dbg.IIProgress(kv.TracesToIdx))
 	}
 	return txNum
 }
@@ -506,31 +468,65 @@ func firstStepNotInFiles(tx kv.TemporalTx, produce Produce) kv.Step {
 	// TODO: need better way to detect start point. What if domain/index is sparse (has rare events).
 	ac := dbstate.AggTx(tx)
 	fromStep := kv.Step(math.MaxUint64)
-	for _, domain := range produce.receiptDomains() {
-		fromStep = min(fromStep, ac.DbgDomain(domain).FirstStepNotInFiles())
+	if produce.ReceiptDomain {
+		fromStep = min(fromStep, kv.Step(ac.DbgDomain(kv.ReceiptDomain).FirstStepNotInFiles()))
 	}
-	for _, idx := range produce.indexes() {
-		fromStep = min(fromStep, ac.DbgII(idx).FirstStepNotInFiles())
+	if produce.RCacheDomain {
+		fromStep = min(fromStep, kv.Step(ac.DbgDomain(kv.RCacheDomain).FirstStepNotInFiles()))
+	}
+	if produce.LogAddr {
+		fromStep = min(fromStep, ac.DbgII(kv.LogAddrIdx).FirstStepNotInFiles())
+	}
+	if produce.LogTopic {
+		fromStep = min(fromStep, ac.DbgII(kv.LogTopicIdx).FirstStepNotInFiles())
+	}
+	if produce.TraceFrom {
+		fromStep = min(fromStep, ac.DbgII(kv.TracesFromIdx).FirstStepNotInFiles())
+	}
+	if produce.TraceTo {
+		fromStep = min(fromStep, ac.DbgII(kv.TracesToIdx).FirstStepNotInFiles())
 	}
 	return fromStep
 }
 
 func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Produce) error {
-	return db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		domains := produce.receiptDomains()
-		tables := db.Debug().DomainTables(domains...)
-		tables = append(tables, db.Debug().InvertedIdxTables(produce.indexes()...)...)
-		if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
+	tx, err := db.BeginTemporalRw(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var tables []string
+	if produce.ReceiptDomain {
+		tables = append(tables, db.Debug().DomainTables(kv.ReceiptDomain)...)
+	}
+	if produce.RCacheDomain {
+		tables = append(tables, db.Debug().DomainTables(kv.RCacheDomain)...)
+	}
+	if produce.LogAddr {
+		tables = append(tables, db.Debug().InvertedIdxTables(kv.LogAddrIdx)...)
+	}
+	if produce.LogTopic {
+		tables = append(tables, db.Debug().InvertedIdxTables(kv.LogTopicIdx)...)
+	}
+	if produce.TraceFrom {
+		tables = append(tables, db.Debug().InvertedIdxTables(kv.TracesFromIdx)...)
+	}
+	if produce.TraceTo {
+		tables = append(tables, db.Debug().InvertedIdxTables(kv.TracesToIdx)...)
+	}
+	if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
+		return err
+	}
+	// Clearing the data tables alone is not enough: the prune-progress bookmark in
+	// TblPruningValsProg survives and would make the post-rebuild prune short-circuit
+	// (prs.TxTo >= txTo && Done), so the re-written history never gets pruned.
+	for _, table := range tables {
+		if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
 			return err
 		}
-		// A rebuilt table may contain rows below its old pruning bookmark.
-		for _, table := range tables {
-			if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
-				return err
-			}
-		}
-		return dbstate.ResetReceiptBackfill(ctx, tx, domains)
-	})
+	}
+	return tx.Commit()
 }
 
 func newCustomTraceSharedDomains(ctx context.Context, db kv.TemporalRwDB, tx kv.TemporalTx, logger log.Logger) (*execctx.SharedDomains, error) {

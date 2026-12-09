@@ -585,11 +585,8 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
+// slotIsStale reports whether gossip no longer accepts attestations for targetSlot, so that the pool keeps an
+// aggregate for as long as gossip can still add votes to it.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
-	curSlot := p.ethClock.GetCurrentSlot()
-	if curSlot <= targetSlot {
-		// Avoid subtracting unsigned integers
-		return false
-	}
-	return curSlot-targetSlot > p.netConfig.AttestationPropagationSlotRange
+	return eth_clock.AttestationGossipWindowEnded(p.beaconConfig, p.netConfig, p.ethClock, p.ethClock.Now(), targetSlot)
 }

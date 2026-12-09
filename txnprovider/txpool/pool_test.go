@@ -117,7 +117,7 @@ func newTestSetCodeTxnSlot(nonce uint64, senderID uint64, tip, feeCap uint64, ga
 
 var testDelegation = accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
 
-func newTestPool(t *testing.T, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
+func newTestPool(t testing.TB, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
 	t.Helper()
 
 	chainConfig := chain.AllProtocolChanges
@@ -4424,7 +4424,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	slots.Append(remoteSetCodeTxn(t, 0, 1), other[:], false)
 	slots.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
 	batch := newAdmissionBatch(slots, nil)
-	err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	err := pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 		// Admission has already found the blob eligible when it reads the next
 		// sender. The updated nonce makes the blob ineligible in the final gap check.
 		publish := func() { cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{2}, 1, sender, other)) }
@@ -4435,7 +4435,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	require.ErrorIs(t, err, errPreparationRequired, "a partial pass must retry even when the final nonce check leaves nothing to prepare")
 
 	require.NoError(t, pool.prepareCandidates(ctx, &batch))
-	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	require.NoError(t, pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	}))
 	require.Equal(t, want, batch.reasons())
