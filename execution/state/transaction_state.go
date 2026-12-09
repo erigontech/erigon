@@ -1877,6 +1877,14 @@ func (ts *TransactionState) ClearTransientStorage() {
 	clear(ts.transientStorage)
 }
 
+// IsolateTransientStorage gives ts an empty transient storage and returns a function
+// that puts the previous one back, so a read-only call cannot change it.
+func (ts *TransactionState) IsolateTransientStorage() (restore func()) {
+	prev := ts.transientStorage
+	ts.transientStorage = newTransientStorage()
+	return func() { ts.transientStorage = prev }
+}
+
 // create records the creation of addr into the version map and journal.
 // hadPrevious means the account resolved to a live record (a cross-tx-destructed
 // account resolves to nil), so the create is a reset whose fields the journal

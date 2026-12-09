@@ -306,7 +306,11 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 	}
 	// A system call starts with empty transient storage, like a transaction, so it never
 	// sees values left by a transaction or by another system call.
-	ts.ClearTransientStorage()
+	if constCall {
+		defer ts.IsolateTransientStorage()()
+	} else {
+		ts.ClearTransientStorage()
+	}
 	ret, _, _, err := evm.Call(
 		msg.From(),
 		msg.To(),
