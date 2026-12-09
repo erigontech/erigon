@@ -253,8 +253,8 @@ func (s *Service) size() (total, bound uint64) {
 	return total, bound
 }
 
-// bound is size's bound, without summing the blocks of retained sessions.
-// Called with s.mu held.
+// bound is the second result of size, without summing the blocks of retained
+// sessions. Called with s.mu held.
 func (s *Service) bound() uint64 {
 	var b uint64
 	for _, sess := range s.sessions {

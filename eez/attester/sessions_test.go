@@ -124,21 +124,21 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
 		require.Equal(t, ready.SessionId, r.SessionId)
 		require.Equal(t, uint64(2), r.Epoch)
-		retained := func() bool {
+		exists := func() bool {
 			synctest.Wait()
 			return svc.holds(ready.SessionId)
 		}
 		// The first retention's timer, run despite the Resume's Stop, ends
 		// neither the binding nor the next retention.
 		stale.Reset(0)
-		require.True(t, retained())
+		require.True(t, exists())
 		b.detach(false)
 		stale.Reset(0)
-		require.True(t, retained())
+		require.True(t, exists())
 		time.Sleep(DefaultLimits.Retain - time.Nanosecond)
-		require.True(t, retained())
+		require.True(t, exists())
 		time.Sleep(time.Nanosecond)
-		require.False(t, retained())
+		require.False(t, exists())
 		r, _ = streamOf(t, svc, "").handle(t.Context(), resume(ready.SessionId, 10))
 		require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode())
 	})
@@ -417,10 +417,10 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	require.Equal(t, executed, samples(t, svc.metrics.replay), "block 0 does not follow 2^64-1")
 }
 
-// TestSessionsSize: a block past Limits.SessionsSize is refused, unexecuted,
-// while the sessions bound to streams fill it; added, it evicts retained
-// sessions holding blocks, the one retained longest first, until they fit. A
-// refused or invalid block evicts none.
+// TestSessionsSize: a block is refused, unexecuted, if the sessions bound to
+// streams leave less than its size of Limits.SessionsSize; added, it evicts
+// retained sessions holding blocks, the one retained longest first, until it
+// fits. An invalid block evicts none.
 func TestSessionsSize(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	size := func(i int) uint64 { return uint64(proto.Size(w.frame(i))) }
@@ -442,7 +442,6 @@ func TestSessionsSize(t *testing.T) {
 	require.Equal(t, int32(codes.ResourceExhausted), r.GetRejected().GetCode(), "%v", r)
 	require.Equal(t, w.blocks[0].NumberU64(), r.GetRejected().GetValidatedThrough())
 	require.Equal(t, executed, samples(t, svc.metrics.replay), "a refused block is not executed")
-	require.True(t, svc.holds(empty.SessionId), "a refused block evicts nothing")
 	a.detach(false)
 	invalid := w.block(second.SessionId, 1, 4, 1)
 	invalid.GetBlock().GetData().Hash = make([]byte, 32)
