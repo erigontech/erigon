@@ -106,3 +106,43 @@ func TestManifestDecodingIsCurrentlyLenient(t *testing.T) {
 	require.Equal(t, 2, reader.Version)
 	require.Len(t, reader.Blocks, 1)
 }
+
+// ParseV2 is the real parse path, and it decodes through an intermediate
+// struct: a section the intermediate does not declare is dropped silently
+// rather than surfacing. Tested here because the round-trip test above
+// exercises the type, not the path.
+func TestParseV2PreservesAuxiliary(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("version = 2\n\n[[blocks]]\nname = \"v1.1-000000-000100-headers.seg\"\nhash = \"b1\"\n\n" +
+		"[[auxiliary]]\nname = \"aux/x.parquet\"\nhash = \"a1\"\n\n[auxiliary.provenance]\ntransform = \"otto.x\"\n")
+
+	m, err := ParseV2(data)
+	require.NoError(t, err)
+	require.Len(t, m.Blocks, 1)
+	require.Len(t, m.Auxiliary, 1, "the parse path must not drop an auxiliary entry")
+	require.Equal(t, "aux/x.parquet", m.Auxiliary[0].Name)
+}
+
+// Every manifest is ours, so a key we do not recognise is a producer we do not
+// control or a version skew - both faults to report, not to read past.
+func TestParseV2RejectsUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unknown top-level key", func(t *testing.T) {
+		_, err := ParseV2([]byte("version = 2\nnot_a_real_field = 7\n"))
+		require.Error(t, err)
+	})
+
+	t.Run("unknown section", func(t *testing.T) {
+		_, err := ParseV2([]byte("version = 2\n\n[[not_a_real_section]]\nname = \"x\"\n"))
+		require.Error(t, err)
+	})
+
+	t.Run("a well-formed manifest still parses", func(t *testing.T) {
+		m, err := ParseV2([]byte("version = 2\n\n[[blocks]]\nname = \"n\"\nhash = \"h\"\n"))
+		require.NoError(t, err)
+		require.Equal(t, 2, m.Version)
+		require.Len(t, m.Blocks, 1)
+	})
+}

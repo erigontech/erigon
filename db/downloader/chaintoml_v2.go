@@ -660,9 +660,21 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Salt              map[string]string          `toml:"salt,omitempty"`
 		Domains           map[string]*DomainManifest `toml:"domains,omitempty"`
 		Caplin            []CaplinFileEntry          `toml:"caplin,omitempty"`
+		Auxiliary         []AuxiliaryFileEntry       `toml:"auxiliary,omitempty"`
 	}
+	// The version is read leniently first, so a manifest of another version is
+	// diagnosed as such instead of as a pile of unknown fields.
+	if v := DetectVersion(data); v != ChainTomlV2Version {
+		return nil, fmt.Errorf("expected chain.toml version %d, got %d", ChainTomlV2Version, v)
+	}
+
 	var raw rawTomlV2
-	if err := toml.Unmarshal(data, &raw); err != nil {
+	// Strict for a document claiming to be V2: every manifest is ours, so a
+	// key we do not recognise is a producer we do not control or a skewed
+	// pair - faults to report, not to read past. Tolerance would hide both.
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("parsing chain.toml V2: %w", err)
 	}
 	if raw.Version != ChainTomlV2Version {
@@ -686,6 +698,7 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Salt:              raw.Salt,
 		Domains:           raw.Domains,
 		Caplin:            raw.Caplin,
+		Auxiliary:         raw.Auxiliary,
 	}
 	for _, dm := range manifest.Domains {
 		if dm == nil {
