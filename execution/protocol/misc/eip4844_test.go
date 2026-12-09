@@ -25,6 +25,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
@@ -125,4 +126,23 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 	parent := &types.Header{ExcessBlobGas: &excess, BlobGasUsed: &used, BaseFee: uint256.NewInt(1_000_000_000)}
 	target := config.GetTargetBlobsPerBlock(headerTime) * params.GasPerBlob
 	require.Equal(t, excess+used-target, CalcExcessBlobGas(config, parent, headerTime))
+}
+
+func TestValidatePayloadBlobsDoesNotAllocate(t *testing.T) {
+	first, second := common.Hash{0x01, 1}, common.Hash{0x01, 2}
+	txs := []types.Transaction{
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{first}},
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{second}},
+	}
+	for name, expected := range map[string][]common.Hash{"SSZ": nil, "JSON": {first, second}} {
+		t.Run(name, func(t *testing.T) {
+			var hashErr, blockErr error
+			allocs := testing.AllocsPerRun(100, func() {
+				hashErr, blockErr = ValidatePayloadBlobs(chain.TestChainOsakaConfig, 0, GetBlobGasUsed(2), expected, txs)
+			})
+			require.NoError(t, hashErr)
+			require.NoError(t, blockErr)
+			require.Zero(t, allocs)
+		})
+	}
 }

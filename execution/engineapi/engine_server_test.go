@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"runtime"
 	"slices"
@@ -163,63 +162,47 @@ func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmod
 }
 
 func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
-	// A 32 KiB hash list makes a full copy visible above normal allocation noise.
-	const hashCount = 1024
+	const hashCount = 2048
 	cfg := prePragueChainConfig()
-	blobConfig := params.DefaultCancunBlobConfig
-	blobConfig.Max = hashCount
-	cfg.BlobSchedule = map[string]*params.BlobConfig{"cancun": &blobConfig}
+	cfg.BlobSchedule = map[string]*params.BlobConfig{"cancun": {Max: hashCount}}
+	hashes := slices.Repeat([]common.Hash{{kzg.BlobCommitmentVersionKZG}}, hashCount)
+	// Spread the hashes across small transactions so a copy of the full list stands out.
+	const hashesPerTx = 32
+	tx := &types.BlobTx{BlobVersionedHashes: hashes[:hashesPerTx]}
+	tx.To = &common.Address{1}
+	tx.GasLimit = 21_000
+	txs := slices.Repeat(types.Transactions{tx}, hashCount/hashesPerTx)
+
+	// A parent at the same height skips sender recovery and ends the request after blob validation.
+	parent := makeParentHeader(0)
 	header := makeParentHeader(1)
-	hashes := make([]common.Hash, hashCount)
-	for i := range hashes {
-		hashes[i][0] = kzg.BlobCommitmentVersionKZG
-	}
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	tx, err := types.SignTx(&types.BlobTx{
-		DynamicFeeTransaction: *types.NewEIP1559Transaction(
-			*cfg.ChainID, 0, common.Address{1}, new(uint256.Int), 21_000, uint256.NewInt(1), header.BaseFee, nil,
-		),
-		MaxFeePerBlobGas:    *uint256.NewInt(1),
-		BlobVersionedHashes: hashes,
-	}, *types.LatestSignerForChainID(cfg.ChainID), key)
-	require.NoError(t, err)
+	header.ParentHash = parent.Hash()
 	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(hashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = new(common.Hash)
-	block := types.NewBlock(header, types.Transactions{tx}, nil, nil, types.Withdrawals{}, nil)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	ctx := t.Context()
-	module := &stubExecutionModule{
-		getHeaderFunc:   getHeaderReturning(block.Hash(), block.HeaderNoCopy()),
-		isValidatedFunc: func(hash common.Hash) bool { return hash == payload.BlockHash },
-		// Each measurement must include the sender recovery it starts.
-		addSendersRecoveryFunc: func(_ common.Hash, recovery *exec.SendersRecovery) {
-			_, err := recovery.Wait(ctx)
-			require.NoError(t, err)
-		},
-	}
-	srv := newBlobValidationTestServer(t, cfg, module)
-	// Pool misses add allocations to individual requests. A second hash list
-	// would add its full size even to the smallest sample.
-	minRequestBytes := func(expectedHashes []common.Hash) uint64 {
-		minBytes := uint64(math.MaxUint64)
+	srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{
+		getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
+		isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
+	})
+	requestBytes := func(expected []common.Hash) uint64 {
 		var before, after runtime.MemStats
-		for range 32 {
-			runtime.ReadMemStats(&before)
-			status, err := srv.newPayload(ctx, payload, expectedHashes, header.ParentBeaconBlockRoot, nil, clparams.DenebVersion, expectedHashes == nil, nil)
-			runtime.ReadMemStats(&after)
-			require.NoError(t, err)
-			require.Equal(t, engine_types.ValidStatus, status.Status)
-			minBytes = min(minBytes, after.TotalAlloc-before.TotalAlloc)
-		}
-		return minBytes
+		runtime.ReadMemStats(&before)
+		status, err := srv.newPayload(t.Context(), payload, expected, header.ParentBeaconBlockRoot, nil, clparams.DenebVersion, expected == nil, nil)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		require.NotNil(t, status.ValidationError)
+		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+		return after.TotalAlloc - before.TotalAlloc
 	}
-	jsonBytes, sszBytes := minRequestBytes(hashes), minRequestBytes(nil)
-	hashListBytes := uint64(len(hashes) * len(common.Hash{}))
-	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ validation must not allocate an extra list of blob hashes")
+	// A pool miss can add allocations to either request. Use the smaller reading for each format.
+	jsonBytes := min(requestBytes(hashes), requestBytes(hashes))
+	sszBytes := min(requestBytes(nil), requestBytes(nil))
+	const hashListBytes = uint64(hashCount * len(common.Hash{}))
+	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ must not copy the hash list")
 }
 
 func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
