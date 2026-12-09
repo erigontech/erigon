@@ -159,11 +159,7 @@ func (cc *ExecutionClientEngine) NewPayload(
 		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
 	}
 	if payloadStatus.Status == engine_types.InvalidStatus {
-		if payloadStatus.LatestValidHash != nil && (payload.Version() >= clparams.GloasVersion || *payloadStatus.LatestValidHash != (common.Hash{})) {
-			err = &InvalidPayloadError{LatestValidHash: *payloadStatus.LatestValidHash, Err: err}
-		} else if payload.Version() >= clparams.GloasVersion {
-			err = errors.Join(ErrInvalidEnvelope, err)
-		}
+		err = invalidPayloadError(payload.Version(), payloadStatus.LatestValidHash, err)
 	}
 	return status, err
 }
