@@ -97,38 +97,61 @@ func TestPrefetchKeysColdTable(t *testing.T) {
 	require.NoError(t, prefetcher.PrefetchKeys(t.Context(), "plain", plain, nil))
 	require.NoError(t, prefetcher.PrefetchKeys(t.Context(), "dup", dupKeys, dupVals))
 
-	st, err := f.Stat()
-	require.NoError(t, err)
-	m, err := unix.Mmap(int(f.Fd()), 0, int(st.Size()), unix.PROT_READ, unix.MAP_SHARED)
-	require.NoError(t, err)
-	defer unix.Munmap(m)
-	vec := make([]byte, len(m)/4096)
-	res := func() []byte {
-		v := make([]byte, len(vec))
+	type watched struct {
+		name string
+		m    []byte
+		prev []byte
+	}
+	snap := func(m []byte) []byte {
+		v := make([]byte, (len(m)+4095)/4096)
 		_, _, e := unix.Syscall(unix.SYS_MINCORE, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), uintptr(unsafe.Pointer(&v[0])))
 		require.Zero(t, e)
 		return v
 	}
-	prev2 := res()
-	cold := 0
-	for _, b := range prev2 {
-		if b&1 == 0 {
-			cold++
+	var ws []*watched
+	for _, name := range []string{filepath.Join(dir, "mdbx.dat"), filepath.Join(dir, "mdbx.lck"), "/proc/self/exe"} {
+		wf, err := os.Open(name)
+		require.NoError(t, err)
+		defer wf.Close()
+		st, err := wf.Stat()
+		require.NoError(t, err)
+		m, err := unix.Mmap(int(wf.Fd()), 0, int(st.Size()), unix.PROT_READ, unix.MAP_SHARED)
+		require.NoError(t, err)
+		defer unix.Munmap(m)
+		w := &watched{name: name, m: m}
+		w.prev = snap(m)
+		cold := 0
+		for _, b := range w.prev {
+			if b&1 == 0 {
+				cold++
+			}
 		}
+		t.Logf("DBG %s pages %d cold %d", name, len(w.prev), cold)
+		ws = append(ws, w)
 	}
-	t.Logf("DBG file pages %d cold %d", len(vec), cold)
+	var uts unix.Utsname
+	_ = unix.Uname(&uts)
+	var sfs unix.Statfs_t
+	_ = unix.Statfs(dir, &sfs)
+	t.Logf("DBG kernel %s fstype %#x dir %s", unix.ByteSliceToString(uts.Release[:]), sfs.Type, dir)
 	diag := func(what string, i int, f0 int64) {
-		if d := majorFaults(t) - f0; d != 0 {
-			now := res()
+		d := majorFaults(t) - f0
+		if d == 0 {
+			return
+		}
+		found := 0
+		for _, w := range ws {
+			now := snap(w.m)
 			for p := range now {
-				if now[p]&1 == 1 && prev2[p]&1 == 0 {
-					pg := m[p*4096 : p*4096+64]
-					t.Logf("DBG fault %d at %s put %d: page %d txnid %d flags %#x pgno %d hdr %x", d, what, i, p,
-						binary.LittleEndian.Uint64(pg[0:8]), binary.LittleEndian.Uint16(pg[10:12]), binary.LittleEndian.Uint32(pg[16:20]), pg)
+				if now[p]&1 == 1 && w.prev[p]&1 == 0 {
+					found++
+					pg := w.m[p*4096 : p*4096+32]
+					t.Logf("DBG fault %d at %s put %d: %s page %d hdr %x", d, what, i, w.name, p, pg)
 				}
 			}
-			prev2 = now
+			w.prev = now
 		}
+		t.Logf("DBG fault %d at %s put %d: %d newly resident pages in watched files", d, what, i, found)
 	}
 	before := majorFaults(t)
 	for i, k := range plain {

@@ -1,0 +1,24 @@
+name: dbg-27519
+on:
+  push:
+    branches: [alex/prefetch_keys_310_dbg]
+env:
+  GOEXPERIMENT: jsonv2
+permissions:
+  contents: read
+jobs:
+  repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: uname -a; df -T /tmp; echo "TMPDIR=$TMPDIR"; free -m; cat /proc/sys/kernel/io_uring_disabled || true; cat /sys/kernel/mm/transparent_hugepage/enabled
+      - run: go test -count=3 -v -run TestPrefetchKeysColdTable ./db/kv/mdbx/ 2>&1 | grep -v '^\[' || true
+      - run: go test -count=1 -v ./db/kv/mdbx/ 2>&1 | grep -E 'DBG|PrefetchKeysCold|^(ok|FAIL)|Error' || true
