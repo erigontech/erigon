@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -1476,7 +1477,8 @@ func AppendRlpFromStoredTxn(dst, stored []byte) ([]byte, error) {
 
 func appendRlpFromBinaryTxn(dst, binaryTxn []byte) []byte {
 	n := len(dst)
-	dst = append(dst, make([]byte, rlp.StringLen(binaryTxn))...)
+	size := rlp.StringLen(binaryTxn)
+	dst = slices.Grow(dst, size)[:n+size]
 	rlp.EncodeStringToBuf(binaryTxn, dst[n:])
 	return dst
 }
