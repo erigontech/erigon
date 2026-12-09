@@ -103,7 +103,8 @@ func TestSessionsAtCapacity(t *testing.T) {
 }
 
 // TestRetainedSessionsExpire: a session whose stream ended resumes, at the
-// tip it reached and a fresh epoch, for Limits.Retain, then is evicted.
+// tip it reached and a fresh epoch, for Limits.Retain, then is evicted. The
+// timer of a retention a Resume ended evicts nothing, even if it runs.
 func TestRetainedSessionsExpire(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	synctest.Test(t, func(t *testing.T) {
