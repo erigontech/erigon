@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -92,7 +93,7 @@ func (r *RollingV2Publisher) PublishResidency(ctx context.Context, now time.Time
 		body, err := MarshalResidency(doc)
 		return doc, body, err
 	}
-	_, body, err := build(seq)
+	doc, body, err := build(seq)
 	if err != nil {
 		return err
 	}
@@ -104,7 +105,7 @@ func (r *RollingV2Publisher) PublishResidency(ctx context.Context, now time.Time
 	}
 	if r.residencyRev != "" {
 		seq = r.residencySeq + 1
-		if _, body, err = build(seq); err != nil {
+		if doc, body, err = build(seq); err != nil {
 			return err
 		}
 	}
@@ -132,6 +133,9 @@ func (r *RollingV2Publisher) PublishResidency(ctx context.Context, now time.Time
 		in.updater(entry)
 	}
 	r.dropResidencySidecar(in.enrFP, previous)
+	if r.downloader != nil {
+		r.downloader.log(log.LvlInfo, "[chaintoml] published residency", "infoHash", hashHex, "seq", seq, "entries", len(doc.Entries))
+	}
 	return nil
 }
 
