@@ -80,7 +80,7 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
 }
 
-func TestProcessSyncAggregateIgnoredBeforeAltair(t *testing.T) {
+func TestBlockSkipsSyncAggregateBeforeAltair(t *testing.T) {
 	blocks, s, post := tests.GetPhase0Random()
 	for _, block := range blocks {
 		var rewards eth2.BlockRewardsCollector

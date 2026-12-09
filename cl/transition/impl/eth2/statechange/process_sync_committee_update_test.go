@@ -55,7 +55,7 @@ func TestProcessSyncCommittee(t *testing.T) {
 	require.NotEqual(t, previousNext, s.NextSyncCommittee())
 }
 
-func TestProcessSyncCommitteeIgnoredBeforeAltair(t *testing.T) {
+func TestEpochSkipsSyncCommitteeUpdateBeforeAltair(t *testing.T) {
 	s, period := syncCommitteeGenesis(t, clparams.Phase0Version)
 	unexpectedCommittee := func(*solid.SyncCommittee) error { return errors.New("unexpected Phase0 sync committee update") }
 	s.SetEvents(raw.Events{OnNewCurrentSyncCommittee: unexpectedCommittee, OnNewNextSyncCommittee: unexpectedCommittee})

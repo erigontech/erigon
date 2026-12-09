@@ -955,9 +955,6 @@ func (imp *impl) ProcessExecutionPayload(s abstract.BeaconState, body cltypes.Ge
 }
 
 func (imp *impl) ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.SyncAggregate) error {
-	if !s.Version().HasSyncCommittee() {
-		return nil
-	}
 	votedKeys, err := imp.processSyncAggregate(s, sync)
 	if err != nil {
 		return err
