@@ -184,7 +184,11 @@ func (c *checkpointState) getActiveIndicies() (activeIndicies []uint32) {
 
 // committeeCount retrieves size of sync committee
 func (c *checkpointState) committeeCount(lenIndicies uint64) uint64 {
-	committeCount := max(min(c.beaconConfig.MaxCommitteesPerSlot, lenIndicies/c.beaconConfig.SlotsPerEpoch/c.beaconConfig.TargetCommitteeSize), 1)
+	maxCommittees := c.beaconConfig.MaxCommitteesPerSlot
+	if c.beaconConfig.GetCurrentStateVersion(c.epoch) >= clparams.PQVersion {
+		maxCommittees = c.beaconConfig.XMaxCommitteeCountPerSlot
+	}
+	committeCount := max(min(maxCommittees, lenIndicies/c.beaconConfig.SlotsPerEpoch/c.beaconConfig.TargetCommitteeSize), 1)
 	return committeCount
 }
 

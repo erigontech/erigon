@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -301,6 +302,10 @@ func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvel
 	signingRoot, err := fork.ComputeSigningRoot(signedEnvelope.Message, domain)
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
+	}
+	if payload := signedEnvelope.Message.Payload; payload.Version() >= clparams.PQVersion {
+		leafIndex := pqcrypto.SlotLeafIndex(payload.SlotNumber, pqcrypto.LeafOffsetExecutionPayloadEnvelope)
+		return pqcrypto.VerifyXMSS([pqcrypto.PubkeyLength]byte(pk[16:]), leafIndex, signingRoot, signedEnvelope.XMSSSignature)
 	}
 
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])

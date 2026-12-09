@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -44,6 +45,7 @@ type payloadAttestationValidationContext struct {
 	domain     common.Hash
 	positions  map[uint64][]int
 	publicKeys map[uint64]common.Bytes48
+	pq         bool
 }
 
 type payloadAttestationValidationContexts struct {
@@ -212,6 +214,7 @@ func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconSta
 		slot:       slot,
 		positions:  make(map[uint64][]int, len(ptc)),
 		publicKeys: make(map[uint64]common.Bytes48, len(ptc)),
+		pq:         blockState.Version() >= clparams.PQVersion,
 	}
 	copy(validationContext.domain[:], domain)
 	for position, validatorIndex := range ptc {
@@ -248,6 +251,10 @@ func (c *payloadAttestationValidationContext) validateSignature(ctx context.Cont
 		return fmt.Errorf("unable to get signing root: %w", err)
 	}
 	publicKey := c.publicKeys[msg.ValidatorIndex]
+	if c.pq {
+		leafIndex := pqcrypto.SlotLeafIndex(msg.Data.Slot, pqcrypto.LeafOffsetPtcAttester)
+		return pqcrypto.VerifyXMSS([pqcrypto.PubkeyLength]byte(publicKey[16:]), leafIndex, signingRoot, msg.XMSSSignature)
+	}
 	if verifySignature != nil {
 		if err := verifySignature(ctx, msg.Signature[:], signingRoot[:], publicKey[:]); err != nil {
 			return fmt.Errorf("error while validating signature: %w", err)

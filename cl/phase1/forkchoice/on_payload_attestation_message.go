@@ -31,6 +31,7 @@ import (
 var ErrPayloadAttestationNotCurrentSlot = errors.New("payload attestation is not for the current slot")
 
 // PayloadAttestationSignatureVerifier being nil means signatures are verified immediately with bls.VerifyAggregate.
+// From PQ, fork choice verifies the XMSS signature itself and does not call it.
 type PayloadAttestationSignatureVerifier func(ctx context.Context, signature, signingRoot, publicKey []byte) error
 
 // OnPayloadAttestationMessage implements on_payload_attestation_message for a wire message.

@@ -26,7 +26,10 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-var ErrIgnore = errors.New("ignore")
+var (
+	ErrIgnore      = errors.New("ignore")
+	errNoAttesters = errors.New("attestation has no attesters")
+)
 
 // OnAttestation processes incoming attestations.
 func (f *ForkChoiceStore) OnAttestation(
@@ -76,6 +79,9 @@ func (f *ForkChoiceStore) onAttestationLocked(
 	var attestationIndicies []uint64
 	var err error
 	target := data.Target
+	// From PQ, attestations carry no signature: gossip validation and process_stark check it.
+	pq := f.beaconCfg.GetCurrentStateVersion(target.Epoch) >= clparams.PQVersion
+	skipSignature := fromBlock || pq
 
 	useCheckpointState := f.syncedDataManager.Syncing()
 	if source != nil && fromBlock && f.HeadStateHasTargetShuffling(source.state, source.root, target) {
@@ -87,7 +93,7 @@ func (f *ForkChoiceStore) onAttestationLocked(
 				useCheckpointState = true
 				return nil
 			}
-			attestationIndicies, err = f.verifyAttestationWithState(headState, attestation, fromBlock)
+			attestationIndicies, err = f.verifyAttestationWithState(headState, attestation, skipSignature)
 			return err
 		}); err != nil {
 			return err
@@ -97,11 +103,14 @@ func (f *ForkChoiceStore) onAttestationLocked(
 		attestationIndicies, err = f.verifyAttestationWithCheckpointState(
 			target,
 			attestation,
-			fromBlock,
+			skipSignature,
 		)
 	}
 	if err != nil {
 		return err
+	}
+	if pq && len(attestationIndicies) == 0 {
+		return errNoAttesters
 	}
 
 	// Lastly update latest messages.
@@ -211,7 +220,7 @@ func (f *ForkChoiceStore) ProcessAttestingIndicies(
 func (f *ForkChoiceStore) verifyAttestationWithCheckpointState(
 	target solid.Checkpoint,
 	attestation *solid.Attestation,
-	fromBlock bool,
+	skipSignature bool,
 ) (attestationIndicies []uint64, err error) {
 	targetState, err := f.getCheckpointStateLocked(target)
 	if err != nil {
@@ -229,7 +238,7 @@ func (f *ForkChoiceStore) verifyAttestationWithCheckpointState(
 	if err != nil {
 		return nil, err
 	}
-	if !fromBlock {
+	if !skipSignature {
 		indexedAttestation := state.GetIndexedAttestation(attestation, attestationIndicies)
 		valid, err := targetState.isValidIndexedAttestation(indexedAttestation)
 		if err != nil {
@@ -245,13 +254,13 @@ func (f *ForkChoiceStore) verifyAttestationWithCheckpointState(
 func (f *ForkChoiceStore) verifyAttestationWithState(
 	s *state.CachingBeaconState,
 	attestation *solid.Attestation,
-	fromBlock bool,
+	skipSignature bool,
 ) (attestationIndicies []uint64, err error) {
 	attestationIndicies, err = s.GetAttestingIndicies(attestation, true)
 	if err != nil {
 		return nil, err
 	}
-	if !fromBlock {
+	if !skipSignature {
 		indexedAttestation := state.GetIndexedAttestation(attestation, attestationIndicies)
 		valid, err := state.IsValidIndexedAttestation(s, indexedAttestation)
 		if err != nil {
