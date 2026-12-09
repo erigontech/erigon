@@ -118,6 +118,26 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		return response, nil
 	}
 
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		epoch := empty.slot / a.beaconChainCfg.SlotsPerEpoch
+		if epochReq != nil {
+			epoch = *epochReq
+		}
+		if slotFilter != nil && !(epoch*a.beaconChainCfg.SlotsPerEpoch <= *slotFilter && *slotFilter < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("slot %d is not in epoch %d", *slotFilter, epoch))
+		}
+		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := buildResponse(st, epoch)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(resp, empty), nil
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
