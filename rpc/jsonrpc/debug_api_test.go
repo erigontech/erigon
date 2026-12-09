@@ -3314,13 +3314,18 @@ func TestTraceCancelStopsTheTransaction(t *testing.T) {
 	m, block, _ := traceTimeoutChain(t)
 	useOpcodeCounter()
 	counter := "opcodeCounter"
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	require.NoError(t, api.TraceTransaction(m.Ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)))
+	require.Len(t, opcodeCounts, 1)
+	fullOps := opcodeCounts[0].ops.Load()
+
+	useOpcodeCounter()
 	ctx, cancel := context.WithCancel(m.Ctx)
 	defer cancel()
 	cancelAfterOps.Store(&cancel)
 	defer cancelAfterOps.Store(nil)
-	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
 	err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, opcodeCounts, 1)
-	require.Less(t, opcodeCounts[0].ops.Load(), int64(1000), "opcodes run after the cancel")
+	require.Less(t, opcodeCounts[0].ops.Load(), fullOps/2, "opcodes run after the cancel")
 }
