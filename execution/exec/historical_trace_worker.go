@@ -394,8 +394,11 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 				var stateErr error
 				func() {
 					chainReader := consensuschain.NewReader(cfg.ChainConfig, tx, cfg.BlockReader, logger)
-					// End of block transaction in a block
-					reader := state.NewHistoryReaderV3(tx, outputTxNum)
+					// End of block transaction in a block.
+					// Re-execute Finalize on the state before this block-end txNum
+					// (outputTxNum was already advanced past it). AuRa reward
+					// contracts must see post-tx state, not their own prior writes.
+					reader := state.NewHistoryReaderV3(tx, result.Version().TxNum)
 					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 					defer ts.Close()
 					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)

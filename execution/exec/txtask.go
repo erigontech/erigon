@@ -421,6 +421,9 @@ func (t *TxTask) Reads(ts *state.TransactionState) *state.ReadSet {
 // Reset configures evm/ts for this task. The per-run state is acquired already bound to
 // this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
 func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *calltracer.CallTracer) error {
+	if t.TxIndex == -1 {
+		evm.Context.GetHash = t.EvmBlockContext.GetHash
+	}
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
 		var vmCfg vm.Config
 		if callTracer != nil {
@@ -477,10 +480,11 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// re-run once its writer validates, so cancel it mid-flight rather than spend
 		// CPU finishing a result the scheduler will discard. The cancel must not reach
 		// this worker's next task, which may run without a Reset.
-		ts.SetCancel(evm.Cancel)
+		cancelTs := ts
+		cancelTs.SetCancel(evm.Cancel)
 		defer func() {
-			ts.SetCancel(nil)
-			evm.Reset(evm.TxContext, ts)
+			cancelTs.SetCancel(nil)
+			evm.Reset(evm.TxContext, cancelTs)
 		}()
 	}
 
