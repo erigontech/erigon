@@ -428,12 +428,14 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 	}
 }
 
-func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
+func TestNewPayloadOverBlobLimit(t *testing.T) {
 	t.Parallel()
 
 	cfg := prePragueChainConfig()
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(99)
 	header := makeParentHeader(1001)
-	header.ParentHash = common.Hash{0x1}
+	header.ParentHash = parent.Hash()
 	blobHashes := make([]common.Hash, cfg.GetMaxBlobsPerBlock(header.Time)+1)
 	for i := range blobHashes {
 		blobHashes[i] = common.Hash{kzg.BlobCommitmentVersionKZG, byte(i)}
@@ -448,21 +450,45 @@ func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
 		MaxFeePerBlobGas:    *uint256.NewInt(1),
 		BlobVersionedHashes: blobHashes,
 	}}
-	header.UncleHash = empty.UncleHash
-	header.TxHash = types.DeriveSha(txs)
-	withdrawals := types.Withdrawals{}
-	withdrawalsHash := types.DeriveSha(withdrawals)
-	header.WithdrawalsHash = &withdrawalsHash
-	header.BlobGasUsed = new(uint64)
+	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(blobHashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
-	block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
+	t.Run("validated noncanonical parent", func(t *testing.T) {
+		stub := &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
+		}
+		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Equal(t, &header.ParentHash, status.LatestValidHash)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
+		require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+	})
+	t.Run("stored parent awaiting validation", func(t *testing.T) {
+		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(header.ParentHash, parent)}
+		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Nil(t, status.LatestValidHash)
+
+		stub.isValidatedFunc = func(hash common.Hash) bool { return hash == header.ParentHash }
+		fcu, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+		require.Equal(t, &header.ParentHash, fcu.PayloadStatus.LatestValidHash)
+	})
 
 	stub := &stubExecutionModule{}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-	downloader.ReportBadHeader(header.ParentHash, common.Hash{}, "invalid block")
+	downloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
 	srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
 	srv.test = true
 
@@ -470,6 +496,198 @@ func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Nil(t, status.LatestValidHash)
+}
+
+func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
+	t.Parallel()
+
+	srv, stub, payload := newValidPayloadServer(t)
+	srv.blockDownloader.ReportBadHeader(payload.BlockHash, nil, "invalid block")
+	lookupErr := errors.New("parent lookup failed")
+	stub.isCanonicalHashFunc = func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, payload.ParentHash, hash)
+		return false, lookupErr
+	}
+
+	state := &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}
+	fcu, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+	require.Nil(t, fcu.PayloadStatus.LatestValidHash)
+
+	status, err := srv.NewPayloadV2(t.Context(), payload)
+	require.ErrorIs(t, err, lookupErr)
+	require.Nil(t, status)
+
+	stub.isCanonicalHashFunc = nil
+	stub.isValidatedFunc = func(hash common.Hash) bool { return hash == payload.ParentHash }
+	getHeader := stub.getHeaderFunc
+	headerErr := errors.New("parent header read failed")
+	stub.getHeaderFunc = func(ctx context.Context, hash *common.Hash, number *uint64) (*types.Header, error) {
+		if common.Deref(hash) == payload.ParentHash {
+			return nil, headerErr
+		}
+		return getHeader(ctx, hash, number)
+	}
+	_, err = srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, headerErr)
+
+	// The validation cache evicts the parent before its header is available again.
+	stub.isValidatedFunc = nil
+	_, err = srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, headerErr)
+
+	stub.getHeaderFunc = getHeader
+	status, err = srv.NewPayloadV2(t.Context(), payload)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &payload.ParentHash, status.LatestValidHash)
+	require.EqualError(t, status.ValidationError.Error(), "invalid block")
+}
+
+func TestBadDescendantsRefreshLatestValidHash(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	ancestor, rejected, child, grandchild := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+	srv.blockDownloader.ReportBadHeaderWithParent(rejected.Hash(), ancestor.Hash(), engine_block_downloader.ValidAncestor{}, "invalid block")
+
+	status := newPayloadV2(t, srv, child)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Nil(t, status.LatestValidHash)
+	status = forkchoiceV2AndWait(t, srv, child.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Nil(t, status.LatestValidHash)
+	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, ancestor).Status)
+
+	// Refreshing the child first would let the grandchild reuse its parent's cached answer.
+	status = newPayloadV2(t, srv, grandchild)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(ancestor.Hash()), status.LatestValidHash)
+
+	status = forkchoiceV2AndWait(t, srv, child.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(ancestor.Hash()), status.LatestValidHash)
+}
+
+func TestForkchoiceRefreshesLatestValidHashAcrossUncachedParent(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	ancestor, rejected, intermediate, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+	srv.blockDownloader.ReportBadHeaderWithParent(rejected.Hash(), ancestor.Hash(), engine_block_downloader.ValidAncestor{}, "invalid block")
+
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, intermediate); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, head)
+	}))
+	// The first call walks the stored headers to the rejected block. The second uses the cached head.
+	for range 2 {
+		status := forkchoiceV2AndWait(t, srv, head.Hash())
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Nil(t, status.LatestValidHash)
+	}
+
+	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, ancestor).Status)
+	status := forkchoiceV2AndWait(t, srv, head.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(ancestor.Hash()), status.LatestValidHash)
+}
+
+func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),
+		execmoduletester.WithLoopBlockLimit(2),
+	)
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	// Execution rejects the first batch before the downloader reaches the requested head.
+	batchTip, requested, payloadTip := chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+	readErr := errors.New("temporary header read failure")
+
+	for _, tc := range []struct {
+		name      string
+		ancestor  *types.Block
+		headerErr error
+		want      common.Hash
+	}{
+		{"proof of stake parent read error", chain.Blocks[0], readErr, chain.Blocks[0].Hash()},
+		{"proof of work ancestor header missing", m.Genesis, nil, common.Hash{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ancestorHash := tc.ancestor.Hash()
+			var headerAvailable atomic.Bool
+			stub := &stubExecutionModule{
+				validateChainBlockFunc: func(context.Context, *types.Block) (execmodule.ValidationResult, error) {
+					return execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusBadBlock, LatestValidHash: ancestorHash, ValidationError: "invalid block"}, nil
+				},
+				getHeaderFunc: func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+					if hash == nil || *hash != ancestorHash {
+						return nil, nil
+					}
+					if !headerAvailable.Load() {
+						return nil, tc.headerErr
+					}
+					return tc.ancestor.HeaderNoCopy(), nil
+				},
+			}
+			srv := newDownloadingEngineServer(t, m, stub, chain.Blocks)
+			download := func(tip *types.Block, trigger engine_block_downloader.Trigger) {
+				t.Helper()
+				require.True(t, srv.blockDownloader.StartDownloading(requested.Hash(), tip, trigger))
+				require.Eventually(t, func() bool { return srv.blockDownloader.Status() == engine_block_downloader.Idle }, 5*time.Second, time.Millisecond)
+			}
+			download(nil, engine_block_downloader.FcuTrigger)
+			download(payloadTip, engine_block_downloader.NewPayloadTrigger)
+
+			resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: requested.Hash()}, nil)
+			if tc.headerErr != nil {
+				require.ErrorIs(t, err, tc.headerErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+				require.Nil(t, resp.PayloadStatus.LatestValidHash)
+			}
+
+			headerAvailable.Store(true)
+			for _, block := range []*types.Block{batchTip, requested, payloadTip} {
+				require.True(t, srv.isKnownBadBlock(block.Hash()))
+				resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: block.Hash()}, nil)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+				require.Equal(t, &tc.want, resp.PayloadStatus.LatestValidHash)
+			}
+		})
+	}
+}
+
+func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+	chain, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
+	require.NoError(t, err)
+	parent := chain.Blocks[0]
+	child := withHeaderChange(chain.Blocks[1], func(h *types.Header) { h.Number.AddUint64(&h.Number, 1) })
+	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+	require.NoError(t, srv.chainRW.InsertBlocks(t.Context(), []*types.Block{parent}))
+
+	status := newPayloadV2(t, srv, child)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+	require.Nil(t, status.LatestValidHash)
+
+	status = newPayloadV2(t, srv, parent)
+	require.Equal(t, engine_types.ValidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+	status = forkchoiceV2AndWait(t, srv, child.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+	status = newPayloadV2(t, srv, child)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 }
 
 // With the stub, a payload that takes the normal path is ACCEPTED, as beyond the reorg depth.
@@ -1402,14 +1620,16 @@ func TestQuickStatusCanonicalLookup(t *testing.T) {
 
 func TestValidatedPayloadStatusAnswersSyncingWhenTooFarAway(t *testing.T) {
 	var e EngineServer
-	resp := e.validatedPayloadStatus(types.NewBlockWithHeader(&types.Header{}, nil), execmodule.ExecutionStatusTooFarAway, nil, common.Hash{})
+	result := execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusTooFarAway}
+	resp, err := e.validatedPayloadStatus(t.Context(), types.NewBlockWithHeader(&types.Header{}, nil), result)
+	require.NoError(t, err)
 	require.Equal(t, engine_types.SyncingStatus, resp.Status)
 	require.Nil(t, resp.LatestValidHash)
 	require.Nil(t, resp.ValidationError)
 }
 
 func newEngineServerWithReorgDepth(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, maxReorgDepth uint64) *EngineServer {
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, module, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
 	srv := NewEngineServer(m.Log, m.ChainConfig, module, downloader, false, false, false, true, nil, nil, 0, maxReorgDepth)
 	srv.test = true
 	return srv
