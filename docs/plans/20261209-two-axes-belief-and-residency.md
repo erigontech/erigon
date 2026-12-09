@@ -120,26 +120,50 @@ verdicts.
 
 Framing it as a contract changes the design rather than relocating it.
 
-### Earning replaces accusing
+### Storage is provable; delivery is not
 
-A contract does not need to *detect* failure. It needs a holder to **prove
-residency to be paid**. Failure is then the absence of a proof - self-evident
-to anyone reading the chain, requiring no accusation, no reporter authority and
-no griefing surface. The whole apparatus of "who may report an unresponsive
-node, and how many reports are enough" disappears, because nobody has to
-report anything.
+An earlier draft claimed silence cannot be evidence and needs no mechanism,
+because a holder that proves nothing earns nothing. Half right, and the wrong
+half matters.
 
-That leaves one case that still needs an accuser, and it is the one where
-accusation is sound:
+**Storage can be proved** - show that you hold piece *i* of (name, root), and a
+contract can pay on that. **Delivery cannot**: nothing proves a holder served,
+or refused to serve, a request. Filecoin's Spark work starts from that premise
+rather than trying to solve it. So a contract can pay for storage and still not
+adjudicate non-delivery, which is why every platform that cares about retrieval
+ends up with statistics.
 
-| failure | how it surfaces | who acts |
+### How other platforms make silence usable
+
+Three patterns, differing in what the consequence *is*:
+
+| platform | evidence | consequence |
 | --- | --- | --- |
-| **no proof** - offline, gone, never held it | no periodic proof appears | the contract: payment stops, the holder stops counting toward availability |
-| **wrong bytes** - served a piece that does not verify against the root | a submitted fault proof, checkable against the anchored root | anyone: one submission suffices, because the proof stands alone |
+| Storj | satellite audits; a withholding node is re-audited **for the same piece** against a reverify counter, while offline runs a separate, much longer clock | exclusion - suspension, then disqualification |
+| Filecoin / Spark | randomly **sampled** retrievals by many checkers, aggregated into per-provider success rates; a success requires the bytes to hash to the declared CID | reputation only; no proof of delivery is attempted |
+| Sia | on-chain storage proofs against posted collateral | **economic** - collateral forfeited, payout missed; `hostd` even skips a proof when the missed payout beats the valid one |
 
-Silence needs no mechanism because it earns nothing. Wrong bytes need a fault
-proof because a holder who is paid while serving garbage has to be stoppable by
-whoever noticed.
+What to take from them:
+
+- Silence is usable evidence, but only **sampled and aggregated on a long
+  clock**, with **containment** - re-asking for the same piece - separating
+  "not yet" from "not ever".
+- A success means **verified bytes against the root**, not a response.
+- The consequence can be economic rather than exclusionary. Sia needs no ban
+  state machine at all: a holder that cannot prove simply is not paid. That is
+  the strongest argument that we may never implement banning.
+- Nothing proves a *checker* did the work it reports, so Spark scores checkers
+  too. That is the price of propagating reports, and the best reason to keep
+  judgement local for now: a node trusting only its own observations has no
+  checker problem.
+
+**Out of scope here.** A contract or arbiter will need reporting to carry a
+cost, so accusation is not free and therefore not cheap to abuse. That is
+contract design, not this model's business - noted so it is not forgotten, and
+left alone.
+
+Specifics in these systems have moved and much of what is public is design
+drafts, so the patterns are what to take, not the numbers.
 
 ### Near term: the state machine stays local, and slow
 
