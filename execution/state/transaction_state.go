@@ -1851,7 +1851,7 @@ func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, delegated := types.ParseDelegation(code)
+	_, delegated := types.ParseECDSAEnabledDelegation(code)
 	return !delegated, nil
 }
 

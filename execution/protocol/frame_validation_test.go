@@ -139,6 +139,22 @@ func TestSenderAsProofVerifierWithUnexecutedSetSelfDelegate(t *testing.T) {
 	require.NoError(t, result.Err)
 }
 
+func TestECDSADisabledSenderCannotVerifyItsOwnProof(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	sender := accounts.InternAddress(tx.SenderAddress)
+	wallet := accounts.InternAddress(common.HexToAddress("0x4545"))
+	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	tx.Frames = []types.Frame{
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 10_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
+	}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "delegated validation target")
+	_, err = applyFrameTest(t, evm, tx)
+	require.ErrorContains(t, err, "verification frame 0 failed")
+	require.ErrorIs(t, err, vm.ErrExecutionReverted)
+}
+
 func TestFrameValidationEcrecoverDependency(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -183,8 +199,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
-	disabledDelegation := types.AddressToDelegation(accounts.ZeroAddress)
-	disabledDelegation[2] = 1
+	disabledDelegation := types.AddressToDisabledDelegation(accounts.ZeroAddress)
 	for _, tc := range []struct {
 		name                                            string
 		canonical, paymaster, sender, rejected, invalid bool
@@ -426,6 +441,19 @@ func TestFrameValidationRejectsSetSelfDelegateAttempt(t *testing.T) {
 	code := program.New().Push0().Op(vm.SETSELFDELEGATE, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
+}
+
+func TestFrameValidationRejectsFaultingSetSelfDelegateAttempt(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
+	// The helper runs out of gas at SETSELFDELEGATE. The sender ignores the failed call and approves.
+	require.NoError(t, ts.SetCode(helper, program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	code := program.New().StaticCall(uint256.NewInt(100), helper.Value(), 0, 0, 0, 0).Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
 }

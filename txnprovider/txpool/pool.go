@@ -2918,7 +2918,7 @@ func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint
 	if len(code) == 0 {
 		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
 	}
-	_, delegated := types.ParseDelegation(code)
+	_, delegated := types.ParseECDSAEnabledDelegation(code)
 	return !delegated, nil
 }
 

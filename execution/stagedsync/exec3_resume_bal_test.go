@@ -243,6 +243,9 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 							changed = true
 						}
 					}
+					for _, cc := range changes.CodeChanges {
+						require.NotEqual(t, index, cc.Index, "the prefix must not change code")
+					}
 					if changed {
 						if err := putAccount(changes.Address, acc, nil, txNum); err != nil {
 							return err

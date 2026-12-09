@@ -619,6 +619,29 @@ func TestEIP2780DelegationTargetAccessUsesWarmCost(t *testing.T) {
 	require.Zero(t, result.BlockStateGasUsed)
 }
 
+func TestDisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = new(uint64)
+	used := func(code []byte) uint64 {
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.SetCode(recipient, code, tracing.CodeChangeUnspecified))
+		evm := newTestEVM(ts, cfg, blockGasLimit)
+		msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
+		result, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		return result.BlockExecutionGasUsed
+	}
+	enabled := used(types.AddressToDelegation(delegatedTo))
+	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
+	require.Equal(t, enabled, used(types.AddressToDisabledDelegation(delegatedTo)))
+}
+
 func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing.T) {
 	const blockGasLimit = 1_000_000
 

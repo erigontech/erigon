@@ -84,8 +84,6 @@ type journalExtra struct {
 // Fields are reused across kinds: value holds the reverted uint256, aux the
 // reverted scalar (nonce/refund/log index/incarnation), flags the booleans,
 // extra only what the infrequent kinds need.
-// For code changes, aux holds the previous write's reason so a revert preserves
-// whether the BAL records a hash or inline bytecode.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey

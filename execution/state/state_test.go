@@ -279,6 +279,9 @@ func TestCodeResolve(t *testing.T) {
 
 	disabled := types.AddressToDisabledDelegation(stateobjaddr1)
 	require.NoError(t, state1.SetCode(stateobjaddr0, disabled, tracing.CodeChangeSelfDelegation))
+	raw, err := state1.ResolveCode(stateobjaddr0, nil)
+	require.NoError(t, err)
+	require.Equal(t, disabled, raw.Bytes)
 	resolved, err = state1.ResolveCode(stateobjaddr0, &chain.Rules{IsPrague: true})
 	require.NoError(t, err)
 	require.Equal(t, disabled, resolved.Bytes)

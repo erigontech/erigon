@@ -1102,6 +1102,3 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		require.Equal(t, accesses, memoAccesses)
 	})
 }
-
-// The callee adopts other code in the first CALL and its original code in the second, which removes
-// the code write. No tracer is set, so only the gas function decides whether the memo is reused.

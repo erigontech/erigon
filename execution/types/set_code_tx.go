@@ -444,8 +444,8 @@ func (tx *SetCodeTransaction) encodePayload(w io.Writer, b []byte, payloadSize, 
 	return nil
 }
 
-// ParseDelegation recognizes the EIP-7702 indicator that permits ECDSA authorization.
-func ParseDelegation(code []byte) (accounts.Address, bool) {
+// ParseECDSAEnabledDelegation recognizes the EIP-7702 indicator that permits ECDSA authorization.
+func ParseECDSAEnabledDelegation(code []byte) (accounts.Address, bool) {
 	return ParseDelegationForExecution(code, false)
 }
 
@@ -461,7 +461,7 @@ func ParseDelegationForExecution(code []byte, eip7851 bool) (accounts.Address, b
 }
 
 func EcrecoverCodeAllowed(code []byte) bool {
-	_, delegated := ParseDelegation(code)
+	_, delegated := ParseECDSAEnabledDelegation(code)
 	return len(code) == 0 || delegated
 }
 

@@ -447,6 +447,32 @@ func TestProofDataIsPrivate(t *testing.T) {
 	}
 }
 
+func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
+	used := func(code func(accounts.Address) []byte) uint64 {
+		evm, tx := frameTestEnv(t)
+		ts := evm.TransactionState()
+		target := common.HexToAddress("0x2000")
+		wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+		require.NoError(t, ts.SetCode(wallet, []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+		if code != nil {
+			require.NoError(t, ts.SetCode(accounts.InternAddress(target), code(wallet), tracing.CodeChangeAuthorization))
+		}
+		tx.Frames = []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 50_000}},
+		}
+		result, err := applyFrameTest(t, evm, tx)
+		require.NoError(t, err)
+		require.Len(t, result.FrameReceipts, 2)
+		require.EqualValues(t, 1, result.FrameReceipts[1].Status)
+		return result.FrameReceipts[1].GasUsed.Execution
+	}
+	enabled := used(types.AddressToDelegation)
+	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
+	require.Equal(t, enabled, used(types.AddressToDisabledDelegation))
+}
+
 func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
