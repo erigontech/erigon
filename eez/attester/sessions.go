@@ -289,7 +289,8 @@ func (s *Service) retain(sess *session) {
 func (s *Service) retire(sess *session, event string) {
 	delete(s.sessions, sess.id)
 	sess.live = nil
-	sess.blocks = nil
+	// A stream it fenced may still read it: proved must not pass the tip.
+	sess.blocks, sess.proved = nil, sess.anchorNumber
 	sess.stopEviction()
 	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
 }

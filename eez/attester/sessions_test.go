@@ -329,6 +329,30 @@ func anchored(at uint64, n int) *session {
 	return s
 }
 
+// TestFencedBlockOnARetiredSession: a block after the anchor of a proved
+// session, sent before another stream resumed and cancelled the session, is
+// refused ABORTED, unexecuted.
+func TestFencedBlockOnARetiredSession(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	svc := newService(t, w, DefaultLimits)
+	s := anchored(10, 6)
+	s.promote(11, 16)
+	s.id = common.Hash{1}
+	a := streamOf(t, svc, "")
+	require.True(t, a.hold(s))
+	b := streamOf(t, svc, "")
+	_, _, ok := b.take(s.id)
+	require.True(t, ok)
+	require.NoError(t, b.retire())
+	f := w.block(s.id[:], a.epoch, 2, 0)
+	f.GetBlock().GetData().Number = 11
+	executed := samples(t, svc.metrics.replay)
+	// What handle runs once current() passed, before the Resume.
+	r := a.block(t.Context(), f, f.GetBlock())
+	require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+	require.Equal(t, executed, samples(t, svc.metrics.replay))
+}
+
 // TestRewindChargesReplacements: blocks a rewind replaces are unproved, even
 // where they replace proved ones.
 func TestRewindChargesReplacements(t *testing.T) {
