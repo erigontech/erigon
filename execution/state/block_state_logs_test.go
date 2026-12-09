@@ -16,7 +16,7 @@ func TestBlockState_AppendTxLogsReindexesAcrossTxs(t *testing.T) {
 	t.Parallel()
 	bs := NewBlockState(nil)
 
-	// tx0 emitted two logs, tx1 one, each numbered from zero in its own per-tx arena.
+	// tx0 emitted two logs, tx1 one, each numbered from zero within its transaction.
 	tx0 := types.Logs{
 		{Address: common.Address{0xa0}, TxIndex: 0, Index: 0, Data: []byte("a")},
 		{Address: common.Address{0xa1}, TxIndex: 0, Index: 1, Data: []byte("bb")},
@@ -41,9 +41,9 @@ func TestBlockState_AppendTxLogsReindexesAcrossTxs(t *testing.T) {
 	require.Equal(t, []byte("ccc"), []byte(got[2].Data))
 	require.Equal(t, tx1[0].BlockTimestamp, got[2].BlockTimestamp)
 
-	// The aggregate owns deep copies, so mutating a source entry does not reach it.
-	tx0[0].Data[0] = 'z'
-	require.Equal(t, []byte("a"), []byte(bs.BlockLogs()[0].Data))
+	// The aggregate holds the receipts' own logs, not copies.
+	require.Same(t, tx0[0], got[0])
+	require.Same(t, tx1[0], got[2])
 
 	bs.ResetBlockLogs()
 	require.Empty(t, bs.BlockLogs())
