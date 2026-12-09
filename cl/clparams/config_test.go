@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -187,6 +188,73 @@ func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+const devnet2ConfigPath = "testdata/pq-devnet-2/config.yaml"
+
+func TestDevnet2Config(t *testing.T) {
+	cfg, _, err := CustomConfig(devnet2ConfigPath)
+	require.NoError(t, err)
+	require.Equal(t, "mainnet", cfg.PresetBase)
+	require.Zero(t, cfg.GloasForkEpoch)
+	require.Equal(t, uint64(math.MaxUint64), cfg.HezeForkEpoch)
+	require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch)
+	require.Equal(t, ConfigForkVersion(0xa3000000), cfg.EIP8483ForkVersion)
+	require.Zero(t, cfg.PQForkEpoch)
+	version := cfg.GetCurrentStateVersion(0)
+	require.Equal(t, PQVersion, version)
+	require.Equal(t, uint32(0xe0770090), cfg.GetForkVersionByVersion(version))
+	require.Equal(t, []uint64{1, 2, 4, 8, 16}, cfg.XCommitteeCounts)
+}
+
+func TestPQStartupGate(t *testing.T) {
+	cfg, _, err := CustomConfig(devnet2ConfigPath)
+	require.NoError(t, err)
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete")
+
+	cfg.PQForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = 5
+	cfg.InitializeForkSchedule()
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete")
+
+	for id, cfg := range BeaconConfigs {
+		require.NoError(t, cfg.CheckForkSupport(), id)
+	}
+}
+
+func TestPQScheduleRejects(t *testing.T) {
+	input, err := os.ReadFile(devnet2ConfigPath)
+	require.NoError(t, err)
+	const gloas, heze, eip, pq = "GLOAS_FORK_EPOCH", "HEZE_FORK_EPOCH", "EIP8483_FORK_EPOCH", "PQ_FORK_EPOCH"
+	for _, tc := range []struct {
+		name          string
+		epochs        map[string]uint64
+		first, second string
+	}{
+		{"PQWithoutEIP8483AfterGenesis", map[string]uint64{pq: 5}, pq, eip},
+		{"PQBeforeEIP8483", map[string]uint64{eip: 5}, pq, eip},
+		{"PQWithoutGloas", map[string]uint64{gloas: math.MaxUint64}, pq, gloas},
+		{"PQBeforeGloas", map[string]uint64{gloas: 5}, pq, gloas},
+		{"HezeWithPQ", map[string]uint64{heze: 0}, heze, pq},
+		{"HezeWithEIP8483", map[string]uint64{heze: 0, eip: 0, pq: math.MaxUint64}, heze, eip},
+		{"EIP8483WithoutGloas", map[string]uint64{gloas: math.MaxUint64, eip: 0, pq: math.MaxUint64}, eip, gloas},
+		{"EIP8483BeforeGloas", map[string]uint64{gloas: 5, eip: 0, pq: math.MaxUint64}, eip, gloas},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(string(input), "\n")
+			for i, line := range lines {
+				key, _, _ := strings.Cut(line, ":")
+				if epoch, ok := tc.epochs[key]; ok {
+					lines[i] = fmt.Sprintf("%s: %d", key, epoch)
+				}
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
+			_, _, err := CustomConfig(path)
+			require.ErrorContains(t, err, tc.first)
+			require.ErrorContains(t, err, tc.second)
 		})
 	}
 }

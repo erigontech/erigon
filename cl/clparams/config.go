@@ -1378,6 +1378,31 @@ func mainnetConfig() BeaconChainConfig {
 	return cfg
 }
 
+func (b *BeaconChainConfig) CheckForkSupport() error {
+	if b.EIP8483ForkEpoch != math.MaxUint64 || b.PQForkEpoch != math.MaxUint64 {
+		return errors.New("PQ support is incomplete")
+	}
+	return nil
+}
+
+func (b *BeaconChainConfig) validatePQForkSchedule() error {
+	switch {
+	case b.HezeForkEpoch != math.MaxUint64 && b.PQForkEpoch != math.MaxUint64:
+		return errors.New("HEZE_FORK_EPOCH and PQ_FORK_EPOCH cannot both be scheduled")
+	case b.HezeForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch != math.MaxUint64:
+		return errors.New("HEZE_FORK_EPOCH and EIP8483_FORK_EPOCH cannot both be scheduled")
+	case b.EIP8483ForkEpoch < b.GloasForkEpoch:
+		return errors.New("EIP8483_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
+	case b.PQForkEpoch < b.GloasForkEpoch:
+		return errors.New("PQ_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
+	case b.PQForkEpoch == 0 && b.EIP8483ForkEpoch == math.MaxUint64:
+		return nil
+	case b.PQForkEpoch < b.EIP8483ForkEpoch:
+		return errors.New("PQ_FORK_EPOCH requires EIP8483_FORK_EPOCH at or before it")
+	}
+	return nil
+}
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
 	b, err := os.ReadFile(configFile) // just pass the file name
@@ -1427,6 +1452,14 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		{"EIP8483_FORK_EPOCH", &beaconCfg.EIP8483ForkEpoch, beaconCfg.EIP8483ForkVersion},
 		{"PQ_FORK_EPOCH", &beaconCfg.PQForkEpoch, beaconCfg.PQForkVersion},
 	}
+	for _, fork := range forkEpochs {
+		if _, ok := rawCfg[fork.key]; !ok {
+			*fork.epoch = math.MaxUint64
+		}
+	}
+	if err := beaconCfg.validatePQForkSchedule(); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	type versionUse struct {
 		key   string
@@ -1434,9 +1467,6 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
-		if _, ok := rawCfg[fork.key]; !ok {
-			*fork.epoch = math.MaxUint64
-		}
 		if *fork.epoch == math.MaxUint64 {
 			if unscheduledKey == "" {
 				unscheduledKey = fork.key
