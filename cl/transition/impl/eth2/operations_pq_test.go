@@ -22,12 +22,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -144,5 +148,86 @@ func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 
 			require.ErrorContains(t, err, "too many "+tc.name+" requests")
 		})
+	}
+}
+
+// newXMSSKey returns a seeded XMSS key and its public key in the padded 48-byte state form.
+func newXMSSKey(t *testing.T, seed byte) (*leanpq.XmssSecretKey, common.Bytes48) {
+	t.Helper()
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{seed})
+	require.NoError(t, err)
+	t.Cleanup(key.Close)
+	pubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var padded common.Bytes48
+	copy(padded[16:], pubkey[:])
+	return key, padded
+}
+
+func signXMSS(t *testing.T, key *leanpq.XmssSecretKey, leafIndex uint64, message [32]byte) []byte {
+	t.Helper()
+	sig, err := key.Sign(message, uint32(leafIndex))
+	require.NoError(t, err)
+	return sig[:]
+}
+
+func TestProcessRandaoPQVerifiesVRFProof(t *testing.T) {
+	const slot = 40
+	key, err := leanpq.VrfKeyFromSeed([32]byte{7}, 0, 64)
+	require.NoError(t, err)
+	defer key.Close()
+	root, err := key.Root()
+	require.NoError(t, err)
+	proof, err := key.Proof(slot)
+	require.NoError(t, err)
+	newState := func() *state.CachingBeaconState {
+		s := newPQState(t, slot)
+		validator := solid.NewValidatorPQ()
+		validator.SetVrfRoot(root)
+		require.NoError(t, s.AddValidator(validator, 0))
+		return s
+	}
+	validating := &eth2.Impl{FullValidation: true}
+
+	require.NoError(t, validating.ProcessRandao(newState(), proof[:], 0))
+
+	flipped := proof
+	flipped[100] ^= 1
+	require.ErrorIs(t, validating.ProcessRandao(newState(), flipped[:], 0), pqcrypto.ErrInvalidVRFProof)
+	require.NoError(t, (&eth2.Impl{}).ProcessRandao(newState(), flipped[:], 0))
+}
+
+func TestProcessExecutionPayloadEnvelopePQVerifiesXMSSSignature(t *testing.T) {
+	const slot = 3
+	cfg := clparams.MainnetBeaconConfig
+	key, pubkey := newXMSSKey(t, 1)
+	s := newPQState(t, slot)
+	validator := solid.NewValidatorPQ()
+	validator.SetPublicKey(pubkey)
+	require.NoError(t, s.AddValidator(validator, 0))
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	builder := &cltypes.Builder{Pubkey: pubkey}
+	builder.SetStateVersion(clparams.PQVersion)
+	builders.Append(builder)
+	s.SetBuilders(builders)
+	s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot})
+	domain, err := s.GetDomain(cfg.DomainBeaconBuilder, 0)
+	require.NoError(t, err)
+	leafIndex := pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetExecutionPayloadEnvelope)
+
+	for _, builderIndex := range []uint64{clparams.BuilderIndexSelfBuild, 0} {
+		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)}
+		envelope.Message.BuilderIndex = builderIndex
+		envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(nil)
+		signingRoot, err := fork.ComputeSigningRoot(envelope.Message, domain)
+		require.NoError(t, err)
+		envelope.XMSSSignature = signXMSS(t, key, leafIndex, signingRoot)
+
+		err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+		require.ErrorContains(t, err, "beacon_block_root", "builder index %d", builderIndex)
+
+		envelope.XMSSSignature[100] ^= 1
+		err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+		require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature", "builder index %d", builderIndex)
 	}
 }

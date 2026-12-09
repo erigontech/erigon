@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -192,6 +193,43 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, errors.New("invalid aggregate signature")
 	}
 	return true, nil
+}
+
+// GetAttestationStatements is the spec get_attestation_statements: one statement per committee of the
+// attestation, over the XMSS keys of its attesters in committee order.
+func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attestation) ([]pqcrypto.Statement, error) {
+	data := attestation.Data
+	domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, data.Target.Epoch)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get the domain: %w", err)
+	}
+	message, err := fork.ComputeSigningRoot(data, domain)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get signing root: %w", err)
+	}
+	committeeIndices := attestation.CommitteeBits.GetOnIndices()
+	statements := make([]pqcrypto.Statement, 0, len(committeeIndices))
+	committeeOffset := 0
+	for _, committeeIndex := range committeeIndices {
+		committee, err := s.GetBeaconCommitee(data.Slot, uint64(committeeIndex))
+		if err != nil {
+			return nil, err
+		}
+		statement := pqcrypto.Statement{Message: message}
+		for i, validatorIndex := range committee {
+			if !attestation.AggregationBits.GetBitAt(committeeOffset + i) {
+				continue
+			}
+			validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
+			if err != nil {
+				return nil, err
+			}
+			statement.Pubkeys = append(statement.Pubkeys, validator.XMSSPublicKey())
+		}
+		statements = append(statements, statement)
+		committeeOffset += len(committee)
+	}
+	return statements, nil
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {

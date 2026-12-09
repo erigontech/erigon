@@ -38,6 +38,13 @@ func TestSignatureLengthMatchesSSZ(t *testing.T) {
 	require.Equal(t, clparams.VRFProofSize, VRFProofLength)
 }
 
+func TestLeafIndex(t *testing.T) {
+	require.Equal(t, uint64(32_768+3), AttestationLeafIndex(3))
+	slotLeaves := uint64(32_768 + 536_870_912 + 1_073_741_824)
+	require.Equal(t, slotLeaves+10*8, SlotLeafIndex(10, LeafOffsetBeaconProposer))
+	require.Equal(t, slotLeaves+10*8+4, SlotLeafIndex(10, LeafOffsetExecutionPayloadEnvelope))
+}
+
 func TestVerifyXMSS(t *testing.T) {
 	const leafIndex = 70_000
 	s := newSigner(t, 1)

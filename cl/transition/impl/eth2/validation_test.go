@@ -25,9 +25,11 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 )
 
 func TestVerifyBlockSignatureRejectsOutOfRangeProposerIndex(t *testing.T) {
@@ -40,4 +42,31 @@ func TestVerifyBlockSignatureRejectsOutOfRangeProposerIndex(t *testing.T) {
 		require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex, "proposer index %d", proposerIndex)
 		require.False(t, ok)
 	}
+}
+
+func TestVerifyBlockSignaturePQ(t *testing.T) {
+	const slot = 5
+	cfg := clparams.MainnetBeaconConfig
+	key, pubkey := newXMSSKey(t, 1)
+	s := newPQState(t, slot)
+	validator := solid.NewValidatorPQ()
+	validator.SetPublicKey(pubkey)
+	require.NoError(t, s.AddValidator(validator, 0))
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block.Block.Slot = slot
+	domain, err := s.GetDomain(cfg.DomainBeaconProposer, 0)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
+	require.NoError(t, err)
+	block.XMSSSignature = signXMSS(t, key, pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetBeaconProposer), signingRoot)
+
+	ok, err := eth2.VerifyBlockSignature(s, block)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	block.XMSSSignature[100] ^= 1
+	ok, err = eth2.VerifyBlockSignature(s, block)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.ErrorIs(t, (&eth2.Impl{FullValidation: true}).VerifyBlockSignature(s, block), eth2.ErrInvalidBlockSignature)
 }

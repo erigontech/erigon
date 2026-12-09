@@ -1055,6 +1055,13 @@ func (b *BeaconBody) GetVRFProof() []byte {
 	return b.VRFProof
 }
 
+func (b *BeaconBody) GetAttestationProof() []byte {
+	if b.Proof == nil {
+		return nil
+	}
+	return b.Proof.Bytes()
+}
+
 func (b *BeaconBody) GetRandaoReveal() common.Bytes96 {
 	return b.RandaoReveal
 }

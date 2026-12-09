@@ -15,6 +15,28 @@ const (
 	VRFProofLength  = len(leanpq.VrfProof{})
 )
 
+// XMSS leaf layout: reserved leaves, one attestation leaf per target epoch, builder bid leaves, then
+// XMSS_LEAVES_PER_SLOT leaves per slot, one per message type (the LeafOffset values).
+const (
+	xmssReservedLeaves    = 1 << 15
+	xmssAttestationLeaves = 1 << 29
+	xmssBuilderBidLeaves  = 1 << 30
+	xmssLeavesPerSlot     = 8
+
+	LeafOffsetBeaconProposer           = 0
+	LeafOffsetExecutionPayloadEnvelope = 4
+)
+
+// AttestationLeafIndex is the spec compute_xmss_attestation_leaf_index.
+func AttestationLeafIndex(targetEpoch uint64) uint64 {
+	return xmssReservedLeaves + targetEpoch
+}
+
+// SlotLeafIndex is the spec compute_xmss_leaf_index.
+func SlotLeafIndex(slot, leafOffset uint64) uint64 {
+	return xmssReservedLeaves + xmssAttestationLeaves + xmssBuilderBidLeaves + slot*xmssLeavesPerSlot + leafOffset
+}
+
 var (
 	ErrInvalidSignature = errors.New("invalid XMSS signature")
 	ErrInvalidProof     = errors.New("invalid STARK proof")

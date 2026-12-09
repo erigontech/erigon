@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common"
 
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
@@ -1580,6 +1581,15 @@ func (imp *impl) ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIn
 	if s.Version() >= clparams.PQVersion {
 		if len(reveal) != clparams.VRFProofSize {
 			return fmt.Errorf("ProcessRandao: VRF proof has %d bytes, want %d", len(reveal), clparams.VRFProofSize)
+		}
+		if imp.FullValidation {
+			proposer, err := s.ValidatorForValidatorIndex(int(proposerIndex))
+			if err != nil {
+				return err
+			}
+			if err := pqcrypto.VerifyVRF(proposer.VrfRoot(), s.Slot(), reveal); err != nil {
+				return fmt.Errorf("ProcessRandao: %w", err)
+			}
 		}
 		domain := s.BeaconConfig().DomainRandao
 		return s.SetRandaoMixAt(index, crypto.Sha256(randaoMixes[:], reveal[:length.Hash], domain[:]))

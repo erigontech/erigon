@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common/crypto"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -216,6 +217,9 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 
 	// PQ removes voluntary exits, BLS-to-execution changes and payload attestations from the block
 	if s.Version() >= clparams.PQVersion {
+		if impl.FullValidate() {
+			err = processStark(s, blockBody)
+		}
 		return
 	}
 
@@ -266,6 +270,22 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 	}
 
 	return
+}
+
+// processStark is the PQ process_stark: the block proof covers the signatures of all its attestations.
+func processStark(s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) error {
+	var statements []pqcrypto.Statement
+	if err := solid.RangeErr[*solid.Attestation](blockBody.GetAttestations(), func(_ int, attestation *solid.Attestation, _ int) error {
+		attestationStatements, err := state.GetAttestationStatements(s, attestation)
+		statements = append(statements, attestationStatements...)
+		return err
+	}); err != nil {
+		return fmt.Errorf("processStark: %w", err)
+	}
+	if err := pqcrypto.VerifyAggregates(statements, blockBody.GetAttestationProof()); err != nil {
+		return fmt.Errorf("processStark: %w", err)
+	}
+	return nil
 }
 
 func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {

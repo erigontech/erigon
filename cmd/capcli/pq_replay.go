@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -33,13 +34,14 @@ import (
 )
 
 // PQReplay applies PQ blocks (N.ssz) and payload envelopes (N.envelope.ssz) from a directory to a
-// start state without signature and proof checks, and stops at the first slot that fails. To, if not 0, is
-// the last slot to replay.
+// start state, and stops at the first slot that fails. Checks turns on the signature and proof checks.
+// To, if not 0, is the last slot to replay.
 type PQReplay struct {
 	Config string
 	State  string
 	Blocks string
 	To     uint64
+	Checks bool
 }
 
 func (r *PQReplay) Run(ctx context.Context) error {
@@ -61,6 +63,7 @@ func (r *PQReplay) Run(ctx context.Context) error {
 	}
 	startSlot := s.Slot()
 	replayed := 0
+	start := time.Now()
 	for _, slot := range slots {
 		if slot <= startSlot {
 			continue
@@ -79,7 +82,7 @@ func (r *PQReplay) Run(ctx context.Context) error {
 			fmt.Printf("progress: slot %d, %d blocks\n", slot, replayed)
 		}
 	}
-	fmt.Printf("all blocks match: %d blocks after slot %d, last slot %d\n", replayed, startSlot, s.Slot())
+	fmt.Printf("all blocks match: %d blocks after slot %d, last slot %d, checks %t, %s\n", replayed, startSlot, s.Slot(), r.Checks, time.Since(start))
 	return nil
 }
 
@@ -97,7 +100,12 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err := block.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
 		return fmt.Errorf("decode block: %w", err)
 	}
-	if err := transition.TransitionStateForReplay(s, block, nil); err != nil {
+	if r.Checks {
+		err = transition.TransitionState(s, block, nil, true)
+	} else {
+		err = transition.TransitionStateForReplay(s, block, nil)
+	}
+	if err != nil {
 		return fmt.Errorf("process block: %w", err)
 	}
 	root, err := s.HashSSZ()
@@ -119,7 +127,11 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err := envelope.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
-	if err := transition.DefaultMachine.ProcessExecutionPayloadEnvelope(s, envelope); err != nil {
+	machine := transition.DefaultMachine
+	if r.Checks {
+		machine = transition.ValidatingMachine
+	}
+	if err := machine.ProcessExecutionPayloadEnvelope(s, envelope); err != nil {
 		return fmt.Errorf("process envelope: %w", err)
 	}
 	return nil
