@@ -111,7 +111,9 @@ sleep 30
 # by head repository id (a fork can be renamed). Review-event runs have this
 # repository as head repository whichever pull request they belong to, so only
 # those at this commit that wait for approval are removed: team runs never wait.
-# Running ones may be a team pull request's, so they are left alone.
+# Running ones may be a team pull request's, so they are left alone. This relies on
+# the repository setting that requires approval for all external contributors:
+# with a weaker one, review-event runs of some forks start at once and run on.
 # pull_request_target runs, this job included, use the base branch's workflows and
 # are left alone.
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
