@@ -17,14 +17,69 @@
 package cltypes
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEIP8483ExecutionRequestsRoot(t *testing.T) {
+	validator := &ValidatorPQRegistrationRequest{
+		ValidatorPubkey: common.Bytes48(bytes.Repeat([]byte{0x11}, 48)),
+		PQData:          patterned64(),
+	}
+	for i := range validator.SourceAddress {
+		validator.SourceAddress[i] = byte(i + 1)
+	}
+	builder := &BuilderPQRegistrationRequest{
+		SourceAddress: common.Address(bytes.Repeat([]byte{0xaa}, 20)),
+		BuilderPubkey: common.Bytes48(bytes.Repeat([]byte{0x22}, 48)),
+		PQData:        common.Hash(bytes.Repeat([]byte{0x33}, 32)),
+	}
+	root, err := validator.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, "6f15dd387d53e3513d98a70a3906f33593a815fb802288f0ce27202b6bcf478e", fmt.Sprintf("%x", root))
+	root, err = builder.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, "1de800ee619bb449108655feaf562a05b3edaede119cf178ecdbb54000668c92", fmt.Sprintf("%x", root))
+
+	cfg := clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		name      string
+		validator *ValidatorPQRegistrationRequest
+		builder   *BuilderPQRegistrationRequest
+		root      string
+	}{
+		{"empty", nil, nil, "0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"},
+		{"one_validator", validator, nil, "5c09ce6fcd8fbabfd3ed1720d34c23b456bfb3c3ee54df5e89e1d480b435400f"},
+		{"one_each", validator, builder, "6d5631b566e1950d0f701a63229b41733d324b00b80678c3c6f1f2bb81e14e48"},
+	} {
+		for _, mode := range []string{"progressive", "bounded"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
+				if mode == "bounded" {
+					requests.ValidatorPQRegistrationRequests = solid.NewStaticListSSZ[*ValidatorPQRegistrationRequest](int(cfg.MaxValidatorPqRegistrationRequestsPerPayload), SizeValidatorPQRegistrationRequest)
+					requests.BuilderPQRegistrationRequests = solid.NewStaticListSSZ[*BuilderPQRegistrationRequest](int(cfg.MaxBuilderPqRegistrationRequestsPerPayload), SizeBuilderPQRegistrationRequest)
+				}
+				if tc.validator != nil {
+					requests.ValidatorPQRegistrationRequests.Append(tc.validator)
+				}
+				if tc.builder != nil {
+					requests.BuilderPQRegistrationRequests.Append(tc.builder)
+				}
+				root, err := requests.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, tc.root, fmt.Sprintf("%x", root))
+			})
+		}
+	}
+}
 
 func TestEIP8483ExecutionRequests(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
