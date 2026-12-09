@@ -1419,6 +1419,38 @@ func (b *BeaconChainConfig) validateCommitteeCounts() error {
 	return nil
 }
 
+// CommitteeCountPerSlot implements get_committee_count_per_slot for a state of version at epoch.
+func (b *BeaconChainConfig) CommitteeCountPerSlot(version StateVersion, epoch, activeValidators uint64) uint64 {
+	maxCommittees := b.MaxCommitteesPerSlot
+	if version >= PQVersion {
+		if len(b.XCommitteeCounts) > 0 {
+			return b.XCommitteeCounts[epoch/committeeCountStageEpochs%uint64(len(b.XCommitteeCounts))]
+		}
+		maxCommittees = b.XMaxCommitteeCountPerSlot
+	}
+	return max(min(maxCommittees, activeValidators/b.SlotsPerEpoch/b.TargetCommitteeSize), 1)
+}
+
+const committeeCountStageEpochs = 8
+
+// ValidateCommitteeCountsAtGenesis checks X_COMMITTEE_COUNTS against the number of active validators at genesis.
+func (b *BeaconChainConfig) ValidateCommitteeCountsAtGenesis(activeValidators uint64) error {
+	limit := max(1, min(b.XMaxCommitteeCountPerSlot, activeValidators/b.SlotsPerEpoch/b.TargetCommitteeSize))
+	for i, count := range b.XCommitteeCounts {
+		if count > limit {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be at most %d with %d active validators at genesis", i, count, limit, activeValidators)
+		}
+		committees := b.SlotsPerEpoch * count
+		if activeValidators < committees {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: %d active validators at genesis cannot fill %d committees per epoch", i, count, activeValidators, committees)
+		}
+		if size := (activeValidators + committees - 1) / committees; size > b.MaxValidatorsPerCommittee {
+			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: committees of %d validators exceed MAX_VALIDATORS_PER_COMMITTEE (%d)", i, count, size, b.MaxValidatorsPerCommittee)
+		}
+	}
+	return nil
+}
+
 // ApplyMinimalPreset overrides the mainnet base config with values from the
 // Ethereum consensus-specs "minimal" preset. Only fields that differ from
 // mainnet are changed. Reference:

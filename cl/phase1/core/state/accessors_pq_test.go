@@ -114,6 +114,17 @@ func TestCommitteeCountPQCap(t *testing.T) {
 	require.Equal(t, uint64(3), s.CommitteeCount(0))
 }
 
+func TestCommitteeCountPQRotation(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.XCommitteeCounts = []uint64{4, 1}
+	s := New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+
+	for _, tc := range []struct{ epoch, want uint64 }{{0, 4}, {7, 4}, {8, 1}, {15, 1}, {16, 4}} {
+		require.Equal(t, tc.want, s.CommitteeCount(tc.epoch), "epoch %d", tc.epoch)
+	}
+}
+
 func TestMinAttestationInclusionDelay(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	s := New(&cfg)

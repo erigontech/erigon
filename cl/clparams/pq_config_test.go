@@ -146,3 +146,53 @@ func TestCustomConfigUnsetPQForkIsFarFuture(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
 	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(0))
 }
+
+func TestCommitteeCountPerSlotRotation(t *testing.T) {
+	cfg, err := loadConfigString(t, pqAtGenesis+"X_COMMITTEE_COUNTS: [16, 8, 4, 2, 1]\n")
+	require.NoError(t, err)
+
+	const activeValidators = 65536
+	for _, tc := range []struct{ epoch, want uint64 }{
+		{0, 16}, {7, 16}, {8, 8}, {15, 8}, {16, 4}, {24, 2}, {32, 1}, {39, 1}, {40, 16}, {48, 8},
+	} {
+		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(PQVersion, tc.epoch, activeValidators), "epoch %d", tc.epoch)
+	}
+	require.Equal(t, uint64(64), cfg.CommitteeCountPerSlot(GloasVersion, 32, 64*32*128))
+}
+
+func TestCommitteeCountPerSlotStaticCap(t *testing.T) {
+	for _, tc := range []struct{ activeValidators, maxCount, want uint64 }{
+		{4096, 16, 1}, {16384, 16, 4}, {16384, 1, 1}, {65536, 16, 16}, {65536, 4, 4}, {65536, 1, 1}, {100, 16, 1},
+	} {
+		cfg := MainnetBeaconConfig
+		cfg.XMaxCommitteeCountPerSlot = tc.maxCount
+		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(PQVersion, 5, tc.activeValidators), "%d validators, cap %d", tc.activeValidators, tc.maxCount)
+	}
+}
+
+func TestValidateCommitteeCountsAtGenesis(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		counts           []uint64
+		activeValidators uint64
+		err              string
+	}{
+		{"disabled", nil, 1, ""},
+		{"devnet-2", []uint64{1, 2, 4, 8, 16}, 65536, ""},
+		{"spec example", []uint64{2, 1}, 8192, ""},
+		{"above active set limit", []uint64{4}, 8192, "at most 2"},
+		{"too few validators", []uint64{1}, 16, "cannot fill"},
+		{"committees too large", []uint64{1}, 32*2048 + 1, "MAX_VALIDATORS_PER_COMMITTEE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := MainnetBeaconConfig
+			cfg.XCommitteeCounts = tc.counts
+			err := cfg.ValidateCommitteeCountsAtGenesis(tc.activeValidators)
+			if tc.err == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}

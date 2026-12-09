@@ -54,6 +54,17 @@ func TestCheckpointStateCommitteeCountPQCap(t *testing.T) {
 	require.Equal(t, pqCfg.XMaxCommitteeCountPerSlot, pq.committeeCount(activeValidators))
 }
 
+func TestCheckpointStateCommitteeCountPQRotation(t *testing.T) {
+	cfg := pqTestConfig()
+	cfg.XCommitteeCounts = []uint64{1, 16}
+	activeValidators := cfg.MaxCommitteesPerSlot * cfg.SlotsPerEpoch * cfg.TargetCommitteeSize
+
+	for _, tc := range []struct{ epoch, want uint64 }{{1, 1}, {8, 16}, {16, 1}} {
+		c := &checkpointState{beaconConfig: cfg, epoch: tc.epoch}
+		require.Equal(t, tc.want, c.committeeCount(activeValidators), "epoch %d", tc.epoch)
+	}
+}
+
 // newPQAttestationTestStore returns a syncing store, so attestations use the checkpoint state of target, whose
 // shuffled set is the validator indices 0..63 in order.
 func newPQAttestationTestStore(t *testing.T, target solid.Checkpoint) *ForkChoiceStore {

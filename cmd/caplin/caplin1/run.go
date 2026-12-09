@@ -293,6 +293,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
+	if len(beaconConfig.XCommitteeCounts) > 0 {
+		activeValidators := uint64(len(genesisState.GetActiveValidatorsIndices(beaconConfig.GenesisEpoch)))
+		if err := beaconConfig.ValidateCommitteeCountsAtGenesis(activeValidators); err != nil {
+			return err
+		}
+	}
 
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
 	if err != nil {

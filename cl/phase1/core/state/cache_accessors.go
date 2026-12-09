@@ -285,14 +285,7 @@ func (b *CachingBeaconState) SyncRewards() (proposerReward, participantReward ui
 
 // CommitteeCount returns current number of committee for epoch.
 func (b *CachingBeaconState) CommitteeCount(epoch uint64) uint64 {
-	maxCommittees := b.BeaconConfig().MaxCommitteesPerSlot
-	if b.Version() >= clparams.PQVersion {
-		maxCommittees = b.BeaconConfig().XMaxCommitteeCountPerSlot
-	}
-	committeCount := max(min(maxCommittees, uint64(
-		len(b.GetActiveValidatorsIndices(epoch)),
-	)/b.BeaconConfig().SlotsPerEpoch/b.BeaconConfig().TargetCommitteeSize), 1)
-	return committeCount
+	return b.BeaconConfig().CommitteeCountPerSlot(b.Version(), epoch, uint64(len(b.GetActiveValidatorsIndices(epoch))))
 }
 
 func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
