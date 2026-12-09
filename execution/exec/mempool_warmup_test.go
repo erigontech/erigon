@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -50,6 +49,8 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
@@ -430,9 +431,6 @@ func TestWalkMempoolV3BranchesClaimsEachKeyOnce(t *testing.T) {
 }
 
 func TestMempoolWarmupCancelStopsRunningTransaction(t *testing.T) {
-	previousTxGas := mempoolWarmupTxGas
-	mempoolWarmupTxGas = math.MaxUint64
-	t.Cleanup(func() { mempoolWarmupTxGas = previousTxGas })
 	db, _, head, from, _ := newMempoolWarmupTestState(t)
 	child := mempoolWarmupChild(head)
 	child.GasLimit = 1 << 40
@@ -549,7 +547,7 @@ func TestMempoolWarmupBoundsPrecompileCall(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second, "cancellation cannot stop a precompile, so the warmup must not give it a long run")
 }
 
-func TestMempoolWarmupCapsFrameGas(t *testing.T) {
+func TestMempoolWarmupRunsFrameOnItsOwnLimits(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
 	config := chain.AllProtocolChanges.Copy()
@@ -585,7 +583,121 @@ func TestMempoolWarmupCapsFrameGas(t *testing.T) {
 	}}
 	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
 	require.NoError(t, err)
-	require.Zero(t, reads.Load(), "the frame must not reach a read that requires more than the warmup gas cap")
+	require.EqualValues(t, 1, reads.Load(), "the frame must run on its own limits")
+}
+
+var mempoolWarmupFrom, mempoolWarmupTo = common.Address{19: 1}, common.Address{18: 1, 19: 2}
+
+func newMempoolWarmupContract(t *testing.T, code []byte, slots [][]byte) (kv.TemporalRoDB, *types.Header) {
+	t.Helper()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	head := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}
+	sender := accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(1_000_000_000_000_000)})
+	contract := accounts.SerialiseV3(&accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(code))})
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.SetTxNum(10)
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, mempoolWarmupFrom[:], sender, 10, nil))
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, mempoolWarmupTo[:], contract, 10, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, mempoolWarmupTo[:], code, 10, nil))
+	for _, slot := range slots {
+		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, append(mempoolWarmupTo[:], slot...), []byte{1}, 10, nil))
+	}
+	rawdb.WriteHeadBlockHash(rwTx, head.Hash())
+	require.NoError(t, stages.SaveStageProgress(rwTx, stages.Execution, head.Number.Uint64()))
+	require.NoError(t, domains.Commit(t.Context(), rwTx))
+	return db, head
+}
+
+func warmMempoolReads(t *testing.T, db kv.TemporalRoDB, head *types.Header, domain kv.Domain, config *chain.Config, gas uint64, input []byte) map[string]struct{} {
+	t.Helper()
+	child := mempoolWarmupChild(head)
+	child.BaseFee, child.ExcessBlobGas = uint256.NewInt(1), new(uint64)
+	txn := types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), input)
+	txn.SetSender(accounts.InternAddress(mempoolWarmupFrom))
+	var mu sync.Mutex
+	read := map[string]struct{}{}
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: domain, onRead: func(key []byte, _ kv.GetLatestOptions) {
+		mu.Lock()
+		read[string(key)] = struct{}{}
+		mu.Unlock()
+	}}
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
+	require.NoError(t, err)
+	return read
+}
+
+func mempoolWarmupSlot(n byte) []byte {
+	slot := make([]byte, 32)
+	slot[31] = n
+	return slot
+}
+
+func TestMempoolWarmupRunsTransactionWithItsOwnGas(t *testing.T) {
+	const slots = 400
+	code := []byte{0x61, slots >> 8, slots & 0xff, 0x5b, 0x80, 0x15, 0x60, 0x13, 0x57, 0x60, 0x01, 0x90, 0x03, 0x80, 0x54, 0x50, 0x60, 0x03, 0x56, 0x5b, 0x00}
+	keys := make([][]byte, slots)
+	for i := range keys {
+		keys[i] = make([]byte, 32)
+		keys[i][30], keys[i][31] = byte(i>>8), byte(i)
+	}
+	db, head := newMempoolWarmupContract(t, code, keys)
+	read := warmMempoolReads(t, db, head, kv.StorageDomain, chain.TestChainBerlinConfig, 2_000_000, nil)
+	require.Len(t, read, slots, "the warmup must run a pending transaction with all of its gas")
+}
+
+func TestMempoolWarmupRunsPrecompileBelowBound(t *testing.T) {
+	code := program.New().
+		Mstore([]byte{0xab}, 0).
+		StaticCall(uint256.NewInt(100_000), 0x04, 0, 1, 32, 1).
+		Push(32).Op(vm.MLOAD).Push(248).Op(vm.SHR).Push(0xab).Op(vm.EQ, vm.AND).
+		Push(0x42).Op(vm.MUL, vm.SLOAD, vm.POP, vm.STOP).Bytes()
+	marker := mempoolWarmupSlot(0x42)
+	db, head := newMempoolWarmupContract(t, code, [][]byte{marker})
+	read := warmMempoolReads(t, db, head, kv.StorageDomain, chain.TestChainBerlinConfig, 200_000, nil)
+	require.Contains(t, read, string(append(mempoolWarmupTo[:], marker...)), "a precompile call below the bound must run and return its output")
+}
+
+func TestMempoolWarmupPrecompileBoundIncludesItsGas(t *testing.T) {
+	for _, tc := range []struct {
+		rounds uint64
+		runs   bool
+	}{{mempoolWarmupPrecompileGas, true}, {mempoolWarmupPrecompileGas + 1, false}} {
+		t.Run(strconv.FormatUint(tc.rounds, 10), func(t *testing.T) {
+			code := program.New().
+				Push(tc.rounds).Push(224).Op(vm.SHL).Push(0).Op(vm.MSTORE).
+				StaticCall(uint256.NewInt(600_000), 0x09, 0, 213, 0, 64).
+				Push(0x42).Op(vm.MUL, vm.SLOAD, vm.POP, vm.STOP).Bytes()
+			marker, failed := mempoolWarmupSlot(0x42), mempoolWarmupSlot(0)
+			db, head := newMempoolWarmupContract(t, code, [][]byte{marker})
+			read := warmMempoolReads(t, db, head, kv.StorageDomain, chain.TestChainBerlinConfig, 1_000_000, nil)
+			want, other := marker, failed
+			if !tc.runs {
+				want, other = failed, marker
+			}
+			require.Contains(t, read, string(append(mempoolWarmupTo[:], want...)), "a BLAKE2F call of %d rounds against the %d gas bound", tc.rounds, mempoolWarmupPrecompileGas)
+			require.NotContains(t, read, string(append(mempoolWarmupTo[:], other...)))
+		})
+	}
+}
+
+func TestMempoolWarmupKeepsStatefulPrecompileStep(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	hash := crypto.Keccak256([]byte("mempool warmup"))
+	sig, err := crypto.Sign(hash, key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, hash)
+	input[63] = sig[64] + 27
+	copy(input[64:], sig[:64])
+	code := []byte{0x60, 0x80, 0x60, 0, 0x60, 0, 0x37, 0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0, 0x60, 0x01, 0x62, 0x01, 0x86, 0xa0, 0xfa, 0x00}
+	db, head := newMempoolWarmupContract(t, code, nil)
+	read := warmMempoolReads(t, db, head, kv.AccountsDomain, config, 200_000, input)
+	require.Contains(t, read, string(signer[:]), "the stateful precompile step must run and read the signer")
 }
 
 func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
