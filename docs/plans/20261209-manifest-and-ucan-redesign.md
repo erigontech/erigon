@@ -27,8 +27,8 @@ against the model's requirements; section 7 lists what is still open.
 
 | document | carries | cadence | capability |
 | --- | --- | --- | --- |
-| **catalogue** `chain.v2.<enr-fp>.<genID>.toml` | belief: (name, root) this issuer attests is canonical, plus the chain metadata, forks, anchors and DA parameters it already carries | per generation | `snapshot.vote:<chain>` |
-| **residency** `residency.<enr-fp>.<seq>.toml` | what this issuer holds and will serve: per (name, root), which pieces, data and parity | fast, re-issued on change or lease renewal | `snapshot.serve:<chain>` |
+| **catalogue** `chain.v2.<enr-fp>.<genID>.toml` | belief: (name, root) this issuer attests is canonical, plus the chain metadata, forks, anchors and DA parameters it already carries | per generation | `snapshot:advertise` |
+| **residency** `residency.<enr-fp>.<seq>.toml` | what this issuer holds and will serve: per (name, root), which pieces, data and parity | fast, re-issued on change or lease renewal | `snapshot:serve` |
 
 Two documents rather than two sections of one, because the thing that differs
 is not only the content but **who may sign it and how often**. Sections would
@@ -38,30 +38,36 @@ The catalogue keeps its current name and shape, minus the implied residency.
 That matters for migration: an existing consumer reading a catalogue sees what
 it saw before, less a claim it was already unable to verify.
 
-## 3. Capabilities: vote and serve are different rights
+## 3. Capabilities: the split already exists
 
-`snapshot.publish:<chain>` splits:
+An earlier draft proposed splitting `snapshot.publish` into vote and serve
+rights. That was wrong about the starting point. `node/components/snapshotauth/capabilities.go`
+already distinguishes them, with better names:
 
-- **`snapshot.vote:<chain>`** - may issue a catalogue whose entries count
-  toward quorum. Held by authorities; this is the existing right, renamed to
-  say what it does.
-- **`snapshot.serve:<chain>`** - may issue a residency document. Should be
-  **cheap to hold and widely delegated**: a carrier contributing pieces is
-  useful without being trusted about canonical. A holder with no vote still
-  makes the archive more available, which is the property §8 exists for.
+| capability | what it authorises | axis |
+| --- | --- | --- |
+| `snapshot:advertise` | "advertise V2 manifests the verifier should treat as trusted source claims" | **belief** |
+| `snapshot:serve` | "serve snapshot file bytes to the verifier (i.e. be picked as a download source)" | **residency** |
+| `snapshot:delegate` | pass authority on; without it the audience is a leaf | neither |
 
-The separation is the point: availability wants many participants, agreement
-wants few and accountable. Fusing them means every would-be carrier needs
-authority over the canonical set, so there are no carriers.
+So the authorisation layer has been two-axis all along. **The gap is that the
+document is not.** A node holding only `snapshot:serve` has nothing it may
+publish: the sole publishable document is the manifest, which is gated by
+`snapshot:advertise` and whose entries count toward quorum. Holding serve
+without advertise therefore authorises a node to be chosen as a download
+source while giving it no way to say what it holds - which is why §8.2's
+carrier cannot speak.
 
-A node that does both holds both, and that is the ordinary publisher today.
+Nothing to add here, then. What the residency document does is give
+`snapshot:serve` something to sign, and the gate must accept that document from
+a holder of serve alone.
 
 ## 4. UCANs: one per document, plus the unchanged authority chain
 
 - **Authority UCAN** - unchanged in shape (`chain.ucan.authority.<enr-fp>.<rev>.bin`,
   content-addressed `<rev>`, long-lived, fetched by info-hash). It now
-  delegates `snapshot.vote` and/or `snapshot.serve` rather than one fused
-  `publish`. A carrier's authority UCAN carries only `serve`.
+  delegates `snapshot:advertise` and/or `snapshot:serve`, which it can already
+  express. A carrier's authority UCAN carries only `snapshot:serve`.
 - **Catalogue content UCAN** - as today: operator → self,
   `chain.v2:hash:<sha256_of_toml>`, per generation.
 - **Residency content UCAN** - new: operator → self,
@@ -204,15 +210,20 @@ trust reduces to a named derivation over agreed inputs.
 
 Only three things, none of which does any work yet:
 
-1. **An entry carries its kind.** `canonical` or `auxiliary`. Without it, a
-   consumer cannot tell a claim it should verify against quorum from one it
-   should verify against a derivation.
+1. **Auxiliary entries live in their own section**, not as a flag on an
+   existing one. `Kind` is already taken on a domain entry - it means the
+   file's type (`kv`, `history`, `idx`, `accessor`) - and more importantly a
+   consumer that ignores an unknown *field* still parses the entry and treats
+   it as canonical, where one that ignores an unknown *section* skips it
+   entirely. Safe-by-default decides this.
 2. **Provenance is an optional block.** Inputs as (name, root) references, the
    transformation's identity and version, and the deriver. Absent on canonical
    entries.
-3. **The capability namespace admits a third right.** `aux.serve:<scope>`
-   alongside `snapshot.vote` and `snapshot.serve`, so serving derived data is
-   not accidentally granted by either. Reserved now, delegated to nobody.
+3. **The capability namespace admits a third right.** `aux:serve` alongside
+   `snapshot:advertise` and `snapshot:serve`, so serving derived data is not
+   accidentally granted by either. The package rejects unrecognised
+   capabilities at parse time, so this has to be added before it can ever be
+   delegated - reserved now, delegated to nobody.
 
 Freshness fields are deliberately *not* reserved. They only mean anything once
 there is a deriver to be fresh relative to, and the CDN work above says what
