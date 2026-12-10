@@ -712,10 +712,11 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 		}
 		_, swept := s.sweptStorage[addr]
 		if swept && dropsStorageSubtrees(sd) {
-			// The head slots are already hidden; the removal deletes only the slots written since.
+			// The head slots are already hidden; the removal deletes only the slots written since that hold a value.
 			for _, loc := range s.touchedKeys[addr] {
-				locValue := loc.Value()
-				add(locValue[:])
+				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 {
+					add(k)
+				}
 			}
 		} else {
 			if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
