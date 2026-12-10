@@ -19,12 +19,11 @@
 package pq
 
 import (
+	"encoding/hex"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	leanpq "leanvm.org/go"
-
-	"github.com/erigontech/erigon/common"
 )
 
 func TestProtocolVersion(t *testing.T) {
@@ -101,7 +100,9 @@ func TestVRFVerifySpecVector(t *testing.T) {
 	for i := range proof {
 		proof[i] = byte(i/32 + 1)
 	}
-	root := common.HexToHash("0xab1d9d1d54034bb8c10e1a0700f82d85121ffc0348e85e05e779ec2eeeae1420")
+	rootBytes, err := hex.DecodeString("ab1d9d1d54034bb8c10e1a0700f82d85121ffc0348e85e05e779ec2eeeae1420")
+	require.NoError(t, err)
+	root := [32]byte(rootBytes)
 	require.NoError(t, VRFVerify(root, 0x2AAAAAAB, proof))
 	require.Error(t, VRFVerify(root, 0x2AAAAAAA, proof))
 }
