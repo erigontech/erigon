@@ -369,7 +369,7 @@ func (b *hphPrefetchBed) feedBlock(t *testing.T, cc *commitmentCalculator, doms 
 	return firstTxNum + 7
 }
 
-func (b *hphPrefetchBed) blockingCalculator(t *testing.T) (*commitmentCalculator, *blockingBranchPrefetchDB, *execctx.SharedDomains, kv.TemporalRwTx, chan commitmentResult) {
+func (b *hphPrefetchBed) blockingCalculator(t *testing.T, ctx context.Context) (*commitmentCalculator, *blockingBranchPrefetchDB, *execctx.SharedDomains, kv.TemporalRwTx, chan commitmentResult) {
 	dbg.ReadAhead, dbg.TrieBALWarmupers = true, 2
 	tx, err := b.db.BeginTemporalRw(b.ctx)
 	require.NoError(t, err)
@@ -382,14 +382,14 @@ func (b *hphPrefetchBed) blockingCalculator(t *testing.T) (*commitmentCalculator
 
 	blockingDB := newBlockingBranchPrefetchDB(b.db)
 	out := make(chan commitmentResult, 8)
-	cc, err := newCommitmentCalculator(b.ctx, b.ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
 	require.NoError(t, err)
 	return cc, blockingDB, doms, tx, out
 }
 
 func TestHPHBranchPrefetchStopCancelsBlockedReads(t *testing.T) {
 	b := newHPHPrefetchBed(t, 32)
-	cc, blockingDB, doms, tx, _ := b.blockingCalculator(t)
+	cc, blockingDB, doms, tx, _ := b.blockingCalculator(t, b.ctx)
 	var stopOnce sync.Once
 	stopCalc := func() { stopOnce.Do(cc.Stop) }
 	defer stopCalc()
@@ -405,6 +405,22 @@ func TestHPHBranchPrefetchStopCancelsBlockedReads(t *testing.T) {
 
 	blockingDB.computeWithin(t, "Stop", stopCalc)
 	require.Equal(t, int64(0), blockingDB.openTxs.Load(), "Stop cancels the pool and releases its read txs")
+}
+
+func TestHPHBranchPrefetchCancelledWorkCtxReleasesReads(t *testing.T) {
+	b := newHPHPrefetchBed(t, 32)
+	workCtx, cancel := context.WithCancel(b.ctx)
+	defer cancel()
+	cc, blockingDB, doms, tx, _ := b.blockingCalculator(t, workCtx)
+	defer cc.Stop()
+	defer blockingDB.releaseReads()
+
+	b.feedBlock(t, cc, doms, tx, 2)
+	blockingDB.waitRead(t)
+	require.Positive(t, blockingDB.openTxs.Load())
+	cancel()
+	require.Eventually(t, func() bool { return blockingDB.openTxs.Load() == 0 }, 10*time.Second, time.Millisecond,
+		"a cancelled work context ends the blocked prefetch reads and releases their read txs before Stop")
 }
 
 func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
@@ -443,7 +459,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	root3 := mismatchRoot([]common.Hash{root2, {}})
 	require.NotEqual(t, root2, root3)
 
-	cc, blockingDB, doms, tx, out := b.blockingCalculator(t)
+	cc, blockingDB, doms, tx, out := b.blockingCalculator(t, b.ctx)
 	provider, ok := tx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
 	cache := provider.BranchCache()
