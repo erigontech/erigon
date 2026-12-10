@@ -118,7 +118,7 @@ func divsteps(delta int, f, g uint64) (u, v, q, r int64, _ int) {
 	left := invBatch
 	for {
 		// While g is even, a divstep is (delta, f, g) -> (1 + delta, f, g/2).
-		zeros := bits.TrailingZeros64(g | ^uint64(0)<<left)
+		zeros := bits.TrailingZeros64(g|^uint64(0)<<(left&63)) & 63
 		g >>= zeros
 		u <<= zeros
 		v <<= zeros
@@ -128,19 +128,24 @@ func divsteps(delta int, f, g uint64) (u, v, q, r int64, _ int) {
 			return u, v, q, r, delta
 		}
 		// For odd g: swap (delta, f, g) -> (-delta, g, -f) if delta > 0, then eliminate.
+		// The swap is branch-free: its condition is close to random.
+		swap := int64(-delta) >> 63
+		delta = int((int64(delta) ^ swap) - swap)
 		negG := -g
-		if delta > 0 {
-			delta = -delta
-			negG = f
-			f = g
-			g = -negG
-			u, q = q, -u
-			v, r = r, -v
-		}
+		t := (f ^ negG) & uint64(swap)
+		negG ^= t
+		f ^= (f ^ g) & uint64(swap)
+		g = -negG
+		tu := (u ^ q) & swap
+		u, q = u^tu, q^tu
+		q = (q ^ swap) - swap
+		tv := (v ^ r) & swap
+		v, r = v^tv, r^tv
+		r = (r ^ swap) - swap
 		// The next min(1-delta, left) divsteps are eliminations. The first k <= 5 of them add
 		// m*f to g for m = -g*f^-1 mod 2^k, and f^-1 = (3f) xor 2 mod 2^5 for odd f.
 		k := min(1-delta, left, 5)
-		m := negG * ((3 * f) ^ 2) & (1<<k - 1)
+		m := negG * ((3 * f) ^ 2) & (1<<(k&63) - 1)
 		g += m * f
 		q += int64(m) * u
 		r += int64(m) * v
