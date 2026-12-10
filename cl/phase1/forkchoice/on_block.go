@@ -333,6 +333,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 			if block.Version() >= clparams.DenebVersion {
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block, versionedHashes); err != nil {
+					unlocked = true
+					f.mu.Unlock()
+					payload := block.Block.Body.ExecutionPayload
+					requestsHash := cltypes.ComputeExecutionRequestHash(executionRequestsList)
+					if _, hashErr := payload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil); hashErr == nil {
+						execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, payload)
+					}
 					return invalidKzgCommitmentsError(err)
 				}
 			}

@@ -60,6 +60,7 @@ func TestScheduledBadBlockPurgesWaitForInsertion(t *testing.T) {
 		synctest.Wait()
 		require.Zero(t, time.Since(start), "scheduling must not wait for execution")
 		require.Len(t, e.badBlockPurges.pending, 2)
+		require.Equal(t, 1, e.badBlockPurges.pool.WaitingQueueSize(), "only the second block should be waiting")
 
 		// An insertion can hold the semaphore before its block is visible to readers.
 		time.Sleep(time.Minute)
