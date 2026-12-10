@@ -199,8 +199,9 @@ func Drift(recorded, current []Claim) (findings, advisory []string) {
 			continue
 		case old.Hash != c.Hash:
 			findings = append(findings, fmt.Sprintf(
-				"%s changed since the claim was recorded (%s -> %s); the %s evidence for %s no longer applies",
-				where, old.Hash, c.Hash, evidenceWord(old.Evidence), strings.Join(c.Rules, ", ")))
+				"%s changed since the claim was recorded (%s -> %s); the %s evidence for %s no longer applies%s",
+				where, old.Hash, c.Hash, evidenceWord(old.Evidence), strings.Join(c.Rules, ", "),
+				nowReads(c.Evidence)))
 		case !sameSet(old.Rules, c.Rules):
 			findings = append(findings, fmt.Sprintf("%s now carries %s where the ledger records %s",
 				where, strings.Join(c.Rules, ", "), strings.Join(old.Rules, ", ")))
@@ -242,6 +243,15 @@ func listOrNone(in []string) string {
 		return "nothing"
 	}
 	return strings.Join(in, ", ")
+}
+
+// nowReads says what a fresh measurement found, so the reader knows whether
+// affirming the claim is all that is left or a test has to be written first.
+func nowReads(evidence string) string {
+	if evidence == EvidenceUnknown {
+		return ""
+	}
+	return ", now " + evidence
 }
 
 func evidenceWord(evidence string) string {

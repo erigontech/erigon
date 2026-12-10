@@ -127,6 +127,7 @@ func TestDriftReportsAChangedImplementation(t *testing.T) {
 	require.Len(t, findings, 1)
 	require.Contains(t, findings[0], "old -> new")
 	require.Contains(t, findings[0], "exercised evidence")
+	require.Contains(t, findings[0], "now exercised")
 }
 
 // Untested is the finding the hash exists to make reachable: once the code has
