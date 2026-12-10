@@ -566,12 +566,16 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 		parentRoot = nil
 	}
 
+	txRoot, err := types.BinaryTransactions(b.Transactions.UnderlyngReference()).TrieRoot(nil, b.version >= clparams.HezeVersion)
+	if err != nil {
+		return nil, err
+	}
 	header := &types.Header{
 		ParentHash:            b.ParentHash,
 		UncleHash:             empty.UncleHash,
 		Coinbase:              b.FeeRecipient,
 		Root:                  b.StateRoot,
-		TxHash:                types.DeriveSha(types.BinaryTransactions(b.Transactions.UnderlyngReference())),
+		TxHash:                txRoot,
 		ReceiptHash:           b.ReceiptsRoot,
 		Bloom:                 b.LogsBloom,
 		Difficulty:            *merge.ProofOfStakeDifficulty,

@@ -283,7 +283,6 @@ func TestProofContextInstructions(t *testing.T) {
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code.Bytes(), tracing.CodeChangeUnspecified))
 				claim := types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}, Message: common.Hash{2}}
 				tx.Frames = []types.Frame{claim.ProofFrame(nil, 10_000)}
-				tx.Frames[0].Target = nil // An omitted verifier resolves to the sender.
 				evm.FrameContext = ibs.NewFrameContext(tx, uint256.Int{})
 				_, _, err := evm.ExecuteTransactionFrame()
 				if group.allowed {

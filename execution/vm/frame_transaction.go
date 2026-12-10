@@ -161,10 +161,10 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		if len(frame.Data) < types.FrameProofHeaderSize {
+		if frame.Target == nil || len(frame.Data) < types.FrameProofHeaderSize {
 			return nil, 0, ErrFrameParameter
 		}
-		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
+		claim := frame.Claim(ctx.SigningHash())
 		// AsMessage has already checked native proofs. Contract proofs need the current code.
 		if !evm.IsProtocolVerifier(target) {
 			code, gas, err := evm.prepareContractProof(target, frame.Limits)

@@ -1440,11 +1440,20 @@ func rlpFromBinaryTxn(binaryTxn []byte) []byte {
 	return wrapped
 }
 
-// BinaryFromStoredTxn is the inverse of rlpFromBinaryTxn: it returns the binary (canonical
-// EIP-2718) encoding of a stored transaction, a subslice of stored, without decoding its fields.
-// Only the framing is checked, never a field's content, so this is weaker than DecodeTransaction:
-// a record with the right envelope and field count but a non-canonical field is returned as it is.
+// BinaryFromStoredTxn returns the canonical bytes of one stored transaction after
+// checking its envelope. Frame transactions also require canonical SSZ offsets.
 func BinaryFromStoredTxn(stored []byte) ([]byte, error) {
+	binary, err := unwrapStoredTxn(stored)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTxnShape(binary); err != nil {
+		return nil, err
+	}
+	return binary, nil
+}
+
+func unwrapStoredTxn(stored []byte) ([]byte, error) {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
 		content, rest, err := rlp.SplitString(stored)
@@ -1459,27 +1468,20 @@ func BinaryFromStoredTxn(stored []byte) ([]byte, error) {
 		}
 		binary = content
 	}
-	if err := checkTxnShape(binary); err != nil {
-		return nil, err
-	}
 	return binary, nil
 }
 
-// txnFieldCount is how many RLP fields each transaction type carries. An unknown type is not
-// listed, so checkTxnShape decodes it in full rather than guessing.
+// txnFieldCount lists the types whose RLP framing can be checked without decoding.
 var txnFieldCount = map[byte]int{
 	LegacyTxType:     9,
 	AccessListTxType: 11,
 	DynamicFeeTxType: 12,
 	BlobTxType:       14,
 	SetCodeTxType:    13,
-	FrameTxType:      FrameTxPayloadFields,
 }
 
-// checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the
-// right number of well-formed RLP fields, and nothing after them. The fields are not read, so their
-// contents are not checked. A type it does not know is decoded instead, so a new transaction type is
-// served only once it is understood.
+// checkTxnShape checks the envelope and field count of RLP transactions. Other
+// encodings use their own decoder to check the shape.
 func checkTxnShape(binary []byte) error {
 	if len(binary) == 0 {
 		return errors.New("stored txn: empty")

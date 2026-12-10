@@ -1241,40 +1241,8 @@ func hasBlobTxn(payload []byte) bool {
 	return false
 }
 
-// isBlobEnvelope reports whether a typed transaction envelope carries blobs:
-// any type-3 transaction, or a frame transaction that is either wrapped (its
-// first list element is the inner body, as in ParseTransaction's frame wrapper
-// check) or bare with a nonempty BlobVersionedHashes, its last body field.
 func isBlobEnvelope(txBytes []byte) bool {
-	switch txBytes[0] {
-	case BlobTxnType:
-		return true
-	case FrameTxnType:
-		bodyPos, bodyLen, err := rlp.ParseList(txBytes, 1)
-		if err != nil || bodyLen == 0 {
-			return false
-		}
-		if txBytes[bodyPos] >= 0xc0 {
-			return true
-		}
-		var lastLen int
-		var lastIsList bool
-		fields := 0
-		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
-			// Leave oversized lists to the regular parser.
-			if fields == types.FrameTxPayloadFields {
-				return false
-			}
-			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
-			if err != nil {
-				return false
-			}
-			lastLen, lastIsList = dataLen, isList
-			pos = dataPos + dataLen
-		}
-		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
-	}
-	return false
+	return txBytes[0] == BlobTxnType || txBytes[0] == FrameTxnType && types.FramePayloadHasBlobs(txBytes[1:])
 }
 
 func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {

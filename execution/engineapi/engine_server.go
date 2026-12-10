@@ -545,7 +545,10 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
 		sendersRecovery = exec.StartSendersRecovery(ctx, types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
-	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
+	header.TxHash, err = types.BinaryTransactions(txs).TrieRoot(transactions, e.config.IsBogota(header.Time))
+	if err != nil {
+		return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}, nil
+	}
 
 	blockHash := req.BlockHash
 	if header.Hash() != blockHash {
