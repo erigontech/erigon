@@ -2755,6 +2755,7 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 
 // With storage removal marks, DomainDelPrefix hides the account's stored slots without deleting each one.
 func TestSharedDomain_MarkStorageRemovals(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
 	other := common.HexToAddress("0x0000000000000000000000000000000000000006")
 	slot := func(b byte) []byte { h := common.Hash{31: b}; return h[:] }
