@@ -36,11 +36,28 @@ const maxListIndexBytes = 9
 // leafHeaderMax bounds a leaf node's header: list prefix, compact key and the value's string prefix.
 const leafHeaderMax = 32
 
+// listChunk leaves are encoded and hashed in one keccak.SumMany256 call, so a four-lane
+// kernel hashes four leaves per permutation while memory stays bounded.
+const listChunk = 64
+
+type listKey struct {
+	n   int
+	hex [2*maxListIndexBytes + 1]byte
+}
+
+func (k *listKey) set(index int) {
+	var indexBuf [maxListIndexBytes]byte
+	n := rlp.EncodeU64ToBuf(uint64(index), indexBuf[:])
+	k.n = 2*n + 1
+	nibbles.Expand(indexBuf[:n], k.hex[:k.n])
+	k.hex[k.n-1] = nibbles.Terminator
+}
+
+func (k *listKey) bytes() []byte { return k.hex[:k.n] }
+
 // DeriveListRoot computes the trie root of a list keyed by RLP-encoded indices.
 // It calls encodeIndex in lexicographic key order with an empty buffer. The callback
 // writes the item's encoded bytes, which the builder stores as an RLP string in the leaf.
-// All leaf nodes are encoded first and hashed in one keccak.SumMany256 call, so a four-lane
-// kernel hashes four leaves per permutation.
 func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
 	if size <= 0 {
 		return empty.RootHash
@@ -57,74 +74,75 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		}
 		return pos
 	}
-	type listKey struct {
-		n   int
-		hex [2*maxListIndexBytes + 1]byte
-	}
-	keys := make([]listKey, size)
-	var indexBuf [maxListIndexBytes]byte
-	for pos := range keys {
-		n := rlp.EncodeU64ToBuf(uint64(index(pos)), indexBuf[:])
-		k := &keys[pos]
-		k.n = 2*n + 1
-		nibbles.Expand(indexBuf[:n], k.hex[:k.n])
-		k.hex[k.n-1] = nibbles.Terminator
-	}
-	// depths[pos] is where leaves pos-1 and pos branch. A missing neighbor has depth -1.
-	// Keys with no shared prefix branch at depth 0.
-	depths := make([]int, size+1)
-	depths[0], depths[size] = -1, -1
-	for pos := 1; pos < size; pos++ {
-		depths[pos] = nibbles.CommonPrefixLen(keys[pos-1].hex[:keys[pos-1].n], keys[pos].hex[:keys[pos].n])
-	}
 
-	// Each value is encoded behind a gap that its node header is then copied into, so the
-	// node is contiguous without copying the value.
+	// keys[i] and depths[i] belong to leaf first+i. depths[i] is where leaves i-1 and i
+	// branch; a missing neighbor has depth -1, keys with no shared prefix branch at depth 0.
+	var keys [listChunk + 1]listKey
+	var depths [listChunk + 1]int
+	var spans [listChunk][2]int
+	var msgs [listChunk][]byte
+	var hashes [listChunk][32]byte
 	var buf, header bytes.Buffer
 	var gap [leafHeaderMax]byte
 	var compactBuf [maxListIndexBytes + 2]byte
 	var prefix [9]byte
-	spans := make([][2]int, size)
-	for pos := range size {
-		buf.Write(gap[:])
-		valueStart := buf.Len()
-		encodeIndex(index(pos), &buf)
-		value := buf.Bytes()[valueStart:]
-		k := &keys[pos]
-		compact := nibbles.HexToCompactInto(compactBuf[:0], k.hex[max(depths[pos], depths[pos+1])+1:k.n])
-		valueLen := rlp.StringLen(value)
-		header.Reset()
-		_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+valueLen, &header, prefix[:])
-		_ = rlp.EncodeString(compact, &header, prefix[:])
-		if valueLen > len(value) { // a single byte below 0x80 is its own encoding
-			_ = rlp.EncodeStringPrefix(len(value), &header, prefix[:])
-		}
-		start := valueStart - header.Len()
-		copy(buf.Bytes()[start:], header.Bytes())
-		spans[pos] = [2]int{start, buf.Len()}
-	}
-
-	all := buf.Bytes()
-	msgs := make([][]byte, 0, size)
-	for _, sp := range spans {
-		if sp[1]-sp[0] >= length.Hash {
-			msgs = append(msgs, all[sp[0]:sp[1]])
-		}
-	}
-	hashes := make([][32]byte, len(msgs))
-	keccak.SumMany256(msgs, hashes)
-
 	var h listHasher
-	for pos, sp := range spans {
-		var ref trieRef
-		if node := all[sp[0]:sp[1]]; len(node) >= length.Hash {
-			ref[0] = rlp.EmptyStringCode + length.Hash
-			copy(ref[1:], hashes[0][:])
-			hashes = hashes[1:]
-		} else {
-			copy(ref[:], node)
+	keys[0].set(index(0))
+	depths[0] = -1
+	for first := 0; first < size; first += listChunk {
+		n := min(listChunk, size-first)
+		for i := 1; i <= n; i++ {
+			depths[i] = -1
+			if first+i < size {
+				keys[i].set(index(first + i))
+				depths[i] = nibbles.CommonPrefixLen(keys[i-1].bytes(), keys[i].bytes())
+			}
 		}
-		h.addLeaf(ref, keys[pos].hex[:keys[pos].n], depths[pos], depths[pos+1])
+
+		// Each value is encoded behind a gap that its node header is then copied into, so the
+		// node is contiguous without copying the value.
+		buf.Reset()
+		for i := range n {
+			buf.Write(gap[:])
+			valueStart := buf.Len()
+			encodeIndex(index(first+i), &buf)
+			value := buf.Bytes()[valueStart:]
+			compact := nibbles.HexToCompactInto(compactBuf[:0], keys[i].hex[max(depths[i], depths[i+1])+1:keys[i].n])
+			valueLen := rlp.StringLen(value)
+			header.Reset()
+			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+valueLen, &header, prefix[:])
+			_ = rlp.EncodeString(compact, &header, prefix[:])
+			if valueLen > len(value) { // a single byte below 0x80 is its own encoding
+				_ = rlp.EncodeStringPrefix(len(value), &header, prefix[:])
+			}
+			start := valueStart - header.Len()
+			copy(buf.Bytes()[start:], header.Bytes())
+			spans[i] = [2]int{start, buf.Len()}
+		}
+
+		all := buf.Bytes()
+		hashed := 0
+		for _, sp := range spans[:n] {
+			if sp[1]-sp[0] >= length.Hash {
+				msgs[hashed] = all[sp[0]:sp[1]]
+				hashed++
+			}
+		}
+		keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+
+		hashed = 0
+		for i, sp := range spans[:n] {
+			var ref trieRef
+			if node := all[sp[0]:sp[1]]; len(node) >= length.Hash {
+				ref[0] = rlp.EmptyStringCode + length.Hash
+				copy(ref[1:], hashes[hashed][:])
+				hashed++
+			} else {
+				copy(ref[:], node)
+			}
+			h.addLeaf(ref, keys[i].bytes(), depths[i], depths[i+1])
+		}
+		keys[0], depths[0] = keys[n], depths[n]
 	}
 	return h.stack[0].hash()
 }
