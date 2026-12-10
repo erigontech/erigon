@@ -11,6 +11,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -369,34 +371,46 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}}
 	results := map[bool]map[string]SimulationResult{}
 	for _, v3 := range []bool{false, true} {
-		restore := statecfg.SetCommitmentV3(v3)
-		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
-		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 		results[v3] = map[string]SimulationResult{}
-		for _, sc := range scenarios {
-			for _, base := range simulateBases {
-				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
-				require.NoError(t, err, "%s/%s v3=%v", sc.name, base.name)
-				results[v3][sc.name+"/"+base.name] = result
+		for _, history := range []bool{false, true} {
+			restore := statecfg.SetCommitmentV3(v3)
+			schema := statecfg.Schema
+			if history {
+				statecfg.EnableHistoricalCommitment()
 			}
+			m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			for _, sc := range scenarios {
+				for _, base := range simulateBases {
+					name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
+					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+					require.NoError(t, err, "%s v3=%v", name, v3)
+					results[v3][name] = result
+				}
+			}
+			statecfg.Schema = schema
+			restore()
 		}
-		restore()
 	}
 	for _, sc := range scenarios {
 		for _, base := range simulateBases {
-			t.Run(sc.name+"/"+base.name, func(t *testing.T) {
-				legacy, v3 := results[false][sc.name+"/"+base.name], results[true][sc.name+"/"+base.name]
-				require.Len(t, v3, len(sc.blocks))
-				for i := range legacy {
-					require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
-					require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
-					for j, c := range v3[i].Calls {
-						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
-						require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
+			for _, history := range []bool{false, true} {
+				name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
+				t.Run(name, func(t *testing.T) {
+					legacy, v3 := results[false][name], results[true][name]
+					require.Len(t, v3, len(sc.blocks))
+					for i := range legacy {
+						require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
+						require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
+						for j, c := range v3[i].Calls {
+							require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
+							require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
+						}
 					}
-				}
-				require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
-			})
+					require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
+				})
+			}
 		}
 	}
 }
