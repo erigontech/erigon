@@ -108,9 +108,10 @@ type BeaconState struct {
 	touchedLeaves []atomic.Uint32 // Maps each leaf to whether they were touched or not.
 
 	// cl version
-	version      clparams.StateVersion // State version
-	beaconConfig *clparams.BeaconChainConfig
-	events       Events
+	version        clparams.StateVersion // State version
+	targetBalances targetBalanceCache
+	beaconConfig   *clparams.BeaconChainConfig
+	events         Events
 
 	mu sync.RWMutex
 }
@@ -161,6 +162,7 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
 	validatorSet.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validatorSet
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) init() {
