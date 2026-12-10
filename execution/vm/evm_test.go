@@ -398,14 +398,8 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	authority := accounts.InternAddress(common.Address{19: 0x20})
 	wallet := accounts.InternAddress(common.Address{19: 0x21})
 	next := accounts.InternAddress(common.Address{19: 0x22})
-	oldIndicator := types.AddressToDelegation(wallet)
-	require.NoError(t, ts.SetCode(authority, oldIndicator, tracing.CodeChangeAuthorization))
-	// Return the success word and the authority's code hash as seen after the opcode.
-	code := []byte{
-		byte(PUSH1), 0x22, byte(SETSELFDELEGATE), byte(PUSH0), byte(MSTORE),
-		byte(ADDRESS), byte(EXTCODEHASH), byte(PUSH1), 32, byte(MSTORE),
-		byte(PUSH1), 64, byte(PUSH0), byte(RETURN),
-	}
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(wallet), tracing.CodeChangeAuthorization))
+	code := []byte{byte(PUSH1), 0x22, byte(SETSELFDELEGATE), byte(INVALID)}
 	require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
 	require.NoError(t, ts.SetCode(next, []byte{byte(PUSH1), 42, byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}, tracing.CodeChangeContractCreation))
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
@@ -414,10 +408,7 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 		require.NoError(t, err)
 		return output
 	}
-	output := call()
-	require.Len(t, output, 64)
-	require.Equal(t, common.Hash{31: 1}, common.BytesToHash(output[:32]))
-	require.Equal(t, crypto.Keccak256Hash(oldIndicator), common.BytesToHash(output[32:]))
+	require.Empty(t, call())
 	nextAddress := next.Value()
 	indicator := append([]byte{0xef, 0x01, 0x01}, nextAddress[:]...)
 	got, err := ts.GetCode(authority)
@@ -461,7 +452,8 @@ func TestSelfDelegationBeforeActivation(t *testing.T) {
 }
 
 func TestSetSelfDelegateRules(t *testing.T) {
-	const gas = 9503 // PUSH1 and SETSELFDELEGATE
+	const readGas = 3 + 100 // PUSH1 and SETSELFDELEGATE
+	const writeGas = readGas + 9000
 	for _, tc := range []struct {
 		name     string
 		disabled bool
@@ -471,12 +463,14 @@ func TestSetSelfDelegateRules(t *testing.T) {
 		gas      uint64
 		wantErr  error
 	}{
-		{name: "disable", target: 0x42, gas: gas},
-		{name: "rotate", disabled: true, target: 0x42, gas: gas},
-		{name: "zero target", gas: gas},
-		{name: "insufficient gas", target: 0x42, gas: gas - 1, wantErr: ErrOutOfGas},
-		{name: "regular code", regular: true, gas: gas, wantErr: ErrSelfDelegateWithoutDelegation},
-		{name: "static", static: true, gas: gas, wantErr: ErrWriteProtection},
+		{name: "disable", target: 0x42, gas: writeGas},
+		{name: "disable keeping delegate", target: 0x21, gas: writeGas},
+		{name: "rotate", disabled: true, target: 0x42, gas: writeGas},
+		{name: "keep disabled indicator", disabled: true, target: 0x21, gas: readGas},
+		{name: "insufficient write gas", target: 0x42, gas: writeGas - 1, wantErr: ErrOutOfGas},
+		{name: "insufficient read gas", disabled: true, target: 0x21, gas: readGas - 1, wantErr: ErrOutOfGas},
+		{name: "regular code", regular: true, gas: readGas, wantErr: ErrSelfDelegateWithoutDelegation},
+		{name: "static", static: true, gas: readGas, wantErr: ErrWriteProtection},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.AllProtocolChanges.Copy()
@@ -506,7 +500,7 @@ func TestSetSelfDelegateRules(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Zero(t, left)
 			want := initial
-			if tc.wantErr == nil && tc.target != 0 {
+			if tc.wantErr == nil {
 				want = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: tc.target}))
 			}
 			got, err := ts.GetCode(authority)

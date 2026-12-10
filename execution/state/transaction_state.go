@@ -1479,6 +1479,11 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 	return ts.writeCode(addr, canonical, reason)
 }
 
+// PendingDelegation returns NilAddress until the authority records a delegate in this top-level frame.
+func (ts *TransactionState) PendingDelegation(authority accounts.Address) accounts.Address {
+	return ts.journal.pendingDelegations[authority]
+}
+
 // SetPendingDelegation records the last delegate chosen by this authority.
 // The change remains invisible to account reads until the top-level frame succeeds.
 func (ts *TransactionState) SetPendingDelegation(authority, delegate accounts.Address) {
