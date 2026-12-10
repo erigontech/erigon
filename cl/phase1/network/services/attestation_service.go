@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -48,20 +49,43 @@ var (
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
 
-func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot, slotsPerEpoch uint64) (uint64, uint64) {
+// maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
+// the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
+func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallApplies bool) uint64 {
 	headEpoch := state.Epoch(headState)
 	currEpoch := headEpoch
-	if currentSlot < highestSeenSlot {
-		currentSlot = highestSeenSlot
-	}
-	if currentSlot/slotsPerEpoch > headEpoch {
+	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
+	if clockEpoch > headEpoch {
 		currEpoch = headEpoch + 1
 	}
-	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been seen.
-	if currentSlot/slotsPerEpoch > headEpoch+1 && highestSeenSlot <= headState.Slot() {
+	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
+	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
+	if clockEpoch > headEpoch+1 && (stallApplies || highestSeenSlot <= headState.Slot()) {
 		currEpoch = headEpoch + 2
+		if stallApplies {
+			currEpoch = forkchoice.StallHorizonEpoch(headEpoch)
+		}
 	}
-	return state.PreviousEpoch(headState), currEpoch
+	return currEpoch
+}
+
+func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
+	selectedRoot, _, ok := syncedData.SelectedHead()
+	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
+	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
+}
+
+// inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
+// share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. eth_clock.AttestationGossipWindowEnded decides the
+// end, which the aggregation pool also uses to prune.
+func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig, clock eth_clock.EthereumClock, slot uint64) bool {
+	now := clock.Now()
+	disparity := time.Duration(netCfg.MaximumGossipClockDisparity)
+	// The slot must start by now + disparity.
+	if now.Add(disparity).Before(clock.GetSlotTime(0)) || slot > clock.GetSlotByTime(now.Add(disparity)) {
+		return false
+	}
+	return !eth_clock.AttestationGossipWindowEnded(beaconCfg, netCfg, clock, now, slot)
 }
 
 func beaconCommittee(
@@ -196,6 +220,9 @@ type AttestationForGossip struct {
 	// ImmediateProcess indicates whether the attestation should be processed immediately or able to be scheduled for later processing.
 	ImmediateProcess bool
 	TopicForkDigest  *common.Bytes4
+	// SubnetID is the publication subnet the validation derived, so a locally submitted attestation can be
+	// published to the subnet its own validation used.
+	SubnetID uint64
 }
 
 func (a *AttestationForGossip) SetTopicForkDigest(digest common.Bytes4) {
@@ -294,6 +321,12 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		targetEpoch = att.SingleAttestation.Data.Target.Epoch
 		signature = att.SingleAttestation.Signature
 		data = att.SingleAttestation.Data
+		// [IGNORE] There has been no other valid attestation seen on an attestation subnet that has an identical
+		// attestation.data.target.epoch and participating validator index.
+		// Since Electra the attester index is in the message, and the spec runs this check before the REJECT checks.
+		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -307,10 +340,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
-	// [IGNORE] attestation.data.slot is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance) --
-	// i.e. attestation.data.slot + ATTESTATION_PROPAGATION_SLOT_RANGE >= current_slot >= attestation.data.slot (a client MAY queue future attestations for processing at the appropriate slot).
-	currentSlot := s.ethClock.GetCurrentSlot()
-	if currentSlot < slot || currentSlot > slot+s.netCfg.AttestationPropagationSlotRange {
+	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
@@ -318,13 +348,13 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return errors.New("epoch mismatch")
 	}
 
-	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, s.beaconCfg.SlotsPerEpoch)
-		if attEpoch < prevEpoch || attEpoch > currEpoch {
-			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
-				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)
+		currentSlot := s.ethClock.GetCurrentSlot()
+		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
+			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
+				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
 		return nil
 	}); err != nil {
@@ -350,7 +380,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if !ok {
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
-				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
 				}
 			})
@@ -402,7 +432,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 	// [REJECT] The attestation is for the correct subnet -- i.e. compute_subnet_for_attestation(committees_per_slot, attestation.data.slot, index) == subnet_id
 	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
-	if subnet == nil || subnetID != *subnet {
+	switch {
+	case subnet == nil && att.ImmediateProcess:
+		att.SubnetID = subnetID
+	case subnet == nil || subnetID != *subnet:
 		return errors.New("wrong subnet")
 	}
 

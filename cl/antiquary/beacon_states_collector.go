@@ -169,7 +169,7 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 	})
 	roundedSlotToDump := slot - (slot % clparams.SlotsPerDump)
 
-	if err := antiquateField(roundedSlotToDump, state.RawBalances(), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
+	if err := antiquateField(roundedSlotToDump, state.RawBalances(nil), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
 		return err
 	}
 
@@ -190,9 +190,11 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 
 	if state.Version() >= clparams.AltairVersion {
 		// dump inactivity scores
-		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(), i.buf, i.compressor); err != nil {
+		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(nil), i.buf, i.compressor); err != nil {
 			return err
 		}
+	}
+	if state.Version().HasSyncCommittee() {
 		committeeSlot := i.beaconCfg.RoundSlotToSyncCommitteePeriod(slot)
 		committee := *state.CurrentSyncCommittee()
 		if err := i.currentSyncCommitteeCollector.Collect(base_encoding.Encode64ToBytes4(committeeSlot), committee.Bytes()); err != nil {

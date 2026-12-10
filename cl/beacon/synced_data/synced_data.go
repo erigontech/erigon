@@ -64,6 +64,12 @@ type headIdentity struct {
 	slot uint64
 }
 
+// HeadStateVersion identifies a single head state publication. It can be retained
+// and compared after the state view ends.
+type HeadStateVersion struct {
+	identity *headIdentity
+}
+
 func NewSyncedDataManager(cfg *clparams.BeaconChainConfig, enabled bool) *SyncedDataManager {
 	return &SyncedDataManager{
 		enabled: enabled,
@@ -249,6 +255,14 @@ func (s *SyncedDataManager) ViewHeadStateWithIdentity(fn ViewHeadStateWithIdenti
 	})
 }
 
+// ViewHeadStateWithVersion gives read-only access to a head state and its publication
+// version under the same lock. The state has the same lifetime as in ViewHeadState.
+func (s *SyncedDataManager) ViewHeadStateWithVersion(fn func(*state.CachingBeaconState, HeadStateVersion) error) error {
+	return s.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		return fn(headState, HeadStateVersion{identity: s.stateHead.Load()})
+	})
+}
+
 // ViewPreviousHeadState gives read-only access to the previous head state. fn must
 // not keep the state, or anything that points into its storage, after it returns:
 // a later publish may overwrite it in place.
@@ -291,6 +305,21 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	}
 	return head.root, head.slot, true
 }
+
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	if !s.enabled {
+		return false
+	}
+	selected := s.selectedHead.Load()
+	if testHookAfterSelectedHeadLoad != nil {
+		testHookAfterSelectedHeadLoad()
+	}
+	published := s.stateHead.Load()
+	current := s.selectedHead.Load()
+	return selected != nil && published != nil && current != nil && selected.root == published.root && current.root == selected.root
+}
+
+var testHookAfterSelectedHeadLoad func()
 
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 	s.accessLock.RLock()

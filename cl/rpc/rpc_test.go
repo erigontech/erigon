@@ -573,7 +573,7 @@ func TestExecutionPayloadEnvelopesByRootRejectsOverLimit(t *testing.T) {
 }
 
 func TestExecutionPayloadEnvelopesByRangeAllowsSpanAboveResponseLimit(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.MaxRequestPayloads = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -620,7 +620,7 @@ func TestExecutionPayloadEnvelopesByRangeSpanStaysWithinTheLocalResponseLimit(t 
 }
 
 func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.MaxRequestPayloads = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -716,7 +716,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectPreGloasResponseVersion(t *testin
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectConfiguredRequestLimit(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -746,7 +746,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectConfiguredRequestLimit(t *testing
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -780,7 +780,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 }
 
 func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -837,7 +837,7 @@ func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
 }
 
 func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -861,7 +861,7 @@ func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -896,7 +896,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectResponseForEmptyRequest(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -958,7 +958,7 @@ func TestSendExecutionPayloadEnvelopesByRootReqReturnsValidatedPrefixOnFramingEr
 }
 
 func TestExecutionPayloadEnvelopeRequestsPreservePrefixOnPeerError(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -1001,7 +1001,7 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnFramingError(
 	request func(*BeaconRpcP2P) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error),
 ) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -1042,7 +1042,7 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnError(
 	request func(*BeaconRpcP2P) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error),
 ) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -1102,7 +1102,7 @@ func TestMaxRequestPayloadsFallback(t *testing.T) {
 }
 
 func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 
@@ -1132,6 +1132,53 @@ func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
 	require.Equal(t, []uint64{communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), 1)}, sentinel.maxResponseBytes)
 }
 
+func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
+	const count = 3
+	for _, tc := range []struct {
+		name    string
+		start   uint64
+		slots   []uint64
+		wantErr string
+	}{
+		{name: "before start", start: start, slots: []uint64{start - 1}, wantErr: "outside requested range"},
+		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}, wantErr: "outside requested range"},
+		{name: "duplicate slot", start: start, slots: []uint64{start, start + 1, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "descending slots", start: start, slots: []uint64{start, start + 2, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}},
+		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var response bytes.Buffer
+			for i, slot := range tc.slots {
+				if i > 0 {
+					require.NoError(t, response.WriteByte(0))
+				}
+				block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
+				block.Block.Slot = slot
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+			}
+			sentinel := &blockResponseSentinel{response: response.Bytes()}
+			client.sentinel = sentinel
+			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
+			require.Equal(t, "malicious-peer", peer)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Len(t, blocks, len(tc.slots))
+				require.Equal(t, []string{peer}, sentinel.rewardedPeers)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Nil(t, blocks)
+			require.Equal(t, peer, sentinel.softBannedPeer)
+			require.Empty(t, sentinel.bannedPeer)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
+	}
+}
+
 func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResult(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
@@ -1159,7 +1206,7 @@ func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResu
 }
 
 func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	fuluDigest, err := clock.ComputeForkDigest(cfg.FuluForkEpoch)
@@ -1169,6 +1216,9 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	slot := (cfg.FuluForkEpoch + 1) * cfg.SlotsPerEpoch
 	fuluBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
 	fuluBlock.Block.Slot = slot
+	var encoded bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&encoded, fuluBlock, fuluDigest[:]...))
+	fuluChunk := encoded.Bytes()
 	gloasBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
 	gloasBlock.Block.Slot = slot
 	newClient := func(response []byte) (*BeaconRpcP2P, *blockResponseSentinel) {
@@ -1177,9 +1227,7 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	}
 
 	t.Run("asks the given peer for the range", func(t *testing.T) {
-		var response bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		client, sentinel := newClient(response.Bytes())
+		client, sentinel := newClient(fuluChunk)
 
 		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot, 5)
 
@@ -1207,12 +1255,21 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 		require.Equal(t, "directed-peer", sentinel.bannedPeer)
 	})
 
+	t.Run("uses the peer-count grace for an out-of-range block", func(t *testing.T) {
+		client, sentinel := newClient(fuluChunk)
+
+		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot+1, 1)
+
+		require.ErrorIs(t, err, ErrInvalidResponse)
+		require.Nil(t, blocks)
+		require.Equal(t, "directed-peer", sentinel.softBannedPeer)
+		require.Empty(t, sentinel.bannedPeer)
+		require.Empty(t, sentinel.rewardedPeers)
+	})
+
 	t.Run("rejects more chunks than requested", func(t *testing.T) {
-		var response bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		require.NoError(t, response.WriteByte(0))
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		client, sentinel := newClient(response.Bytes())
+		twoChunks := bytes.Join([][]byte{fuluChunk, fuluChunk}, []byte{0})
+		client, sentinel := newClient(twoChunks)
 
 		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot, 1)
 
@@ -1280,7 +1337,7 @@ func TestMaxRequestPayloadsFitsABufferedResponse(t *testing.T) {
 // A peer is rewarded for a data answer only once the answer decodes to at least one item: raw bytes
 // can be junk.
 func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	fuluDigest, err := clock.ComputeForkDigest(cfg.FuluForkEpoch)
@@ -1308,6 +1365,23 @@ func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
 		_, _ = client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "peer", slot, 1)
 		require.Equal(t, tc.rewarded, sentinel.rewardedPeers, tc.name)
 	}
+
+	blockRoot, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	earlier := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+	earlier.Block.Slot = slot - 1
+	earlierRoot, err := earlier.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, valid.WriteByte(0))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&valid, earlier, fuluDigest[:]...))
+	blockSentinel := &blockResponseSentinel{response: valid.Bytes()}
+	blockClient := &BeaconRpcP2P{ctx: t.Context(), sentinel: blockSentinel, beaconConfig: &cfg, ethClock: clock}
+	blocks, blockPeer, err := blockClient.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{blockRoot, earlierRoot})
+	require.NoError(t, err)
+	require.Len(t, blocks, 2)
+	require.Equal(t, slot, blocks[0].Block.Slot)
+	require.Equal(t, earlier.Block.Slot, blocks[1].Block.Slot)
+	require.Equal(t, []string{blockPeer}, blockSentinel.rewardedPeers)
 
 	denebDigest, err := clock.ComputeForkDigest(cfg.DenebForkEpoch)
 	require.NoError(t, err)
@@ -1338,4 +1412,12 @@ func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, envelopes, 1)
 	require.Equal(t, []string{pid}, sentinel.rewardedPeers)
+}
+
+// mainnetConfigGloasBeforeHeze keeps Gloas in the far future but one epoch before Heze,
+// so ComputeForkDigest(GloasForkEpoch) returns the Gloas digest.
+func mainnetConfigGloasBeforeHeze() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch - 1
+	return cfg
 }

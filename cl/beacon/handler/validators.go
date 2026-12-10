@@ -342,7 +342,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 	if *slot < a.forkchoiceStore.LowestAvailableSlot() {
 		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			beaconhttp.WrapEndpointError(historicalValidatorsError(err)).WriteTo(w)
 			return
 		} else if validatorSet == nil {
 			beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found for slot %v", *slot)).WriteTo(w)
@@ -478,7 +478,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 	if *slot < a.forkchoiceStore.LowestAvailableSlot() {
 		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 		if err != nil {
-			return nil, err
+			return nil, historicalValidatorsError(err)
 		}
 		if validatorSet == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found"))
@@ -647,9 +647,7 @@ func copyValidatorEntries(s *state.CachingBeaconState, filterIndicies []uint64) 
 		return slices.Values(entries), nil
 	}
 	balances := solid.NewUint64ListSSZ(s.Balances().Cap())
-	if err := balances.DecodeSSZ(s.Balances().Bytes(), 0); err != nil {
-		return nil, err
-	}
+	s.Balances().CopyTo(balances)
 	validators := solid.NewValidatorSet(s.Validators().Cap())
 	s.Validators().CopyTo(validators)
 	return validatorEntries(nil, balances, validators), nil
@@ -932,7 +930,7 @@ func (a *ApiHandler) validatorIdentities(r *http.Request, ids []string) (*beacon
 			// If the slot is less than the lowest available slot, we need to read the validators from the historical state
 			validators, err = a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 			if err != nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+				return nil, historicalValidatorsError(err)
 			}
 		} else {
 			validators, err = a.forkchoiceStore.GetValidatorSet(blockRoot)
@@ -1041,4 +1039,11 @@ func (v *validatorIdentityResponse) Clone() clonable.Clonable {
 func (v *validatorIdentityResponse) HashSSZ() ([32]byte, error) {
 	// Don't care
 	return [32]byte{}, errors.New("not implemented")
+}
+
+func historicalValidatorsError(err error) error {
+	if errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, err)
+	}
+	return beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -125,12 +126,12 @@ func countPool(t *testing.T) *poolCounts {
 	t.Helper()
 	c := &poolCounts{}
 	poolOnRoTxOpen = func() { c.opens.Add(1) }
-	poolOnResult = func(r *exec.TxResult) {
+	poolOnRun = func(_, runs int) {
 		c.mu.Lock()
-		c.maxRuns = max(c.maxRuns, int(r.Incarnation)+1)
+		c.maxRuns = max(c.maxRuns, runs)
 		c.mu.Unlock()
 	}
-	t.Cleanup(func() { poolOnRoTxOpen, poolOnResult = nil, nil })
+	t.Cleanup(func() { poolOnRoTxOpen, poolOnRun = nil, nil })
 	return c
 }
 
@@ -174,15 +175,28 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 	return total
 }
 
+// The first tx runs only after the last one has started. A worker starts the last tx only after an
+// earlier one finished, so a later tx has read the counter before the first tx writes it, and must re-run.
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	var runs, reruns atomic.Int64
-	poolOnResult = func(r *exec.TxResult) {
+	lastStarted := make(chan struct{})
+	poolOnRun = func(tx, run int) {
 		runs.Add(1)
-		if r.Incarnation > 0 {
+		if run > 1 {
 			reruns.Add(1)
 		}
+		switch {
+		case tx == poolTestTxs-1 && run == 1:
+			close(lastStarted)
+		case tx == 0 && run == 1:
+			select {
+			case <-lastStarted:
+			case <-time.After(time.Minute):
+				t.Error("the last tx did not start while the first tx waited")
+			}
+		}
 	}
-	t.Cleanup(func() { poolOnResult = nil })
+	t.Cleanup(func() { poolOnRun = nil })
 	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
 	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
 
@@ -384,7 +398,7 @@ func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {
 	require.NoError(t, be.checkCommittedBALNonces(reader), "a sidecar that differs from the header cannot establish block invalidity")
 	reader.Header.BlockAccessListHash = &hash
 	reader.Config.AmsterdamTime = nil
-	require.NoError(t, be.checkCommittedBALNonces(reader), "the access list is experimental before Amsterdam")
+	require.NoError(t, be.checkCommittedBALNonces(reader), "the nonce check applies from Amsterdam onward")
 }
 
 func TestPoolIncarnationLimitIsOperational(t *testing.T) {
@@ -461,10 +475,10 @@ func TestPoolRoTxOpenFailureIsOperational(t *testing.T) {
 func TestPoolStepPanicIsOperational(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
-	pt.next = psRecheck
+	pt.next = psRun
 
-	pt.step(pe.pool, nil)
-	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1)")
+	pt.step(pe.pool, &poolWorker{tx: &accountReadsTx{}})
+	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1): self-loop: tx 1 run at incarnation 0 <= last-run 0")
 }
 
 func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
@@ -476,9 +490,10 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 	t.Setenv("EPHEMERAL_WORKERS", "4")
 	r, closeFn := setupEphemeralReplay(t, fx)
 	t.Cleanup(closeFn)
-	r.cfg.experimentalBAL = true
 	var captured types.BlockAccessList
-	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
+	r.cfg.vmConfig.Tracer = &tracing.Hooks{
+		OnBlockAccessList: func(_ uint64, bal types.BlockAccessList) { captured = bal },
+	}
 
 	derive := func(seed types.BlockAccessList) types.BlockAccessList {
 		captured = nil

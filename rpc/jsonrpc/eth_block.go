@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -208,6 +210,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 }
 
 // GetBlockByNumber implements eth_getBlockByNumber. Returns information about a block given the block's number.
+// Per the specification, the result is null for a safe or finalized tag that cannot be resolved to a block.
 func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (*ethapi.RPCBlock, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
@@ -222,7 +225,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 			return nil, err
 		}
 	} else {
-		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
+		blockNum, hash, latest, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -232,7 +235,16 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		b, err = api.readBlockByNumber(ctx, tx, blockNum, true)
+		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
+			return head, nil
+		}
+		if latest || number == rpc.LatestBlockNumber {
+			head, err := api.fillHeadBlock(ctx, tx, hash, blockNum, fullTx)
+			if head != nil || err != nil {
+				return head, err
+			}
+		}
+		b, err = api.readBlock(ctx, tx, hash, blockNum, true)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -250,8 +262,80 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	if number == rpc.PendingBlockNumber {
 		response.MarkPending()
 	}
-
 	return response, nil
+}
+
+// fillHeadBlock builds and caches the head block once for all the concurrent queries that miss it.
+// It returns nil when the block is not found or cannot be cached.
+func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
+	v, err, _ := api.headBlockFill.Do(headBlockFillKey(hash, fullTx), func() (any, error) {
+		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
+			return head, nil
+		}
+		// Callers that share the fill must not fail because the first one was cancelled.
+		ctx := context.WithoutCancel(ctx)
+		b, err := api.readBlock(ctx, tx, hash, blockNum, true)
+		if err != nil || b == nil || (fullTx && hasFrameTxn(b)) {
+			return (*ethapi.RPCBlock)(nil), err
+		}
+		response, err := api.marshalBlock(ctx, tx, b, fullTx, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := response.PreEncode(); err != nil {
+			return nil, err
+		}
+		publishHeadBlock(api.headBlockCache(fullTx), response)
+		return response, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*ethapi.RPCBlock), nil
+}
+
+func headBlockFillKey(hash common.Hash, fullTx bool) string {
+	return fmt.Sprintf("%x-%t", hash, fullTx)
+}
+
+func hasFrameTxn(b *types.Block) bool {
+	return slices.ContainsFunc(b.Transactions(), func(txn types.Transaction) bool {
+		return txn.Type() == types.FrameTxType
+	})
+}
+
+// publishHeadBlock caches head unless a newer block is already cached: a query whose transaction
+// still sees an older head must not replace it.
+func publishHeadBlock(cache *atomic.Pointer[ethapi.RPCBlock], head *ethapi.RPCBlock) {
+	for {
+		prev := cache.Load()
+		if prev != nil && prev.Number.Uint64() > head.Number.Uint64() {
+			return
+		}
+		if cache.CompareAndSwap(prev, head) {
+			return
+		}
+	}
+}
+
+// headBlockCache holds the head block as eth_getBlockByNumber and eth_getBlockByHash return it,
+// already encoded: clients polling the head repeat the same query until the next block. It is
+// matched by hash, as the result for a block hash never changes, and is filled only by queries by
+// number that resolve to the head, so blocks below the head do not replace it. Full blocks with
+// frame transactions are not cached: their gas prices depend on whether the block is canonical and
+// executed.
+func (api *APIImpl) headBlockCache(fullTx bool) *atomic.Pointer[ethapi.RPCBlock] {
+	if fullTx {
+		return &api.headBlockFull
+	}
+	return &api.headBlockHashes
+}
+
+func (api *APIImpl) cachedHeadBlock(fullTx bool, hash common.Hash) *ethapi.RPCBlock {
+	if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+		return head
+	}
+	return nil
 }
 
 func (api *BaseAPI) marshalBlock(ctx context.Context, tx kv.TemporalTx, block *types.Block, fullTx, useReceipts bool) (*ethapi.RPCBlock, error) {
@@ -289,9 +373,7 @@ func (api *APIImpl) GetHeaderByNumber(ctx context.Context, blockNumber rpc.Block
 
 	header, err := api.headerByNumber(ctx, blockNumber, tx)
 	if err != nil {
-		var unresolvedTag *rpc.CustomError
-		if errors.As(err, &rpc.BlockNotFoundErr{}) ||
-			(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil
 		}
 		return nil, err
@@ -348,6 +430,9 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNumber)
 	if err != nil {
 		return nil, err
+	}
+	if head := api.cachedHeadBlock(fullTx, hash); head != nil {
+		return head, nil
 	}
 
 	block, err := api.readBlockByHash(ctx, tx, hash, true)

@@ -87,6 +87,7 @@ type taskPool struct {
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
+	poolOnRun      func(txIndex, runs int)
 	poolOnResult   func(*exec.TxResult)
 )
 
@@ -278,6 +279,9 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		if be.runInc[tv.Index].CompareAndSwap(last, int64(tv.Incarnation)) {
 			break
 		}
+	}
+	if poolOnRun != nil {
+		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
 	result := wk.w.RunTxTask(pt.tv)
 	if poolOnResult != nil {

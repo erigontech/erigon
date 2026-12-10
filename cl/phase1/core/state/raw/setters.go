@@ -42,6 +42,7 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		)
 	}
 	b.version = version
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetSlot(slot uint64) error {
@@ -114,7 +115,7 @@ func (b *BeaconState) SetExitEpochForValidatorAtIndex(index int, epoch uint64) e
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetExitEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetExitEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
@@ -143,7 +144,7 @@ func (b *BeaconState) SetEffectiveBalanceForValidatorAtIndex(index int, balance 
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance)
+	b.updateTargetBalances(index, func() { b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance) })
 	return nil
 }
 
@@ -157,7 +158,7 @@ func (b *BeaconState) SetActivationEpochForValidatorAtIndex(index int, epoch uin
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetActivationEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetActivationEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
@@ -210,6 +211,7 @@ func (b *BeaconState) SetValidators(validators *solid.ValidatorSet) {
 	b.markLeaf(ValidatorsLeafIndex)
 	validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validators
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetRandaoMixes(mixes solid.HashVectorSSZ) {
@@ -232,7 +234,7 @@ func (b *BeaconState) SetValidatorSlashed(index int, slashed bool) error {
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetValidatorSlashed(index, slashed)
+	b.updateTargetBalances(index, func() { b.validators.SetValidatorSlashed(index, slashed) })
 	return nil
 }
 
@@ -354,17 +356,23 @@ func (b *BeaconState) SetSlashingSegmentAt(index int, segment uint64) error {
 }
 
 func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
+	list, leaf := b.previousEpochParticipation, PreviousEpochParticipationLeafIndex
 	if isCurrentEpoch {
-		b.markLeaf(CurrentEpochParticipationLeafIndex)
-		b.currentEpochParticipation.Set(index, byte(flags))
-		return
+		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
 	}
-	b.markLeaf(PreviousEpochParticipationLeafIndex)
-	b.previousEpochParticipation.Set(index, byte(flags))
+	b.markLeaf(leaf)
+	if b.targetBalances.valid {
+		flag := int(b.beaconConfig.TimelyTargetFlagIndex)
+		hasTarget := flags.HasFlag(flag)
+		if cltypes.ParticipationFlags(list.Get(index)).HasFlag(flag) != hasTarget && b.targetCacheLive() {
+			b.adjustTargetBalancesForParticipation(isCurrentEpoch, index, hasTarget)
+		}
+	}
+	list.Set(index, byte(flags))
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {
-	b.validators.Set(index, validator)
+	b.updateTargetBalances(index, func() { b.validators.Set(index, validator) })
 	b.markLeaf(ValidatorsLeafIndex)
 }
 
@@ -374,6 +382,7 @@ func (b *BeaconState) ResetEpochParticipation() error {
 			return err
 		}
 	}
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = b.currentEpochParticipation
 	b.currentEpochParticipation = solid.NewParticipationBitList(b.validators.Length(), int(b.beaconConfig.ValidatorRegistryLimit))
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
@@ -475,6 +484,7 @@ func (b *BeaconState) SetInactivityScores(scores []uint64) {
 }
 
 func (b *BeaconState) SetInactivityScoresRaw(scores solid.Uint64VectorSSZ) {
+	setUint64ListProgressiveHashing(scores, b.version >= clparams.GloasVersion)
 	b.inactivityScores = scores
 	b.markLeaf(InactivityScoresLeafIndex)
 }
@@ -496,6 +506,7 @@ func (b *BeaconState) SetValidatorInactivityScore(index int, score uint64) error
 }
 
 func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Clear()
 	for _, v := range flags {
@@ -504,6 +515,7 @@ func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.Particip
 }
 
 func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Clear()
 	for _, v := range flags {
@@ -512,16 +524,23 @@ func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.Partici
 }
 
 func (b *BeaconState) AddCurrentEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationAt(index int, delta byte) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	tmp := cltypes.ParticipationFlags(b.previousEpochParticipation.Get(index)).Add(int(delta))
 	b.previousEpochParticipation.Set(index, byte(tmp))
@@ -555,11 +574,13 @@ func (b *BeaconState) SetPreviousEpochAttestations(attestations *solid.ListSSZ[*
 
 func (b *BeaconState) SetCurrentEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.currentEpochParticipation = participation
 }
 
 func (b *BeaconState) SetPreviousEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = participation
 }
 
@@ -595,6 +616,7 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 // SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
+	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
 	b.balances = balances
 }
 
