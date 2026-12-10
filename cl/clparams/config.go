@@ -994,7 +994,7 @@ func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():
 		return HezeVersion
-	case v >= GloasVersion && v < EIP8483Version:
+	case v == GloasVersion:
 		return GloasVersion
 	case v < GloasVersion:
 		return Phase0Version
