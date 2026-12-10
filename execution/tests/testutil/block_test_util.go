@@ -55,6 +55,7 @@ import (
 	"github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/rulesconfig"
+	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
@@ -64,9 +65,10 @@ type BlockTest struct {
 	br          dbservices.FullBlockReader
 	ExecWorkers int
 	// NodeDefaults makes RunCLI and RunCLIWith use the node's batch size, prune mode and state-cache budget.
-	NodeDefaults          bool
-	ExecutionPathReporter func(ethconfig.BlockExecutionPath)
-	wrapBlockReader       func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	NodeDefaults            bool
+	ExecutionPathReporter   func(ethconfig.BlockExecutionPath)
+	wrapBlockReader         func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapStateChangeConsumer func(shards.StateChangeConsumer) shards.StateChangeConsumer
 	// Rejections lists the blocks the last run rejected, in fixture order.
 	Rejections []Rejection
 	// deliveredAccessLists maps each block delivered with a list to whether
@@ -325,6 +327,9 @@ func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletes
 	}
 	if bt.wrapBlockReader != nil {
 		mOpts = append(mOpts, execmoduletester.WithBlockReaderWrap(bt.wrapBlockReader))
+	}
+	if bt.wrapStateChangeConsumer != nil {
+		mOpts = append(mOpts, execmoduletester.WithStateChangeConsumerWrap(bt.wrapStateChangeConsumer))
 	}
 	if report := bt.ExecutionPathReporter; report != nil {
 		mOpts = append(mOpts, execmoduletester.WithExecutionPathReporter(func(p ethconfig.BlockExecutionPath) {
@@ -655,9 +660,9 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		return nil
 	}
 	for bi, b := range blocks {
-		// An expected-invalid block goes in alone, after the pending blocks: its rejection is its own, and its
-		// access list, which may differ for the same block hash, does not replace theirs.
-		if b.BlockHeader == nil {
+		// The pending blocks go in before a block that does not extend them is prepared: an expected-invalid
+		// block's rejection is its own, and a repeated block's access list does not replace theirs.
+		if len(run) > 0 && (b.BlockHeader == nil || b.BlockHeader.ParentHash != run[len(run)-1].Hash()) {
 			if err := insertRun(); err != nil {
 				return nil, err
 			}
@@ -680,11 +685,6 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 			// validate RLP decoding by checking all values against test file JSON
 			if err = validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
 				return nil, errors.Join(insertRun(), fmt.Errorf("deserialised block header validation failed: %w", err))
-			}
-			if len(run) > 0 && cb.ParentHash() != run[len(run)-1].Hash() {
-				if err := insertRun(); err != nil {
-					return nil, err
-				}
 			}
 			run, runHeaders, runIndexes = append(run, cb), append(runHeaders, cb.Header()), append(runIndexes, bi)
 			validBlocks = append(validBlocks, b)

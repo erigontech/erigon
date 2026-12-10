@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/shards"
 )
 
 // runEditedBlockTest runs the single-block Osaka fixture through RunCLI after
@@ -191,17 +195,57 @@ func TestBlockTestKeepsRejectionsInFixtureOrderAcrossAnUndecodableBlock(t *testi
 	require.Equal(t, 1, bt.Rejections[0].Index)
 }
 
-func TestBlockTestKeepsTheAccessListOfAPendingBlockThatAnInvalidCopyRepeats(t *testing.T) {
-	bt := loadEditedFixture(t, "../testdata/delivered_access_list/valid.json", func(fixture map[string]any, blocks []any) {
-		valid := blocks[0].(map[string]any)
-		blocks = append(blocks, map[string]any{"rlp": valid["rlp"], "blockAccessList": 1, "expectException": "BlockException.INVALID_BLOCK_ACCESS_LIST"})
-		fixture["blocks"] = blocks
+func TestBlockTestKeepsTheAccessListOfAPendingBlockThatACopyRepeats(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		copy func(valid map[string]any) map[string]any
+	}{
+		{"expected-invalid copy", func(valid map[string]any) map[string]any {
+			return map[string]any{"rlp": valid["rlp"], "blockAccessList": 1, "expectException": "BlockException.INVALID_BLOCK_ACCESS_LIST"}
+		}},
+		{"expected-valid copy", func(valid map[string]any) map[string]any {
+			repeated := maps.Clone(valid)
+			repeated["blockAccessList"] = 1
+			return repeated
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bt := loadEditedFixture(t, "../testdata/delivered_access_list/valid.json", func(fixture map[string]any, blocks []any) {
+				fixture["blocks"] = append(blocks, tc.copy(blocks[0].(map[string]any)))
+			})
+			var reasons []string
+			bt.ExecutionPathReporter = func(p ethconfig.BlockExecutionPath) { reasons = append(reasons, p.Reason) }
+			_ = bt.Run(t)
+			require.NotEmpty(t, reasons)
+			require.Empty(t, reasons[0], "the valid block was delivered with its own list")
+		})
+	}
+}
+
+func TestBlockTestImportsConsecutiveValidBlocksWithOneForkchoiceUpdate(t *testing.T) {
+	bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(_ map[string]any, blocks []any) {
+		require.Len(t, blocks, 5)
 	})
-	var reasons []string
-	bt.ExecutionPathReporter = func(p ethconfig.BlockExecutionPath) { reasons = append(reasons, p.Reason) }
-	_ = bt.Run(t)
-	require.NotEmpty(t, reasons)
-	require.Empty(t, reasons[0], "the valid block was delivered with its own list")
+	var commits atomic.Int32
+	bt.wrapStateChangeConsumer = func(c shards.StateChangeConsumer) shards.StateChangeConsumer {
+		return countingStateChangeConsumer{StateChangeConsumer: c, sent: &commits}
+	}
+	require.NoError(t, bt.Run(t))
+	require.Equal(t, int32(1), commits.Load())
+}
+
+// countingStateChangeConsumer counts the state change batches above genesis: one per forkchoice update that moves
+// the head.
+type countingStateChangeConsumer struct {
+	shards.StateChangeConsumer
+	sent *atomic.Int32
+}
+
+func (c countingStateChangeConsumer) SendStateChanges(ctx context.Context, sc *remoteproto.StateChangeBatch) {
+	if n := len(sc.ChangeBatch); n > 0 && sc.ChangeBatch[n-1].BlockHeight > 0 {
+		c.sent.Add(1)
+	}
+	c.StateChangeConsumer.SendStateChanges(ctx, sc)
 }
 
 type tipGasLimitReader struct {
