@@ -409,12 +409,7 @@ func poolSubmissionError(err error) *beaconhttp.EndpointError {
 
 func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r *http.Request) {
 	req := cltypes.SignedVoluntaryExit{}
-	maxBodySize, err := maxPoolJSONSize(1, voluntaryExitJSONBytes)
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	if err := readJSONBody(w, r, maxBodySize, &req); err != nil {
+	if err := readJSONBody(w, r, poolJSONOverhead+voluntaryExitJSONBytes, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -484,14 +479,10 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	body, err := io.ReadAll(limitedRequestBody(w, r, maxBodySize))
-	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
 	req := cltypes.NewAttesterSlashing(version)
 	req.Attestation_1.AttestingIndices.SetCap(int(maxIndices))
 	req.Attestation_2.AttestingIndices.SetCap(int(maxIndices))
-	if err := json.Unmarshal(body, req); err != nil {
+	if err := readJSONBody(w, r, maxBodySize, req); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	return req, nil
@@ -526,16 +517,11 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 
 func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter, r *http.Request) {
 	req := cltypes.ProposerSlashing{}
-	maxBodySize, err := maxPoolJSONSize(1, proposerSlashingJSONBytes)
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	if err := readJSONBody(w, r, maxBodySize, &req); err != nil {
+	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err = a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
+	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
 	if errors.Is(err, services.ErrIgnore) {
 		w.WriteHeader(http.StatusOK)
 		return

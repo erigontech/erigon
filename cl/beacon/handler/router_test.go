@@ -22,7 +22,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -37,10 +36,6 @@ import (
 
 func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
 	const limit = 32 << 20
-	body, err := os.CreateTemp(t.TempDir(), "body")
-	require.NoError(t, err)
-	defer body.Close()
-	require.NoError(t, body.Truncate(limit+1))
 
 	for _, tc := range []struct {
 		name     string
@@ -64,7 +59,7 @@ func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
 				}
 				n, readErr = io.Copy(io.Discard, src)
 			})
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.NewSectionReader(body, 0, limit+1))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.LimitReader(publishingPadding{}, limit+1))
 			if tc.outer > 0 {
 				req.Body = http.MaxBytesReader(nil, req.Body, tc.outer)
 			}
