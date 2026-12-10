@@ -462,10 +462,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 	status := (*Receipt)(r).statusEncoding()
-	logsLen := 0
-	for _, l := range r.Logs {
-		logsLen += l.encodingSize()
-	}
+	logsLen := r.Logs.payloadSize()
 	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
 		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
 		rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
@@ -484,13 +481,8 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
 		return err
 	}
-	if err := rlp.EncodeListPrefix(logsLen, w, b[:]); err != nil {
+	if err := r.Logs.encodeRLP(logsLen, w, b[:]); err != nil {
 		return err
-	}
-	for _, l := range r.Logs {
-		if err := l.encodeRLP(w, b[:]); err != nil {
-			return err
-		}
 	}
 	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
 		return err
@@ -547,16 +539,8 @@ func (r *FrameReceipt) gasPayloadSize() int {
 	return rlp.U64Len(r.GasUsed.Execution) + rlp.U64Len(r.GasUsed.State)
 }
 
-func (r *FrameReceipt) logsPayloadSize() int {
-	n := 0
-	for _, l := range r.Logs {
-		n += l.encodingSize()
-	}
-	return n
-}
-
 func (r *FrameReceipt) payloadSize() int {
-	return rlp.U64Len(r.Status) + rlp.ListLen(r.gasPayloadSize()) + rlp.ListLen(r.logsPayloadSize())
+	return rlp.U64Len(r.Status) + rlp.ListLen(r.gasPayloadSize()) + rlp.ListLen(r.Logs.payloadSize())
 }
 
 func (r *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
@@ -575,15 +559,7 @@ func (r *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
 	if err := rlp.EncodeU64(r.GasUsed.State, w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeListPrefix(r.logsPayloadSize(), w, b); err != nil {
-		return err
-	}
-	for _, l := range r.Logs {
-		if err := l.encodeRLP(w, b); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.Logs.encodeRLP(r.Logs.payloadSize(), w, b)
 }
 
 func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
