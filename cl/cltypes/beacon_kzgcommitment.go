@@ -22,10 +22,12 @@ import (
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
@@ -50,6 +52,17 @@ const (
 )
 
 type KZGCommitment goethkzg.KZGCommitment
+
+// VersionedHashesFromCommitments returns blob versioned hashes in commitment order.
+// An empty list produces a non-nil slice because the Engine API treats nil as missing input.
+func VersionedHashesFromCommitments(commitments *solid.ListSSZ[*KZGCommitment]) []common.Hash {
+	hashes := make([]common.Hash, commitments.Len())
+	for i := range hashes {
+		commitment := goethkzg.KZGCommitment(*commitments.Get(i))
+		hashes[i] = common.Hash(kzg.KZGToVersionedHash(commitment))
+	}
+	return hashes
+}
 
 func (b KZGCommitment) MarshalJSON() ([]byte, error) {
 	return json.Marshal(common.Bytes48(b))

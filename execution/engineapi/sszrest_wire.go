@@ -135,9 +135,10 @@ const (
 	sszMaxBytesPerExecutionRequest = 1 << 30 // MAX_BYTES_PER_EXECUTION_REQUEST
 )
 
-// ExecutionPayloadEnvelope is the request body of POST /payloads.
-// parent_beacon_block_root exists since Cancun, execution_requests since
-// Prague; expected blob versioned hashes are recomputed from the transactions.
+// newPayloadEnvelopeSchema describes the ExecutionPayloadEnvelope sent to POST /engine/v1/payloads.
+// Cancun adds parent_beacon_block_root, and Prague adds execution_requests.
+// The SSZ envelope omits the expected blob hash list. Validation reads the versioned hashes
+// carried by each transaction.
 func newPayloadEnvelopeSchema(version clparams.StateVersion, payload *engine_types.ExecutionPayload, parentRoot *common.Hash, requests *solid.TransactionsSSZ) []any {
 	switch {
 	case version < clparams.DenebVersion:
