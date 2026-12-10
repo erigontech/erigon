@@ -82,6 +82,7 @@ func (c *Composer) CrossChain(x *CrossChain) {
 		x.MaxTxs = defaultMaxTxs
 	}
 	c.x = x
+	c.hold(x.Pool)
 }
 
 // effects is a Sync block's composition: the held transactions it settles,
@@ -229,7 +230,9 @@ func full(err error) bool { return errors.Is(err, ErrFull) || errors.Is(err, err
 // from its witness, the live batch over its window, proven in time for the
 // slot; the bundle carries the posting, then the held transactions as the
 // triggers that consume its inbound entries. A failure fails the batch, so
-// recovery replaces the Sync block and requeues them.
+// recovery replaces the Sync block and requeues them. The block committed,
+// a failure the provers did not refuse is reported as theirs, charged only
+// when owed: NotPosted names a block never committed.
 func (c *Composer) postEffects(ctx context.Context, e emission, sync *types.Header) {
 	err := c.settleEffects(ctx, e, sync)
 	if err == nil {
@@ -237,12 +240,18 @@ func (c *Composer) postEffects(ctx context.Context, e emission, sync *types.Head
 	}
 	c.logger.Warn("[eez] composed Sync block not posted, it will be replaced", "event", "eez.composer.effects.failed",
 		"sync", e.sync, "err", err)
+	charged := owed(err)
+	o := &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &charged}}}
 	var culprit *Held
 	if r, ok := errors.AsType[*refusal](err); ok {
 		culprit = r.culprit
+		o.Kind = &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: culprit.Hash[:]}}
+	} else if _, ok := prove.Refusal(err); ok && charged {
+		o.Kind = &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}
 	}
+	c.outcome(e, o)
 	watch := c.ledger.Begin(Posted[*Held]{Height: e.sync, Terminal: sync, Txs: e.fx.held, Culprit: culprit})
-	c.ledger.Report(e.sync, common.Hash{}, watch, Failed, !owed(err))
+	c.ledger.Report(e.sync, common.Hash{}, watch, Failed, !charged)
 	if unproven := (*missingWitness)(nil); errors.As(err, &unproven) {
 		// Rebuilt, the block's witness is captured again.
 		err := c.headTo(ctx, unproven.parent)
@@ -409,6 +418,8 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	if err != nil {
 		return err
 	}
+	post := tx.Hash()
+	c.outcome(e, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
 	bundle := append([]types.Transaction{tx}, re.triggers...)
 	c.send(emitEffects, e.cursor, sync, batch, bundle, e.target, e.fx.held)
 	return nil

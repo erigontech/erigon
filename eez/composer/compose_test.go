@@ -1084,6 +1084,16 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 				want = c.want(first, second, trigger)
 			}
 			require.Equal(t, want, p.Culprit)
+			comp.local.mu.Lock()
+			a := comp.local.answered[sync.NumberU64()]
+			comp.local.mu.Unlock()
+			require.NotNil(t, a, "held until the batch's disposition")
+			if want != nil {
+				require.Equal(t, want.Hash, a.culprit)
+			} else {
+				require.Zero(t, a.culprit)
+			}
+			require.Zero(t, f.pool.Len(), "none requeued while the block stands")
 			if c.event != "" {
 				require.Regexp(t, `EROR.*event=eez.composer.prover.`+c.event, lines.String())
 			} else {
@@ -1091,6 +1101,29 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestComposedSyncBlockRefusedEvictsItsCulprit: the culprit a refusal of a
+// committed Sync block names is evicted with the rest of its nonce chain
+// once recovery replaced the block; the others requeue uncharged.
+func TestComposedSyncBlockRefusedEvictsItsCulprit(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+	comp, prover, _, chain := f.poster(t, nil)
+	comp.Recover(f.pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	prover.err = &prove.RefusedError{Refused: prove.Refused{Outbound: true, Index: 1, Hash: first.Hash}, Status: status.New(codes.FailedPrecondition, "effect refused")}
+	composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
+	sync := composed.Block
+	chain[sync.NumberU64()] = sync
+	comp.SyncCommitted(t.Context(), sync.Header())
+	require.Zero(t, f.pool.Len())
+	comp.RecoverFailed(t.Context())
+	f.pool.mu.Lock()
+	require.Empty(t, f.pool.inFlight)
+	f.pool.mu.Unlock()
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts+first.Attempts+second.Attempts)
 }
 
 // TestEffectsCulprit: a refused inbound entry resolves to the held

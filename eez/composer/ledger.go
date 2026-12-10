@@ -144,23 +144,22 @@ func (l *Ledger[T]) Blocking(cursor uint64) (uint64, bool) {
 // ResolveBelowCursor applies derivation's cursor, which outranks any
 // verdict: a batch at or below it is Settled when L1 settled it, else
 // SettledPartial, as the cursor confirms the height and not which
-// transactions ran. It returns the transactions of the Settled batches it
-// confirms first.
-func (l *Ledger[T]) ResolveBelowCursor(cursor uint64) []T {
+// transactions ran. It returns the Settled batches it confirms first.
+func (l *Ledger[T]) ResolveBelowCursor(cursor uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var released []T
+	var confirmed []Posted[T]
 	for _, h := range l.heights(0, cursor) {
 		e := l.entries[h]
 		if e.resolution == Pending || e.resolution == Failed {
 			e.resolution = SettledPartial
 		}
 		if e.resolution == Settled && !e.confirmed {
-			released = append(released, e.Txs...)
+			confirmed = append(confirmed, e.Posted)
 			e.confirmed = true
 		}
 	}
-	return released
+	return confirmed
 }
 
 // find returns the entry of post at height, or nil.

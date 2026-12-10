@@ -181,7 +181,7 @@ func (k *composition) add(h *Held) error {
 		k.evict(h, err)
 		return nil
 	case errors.Is(err, ErrFunding):
-		if len(c.charge(c.x.Pool, []*Held{h})) == 0 {
+		if len(charge(c.x.Pool, c.logger, []*Held{h})) == 0 {
 			k.drop(h)
 			return nil
 		}

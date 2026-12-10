@@ -430,27 +430,6 @@ func (p *HeldPool) replaced(txs []*Held) map[chainKey]uint64 {
 	return conflict
 }
 
-// Reserve takes back the reservations of txs, released when derivation
-// passed their settlement, which an L1 reorg rolled out: while its posting
-// may land again, their nonces stay theirs. A replacement queued or drained
-// since wins, as in PushFront: that one of txs and the rest of its chain
-// stay released.
-func (p *HeldPool) Reserve(txs []*Held) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	conflict := p.replaced(txs)
-	for _, tx := range txs {
-		if n, ok := conflict[tx.chainKey()]; ok && tx.Nonce >= n {
-			p.tomb(tx.Hash, tx.chainKey(), tx.Nonce, tx.sync)
-			continue
-		}
-		if p.resubmitted(tx) || p.yieldToLater(tx) {
-			continue
-		}
-		p.inFlight[tx.Hash] = reservation{tx.chainKey(), tx.Nonce, slotsOf(tx.Raw), tx.Cost, tx.sync, tx}
-	}
-}
-
 // yieldToLater reports whether a copy of tx sent again since holds its
 // hash and leaves it to that copy: tx lets go of its settled hold, and a
 // copy in flight takes the Sync block tx last composed in, which its
