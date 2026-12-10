@@ -19,16 +19,17 @@ package forkchoice
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-
-	"github.com/erigontech/erigon/cl/cltypes"
 )
 
 var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
@@ -59,110 +60,203 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 			return ErrIgnore
 		}
 	}
-	f.mu.Lock()
 	defer f.drainQueuedWork()
-	defer f.mu.Unlock()
-
-	if f.syncedDataManager.Syncing() {
-		s, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
-		if err != nil {
-			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
-		}
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test, validateKnown)
+	f.attesterSlashingMu.Lock()
+	defer f.attesterSlashingMu.Unlock()
+	inputs, done, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test, validateKnown)
+	if err != nil || done {
+		return err
 	}
-
-	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test, validateKnown)
-	})
+	if err := inputs.verify(attesterSlashing); err != nil {
+		return err
+	}
+	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs, validateKnown)
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test, validateKnown bool) error {
-	// Check if this attestation is even slashable.
-	attestation1 := attesterSlashing.Attestation_1
-	attestation2 := attesterSlashing.Attestation_2
-	intersection, err := attesterSlashingIntersection(attesterSlashing)
+// prepareAttesterSlashing either processes the slashing under the lock and returns done,
+// or returns the signing inputs to verify after the lock is released.
+func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown bool) (pending *slashingSigningInputs, done bool, err error) {
+	// Only the synced-head path that returns pending inputs may run under the read lock:
+	// it reads the seen-index set, copies keys and looks up domains. The syncing and test
+	// paths call onProcessAttesterSlashing, which writes the equivocating set, so they need
+	// the write lock.
+	if f.syncedDataManager.Syncing() || test {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.syncedDataManager.Syncing() {
+			// Verify under the lock: another justified-state lookup after unlocking could replay the state again.
+			s, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+			if err != nil {
+				log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
+			}
+			return nil, true, f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown)
+		}
+		err := f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
+			return f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown)
+		})
+		return nil, true, err
+	}
+
+	// The seen set needs the read lock. The key copy and the domain lookups only read
+	// the head state, so they run after it is released.
+	f.mu.RLock()
+	allSeen := f.allAttesterSlashingIndicesSeen(intersection)
+	f.mu.RUnlock()
+	// An API submission is validated in full even when it is known, so only the gossip
+	// paths ignore a seen slashing before the signature and slashability checks.
+	if allSeen && !validateKnown {
+		return nil, false, ErrIgnore
+	}
+	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
+		inputs, err := attesterSlashingInputs(s, slashing)
+		if err != nil {
+			return err
+		}
+		inputs.headVersion = headVersion
+		pending = inputs
+		return nil
+	})
+	return pending, false, err
+}
+
+// prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or
+// ErrIgnore if every intersection index was seen and the caller does not ask for
+// validation of a known slashing.
+func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, validateKnown bool) (*slashingSigningInputs, error) {
+	if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
+		return nil, ErrIgnore
+	}
+	return attesterSlashingInputs(s, slashing)
+}
+
+// verifyAndProcessSlashingLocked verifies under the lock, then processes. The test path
+// skips verification.
+func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown bool) error {
+	inputs, err := f.prepareSlashingInputsLocked(s, slashing, intersection, validateKnown)
 	if err != nil {
 		return err
 	}
-	seen := f.allAttesterSlashingIndicesSeen(intersection)
-	if seen && !validateKnown {
-		return ErrIgnore
+	if !test {
+		if err := inputs.verify(slashing); err != nil {
+			return err
+		}
 	}
+	return f.onProcessAttesterSlashing(s, slashing, intersection)
+}
+
+func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, verified *slashingSigningInputs, validateKnown bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
+		seen := f.allAttesterSlashingIndicesSeen(intersection)
+		if seen && !validateKnown {
+			return ErrIgnore
+		}
+		if headVersion != verified.headVersion {
+			inputs, err := attesterSlashingInputs(s, slashing)
+			if err != nil {
+				return err
+			}
+			if !inputs.equal(verified) {
+				if err := inputs.verify(slashing); err != nil {
+					return err
+				}
+			}
+		}
+		return f.onProcessAttesterSlashing(s, slashing, intersection)
+	})
+}
+
+type slashingSigningInputs struct {
+	headVersion  synced_data.HeadStateVersion
+	attestations [2]struct {
+		domain common.Hash
+		keys   []common.Bytes48
+	}
+}
+
+func (v *slashingSigningInputs) equal(other *slashingSigningInputs) bool {
+	for i, att := range v.attestations {
+		prev := &other.attestations[i]
+		if att.domain != prev.domain || !slices.Equal(att.keys, prev.keys) {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error {
+	for i, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		input := &v.attestations[i]
+		root, err := fork.ComputeSigningRoot(att.Data, input.domain[:])
+		if err != nil {
+			return fmt.Errorf("unable to get signing root: %w", err)
+		}
+		keys := make([][]byte, len(input.keys))
+		for j := range input.keys {
+			keys[j] = input.keys[j][:]
+		}
+		valid, err := bls.VerifyAggregate(att.Signature[:], root[:], keys)
+		if err != nil {
+			return fmt.Errorf("error while validating signature: %w", err)
+		}
+		if !valid {
+			return errors.New("invalid aggregate signature")
+		}
+	}
+	return nil
+}
+
+func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
+	attestation1, attestation2 := slashing.Attestation_1, slashing.Attestation_2
 	if attestation1.Data == nil || attestation2.Data == nil {
-		return errors.New("invalid attester slashing data")
+		return nil, errors.New("invalid attester slashing data")
 	}
 	if !cltypes.IsSlashableAttestationData(attestation1.Data, attestation2.Data) {
-		return errors.New("attestation data is not slashable")
+		return nil, errors.New("attestation data is not slashable")
 	}
 	if s == nil {
 		if !solid.IsUint64SortedSet(attestation1.AttestingIndices) ||
 			!solid.IsUint64SortedSet(attestation2.AttestingIndices) {
-			return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
+			return nil, errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 		}
-		return fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
+		return nil, fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
 	}
-	attestation1PublicKeys, err := getIndexedAttestationPublicKeys(s, attestation1)
-	if err != nil {
-		return err
-	}
-	attestation2PublicKeys, err := getIndexedAttestationPublicKeys(s, attestation2)
-	if err != nil {
-		return err
-	}
-	domain1, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, attestation1.Data.Target.Epoch)
-	if err != nil {
-		return fmt.Errorf("unable to get the domain: %w", err)
-	}
-	domain2, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, attestation2.Data.Target.Epoch)
-	if err != nil {
-		return fmt.Errorf("unable to get the domain: %w", err)
-	}
-
-	if !test {
-		// Verify validity of slashings (1)
-		signingRoot, err := fork.ComputeSigningRoot(attestation1.Data, domain1)
+	var inputs slashingSigningInputs
+	for i, att := range [2]*cltypes.IndexedAttestation{attestation1, attestation2} {
+		keys, err := getIndexedAttestationPublicKeys(s, att)
 		if err != nil {
-			return fmt.Errorf("unable to get signing root: %w", err)
+			return nil, err
 		}
-
-		valid, err := bls.VerifyAggregate(attestation1.Signature[:], signingRoot[:], attestation1PublicKeys)
+		domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
 		if err != nil {
-			return fmt.Errorf("error while validating signature: %w", err)
+			return nil, fmt.Errorf("unable to get the domain: %w", err)
 		}
-		if !valid {
-			return errors.New("invalid aggregate signature")
-		}
-		// Verify validity of slashings (2)
-		signingRoot, err = fork.ComputeSigningRoot(attestation2.Data, domain2)
-		if err != nil {
-			return fmt.Errorf("unable to get signing root: %w", err)
-		}
-
-		valid, err = bls.VerifyAggregate(attestation2.Signature[:], signingRoot[:], attestation2PublicKeys)
-		if err != nil {
-			return fmt.Errorf("error while validating signature: %w", err)
-		}
-		if !valid {
-			return errors.New("invalid aggregate signature")
-		}
+		inputs.attestations[i].keys = keys
+		inputs.attestations[i].domain = common.Hash(domain)
 	}
+	return &inputs, nil
+}
 
-	var anySlashable bool
+func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64) error {
+	seen := f.allAttesterSlashingIndicesSeen(intersection)
+	var anySlashed bool
 	for _, index := range intersection {
 		if !seen {
 			f.setUnequivocating(index)
 		}
-		if !anySlashable {
+		if !anySlashed {
 			v, err := s.ValidatorForValidatorIndex(int(index))
 			if err != nil {
 				return fmt.Errorf("unable to retrieve state: %w", err)
 			}
 			if v.IsSlashable(state.Epoch(s)) {
-				anySlashable = true
+				anySlashed = true
 			}
 		}
 	}
-	if !anySlashable {
+	if !anySlashed {
 		return errors.New("no slashable validators in intersection")
 	}
 	if seen {
@@ -213,19 +307,18 @@ func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool 
 	return true
 }
 
-func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation) ([][]byte, error) {
+func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation) ([]common.Bytes48, error) {
 	inds := att.AttestingIndices
 	if err := state.ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
 		return nil, err
 	}
-	pks := make([][]byte, 0, inds.Length())
-	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
+	pks := make([]common.Bytes48, inds.Length())
+	if err := solid.RangeErr[uint64](inds, func(i int, v uint64, _ int) error {
 		val, err := b.ValidatorForValidatorIndex(int(v))
 		if err != nil {
 			return err
 		}
-		pk := val.PublicKey()
-		pks = append(pks, pk[:])
+		pks[i] = val.PublicKey()
 		return nil
 	}); err != nil {
 		return nil, err

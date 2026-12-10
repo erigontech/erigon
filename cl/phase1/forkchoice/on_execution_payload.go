@@ -628,6 +628,7 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 				if _, headerErr := payload.RlpHeader(parentBlockRoot, requestsHash, nil); headerErr != nil {
 					return execution_client.PayloadStatusInvalidated, headerErr
 				}
+				execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, payload)
 			}
 			if blobErr != nil {
 				return execution_client.PayloadStatusInvalidated, blobErr
@@ -681,9 +682,13 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	var blobErr error
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
-		if blobErr != nil {
-			return cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.beaconCfg, block, signedEnvelope)
+		if blobErr == nil {
+			return nil
 		}
+		if err := cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.beaconCfg, block, signedEnvelope); err != nil {
+			return err
+		}
+		execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, envelope.Payload)
 		return nil
 	})
 	block, err = f.refreshEnvelopeBlockLocked(root)

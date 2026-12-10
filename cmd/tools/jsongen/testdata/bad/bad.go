@@ -90,3 +90,20 @@ var SliceVariable []*SliceOfValues
 
 // The generated receiver carries no type parameters.
 type GenericSlice[T any] []*SliceOfValues
+
+// encoding/json calls a string type's own marshaler, which ethjson.String would bypass.
+type StringWithMarshalJSON struct {
+	Name jsonName `json:"name" ethjson:"string"`
+}
+
+type jsonName string
+
+func (*jsonName) MarshalJSON() ([]byte, error) { return []byte(`"x"`), nil }
+
+type StringWithMarshalText struct {
+	Name textName `json:"name" ethjson:"string"`
+}
+
+type textName string
+
+func (textName) MarshalText() ([]byte, error) { return []byte("x"), nil }
