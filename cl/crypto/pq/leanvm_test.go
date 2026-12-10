@@ -25,6 +25,75 @@ import (
 	leanpq "leanvm.org/go"
 )
 
+func TestProtocolVersion(t *testing.T) {
+	require.Equal(t, uint32(1), leanpq.ProtocolVersion())
+}
+
+func signXMSS(t *testing.T, message [32]byte, leaf uint32) ([32]byte, leanpq.XmssSignature) {
+	t.Helper()
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	require.NoError(t, err)
+	defer key.Close()
+	publicKey, err := key.PublicKey()
+	require.NoError(t, err)
+	signature, err := key.Sign(message, leaf)
+	require.NoError(t, err)
+	return publicKey, signature
+}
+
+func TestXMSSVerify(t *testing.T) {
+	const leaf = 0x01020304
+	message := [32]byte{42}
+	publicKey, sig := signXMSS(t, message, leaf)
+	require.NoError(t, XMSSVerify(publicKey, leaf, message, sig[:]))
+}
+
+func TestXMSSRejects(t *testing.T) {
+	const leaf = 7
+	message := [32]byte{42}
+	publicKey, sig := signXMSS(t, message, leaf)
+	otherKey := publicKey
+	otherKey[0] ^= 1
+
+	for _, tc := range []struct {
+		name      string
+		publicKey [XMSSPublicKeySize]byte
+		leaf      uint64
+		message   [32]byte
+		signature []byte
+	}{
+		{"wrong message", publicKey, leaf, [32]byte{43}, sig[:]},
+		{"wrong public key", otherKey, leaf, message, sig[:]},
+		{"wrong leaf", publicKey, leaf + 1, message, sig[:]},
+		{"leaf exceeds uint32", publicKey, 1<<32 + leaf, message, sig[:]},
+		{"short signature", publicKey, leaf, message, sig[:len(sig)-1]},
+		{"long signature", publicKey, leaf, message, append(sig[:], 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, XMSSVerify(tc.publicKey, tc.leaf, tc.message, tc.signature))
+		})
+	}
+}
+
+func TestVRFVerify(t *testing.T) {
+	key, err := leanpq.VrfKeyFromSeed([32]byte{2}, 0, 4)
+	require.NoError(t, err)
+	defer key.Close()
+
+	root, err := key.Root()
+	require.NoError(t, err)
+	proof, err := key.Proof(2)
+	require.NoError(t, err)
+	require.NoError(t, VRFVerify(root, 2, proof[:]))
+	require.Error(t, VRFVerify(root, 3, proof[:]))
+	require.Error(t, VRFVerify(root, 2, proof[:len(proof)-1]))
+	require.Error(t, VRFVerify(root, 2, append(proof[:], 0)))
+
+	tampered := append([]byte(nil), proof[:]...)
+	tampered[len(tampered)-1] ^= 1
+	require.Error(t, VRFVerify(root, 2, tampered))
+}
+
 func TestAggregateVerify(t *testing.T) {
 	messages := [][32]byte{{1}, {2}, {3}}
 	signed := make([]leanpq.XmssSignedMessage, len(messages))

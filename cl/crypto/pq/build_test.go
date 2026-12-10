@@ -25,9 +25,6 @@ import (
 )
 
 func TestBuildConstraints(t *testing.T) {
-	native := []string{"aggregate.go", "vrf.go", "xmss.go"}
-	nativeTests := []string{"aggregate_test.go", "vrf_test.go", "xmss_test.go"}
-
 	for _, tc := range []struct {
 		goos, goarch string
 		cgo          bool
@@ -66,13 +63,9 @@ func TestBuildConstraints(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Contains(t, pkg.GoFiles, "pq.go")
-			for _, file := range native {
-				require.Equal(t, tc.leanvm, slices.Contains(pkg.GoFiles, file), file)
-			}
+			require.Equal(t, tc.leanvm, slices.Contains(pkg.GoFiles, "leanvm.go"))
 			require.Equal(t, !tc.leanvm, slices.Contains(pkg.GoFiles, "unavailable.go"))
-			for _, file := range nativeTests {
-				require.Equal(t, tc.leanvm, slices.Contains(pkg.TestGoFiles, file), file)
-			}
+			require.Equal(t, tc.leanvm, slices.Contains(pkg.TestGoFiles, "leanvm_test.go"))
 			require.Equal(t, !tc.leanvm, slices.Contains(pkg.TestGoFiles, "unavailable_test.go"))
 		})
 	}
