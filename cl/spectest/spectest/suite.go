@@ -15,13 +15,13 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" || value.ForkPhaseName == "heze" {
 			t.Skipf("skipping %s", value.ForkPhaseName)
 		}
+		if value.ForkPhaseName == "pq" {
+			// https://github.com/erigontech/erigon/issues/27191
+			t.Skip("pq handler not implemented")
+		}
 		t.Run(value.CaseName, func(t *testing.T) {
 			require.NotPanics(t, func() {
 				t.Parallel()
-				if value.ForkPhaseName == "pq" {
-					// https://github.com/erigontech/erigon/issues/27191
-					t.Skip("pq handler not implemented")
-				}
 				runner, ok := app[value.RunnerName]
 				if !ok {
 					t.Fatalf("runner not found: %s", value.RunnerName)
