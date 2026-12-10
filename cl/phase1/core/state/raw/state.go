@@ -198,8 +198,10 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 
 	if b.version >= clparams.AltairVersion {
 		obj["inactivity_scores"] = b.inactivityScores
-		obj["current_sync_committee"] = b.currentSyncCommittee
-		obj["next_sync_committee"] = b.nextSyncCommittee
+		if b.version.HasSyncCommittee() {
+			obj["current_sync_committee"] = b.currentSyncCommittee
+			obj["next_sync_committee"] = b.nextSyncCommittee
+		}
 	}
 	if b.version >= clparams.BellatrixVersion {
 		obj["latest_execution_payload_header"] = b.latestExecutionPayloadHeader
@@ -235,7 +237,7 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		obj["payload_expected_withdrawals"] = b.payloadExpectedWithdrawals
 		obj["ptc_window"] = b.ptcWindow
 	}
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {
 			delete(obj, removed)
 		}

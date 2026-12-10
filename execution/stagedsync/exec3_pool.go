@@ -47,6 +47,7 @@ type poolTask struct {
 }
 
 type poolWorker struct {
+	id int // probe
 	w  *exec.WorkerContext
 	tx kv.TemporalTx
 }
@@ -95,8 +96,8 @@ func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 		p.mu.Unlock()
 		p.cond.Broadcast()
 	})
-	for _, w := range base {
-		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w}) })
+	for i, w := range base {
+		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w, id: i}) })
 	}
 	return p
 }
@@ -105,6 +106,7 @@ func (p *taskPool) push(pt *poolTask) {
 	if p == nil {
 		return
 	}
+	cpEv('P', pt.tv.Index, 0)
 	p.mu.Lock()
 	heap.Push(&p.queue, pt)
 	p.mu.Unlock()
@@ -130,7 +132,9 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 		}
 	}()
 	for pt := p.pop(); pt != nil; pt = p.pop() {
+		cpEv('S', pt.tv.Index, wk.id)
 		pt.step(p, wk)
+		cpEv('X', pt.tv.Index, wk.id)
 		wk.w.PublishReadMetrics()
 	}
 }
@@ -163,6 +167,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 	select {
 	case p.pe.results <- r:
+		cpEv('D', pt.tv.Index, 0)
 		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
 		runtime.Gosched()
 	case <-p.pe.workersCtx.Done():
@@ -271,7 +276,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
+	cpEv('R', tv.Index, wk.id)
 	result := wk.w.RunTxTask(pt.tv)
+	cpEv('E', tv.Index, wk.id)
+	cpEv('T', tv.Index, int(wk.w.LastReadNanos()))
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {

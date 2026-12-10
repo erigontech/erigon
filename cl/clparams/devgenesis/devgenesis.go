@@ -167,7 +167,7 @@ func BuildGenesisState(
 	// Initialize sync committees (Altair+). Fill with validator pubkeys
 	// cycling through the set to reach SyncCommitteeSize.
 	version := cfg.GetCurrentStateVersion(0)
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		committeeSize := int(cfg.SyncCommitteeSize)
 		committeePubkeys := make([]common.Bytes48, committeeSize)
 		for i := range committeeSize {
@@ -193,7 +193,8 @@ func BuildGenesisState(
 			return nil, nil, fmt.Errorf("set next sync committee: %w", err)
 		}
 
-		// Initialize epoch participation flags and inactivity scores.
+	}
+	if version >= clparams.AltairVersion {
 		beaconState.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetInactivityScores(make([]uint64, validatorCount))
@@ -252,7 +253,7 @@ func BuildGenesisState(
 			genesisBody.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 		}
 	}
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		genesisBody.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
 	}
 	bodyRoot, err := genesisBody.HashSSZ()
