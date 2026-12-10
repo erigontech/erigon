@@ -915,7 +915,7 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 			rw.WriteToReadBuffer(rw.ReadAllWritten())
 			forwarded := 0
 			start := time.Now()
-			peerErr := runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+			peerErr := runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()},
 				rw, peer, func(msgID sentryproto.MessageId, _ [64]byte, _ []byte) {
 					require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, msgID)
 					forwarded++
@@ -941,7 +941,7 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		forwarded := make(chan byte, requests+1)
 		var headers bool
 		go func() {
-			_ = runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, rw, peer,
+			_ = runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()}, rw, peer,
 				func(msgID sentryproto.MessageId, _ [64]byte, data []byte) {
 					switch msgID {
 					case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
