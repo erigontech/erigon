@@ -72,6 +72,8 @@ const (
 	// byte budget, which is above the largest eth message.
 	peerTasksQueueSize = 32
 	peerTasksByteLimit = 16 * 1024 * 1024
+
+	pooledTxReplyBytesPerSecond = 1024 * 1024
 )
 
 type peerTask struct {
@@ -101,8 +103,9 @@ type PeerInfo struct {
 	// each peer has own worker (goroutine) - all funcs from this queue will execute on this worker
 	// if this queue is full by count or bytes (means peer is slow) - old messages will be dropped
 	// channel closed on peer remove
-	tasks       chan peerTask
-	queuedBytes atomic.Int64
+	tasks            chan peerTask
+	queuedBytes      atomic.Int64
+	pooledReplyBytes *rate.Limiter
 }
 
 type PeerRef struct {
@@ -150,12 +153,13 @@ func NewPeerInfo(peer *p2p.Peer, rw p2p.MsgReadWriter) *PeerInfo {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	p := &PeerInfo{
-		peer:      peer,
-		rw:        rw,
-		removed:   make(chan struct{}),
-		tasks:     make(chan peerTask, peerTasksQueueSize),
-		ctx:       ctx,
-		ctxCancel: cancel,
+		peer:             peer,
+		rw:               rw,
+		removed:          make(chan struct{}),
+		tasks:            make(chan peerTask, peerTasksQueueSize),
+		ctx:              ctx,
+		ctxCancel:        cancel,
+		pooledReplyBytes: rate.NewLimiter(pooledTxReplyBytesPerSecond, eth.ProtocolMaxMsgSize),
 	}
 
 	p.lock.RLock()
@@ -174,6 +178,7 @@ func NewPeerInfo(peer *p2p.Peer, rw p2p.MsgReadWriter) *PeerInfo {
 func (pi *PeerInfo) Close() {
 	pi.lock.Lock()
 	defer pi.lock.Unlock()
+	pi.ctxCancel()
 	if pi.tasks != nil {
 		close(pi.tasks)
 		// Setting this to nil because other functions detect the closure of the channel by checking pi.tasks == nil
@@ -395,6 +400,10 @@ const (
 
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
+
+	// Each request can return a full blob transaction. Allow a short burst for pool sync.
+	pooledTxRequestsBurst            = 8
+	pooledTxRequestsRate  rate.Limit = 4
 )
 
 // newBlockHashesExceedsCap reports whether the RLP NewBlockHashes payload holds more than maxBlockHashesPerMsg entries; malformed RLP returns false and is left to the decoding subscriber.
@@ -448,6 +457,7 @@ func runPeer(
 	newBlockLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
+	pooledTxRequestsLimiter := rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst)
 
 	// prev is the previous iteration's message. Its bytes are cloned into
 	// whatever was forwarded, so it is released once the next iteration starts
@@ -509,6 +519,11 @@ func runPeer(
 			eth.NewPooledTransactionHashesMsg, eth.GetPooledTransactionsMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
+			}
+			if msg.Code == eth.GetPooledTransactionsMsg {
+				if err := pooledTxRequestsLimiter.Wait(ctx); err != nil {
+					return p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, err, "sentry.runPeer: waiting for pooled transaction request allowance")
+				}
 			}
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.NewBlockHashesMsg:
@@ -884,16 +899,14 @@ func (ss *GrpcServer) deletePeer(peerID [64]byte) {
 
 func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode uint64, data []byte, ttl time.Duration) {
 	peerInfo.Async(func() {
-		// Async enqueue can win the race against Remove closing pi.removed, so a
-		// queued task may be scheduled to run on a peer we have already asked
-		// p2p to disconnect. Without this check, one last frame would slip out
-		// after Disconnect — which Hive's devp2p BlobViolations asserts against.
-		// Matches go-ethereum, where Disconnect runs on the same goroutine as
-		// detection so nothing further can be sent.
-		select {
-		case <-peerInfo.removed:
+		if msgcode == eth.PooledTransactionsMsg {
+			if err := peerInfo.pooledReplyBytes.WaitN(peerInfo.ctx, len(data)); err != nil {
+				return
+			}
+		}
+		// The connection can close while a write is queued or waiting for bandwidth.
+		if peerInfo.ctx.Err() != nil {
 			return
-		default:
 		}
 
 		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})

@@ -898,6 +898,71 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 	require.Less(t, forwarded, 40)
 }
 
+func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for i, tc := range []struct {
+			requests, forwarded int
+			elapsed             time.Duration
+		}{
+			{9, 9, 250 * time.Millisecond},
+			{1, 1, 0},
+			{9, 0, 0},
+		} {
+			peer, id := newTestPeerInfoWithEth(t)
+			id[0] = byte(i + 1)
+			rw := NewMockMsgReadWriter()
+			for range tc.requests {
+				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: eth.GetPooledTransactionsMsg}))
+			}
+			rw.WriteToReadBuffer(rw.ReadAllWritten())
+			forwarded := 0
+			start := time.Now()
+			peerErr := runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+				rw, peer, func(msgID sentryproto.MessageId, _ [64]byte, _ []byte) {
+					require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, msgID)
+					forwarded++
+				}, func(sentryproto.MessageId) bool { return tc.forwarded > 0 }, log.Root())
+			require.ErrorIs(t, peerErr.Err, io.EOF)
+			require.Equal(t, tc.forwarded, forwarded)
+			require.Equal(t, tc.elapsed, time.Since(start))
+		}
+	})
+}
+
+func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		peer, _ := newTestPeerInfoWithEth(t)
+		other, _ := newTestPeerInfoWithEth(t)
+		writes, otherWrites := new(countingMsgReadWriter), new(countingMsgReadWriter)
+		peer.rw, other.rw = writes, otherWrites
+		packet := make([]byte, eth.ProtocolMaxMsgSize)
+		next := packet[:256*1024]
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, packet, 0)
+		ss.writePeer("", peer, eth.BlockHeadersMsg, next, 0)
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
+		ss.writePeer("", other, eth.PooledTransactionsMsg, next, 0)
+
+		synctest.Wait()
+		require.Equal(t, 2, writes.count())
+		require.Equal(t, 1, otherWrites.count())
+		time.Sleep(249 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, writes.count())
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, writes.count())
+
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
+		ss.writePeer("", peer, eth.BlockHeadersMsg, next, 0)
+		synctest.Wait()
+		peer.Close()
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, writes.count(), "closing the connection cancels pending writes")
+	})
+}
+
 func newGetBlockHeadersReadWriter(t *testing.T, requests int) *MockMsgReadWriter {
 	t.Helper()
 	rw := NewMockMsgReadWriter()
