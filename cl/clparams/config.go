@@ -962,7 +962,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 	}
 	stateVersion := Phase0Version
 	for _, fork := range forks {
-		if fork.epoch > epoch {
+		if fork.epoch == math.MaxUint64 || fork.epoch > epoch {
 			if fork.version <= GloasVersion {
 				break
 			}
