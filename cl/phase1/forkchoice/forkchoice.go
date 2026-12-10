@@ -149,9 +149,13 @@ type ForkChoiceStore struct {
 	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
 	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
 	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
-	// Keyed by execution hash. A nil value records INVALID without a parent link.
-	// Keep that verdict while a cached root names the hash or a retained block carries
-	// the same inline payload. Pruning keeps parent links reachable from retained blocks.
+	// Each key is an execution block hash marked INVALID. A nil value stores only the verdict.
+	// Keep it while a cached beacon root maps to the hash or the hash matches the BlockHash
+	// of a retained block's inline payload.
+	//
+	// A stored *optimisticPayload also records the execution parent hash. These links survive
+	// cache eviction. Pruning keeps links reachable from the anchor bid, retained blocks,
+	// or in-flight block imports.
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
@@ -527,6 +531,7 @@ func NewForkChoiceStore(
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 	}
+	// Cache operations that can evict a root require f.mu because the callback updates executionPayloadRoots.
 	f.verifiedExecutionPayloadHashes, err = lru.NewWithEvict(65536, func(blockRoot, executionBlockHash common.Hash) {
 		f.verifiedExecutionPayload.Remove(blockRoot)
 		f.untrackExecutionPayloadRootLocked(blockRoot, executionBlockHash)

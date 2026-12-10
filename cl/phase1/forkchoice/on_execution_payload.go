@@ -415,10 +415,9 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	})
 }
 
-// executionHashMarkedInvalid reports whether this execution payload is already known bad.
+// executionHashMarkedInvalid checks retained and in-flight verdicts as well as the
+// status cache, which can evict a hash while its INVALID verdict still applies.
 func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.Hash) bool {
-	// invalidatedExecutionPayloads outlives the bounded status caches, so it has to be
-	// consulted too or the verdict is lost once the entry is evicted.
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		return true
 	}
@@ -941,7 +940,8 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		case p.roots != nil:
 			f.optimisticPayloads.Delete(hash)
 		case len(f.executionPayloadRoots[hash]) != 0:
-			// A cached root can still have an import in flight that needs the verdict.
+			// Drop the unreachable parent link. An in-flight import of a cached beacon
+			// root can still need the INVALID verdict.
 			f.invalidatedExecutionPayloads.Store(hash, nil)
 		default:
 			f.invalidatedExecutionPayloads.Delete(hash)

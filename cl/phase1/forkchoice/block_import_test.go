@@ -616,10 +616,10 @@ func TestGloasEmptyBlockInvalidationFollowsOwnBidParentHash(t *testing.T) {
 	store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
 	store.mu.Unlock()
 
-	store.invalidatedExecutionPayloads.Store(parentPayloadHash, struct{}{})
+	store.invalidatedExecutionPayloads.Store(parentPayloadHash, nil)
 	require.False(t, store.payloadExecutionHashInvalidated(childRoot))
 
-	store.invalidatedExecutionPayloads.Store(emptyParentHash, struct{}{})
+	store.invalidatedExecutionPayloads.Store(emptyParentHash, nil)
 	status, ok := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
 	require.True(t, ok)
 	require.True(t, status == execution_client.PayloadStatusInvalidated)
