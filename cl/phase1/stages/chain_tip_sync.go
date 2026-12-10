@@ -17,6 +17,7 @@ import (
 	network "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -521,6 +522,8 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		return block, block != nil
 	})
 	envelopes, storedEnvelopeRoots := storedParentEnvelopes(envelopeRoots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
+	ban := network.BanOnce(cfg.rpc.BanPeerForInvalidData)
+	servedBy := make(map[common.Hash]string)
 	var invalid map[*cltypes.SignedBeaconBlock]error
 	if remaining := missingEnvelopeRoots(envelopeRoots, envelopes); len(remaining) > 0 {
 		var checked, unchecked [][32]byte
@@ -528,10 +531,10 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		budgetCtx, cancel := context.WithTimeout(fetchCtx, 30*time.Second)
 		if len(unchecked) > 0 {
 			shortCtx, cancelShort := context.WithTimeout(budgetCtx, uncheckedEnvelopeFetchBudget(cfg))
-			fetchParentEnvelopes(shortCtx, cfg, append(slices.Clone(unchecked), checked...), envelopes, validateEnvelope)
+			fetchParentEnvelopes(shortCtx, cfg, append(slices.Clone(unchecked), checked...), envelopes, servedBy, validateEnvelope, ban)
 			cancelShort()
 		}
-		fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
+		fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, servedBy, validateEnvelope, ban)
 		cancel()
 	}
 	storedReplayRoots := storedParentReplayRoots(
@@ -602,6 +605,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 				envErr := cfg.forkChoice.OnExecutionPayload(importCtx, env, false, canValidateGloasPayloads(cfg) && !wasStored)
 				if envErr != nil {
 					log.Debug("[chainTipSync] failed to apply parent envelope", "slot", block.Block.Slot, "err", envErr)
+					banEnvelopePeerForBadSignature(importCtx, ban, servedBy, parentRoot, envErr)
 				}
 				parentBlock := parentBlockByRoot(parentRoot)
 				if parentBlock != nil {
@@ -668,14 +672,16 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 
 // fetchAndApplyEnvelopes fetches missing execution payload envelopes from peers and applies them.
 func fetchAndApplyEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte) {
-	envelopes, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
+	ban := network.BanOnce(cfg.rpc.BanPeerForInvalidData)
+	envelopes, servedBy, err := network.RequestEnvelopesFranticallyAttributed(ctx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
 		return
 	}
-	for _, env := range envelopes {
+	for root, env := range envelopes {
 		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
+			banEnvelopePeerForBadSignature(ctx, ban, servedBy, root, err)
 		}
 	}
 }
@@ -763,7 +769,7 @@ func missingEnvelopeRoots(roots [][32]byte, envelopes map[common.Hash]*cltypes.S
 
 // fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots into envelopes.
 // It retries until all envelopes are obtained or the context is cancelled.
-func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, validate network.EnvelopeValidator) {
+func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, servedBy map[common.Hash]string, validate network.EnvelopeValidator, ban func(context.Context, string)) {
 	remaining := missingEnvelopeRoots(roots, envelopes)
 
 	const maxAttempts = 10
@@ -771,12 +777,8 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 		if ctx.Err() != nil {
 			return
 		}
-		result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, cfg.rpc.BanPeerForInvalidData)
-		for root, envelope := range result {
-			if _, stored := envelopes[root]; !stored {
-				envelopes[root] = envelope
-			}
-		}
+		result, resultServedBy, err := network.RequestEnvelopesFranticallyAttributed(ctx, cfg.rpc, remaining, validate, ban)
+		mergeFetchedEnvelopes(envelopes, servedBy, result, resultServedBy)
 		if err != nil {
 			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
 		}
@@ -784,6 +786,31 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 	}
 	if len(remaining) > 0 {
 		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
+	}
+}
+
+// mergeFetchedEnvelopes adds the roots of result that envelopes lacks, with their serving peers.
+func mergeFetchedEnvelopes(
+	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+	servedBy map[common.Hash]string,
+	result map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+	resultServedBy map[common.Hash]string,
+) {
+	for root, envelope := range result {
+		if _, ok := envelopes[root]; ok {
+			continue
+		}
+		envelopes[root] = envelope
+		if peer := resultServedBy[root]; peer != "" {
+			servedBy[root] = peer
+		}
+	}
+}
+
+// banEnvelopePeerForBadSignature bans the peer that served the envelope of root when applying it failed its signature check.
+func banEnvelopePeerForBadSignature(ctx context.Context, ban func(context.Context, string), servedBy map[common.Hash]string, root common.Hash, err error) {
+	if peer := servedBy[root]; peer != "" && errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+		ban(ctx, peer)
 	}
 }
 
@@ -1108,10 +1135,11 @@ func ensureAnchorEnvelopeForChild(
 	return envelopeResolved(store, anchorRoot)
 }
 
-type envelopeRequestFunc func(context.Context, [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error)
+type envelopeRequestFunc func(context.Context, [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error)
 
 type selectedHeadEnvelopeRequestHooks struct {
 	done func()
+	ban  func(context.Context, string)
 }
 
 func waitForSelectedHeadEnvelope(
@@ -1137,7 +1165,7 @@ func waitForSelectedHeadEnvelope(
 			if hooks.done != nil {
 				defer hooks.done()
 			}
-			envelopes, err := requestEnvelopes(pollCtx, [][32]byte{headRoot})
+			envelopes, servedBy, err := requestEnvelopes(pollCtx, [][32]byte{headRoot})
 			if err != nil {
 				log.Debug("[chainTipSync] failed to request selected head envelope", "headRoot", headRoot, "err", err)
 				return
@@ -1151,6 +1179,9 @@ func waitForSelectedHeadEnvelope(
 			}
 			if err := store.OnExecutionPayload(pollCtx, envelope, true, validatePayload); err != nil {
 				log.Debug("[chainTipSync] failed to apply selected head envelope", "headRoot", headRoot, "err", err)
+				if hooks.ban != nil {
+					banEnvelopePeerForBadSignature(pollCtx, hooks.ban, servedBy, headRoot, err)
+				}
 			}
 		}()
 	}
@@ -1214,6 +1245,7 @@ func waitForClaimedSelectedHeadEnvelope(
 	cfg *Cfg,
 	store selectedHeadEnvelopeStore,
 	requestEnvelopes envelopeRequestFunc,
+	ban func(context.Context, string),
 	headRoot common.Hash,
 	timeout time.Duration,
 	validatePayload bool,
@@ -1222,7 +1254,7 @@ func waitForClaimedSelectedHeadEnvelope(
 	if !waitForEnvelope {
 		return
 	}
-	hooks := selectedHeadEnvelopeRequestHooks{}
+	hooks := selectedHeadEnvelopeRequestHooks{ban: ban}
 	if requestFromPeer {
 		hooks.done = func() { releaseSelectedHeadEnvelopeRequest(cfg, claim) }
 	}
@@ -1844,9 +1876,10 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			headBlock, _ := cfg.forkChoice.GetBlock(headRoot)
 			observeSelectedHeadEnvelopeRequest(cfg, headRoot)
 			if headRoot != (common.Hash{}) && blockSupportsExecutionPayloadEnvelope(headBlock) && !cfg.forkChoice.HasEnvelope(headRoot) {
-				waitForClaimedSelectedHeadEnvelope(ctx, cfg, cfg.forkChoice, func(requestCtx context.Context, roots [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-					return network.RequestEnvelopesFrantically(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
-				}, headRoot, 2*time.Second, canValidateGloasPayloads(cfg))
+				ban := network.BanOnce(cfg.rpc.BanPeerForInvalidData)
+				waitForClaimedSelectedHeadEnvelope(ctx, cfg, cfg.forkChoice, func(requestCtx context.Context, roots [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
+					return network.RequestEnvelopesFranticallyAttributed(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
+				}, ban, headRoot, 2*time.Second, canValidateGloasPayloads(cfg))
 			}
 			if canValidateGloasPayloads(cfg) {
 				verifyCtx, cancelVerify := context.WithTimeout(ctx, gloasPayloadRetryBudget)

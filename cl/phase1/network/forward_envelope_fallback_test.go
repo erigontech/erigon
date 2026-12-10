@@ -86,7 +86,7 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 
 			blocks := []*cltypes.SignedBeaconBlock{block}
 			roots := [][32]byte{root}
-			envelopes := downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots)
+			envelopes, _ := downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots, nil)
 			require.Contains(t, envelopes, root)
 
 			envelope.Message.Payload.BlockHash = hash(0xff)
@@ -96,7 +96,7 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 			server = newEnvelopeServer(t, root, encoded)
 			downloader.SetHTTPFallbackURL(server.URL)
 
-			envelopes = downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots)
+			envelopes, _ = downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots, nil)
 
 			require.Empty(t, envelopes)
 			require.Empty(t, retainBlocksBeforeMissingGloasEnvelope(blocks, roots, envelopes))

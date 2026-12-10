@@ -108,6 +108,26 @@ func (s *contextRecordingSentinel) RewardPeer(ctx context.Context, _ *sentinelpr
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
+func (s *contextRecordingSentinel) BanPeerForInvalidData(ctx context.Context, _ *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.deadline, s.hasDeadline = ctx.Deadline()
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestBanPeerForInvalidDataBoundsContext(t *testing.T) {
+	sentinel := &contextRecordingSentinel{}
+	client := &BeaconRpcP2P{sentinel: sentinel}
+	before := time.Now().Add(reqRespFallbackTimeout)
+	client.BanPeerForInvalidData(t.Context(), "peer")
+	require.True(t, sentinel.hasDeadline)
+	require.False(t, sentinel.deadline.Before(before))
+
+	deadline := time.Now().Add(time.Hour)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	client.BanPeerForInvalidData(ctx, "peer")
+	require.Equal(t, deadline, sentinel.deadline)
+}
+
 func TestRewardPeerBoundsAContextWithoutDeadline(t *testing.T) {
 	sentinel := &contextRecordingSentinel{}
 	client := &BeaconRpcP2P{sentinel: sentinel}
