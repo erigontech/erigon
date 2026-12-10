@@ -67,17 +67,20 @@ type forkChoiceUpdate struct {
 	beaconHead, head, safe, finalized common.Hash
 }
 
+func (cfg *Cfg) scheduleForkChoiceRetry(update forkChoiceUpdate) {
+	cfg.lastFailedForkChoice = update
+	cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
+}
+
 // notifyServicesOfHead sends the head's FCU and returns the head node it was sent for, which from Gloas is re-read
 // under the execution head lock and may carry a newer payload status than the selected one.
 func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) (forkchoice.ForkChoiceNode, error) {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
 	engine := cfg.forkChoice.Engine()
-	if engine != nil && cfg.safeUpdatePending && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
-		if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
-			if err := common.Sleep(ctx, delay); err != nil {
-				return head, err
-			}
+	if engine != nil && time.Now().Before(cfg.forkChoiceRetryAt) && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
+		if err := common.Sleep(ctx, time.Until(cfg.forkChoiceRetryAt)); err != nil {
+			return head, err
 		}
 	}
 	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
@@ -92,8 +95,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		cfg.forkChoiceRetryAt = time.Time{}
 	default:
 		if cfg.safeUpdatePending {
-			cfg.lastFailedForkChoice = update
-			cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
+			cfg.scheduleForkChoiceRetry(update)
 		}
 		switch {
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
@@ -154,7 +156,17 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
 		if headVersion >= clparams.GloasVersion {
 			if cfg.forkChoice.ApplyGloasHeadVerdict(update.head, headValid, fcuErr) {
-				return head, update, fcuErr, errHeadSuperseded
+				// The justified block's EMPTY fallback can still select the rejected parent payload.
+				next, _, headErr := cfg.forkChoice.GetHeadNode()
+				retry := update
+				if headErr == nil {
+					retry = headForkChoiceUpdate(cfg, next)
+				}
+				if retry.head != update.head {
+					return head, update, fcuErr, errHeadSuperseded
+				}
+				cfg.scheduleForkChoiceRetry(retry)
+				return head, update, fcuErr, errors.Join(fmt.Errorf("no replacement for rejected execution head %s", update.head), fcuErr, headErr)
 			}
 		} else if headValid {
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)

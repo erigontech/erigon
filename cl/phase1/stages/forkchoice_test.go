@@ -811,6 +811,58 @@ func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
 	}
 }
 
+func TestGloasForkChoiceYieldsWhenJustifiedFallbackUsesRejectedPayload(t *testing.T) {
+	cfg, graph, parentRoot, parent, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+	payload := envelope.Message.Payload
+	status, retained := cfg.forkChoice.RecordGloasPayloadResult(parentRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+	addEmptyBlock := func(parentRoot common.Hash, slot uint64) common.Hash {
+		t.Helper()
+		block := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+		block.Block.ParentRoot = parentRoot
+		block.Block.Slot = slot
+		block.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = payload.BlockHash
+		require.NoError(t, graph.parentState.SetSlot(slot))
+		cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(slot * cfg.beaconCfg.SecondsPerSlot))
+		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), block, false, false, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		return root
+	}
+	checkpointSlot := parent.Block.Slot + cfg.beaconCfg.SlotsPerEpoch
+	checkpoint := solid.Checkpoint{Epoch: checkpointSlot / cfg.beaconCfg.SlotsPerEpoch, Root: addEmptyBlock(parentRoot, checkpointSlot)}
+	graph.parentState.SetCurrentJustifiedCheckpoint(checkpoint)
+	tipSlot := checkpointSlot + cfg.beaconCfg.SlotsPerEpoch
+	tip := addEmptyBlock(checkpoint.Root, tipSlot)
+	setGloasClockAndRPC(t, cfg, tipSlot)
+	require.Equal(t, checkpoint, cfg.forkChoice.JustifiedCheckpoint())
+	head, _, err := cfg.forkChoice.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, tip, head.Root)
+	invalid := &execution_client.InvalidPayloadError{LatestValidHash: payload.ParentHash}
+	stage := ConsensusClStages().Stages[ForkChoice]
+	atTip := Args{hasDownloaded: true, atForwardSyncTip: true}
+
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		for attempt, reply := range []error{invalid, invalid, execution_client.ErrForkChoiceUpdateTimeout} {
+			engine.forkChoiceErr = reply
+			err := stage.ActionFunc(t.Context(), log.New(), cfg, atTip)
+			require.NotEqual(t, payload.BlockHash, cfg.forkChoice.LastExecutionHead())
+			require.Equal(t, CleanupAndPruning, stage.TransitionFunc(cfg, atTip, err))
+			require.ErrorIs(t, err, reply)
+			require.Equal(t, time.Duration(attempt)*sleepForSlotRewakeInterval, time.Since(started))
+			head, _, err := cfg.forkChoice.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, forkchoice.ForkChoiceNode{Root: checkpoint.Root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			require.Equal(t, payload.BlockHash, cfg.forkChoice.GetHeadExecutionHash(head))
+		}
+	})
+	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash, payload.BlockHash}, engine.forkChoiceHeads)
+	require.Zero(t, cfg.committedRoot)
+}
+
 func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
