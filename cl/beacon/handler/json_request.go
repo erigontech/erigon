@@ -17,9 +17,12 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 )
@@ -35,7 +38,7 @@ const (
 
 // readJSONBody reads the body to EOF before decoding, so data after the JSON value counts against limit too.
 func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	body, err := io.ReadAll(limitedRequestBody(w, r, limit))
 	if err != nil {
 		return err
 	}
@@ -43,26 +46,60 @@ func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) er
 }
 
 func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
-	var list []*T
-	if err := readJSONBody(w, r, limit, &list); err != nil {
+	return decodeJSONList[T](w, r, limit, math.MaxUint64)
+}
+
+func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, maxItems uint64) ([]*T, error) {
+	body := limitedRequestBody(w, r, maxBytes)
+	dec := json.NewDecoder(body)
+	first, err := dec.Token()
+	if err != nil {
 		return nil, err
 	}
-	if err := checkNoNullElements(list); err != nil {
+	var list []*T
+	switch first {
+	case json.Delim('['):
+		list = make([]*T, 0)
+		for dec.More() {
+			if uint64(len(list)) >= maxItems {
+				return nil, fmt.Errorf("request allows at most %d items", maxItems)
+			}
+			var item *T
+			if err := dec.Decode(&item); err != nil {
+				return nil, err
+			}
+			if item == nil {
+				return nil, nullElementError(len(list))
+			}
+			list = append(list, item)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+	case nil: // A top-level null decodes to a nil slice.
+	default:
+		return nil, errors.New("expected a JSON array")
+	}
+	if err := checkJSONBodyEnd(io.MultiReader(dec.Buffered(), body)); err != nil {
 		return nil, err
 	}
 	return list, nil
 }
 
-// decodeBoundedJSONList decodes a JSON array of objects within limit and rejects null elements.
-func decodeBoundedJSONList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
-	list := []*T{}
-	if err := readJSONBody(w, r, limit, &list); err != nil {
-		return nil, err
+func checkJSONBodyEnd(tail io.Reader) error {
+	var buf [4096]byte
+	for {
+		n, err := tail.Read(buf[:])
+		if extra := bytes.TrimLeft(buf[:n], " \t\r\n"); len(extra) != 0 {
+			return fmt.Errorf("invalid character %q after top-level value", extra[0])
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if err := checkNoNullElements(list); err != nil {
-		return nil, err
-	}
-	return list, nil
 }
 
 // checkNoNullElements is needed because encoding/json stores a null array element as a nil

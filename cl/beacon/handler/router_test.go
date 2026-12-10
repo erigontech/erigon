@@ -17,7 +17,10 @@
 package handler
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -27,6 +30,52 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
 )
+
+func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
+	const limit = 32 << 20
+	body, err := os.CreateTemp(t.TempDir(), "body")
+	require.NoError(t, err)
+	defer body.Close()
+	require.NoError(t, body.Truncate(limit+1))
+
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		outer    int64
+		want     int64
+	}{
+		{"default", false, 0, limit},
+		{"larger endpoint limit", true, 0, limit + 1},
+		{"outer server limit", true, 4, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &ApiHandler{routerCfg: &beacon_router_configuration.RouterConfiguration{}}
+			handler.o.Do(handler.init)
+			var n int64
+			var readErr error
+			handler.mux.Post("/read", func(w http.ResponseWriter, r *http.Request) {
+				src := r.Body
+				if tc.explicit {
+					src = limitedRequestBody(w, r, limit+1)
+				}
+				n, readErr = io.Copy(io.Discard, src)
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.NewSectionReader(body, 0, limit+1))
+			if tc.outer > 0 {
+				req.Body = http.MaxBytesReader(nil, req.Body, tc.outer)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			require.Equal(t, tc.want, n)
+			if tc.want == limit+1 {
+				require.NoError(t, readErr)
+			} else {
+				var tooLarge *http.MaxBytesError
+				require.ErrorAs(t, readErr, &tooLarge)
+				require.Equal(t, tc.want, tooLarge.Limit)
+			}
+		})
+	}
+}
 
 func TestBuilderRoutes(t *testing.T) {
 	routes := []struct {

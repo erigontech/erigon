@@ -73,7 +73,7 @@ func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, t
 	}
 	switch contentType {
 	case "application/json":
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBuilderConfigRequestSize))
+		decoder := json.NewDecoder(limitedRequestBody(w, r, maxBuilderConfigRequestSize))
 		if err := decodeBuilderConfigJSON(decoder, config); err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
@@ -81,7 +81,7 @@ func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, t
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data"))
 		}
 	case "application/octet-stream":
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBuilderConfigRequestSize))
+		body, err := io.ReadAll(limitedRequestBody(w, r, maxBuilderConfigRequestSize))
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}

@@ -73,7 +73,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	req := []string{}
 	// read the entire body
-	jsonBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorListRequestSize))
+	jsonBytes, err := io.ReadAll(limitedRequestBody(w, r, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}

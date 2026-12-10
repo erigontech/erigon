@@ -3072,7 +3072,7 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	}
 	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
 	// 1 MiB, and a body over the limit is never joined.
-	body := io.LimitReader(r.Body, limit+1)
+	body := io.LimitReader(bodyForExplicitLimit(r), limit+1)
 	size := 512
 	var chunks [][]byte
 	var n int64

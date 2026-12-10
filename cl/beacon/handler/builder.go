@@ -59,7 +59,7 @@ type stateBuilderAPIResponse struct {
 
 func decodeStateBuildersRequest(w http.ResponseWriter, r *http.Request) (stateBuildersRequest, error) {
 	request := new(stateBuildersRequest)
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStateBuildersRequestSize))
+	decoder := json.NewDecoder(limitedRequestBody(w, r, maxStateBuildersRequestSize))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil && !errors.Is(err, io.EOF) {
 		return stateBuildersRequest{}, err
