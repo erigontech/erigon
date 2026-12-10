@@ -287,12 +287,6 @@ func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 	})
 }
 
-// Async queues f on the peer's writer. Pass the payload size in bytes.
-// The queue counts those bytes until the task is selected or evicted.
-func (pi *PeerInfo) Async(f func(), size int, logger log.Logger) {
-	pi.enqueueTask(peerTask{run: f, size: size}, logger)
-}
-
 func (pi *PeerInfo) enqueueTask(task peerTask, logger log.Logger) {
 	pi.lock.Lock()
 	defer pi.lock.Unlock()

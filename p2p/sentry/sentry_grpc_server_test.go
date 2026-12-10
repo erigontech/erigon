@@ -1796,16 +1796,20 @@ func TestGrpcServer_SendMessageById_SharedStore_NoDuplicateWrites(t *testing.T) 
 	require.Equal(t, 1, rw.count(), "peer negotiated eth/70: only the eth/70 sentry must write")
 }
 
+func enqueueTestTask(pi *PeerInfo, size int, run func()) {
+	pi.enqueueTask(peerTask{run: run, size: size}, log.New())
+}
+
 // blockPeerWorker runs a task with a size-byte payload that holds the peer's
 // worker until the returned function is called.
 func blockPeerWorker(t *testing.T, pi *PeerInfo, size int) func() {
 	t.Helper()
 	started := make(chan struct{})
 	release := make(chan struct{})
-	pi.Async(func() {
+	enqueueTestTask(pi, size, func() {
 		close(started)
 		<-release
-	}, size, log.New())
+	})
 	<-started
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -1813,7 +1817,7 @@ func blockPeerWorker(t *testing.T, pi *PeerInfo, size int) func() {
 	return unblock
 }
 
-func TestPeerInfo_AsyncBoundsQueuedBytes(t *testing.T) {
+func TestPeerInfo_BoundsQueuedBytes(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	unblock := blockPeerWorker(t, pi, eth.ProtocolMaxMsgSize)
 
@@ -1822,11 +1826,11 @@ func TestPeerInfo_AsyncBoundsQueuedBytes(t *testing.T) {
 	var mu sync.Mutex
 	var ran []int
 	for i := range tasks {
-		pi.Async(func() {
+		enqueueTestTask(pi, size, func() {
 			mu.Lock()
 			ran = append(ran, i)
 			mu.Unlock()
-		}, size, log.New())
+		})
 		require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
 	}
 	kept := peerTasksByteLimit / size
@@ -1849,15 +1853,15 @@ func TestPeerInfo_AsyncBoundsQueuedBytes(t *testing.T) {
 	require.Equal(t, expected, ran, "the newest tasks within the byte budget must run in order")
 }
 
-func TestPeerInfo_AsyncAdmitsMaxSizeMessage(t *testing.T) {
+func TestPeerInfo_AdmitsMaxSizeMessage(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	unblock := blockPeerWorker(t, pi, 0)
 
 	for range 4 {
-		pi.Async(func() {}, 4*1024*1024, log.New())
+		enqueueTestTask(pi, 4*1024*1024, func() {})
 	}
 	ran := make(chan struct{})
-	pi.Async(func() { close(ran) }, eth.ProtocolMaxMsgSize, log.New())
+	enqueueTestTask(pi, eth.ProtocolMaxMsgSize, func() { close(ran) })
 	require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
 
 	unblock()
@@ -1869,22 +1873,22 @@ func TestPeerInfo_AsyncAdmitsMaxSizeMessage(t *testing.T) {
 	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
 }
 
-func TestPeerInfo_AsyncDropsMessageAboveByteLimit(t *testing.T) {
+func TestPeerInfo_DropsMessageAboveByteLimit(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	blockPeerWorker(t, pi, 0)
 
-	pi.Async(func() {}, 1, log.New())
-	pi.Async(func() {}, peerTasksByteLimit+1, log.New())
+	enqueueTestTask(pi, 1, func() {})
+	enqueueTestTask(pi, peerTasksByteLimit+1, func() {})
 	require.Len(t, pi.tasks, 1)
 	require.Equal(t, int64(1), pi.queuedBytes.Load())
 }
 
-func TestPeerInfo_AsyncCountEvictionReleasesBytes(t *testing.T) {
+func TestPeerInfo_CountEvictionReleasesBytes(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	unblock := blockPeerWorker(t, pi, 0)
 
 	for range peerTasksQueueSize {
-		pi.Async(func() {}, 1, log.New())
+		enqueueTestTask(pi, 1, func() {})
 	}
 	require.Len(t, pi.tasks, peerTasksQueueSize/2)
 	require.Equal(t, int64(peerTasksQueueSize/2), pi.queuedBytes.Load())
@@ -1893,7 +1897,7 @@ func TestPeerInfo_AsyncCountEvictionReleasesBytes(t *testing.T) {
 	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
 }
 
-func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
+func TestPeerInfo_EnqueueAfterRemoveLeavesNoQueuedBytes(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	cancel := pi.ctxCancel
 	pi.ctxCancel = func() {
@@ -1904,7 +1908,7 @@ func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
 	pi.ctxCancel = cancel
 
 	for range peerTasksQueueSize {
-		pi.Async(func() {}, 1024, log.New())
+		enqueueTestTask(pi, 1024, func() {})
 	}
 	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
 }
