@@ -280,13 +280,7 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		// The hint stops at the uncharged size: a declared size costs the peer nothing
-		// until the bytes arrive, so it must not drive an allocation.
-		hint := 0
-		if r.ContentLength > 0 {
-			hint = int(min(r.ContentLength, smallBodyLimit))
-		}
-		frame, err := readAllBody(conn, hint)
+		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -300,15 +294,22 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 	return newFuncCodec(conn, newJSONEncoder(conn), nil, readFrame)
 }
 
-// readAllBody reads r to the end, sizing the buffer from the hint when there is
-// one so that a large body does not have to be grown into.
-func readAllBody(r io.Reader, hint int) ([]byte, error) {
-	// A byte past the hint, so a body of exactly hint bytes sees EOF without the
-	// buffer doubling right at the end.
-	buf := make([]byte, 0, max(hint+1, 512))
+// readAllBody reads r to the end. size is the declared body size, 0 when unknown.
+// A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
+// up to the uncharged smallBodyLimit. Past that each step doubles the bytes already read, or goes
+// straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
+// The byte past the size lets a body of exactly size bytes see EOF without one more grow.
+func readAllBody(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, max(min(size, int(smallBodyLimit)+1)+1, 512))
 	for {
 		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
+			grow := len(buf)
+			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
+				grow = rest
+			}
+			next := make([]byte, len(buf), len(buf)+grow)
+			copy(next, buf)
+			buf = next
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]

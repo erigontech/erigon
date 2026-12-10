@@ -39,7 +39,6 @@ func TestEngineXTestRunnerClosesCachedTesters(t *testing.T) {
 	closeErrs := []error{
 		errors.New("Amsterdam tester"),
 		errors.New("Bogota tester"),
-		errors.New("Bogota tester with custom account list"),
 	}
 	entries := make([]testerEntry, len(closeErrs))
 	for i, closeErr := range closeErrs {
@@ -49,9 +48,9 @@ func TestEngineXTestRunnerClosesCachedTesters(t *testing.T) {
 			dataDir: t.TempDir(),
 		}
 	}
-	runner := EngineXTestRunner{testers: map[testerGroupKey]testerGroup{
-		{fork: "Amsterdam"}: {"": entries[0]},
-		{fork: "Bogota"}:    {"": entries[1], "custom list": entries[2]},
+	runner := EngineXTestRunner{testers: map[testerGroupKey]testerEntry{
+		{fork: "Amsterdam"}: entries[0],
+		{fork: "Bogota"}:    entries[1],
 	}}
 
 	err := runner.Close()

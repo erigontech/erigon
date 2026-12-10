@@ -311,10 +311,11 @@ func (s *proposerPreferencesService) validationView(dependentRoot common.Hash, p
 		if view, ok := s.validationViews.Get(key); ok {
 			return view, nil
 		}
-		depState, err := s.forkchoiceStore.GetStateAtBlockRoot(dependentRoot)
+		depState, release, err := s.forkchoiceStore.GetPooledStateAtBlockRoot(dependentRoot)
 		if err != nil || depState == nil {
 			return nil, fmt.Errorf("%w: state for dependent_root %v not available", ErrIgnore, dependentRoot)
 		}
+		defer release()
 		validationState, err := s.proposerPreferencesValidationState(depState, proposalEpoch)
 		if err != nil {
 			return nil, fmt.Errorf("%w: failed to prepare dependent state: %w", ErrIgnore, err)

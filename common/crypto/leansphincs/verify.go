@@ -24,9 +24,10 @@
 // with a WOTS+C one-time signature, a FORS few-time signature of 24 trees of
 // height 10, and a three-layer hypertree of heights 8, 8 and 10.
 //
-// The reference is the Lean specification in ethereum/EthLib, module
-// EthLib.Cryptography.Sphincs, and the Rust implementation in
-// leanEthereum/leanVM, crate signatures.
+// EIP-8141 uses leanVM's [lean_sphincs crate] as the reference for verification
+// and for the public key and signature encodings.
+//
+// [lean_sphincs crate]: https://github.com/leanEthereum/leanVM/tree/f26be5b12a353776deca4bd44c5834c9bc773691/crates/lean_sphincs
 package leansphincs
 
 import (
