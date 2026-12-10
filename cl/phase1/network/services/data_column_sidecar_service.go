@@ -564,14 +564,14 @@ func (s *dataColumnSidecarService) claimFuluSidecar(key seenSidecarKey, root com
 	defer s.fuluMu.Unlock()
 	proposal := key.proposal()
 	roots, _ := s.seenFuluRoots.Get(proposal)
-	known := slices.Contains(roots, root)
-	if !known && len(roots) >= maxFuluRootsPerProposal {
+	rootSeen := slices.Contains(roots, root)
+	if !rootSeen && len(roots) >= maxFuluRootsPerProposal {
 		return false
 	}
-	if seen, _ := s.seenSidecar.ContainsOrAdd(key, struct{}{}); seen {
+	if indexSeen, _ := s.seenSidecar.ContainsOrAdd(key, struct{}{}); indexSeen {
 		return false
 	}
-	if !known {
+	if !rootSeen {
 		s.seenFuluRoots.Add(proposal, append(roots, root))
 	}
 	return true

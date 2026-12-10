@@ -671,9 +671,9 @@ func (t *dataColumnSidecarTestSuite) TestFuluClaimsLimitRootsPerSlotAndProposer(
 	first, second, third := common.Hash{1}, common.Hash{2}, common.Hash{3}
 
 	t.Require().True(claim(testSlot, 7, 0, first))
-	t.False(claim(testSlot, 7, 0, third))
+	t.False(claim(testSlot, 7, 0, third), "index 0 is already claimed for this proposal")
 	t.Require().True(claim(testSlot, 7, 1, second))
-	t.False(claim(testSlot, 7, 2, third))
+	t.False(claim(testSlot, 7, 2, third), "this proposal already has two distinct roots")
 	t.True(claim(testSlot, 7, 2, first))
 	t.True(claim(testSlot, 7, 3, second))
 	t.False(claim(testSlot, 7, 3, first))
