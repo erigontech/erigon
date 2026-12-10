@@ -27,42 +27,37 @@ import (
 )
 
 const (
-	gasLimitBenchmarkPending      = 100
-	gasLimitBenchmarkBaseFee      = 30_000
-	gasLimitBenchmarkQueued       = 6_000
-	gasLimitBenchmarkSenders      = gasLimitBenchmarkPending + gasLimitBenchmarkBaseFee + gasLimitBenchmarkQueued
-	gasLimitBenchmarkBaseFeeValue = 100
-	gasLimitBenchmarkHighFee      = 200
-	gasLimitBenchmarkLowFee       = 50
-	gasLimitBenchmarkBlockGas     = 60_000_000
-	gasLimitBenchmarkChangedGas   = 59_940_000
+	gasLimitBenchmarkPending = 100
+	gasLimitBenchmarkBaseFee = 30_000
+	gasLimitBenchmarkQueued  = 6_000
 )
 
 func newGasLimitBenchmarkPool(b *testing.B) *TxPool {
 	b.Helper()
 	ctx, pool, _, _ := newTestPool(b)
 
-	addresses := make([]common.Address, gasLimitBenchmarkSenders)
+	senders := gasLimitBenchmarkPending + gasLimitBenchmarkBaseFee + gasLimitBenchmarkQueued
+	addresses := make([]common.Address, senders)
 	var txns TxnSlots
-	for i := range gasLimitBenchmarkSenders {
+	for i := range senders {
 		binary.BigEndian.PutUint64(addresses[i][12:], uint64(i+1))
 		nonce := uint64(0)
-		feeCap := uint64(gasLimitBenchmarkHighFee)
+		feeCap := uint64(200)
 		switch {
 		case i >= gasLimitBenchmarkPending+gasLimitBenchmarkBaseFee:
 			nonce = 1
 		case i >= gasLimitBenchmarkPending:
-			feeCap = gasLimitBenchmarkLowFee
+			feeCap = 50
 		}
 		txn := newTestTxnSlot(nonce, 0, 10, feeCap, 21_000+uint64(i))
 		binary.BigEndian.PutUint64(txn.IDHash[24:], uint64(i+1))
 		txns.Append(txn, addresses[i][:], true)
 	}
-	block := gasLimitGuardBlock(1, gasLimitBenchmarkBlockGas, gasLimitBenchmarkBaseFeeValue, addresses...)
+	block := gasLimitGuardBlock(1, 60_000_000, 100, addresses...)
 	require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(b, err)
-	require.Len(b, reasons, gasLimitBenchmarkSenders)
+	require.Len(b, reasons, senders)
 	for _, reason := range reasons {
 		require.Equal(b, txpoolcfg.Success, reason)
 	}
@@ -78,15 +73,15 @@ func BenchmarkOnNewBlockGasLimit(b *testing.B) {
 			ctx := b.Context()
 			pool := newGasLimitBenchmarkPool(b)
 			block := newBlockChangeForAccounts(common.Hash{2}, 0)
-			block.PendingBlockBaseFee = gasLimitBenchmarkBaseFeeValue
+			block.PendingBlockBaseFee = 100
 			block.ChangeBatch[0].BlockHeight = 1
 			b.ReportAllocs()
 
 			for b.Loop() {
 				block.ChangeBatch[0].BlockHeight++
-				block.BlockGasLimit = gasLimitBenchmarkBlockGas
+				block.BlockGasLimit = 60_000_000
 				if name == "change" && block.ChangeBatch[0].BlockHeight%2 == 0 {
-					block.BlockGasLimit = gasLimitBenchmarkChangedGas
+					block.BlockGasLimit = 59_940_000
 				}
 				require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			}

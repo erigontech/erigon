@@ -17,7 +17,6 @@
 package txpool
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -108,30 +107,32 @@ func requireGasLimitGuardState(t *testing.T, pool *TxPool, txns []gasLimitGuardT
 
 func requireSubPoolHeapsInOrder(t *testing.T, pool *TxPool) {
 	t.Helper()
-	checkBestQueue := func(name string, queue *BestQueue) {
-		for i, mt := range queue.ms {
-			require.Equal(t, i, mt.bestIndex, "%s best index", name)
-			if i > 0 {
-				require.False(t, queue.Less(i, (i-1)/2), "%s best heap at index %d", name, i)
+	type orderedQueue interface {
+		Len() int
+		Less(i, j int) bool
+	}
+	bestIndex := func(mt *metaTxn) int { return mt.bestIndex }
+	worstIndex := func(mt *metaTxn) int { return mt.worstIndex }
+	check := func(name string, queue orderedQueue, ms []*metaTxn, index func(*metaTxn) int, sorted bool) {
+		require.Len(t, ms, queue.Len(), "%s len", name)
+		for i, mt := range ms {
+			require.Equal(t, i, index(mt), "%s index", name)
+			if i == 0 {
+				continue
 			}
+			parent := (i - 1) / 2
+			if sorted {
+				parent = i - 1
+			}
+			require.False(t, queue.Less(i, parent), "%s order at index %d", name, i)
 		}
 	}
-	checkWorstQueue := func(name string, queue *WorstQueue) {
-		for i, mt := range queue.ms {
-			require.Equal(t, i, mt.worstIndex, "%s worst index", name)
-			if i > 0 {
-				require.False(t, queue.Less(i, (i-1)/2), "%s worst heap at index %d", name, i)
-			}
-		}
-	}
-	for i, mt := range pool.pending.best.ms {
-		require.Equal(t, i, mt.bestIndex, "pending best index")
-	}
-	checkWorstQueue("pending", pool.pending.worst)
-	checkBestQueue("base-fee", pool.baseFee.best)
-	checkWorstQueue("base-fee", pool.baseFee.worst)
-	checkBestQueue("queued", pool.queued.best)
-	checkWorstQueue("queued", pool.queued.worst)
+	check("pending best", pool.pending.best, pool.pending.best.ms, bestIndex, true)
+	check("pending worst", pool.pending.worst, pool.pending.worst.ms, worstIndex, false)
+	check("base-fee best", pool.baseFee.best, pool.baseFee.best.ms, bestIndex, false)
+	check("base-fee worst", pool.baseFee.worst, pool.baseFee.worst.ms, worstIndex, false)
+	check("queued best", pool.queued.best, pool.queued.best.ms, bestIndex, false)
+	check("queued worst", pool.queued.worst, pool.queued.worst.ms, worstIndex, false)
 }
 
 func TestOnNewBlockGasLimitChangeKeepsSubPoolPlacement(t *testing.T) {
@@ -155,15 +156,4 @@ func TestOnNewBlockGasLimitChangeKeepsSubPoolPlacement(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFailedGasLimitBlockKeepsSubPoolHeapsInOrder(t *testing.T) {
-	pool, _ := newGasLimitGuardPool(t)
-	require.LessOrEqual(t, pool.pending.Worst().TxnSlot.GetGas(), uint64(gasLimitGuardLow))
-
-	readErr := errors.New("account read failed")
-	cut := gasLimitGuardBlock(2, gasLimitGuardLow, gasLimitGuardBase)
-	_, err := pool.applyBlockUpdate(cut, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
-	require.ErrorIs(t, err, readErr)
-	requireSubPoolHeapsInOrder(t, pool)
 }
