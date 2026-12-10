@@ -255,6 +255,9 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		// Skip validation for self-published messages: they were already validated
 		// by ProcessMessage before Publish was called.
 		if selfID != "" && pid == selfID {
+			if publication, ok := msg.ValidatorData.(*telemetry.Publication); ok {
+				publication.Validated(msg.ID)
+			}
 			return pubsub.ValidationAccept
 		}
 		curVersion := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
@@ -545,7 +548,10 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 	}
 	// Note: before publishing the message to the network, Publish() internally runs the validator function.
 	// Removed MinTopicSize(1) - don't fail if no peers on subnet, message will propagate when peers join
-	return topicHandle.Publish(ctx, compressedData)
+	publication := telemetry.Invoke(ctx, name, topic)
+	err := topicHandle.Publish(ctx, compressedData, pubsub.WithValidatorData(publication))
+	publication.Returned(ctx, err)
+	return err
 }
 
 // PublishBackground queues data for asynchronous publish to the given

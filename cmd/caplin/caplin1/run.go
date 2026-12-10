@@ -721,6 +721,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			pqBlockProofs,
 			pqAggregator,
 		)
+		apiHandler.SetTelemetry(clTelemetry)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)
 		go func() {

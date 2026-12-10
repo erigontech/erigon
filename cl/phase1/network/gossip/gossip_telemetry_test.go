@@ -18,20 +18,32 @@ package gossip
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
+	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	gossipnames "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/p2p/mock_services"
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 type outcomeExporter struct {
@@ -152,4 +164,113 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorGivesTheAttemptToThe
 	s.Require().NoError(em.Flush(context.Background()))
 	s.Len(exporter.attempts["eth.cl.object_processed"], 1)
 	s.Equal(exporter.attempts["eth.cl.object_processed"], exporter.attempts["eth.cl.object_stage"])
+}
+
+type publicationExporter struct {
+	mu sync.Mutex
+	// The result outcome and the message fields of each publication record.
+	outcomes []string
+	messages []string
+}
+
+func (p *publicationExporter) Export(_ context.Context, records []sdklog.Record) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "eth.cl.object_publication" {
+			continue
+		}
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			for _, field := range kv.Value.AsMap() {
+				switch {
+				case kv.Key == "eth.cl.result" && field.Key == "outcome":
+					p.outcomes = append(p.outcomes, field.Value.AsString())
+				case kv.Key == "eth.cl.message":
+					p.messages = append(p.messages, string(field.Key)+"="+field.Value.AsString())
+				}
+			}
+			return true
+		})
+	}
+	return nil
+}
+
+func (*publicationExporter) Shutdown(context.Context) error   { return nil }
+func (*publicationExporter) ForceFlush(context.Context) error { return nil }
+
+func (p *publicationExporter) take(t *testing.T, em *telemetry.Emitter) (outcomes, messages []string) {
+	t.Helper()
+	require.NoError(t, em.Flush(context.Background()))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	outcomes, messages = p.outcomes, p.messages
+	p.outcomes, p.messages = nil, nil
+	return outcomes, messages
+}
+
+func TestPublishRecordsThePublication(t *testing.T) {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		t.Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
+	exporter := &publicationExporter{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL, Exporter: exporter})
+	require.NoError(t, err)
+	defer func() { _ = em.Shutdown(context.Background()) }()
+	cl := telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second})
+
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithMessageIdFn(func(m *pb.Message) string {
+		id := sha256.Sum256(m.Data)
+		return string(id[:20])
+	}))
+	require.NoError(t, err)
+	ctrl := gomock.NewController(t)
+	p2p := mock_services.NewMockP2PManager(ctrl)
+	p2p.EXPECT().Host().Return(h).AnyTimes()
+	p2p.EXPECT().BandwidthCounter().Return(nil).AnyTimes()
+	digest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
+	mainnet := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	gm := NewGossipManager(t.Context(), p2p, &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}, &mainnet,
+		clock, false, 0, datasize.MB, datasize.MB, false)
+	defer gm.Close()
+	gm.SetTelemetry(cl)
+
+	topic := composeTopic(digest, gossipnames.TopicNameBeaconBlock)
+	handle, err := ps.Join(topic)
+	require.NoError(t, err)
+	validator := gm.newPubsubValidator(&mockService{})
+	require.NoError(t, ps.RegisterTopicValidator(topic, validator))
+	require.NoError(t, gm.subscriptions.Add(topic, handle, validator))
+
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion).Block
+	publish := func(digest common.Bytes4) error {
+		ctx, publication := cl.SubmitBlock(t.Context(), block, common.Hash{1})
+		defer publication.Abandon()
+		return gm.PublishToForkDigest(ctx, digest, gossipnames.TopicNameBeaconBlock, []byte("block"))
+	}
+	require.NoError(t, publish(digest))
+	outcomes, messages := exporter.take(t, em)
+	require.Equal(t, []string{"accepted"}, outcomes)
+	id := sha256.Sum256(utils.CompressSnappy([]byte("block")))
+	require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=0x" + hex.EncodeToString(id[:20])}, messages)
+
+	// Gossipsub marks the message delivered in its event loop, after the first call returned.
+	require.Eventually(t, func() bool {
+		require.NoError(t, publish(digest))
+		outcomes, _ := exporter.take(t, em)
+		require.Len(t, outcomes, 1)
+		return outcomes[0] == "duplicate_suppressed"
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// A topic that is not joined fails before the publish call.
+	require.Error(t, publish(common.Bytes4{1}))
+	outcomes, messages = exporter.take(t, em)
+	require.Equal(t, []string{"failed"}, outcomes)
+	require.Equal(t, []string{"missing=not_applicable"}, messages)
 }

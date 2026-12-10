@@ -73,6 +73,8 @@ type CL struct {
 	lastSlot     uint64
 	// After a delivery found the budget full, a copy seen before this slot may not be the first one.
 	withheldUntil uint64
+	// Slot of each block root this node produced.
+	built map[common.Hash]uint64
 }
 
 type observation struct {
@@ -86,7 +88,7 @@ func NewCL(em *Emitter, chain Chain) *CL {
 		return nil
 	}
 	observationLosses.WithLabelValues("eth.cl.object_received", lossCapacity)
-	c := &CL{em: em, chain: chain, observations: make(map[string]*observation)}
+	c := &CL{em: em, chain: chain, observations: make(map[string]*observation), built: make(map[common.Hash]uint64)}
 	c.emitContext()
 	return c
 }
@@ -360,7 +362,8 @@ func hook(name, status, description string) attribute.KeyValue {
 }
 
 const (
-	notPublished   = "Not exposed: publications of this node are not recorded"
+	handoff        = " Role originator with basis local_duty for a Gloas or later self-build block that this node produced in the beacon API produce endpoint, and for the envelope of such a block; every other object, also a block produced here before Gloas or with an external builder, is api_submission. A failure between the handoff and the publish call (encoding, sidecars, the equivocation check, an unsubscribed topic) is a local failed result with reason other. Envelopes relayed after they waited for their block, and other republications, are not covered"
+	networkResult  = "cl/phase1/network/gossip GossipManager.PublishToForkDigest around the gossipsub Topic.Publish call: invoked right before the call, the result at its return. Gossipsub runs the topic validator inside the call for a message it has not delivered before, and that validator takes the message ID. A nil return after the validator ran is accepted: the message was handed to the router, which says nothing about peers. A nil return without the validator run is duplicate_suppressed: gossipsub had already delivered the message, for example a copy received from a peer. Gossipsub marks a message delivered in its event loop after the call returns, so a repeat publish right after the first one runs the validator again and is reported as accepted. An error is cancelled, failed with timeout for an ended context, or failed with other. A publication still open two slots after the handoff is closed as pending with cause expired"
 	receiptHook    = "cl/phase1/network/gossip GossipManager.newPubsubValidator, the gossipsub topic validator callback, after the topic name is parsed and before the fork digest gate, the topic conditions and decoding. Gossipsub has already decompressed the payload once to compute the message ID (cl/p2p msgId), dropped copies it has seen and passed the message through its validation queue. gossip_id is the 20-byte consensus-specs message-id, SHA256(MESSAGE_DOMAIN_VALID_SNAPPY + uint_to_bytes(uint64(len(topic))) + topic + snappy_decompress(data))[:20], with the invalid snappy domain and the raw data when decompression fails, as 0x hex. Only gossip from other peers is covered: messages this node published are accepted before this point, and req/resp by range or by root, the beacon API and the HTTP sync fallback are not covered"
 	decodeHook     = "cl/phase1/network/gossip GossipManager.newPubsubValidator around gossip.DecompressMessage and the service DecodeGossipMessage, snappy and SSZ together. A nil payload is rejected before decoding"
 	validationEnd  = "The call runs inline in the gossipsub validator callback, so submitted and admission are not_applicable. A nil error is accepted, an error marked IGNORE (also not synced and already seen) is ignored with reason other, any other error is rejected with reason invalid. The summary closes at the return. One still open two slots after the delivery is closed as pending with cause expired, and the call goes on"
@@ -381,12 +384,12 @@ func (c *CL) emitContext() {
 			attribute.String("receipt_after_deduplication", "yes"),
 			attribute.String("receipt_after_validation_queue", "yes"),
 			attribute.Slice("receive_sources", attribute.StringValue("gossip")),
-			attribute.Slice("publication_roles"),
+			attribute.Slice("publication_roles", attribute.StringValue(roleOriginator), attribute.StringValue(roleSubmission)),
 		)
 	}
 	block := coverage(KindBlock,
-		hook("handoff", "not_exposed", notPublished),
-		hook("network_result", "not_exposed", notPublished),
+		hook("handoff", "available", "cl/beacon/handler ApiHandler.broadcastBlockWithIntegrationWaitAndPublication, for every block POST (full and blinded), after the gossip or consensus validation and right before the SSZ encoding of the signed block."+handoff),
+		hook("network_result", "available", networkResult),
 		hook("receipt", "available", receiptHook),
 		hook("decode", "available", decodeHook+". beacon_block_root is not exposed: the validation hashes the signed block, not its message"),
 		hook("validation", "available", "cl/phase1/network/services blockService.ProcessMessage, from its first check to its return. It runs the gossip checks (seen and finalized gates, the parent lookup, the proposer index and signature, the bid checks) and then the import (state transition, fork choice insertion and database write), so the interval includes the import. A block that waits for its parent envelope or its data columns is scheduled for a later import and accepted. "+validationEnd),
@@ -395,8 +398,8 @@ func (c *CL) emitContext() {
 		hook("execution_validation", "not_applicable", stageless),
 	)
 	envelope := coverage(KindEnvelope,
-		hook("handoff", "not_exposed", notPublished),
-		hook("network_result", "not_exposed", notPublished),
+		hook("handoff", "available", "cl/beacon/handler ApiHandler.postEthV1BeaconExecutionPayloadEnvelope, at each of its two publish points (before or after the local import), after validation and right before the SSZ encoding of the signed envelope."+handoff),
+		hook("network_result", "available", networkResult),
 		hook("receipt", "available", receiptHook),
 		hook("decode", "available", decodeHook+". signed_envelope_root is not exposed"),
 		hook("validation", "available", "cl/phase1/network/services executionPayloadService.ProcessMessage, from its first check to its return. It runs the gossip checks (finalized and future slot gates, the block lookup, the seen check, the bid consistency checks, the builder signature) and then the import or its hand-off to a background import, so the interval can include the import. An envelope whose block is unknown is kept in the pending store and ignored with reason other; its later import reports no attempt. "+validationEnd),

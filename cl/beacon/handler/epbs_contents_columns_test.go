@@ -358,6 +358,9 @@ func (f *envelopeContentsFixture) recordPublish(ctx context.Context, forkDigest 
 	}
 	event.deadline, _ = ctx.Deadline()
 	f.record(event)
+	if topic == gossip.TopicNameExecutionPayload {
+		return gossipPublish(ctx, topic, event.err)
+	}
 	return event.err
 }
 

@@ -1097,6 +1097,7 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 			if err != nil {
 				log.Warn("Failed to compute beacon block root for self-build envelope", "err", err)
 			} else {
+				a.telemetry.Built(targetSlot, beaconBlockRoot)
 				if cached := gloasOptions.selfBuildPayload; cached != nil {
 					cachedReqs := cached.ExecutionRequests
 					if cachedReqs == nil {
@@ -3169,11 +3170,13 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 			return err
 		}
 	}
-	blkSSZ, err := blk.EncodeSSZ(nil)
+	blockRoot, err := blk.Block.HashSSZ()
 	if err != nil {
 		return err
 	}
-	blockRoot, err := blk.Block.HashSSZ()
+	publishCtx, publication := a.telemetry.SubmitBlock(ctx, blk.Block, blockRoot)
+	defer publication.Abandon()
+	blkSSZ, err := blk.EncodeSSZ(nil)
 	if err != nil {
 		return err
 	}
@@ -3311,7 +3314,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		return fmt.Errorf("%w: block conflicts with a previously validated proposal", errPublishedBlockValidation)
 	}
 	// Broadcast the block and its blobs
-	if err := a.publishGossip(ctx, gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
+	if err := a.publishGossip(publishCtx, gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
 		return err
 	}
 	if onBlockPublished != nil {

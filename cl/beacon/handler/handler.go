@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
 	"github.com/erigontech/erigon/cl/validator/committee_subscription"
@@ -300,6 +301,7 @@ type ApiHandler struct {
 
 	pqBlockProofs pqBlockPacker
 	pqAggregates  pqAggregateSource
+	telemetry     *telemetry.CL
 }
 
 // pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
@@ -452,6 +454,10 @@ func NewApiHandler(
 		pqBlockProofs:                      pqBlockProofs,
 		pqAggregates:                       pqAggregates,
 	}
+}
+
+func (a *ApiHandler) SetTelemetry(cl *telemetry.CL) {
+	a.telemetry = cl
 }
 
 func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(

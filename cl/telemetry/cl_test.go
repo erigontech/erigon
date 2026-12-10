@@ -202,6 +202,7 @@ func TestCLContext(t *testing.T) {
 		c := coverage[i].(map[string]any)
 		require.Equal(t, kind, c["object_kind"])
 		require.Equal(t, []any{"gossip"}, c["receive_sources"])
+		require.Equal(t, []any{"originator", "api_submission"}, c["publication_roles"])
 		hooks := c["hooks"].(map[string]any)
 		require.Len(t, hooks, 8)
 		for name, hook := range hooks {
@@ -211,7 +212,7 @@ func TestCLContext(t *testing.T) {
 			require.NotEmpty(t, description, name)
 			require.LessOrEqual(t, len(description), 2048, name)
 		}
-		for _, name := range []string{"receipt", "decode", "validation", "import"} {
+		for _, name := range []string{"handoff", "network_result", "receipt", "decode", "validation", "import"} {
 			require.Equal(t, "available", hooks[name].(map[string]any)["status"], name)
 		}
 	}

@@ -1242,10 +1242,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	if envelopeFirst {
+		publishCtx, publication := a.telemetry.SubmitEnvelope(workCtx, signedEnvelope.Message)
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
 		if err == nil {
-			err = a.gossipManager.PublishToForkDigest(workCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
+			err = a.gossipManager.PublishToForkDigest(publishCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
 		}
+		publication.Abandon()
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
@@ -1399,15 +1401,19 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && (!retrying || retry.GossipRequired) {
+		// The client may give up while the EL validates; the envelope is still published, within a slot.
+		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
+		publishCtx, publication := a.telemetry.SubmitEnvelope(publishCtx, signedEnvelope.Message)
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
 		if err != nil {
+			cancelPublish()
+			publication.Abandon()
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		// The client may give up while the EL validates; the envelope is still published, within a slot.
-		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
 		err = a.publishGossip(publishCtx, gossip.TopicNameExecutionPayload, encodedSSZ)
 		cancelPublish()
+		publication.Abandon()
 		if err != nil {
 			if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
 				a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{
