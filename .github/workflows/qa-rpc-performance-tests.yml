@@ -180,7 +180,6 @@ jobs:
 
       - name: Save Erigon datadir Directory
         if: matrix.client == 'erigon'
-        id: save_datadir_step
         run: |
           rm -rf $ERIGON_TESTBED_DATA_DIR || true
 
@@ -190,7 +189,6 @@ jobs:
             exit 1
           fi
           rm -f $ERIGON_TESTBED_DATA_DIR/logs/rpcdaemon.log || true
-          echo "datadir_saved=true" >> $GITHUB_OUTPUT
 
       - name: Kill any lingering rpcdaemon processes
         if: matrix.client == 'erigon'
@@ -210,7 +208,7 @@ jobs:
           fi
 
       - name: Run Migrations
-        if: matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'
+        if: matrix.client == 'erigon'
         working-directory: ${{ github.workspace }}/build/bin
         run: |
           set -euo pipefail
@@ -445,7 +443,7 @@ jobs:
           path: ${{ github.workspace }}/build/bin/erigon.log
 
       - name: Delete Erigon Testbed Data Directory
-        if: always() && matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'
+        if: always() && matrix.client == 'erigon'
         run: |
           rm -rf $ERIGON_TESTBED_DATA_DIR
 

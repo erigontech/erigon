@@ -83,7 +83,6 @@ jobs:
           python3 $ERIGON_QA_PATH/test_system/db-producer/pause_production.py || true
 
       - name: Save Erigon datadir Directory
-        id: save_datadir_step
         run: |
           rm -rf $ERIGON_TESTBED_DATA_DIR || true
 
@@ -92,7 +91,6 @@ jobs:
             echo "::error::Failed to mirror datadir from $ERIGON_REFERENCE_DATA_DIR to $ERIGON_TESTBED_DATA_DIR"
             exit 1
           fi
-          echo "datadir_saved=true" >> $GITHUB_OUTPUT
 
       - name: Run Migrations
         working-directory: ${{ github.workspace }}/build/bin
@@ -231,7 +229,7 @@ jobs:
           fi
 
       - name: Delete Erigon Testbed Data Directory
-        if: always() && steps.save_datadir_step.outputs.datadir_saved == 'true'
+        if: always()
         run: |
           rm -rf $ERIGON_TESTBED_DATA_DIR
 
