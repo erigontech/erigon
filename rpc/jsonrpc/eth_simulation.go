@@ -1551,7 +1551,6 @@ func (p *simulationPutDel) removeWrittenSlots(address accounts.Address, txNum ui
 			continue
 		}
 		seen[loc] = struct{}{}
-		// A write equal to the stored value left no mem batch entry, so the slot is removed from the view it was read from.
 		if err := p.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, loc.Value()), txNum, nil); err != nil {
 			return err
 		}
