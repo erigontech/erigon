@@ -495,7 +495,20 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if e.effectiveVersion() < clparams.GloasVersion && (e.BuilderDeposits.Len() > 0 || e.BuilderExits.Len() > 0) {
 		return errors.New("builder execution requests before gloas")
 	}
-	return nil
+	if e.effectiveVersion() < clparams.PQVersion {
+		return nil
+	}
+	e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits = nil, nil, nil
+	e.ensureLists()
+	pq := struct {
+		ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations"`
+		BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations"`
+		VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits"`
+	}{e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits}
+	if err := json.Unmarshal(b, &pq); err != nil {
+		return err
+	}
+	return e.validateListElements()
 }
 
 func coalesceExecutionRequestList[T solid.EncodableHashableSSZ](list, empty *solid.ListSSZ[T]) *solid.ListSSZ[T] {

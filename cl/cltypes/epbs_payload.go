@@ -840,12 +840,37 @@ type SignedExecutionPayloadEnvelope struct {
 	pq        bool
 }
 
+// NewSignedExecutionPayloadEnvelope creates an envelope that decodes the payload, the requests and the signature of version.
+func NewSignedExecutionPayloadEnvelope(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) *SignedExecutionPayloadEnvelope {
+	return &SignedExecutionPayloadEnvelope{
+		Message:   NewExecutionPayloadEnvelopeWithVersion(cfg, version),
+		beaconCfg: cfg,
+		pq:        version >= clparams.PQVersion,
+	}
+}
+
 func (s *SignedExecutionPayloadEnvelope) MarshalJSON() ([]byte, error) {
 	type plain SignedExecutionPayloadEnvelope
 	return json.Marshal(struct {
 		*plain
 		Signature hexutil.Bytes `json:"signature"`
 	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
+}
+
+// UnmarshalJSON decodes the signature of the version given to NewSignedExecutionPayloadEnvelope.
+func (s *SignedExecutionPayloadEnvelope) UnmarshalJSON(data []byte) error {
+	type plain SignedExecutionPayloadEnvelope
+	aux := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(s)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Signature == nil {
+		return nil
+	}
+	return solid.UnmarshalSignatureJSON(signatureVersion(s.pq), aux.Signature, &s.Signature, &s.XMSSSignature)
 }
 
 // ValidateForConfig checks structural and protocol constraints before hashing an envelope.

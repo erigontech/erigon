@@ -1013,9 +1013,10 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	blobDataIncluded := false
 	validation := BlockPublishingValidationGossip
+	version := a.executionPayloadEnvelopeVersion()
 	if canonical {
-		if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+		if r.Header.Get("Eth-Consensus-Version") != version.String() {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("the %s Eth-Consensus-Version header is required", version)).WriteTo(w)
 			return
 		}
 		value := r.Header.Get("Eth-Blob-Data-Included")
@@ -1034,7 +1035,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(w, r, contentType, blobDataIncluded)
+	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(w, r, contentType, blobDataIncluded, version)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -1491,11 +1492,21 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	})
 }
 
-func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter, r *http.Request, contentType string, blobDataIncluded bool) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
-	signedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(a.beaconChainCfg)}
+// executionPayloadEnvelopeVersion is the envelope schema of the network. There is no upgrade to PQ, so a network
+// with a PQ fork is PQ from genesis.
+func (a *ApiHandler) executionPayloadEnvelopeVersion() clparams.StateVersion {
+	if a.beaconChainCfg.PQForkEpoch != a.beaconChainCfg.FarFutureEpoch {
+		return clparams.PQVersion
+	}
+	return clparams.GloasVersion
+}
+
+func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter, r *http.Request, contentType string, blobDataIncluded bool, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
+	signedEnvelope := cltypes.NewSignedExecutionPayloadEnvelope(a.beaconChainCfg, version)
 	var contents *cltypes.SignedExecutionPayloadEnvelopeContents
 	if blobDataIncluded {
 		contents = newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, a.ethClock.GetCurrentSlot())
+		contents.SignedExecutionPayloadEnvelope = signedEnvelope
 	}
 	switch contentType {
 	case "application/json":
@@ -1516,10 +1527,10 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 			return nil, nil, err
 		}
 		if contents != nil {
-			if err := contents.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+			if err := contents.DecodeSSZStrict(octets, int(version)); err != nil {
 				return nil, nil, err
 			}
-		} else if err := signedEnvelope.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		} else if err := signedEnvelope.DecodeSSZStrict(octets, int(version)); err != nil {
 			return nil, nil, err
 		}
 	default:

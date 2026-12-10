@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
@@ -84,6 +86,45 @@ func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {
 	require.Len(t, env.XMSSSignature, clparams.XMSSSignatureSize)
 	require.Equal(t, hexutil.Encode(env.XMSSSignature), got["signature"])
 	requireJSONKeys(t, got["message"].(map[string]any)["execution_requests"], pqExecutionRequestsJSONKeys...)
+}
+
+// PQ envelope JSON decodes to the same envelope, with the XMSS signature and the PQ request lists.
+func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
+	requests := env.Message.ExecutionRequests
+	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}})
+	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Hash{3}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{4}})
+	want, err := env.EncodeSSZ(nil)
+	require.NoError(t, err)
+	enc, err := json.Marshal(env)
+	require.NoError(t, err)
+
+	decoded := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	require.NoError(t, json.Unmarshal(enc, decoded))
+	got, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	require.Error(t, json.Unmarshal(enc, NewSignedExecutionPayloadEnvelope(cfg, clparams.GloasVersion)))
+}
+
+func TestBlockContentsPQJSON(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := decodePQBlock(t, pqBlock52, "0x5fe555fe5f6e39e47b391ae969415b58ff649bc499f4598acd6e866ac9464454", "0xa413ab51a60df40a287e9c889b57201fa77028450b784512e8bca7595232cad1")
+	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
+	contents := NewGloasBlockContents(cfg, 0)
+	contents.Block, contents.ExecutionPayloadEnvelope = block.Block, env.Message
+
+	got := toJSONMap(t, contents)
+	requireJSONKeys(t, got, "block", "execution_payload_envelope", "kzg_proofs", "blobs")
+	requireJSONKeys(t, got["block"], "slot", "proposer_index", "parent_root", "state_root", "body")
+	envelope := got["execution_payload_envelope"]
+	requireJSONKeys(t, envelope, "payload", "execution_requests", "builder_index", "beacon_block_root", "parent_beacon_block_root")
+	requireJSONKeys(t, envelope.(map[string]any)["execution_requests"], pqExecutionRequestsJSONKeys...)
 }
 
 func TestPQSignedMessagesJSON(t *testing.T) {
