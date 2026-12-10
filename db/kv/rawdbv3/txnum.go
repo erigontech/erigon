@@ -73,9 +73,13 @@ func (d *DefaultTxBlockIndex) MaxTxNum(_ context.Context, tx kv.Tx, c kv.Cursor,
 		}
 		defer c.Close()
 	}
-	var k [8]byte
-	binary.BigEndian.PutUint64(k[:], blockNum)
-	_, v, err := c.SeekExact(k[:])
+	return maxTxNumAt(c, make([]byte, 8), blockNum)
+}
+
+// maxTxNumAt reuses k as the seek key: a key passed through kv.Cursor escapes to the heap.
+func maxTxNumAt(c kv.Cursor, k []byte, blockNum uint64) (maxTxNum uint64, ok bool, err error) {
+	binary.BigEndian.PutUint64(k, blockNum)
+	_, v, err := c.SeekExact(k)
 	if err != nil {
 		return 0, false, err
 	}
@@ -113,13 +117,14 @@ func (d *DefaultTxBlockIndex) BlockNumber(ctx context.Context, tx kv.Tx, txNum u
 		return 0, false, nil
 	}
 
+	k := make([]byte, 8)
 	if lastBlockNum > uint64(math.MaxInt32) {
 		panic(fmt.Sprintf("block number is too big: %d", lastBlockNum))
 	}
 
 	{
 		// check genesis block
-		firstMaxTxNum, ok, err := d.MaxTxNum(ctx, tx, c, 0)
+		firstMaxTxNum, ok, err := maxTxNumAt(c, k, 0)
 		if err != nil {
 			return 0, false, fmt.Errorf("DefaultReadTxNumFunc first maxtxnum error: %w", err)
 		}
@@ -147,7 +152,7 @@ func (d *DefaultTxBlockIndex) BlockNumber(ctx context.Context, tx kv.Tx, txNum u
 			return false
 		}
 		var maxTxNum uint64
-		maxTxNum, ok, err = d.MaxTxNum(ctx, tx, c, uint64(sblk))
+		maxTxNum, ok, err = maxTxNumAt(c, k, uint64(sblk))
 		if err != nil {
 			return true
 		}

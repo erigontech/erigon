@@ -1,10 +1,10 @@
 module github.com/erigontech/erigon
 
-go 1.27.0
+go 1.27.4
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
-replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
+replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261209102031-115416446e81
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -18,11 +18,11 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/envpprof v1.5.0
-	github.com/anacrolix/generics v0.2.0
+	github.com/anacrolix/generics v0.3.0
 	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
-	github.com/anacrolix/missinggo/v2 v2.12.0
+	github.com/anacrolix/missinggo/v2 v2.13.0
 	github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1
-	github.com/anacrolix/torrent v1.63.0
+	github.com/anacrolix/torrent v1.65.1-0.20261209063452-0712c22f84a1
 	github.com/benesch/cgosymbolizer v0.0.0-20190515212042-bec6fe6e597b
 	github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
 	github.com/cenkalti/backoff/v4 v4.3.0
@@ -135,7 +135,7 @@ require (
 	github.com/anacrolix/missinggo v1.3.0 // indirect
 	github.com/anacrolix/missinggo/perf v1.0.0 // indirect
 	github.com/anacrolix/mmsg v1.0.1 // indirect
-	github.com/anacrolix/multiless v0.4.0 // indirect
+	github.com/anacrolix/multiless v0.5.0 // indirect
 	github.com/anacrolix/stm v0.5.0 // indirect
 	github.com/anacrolix/upnp v0.1.4 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect

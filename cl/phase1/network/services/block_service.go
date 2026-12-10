@@ -1025,13 +1025,14 @@ func (b *blockService) computeBlockValidationContext(parentRoot common.Hash, slo
 		}
 	}
 
-	parentState, err := b.forkchoiceStore.GetStateAtBlockRoot(parentRoot)
+	parentState, release, err := b.forkchoiceStore.GetPooledStateAtBlockRoot(parentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: get parent block state: %w", ErrIgnore, err)
 	}
 	if parentState == nil {
 		return nil, fmt.Errorf("%w: parent block state not found", ErrIgnore)
 	}
+	defer release()
 	// The latest bid is read before advancing, as the fork upgrade may rewrite it.
 	bid := parentState.GetLatestExecutionPayloadBid()
 	if err := transition.DefaultMachine.ProcessSlots(parentState, slot); err != nil {
@@ -1342,7 +1343,7 @@ func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
 	}()
 	start := time.Now()
 	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if err := b.forkchoiceStore.OnAttesterSlashing(a, false, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 			log.Debug("bad attester slashing received", "err", err)
 		}
 		return true

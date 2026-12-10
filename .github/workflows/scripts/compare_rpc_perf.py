@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare the rpc_perf JSON reports of several clients as a Markdown summary.
 
-Reads every ``<client>-<label>-result.json`` under ``--results-dir`` and prints an
+Reads every ``<client>-<label>-result.json`` under ``--results-dir`` and prints the
+version of each client that reports one (``clientVersion``), then an
 overview for each of p50, p90, p95 and max, with the latency of each client and the
 status of Erigon per test label and QPS step, then, per test label and QPS step, the
 p50, p95 and max latency of each client, followed by its rows by method (mixed, run with
@@ -82,6 +83,21 @@ def load_patterns(root):
         if pattern.get("clients"):
             patterns.setdefault(os.path.basename(path)[len(client) + 1:-len("-result.json")], pattern)
     return patterns
+
+
+def load_versions(root):
+    versions = {}
+    for path in sorted(glob.glob(os.path.join(root, "**", "*-result.json"), recursive=True)):
+        with open(path, encoding="utf-8") as fh:
+            configuration = json.load(fh)["configuration"]
+        if configuration.get("clientVersion"):
+            versions[configuration["testingDaemon"]] = configuration["clientVersion"]
+    return versions
+
+
+def render_versions(versions):
+    rows = [f"| {c} | {versions[c]} |" for c in sorted(versions, key=lambda c: (client_rank(c), c))]
+    return "\n".join(["| Client | Version |", "|---|---|"] + rows + [""])
 
 
 def load_apis(repetitions):
@@ -344,6 +360,9 @@ def main():
     print("## RPC Performance Comparison (latest block)\n")
     for client in add_lost(results, clients):
         print(f"⚠️ {client}: no results, its job ended before uploading them (e.g. the runner was lost).\n")
+    versions = load_versions(args.results_dir)
+    if versions:
+        print(render_versions(versions))
     overview = overview_results(results)
     steps = [s for clients in overview.values() for qps in clients.values() for s in qps.values() if s]
     overviews = [render_overview(overview, percentile) for percentile in ("p50", "p90", "p95", "max")
