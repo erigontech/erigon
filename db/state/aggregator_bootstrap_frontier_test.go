@@ -64,4 +64,26 @@ func TestVisibleFilesAligned_HistoryThatLostItsOldestInWindowFileIsHoled(t *test
 	_, _, stoppedBy := agg.VisibleGap()
 	require.Equal(t, "accounts:history:holed", stoppedBy)
 }
+// A view clamped below the files is the state execution must not run on: it
+// computes commitment from a stale view and persists a verdict rejecting a valid
+// block. The DB can be whole while that is true, so a check that only compares
+// the files against the DB passes and the run proceeds.
+func TestCheckExecutable_RefusesWhileReadsStopBeforeTheFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), all)
+	generateCommitmentFile(t, agg.Dirs(), all)
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
 
+	visibleEnd, filesEnd, _ := agg.VisibleGap()
+	require.Less(t, visibleEnd, filesEnd, "the holed index clamped the view")
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		err := agg.CheckExecutable(tx)
+		require.ErrorContains(t, err, "a gap in files")
+		require.ErrorContains(t, err, "logaddrs:holed")
+		return nil
+	}))
+}

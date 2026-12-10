@@ -4115,6 +4115,12 @@ func (a *Aggregator) CheckExecutable(tx kv.Tx) error {
 	defer at.Close()
 	err := at.CheckFilesDBGap(tx)
 	if err == nil {
+		// A whole DB says nothing about whether a read reaches the files: the view
+		// can stop below them on its own, and execution through that computes from
+		// a stale view just the same.
+		err = at.AssertFilesGap()
+	}
+	if err == nil {
 		return nil
 	}
 	if visibleEnd, filesEnd, stoppedBy := a.VisibleGap(); stoppedBy != "" {
