@@ -335,6 +335,20 @@ func TestStateAtEmptySlotSyncCommittees(t *testing.T) {
 	testEmptySlotFullState(t, f)
 }
 
+func TestSyncCommitteesRejectEpochOutsideStatePeriod(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/"+strconv.FormatUint(blocks[0].Block.Slot, 10)+"/sync_committees?epoch=99999999", nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
 func TestStateAtEmptySlotElectraQueues(t *testing.T) {
 	const slot = 8288
 	f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
@@ -412,7 +426,7 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 	}{
 		{name: "committees of an epoch without a seed", version: clparams.Phase0Version, slot: 8300, endpoint: "/committees?epoch=99999999", status: http.StatusBadRequest},
 		{name: "sync committees before Altair", version: clparams.Phase0Version, slot: 8300, endpoint: "/sync_committees", status: http.StatusNotFound},
-		{name: "sync committees of another period", version: clparams.CapellaVersion, slot: 8352, endpoint: "/sync_committees?epoch=99999999"},
+		{name: "sync committees of another period", version: clparams.CapellaVersion, slot: 8352, endpoint: "/sync_committees?epoch=99999999", status: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEmptySlotFixture(t, tc.version, tc.slot)
@@ -422,10 +436,7 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 				return f.parent.Copy()
 			}
 			status, out := f.do(t, http.MethodGet, f.path(tc.endpoint), nil, "")
-			if tc.status != 0 {
-				require.Equal(t, tc.status, status, string(out))
-			}
-			require.NotEqual(t, http.StatusOK, status, string(out))
+			require.Equal(t, tc.status, status, string(out))
 			require.Zero(t, built.Load())
 		})
 	}

@@ -571,7 +571,7 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	case statePeriod + 1:
 		return true, nil
 	}
-	return false, errors.New("epoch is outside the sync committee period of the state")
+	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 }
 
 func (a *ApiHandler) listSyncCommittee(syncCommittee *solid.SyncCommittee) (*syncCommitteesResponse, error) {
