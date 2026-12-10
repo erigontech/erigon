@@ -868,6 +868,9 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	if status == execution_client.PayloadStatusInvalidated {
 		payload.roots = nil
 		f.invalidatedExecutionPayloads.Store(hash, payload)
+		// A retained head can still use this payload after all its beacon roots are pruned.
+		f.invalidateCachedHead()
+		f.selectedHead.Store(nil)
 	} else if f.executionPayloadStatus != nil && !f.executionHashMarkedInvalid(hash) {
 		f.executionPayloadStatus.Add(hash, status)
 	}

@@ -2621,6 +2621,45 @@ func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
 	require.True(t, store.IsHeadOptimistic())
 }
 
+func TestGloasHeadFallsBackWhenPrunedParentPayloadIsRejected(t *testing.T) {
+	tree := newViabilityTree(t)
+	store := tree.store
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	store.invalidatedExecutionPayloads = new(sync.Map)
+	graph := optimisticTestGraph{
+		payloadVoteForkGraph: payloadVoteForkGraph{ForkGraph: tree.graph, hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool)},
+		cfg:                  store.beaconCfg,
+		blocks:               tree.graph.blocks,
+	}
+	store.forkGraph = graph
+	parentRoot, tip := common.Hash{1}, common.Hash{2}
+	payload := &cltypes.Eth1Block{SlotNumber: 1, BlockHash: common.Hash{11}}
+	graph.addBlock(parentRoot, payload)
+	status, retained := store.RecordGloasPayloadResult(parentRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+	justified := graph.blocks[tree.justified.Root]
+	justified.Block.ParentRoot = parentRoot
+	justified.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = payload.BlockHash
+	tree.graph.headers[tree.justified.Root] = justified.SignedBeaconBlockHeader().Header
+	tree.add(tip, tree.justified.Root, 65, false, true)
+	store.queuePrune(justified.Block.Slot)
+	store.drainQueuedWork()
+	require.False(t, graph.IsBlockRetained(parentRoot))
+
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	require.Equal(t, payload.BlockHash, store.GetHeadExecutionHash(head))
+	require.True(t, store.IsHeadOptimistic())
+
+	require.True(t, store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, store.IsHeadOptimistic(), "the justified fallback must be published as optimistic")
+	head, _, err = store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: tree.justified.Root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+}
+
 func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	v := newViabilityTree(t)
 	f, justified := v.store, v.justified.Root
