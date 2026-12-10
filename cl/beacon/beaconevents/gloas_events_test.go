@@ -35,8 +35,8 @@ func TestVersionedGloasOperationEventsJSONShape(t *testing.T) {
 	sub := emitter.Operation().Subscribe(ch)
 	defer sub.Unsubscribe()
 
-	emitter.Operation().SendPayloadAttestationMessage(&PayloadAttestationMessageData{})
-	emitter.Operation().SendExecutionPayloadBid(&SignedExecutionPayloadBidData{})
+	emitter.Operation().SendPayloadAttestationMessage(&VersionedPayloadAttestationMessage{Version: "gloas", Data: &PayloadAttestationMessageData{}})
+	emitter.Operation().SendExecutionPayloadBid(&VersionedSignedExecutionPayloadBid{Version: "gloas", Data: &SignedExecutionPayloadBidData{}})
 
 	for range 2 {
 		event := <-ch
@@ -115,7 +115,7 @@ func TestGloasEventFeedsDoNotBlockOnSlowSubscriber(t *testing.T) {
 				return sub.Unsubscribe
 			},
 			send: func(emitter *EventEmitter) int {
-				return emitter.Operation().SendPayloadAttestationMessage(&PayloadAttestationMessageData{})
+				return emitter.Operation().SendPayloadAttestationMessage(&VersionedPayloadAttestationMessage{})
 			},
 		},
 		{
@@ -125,7 +125,7 @@ func TestGloasEventFeedsDoNotBlockOnSlowSubscriber(t *testing.T) {
 				return sub.Unsubscribe
 			},
 			send: func(emitter *EventEmitter) int {
-				return emitter.Operation().SendExecutionPayloadBid(&SignedExecutionPayloadBidData{})
+				return emitter.Operation().SendExecutionPayloadBid(&VersionedSignedExecutionPayloadBid{})
 			},
 		},
 		{

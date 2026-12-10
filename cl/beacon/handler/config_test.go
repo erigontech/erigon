@@ -86,6 +86,17 @@ func TestGetSpecHoodiGlamsterdam(t *testing.T) {
 	require.JSONEq(t, `[{"EPOCH":"143616","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
 
+func TestGetSpecPQCommitteeCounts(t *testing.T) {
+	config, network, err := clparams.CustomConfig(filepath.Join("..", "..", "clparams", "testdata", "pq_devnet_config.yaml"))
+	require.NoError(t, err)
+	spec := specData(t, &config, &network)
+	require.JSONEq(t, `["1","2","4","8","16"]`, string(spec["X_COMMITTEE_COUNTS"]))
+	require.JSONEq(t, `"16"`, string(spec["X_MAX_COMMITTEE_COUNT_PER_SLOT"]))
+
+	network2, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	require.JSONEq(t, `[]`, string(specData(t, mainnet, network2)["X_COMMITTEE_COUNTS"]))
+}
+
 func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	spec := specData(t, config, network)

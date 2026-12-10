@@ -42,6 +42,8 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -53,8 +55,6 @@ var stringsBuilderPool = &sync.Pool{
 }
 
 type validatorStatus int
-
-var validatorJsonTemplate = "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
 
 const (
 	validatorPendingInitialized validatorStatus = 1  //"pending_initialized"
@@ -685,7 +685,6 @@ func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorE
 	first := true
 	var err error
 	appendValidator := func(i int, v solid.ValidatorView, balance uint64) bool {
-		// "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
 		status := validatorStatusFromValidator(v, stateEpoch, balance)
 		if shouldStatusBeFiltered(status, filterStatuses) {
 			return true
@@ -696,20 +695,7 @@ func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorE
 			}
 		}
 		first = false
-		// if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, i, status.String(), balances.Get(i), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
-		// 	return false
-		// }
-		if _, err = b.WriteString("{\"index\":\"" + strconv.FormatUint(uint64(i), 10) +
-			"\",\"status\":\"" + status.String() +
-			"\",\"balance\":\"" + strconv.FormatUint(balance, 10) +
-			"\",\"validator\":{\"pubkey\":\"" + common.Bytes48(v.PublicKey()).Hex() +
-			"\",\"withdrawal_credentials\":\"" + v.WithdrawalCredentials().Hex() +
-			"\",\"effective_balance\":\"" + strconv.FormatUint(v.EffectiveBalance(), 10) +
-			"\",\"slashed\":" + strconv.FormatBool(v.Slashed()) +
-			",\"activation_eligibility_epoch\":\"" + strconv.FormatUint(v.ActivationEligibilityEpoch(), 10) +
-			"\",\"activation_epoch\":\"" + strconv.FormatUint(v.ActivationEpoch(), 10) +
-			"\",\"exit_epoch\":\"" + strconv.FormatUint(v.ExitEpoch(), 10) +
-			"\",\"withdrawable_epoch\":\"" + strconv.FormatUint(v.WithdrawableEpoch(), 10) + "\"}}"); err != nil {
+		if _, err = b.WriteString(validatorEntryJSON(uint64(i), status, balance, v)); err != nil {
 			return false
 		}
 
@@ -732,6 +718,26 @@ func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorE
 	}
 }
 
+// validatorEntryJSON gives the same validator object as solid.Validator.MarshalJSON.
+func validatorEntryJSON(index uint64, status validatorStatus, balance uint64, v solid.ValidatorView) string {
+	pubkey := v.PublicKeyBytes()
+	vrfRoot := ""
+	if len(pubkey) == length.Hash {
+		vrfRoot = "\",\"vrf_root\":\"" + v.VrfRoot().Hex()
+	}
+	return "{\"index\":\"" + strconv.FormatUint(index, 10) +
+		"\",\"status\":\"" + status.String() +
+		"\",\"balance\":\"" + strconv.FormatUint(balance, 10) +
+		"\",\"validator\":{\"pubkey\":\"" + hexutil.Encode(pubkey) + vrfRoot +
+		"\",\"withdrawal_credentials\":\"" + v.WithdrawalCredentials().Hex() +
+		"\",\"effective_balance\":\"" + strconv.FormatUint(v.EffectiveBalance(), 10) +
+		"\",\"slashed\":" + strconv.FormatBool(v.Slashed()) +
+		",\"activation_eligibility_epoch\":\"" + strconv.FormatUint(v.ActivationEligibilityEpoch(), 10) +
+		"\",\"activation_epoch\":\"" + strconv.FormatUint(v.ActivationEpoch(), 10) +
+		"\",\"exit_epoch\":\"" + strconv.FormatUint(v.ExitEpoch(), 10) +
+		"\",\"withdrawable_epoch\":\"" + strconv.FormatUint(v.WithdrawableEpoch(), 10) + "\"}}"
+}
+
 func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListSSZ, validators *solid.ValidatorSet, finalized bool, optimistic bool) (*beaconhttp.BeaconResponse, error) {
 	var b strings.Builder
 	var err error
@@ -742,7 +748,7 @@ func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListS
 	v := validators.Get(int(idx))
 	status := validatorStatusFromValidator(v, stateEpoch, balances.Get(int(idx)))
 
-	if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, idx, status.String(), balances.Get(int(idx)), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
+	if _, err = b.WriteString(validatorEntryJSON(idx, status, balances.Get(int(idx)), v)); err != nil {
 		return nil, err
 	}
 

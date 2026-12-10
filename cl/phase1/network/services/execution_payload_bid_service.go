@@ -330,7 +330,10 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
 		return err
 	}
-	s.emitters.Operation().SendExecutionPayloadBid(msg)
+	s.emitters.Operation().SendExecutionPayloadBid(&beaconevents.VersionedSignedExecutionPayloadBid{
+		Version: s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).String(),
+		Data:    msg,
+	})
 	log.Trace("Processed execution payload bid via gossip", "slot", slot, "builderIndex", builderIndex,
 		"value", bid.Value, "parentBlockHash", bid.ParentBlockHash)
 	return nil

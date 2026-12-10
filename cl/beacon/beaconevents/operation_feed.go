@@ -92,18 +92,18 @@ func (f *operationFeed) SendDataColumnSidecar(value *DataColumnSidecarData) int 
 }
 
 // SendPayloadAttestationMessage emits a payload_attestation_message event. [New in Gloas:EIP7732]
-func (f *operationFeed) SendPayloadAttestationMessage(value *PayloadAttestationMessageData) int {
+func (f *operationFeed) SendPayloadAttestationMessage(value *VersionedPayloadAttestationMessage) int {
 	return f.feed.TrySend(&EventStream{
 		Event: OpPayloadAttestationMessage,
-		Data:  &VersionedPayloadAttestationMessage{Version: "gloas", Data: value},
+		Data:  value,
 	})
 }
 
 // SendExecutionPayloadBid emits an execution_payload_bid event. [New in Gloas:EIP7732]
-func (f *operationFeed) SendExecutionPayloadBid(value *SignedExecutionPayloadBidData) int {
+func (f *operationFeed) SendExecutionPayloadBid(value *VersionedSignedExecutionPayloadBid) int {
 	return f.feed.TrySend(&EventStream{
 		Event: OpExecutionPayloadBid,
-		Data:  &VersionedSignedExecutionPayloadBid{Version: "gloas", Data: value},
+		Data:  value,
 	})
 }
 

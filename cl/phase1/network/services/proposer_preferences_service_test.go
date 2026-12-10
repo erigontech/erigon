@@ -40,7 +40,8 @@ func setupProposerPreferencesService(t *testing.T, ctrl *gomock.Controller) (*pr
 	beaconCfg.SlotsPerEpoch = 32
 	beaconCfg.SlotsPerHistoricalRoot = 8192
 	beaconCfg.MinSeedLookahead = 1
-	beaconCfg.GloasForkEpoch = 0
+	beaconCfg.AltairForkEpoch, beaconCfg.BellatrixForkEpoch, beaconCfg.CapellaForkEpoch, beaconCfg.DenebForkEpoch = 0, 0, 0, 0
+	beaconCfg.ElectraForkEpoch, beaconCfg.FuluForkEpoch, beaconCfg.GloasForkEpoch = 0, 0, 0
 	beaconCfg.ValidatorRegistryLimit = 1024
 	forkChoiceMock := &forkchoice_mock.ForkChoiceStorageMock{
 		Headers:             map[common.Hash]*cltypes.BeaconBlockHeader{},
