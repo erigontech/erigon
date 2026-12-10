@@ -56,13 +56,8 @@ func CalcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeader
 }
 
 func calcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeaderTime uint64, blobConfig params.BlobConfig) uint64 {
-	var parentExcessBlobGas, parentBlobGasUsed uint64
-	if parent.ExcessBlobGas != nil {
-		parentExcessBlobGas = *parent.ExcessBlobGas
-	}
-	if parent.BlobGasUsed != nil {
-		parentBlobGasUsed = *parent.BlobGasUsed
-	}
+	parentExcessBlobGas := common.Deref(parent.ExcessBlobGas)
+	parentBlobGasUsed := common.Deref(parent.BlobGasUsed)
 	targetBlobGas := blobConfig.Target * params.GasPerBlob
 
 	if parentExcessBlobGas+parentBlobGasUsed < targetBlobGas {

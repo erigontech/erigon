@@ -451,10 +451,8 @@ func (e *ExecModule) unwindIfNeeded(
 				if !errors.Is(err, rules.ErrInvalidBlock) {
 					return nil, nil, err
 				}
-				rejected := &RejectedHeaders{Hashes: make([]common.Hash, i+1), ParentHash: h.ParentHash}
-				for j, block := range newCanonicals[:i+1] {
-					rejected.Hashes[j] = block.hash
-				}
+				hashes := common.SliceMap(newCanonicals[:i+1], func(entry *canonicalEntry) common.Hash { return entry.hash })
+				rejected := &RejectedHeaders{Hashes: hashes, ParentHash: h.ParentHash}
 				result := &ForkChoiceResult{Status: ExecutionStatusBadBlock, ValidationError: err.Error(), RejectedHeaders: rejected}
 				parentValid := e.IsValidated(h.ParentHash)
 				// The parent at the fork point is canonical. Execution may still be behind it.
