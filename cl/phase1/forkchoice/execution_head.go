@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // GetExecutionHead resolves the execution hash for a Gloas fork-choice node.
@@ -74,6 +75,7 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, valid bool, er
 	if payload == nil {
 		return false
 	}
+	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
 	f.invalidateGloasPayloadLocked(hash, payload.parentHash, invalid)
 	return true
 }

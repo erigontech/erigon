@@ -543,20 +543,29 @@ func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
 }
 
 func TestGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
-	for name, status := range map[string]*engine_types.PayloadStatus{
-		"null hash": {Status: engine_types.InvalidStatus},
-		"zero hash": {Status: engine_types.InvalidStatus, LatestValidHash: new(common.Hash)},
-		"ancestor":  {Status: engine_types.InvalidStatus, LatestValidHash: &common.Hash{1}},
+	for name, tc := range map[string]struct {
+		latestValidHash *common.Hash
+		validationError *engine_types.StringifiedError
+		payloadID       *hexutil.Bytes
+	}{
+		"null hash": {},
+		"zero hash": {latestValidHash: new(common.Hash)},
+		"ancestor":  {latestValidHash: &common.Hash{1}},
 		"with reason": {
-			Status:          engine_types.InvalidStatus,
-			LatestValidHash: &common.Hash{1},
-			ValidationError: engine_types.NewStringifiedErrorFromString("invalid state root"),
+			latestValidHash: &common.Hash{1},
+			validationError: engine_types.NewStringifiedErrorFromString("invalid state root"),
 		},
+		"unexpected payload ID": {latestValidHash: &common.Hash{1}, payloadID: engine_types.ConvertPayloadId(1)},
 	} {
+		status := &engine_types.PayloadStatus{
+			Status:          engine_types.InvalidStatus,
+			LatestValidHash: tc.latestValidHash,
+			ValidationError: tc.validationError,
+		}
 		for _, fastConfirmation := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fastConfirmation=%t", name, fastConfirmation), func(t *testing.T) {
 				client := &ExecutionClientEngine{EnableFastConfirmation: fastConfirmation, engine: &fcuEngineStub{
-					response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status},
+					response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status, PayloadId: tc.payloadID},
 				}}
 				valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, clparams.GloasVersion)
 				require.False(t, valid)

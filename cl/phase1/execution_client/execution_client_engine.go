@@ -201,7 +201,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, final
 		return false, nil
 	}
 	err = checkPayloadStatus(resp.PayloadStatus)
-	if version >= clparams.GloasVersion && resp.PayloadStatus.Status == engine_types.InvalidStatus && resp.PayloadId == nil {
+	if version >= clparams.GloasVersion && resp.PayloadStatus.Status == engine_types.InvalidStatus {
 		return false, invalidPayloadError(version, resp.PayloadStatus.LatestValidHash, err)
 	}
 	if err != nil {
