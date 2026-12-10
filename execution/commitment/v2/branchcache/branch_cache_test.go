@@ -789,6 +789,7 @@ func fillTailTo(c *BranchCache, n int) {
 }
 
 func TestBranchCacheFillGrowsTailOnEviction(t *testing.T) {
+	withTailGrowBudget(t)
 	c := NewBranchCache(tailStartCapacity * tailGrowFactor)
 	t.Cleanup(c.Close)
 	data := []byte("branch")
@@ -807,6 +808,181 @@ func TestBranchCacheFillGrowsTailOnEviction(t *testing.T) {
 	got, _, ok := c.Get(key)
 	require.True(t, ok)
 	require.Equal(t, data, got)
+}
+
+func makeShardTailKeys(shard, mask uint32, count int, tag byte) [][]byte {
+	keys := make([][]byte, 0, count)
+	for i := uint32(0); len(keys) < count; i++ {
+		k := binary.BigEndian.AppendUint32([]byte{tag}, i)
+		if (u64ident(maphash.Hash(k))>>16)&mask == shard {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func pickDisjointStripeKey(c *BranchCache, shard, mask uint32, tag byte, avoid ...[]byte) []byte {
+	used := make(map[*sync.Mutex]bool, len(avoid))
+	for _, k := range avoid {
+		used[c.putStripe(k)] = true
+	}
+	for i := uint32(0); ; i++ {
+		k := binary.BigEndian.AppendUint32([]byte{tag}, i)
+		if (u64ident(maphash.Hash(k))>>16)&mask == shard && !used[c.putStripe(k)] {
+			return k
+		}
+	}
+}
+
+func TestBranchCacheFillKeepsSkippedGrowthCheck(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	withTailGrowBudget(t)
+
+	const (
+		shards   = 4
+		mask     = shards - 1
+		perShard = tailStartCapacity / shards
+	)
+	c := NewBranchCache(tailStartCapacity * tailGrowFactor)
+	t.Cleanup(c.Close)
+	tail := c.tailForWrite()
+
+	old, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](shards, tailStartCapacity, tailStartCapacity, u64ident)
+	require.NoError(t, err)
+	tail.cur.Store(old)
+
+	data := []byte("branch")
+	s0 := makeShardTailKeys(0, mask, perShard-1, 0x01)
+	s1 := makeShardTailKeys(1, mask, perShard, 0x02)
+	s2 := makeShardTailKeys(2, mask, perShard, 0x03)
+	s3 := makeShardTailKeys(3, mask, perShard, 0x04)
+	for _, group := range [][][]byte{s0, s1, s2, s3} {
+		for _, k := range group {
+			c.Fill(k, data, 1, 1)
+		}
+	}
+	require.Equal(t, tailStartCapacity-1, old.Len())
+
+	holdKey := pickDisjointStripeKey(c, 1, mask, 0x11)
+	s2Evict := pickDisjointStripeKey(c, 2, mask, 0x12, holdKey)
+	s0Fill := pickDisjointStripeKey(c, 0, mask, 0x10, holdKey, s2Evict)
+	s3Evict := pickDisjointStripeKey(c, 3, mask, 0x13, holdKey, s2Evict, s0Fill)
+
+	holdingShard1, releaseShard1 := make(chan struct{}), make(chan struct{})
+	var holdOnce atomic.Bool
+	holdOnce.Store(true)
+	old.SetOnEvict(func(_ uint64, _ *branchCacheEntry) {
+		if holdOnce.CompareAndSwap(true, false) {
+			close(holdingShard1)
+			<-releaseShard1
+		}
+	})
+
+	var tasks sync.WaitGroup
+	holdDone := make(chan struct{})
+	tasks.Go(func() {
+		defer close(holdDone)
+		old.Add(maphash.Hash(holdKey), &branchCacheEntry{data: data, step: 1, txN: 1})
+	})
+	select {
+	case <-holdingShard1:
+	case <-holdDone:
+		t.Fatal("holder returned before locking shard 1")
+	}
+
+	checkerStarted := make(chan struct{})
+	tasks.Go(func() {
+		close(checkerStarted)
+		c.Fill(s2Evict, data, 1, 1)
+	})
+	<-checkerStarted
+	for range 16 {
+		runtime.Gosched()
+	}
+
+	c.Fill(s0Fill, data, 1, 1)
+	c.Fill(s3Evict, data, 1, 1)
+
+	close(releaseShard1)
+	tasks.Wait()
+
+	require.Equal(t, uint32(tailStartCapacity*tailGrowFactor), tail.curCap.Load())
+}
+
+func TestBranchCacheFillRechecksCapacityUnderResizeLock(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	withTailGrowBudget(t)
+
+	const (
+		shards   = 4
+		mask     = shards - 1
+		perShard = tailStartCapacity / shards
+	)
+	c := NewBranchCache(tailStartCapacity * tailGrowFactor)
+	t.Cleanup(c.Close)
+	tail := c.tailForWrite()
+
+	old, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](shards, tailStartCapacity, tailStartCapacity, u64ident)
+	require.NoError(t, err)
+	tail.cur.Store(old)
+
+	data := []byte("branch")
+	s0 := makeShardTailKeys(0, mask, perShard, 0x21)
+	s1 := makeShardTailKeys(1, mask, perShard, 0x22)
+	s2 := makeShardTailKeys(2, mask, perShard, 0x23)
+	s3 := makeShardTailKeys(3, mask, perShard, 0x24)
+	for _, group := range [][][]byte{s0, s1, s2, s3} {
+		for _, k := range group {
+			c.Fill(k, data, 1, 1)
+		}
+	}
+	require.Equal(t, tailStartCapacity, old.Len())
+	budgetBefore := cachebudget.Global.Used()
+
+	holdKey := pickDisjointStripeKey(c, 3, mask, 0x33)
+	s0Evict := pickDisjointStripeKey(c, 0, mask, 0x30, holdKey, s0[1])
+
+	holdingShard3, releaseShard3 := make(chan struct{}), make(chan struct{})
+	var holdOnce atomic.Bool
+	holdOnce.Store(true)
+	old.SetOnEvict(func(_ uint64, _ *branchCacheEntry) {
+		if holdOnce.CompareAndSwap(true, false) {
+			close(holdingShard3)
+			<-releaseShard3
+		}
+	})
+
+	var tasks sync.WaitGroup
+	holdDone := make(chan struct{})
+	tasks.Go(func() {
+		defer close(holdDone)
+		old.Add(maphash.Hash(holdKey), &branchCacheEntry{data: data, step: 1, txN: 1})
+	})
+	select {
+	case <-holdingShard3:
+	case <-holdDone:
+		t.Fatal("holder returned before locking shard 3")
+	}
+
+	checkerStarted := make(chan struct{})
+	tasks.Go(func() {
+		close(checkerStarted)
+		c.Fill(s0Evict, data, 1, 1)
+	})
+	<-checkerStarted
+	for range 16 {
+		runtime.Gosched()
+	}
+
+	c.Invalidate(s0[1])
+
+	close(releaseShard3)
+	tasks.Wait()
+
+	require.Equal(t, uint32(tailStartCapacity), tail.curCap.Load())
+	require.Equal(t, budgetBefore, cachebudget.Global.Used())
 }
 
 func TestBranchCacheTailGrowKeepsCommittedChanges(t *testing.T) {

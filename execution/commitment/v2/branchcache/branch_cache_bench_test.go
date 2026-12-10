@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/erigontech/erigon/common/cachebudget"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -60,7 +61,7 @@ func BenchmarkBranchCachePrefetch(b *testing.B) {
 		transfers = append(transfers, prefetchBranches(addr[:]))
 	}
 	for _, workers := range []int{1, 8, 16} {
-		b.Run(fmt.Sprintf("block26598818/workers%d", workers), func(b *testing.B) {
+		b.Run(fmt.Sprintf("syntheticBlock26598818/workers%d", workers), func(b *testing.B) {
 			benchmarkPrefetchBlock(b, block, workers, false)
 		})
 		b.Run(fmt.Sprintf("transfers/workers%d", workers), func(b *testing.B) {
@@ -88,8 +89,13 @@ func prefetchBranches(key []byte) [][]byte {
 
 func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bool) {
 	const readers = 4
+	prevBudget := cachebudget.Global
+	cachebudget.Global = cachebudget.New(2 * DefaultBranchCacheTailCapacity * tailEntryBytes)
+	b.Cleanup(func() { cachebudget.Global = prevBudget })
+
 	data := make([]byte, 512)
-	var fillTime, readTime time.Duration
+	var fillTime, concReadTime, postReadTime time.Duration
+	var concHitsTotal, concMissesTotal, postHitsTotal, postMissesTotal int64
 	var reads int
 	for _, path := range paths {
 		reads += len(path)
@@ -123,9 +129,11 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 		} else {
 			cache = NewBranchCache(DefaultBranchCacheTailCapacity)
 		}
-		var fillers, fold sync.WaitGroup
+		var fillers, concFold, postFold sync.WaitGroup
 		start := make(chan struct{})
-		var elapsed [readers]time.Duration
+		postStart := make(chan struct{})
+		var concElapsed, postElapsed [readers]time.Duration
+		var concHits, concMisses, postHits, postMisses [readers]int64
 		for w := range workers {
 			fillers.Go(func() {
 				batch := filled[w][:0]
@@ -142,15 +150,39 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 			})
 		}
 		for r := range readers {
-			fold.Go(func() {
+			concFold.Go(func() {
 				<-start
 				t := time.Now()
+				var hits, misses int64
 				for i := len(paths) - 1 - r; i >= 0; i -= readers {
 					for _, p := range paths[i] {
-						cache.Get(p)
+						if _, _, ok := cache.Get(p); ok {
+							hits++
+						} else {
+							misses++
+						}
 					}
 				}
-				elapsed[r] = time.Since(t)
+				concElapsed[r] = time.Since(t)
+				concHits[r] = hits
+				concMisses[r] = misses
+			})
+			postFold.Go(func() {
+				<-postStart
+				t := time.Now()
+				var hits, misses int64
+				for i := len(paths) - 1 - r; i >= 0; i -= readers {
+					for _, p := range paths[i] {
+						if _, _, ok := cache.Get(p); ok {
+							hits++
+						} else {
+							misses++
+						}
+					}
+				}
+				postElapsed[r] = time.Since(t)
+				postHits[r] = hits
+				postMisses[r] = misses
 			})
 		}
 		b.StartTimer()
@@ -158,10 +190,17 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 		close(start)
 		fillers.Wait()
 		fillTime += time.Since(t)
-		fold.Wait()
+		concFold.Wait()
+		close(postStart)
+		postFold.Wait()
 		b.StopTimer()
-		for _, d := range elapsed {
-			readTime += d
+		for r := range readers {
+			concReadTime += concElapsed[r]
+			concHitsTotal += concHits[r]
+			concMissesTotal += concMisses[r]
+			postReadTime += postElapsed[r]
+			postHitsTotal += postHits[r]
+			postMissesTotal += postMisses[r]
 		}
 		if !warm {
 			cache.Close()
@@ -181,7 +220,12 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 		}
 	}
 	b.ReportMetric(float64(fillTime.Nanoseconds())/float64(b.N), "ns/fill-block")
-	b.ReportMetric(float64(readTime.Nanoseconds())/float64(b.N*reads), "ns/Get")
+	b.ReportMetric(float64(concReadTime.Nanoseconds())/float64(b.N*reads), "ns/concurrent-Get")
+	b.ReportMetric(float64(concHitsTotal)/float64(b.N), "concurrent-hits/op")
+	b.ReportMetric(float64(concMissesTotal)/float64(b.N), "concurrent-misses/op")
+	b.ReportMetric(float64(postReadTime.Nanoseconds())/float64(b.N*reads), "ns/postfill-Get")
+	b.ReportMetric(float64(postHitsTotal)/float64(b.N), "postfill-hits/op")
+	b.ReportMetric(float64(postMissesTotal)/float64(b.N), "postfill-misses/op")
 	b.ReportMetric(float64(total), "fills/last-block")
 	b.ReportMetric(float64(total-len(unique)), "repeat-fills/last-block")
 	b.ReportMetric(float64(len(stripes)), "stripes/last-block")

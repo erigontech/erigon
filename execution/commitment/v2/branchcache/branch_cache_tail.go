@@ -37,10 +37,11 @@ type tailLRU struct {
 	cur    atomic.Pointer[freelru.ShardedLRU[uint64, *branchCacheEntry]]
 	maxCap uint32
 
-	checkMu  sync.Mutex
-	resizeMu sync.RWMutex
-	curCap   atomic.Uint32
-	reserved int64
+	checkMu      sync.Mutex
+	checkPending atomic.Bool
+	resizeMu     sync.RWMutex
+	curCap       atomic.Uint32
+	reserved     int64
 }
 
 func newTailLRU(maxCapacity uint32) *tailLRU {
@@ -82,22 +83,47 @@ func (t *tailLRU) Add(key uint64, entry *branchCacheEntry) {
 }
 
 func (t *tailLRU) maybeGrow() {
-	if !t.checkMu.TryLock() {
-		return
+	t.checkPending.Store(true)
+	for {
+		if !t.checkMu.TryLock() {
+			return
+		}
+		stop := false
+		for !stop && t.checkPending.Swap(false) {
+			old := t.cur.Load()
+			curCap := t.curCap.Load()
+			if curCap >= t.maxCap {
+				stop = true
+				break
+			}
+			if old.Len() < int(curCap) {
+				continue
+			}
+			stop = t.growLocked()
+		}
+		t.checkMu.Unlock()
+		if stop || !t.checkPending.Load() {
+			return
+		}
 	}
-	defer t.checkMu.Unlock()
+}
+
+func (t *tailLRU) growLocked() bool {
+	t.resizeMu.Lock()
+	defer t.resizeMu.Unlock()
 
 	old := t.cur.Load()
 	curCap := t.curCap.Load()
-	if curCap >= t.maxCap || old.Len() < int(curCap) {
-		return
+	if curCap >= t.maxCap {
+		return true
 	}
-	t.resizeMu.Lock()
-	defer t.resizeMu.Unlock()
+	if old.Len() < int(curCap) {
+		return false
+	}
 	newCap := min(curCap*tailGrowFactor, t.maxCap)
 	delta := int64(newCap-curCap) * tailEntryBytes
 	if !cachebudget.Global.Reserve(delta) {
-		return
+		return true
 	}
 	next := newTailShards(newCap)
 	for _, k := range old.Keys() {
@@ -108,6 +134,7 @@ func (t *tailLRU) maybeGrow() {
 	t.cur.Store(next)
 	t.curCap.Store(newCap)
 	t.reserved += delta
+	return newCap >= t.maxCap
 }
 
 func (t *tailLRU) Remove(key uint64) {
