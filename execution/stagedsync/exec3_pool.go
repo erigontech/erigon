@@ -278,6 +278,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	cpEv('R', tv.Index, wk.id)
 	result := wk.w.RunTxTask(pt.tv)
 	cpEv('E', tv.Index, wk.id)
+	cpEv('T', tv.Index, int(wk.w.LastReadNanos()))
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
