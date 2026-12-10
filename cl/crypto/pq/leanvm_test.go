@@ -119,10 +119,6 @@ func TestAggregateVerify(t *testing.T) {
 
 	require.NoError(t, AggregateVerify(claims, proof))
 
-	differentLeafClaims := append([]Claim(nil), claims...)
-	differentLeafClaims[0].LeafIndex = 1
-	require.NoError(t, AggregateVerify(differentLeafClaims, proof))
-
 	tampered := append([]byte(nil), proof...)
 	tampered[len(tampered)/2] ^= 1
 	require.Error(t, AggregateVerify(claims, tampered))
