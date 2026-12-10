@@ -238,26 +238,61 @@ var StateAggregatorCheckExecutable = Translation{
 	},
 }
 
-// StateAggregatorSetReadFrontier is the recorded translation of 3 rules
+// StateAggregatorSetReadFrontier is the recorded translation of 8 rules
 // into db/state/aggregator.go, Aggregator.SetReadFrontier.
 //
 // Rules carried:
+//   - Retention.a_rewind_lowers_the_answer, in spec/lean/Archival/Retention.lean
 //   - Retention.a_served_span_is_not_in_the_read_listing, in spec/lean/Archival/Retention.lean
+//   - Retention.a_wider_window_lowers_the_answer, in spec/lean/Archival/Retention.lean
+//   - Retention.an_unbounded_answer_clears_the_record, in spec/lean/Archival/Retention.lean
+//   - Retention.applyFrontier, in spec/lean/Archival/Retention.lean
 //   - Retention.holding_is_not_reading, in spec/lean/Archival/Retention.lean
 //   - Retention.mayAdmit, in spec/lean/Archival/Retention.lean
+//   - Retention.the_record_does_not_follow_the_answer_down, in spec/lean/Archival/Retention.lean
 //
 // The code is [github.com/erigontech/erigon/db/state.Aggregator.SetReadFrontier].
 //
-// Code hash 695041514439cb9b; a test runs it.
+// Code hash 1731aadb1c234208; a test runs it.
 var StateAggregatorSetReadFrontier = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.SetReadFrontier",
-	Hash:     "695041514439cb9b",
+	Hash:     "1731aadb1c234208",
 	Evidence: "exercised",
 	Rules: []string{
+		"Retention.a_rewind_lowers_the_answer",
 		"Retention.a_served_span_is_not_in_the_read_listing",
+		"Retention.a_wider_window_lowers_the_answer",
+		"Retention.an_unbounded_answer_clears_the_record",
+		"Retention.applyFrontier",
 		"Retention.holding_is_not_reading",
 		"Retention.mayAdmit",
+		"Retention.the_record_does_not_follow_the_answer_down",
+	},
+}
+
+// StateAggregatorLoadReadFrontiers is the recorded translation of 5 rules
+// into db/state/aggregator.go, Aggregator.loadReadFrontiers.
+//
+// Rules carried:
+//   - Retention.a_rewind_lowers_the_answer, in spec/lean/Archival/Retention.lean
+//   - Retention.a_wider_window_lowers_the_answer, in spec/lean/Archival/Retention.lean
+//   - Retention.an_unbounded_answer_clears_the_record, in spec/lean/Archival/Retention.lean
+//   - Retention.applyFrontier, in spec/lean/Archival/Retention.lean
+//   - Retention.the_record_does_not_follow_the_answer_down, in spec/lean/Archival/Retention.lean
+//
+// Code hash bc0ce582fe0c3d7e; a test runs it.
+var StateAggregatorLoadReadFrontiers = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.loadReadFrontiers",
+	Hash:     "bc0ce582fe0c3d7e",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_rewind_lowers_the_answer",
+		"Retention.a_wider_window_lowers_the_answer",
+		"Retention.an_unbounded_answer_clears_the_record",
+		"Retention.applyFrontier",
+		"Retention.the_record_does_not_follow_the_answer_down",
 	},
 }
 
@@ -321,11 +356,11 @@ var StateCoverageEndFrom = Translation{
 //   - Retention.holding_is_not_reading, in spec/lean/Archival/Retention.lean
 //   - Retention.mayAdmit, in spec/lean/Archival/Retention.lean
 //
-// Code hash 63855b8327604186; a test runs it.
+// Code hash 9b6adcaa49918a62; a test runs it.
 var StateInvertedIndexSetReadFrontier = Translation{
 	File:     "db/state/inverted_index.go",
 	Decl:     "InvertedIndex.setReadFrontier",
-	Hash:     "63855b8327604186",
+	Hash:     "9b6adcaa49918a62",
 	Evidence: "exercised",
 	Rules: []string{
 		"Retention.a_served_span_is_not_in_the_read_listing",

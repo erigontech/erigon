@@ -455,7 +455,9 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 			if err != nil {
 				return err
 			}
-			agg.SetReadFrontier(cutoffs)
+			if err := agg.SetReadFrontier(rwTx, cutoffs); err != nil {
+				return err
+			}
 			if err := agg.CheckExecutable(rwTx); err != nil {
 				return err
 			}

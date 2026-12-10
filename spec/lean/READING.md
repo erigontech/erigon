@@ -64,7 +64,8 @@ archive, not Erigon, and each module answers one component's question — see
 do not yet. Storage and execution have requirements and an informal spec only,
 in `spec/METADATA.md`, and that is a finished state rather than a gap: they are
 not getting formal rules until someone decides there is time for them. Where a rule needs a fact another component owns, it names the fact
-as an input — `Tip` is the whole of what `Retention` takes from execution — and
+as an input — the tip is the whole of what `Retention` takes from execution, one
+`Boundary` parameter — and
 does not model the owner. If you are looking for the chain, the stage loop or
 the datadir, they are not here and are not meant to be. Adding them is the
 failure mode: a spec that followed its inputs to their owners would specify the

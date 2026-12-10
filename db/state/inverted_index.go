@@ -284,10 +284,17 @@ func (ii *InvertedIndex) calcVisibleFiles(toTxNum uint64) *iiVisible {
 	return newIIVisible(ii.FilenameBase, calcVisibleFiles(ii.dirtyFiles, ii.Accessors, ii.dependentsPresent(), false, toTxNum))
 }
 
-// setReadFrontier records where this entity's retention policy reads from, floored to a
-// step so it names the same boundary Retire selects by. Reports whether it moved.
+// stepFloor rounds a txNum down to a file step, which is the boundary retirement selects
+// by and therefore the only boundary a frontier may name.
+func (ii *InvertedIndex) stepFloor(txNum uint64) uint64 {
+	return txNum / ii.stepSize * ii.stepSize
+}
+
+// setReadFrontier caches where this entity reads from. Which frontier that is belongs to
+// Aggregator.SetReadFrontier, which holds the record it is read from — monotonicity is a
+// property of that record and is not restated here. Reports whether it moved.
 func (ii *InvertedIndex) setReadFrontier(txNum uint64) bool {
-	aligned := txNum / ii.stepSize * ii.stepSize
+	aligned := ii.stepFloor(txNum)
 	return ii.readFrontier.Swap(aligned) != aligned
 }
 

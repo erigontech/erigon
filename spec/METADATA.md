@@ -23,34 +23,47 @@ and the invariant each entry has to hold.
 | Metadata | What it means | Computed by | Persisted | Owner it needs | Invariant it owes |
 |---|---|---|---|---|---|
 | chain tip | where the chain is now | execution (`stages.Execution` progress) | DB; falls on unwind | execution | — |
-| tip high-water mark | the highest the tip has been | **nobody** | **nowhere** | execution | never falls |
+| highest frontier the policy has asked for | where the members actually start | `db/state` `Aggregator.SetReadFrontier` | DB, `PruningValsProgress` | storage | raised by a bounded answer, cleared by an unbounded one |
 | retention policy | class and window — how far back the node keeps | config (`prune.Mode`) | datadir config | node config | fixed for a run |
 | retire cutoffs | the txNum below which files may be retired | `execution/stagedsync` `historyRetireCutoffs` | not persisted | storage applies the policy; execution supplies the tip | equals f(policy, tip) |
-| read frontier | where reads are answered from | `db/state` `Aggregator.readFrontier`, in memory | not persisted | storage | never falls for a given policy |
-| retirement applied-to | how far retirement actually got | nothing — only implied by which files are absent | not persisted | storage | monotone |
+| read frontier | where reads are answered from | `db/state` `Aggregator.readFrontier`, in memory | derived from the row below | storage | never falls for a given policy |
 | DB prune progress | how far history tables were pruned | `db/state` `GetPruneValProgress` | DB, per table | storage | at or below the read frontier |
 | visible end, files end | what a view can reach, and what is on disk | `db/state` `recalcVisibleFiles` | in memory | storage | — |
 
-Two entries have no owner and no home at all: the tip's high-water mark, and how
-far retirement got. Both are facts about the past, both are needed to read the
-present correctly, and neither is written down.
+Every entry now has an owner and a home. Two did not when this was written: how
+far retirement got, and the tip's high-water mark. The first is now storage's
+recorded state. The second turned out not to be needed, and not to be the right
+number either — see requirement 1.
 
 ## Requirements
 
-1. **Execution owns the chain tip and its high-water mark, and publishes both.**
-   The high-water mark must survive a rewind and a restart; a tip that only ever
-   reports where the chain is now cannot answer anything about what has already
-   been removed.
+1. **Execution owns the chain tip and publishes it.** One number, and no history
+   of it. *Done, and narrower than it started.*
+
+   This asked for the tip's high-water mark as well, on the reasoning that a
+   reader needs a frontier that survives a rewind. It does, but the high-water
+   tip is the wrong way to get one. `prune.EnsureNotChanged` permits retention
+   window changes in both directions, and widening does not bring already-retired
+   members back — so the policy applied to the highest tip names a range the node
+   has nothing for, and a reader measuring against it reopens the hole it was
+   meant to close. What a reader needs is where the members *start*, which is the
+   highest answer the policy has ever given. That is requirement 3, and it leaves
+   execution with nothing extra to keep.
 
 2. **Storage owns the read frontier**, and derives it from the retention policy
-   and the high-water mark. Not from the current tip, because retirement already
-   ran at the higher frontier and cannot be undone. Not from the directory,
-   because the same listing shape is either a remnant below the frontier or a
-   hole above it and only the policy says which.
+   and what retirement has already applied. Not from the current tip alone,
+   because retirement ran at the higher frontier and cannot be undone. Not from
+   the directory, because the same listing shape is either a remnant below the
+   frontier or a hole above it and only the policy says which. *Done* —
+   `Aggregator.SetReadFrontier`.
 
-3. **How far retirement got is storage's state and has to be recorded.** Today
-   it is implied by which files are absent, which is exactly the inference that
-   cannot distinguish a remnant from a hole.
+3. **Where the members start is storage's state and has to be recorded.** It used
+   to be implied by which files are absent, which is exactly the inference that
+   cannot distinguish a remnant from a hole. *Done* — the highest frontier the
+   policy has asked for, recorded per entity in `PruningValsProgress`, raised
+   only, cleared by a policy that retires nothing, and restored at `OpenFolder`
+   before the gap check reads it. A rewind keeps it, a restart keeps it, a
+   widened window keeps it, a narrowed one raises it.
 
 4. **DB prune progress never exceeds the read frontier.** A node that pruned its
    history tables past what its files can answer has a gap, and it is a fault in

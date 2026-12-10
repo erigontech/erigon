@@ -121,11 +121,29 @@
     "file": "db/state/aggregator.go",
     "decl": "Aggregator.SetReadFrontier",
     "rules": [
+      "Retention.a_rewind_lowers_the_answer",
       "Retention.a_served_span_is_not_in_the_read_listing",
+      "Retention.a_wider_window_lowers_the_answer",
+      "Retention.an_unbounded_answer_clears_the_record",
+      "Retention.applyFrontier",
       "Retention.holding_is_not_reading",
-      "Retention.mayAdmit"
+      "Retention.mayAdmit",
+      "Retention.the_record_does_not_follow_the_answer_down"
     ],
-    "hash": "695041514439cb9b",
+    "hash": "1731aadb1c234208",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "Aggregator.loadReadFrontiers",
+    "rules": [
+      "Retention.a_rewind_lowers_the_answer",
+      "Retention.a_wider_window_lowers_the_answer",
+      "Retention.an_unbounded_answer_clears_the_record",
+      "Retention.applyFrontier",
+      "Retention.the_record_does_not_follow_the_answer_down"
+    ],
+    "hash": "bc0ce582fe0c3d7e",
     "evidence": "exercised"
   },
   {
@@ -163,7 +181,7 @@
       "Retention.holding_is_not_reading",
       "Retention.mayAdmit"
     ],
-    "hash": "63855b8327604186",
+    "hash": "9b6adcaa49918a62",
     "evidence": "exercised"
   },
   {

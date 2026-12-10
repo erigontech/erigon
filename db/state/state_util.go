@@ -71,6 +71,35 @@ func decodeProgress(v []byte) (prg prune.Progress, last []byte, err error) {
 	return prg, last, nil
 }
 
+// readFrontierKey names an entity's read frontier in the pruning-progress table. Keyed by
+// filename base rather than table name: a history and its index share one frontier because
+// retirement removes them together.
+func readFrontierKey(filenameBase string) []byte {
+	return []byte(filenameBase + "readfrontier")
+}
+
+// SaveReadFrontier records the txNum an entity's retention policy reads from, so a restart
+// does not read the range retirement has already removed and find its work as a hole.
+func SaveReadFrontier(db kv.Putter, filenameBase string, txNum uint64) error {
+	v := make([]byte, 8)
+	binary.BigEndian.PutUint64(v, txNum)
+	return db.Put(kv.TblPruningValsProg, readFrontierKey(filenameBase), v)
+}
+
+// GetReadFrontier reads the recorded frontier; 0 when none was ever recorded.
+func GetReadFrontier(db kv.Getter, filenameBase string) (uint64, error) {
+	v, err := db.GetOne(kv.TblPruningValsProg, readFrontierKey(filenameBase))
+	if err != nil || len(v) < 8 {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(v), nil
+}
+
+// ClearReadFrontier forgets the frontier, for a policy that retires nothing.
+func ClearReadFrontier(db kv.RwTx, filenameBase string) error {
+	return db.Delete(kv.TblPruningValsProg, readFrontierKey(filenameBase))
+}
+
 func SavePruneValProgress(db kv.Putter, prunedTblName string, st *prune.Stat) error {
 	if err := db.Put(kv.TblPruningValsProg, []byte(prunedTblName+"range"), encodeRange(st.TxFrom, st.TxTo)); err != nil {
 		return err

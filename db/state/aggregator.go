@@ -728,6 +728,11 @@ func (a *Aggregator) OpenFolder(db kv.RoDB) error {
 	}(); err != nil {
 		return err
 	}
+	// Before the gap check, which reads from the frontier: a datadir retirement left short
+	// is correct, and judging it from a frontier of zero refuses it.
+	if err := a.loadReadFrontiers(db); err != nil {
+		return err
+	}
 	if a.buildsMissedAccessorsAfterOpen && a.hasAccessorsToBuild() {
 		return nil
 	}
@@ -3975,15 +3980,11 @@ func lastIdInDB(db kv.RoDB, domain *Domain) (lstInDb kv.Step) {
 	return lstInDb
 }
 
-// SetReadFrontier tells each entity where its retention policy reads from, in the same
-// cutoffs Retire is driven by. A node holds ranges it never reads from — that is what
-// makes the archive work — so a file below the frontier is a remnant for the retire pass
-// to collect, not a member of the listing the view's cap is computed from.
-func (a *Aggregator) SetReadFrontier(cutoffs kv.RetireCutoffs) {
-	a.dirtyFilesLock.Lock()
-	defer a.dirtyFilesLock.Unlock()
-
-	moved := false
+// retentionEntities pairs every entity that answers to a retention frontier with the
+// cutoff that applies to it. Values files are never retired, so only histories and the
+// standalone indexes appear; a history and its index share one entity.
+func (a *Aggregator) retentionEntities(cutoffs kv.RetireCutoffs) map[*InvertedIndex]uint64 {
+	out := make(map[*InvertedIndex]uint64, len(a.d)+len(a.iis))
 	for id, d := range a.d {
 		if d == nil || d.History == nil {
 			continue
@@ -3992,17 +3993,98 @@ func (a *Aggregator) SetReadFrontier(cutoffs kv.RetireCutoffs) {
 		if perDomain, ok := cutoffs.PerDomain[kv.Domain(id)]; ok {
 			txNum = perDomain
 		}
-		moved = d.History.setReadFrontier(txNum) || moved
+		out[d.History.InvertedIndex] = txNum
 	}
 	for _, ii := range a.standaloneIIs() {
-		if ii == nil {
-			continue
+		if ii != nil {
+			out[ii] = cutoffs.Default
 		}
-		moved = ii.setReadFrontier(cutoffs.Default) || moved
+	}
+	return out
+}
+
+// SetReadFrontier tells each entity where its retention policy reads from, in the same
+// cutoffs Retire is driven by, and records it so a restart reads from the same place. A
+// node holds ranges it never reads from — that is what makes the archive work — so a file
+// below the frontier is a remnant for the retire pass to collect, not a member of the
+// listing the view's cap is computed from.
+func (a *Aggregator) SetReadFrontier(tx kv.RwTx, cutoffs kv.RetireCutoffs) error {
+	entities := a.retentionEntities(cutoffs)
+	frontiers := make(map[*InvertedIndex]uint64, len(entities))
+	for ii, txNum := range entities {
+		recorded, err := GetReadFrontier(tx, ii.FilenameBase)
+		if err != nil {
+			return err
+		}
+		frontier := ii.stepFloor(txNum)
+		switch {
+		case frontier == 0:
+			// A policy that retires nothing has no frontier. Forgetting the record is how a
+			// node that has gone back to keeping everything stops being held at a boundary
+			// it no longer keeps — and the range retirement already took then reads as the
+			// hole it is for such a node.
+			if recorded != 0 {
+				if err := ClearReadFrontier(tx, ii.FilenameBase); err != nil {
+					return err
+				}
+			}
+		case frontier > recorded:
+			// Retirement is irreversible, so this is the only direction the record moves. A
+			// rewind lowers what the policy asks for and must not lower what the node reads
+			// from, or it re-admits members that are gone.
+			if err := SaveReadFrontier(tx, ii.FilenameBase, frontier); err != nil {
+				return err
+			}
+		default:
+			frontier = recorded
+		}
+		frontiers[ii] = frontier
+	}
+	a.applyReadFrontiers(frontiers)
+	return nil
+}
+
+// applyReadFrontiers publishes frontiers the caller has already resolved against the
+// record. Separated from the resolving so no database work happens under dirtyFilesLock:
+// a temporal view releases its files on rollback, which takes that same lock.
+func (a *Aggregator) applyReadFrontiers(frontiers map[*InvertedIndex]uint64) {
+	a.dirtyFilesLock.Lock()
+	defer a.dirtyFilesLock.Unlock()
+
+	moved := false
+	for ii, frontier := range frontiers {
+		moved = ii.setReadFrontier(frontier) || moved
 	}
 	if moved {
 		a.recalcVisibleFiles(nil)
 	}
+}
+
+// loadReadFrontiers restores the recorded frontiers, so every process reads from where
+// retirement left the files rather than from wherever its own progress happens to be.
+// Reads the records first and applies them after: a temporal view releases its files on
+// rollback, which takes dirtyFilesLock, so the read cannot happen under it.
+func (a *Aggregator) loadReadFrontiers(db kv.RoDB) error {
+	if db == nil {
+		return nil
+	}
+	entities := a.retentionEntities(kv.RetireCutoffs{})
+	recorded := make(map[*InvertedIndex]uint64, len(entities))
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		for ii := range entities {
+			frontier, err := GetReadFrontier(tx, ii.FilenameBase)
+			if err != nil {
+				return err
+			}
+			recorded[ii] = frontier
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	a.applyReadFrontiers(recorded)
+	return nil
 }
 
 // VisibleGap reports where the published view stops, where the files end, and

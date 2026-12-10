@@ -356,7 +356,7 @@ below the node's own frontier.
 | `Retention.mayAdmit`, `Retention.holding_is_not_reading`, `Retention.a_served_span_is_not_in_the_read_listing` | `RETENTION.md` § Two retentions | `db/state/aggregator.go` `Aggregator.SetReadFrontier`, `db/state/inverted_index.go` `InvertedIndex.setReadFrontier` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
 | `Retention.frontierOf`, `Retention.an_archive_keeps_everything`, `Retention.a_bounded_class_keeps_only_its_window` | `RETENTION.md` § The frontier comes from the policy, not the disk | `execution/stagedsync/stage_execute.go` `historyRetireCutoffs` | `SpawnExecuteBlocksStage`, `PruneExecutionStage` ← staged sync | **full** |
 | `Retention.an_offer_does_not_widen_read_retention` | `RETENTION.md` § What the catalogue is for | — | — | **absent** |
-| `Retention.Tip`, `Retention.readFrontierOf`, `Retention.a_rewind_does_not_lower_the_read_frontier` | `RETENTION.md` § The frontier comes from the policy, not the disk | — | — | **absent** |
+| `Retention.applyFrontier`, `Retention.the_record_does_not_follow_the_answer_down`, `Retention.a_rewind_lowers_the_answer`, `Retention.a_wider_window_lowers_the_answer`, `Retention.an_unbounded_answer_clears_the_record` | `RETENTION.md` § The frontier comes from the policy, not the disk | `db/state/aggregator.go` `Aggregator.SetReadFrontier`, `Aggregator.loadReadFrontiers` | `SpawnExecuteBlocksStage` ← staged sync, `Aggregator.OpenFolder` ← startup | **full** |
 
 `SetReadFrontier` takes the same `kv.RetireCutoffs` that drive `Retire`, which
 is what keeps the two halves of the rule in step: the set admission refuses is
@@ -370,19 +370,51 @@ prune or retention anywhere, so a bounded consumer still asks for whatever the
 catalogue names. Refusing admission keeps the reader correct; it does not stop
 the fetch, and stopping the fetch is the open work.
 
-**The rewind rules are a bar on code that exists.** `SpawnExecuteBlocksStage`
-passes `s.BlockNumber` — the stage's *current* progress — so the frontier the
-reader measures against is `frontierOf p c tip`, recomputed down whenever the
-tip moves down. `a_rewind_does_not_lower_the_read_frontier` says it may not:
-retirement already ran at the higher frontier and cannot be undone, so a deep
-rewind re-admits members that are gone and holes a listing retirement had made
-correct — the leg-M shape, reached from the other direction. The rule is here
-before the fix because the fix turns on a question this module does not own:
-`readFrontierOf` needs the tip's high-water mark, which survives a rewind and
-therefore has to be kept somewhere. Execution owns the tip and storage owns the
-disk, so where that mark lives is their decision, not the archive's. Until it is
-made, the in-memory frontier is correct while a node keeps running forward and
-wrong across a rewind.
+**Three implementations of what a node keeps.** `Retention` is formalised, so
+there should be one. There are three: `historyRetireCutoffs` in
+`execution/stagedsync`, which `SetReadFrontier` and `Retire` both read;
+`FilterPreverifiedByPruneMode` in `db/snapshotsync`, which derives its own
+horizon for the bootstrap manifest; and the inline filter in `SyncSnapshots`,
+which derives another for the running download loop. Only the first is claimed
+here.
+
+The second carries a stated reason — the two filters answer in different
+contexts, and at fresh bootstrap the head-anchored horizon collapses to "keep
+everything", which is the defect that put the filter there. That is the kind of
+justification the rule allows, but it is stated in a comment beside the code
+rather than against the rule, and it has not been read against `Retention`:
+`applyFrontier` distinguishes the policy's current answer from the recorded
+frontier, which is most of what the two contexts differ by — at fresh bootstrap
+there is no record yet, and "keep everything" is the right answer rather than a
+collapse. Collapsing the three is the open work on the fetch side, and the
+reason is what to check first.
+
+**The rewind rules were a bar on code that existed, the code moved, and then the
+rule did.** `SpawnExecuteBlocksStage` passes the stage's current progress, so the
+policy's answer falls whenever the tip falls and a deep rewind would re-admit
+members retirement has removed — the leg-M shape from the other direction.
+
+The first draft of the rule had a reader measure against the policy applied to
+the tip's **high-water mark**, which needs execution to keep one more number.
+That turned out to be the wrong number. `prune.EnsureNotChanged` permits
+retention-window changes in both directions — the EIP-8252 default bump from
+100k to 262144 applies itself — and widening does not bring already-retired
+members back. So after a widening, the policy applied to the highest tip names a
+range the node has nothing for, and a reader measuring against it reopens the
+hole. `a_wider_window_lowers_the_answer` is that case, and it is why the rule is
+now stated against a **recorded** frontier: what a reader needs is where the
+members start, which is the highest answer the policy has ever given, not the
+answer the policy gives to the highest tip.
+
+`SetReadFrontier` records exactly that, per entity, raises it only, and
+`loadReadFrontiers` restores it at `OpenFolder` before the gap check reads it. A
+rewind keeps it, a restart keeps it, a widened window keeps it, and a narrowed
+one raises it. Execution needs no new state, so the tip's high-water mark leaves
+`spec/METADATA.md` as a requirement nothing needs rather than one nobody owns.
+
+An unbounded answer is the one case that lowers the record, to zero: a node that
+keeps everything has no frontier, and the range retirement already took then
+reads as the hole it genuinely is for such a node.
 
 What a rewind should *do* about such a target is not modelled here. Whether the
 range can be read from is retention's question; refusing it is execution's, and

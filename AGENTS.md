@@ -146,9 +146,10 @@ module whose rules all land in one package but need three packages' vocabulary
 to state has the boundary in the wrong place.
 
 So when a rule needs something new, ask which component owns it. If that is not
-this module's component, name it at the boundary — `Retention.Tip` is two
-numbers and the invariant between them, and deliberately not a model of a chain.
-If no boundary small enough exists, the rule belongs in the owner's module.
+this module's component, name it at the boundary — the tip reaches `Retention`
+as a single `Boundary` parameter and nothing else, with no model of a chain
+behind it. If no boundary small enough exists, the rule belongs in the owner's
+module.
 
 ### The four layers
 
@@ -237,6 +238,25 @@ something an individual change makes on its way past.
    rule against the code before running it — never to clear a finding. It
    refuses to run without a measurement (`-cover` or `-retest`), because the
    evidence beside each hash is most of what the affirmation means.
+
+### Specified once, implemented once
+
+Once a rule is formalised, expect exactly one implementation of it. A second
+copy of a formalised rule is a defect even while both copies agree, because the
+rule now has two places to drift from and the ledger records only one. So when
+a rule lands, look for the other implementations of it and remove them — the
+cut-and-paste variant, the inline special case, the filter that computes the
+same horizon a different way.
+
+The exception is a re-implementation with a sound, stated reason: two contexts
+that genuinely need different answers. State the reason where the rule is
+recorded, not only in a comment next to the code, and state what each copy is
+for — "two contexts, two policies" is a claim that has to survive being read
+against the rule.
+
+This applies to the rule's own parts as much as to whole algorithms. A guard
+restated in a cache as well as on the record it caches, or a boundary rounded in
+two places, is the same defect in miniature.
 
 ### A defect becomes a rule before it becomes a fix
 

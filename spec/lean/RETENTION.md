@@ -51,16 +51,26 @@ So the frontier is a function of the class and the tip. Files present below it
 do not move it. Files missing above it do not either — those are a hole, and a
 hole is a fault.
 
-**Which tip, though.** The policy is stated against the current tip, but
-retirement acted at the frontier the tip had reached when it ran, and that act
-cannot be undone. So a *reader* measures against the policy applied to the tip's
-high-water mark, not to where the chain is now. A rewind moves what the node
-executes; it does not move what the node can read from. A frontier that followed
-the tip down would re-admit members retirement has removed and hole a listing
-retirement had made correct — the same failure, reached from the other
-direction.
+**But a reader does not measure against the policy's current answer.** That
+answer falls for two different reasons and neither returns a member retirement
+has removed. A rewind lowers it, because the policy is stated against the tip.
+Widening the window lowers it too, and widening is permitted — the default bump
+from 100k to 262144 applies itself. A reader that followed the answer down would
+read a range the node has nothing for, and hole a listing retirement had made
+correct.
 
-The two numbers are execution's. The disk is storage's. Retention reads both and
+So the frontier is **recorded**: the highest answer the policy has ever given,
+which is where the members actually start. A bounded answer raises it and never
+lowers it. An unbounded one clears it, because a node that keeps everything has
+no frontier at all — and the range retirement already took then reads as the
+hole it genuinely is for such a node.
+
+This is not the same as the policy applied to the tip's high-water mark, and that
+difference is the whole reason the record exists rather than one more number
+about the tip. After a widening the two disagree, and the high-water tip is the
+one that is wrong.
+
+The tip is execution's. The disk is storage's. Retention reads both and
 owns neither, which is why it names them rather than deriving them: a frontier
 computed from the directory is storage answering a question only execution can
 answer. A rewind to a target below the read frontier is therefore **unreadable**

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -213,6 +214,17 @@ func TestVisibleFilesWithAMissingFile(t *testing.T) {
 	}
 }
 
+// setReadFrontier applies cutoffs in their own committed transaction, as the execution
+// stage does.
+func setReadFrontier(t *testing.T, db kv.RwDB, agg *Aggregator, cutoffs kv.RetireCutoffs) {
+	t.Helper()
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, agg.SetReadFrontier(tx, cutoffs))
+	require.NoError(t, tx.Commit())
+}
+
 // A node that keeps only a window reads from the frontier its policy puts it at. Files
 // retirement removed below that frontier are gone on purpose, so a gap among them is not a
 // hole in what the node reads, and must not stop the view below the files.
@@ -230,7 +242,7 @@ func TestVisibleFilesAligned_AGapBelowTheReadFrontierIsNotAHole(t *testing.T) {
 	const filesEnd = 4 * alignStepSize
 	requireVisibleEnd(t, agg, 2*alignStepSize)
 
-	agg.SetReadFrontier(kv.RetireCutoffs{Default: 3 * alignStepSize})
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 3 * alignStepSize})
 	requireVisibleEnd(t, agg, filesEnd)
 	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
 }
@@ -251,7 +263,7 @@ func TestVisibleFilesAligned_AGapBelowTheReadFrontierInAStandaloneIndexIsNotAHol
 	const filesEnd = 4 * alignStepSize
 	requireVisibleEnd(t, agg, 2*alignStepSize)
 
-	agg.SetReadFrontier(kv.RetireCutoffs{Default: 3 * alignStepSize})
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 3 * alignStepSize})
 	requireVisibleEnd(t, agg, filesEnd)
 	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
 }
@@ -270,7 +282,7 @@ func TestVisibleFilesAligned_AFrontierAtTheFilesEndIsNotUnreadable(t *testing.T)
 	require.NoError(t, agg.OpenFolder(db))
 
 	const filesEnd = 4 * alignStepSize
-	agg.SetReadFrontier(kv.RetireCutoffs{Default: filesEnd})
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: filesEnd})
 	requireVisibleEnd(t, agg, filesEnd)
 	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
 }
@@ -289,9 +301,75 @@ func TestVisibleFilesAligned_AGapSpanningTheReadFrontierStopsTheView(t *testing.
 	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
 	require.NoError(t, agg.OpenFolder(db))
 
-	agg.SetReadFrontier(kv.RetireCutoffs{Default: 2 * alignStepSize})
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 2 * alignStepSize})
 	requireVisibleEnd(t, agg, 2*alignStepSize)
 	require.ErrorContains(t, pruneEverythingTo(t, db, agg, 4*alignStepSize, nil, nil), "gap between snapshot files and DB")
+}
+
+// Retirement is irreversible, so a rewind moves what the node executes and not what it can
+// read from. A frontier that followed the tip down would re-admit members retirement has
+// removed and hole a listing retirement had made correct.
+func TestVisibleFilesAligned_ARewindDoesNotLowerTheReadFrontier(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	const filesEnd = 4 * alignStepSize
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 3 * alignStepSize})
+	requireVisibleEnd(t, agg, filesEnd)
+
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 1 * alignStepSize})
+	requireVisibleEnd(t, agg, filesEnd)
+}
+
+// The frontier has to outlive the process that set it, or a restart after a rewind reads
+// the whole range again and finds retirement's work as a hole.
+func TestVisibleFilesAligned_TheReadFrontierSurvivesAReopen(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	const filesEnd = 4 * alignStepSize
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 3 * alignStepSize})
+	requireVisibleEnd(t, agg, filesEnd)
+
+	reopened := NewTest(agg.Dirs()).StepSize(alignStepSize).Logger(log.New()).MustOpen(t.Context())
+	t.Cleanup(reopened.Close)
+	require.NoError(t, reopened.OpenFolder(db))
+	requireVisibleEnd(t, reopened, filesEnd)
+}
+
+// A policy that retires nothing has no frontier, so switching to one clears the mark rather
+// than holding the node at a boundary it no longer keeps. The missing range then reads as a
+// hole again, which is what it is for a node that keeps everything.
+func TestVisibleFilesAligned_APolicyThatRetiresNothingClearsTheFrontier(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{Default: 3 * alignStepSize})
+	requireVisibleEnd(t, agg, 4*alignStepSize)
+
+	setReadFrontier(t, db, agg, kv.RetireCutoffs{})
+	requireVisibleEnd(t, agg, 2*alignStepSize)
 }
 
 // Startup must accept the datadirs that normal operation and recovery leave behind.

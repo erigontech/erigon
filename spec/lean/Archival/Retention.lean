@@ -44,11 +44,10 @@
   frontier computed from the disk is storage answering a question only execution
   can answer.
 
-  Naming them is also how this stays small. `Tip` below is the whole of what
-  retention takes from execution: two numbers and the invariant between them.
-  This file does not model a chain, a stage loop or a datadir, and should not
-  grow to — a spec that followed its inputs to their owners would end up
-  specifying the system.
+  Naming them is also how this stays small. The tip is a single `Boundary`
+  parameter to `frontierOf` and nothing else: this file does not model a chain, a
+  stage loop or a datadir, and should not grow to — a spec that followed its
+  inputs to their owners would end up specifying the system.
 
   What is deliberately not here: how a class is chosen, when a node moves
   between classes, and which spans a node is asked to serve. This states what
@@ -58,6 +57,11 @@
   it can be read from is this file's question and is answered above; refusing it
   is execution's, and execution has no formal spec yet. `spec/METADATA.md`
   carries that as a requirement.
+
+  And not here: the tip's own history. An earlier draft had the reader measure
+  against the policy applied to the tip's high-water mark, which needs execution
+  to keep one more number. It is also wrong — see
+  `a_wider_window_lowers_the_answer`.
 -/
 import Archival.Availability
 
@@ -98,40 +102,53 @@ theorem a_bounded_class_keeps_only_its_window (p : Policy) (c : Class) (tip w : 
     frontierOf p c tip = tip - w := by
   simp [frontierOf, h]
 
-/-- What retention needs from execution, and nothing more: where the chain is
-    now, and the highest it has ever been. This is a **boundary**, not a model
-    of the chain — execution owns both numbers, retention reads them and never
-    sets them, and anything else about a chain belongs where that lives.
+/-- The frontier a reader measures against, recorded rather than recomputed.
+    `frontierOf` is the policy's instruction to the retire pass and is recomputed
+    every time the tip moves; this is the highest it has ever asked for, which is
+    where the members actually start. Retirement is irreversible, so only this
+    one may be read from.
 
-    Both are needed because retention spans the two. The policy is stated
-    against the current tip, but retirement acted at the frontier the tip had
-    reached when it ran, and that act cannot be undone. A rewind moves `now`;
-    `high` is a fact about the past and cannot move. -/
-structure Tip where
-  now : Boundary
-  high : Boundary
-  rewound : now ≤ high
+    A bounded answer raises the record and never lowers it. An unbounded answer
+    clears it, because a node that keeps everything has no frontier at all. -/
+def applyFrontier (recorded answer : Frontier) : Frontier :=
+  if answer = 0 then 0 else max recorded answer
 
-/-- The frontier a *reader* measures against: the policy applied to the chain's
-    high-water tip, not to its current one. Retirement already happened there,
-    so a rewind moves what the node executes and not what it can read from.
+/-- **The record does not follow the answer down.** The answer falls for two
+    different reasons and neither returns a member retirement removed, so a
+    reader that followed it would read a range the node cannot answer from. -/
+theorem the_record_does_not_follow_the_answer_down (recorded answer : Frontier)
+    (hbounded : answer ≠ 0) (hlower : answer ≤ recorded) :
+    applyFrontier recorded answer = recorded := by
+  simp [applyFrontier, hbounded, hlower]
 
-    This is the distinction the model did not have. `frontierOf` is the policy's
-    instruction to the retire pass, recomputed every time the tip moves.
-    `readFrontierOf` is what retirement has actually removed, which only ever
-    rises. Reading the first where the second belongs makes a rewind re-admit
-    members that are gone, which holes a listing retirement had made correct. -/
-def readFrontierOf (p : Policy) (c : Class) (t : Tip) : Frontier :=
-  frontierOf p c t.high
-
-/-- **A rewind does not lower the read frontier.** Retirement is irreversible,
-    so the frontier the reader measures against cannot follow the tip down. -/
-theorem a_rewind_does_not_lower_the_read_frontier (p : Policy) (c : Class) (t : Tip) :
-    frontierOf p c t.now ≤ readFrontierOf p c t := by
-  unfold readFrontierOf frontierOf
+/-- **A rewind lowers the answer.** The first of the two reasons: the policy is
+    stated against the tip, and a rewind moves the tip down. -/
+theorem a_rewind_lowers_the_answer (p : Policy) (c : Class) (now high : Boundary)
+    (hrewound : now ≤ high) :
+    frontierOf p c now ≤ frontierOf p c high := by
+  unfold frontierOf
   cases p.window c with
   | none => simp
-  | some w => exact Nat.sub_le_sub_right t.rewound w
+  | some w => exact Nat.sub_le_sub_right hrewound w
+
+/-- **A wider window lowers the answer too.** The second reason, and the one
+    that rules out measuring against the policy applied to the highest tip
+    instead: widening is permitted and does not bring retired members back, so
+    the wider window's answer names a range the node has nothing for. Only the
+    record knows where the members start. -/
+theorem a_wider_window_lowers_the_answer (p q : Policy) (c : Class) (tip w v : Boundary)
+    (hp : p.window c = some w) (hq : q.window c = some v) (hwider : w ≤ v) :
+    frontierOf q c tip ≤ frontierOf p c tip := by
+  simp only [frontierOf, hp, hq]
+  exact Nat.sub_le_sub_left hwider tip
+
+/-- **An unbounded answer clears the record.** A node that keeps everything has
+    no frontier, so holding it at the old boundary would refuse a range it is now
+    obliged to answer from — and the range retirement already took then reads as
+    the hole it genuinely is for such a node. -/
+theorem an_unbounded_answer_clears_the_record (recorded : Frontier) :
+    applyFrontier recorded 0 = 0 := by
+  simp [applyFrontier]
 
 /-- A node's two retentions. `serves` need not relate to `readFrom` at all:
     that independence is the archive's defining property, not an oversight. -/
