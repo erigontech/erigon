@@ -82,6 +82,19 @@ func TestCellStorePromotesPastBackstop(t *testing.T) {
 	require.Equal(t, cellLinearMax+5, c.Value)
 }
 
+func TestCellStorePromotedWriteDoesNotCopy(t *testing.T) {
+	var s cellStore[int]
+	for i := range cellLinearMax + 10 {
+		s.Set(i, cell(0, i))
+	}
+	c := cell(1, 0)
+	allocs := testing.AllocsPerRun(50, func() { s.Set(cellLinearMax+5, c) })
+	require.Zero(t, allocs)
+	got, ok := s.Get(cellLinearMax + 5)
+	require.True(t, ok)
+	require.Same(t, c, got)
+}
+
 // After the backing has grown, reset keeps it (length 0, capacity retained) and re-appending the
 // same number of cells allocates nothing: an in-place append writes the slot and releases the
 // length without a new snap or a new backing. The cells are pre-built so only the store's own
