@@ -142,6 +142,33 @@ func TestBALFetcherDoesNotReportUnansweredPeer(t *testing.T) {
 	})
 }
 
+func TestBALFetcherReportsOnlyThePeerWithABadReply(t *testing.T) {
+	runBALFetcherCase(t, "good primary, bad and silent fallbacks", func(t *testing.T, test *messageListenerTest) {
+		req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash}
+		primary, bad, silent := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				require.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				switch peerId := PeerIdFromH512(r.PeerId); {
+				case peerId.Equal(primary):
+					time.Sleep(time.Millisecond)
+					test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc0}})
+				case peerId.Equal(bad):
+					test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc1, 0x01}})
+				}
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(3)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		start := time.Now()
+		out, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, primary, []PeerId{*bad, *silent}, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
+		require.Less(t, time.Since(start), 10*time.Second, "the silent peer must be cancelled, not timed out")
+		require.Equal(t, []PeerId{*bad}, badPeers)
+	})
+}
+
 func runBALFetcherCase(t *testing.T, name string, run func(*testing.T, *messageListenerTest)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
