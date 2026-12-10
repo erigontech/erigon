@@ -17,6 +17,7 @@
 package pq
 
 import (
+	"fmt"
 	"go/build"
 	"slices"
 	"testing"
@@ -49,17 +50,10 @@ func TestBuildConstraints(t *testing.T) {
 		{"linux", "amd64", true, nil, false},
 		{"linux", "amd64", false, []string{"leanvm"}, false},
 	} {
-		name := tc.goos + "/" + tc.goarch
-		if !slices.Contains(tc.tags, "leanvm") {
-			name += "/untagged"
-		}
-		if !tc.cgo {
-			name += "/nocgo"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctxt := build.Default
-			ctxt.GOOS, ctxt.GOARCH, ctxt.CgoEnabled, ctxt.BuildTags = tc.goos, tc.goarch, tc.cgo, tc.tags
-			pkg, err := ctxt.ImportDir(".", 0)
+		t.Run(fmt.Sprint(tc.goos, "/", tc.goarch, "/cgo=", tc.cgo, "/", tc.tags), func(t *testing.T) {
+			bc := build.Default
+			bc.GOOS, bc.GOARCH, bc.CgoEnabled, bc.BuildTags = tc.goos, tc.goarch, tc.cgo, tc.tags
+			pkg, err := bc.ImportDir(".", 0)
 			require.NoError(t, err)
 
 			require.Contains(t, pkg.GoFiles, "pq.go")
