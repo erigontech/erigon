@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
@@ -278,46 +280,54 @@ func (e *refusal) Unwrap() error { return e.err }
 var errUnresolved = errors.New("no held transaction made the effect")
 
 // culprit returns the held transaction r names in the request proving
-// batch, whose terminal block is terminal: an outbound one by its index and
-// hash in terminal, an inbound one by the index and hash of its entry in
-// batch, anchor first, then the outbound entries.
-func (fx *effects) culprit(r prove.Refused, terminal *types.Block, batch *protocol.ProofSystemBatch) (*Held, error) {
+// batch: an outbound one by its index and hash in the Sync block, an inbound
+// one by the index and hash of its entry in batch, anchor first, then the
+// outbound entries.
+func (re *richEffects) culprit(r prove.Refused, batch *protocol.ProofSystemBatch) (common.Hash, error) {
 	if r.Outbound {
-		txs := terminal.Transactions()
+		txs := re.block.Transactions()
 		if int(r.Index) >= len(txs) {
-			return nil, fmt.Errorf("transaction %d of %d", r.Index, len(txs))
+			return common.Hash{}, fmt.Errorf("transaction %d of %d", r.Index, len(txs))
 		}
 		if h := txs[r.Index].Hash(); h != r.Hash {
-			return nil, fmt.Errorf("transaction %d is %x", r.Index, h)
+			return common.Hash{}, fmt.Errorf("transaction %d is %x", r.Index, h)
 		}
-		for _, h := range fx.held {
-			if h.Direction == Outbound && h.Hash == r.Hash {
-				return h, nil
+		for _, tx := range re.txs {
+			if tx.GetDirection() == composepb.Direction_DIRECTION_OUTBOUND && common.BytesToHash(tx.GetHash()) == r.Hash {
+				return r.Hash, nil
 			}
 		}
-		return nil, errUnresolved
+		return common.Hash{}, errUnresolved
 	}
 	if int(r.Index) >= len(batch.Entries) {
-		return nil, fmt.Errorf("entry %d of %d", r.Index, len(batch.Entries))
+		return common.Hash{}, fmt.Errorf("entry %d of %d", r.Index, len(batch.Entries))
 	}
 	h, err := protocol.ExecutionEntryHash(&batch.Entries[r.Index])
 	switch {
 	case err != nil:
-		return nil, err
+		return common.Hash{}, err
 	case h != r.Hash:
-		return nil, fmt.Errorf("entry %d is %x", r.Index, h)
+		return common.Hash{}, fmt.Errorf("entry %d is %x", r.Index, h)
 	}
-	if i := int(r.Index) - 1 - len(fx.outbound); i >= 0 && i < len(fx.owners) {
-		return fx.owners[i], nil
+	if i := int(r.Index) - 1 - len(re.fx.Outbound); i >= 0 && i < len(re.inboundOf) {
+		return re.inboundOf[i], nil
 	}
-	return nil, errUnresolved
+	return common.Hash{}, errUnresolved
 }
 
 // refused returns err, the provers' refusal of e's window naming r, as a
 // refusal for the held transaction r names, or as it is when r does not
 // match the request.
-func (c *Composer) refused(err error, r prove.Refused, e emission, terminal *types.Block, batch *protocol.ProofSystemBatch) error {
-	culprit, cerr := e.fx.culprit(r, terminal, batch)
+func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffects, batch *protocol.ProofSystemBatch) error {
+	hash, cerr := re.culprit(r, batch)
+	var culprit *Held
+	if cerr == nil {
+		if i := slices.IndexFunc(e.fx.held, func(h *Held) bool { return h.Hash == hash }); i >= 0 {
+			culprit = e.fx.held[i]
+		} else {
+			cerr = errUnresolved
+		}
+	}
 	switch {
 	case errors.Is(cerr, errUnresolved):
 		c.logger.Error("[eez] refused effect matches no held transaction, all are charged", "event", "eez.composer.prover.actionable_unresolved",
@@ -332,11 +342,15 @@ func (c *Composer) refused(err error, r prove.Refused, e emission, terminal *typ
 }
 
 func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
+	re, err := readRich(e.rich, c.cfg.Batcher.RollupID)
+	if err != nil {
+		return err
+	}
 	block, err := c.block(ctx, e.sync)
 	if err != nil {
 		return err
 	}
-	if block.Hash() != sync.Hash() || !sameTxs(block, e.fx.txs) {
+	if block.Hash() != sync.Hash() || block.Hash() != re.block.Hash() {
 		return fmt.Errorf("committed block %d is not the composed one", e.sync)
 	}
 	_, w, err := c.windowBlock(ctx, e.sync)
@@ -354,15 +368,11 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	if last := blocks[len(blocks)-1]; last.Hash() != sync.Hash() {
 		return fmt.Errorf("block %d is %x, no longer the committed %x", e.sync, last.Hash(), sync.Hash())
 	}
-	fx := Effects{Outbound: e.fx.outbound}
-	for _, d := range e.fx.deliveries {
-		fx.Inbound = append(fx.Inbound, *d.Sidecar)
-	}
-	batch, err := c.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, fx, candidates, true)
+	batch, err := c.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
 	if err != nil {
 		return err
 	}
-	gas, err := postingGas(batch, e.fx.targetGas)
+	gas, err := postingGas(batch, re.targetGas)
 	if err != nil {
 		return err
 	}
@@ -376,13 +386,13 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	start := time.Unix(int64(e.target.Time), 0).Add(-c.cfg.Slack - c.cfg.Proof)
 	w2 := &prove.Window{
 		RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: e.cursor + 1, To: e.sync, Hashes: blockHashes(blocks), Block: c.windowBlock,
-		L1Parent: e.fx.anchor, Time: sync.Time,
+		L1Parent: re.l1Parent, Time: re.l1Time,
 	}
 	atts, err := c.prover.ProveBy(ctx, w2, start, c.cfg.Proof)
 	if err != nil {
 		if prove.Charged(err) {
 			if r, ok := prove.Refusal(err); ok {
-				err = c.refused(err, r, e, block, batch)
+				err = c.refused(err, r, e, re, batch)
 			}
 			err = &proverFailure{err}
 		}
@@ -399,28 +409,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	if err != nil {
 		return err
 	}
-	bundle := []types.Transaction{tx}
-	for _, h := range bundled(e.fx.held) {
-		trigger, err := types.DecodeTransaction(h.Raw)
-		if err != nil {
-			return err
-		}
-		bundle = append(bundle, trigger)
-	}
+	bundle := append([]types.Transaction{tx}, re.triggers...)
 	c.send(emitEffects, e.cursor, sync, batch, bundle, e.target, e.fx.held)
 	return nil
-}
-
-// sameTxs reports whether block carries exactly txs.
-func sameTxs(block *types.Block, txs []types.Transaction) bool {
-	got := block.Transactions()
-	if len(got) != len(txs) {
-		return false
-	}
-	for i := range txs {
-		if got[i].Hash() != txs[i].Hash() {
-			return false
-		}
-	}
-	return true
 }

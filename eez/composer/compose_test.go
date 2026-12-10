@@ -1096,8 +1096,8 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 // TestEffectsCulprit: a refused inbound entry resolves to the held
 // transaction its delivery was made for, however many deliveries each made.
 func TestEffectsCulprit(t *testing.T) {
-	out, first, second := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2), held(addr(0xc), 0, Inbound, 3)
-	fx := &effects{held: []*Held{out, first, second}, outbound: make([]protocol.ExecutionEntry, 1), owners: []*Held{first, first, second}}
+	first, second := held(addr(0xb), 0, Inbound, 2), held(addr(0xc), 0, Inbound, 3)
+	re := &richEffects{fx: Effects{Outbound: make([]protocol.ExecutionEntry, 1)}, inboundOf: []common.Hash{first.Hash, first.Hash, second.Hash}}
 	batch := &protocol.ProofSystemBatch{}
 	for i := range 5 {
 		batch.Entries = append(batch.Entries, protocol.ExecutionEntry{
@@ -1124,11 +1124,11 @@ func TestEffectsCulprit(t *testing.T) {
 		{index: 3, hash: hash(4)},
 		{index: 5, hash: hash(4)},
 	} {
-		got, err := fx.culprit(prove.Refused{Index: c.index, Hash: c.hash}, nil, batch)
+		got, err := re.culprit(prove.Refused{Index: c.index, Hash: c.hash}, batch)
 		switch {
 		case c.want != nil:
 			require.NoError(t, err, "entry %d", c.index)
-			require.Same(t, c.want, got, "entry %d", c.index)
+			require.Equal(t, c.want.Hash, got, "entry %d", c.index)
 		case c.err != nil:
 			require.ErrorIs(t, err, c.err, "entry %d", c.index)
 		default:
@@ -1139,8 +1139,8 @@ func TestEffectsCulprit(t *testing.T) {
 }
 
 // TestComposedEntriesNameTheirTrigger: a trigger making two deliveries owns
-// both of their entries in the batch, the next trigger the entry after
-// them; each resolves by its index and hash.
+// both of their entries in the batch, in one composition, the next trigger
+// the entry after them; each resolves by its index and hash.
 func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	f := newCrossFixture(t)
 	f.l2.deploy(l2Sink, []byte{0x60, 0x20, 0x5f, 0xf3})
@@ -1163,13 +1163,18 @@ func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	for _, d := range fx.deliveries {
 		batch.Entries = append(batch.Entries, inboundEntry(d.Sidecar))
 	}
+	rich, err := fx.richBlock(f.sealed(t, fx.txs), 1)
+	require.NoError(t, err)
+	require.Len(t, rich.Compositions, 2)
+	re, err := readRich(rich, 1)
+	require.NoError(t, err)
 	for i, want := range owners {
 		index := 1 + len(fx.outbound) + i
 		h, err := protocol.ExecutionEntryHash(&batch.Entries[index])
 		require.NoError(t, err)
-		got, err := fx.culprit(prove.Refused{Index: uint32(index), Hash: h}, nil, batch)
+		got, err := re.culprit(prove.Refused{Index: uint32(index), Hash: h}, batch)
 		require.NoError(t, err, "entry %d", index)
-		require.Same(t, want, got, "entry %d", index)
+		require.Equal(t, want.Hash, got, "entry %d", index)
 	}
 }
 
@@ -1777,7 +1782,9 @@ func TestComposedSyncBlockMismatch(t *testing.T) {
 	fx := f.compose(t)
 	require.NotNil(t, fx)
 	c, prover, _, _ := f.poster(t, f.w.sync)
-	c.pending = emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: f.w.sync.Time()}, fx: fx}
+	rich, err := fx.richBlock(f.sealed(t, fx.txs), 1)
+	require.NoError(t, err)
+	c.pending = emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: f.w.sync.Time()}, fx: fx, rich: rich}
 	c.SyncCommitted(t.Context(), f.w.sync.Header())
 	require.Empty(t, prover.proven)
 	failed, ok := c.ledger.TakeFailed(0)
@@ -1794,10 +1801,9 @@ func TestComposedSyncBlockOfOtherTransactions(t *testing.T) {
 	c, prover, _, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
 	require.Len(t, composed.Block.Transactions(), 1)
-	sync := composed.Block
-	chain[sync.NumberU64()] = sync
-	c.pending.fx.txs = []types.Transaction{f.w.sync.Transactions()[0]}
-	c.SyncCommitted(t.Context(), sync.Header())
+	other := f.sealed(t, []types.Transaction{f.w.sync.Transactions()[0]})
+	chain[other.NumberU64()] = other
+	c.SyncCommitted(t.Context(), other.Header())
 	require.Empty(t, prover.proven)
 	_, ok := c.ledger.TakeFailed(0)
 	require.True(t, ok)

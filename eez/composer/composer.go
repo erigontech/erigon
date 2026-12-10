@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/l1"
@@ -235,8 +236,10 @@ type emission struct {
 	cursor, sync uint64
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
-	// fx, with emitEffects, is the Sync block's composition.
-	fx *effects
+	// fx, with emitEffects, is the Sync block's composition, rich the block
+	// as the settlement reads it.
+	fx   *effects
+	rich *composepb.RichSyncBlock
 }
 
 // decide returns the posting of the Sync slot at sync on cursor: none while
@@ -285,8 +288,12 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 		cancel()
 		if fx != nil {
 			block, err := c.x.Assemble(ctx, parent, fx.txs)
+			var rich *composepb.RichSyncBlock
 			if err == nil {
-				e.kind, e.fx = emitEffects, fx
+				rich, err = fx.richBlock(block, c.cfg.Batcher.RollupID)
+			}
+			if err == nil {
+				e.kind, e.fx, e.rich = emitEffects, fx, rich
 				return sequencer.Composed{Block: block}
 			}
 			c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
