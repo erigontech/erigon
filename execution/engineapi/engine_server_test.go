@@ -845,7 +845,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, block, hashes)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrInvalidVersionedHash.Error())
-		require.Nil(t, status.LatestValidHash)
+		require.Equal(t, new(common.Hash), status.LatestValidHash)
 
 		m.ExecModule.Drain()
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
@@ -855,7 +855,13 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
 		require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
-		require.Nil(t, submit(t, block, hashes).LatestValidHash, "a cached ancestor cannot override the hash error")
+		require.Equal(t, resp.PayloadStatus.LatestValidHash, submit(t, block, hashes).LatestValidHash)
+
+		kzgHash := types.KZGCommitment{0xc0}.ComputeVersionedHash()
+		status = submit(t, block, []common.Hash{kzgHash})
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+		require.Nil(t, status.LatestValidHash, "a list mismatch requires null even with a known ancestor")
 		m.ExecModule.Drain()
 	})
 

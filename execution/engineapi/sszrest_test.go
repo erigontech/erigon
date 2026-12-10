@@ -1455,7 +1455,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 		wantLatestValidHash *common.Hash
 	}{
 		{name: "valid versioned hash", blobHash: common.Hash{0x01, 0x01}, validParent: true, wantStatus: engine_types.AcceptedStatus},
-		{name: "invalid versioned hash", blobHash: common.Hash{0x02, 0x01}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrInvalidVersionedHash.Error()},
+		{name: "invalid versioned hash", blobHash: common.Hash{0x02, 0x01}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrInvalidVersionedHash.Error(), wantLatestValidHash: &parentHash},
 		{name: "frame transaction", blobHash: common.Hash{0x01, 0x01}, frame: true, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit}, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 4}, wantStatus: engine_types.SyncingStatus},

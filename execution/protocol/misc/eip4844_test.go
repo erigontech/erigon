@@ -128,6 +128,16 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 	require.Equal(t, excess+used-target, CalcExcessBlobGas(config, parent, headerTime))
 }
 
+func TestValidateBlobsMismatchAfterInvalidVersion(t *testing.T) {
+	hashes := []common.Hash{{0x02}, {0x01, 1}}
+	expected := []common.Hash{hashes[0], {0x01, 2}}
+	txs := []types.Transaction{&types.BlobTx{BlobVersionedHashes: hashes}}
+
+	hashErr, blockErr := validateBlobs(1, nil, expected, txs)
+	require.ErrorIs(t, hashErr, ErrMismatchBlobHashes)
+	require.ErrorIs(t, blockErr, ErrInvalidVersionedHash)
+}
+
 func TestValidatePayloadBlobsDoesNotAllocate(t *testing.T) {
 	first, second := common.Hash{0x01, 1}, common.Hash{0x01, 2}
 	txs := []types.Transaction{

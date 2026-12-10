@@ -177,8 +177,8 @@ func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, tr
 // It compares expected hashes in transaction order. A nil list skips the comparison.
 // An empty, non-nil list requires zero blobs.
 //
-// hashErr requires a null latestValidHash. blockErr means the block itself is invalid
-// and can be marked bad. A bad version byte in a transaction sets both errors.
+// hashErr means the lists differ and requires a null latestValidHash. blockErr
+// means the block itself is invalid and can be marked bad regardless of hashErr.
 func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
 	return validateBlobs(config.GetMaxBlobsPerBlock(headerTime), &blobGasUsed, expectedBlobHashes, transactions)
 }
@@ -189,7 +189,7 @@ func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHas
 	for _, txn := range transactions {
 		for _, h := range txn.GetBlobHashes() {
 			if h[0] != kzg.BlobCommitmentVersionKZG {
-				return ErrInvalidVersionedHash, ErrInvalidVersionedHash
+				blockErr = ErrInvalidVersionedHash
 			}
 			if count < len(expectedBlobHashes) && h != expectedBlobHashes[count] {
 				hashMismatch = true
@@ -199,6 +199,9 @@ func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHas
 	}
 	if expectedBlobHashes != nil && (hashMismatch || count != len(expectedBlobHashes)) {
 		hashErr = ErrMismatchBlobHashes
+	}
+	if blockErr != nil {
+		return hashErr, blockErr
 	}
 	if uint64(count) > maxBlobsPerBlock {
 		log.Debug("Block exceeds blob count limit", "blobs", count, "maxBlobsPerBlock", maxBlobsPerBlock)
