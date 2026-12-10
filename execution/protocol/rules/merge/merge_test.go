@@ -165,12 +165,13 @@ func TestVerifyHeaderBlobGasUsed(t *testing.T) {
 		CancunTime:   new(uint64),
 		PragueTime:   common.NewUint64(1),
 	}
+	// At a fork boundary, excess blob gas uses the child's target.
 	parent := &types.Header{
 		BaseFee:       uint256.NewInt(1),
 		GasLimit:      30_000_000,
 		GasUsed:       15_000_000,
-		BlobGasUsed:   new(uint64),
-		ExcessBlobGas: new(uint64),
+		BlobGasUsed:   common.NewUint64(6 * params.GasPerBlob),
+		ExcessBlobGas: common.NewUint64(params.GasPerBlob),
 	}
 	header := &types.Header{
 		Number:                *uint256.NewInt(1),
@@ -180,7 +181,7 @@ func TestVerifyHeaderBlobGasUsed(t *testing.T) {
 		UncleHash:             empty.UncleHash,
 		WithdrawalsHash:       new(common.Hash),
 		ParentBeaconBlockRoot: new(common.Hash),
-		ExcessBlobGas:         new(uint64),
+		ExcessBlobGas:         common.NewUint64(params.GasPerBlob),
 		RequestsHash:          new(common.Hash),
 	}
 	limit := config.GetMaxBlobGasPerBlock(header.Time)

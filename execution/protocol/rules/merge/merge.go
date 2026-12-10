@@ -371,19 +371,8 @@ func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) 
 	if !config.IsCancun(header.Time) {
 		return misc.VerifyAbsenceOfCancunHeaderFields(header)
 	}
-	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
+	if err := misc.VerifyCancunHeaderFields(config, parent, header); err != nil {
 		return err
-	}
-	blobGasUsed := *header.BlobGasUsed
-	if maxBlobGas := config.GetMaxBlobGasPerBlock(header.Time); blobGasUsed > maxBlobGas {
-		return fmt.Errorf("%w: %w: blobGasUsed %d, max %d", rules.ErrInvalidBlock, misc.ErrMaxBlobGasUsed, blobGasUsed, maxBlobGas)
-	}
-	if blobGasUsed%params.GasPerBlob != 0 {
-		return fmt.Errorf("%w: blobGasUsed %d must be a multiple of %d", rules.ErrInvalidBlock, blobGasUsed, params.GasPerBlob)
-	}
-	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
-	if *header.ExcessBlobGas != expectedExcessBlobGas {
-		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 	}
 
 	// Verify existence / non-existence of requestsHash
