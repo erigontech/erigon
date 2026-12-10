@@ -1020,6 +1020,22 @@ func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number
 	})
 }
 
+func (e *ExecModule) purgeRejectedBranch(ctx context.Context, headNumber uint64, hashes []common.Hash, canonicalHead bool) error {
+	// The parent walk stops at the first canonical block. Only the requested head
+	// can be canonical here. Keep its data unless recovery moved the index back.
+	if canonicalHead {
+		checkpoint, err := e.pipelineExecutor.discardRejectedCanonicalTail(ctx, headNumber, hashes[0])
+		if err != nil || checkpoint == nil {
+			return err
+		}
+		e.forkValidator.NotifyCurrentHeight(checkpoint.number)
+	}
+	// Both stores must see the recovered head before deciding which bodies to keep.
+	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		return e.purgeNoncanonicalBlocks(ctx, tx, headNumber, hashes)
+	})
+}
+
 // hashes runs from headNumber down the rejected branch. Use the known hashes in
 // each store because the insertion overlay can hold a child whose parent is on disk.
 func (e *ExecModule) purgeNoncanonicalBlocks(ctx context.Context, baseTx kv.TemporalTx, headNumber uint64, hashes []common.Hash) error {

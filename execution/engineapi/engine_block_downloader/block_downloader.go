@@ -224,9 +224,19 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 	return err
 }
 
-// ReportForkChoiceRejection keeps parent links after execution removes rejected headers.
-// A matching recovery checkpoint confirms the oldest rejected header's parent.
-// Otherwise, forkchoice checks the cached ancestry or asks execution whether that parent is valid.
+// RecordRejectedHeaders keeps the rejected hashes and parent links even if the
+// forkchoice caller has timed out. It leaves database lookups to the caller or a retry.
+func (e *EngineBlockDownloader) RecordRejectedHeaders(result execmodule.ForkChoiceResult) {
+	rejected := result.RejectedHeaders
+	var ancestor ValidAncestor
+	if result.LatestValidHash == rejected.ParentHash {
+		ancestor.hash = rejected.ParentHash
+	}
+	e.recordRejectedBranch(rejected.Hashes, rejected.ParentHash, ancestor, result.ValidationError)
+}
+
+// ReportForkChoiceRejection uses a recovery checkpoint only when it matches the
+// oldest rejected header's parent. Otherwise it checks the cached ancestry or asks execution.
 func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
 	hashes := []common.Hash{head}
 	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {
@@ -240,16 +250,20 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 		entry, _ := e.BadHeader(hashes[len(hashes)-1])
 		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
 	}
+	return e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...).latestValidHash(), err
+}
+
+func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {
 	e.lock.Lock()
 	defer e.lock.Unlock()
 	for _, hash := range slices.Backward(hashes) {
-		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, result.ValidationError)
+		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, reason)
 		parent = hash
 	}
 	for _, hash := range descendants {
-		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, result.ValidationError)
+		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
 	}
-	return ancestor.latestValidHash(), err
+	return ancestor
 }
 
 func (e *EngineBlockDownloader) Status() Status {
@@ -462,7 +476,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	result, err := e.chainRW.UpdateForkChoiceWithHeaderRejections(ctx, block.Hash(), common.Hash{}, common.Hash{}, e.RecordRejectedHeaders)
 	if err != nil {
 		return err
 	}

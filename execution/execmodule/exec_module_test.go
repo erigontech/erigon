@@ -325,8 +325,12 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	_, err = forkchoice()
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
 
-	// Catch-up can record the proposed chain as canonical before execution reaches it.
+	// Recovery must preserve a canonical head still referenced by accepted forkchoice.
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		rawdb.WriteForkchoiceHead(tx, head.Hash())
 		if err := rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64()); err != nil {
 			return err
 		}
@@ -338,6 +342,7 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
 	require.Contains(t, result.ValidationError, engine.err.Error())
+	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
 	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)
 	require.NotNil(t, stored, "the canonical index still references the rejected head")
@@ -346,10 +351,27 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, parentResult.Status)
 	_, err = m.InsertBlocks(t.Context(), []*types.Block{head})
 	require.NoError(t, err)
+	// The next catch-up batch has published the proposed head. Its parent is the
+	// last accepted checkpoint, so recovery can discard the unexecuted suffix.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		if err := rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64()); err != nil {
+			return err
+		}
+		rawdb.WriteHeadBlockHash(tx, head.Hash())
+		return rawdb.WriteHeadHeaderHash(tx, head.Hash())
+	}))
 	result, err = forkchoice()
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, parent.Hash(), result.LatestValidHash)
+	require.Equal(t, parent.Hash(), headBlockHash(t, m))
+	require.Equal(t, common.Hash{}, canonicalHashAt(t, m, head.NumberU64()))
+	stored, err = m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.Nil(t, stored)
 }
 
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {

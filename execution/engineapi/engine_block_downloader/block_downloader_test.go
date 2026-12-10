@@ -164,11 +164,16 @@ func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmo
 	return execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusTooFarAway}, nil
 }
 
-func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *domainAheadExecStub) UpdateForkChoice(_ context.Context, _, _, _ common.Hash, reportRejected ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	s.fcuCalls++
 	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", RejectedHeaders: s.rejected}
 	if s.checkpoint != nil {
 		result.LatestValidHash = s.checkpoint.Hash()
+	}
+	if s.rejected != nil {
+		for _, report := range reportRejected {
+			report(result)
+		}
 	}
 	return result, nil
 }
@@ -242,6 +247,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

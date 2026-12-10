@@ -50,7 +50,7 @@ func (s *payloadBuildModuleStub) GetForkChoice(context.Context) (execmodule.Fork
 	return s.forkChoice, nil
 }
 
-func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	s.forkChoiceCalls++
 	return s.forkChoiceResult, nil
 }

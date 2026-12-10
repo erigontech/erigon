@@ -19,6 +19,7 @@ package engineapi
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,10 +30,12 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -50,13 +53,81 @@ type initialHeaderRecorder struct {
 type rejectingHeaderEngine struct {
 	rules.Engine
 	rejected common.Hash
+	resume   <-chan struct{}
 }
 
 func (e *rejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
 	if header.Hash() == e.rejected {
+		if e.resume != nil {
+			<-e.resume
+		}
 		return rules.ErrInvalidBlock
 	}
 	return e.Engine.VerifyHeader(chain, header, seal)
+}
+
+func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
+	for _, failure := range []string{"caller timeout", "busy database writer", "purge write failure"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			var db failingPurgeDB
+			engine := &rejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
+				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),
+				execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
+					db.DB = store.(*temporal.DB)
+					return &db
+				}))
+			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			parent, rejected, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2]
+			_, err = m.InsertBlocks(ctx, chain.Blocks[:1])
+			require.NoError(t, err)
+			require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
+			_, err = m.InsertBlocks(ctx, chain.Blocks[1:])
+			require.NoError(t, err)
+			engine.rejected = rejected.Hash()
+
+			fcu := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
+			switch failure {
+			case "caller timeout":
+				resume := make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				engine.resume = resume
+				srv.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 100*time.Millisecond)
+				r, err := srv.ForkchoiceUpdatedV2(ctx, fcu, nil)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.SyncingStatus, r.PayloadStatus.Status)
+				release()
+			case "busy database writer":
+				writer, err := m.DB.BeginTemporalRw(ctx)
+				require.NoError(t, err)
+				defer writer.Rollback()
+				callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				r, err := srv.ForkchoiceUpdatedV2(callCtx, fcu, nil)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, r.PayloadStatus.Status)
+				writer.Rollback()
+			case "purge write failure":
+				db.failNextWrite.Store(true)
+				status := forkchoiceV2AndWait(t, srv, head.Hash())
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+			}
+			m.ExecModule.Drain()
+			for _, block := range chain.Blocks[1:] {
+				_, cached := srv.blockDownloader.BadHeader(block.Hash())
+				require.True(t, cached, "forkchoice must retain the rejection before any retry")
+				status := forkchoiceV2AndWait(t, srv, block.Hash())
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+			}
+			requireBodiesServedByHash(t, srv, []bool{true, false, false}, parent.Hash(), rejected.Hash(), head.Hash())
+		})
+	}
 }
 
 func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {

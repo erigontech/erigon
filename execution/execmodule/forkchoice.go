@@ -168,7 +168,7 @@ func (e *ExecModule) refuseReorg(ctx context.Context, tx kv.Tx, newCanonicals []
 	}, nil, nil
 }
 
-func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (ForkChoiceResult, error) {
+func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, reportRejected ...func(ForkChoiceResult)) (ForkChoiceResult, error) {
 	if !e.semaphore.TryAcquire(1) {
 		e.logger.Trace("ethereumExecutionModule.updateForkChoice: ExecutionStatus_Busy")
 		return ForkChoiceResult{Status: ExecutionStatusBusy}, nil
@@ -184,7 +184,7 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 	// cleanup has run, so any follow-up op (AssembleBlock, next FCU) that acquires
 	// the semaphore observes fully-settled state.
 	go func() {
-		if err := e.updateForkChoice(e.backgroundCtx, headHash, safeHash, finalizedHash, outcomeCh); err != nil {
+		if err := e.updateForkChoice(e.backgroundCtx, headHash, safeHash, finalizedHash, outcomeCh, reportRejected...); err != nil {
 			e.logger.Debug("updateforkchoice failed", "err", err)
 		}
 	}()
@@ -490,7 +490,7 @@ func (e *ExecModule) unwindIfNeeded(
 	return nil, unwindPoint, nil
 }
 
-func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, safeHash, finalizedHash common.Hash, outcomeCh chan forkchoiceOutcome) (err error) {
+func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, safeHash, finalizedHash common.Hash, outcomeCh chan forkchoiceOutcome, reportRejected ...func(ForkChoiceResult)) (err error) {
 	shouldReleaseSema := true
 	defer func() {
 		if shouldReleaseSema {
@@ -709,12 +709,22 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 	if result != nil {
-		// The parent walk stops at the first canonical block. Only the requested
-		// head can already be canonical while it awaits execution.
-		if rejected := result.RejectedHeaders; rejected != nil && canonicalHash != blockHash {
-			if err := e.purgeNoncanonicalBlocks(ctx, roTx, fcuHeader.Number.Uint64(), rejected.Hashes); err != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+		if rejected := result.RejectedHeaders; rejected != nil {
+			// The caller can use the returned hash slice while cleanup is still running.
+			hashesToPurge := slices.Clone(rejected.Hashes)
+			for _, report := range reportRejected {
+				if report != nil {
+					report(*result)
+				}
 			}
+			sendForkchoiceResultWithoutWaiting(outcomeCh, *result, false)
+			teardownOverlay()
+			roTx.Rollback()
+			roTx = nil
+			if err := e.purgeRejectedBranch(ctx, fcuHeader.Number.Uint64(), hashesToPurge, canonicalHash == blockHash); err != nil {
+				e.logger.Warn("Failed to clean up rejected forkchoice headers", "head", blockHash, "err", err)
+			}
+			return nil
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, *result, false)
 		return nil
@@ -881,7 +891,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				teardownOverlay()
 				roTx.Rollback()
 				var checkpoint *canonicalEntry
-				checkpoint, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad)
+				checkpoint, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad.Number, bad.Hash)
 				if checkpoint != nil {
 					latestValidHash = checkpoint.hash
 					e.forkValidator.NotifyCurrentHeight(checkpoint.number)

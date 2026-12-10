@@ -141,7 +141,7 @@ func (s *stubExecutionModule) ValidateChain(ctx context.Context, block *types.Bl
 	return execmodule.ValidationResult{}, nil
 }
 
-func (s *stubExecutionModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *stubExecutionModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, _ ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	if s.updateForkChoiceFunc != nil {
 		return s.updateForkChoiceFunc(ctx, headHash, safeHash, finalizedHash)
 	}

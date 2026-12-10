@@ -1363,7 +1363,7 @@ func (e *EngineServer) HandleForkChoice(
 	}
 
 	// Call forkchoice here
-	result, err := e.chainRW.UpdateForkChoiceResult(ctx, forkChoice.HeadHash, forkChoice.SafeBlockHash, forkChoice.FinalizedBlockHash)
+	result, err := e.chainRW.UpdateForkChoiceWithHeaderRejections(ctx, forkChoice.HeadHash, forkChoice.SafeBlockHash, forkChoice.FinalizedBlockHash, e.blockDownloader.RecordRejectedHeaders)
 	if err != nil {
 		return nil, err
 	}
