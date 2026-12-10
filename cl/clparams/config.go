@@ -100,6 +100,7 @@ type CaplinConfig struct {
 	SubscribeAllTopics          bool
 	MaxPeerCount                uint64
 	PQProverThreads             int // 0 is one per physical core
+	TelemetryEvents             string
 	DisableIPBlockLimits        bool
 	TrustedCIDRs                []string
 	EnableUPnP                  bool

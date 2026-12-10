@@ -55,6 +55,7 @@ type CaplinCliCfg struct {
 	CustomGenesisState      string        `json:"custom_genesis_state"`
 	MaxPeerCount            uint64        `json:"max_peer_count"`
 	PQProverThreads         int           `json:"pq_prover_threads"`
+	TelemetryEvents         string        `json:"telemetry_events"`
 	DisableIPBlockLimits    bool          `json:"disable_ip_block_limits"`
 	TrustedCIDRs            []string      `json:"trusted_cidrs"`
 	JwtSecret               []byte
@@ -84,6 +85,7 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.BeaconApiWriteTimeout = time.Duration(ctx.Uint64(caplinflags.BeaconApiWriteTimeout.Name)) * time.Second
 	cfg.MaxPeerCount = ctx.Uint64(utils.CaplinMaxPeerCount.Name)
 	cfg.PQProverThreads = ctx.Int(utils.CaplinPQProverThreadsFlag.Name)
+	cfg.TelemetryEvents = ctx.String(utils.CaplinTelemetryEventsFlag.Name)
 	cfg.DisableIPBlockLimits = ctx.Bool(utils.CaplinIPBlockLimitsDisableFlag.Name)
 	cfg.TrustedCIDRs = ctx.StringSlice(utils.CaplinIPBlockLimitsTrustedCIDRsFlag.Name)
 	if _, err := clp2p.ParseTrustedCIDRs(cfg.TrustedCIDRs); err != nil {

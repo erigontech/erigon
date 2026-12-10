@@ -220,6 +220,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.CaplinSubscribeAllTopicsFlag,
 	&utils.CaplinMaxPeerCount,
 	&utils.CaplinPQProverThreadsFlag,
+	&utils.CaplinTelemetryEventsFlag,
 	&utils.CaplinEnableUPNPlag,
 	&utils.CaplinLocalDiscoveryFlag,
 	&utils.CaplinNATFlag,

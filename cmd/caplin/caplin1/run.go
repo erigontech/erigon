@@ -63,6 +63,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel"
 	"github.com/erigontech/erigon/cl/sentinel/handlers"
 	"github.com/erigontech/erigon/cl/sentinel/service"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
@@ -308,6 +309,19 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := beaconConfig.ValidateCommitteeCountsAtGenesis(activeValidators); err != nil {
 			return err
 		}
+	}
+	if config.TelemetryEvents != "" {
+		emitter, err := telemetry.New(ctx, telemetry.Config{Events: config.TelemetryEvents})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := emitter.Shutdown(drainCtx); err != nil {
+				log.Warn("[Telemetry] Events lost at shutdown", "err", err)
+			}
+		}()
 	}
 
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)

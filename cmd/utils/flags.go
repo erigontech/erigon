@@ -1013,6 +1013,10 @@ var (
 		Usage: "Threads of the leanVM prover that proves PQ aggregates (0 = one per physical core)",
 		Value: 0,
 	}
+	CaplinTelemetryEventsFlag = cli.StringFlag{
+		Name:  "caplin.telemetry-events",
+		Usage: "Comma-separated eth.telemetry event families to export over OTLP, no spaces (pq,cl). The OTEL_EXPORTER_OTLP_* and OTEL_RESOURCE_ATTRIBUTES (eth.node.id) variables configure the export",
+	}
 	CaplinUseEngineApiFlag = cli.BoolFlag{
 		Name:  "caplin.use-engine-api",
 		Usage: "Use engine API for internal Caplin. useful for testing and if CL network is degraded",
@@ -2144,6 +2148,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.CaplinConfig.SubscribeAllTopics = ctx.Bool(CaplinSubscribeAllTopicsFlag.Name)
 	cfg.CaplinConfig.MaxPeerCount = ctx.Uint64(CaplinMaxPeerCount.Name)
 	cfg.CaplinConfig.PQProverThreads = ctx.Int(CaplinPQProverThreadsFlag.Name)
+	cfg.CaplinConfig.TelemetryEvents = ctx.String(CaplinTelemetryEventsFlag.Name)
 
 	cfg.CaplinConfig.SentinelAddr = ctx.String(SentinelAddrFlag.Name)
 	cfg.CaplinConfig.SentinelPort = ctx.Uint64(SentinelPortFlag.Name)
