@@ -19,6 +19,7 @@ package p2p
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -166,6 +168,28 @@ func TestBALFetcherReportsOnlyThePeerWithABadReply(t *testing.T) {
 		require.Len(t, out, 1)
 		require.Less(t, time.Since(start), 10*time.Second, "the silent peer must be cancelled, not timed out")
 		require.Equal(t, []PeerId{*bad}, badPeers)
+	})
+}
+
+func TestBALFetcherPenalizeIsNotBlockedByAStalledKick(t *testing.T) {
+	runBALFetcherCase(t, "stalled kick", func(t *testing.T, test *messageListenerTest) {
+		stalled, other := PeerIdFromUint64(1), PeerIdFromUint64(2)
+		otherKickErr := errors.New("never kicked")
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				if PeerIdFromH512(req.PeerId).Equal(stalled) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				otherKickErr = ctx.Err()
+				return &emptypb.Empty{}, nil
+			}).
+			Times(2)
+		ctx, cancel := context.WithTimeout(test.ctx, time.Second)
+		defer cancel()
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		fetcher.Penalize(ctx, []PeerId{*stalled, *other})
+		require.NoError(t, otherKickErr)
 	})
 }
 
