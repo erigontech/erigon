@@ -710,14 +710,23 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 			replaced[string(key)] = struct{}{}
 			return len(replaced) <= budget
 		}
-		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
-			return add(k), ctx.Err()
-		}); err != nil {
-			return err
-		}
-		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
-			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
+		_, swept := s.sweptStorage[addr]
+		if swept && dropsStorageSubtrees(sd) {
+			// The head slots are already hidden; the removal deletes only the slots written since.
+			for _, loc := range s.touchedKeys[addr] {
+				locValue := loc.Value()
+				add(locValue[:])
+			}
+		} else {
+			if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
+				return add(k), ctx.Err()
+			}); err != nil {
 				return err
+			}
+			if !latest && !swept && len(replaced) <= budget {
+				if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
+					return err
+				}
 			}
 		}
 		if len(replaced) > budget {
