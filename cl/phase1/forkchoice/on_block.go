@@ -211,17 +211,16 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 	return root, blockVersion, nil
 }
 
-// admitBlockLocked runs the admission checks of a block under the write lock. A tick that advanced
-// the time into an epoch start can still wait for f.mu, and on_tick runs before on_block, so its
-// promotion of the unrealized checkpoints comes first: it can move the finalized checkpoint the
-// block has to descend from. A tick can also advance the time during the checks and admit a block
-// of its epoch, so the checks run again after that epoch's promotion.
+// admitBlockLocked runs the admission checks of a block under the write lock. on_tick runs before on_block, but a
+// tick stores the time before it runs or defers its slot starts, so they run here first: their checkpoint promotion
+// can move the finalized checkpoint the block has to descend from, and the votes they release count in the head
+// before the block. A tick can also advance the time during the checks, so the checks run again until the store slot
+// stays the same.
 func (f *ForkChoiceStore) admitBlockLocked(block *cltypes.SignedBeaconBlock, rejectEquivocation, requireEngineAcceptance bool) (common.Hash, clparams.StateVersion, error) {
 	for {
-		epoch := f.computeEpochAtSlot(f.Slot())
-		f.promoteUnrealizedCheckpoints(epoch)
+		slot := f.runSlotStartsToStoreSlotLocked()
 		root, version, err := f.validateBlockAdmissionLocked(block, rejectEquivocation, requireEngineAcceptance)
-		if f.computeEpochAtSlot(f.Slot()) == epoch {
+		if f.Slot() == slot {
 			return root, version, err
 		}
 	}
@@ -285,7 +284,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if f.slotAtTimeMs(storeTimeMs) < block.Block.Slot {
 		storeTimeMs = f.timeMs.Load()
 	}
-	f.resetProposerBoost(f.Slot())
 	f.invalidateCachedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
 
