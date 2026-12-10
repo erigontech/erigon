@@ -1926,12 +1926,14 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			if !a.needsPreparation {
 				continue
 			}
-			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType && p.byHash[string(a.txn.IDHash[:])] != nil {
-				// An earlier penalty can evict the original, so the ordered pass must
-				// check the copy's slots before its proof. Leave the rest of the batch
-				// for that pass because a bad proof can skip later inputs from the same peer.
-				initial = batch.txns[:i]
-				break
+			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType {
+				if id, ok := p.senders.getID(a.sender); ok && p.all.get(id, a.txn.Nonce) != nil {
+					// An earlier penalty can evict the pooled transaction with this nonce, so the
+					// ordered pass must check the blob's slots before its proof. Leave the rest of the
+					// batch for that pass because a bad proof can skip later inputs from the same peer.
+					initial = batch.txns[:i]
+					break
+				}
 			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)

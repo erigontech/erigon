@@ -789,12 +789,14 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		blobNonce              uint64
+		replacement            bool // a different transaction with the pooled nonce instead of a copy
 		badNextProof           bool
 		wantBlob, wantNext     txpoolcfg.DiscardReason
 		wantEntries, wantKicks int
 	}{
-		{"original evicted", 3, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
-		{"original retained", 0, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, 2, 1},
+		{"original evicted", 3, false, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
+		{"replacement, original evicted", 3, true, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
+		{"original retained", 0, false, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, 2, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -813,10 +815,14 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 					submitRemoteTxns(t, pool, sender, seed[:]...))
 				pool.cfg.AccountSlots = 1
 
-				// The first penalty evicts nonces 2 and 3, leaving the sender over
-				// its limit. Only a copy that is still pooled qualifies for a proof check.
+				// The first penalty evicts nonces 2 and 3, leaving the sender over its limit.
+				// Only a blob whose nonce is still pooled qualifies for a proof check.
 				replay := makeBlobSlot(1, true)
 				replay.Txn, replay.Nonce = pooled.Txn, pooled.Nonce
+				if tc.replacement {
+					replay = makeBlobSlot(3, true)
+					replay.Nonce, replay.Txn.(*types.BlobTx).Nonce = tc.blobNonce, tc.blobNonce
+				}
 				next := makeBlobSlot(2, tc.badNextProof)
 				var batch TxnSlots
 				batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
