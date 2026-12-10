@@ -32,7 +32,7 @@ const (
 	tailEntryBytes    = 512
 )
 
-// Growth excludes tail mutations while it copies entries.
+// Growth excludes tail additions and removals while it copies entries.
 type tailLRU struct {
 	cur    atomic.Pointer[freelru.ShardedLRU[uint64, *branchCacheEntry]]
 	maxCap uint32

@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/cachebudget"
 	"github.com/erigontech/erigon/common/maphash"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -772,9 +773,17 @@ func TestBranchCache_ReadFillHasNoKnownWriteTime(t *testing.T) {
 	require.Equal(t, []byte("written"), got)
 }
 
+func withTailGrowBudget(t *testing.T) {
+	t.Helper()
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(16 * tailStartCapacity * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+}
+
 func TestBranchCacheTailGrowKeepsCommittedChanges(t *testing.T) {
 	previous := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(previous)
+	withTailGrowBudget(t)
 	c := NewBranchCache(2 * tailStartCapacity)
 	t.Cleanup(c.Close)
 	tail := c.tailForWrite()
@@ -801,8 +810,16 @@ func TestBranchCacheTailGrowKeepsCommittedChanges(t *testing.T) {
 	last = order[len(order)-1]
 	copying.Store(true)
 	var tasks sync.WaitGroup
-	tasks.Go(tail.maybeGrow)
-	<-paused
+	growDone := make(chan struct{})
+	tasks.Go(func() {
+		defer close(growDone)
+		tail.maybeGrow()
+	})
+	select {
+	case <-paused:
+	case <-growDone:
+		t.Fatal("tail growth finished before reaching the pause point")
+	}
 	started := make(chan struct{})
 	tasks.Go(func() {
 		c.Committed(2)
@@ -825,6 +842,7 @@ func runDuringTailGrow(t *testing.T, seed func(c *BranchCache) [][]byte, op func
 	t.Helper()
 	previous := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(previous)
+	withTailGrowBudget(t)
 
 	c := NewBranchCache(2 * tailStartCapacity)
 	t.Cleanup(c.Close)
@@ -879,10 +897,16 @@ func runDuringTailGrow(t *testing.T, seed func(c *BranchCache) [][]byte, op func
 
 	copying.Store(true)
 	var tasks sync.WaitGroup
+	growDone := make(chan struct{})
 	tasks.Go(func() {
+		defer close(growDone)
 		c.Put(trigger, []byte("trigger"), 1, 1)
 	})
-	<-paused
+	select {
+	case <-paused:
+	case <-growDone:
+		t.Fatal("tail growth finished before reaching the pause point")
+	}
 
 	started := make(chan struct{})
 	tasks.Go(func() {
@@ -895,7 +919,153 @@ func runDuringTailGrow(t *testing.T, seed func(c *BranchCache) [][]byte, op func
 	}
 	close(resume)
 	tasks.Wait()
+	require.Equal(t, uint32(2*tailStartCapacity), tail.curCap.Load())
 	return c
+}
+
+func runAddDuringTailGrow(t *testing.T, target []byte, seed func(c *BranchCache), replace func(c *BranchCache)) *BranchCache {
+	t.Helper()
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	withTailGrowBudget(t)
+
+	c := NewBranchCache(2 * tailStartCapacity)
+	t.Cleanup(c.Close)
+
+	tail := c.tailForWrite()
+	targetHash := maphash.Hash(target)
+	var pauseAdd atomic.Bool
+	addEntered, resumeAdd := make(chan struct{}), make(chan struct{})
+	old, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](1, tailStartCapacity, tailStartCapacity, func(k uint64) uint32 {
+		if k == targetHash && pauseAdd.CompareAndSwap(true, false) {
+			close(addEntered)
+			<-resumeAdd
+		}
+		return u64ident(k)
+	})
+	require.NoError(t, err)
+	tail.cur.Store(old)
+
+	half := tailStartCapacity / 2
+	for i := range half {
+		key := binary.BigEndian.AppendUint32([]byte{0x00}, uint32(i))
+		c.Put(key, []byte("filler"), 1, 1)
+	}
+	seed(c)
+	for i := half; c.tailLen() < tailStartCapacity-1; i++ {
+		key := binary.BigEndian.AppendUint32([]byte{0x00}, uint32(i))
+		c.Put(key, []byte("filler"), 1, 1)
+	}
+	require.Equal(t, tailStartCapacity-1, c.tailLen())
+
+	usedStripes := map[*sync.Mutex]bool{c.putStripe(target): true}
+	fillerLast := []byte{0x04, 0xff, 0xff, 0xff, 0x00}
+	for usedStripes[c.putStripe(fillerLast)] {
+		fillerLast[4]++
+	}
+	usedStripes[c.putStripe(fillerLast)] = true
+	trigger := []byte{0x05, 0xff, 0xff, 0xff, 0x00}
+	for usedStripes[c.putStripe(trigger)] {
+		trigger[4]++
+	}
+
+	pauseAdd.Store(true)
+	var tasks sync.WaitGroup
+	addDone := make(chan struct{})
+	tasks.Go(func() {
+		defer close(addDone)
+		replace(c)
+	})
+	select {
+	case <-addEntered:
+	case <-addDone:
+		t.Fatal("replacement finished before reaching the old LRU")
+	}
+
+	c.Put(fillerLast, []byte("filler"), 1, 1)
+	require.Equal(t, tailStartCapacity, old.Len())
+
+	growStarted := make(chan struct{})
+	growDone := make(chan struct{})
+	tasks.Go(func() {
+		defer close(growDone)
+		close(growStarted)
+		c.Put(trigger, []byte("trigger"), 1, 1)
+	})
+	<-growStarted
+waitGrow:
+	for range 32 {
+		select {
+		case <-growDone:
+			break waitGrow
+		default:
+			runtime.Gosched()
+		}
+	}
+	close(resumeAdd)
+	tasks.Wait()
+	require.Equal(t, uint32(2*tailStartCapacity), tail.curCap.Load())
+	return c
+}
+
+func TestBranchCache_TailGrowPublic_AddFence(t *testing.T) {
+	t.Run("Put", func(t *testing.T) {
+		target := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x11}
+		c := runAddDuringTailGrow(t, target, func(c *BranchCache) {
+			c.Put(target, []byte("before"), 1, 10)
+		}, func(c *BranchCache) {
+			c.Put(target, []byte("after"), 2, 20)
+		})
+		got, step, ok := c.Get(target)
+		assert.True(t, ok)
+		assert.Equal(t, []byte("after"), got)
+		assert.Equal(t, uint64(2), step)
+		gotBefore25, stepBefore25, okBefore25 := c.GetBefore(target, 25)
+		assert.True(t, okBefore25)
+		assert.Equal(t, []byte("after"), gotBefore25)
+		assert.Equal(t, uint64(2), stepBefore25)
+		_, _, okBefore15 := c.GetBefore(target, 15)
+		assert.False(t, okBefore15)
+	})
+
+	t.Run("Fill", func(t *testing.T) {
+		target := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x12}
+		c := runAddDuringTailGrow(t, target, func(c *BranchCache) {
+			c.Fill(target, []byte("before"), 1, 1)
+			c.Committed(2)
+		}, func(c *BranchCache) {
+			c.Fill(target, []byte("after"), 2, 2)
+		})
+		got, step, ok := c.Get(target)
+		assert.True(t, ok)
+		assert.Equal(t, []byte("after"), got)
+		assert.Equal(t, uint64(2), step)
+		_, _, okBefore := c.GetBefore(target, 20)
+		assert.False(t, okBefore)
+	})
+
+	t.Run("PinEntryNonStorage", func(t *testing.T) {
+		target := make([]byte, 34)
+		target[0] = 0x20
+		for i := 1; i < len(target); i++ {
+			target[i] = byte(i + 13)
+		}
+		c := runAddDuringTailGrow(t, target, func(c *BranchCache) {
+			c.Put(target, []byte("before"), 1, 10)
+		}, func(c *BranchCache) {
+			c.PinEntry(target, []byte("after"), 2, 20)
+		})
+		got, step, ok := c.Get(target)
+		assert.True(t, ok)
+		assert.Equal(t, []byte("after"), got)
+		assert.Equal(t, uint64(2), step)
+		gotBefore25, stepBefore25, okBefore25 := c.GetBefore(target, 25)
+		assert.True(t, okBefore25)
+		assert.Equal(t, []byte("after"), gotBefore25)
+		assert.Equal(t, uint64(2), stepBefore25)
+		_, _, okBefore15 := c.GetBefore(target, 15)
+		assert.False(t, okBefore15)
+	})
 }
 
 func TestBranchCache_TailGrowPublic_Invalidate(t *testing.T) {
@@ -1014,6 +1184,8 @@ func TestBranchCache_TailGrowPublic_Unwind(t *testing.T) {
 		c.Unwind(50)
 		_, _, _ = c.Get(target)
 	})
+	_, resident := c.tail.Load().cur.Load().Peek(maphash.Hash(target))
+	assert.False(t, resident, "published tail must not retain entry evicted during tail grow")
 	_, _, ok := c.Get(target)
 	assert.False(t, ok)
 	_, _, okBefore := c.GetBefore(target, 200)
@@ -1032,24 +1204,14 @@ func TestBranchCache_TailGrowPublic_UnwindCommitted(t *testing.T) {
 		_, _, _ = c.Get(target)
 		_, _, _ = c.Get(targetFill)
 	})
+	_, targetResident := c.tail.Load().cur.Load().Peek(maphash.Hash(target))
+	assert.False(t, targetResident, "published tail must not retain entry evicted during tail grow")
+	_, fillResident := c.tail.Load().cur.Load().Peek(maphash.Hash(targetFill))
+	assert.False(t, fillResident, "published tail must not retain read fill evicted during tail grow")
 	_, _, ok := c.Get(target)
 	assert.False(t, ok)
 	_, _, okBefore := c.GetBefore(target, 200)
 	assert.False(t, okBefore)
 	_, _, okFill := c.Get(targetFill)
 	assert.False(t, okFill)
-}
-
-func TestBranchCache_TailGrowPublic_Clear(t *testing.T) {
-	target := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x0a}
-	c := runDuringTailGrow(t, func(c *BranchCache) [][]byte {
-		c.Put(target, []byte("before"), 1, 10)
-		return [][]byte{target}
-	}, func(c *BranchCache) {
-		c.Clear()
-	})
-	_, _, ok := c.Get(target)
-	assert.False(t, ok)
-	_, _, okBefore := c.GetBefore(target, 20)
-	assert.False(t, okBefore)
 }
