@@ -153,6 +153,22 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 	require.Zero(t, len(batch.cellsByHash), "replaying a verified sidecar recomputed evicted cells")
 }
 
+func TestPooledLegacySidecarReuseStopsAtOsaka(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender := common.Address{1}
+	pooled := makeBlobSlot(1, false)
+	reasons := submitRemoteTxns(t, pool, sender, &pooled)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	replay := makeBlobSlot(1, false)
+	require.True(t, pool.reusePooledSidecar(&replay, nil), "one proof per blob is valid before Osaka")
+	pool.isPostOsaka.Store(true)
+	reasons = submitRemoteTxns(t, pool, sender, &replay)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+}
+
 func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {
 	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Osaka")
 	reasons, err := pool.AddLocalTxns(ctx, txns)
