@@ -1509,7 +1509,8 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 	// ones that the pool would reject anyway. So a transaction counts as spam only if it passes
 	// the checks above and checkInsertion, and would take a new slot: no pooled transaction of
 	// the sender has its nonce, or an earlier penalty in the batch evicts that transaction.
-	// Keep this check after the other checks in this function.
+	// Keep this check after the other checks in this function. A SetCode or blob transaction
+	// can reach it before signer recovery and sidecar verification, so spam skips that work.
 	//
 	// An unwind can return a transaction when the sender is already above its
 	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
@@ -2181,13 +2182,14 @@ type senderPenalty struct {
 }
 
 // retains reports whether an entry for this sender survives the planned evictions.
-// A remote copy is exempt from sender slot limits only while its original stays pooled.
 func (s senderPenalty) retains(mt *metaTxn) bool {
 	return mt != nil && (s.lowest == nil || SortByNonceLess(mt, s.lowest))
 }
 
-// In an all-remote batch, only a pooled duplicate can pass the slot check
-// for an over-limit sender. Such a duplicate leaves the pooled entry in place.
+// planSenderPenalty records one penalty on the sender in the view, so later inputs in the
+// batch are checked as if it had applied, but it does not change the pool. It returns the
+// planned entries. Insertion evicts the transactions that hold their nonces when it reaches
+// the input that caused the penalty.
 func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) []*metaTxn {
 	removed := v.bySender[senderID]
 	count := (p.all.count(senderID) - removed.count) / 2
