@@ -569,14 +569,14 @@ func TestParityTracesMarshalFastJSONMatchesReflection(t *testing.T) {
 				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64(100))},
 				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64(50))}, Type: "create",
 			},
-			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64(-50))}, Type: "call"},
+			{Action: &CallTraceAction{StateGas: new(hexutil.Uint64(100))}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64(-50))}, Type: "call"},
 		},
 		"zero state gas": {
 			{
 				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64)},
 				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "create",
 			},
-			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "call"},
+			{Action: &CallTraceAction{StateGas: new(hexutil.Uint64)}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "call"},
 		},
 		"all kinds": {
 			{
