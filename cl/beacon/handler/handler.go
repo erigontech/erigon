@@ -299,11 +299,17 @@ type ApiHandler struct {
 	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
 
 	pqBlockProofs pqBlockPacker
+	pqAggregates  pqAggregateSource
 }
 
 // pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
 type pqBlockPacker interface {
 	Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error)
+}
+
+// pqAggregateSource gives the aggregate the node proved for a committee and data root, or nil if it has none.
+type pqAggregateSource interface {
+	Aggregate(ctx context.Context, slot, committeeIndex uint64, dataRoot common.Hash) (*pool.PQAggregate, error)
 }
 
 type envelopeRebuilder interface {
@@ -354,6 +360,7 @@ func NewApiHandler(
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
 	pqBlockProofs pqBlockPacker,
+	pqAggregates pqAggregateSource,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
@@ -443,6 +450,7 @@ func NewApiHandler(
 		parentExecutionRequests:            parentExecutionRequests,
 		executionPayloadEnvelopeBroadcasts: executionPayloadEnvelopeBroadcasts,
 		pqBlockProofs:                      pqBlockProofs,
+		pqAggregates:                       pqAggregates,
 	}
 }
 

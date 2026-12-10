@@ -90,9 +90,17 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 			}
 		}
 	}
+	proof := a.Proof
+	if raw, ok := fields["proof"]; ok && a.version >= clparams.PQVersion {
+		proof = newAttestationProof(nil)
+		if err := json.Unmarshal(raw, proof); err != nil {
+			return err
+		}
+	}
 	a.AggregatorIndex = decoded.AggregatorIndex
 	a.Aggregate = aggregate
 	a.SelectionProof = decoded.SelectionProof
+	a.Proof = proof
 	if a.Aggregate != nil {
 		a.Aggregate.SetVersion(a.version)
 	}
@@ -157,15 +165,15 @@ func (a *SignedAggregateAndProof) MarshalJSON() ([]byte, error) {
 }
 
 func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
-	decoded := struct {
-		Signature common.Bytes96 `json:"signature"`
-	}{Signature: a.Signature}
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
 	fields := make(map[string]json.RawMessage)
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
+	}
+	signature, xmssSignature := a.Signature, a.XMSSSignature
+	if raw, ok := fields["signature"]; ok {
+		if err := solid.UnmarshalSignatureJSON(a.version, raw, &signature, &xmssSignature); err != nil {
+			return err
+		}
 	}
 	message := a.Message
 	if raw, ok := fields["message"]; ok {
@@ -180,7 +188,7 @@ func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
 		}
 	}
 	a.Message = message
-	a.Signature = decoded.Signature
+	a.Signature, a.XMSSSignature = signature, xmssSignature
 	if a.Message != nil {
 		a.Message.SetVersion(a.version)
 	}

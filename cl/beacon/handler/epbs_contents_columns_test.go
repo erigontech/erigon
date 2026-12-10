@@ -236,6 +236,7 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 	cfg.GloasForkEpoch = 0
 	if slot == 0 {

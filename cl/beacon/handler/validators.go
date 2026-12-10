@@ -842,6 +842,9 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 
 	attDataRootHash := common.HexToHash(attDataRoot)
 	version := a.ethClock.StateVersionByEpoch(slotNum / a.beaconChainCfg.SlotsPerEpoch)
+	if version >= clparams.PQVersion {
+		return a.pqAggregateAttestation(r.Context(), slotNum, committeeIndexNum, attDataRootHash)
+	}
 	var att *solid.Attestation
 	if version.Before(clparams.ElectraVersion) {
 		att = a.aggregatePool.GetAggregatationByRoot(attDataRootHash)
@@ -860,6 +863,24 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 	}
 
 	return newBeaconResponse(att).WithVersion(version), nil
+}
+
+func (a *ApiHandler) pqAggregateAttestation(ctx context.Context, slot, committeeIndex uint64, dataRoot common.Hash) (*beaconhttp.BeaconResponse, error) {
+	// Each committee asked for starts an aggregation job.
+	if committeeIndex >= a.beaconChainCfg.XMaxCommitteeCountPerSlot {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committee_index %d is not below %d", committeeIndex, a.beaconChainCfg.XMaxCommitteeCountPerSlot))
+	}
+	aggregate, err := a.pqAggregates.Aggregate(ctx, slot, committeeIndex, dataRoot)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("could not build aggregate: %w", err))
+	}
+	if aggregate == nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("attestation %s not found", dataRoot))
+	}
+	return newBeaconResponse(struct {
+		Aggregate *solid.Attestation `json:"aggregate"`
+		Proof     hexutil.Bytes      `json:"proof"`
+	}{aggregate.Attestation, aggregate.Proof}).WithVersion(clparams.PQVersion), nil
 }
 
 func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {

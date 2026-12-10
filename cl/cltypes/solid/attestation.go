@@ -352,6 +352,10 @@ type SingleAttestation struct {
 	version        clparams.StateVersion
 }
 
+func (s *SingleAttestation) SetVersion(version clparams.StateVersion) {
+	s.version = version
+}
+
 var errXMSSSignatureSize = fmt.Errorf("XMSS signature must be %d bytes", clparams.XMSSSignatureSize)
 
 // EncodeSignatureField returns the SSZ signature field of a container that has a BLS
@@ -383,12 +387,44 @@ func SignatureJSON(bls common.Bytes96, xmss []byte) hexutil.Bytes {
 	return bls[:]
 }
 
+// UnmarshalSignatureJSON is DecodeSignatureField for JSON.
+func UnmarshalSignatureJSON(version clparams.StateVersion, raw json.RawMessage, bls *common.Bytes96, xmss *[]byte) error {
+	if version < clparams.PQVersion {
+		return json.Unmarshal(raw, bls)
+	}
+	var sig hexutil.Bytes
+	if err := json.Unmarshal(raw, &sig); err != nil {
+		return err
+	}
+	if len(sig) != clparams.XMSSSignatureSize {
+		return errXMSSSignatureSize
+	}
+	*xmss = sig
+	return nil
+}
+
 func (s *SingleAttestation) MarshalJSON() ([]byte, error) {
 	type plain SingleAttestation
 	return json.Marshal(struct {
 		*plain
 		Signature hexutil.Bytes `json:"signature"`
 	}{(*plain)(s), SignatureJSON(s.Signature, s.XMSSSignature)})
+}
+
+// UnmarshalJSON decodes the signature of the version set by SetVersion.
+func (s *SingleAttestation) UnmarshalJSON(data []byte) error {
+	type plain SingleAttestation
+	decoded := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(s)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Signature == nil {
+		return nil
+	}
+	return UnmarshalSignatureJSON(s.version, decoded.Signature, &s.Signature, &s.XMSSSignature)
 }
 
 // SignatureSize returns the SSZ size of a validator signature in version.

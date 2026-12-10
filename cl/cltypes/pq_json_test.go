@@ -108,6 +108,14 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	message := got["message"].(map[string]any)
 	requireJSONKeys(t, message, "aggregator_index", "aggregate", "proof")
 	requireJSONKeys(t, message["aggregate"], "aggregation_bits", "data", "committee_bits")
+	aggregateJSON, err := json.Marshal(aggregate)
+	require.NoError(t, err)
+	decodedAggregate := &SignedAggregateAndProof{}
+	decodedAggregate.SetVersion(clparams.PQVersion)
+	require.NoError(t, json.Unmarshal(aggregateJSON, decodedAggregate))
+	reencoded, err := decodedAggregate.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, reencoded)
 
 	enc = binary.LittleEndian.AppendUint64(nil, 42)
 	enc = binary.LittleEndian.AppendUint64(append(enc, pqFill(32, 0xA0)...), 11)

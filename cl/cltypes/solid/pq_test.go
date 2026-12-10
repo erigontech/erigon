@@ -187,6 +187,20 @@ func TestSingleAttestationPQJSON(t *testing.T) {
 	var got map[string]any
 	require.NoError(t, json.Unmarshal(out, &got))
 	require.Equal(t, hexutil.Encode(s.XMSSSignature), got["signature"])
+
+	decoded := &SingleAttestation{}
+	decoded.SetVersion(clparams.PQVersion)
+	require.NoError(t, json.Unmarshal(out, decoded))
+	reencoded, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, reencoded)
+
+	bls := &SingleAttestation{}
+	bls.SetVersion(clparams.PQVersion)
+	got["signature"] = hexutil.Encode(make([]byte, 96))
+	blsJSON, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Error(t, json.Unmarshal(blsJSON, bls))
 }
 
 func TestSingleAttestationToAttestationPQ(t *testing.T) {

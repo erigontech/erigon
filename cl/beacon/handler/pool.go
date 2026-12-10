@@ -241,7 +241,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 		return
 	}
 
-	req, err := decodeJSONList[solid.SingleAttestation](r.Body)
+	req, err := decodeVersionedJSONList[solid.SingleAttestation](r.Body, clVersion)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -539,7 +539,9 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err)
 	}
 	if contentType != "application/octet-stream" {
-		req, err := decodeJSONList[cltypes.SignedAggregateAndProof](r.Body)
+		// Without a valid header this is phase0, the version of a zero-value aggregate.
+		version, _ := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
+		req, err := decodeVersionedJSONList[cltypes.SignedAggregateAndProof](r.Body, version)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
@@ -592,9 +594,9 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		}
 		encodedSSZ, err := v.EncodeSSZ(nil)
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			log.Warn("[Beacon REST] failed to encode aggregate and proof", "err", err)
-			return
+			// A signature of another fork than the slot's does not encode.
+			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
+			continue
 		}
 
 		err = a.aggregateAndProofsService.ProcessMessage(r.Context(), nil, &services.SignedAggregateAndProofForGossip{

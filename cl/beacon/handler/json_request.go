@@ -17,10 +17,13 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
+
+	"github.com/erigontech/erigon/cl/clparams"
 )
 
 // decodeJSONList decodes a JSON array of objects and rejects null elements.
@@ -31,6 +34,29 @@ func decodeJSONList[T any](body io.Reader) ([]*T, error) {
 	}
 	if err := checkNoNullElements(list); err != nil {
 		return nil, err
+	}
+	return list, nil
+}
+
+// decodeVersionedJSONList is decodeJSONList for types whose JSON shape depends on the version.
+func decodeVersionedJSONList[T any, PT interface {
+	*T
+	SetVersion(clparams.StateVersion)
+}](body io.Reader, version clparams.StateVersion) ([]*T, error) {
+	var raws []json.RawMessage
+	if err := json.NewDecoder(body).Decode(&raws); err != nil {
+		return nil, err
+	}
+	list := make([]*T, len(raws))
+	for i, raw := range raws {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return nil, nullElementError(i)
+		}
+		list[i] = new(T)
+		PT(list[i]).SetVersion(version)
+		if err := json.Unmarshal(raw, list[i]); err != nil {
+			return nil, err
+		}
 	}
 	return list, nil
 }

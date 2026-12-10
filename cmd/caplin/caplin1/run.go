@@ -698,6 +698,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			proposerPreferencesService,
 			envelopeRebuilder,
 			pqBlockProofs,
+			pqAggregator,
 		)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)
