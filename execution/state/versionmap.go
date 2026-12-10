@@ -199,7 +199,9 @@ type AccountEntry struct {
 	// Pure reads take no lock: each cellStore publishes an immutable snapshot atomically, so
 	// a reader may observe a torn cross-path mid-flush view, which only costs an extra OCC
 	// re-execution — never a wrong finalized value (finalization reads sealed cells).
-	mu         sync.RWMutex
+	mu sync.RWMutex
+	// destructed is set before the first self-destruct cell is published and cleared only when the
+	// entry is reset, so a lifecycle check that reads it false skips the walk over the cells.
 	destructed atomic.Bool
 }
 
@@ -977,10 +979,10 @@ func (vm *VersionMap) WriteSelfDestruct(addr accounts.Address, v Version, value 
 		av = c.Value
 		av.selfDestruct = value
 	}
-	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 	if value {
 		e.destructed.Store(true)
 	}
+	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 }
 
 func (vm *VersionMap) WriteBalance(addr accounts.Address, v Version, value uint256.Int, complete bool) {
@@ -1829,7 +1831,7 @@ func (vm *VersionMap) accountLifecycleAt(addr accounts.Address, txIdx int, resol
 // entry; reads it lock-free via the published cell snapshots. Lets a floor read fold the lifecycle
 // check into its own lock instead of taking e.mu a second time.
 func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
-	if e.AccountValues.Len() == 0 {
+	if !e.destructed.Load() || e.AccountValues.Len() == 0 {
 		return LifecycleLive, Version{}, 0, 0
 	}
 
@@ -2236,10 +2238,10 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 				state, _, _, _ := accountLifecycleLocked(e, vw.Version.TxIndex, false)
 				destructed = state != LifecycleLive
 			}
-			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed)
 			if vw.Val.selfDestruct {
 				e.destructed.Store(true)
 			}
+			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed)
 		}
 		if vw, ok := writes.balance[addr]; ok {
 			flushCell(vm, e, &e.Balance, addr, BalancePath, vw, flag, eqUint256, destructed)
