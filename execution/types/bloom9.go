@@ -25,6 +25,8 @@ import (
 	"math/big"
 	"unsafe"
 
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 )
@@ -140,20 +142,59 @@ func (rs Receipts) MergedBloom() Bloom {
 	return bin
 }
 
+// CreateBloom hashes the address and topics of every log in batches, so a four-lane keccak
+// kernel takes four inputs per permutation. An input equal to the same field of the previous
+// log sets the same bits and is skipped, as when one contract emits one event repeatedly.
 func CreateBloom(receipts Receipts) Bloom {
-	var (
-		bin Bloom
-		buf [6]byte
-	)
+	var bb bloomBatch
+	var prev *Log
 	for _, receipt := range receipts {
 		for _, log := range receipt.Logs {
-			bin.add(log.Address[:], &buf)
-			for i := range log.Topics {
-				bin.add(log.Topics[i][:], &buf)
+			if prev == nil || log.Address != prev.Address {
+				bb.add(log.Address[:])
 			}
+			for i := range log.Topics {
+				if prev == nil || i >= len(prev.Topics) || log.Topics[i] != prev.Topics[i] {
+					bb.add(log.Topics[i][:])
+				}
+			}
+			prev = log
 		}
 	}
-	return bin
+	bb.flush()
+	return bb.bloom
+}
+
+// bloomBatch collects bloom inputs and hashes them with one SumMany256 call per batch.
+type bloomBatch struct {
+	bloom  Bloom
+	n      int
+	msgs   [64][]byte
+	hashes [64][32]byte
+}
+
+func (bb *bloomBatch) add(d []byte) {
+	bb.msgs[bb.n] = d
+	if bb.n++; bb.n == len(bb.msgs) {
+		bb.flush()
+	}
+}
+
+func (bb *bloomBatch) flush() {
+	keccak.SumMany256(bb.msgs[:bb.n], bb.hashes[:bb.n])
+	for i := range bb.n {
+		bb.bloom.setHashBits(&bb.hashes[i])
+	}
+	clear(bb.msgs[:bb.n])
+	bb.n = 0
+}
+
+// setHashBits sets the three bits that the keccak hash of an input selects.
+func (b *Bloom) setHashBits(hash *[32]byte) {
+	for i := 0; i < 6; i += 2 {
+		bit := binary.BigEndian.Uint16(hash[i:]) & 0x7ff
+		b[BloomByteLength-1-uint(bit>>3)] |= 1 << (bit & 7)
+	}
 }
 
 // Bloom9 returns the bloom filter for the given data

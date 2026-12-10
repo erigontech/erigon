@@ -180,3 +180,33 @@ func TestBloomAppendTextByteIdentical(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateBloomMatchesAdd(t *testing.T) {
+	tr := NewTRand()
+	contract, transfer := tr.RandAddress(), tr.RandHash()
+	var receipts Receipts
+	for r := range 5 {
+		receipt := &Receipt{}
+		for i := range 70 * r {
+			l := &Log{Address: contract, Topics: []common.Hash{transfer, tr.RandHash(), tr.RandHash()}}
+			if i%7 == 0 {
+				l = &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash()}}
+			}
+			if i%11 == 0 {
+				l.Topics = nil
+			}
+			receipt.Logs = append(receipt.Logs, l)
+		}
+		receipts = append(receipts, receipt)
+	}
+	var want Bloom
+	for _, receipt := range receipts {
+		for _, l := range receipt.Logs {
+			want.Add(l.Address[:])
+			for _, topic := range l.Topics {
+				want.Add(topic[:])
+			}
+		}
+	}
+	require.Equal(t, want, CreateBloom(receipts))
+}

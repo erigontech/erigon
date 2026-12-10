@@ -116,6 +116,17 @@ func BenchmarkCreateBloom(b *testing.B) {
 			b.Errorf("Got %x, exp %x", got, exp)
 		}
 	})
+	contract, transfer := common.HexToAddress("0xcc"), common.HexToHash("0xddf252ad")
+	rErc20 := Receipts{&Receipt{}}
+	for i := range 5000 {
+		rErc20[0].Logs = append(rErc20[0].Logs, &Log{Address: contract, Topics: []common.Hash{transfer, common.BigToHash(big.NewInt(int64(i))), common.BigToHash(big.NewInt(int64(i + 1)))}})
+	}
+	b.Run("erc20-transfers", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			CreateBloom(rErc20)
+		}
+	})
 	b.Run("large/or-receipt-blooms", func(b *testing.B) {
 		b.ReportAllocs()
 		var bl Bloom
