@@ -120,7 +120,7 @@ func TestValidJumpdestMatchesBitmap(t *testing.T) {
 	}
 	for _, code := range codes {
 		bits := codeBitmapGeneric(code)
-		// One frame jumping to every dest crosses the switch to the full analysis.
+		// One frame with a jump to every dest crosses the switch to the full analysis.
 		frame := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		frame.Code = code
 		for _, dest := range rng.Perm(len(code)) {
