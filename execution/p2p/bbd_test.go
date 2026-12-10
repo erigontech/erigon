@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -233,10 +234,10 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 		var penalized, early []PeerId
 		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-				require.NoError(t, ctx.Err())
+				assert.NoError(t, ctx.Err())
 				deadline, hasDeadline := ctx.Deadline()
-				require.True(t, hasDeadline)
-				require.LessOrEqual(t, time.Until(deadline), p2pcfg.DefaultBlockDownload.BALsRequestTimeout)
+				assert.True(t, hasDeadline)
+				assert.LessOrEqual(t, time.Until(deadline), p2pcfg.DefaultBlockDownload.BALsRequestTimeout)
 				mu.Lock()
 				defer mu.Unlock()
 				peerId := *PeerIdFromH512(req.PeerId)
