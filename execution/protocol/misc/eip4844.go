@@ -185,19 +185,18 @@ func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, 
 
 func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
 	var count int
-	var hashMismatch bool
 	for _, txn := range transactions {
 		for _, h := range txn.GetBlobHashes() {
 			if h[0] != kzg.BlobCommitmentVersionKZG {
 				blockErr = ErrInvalidVersionedHash
 			}
 			if count < len(expectedBlobHashes) && h != expectedBlobHashes[count] {
-				hashMismatch = true
+				hashErr = ErrMismatchBlobHashes
 			}
 			count++
 		}
 	}
-	if expectedBlobHashes != nil && (hashMismatch || count != len(expectedBlobHashes)) {
+	if expectedBlobHashes != nil && count != len(expectedBlobHashes) {
 		hashErr = ErrMismatchBlobHashes
 	}
 	if blockErr != nil {

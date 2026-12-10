@@ -302,12 +302,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if blockVersion < clparams.GloasVersion {
 		var versionedHashes []common.Hash
 		if newPayload && f.engine != nil && block.Version() >= clparams.DenebVersion {
-			commitments := block.Block.Body.BlobKzgCommitments
-			// NewPayload requires a non-nil list even when there are no commitments.
-			versionedHashes = make([]common.Hash, commitments.Len())
-			for i := range versionedHashes {
-				versionedHashes[i] = types.KZGCommitment(*commitments.Get(i)).ComputeVersionedHash()
-			}
+			versionedHashes = cltypes.VersionedHashesFromCommitments(block.Block.Body.BlobKzgCommitments)
 		}
 
 		if checkDataAvaiability {
