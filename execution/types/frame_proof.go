@@ -79,7 +79,7 @@ func FrameVerifierGas(verifier common.Address) uint64 {
 	case FrameP256Verifier:
 		return params.P256VerifyGasEIP7951
 	case FrameLeanSphincsVerifier:
-		return 13_200
+		return params.LeanSphincsVerifyGas
 	}
 	return 0
 }

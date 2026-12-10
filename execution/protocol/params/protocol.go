@@ -204,6 +204,9 @@ const (
 	P256VerifyGas        uint64 = 3450
 	P256VerifyGasEIP7951 uint64 = 6900
 
+	// LeanSphincsVerifyGas excludes the warm account access charged at proof frame entry.
+	LeanSphincsVerifyGas uint64 = 13_200
+
 	// EIP-2935: Historical block hashes in state
 	BlockHashOldWindow uint64 = 256
 
