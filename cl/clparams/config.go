@@ -1390,13 +1390,7 @@ func (b *BeaconChainConfig) validatePQForkSchedule() error {
 		return errors.New("HEZE_FORK_EPOCH and PQ_FORK_EPOCH cannot both be scheduled")
 	case b.HezeForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch != math.MaxUint64:
 		return errors.New("HEZE_FORK_EPOCH and EIP8483_FORK_EPOCH cannot both be scheduled")
-	case b.EIP8483ForkEpoch < b.GloasForkEpoch:
-		return errors.New("EIP8483_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
-	case b.PQForkEpoch < b.GloasForkEpoch:
-		return errors.New("PQ_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
-	case b.PQForkEpoch == 0 && b.EIP8483ForkEpoch == math.MaxUint64:
-		return nil
-	case b.PQForkEpoch < b.EIP8483ForkEpoch:
+	case b.PQForkEpoch != 0 && b.PQForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch == math.MaxUint64:
 		return errors.New("PQ_FORK_EPOCH requires EIP8483_FORK_EPOCH at or before it")
 	}
 	return nil
