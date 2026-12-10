@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
+	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
@@ -65,17 +66,18 @@ type pqRangeRun struct {
 	banned    []string
 }
 
-// runPQForwardBatch runs one forward batch at PQ. Each range request is answered only after the four parts of the
-// first batch are all in flight, and further requests wait until they are cancelled.
-func runPQForwardBatch(t *testing.T, chain []*cltypes.SignedBeaconBlock, failPart uint64, process ProcessFn) pqRangeRun {
+const pqRangeParts = 8
+
+// runPQForwardBatch runs one forward batch at PQ. The first request of each part is answered only after all parts are
+// in flight. failures gives, per part start, how many requests fail before the part is served (-1: every request).
+func runPQForwardBatch(t *testing.T, chain []*cltypes.SignedBeaconBlock, failures map[uint64]int, process ProcessFn) pqRangeRun {
 	t.Helper()
-	previousTimeout := forwardBeaconRequestTimeout
-	forwardBeaconRequestTimeout = 2 * time.Second
-	t.Cleanup(func() { forwardBeaconRequestTimeout = previousTimeout })
+	previousTimeout, previousInterval := forwardBeaconRequestTimeout, forwardBeaconRequestInterval
+	forwardBeaconRequestTimeout, forwardBeaconRequestInterval = 2*time.Second, 50*time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestTimeout, forwardBeaconRequestInterval = previousTimeout, previousInterval })
 
 	var run pqRangeRun
 	var mu sync.Mutex
-	var calls atomic.Int32
 	allInFlight := make(chan struct{})
 	downloader := &ForwardBeaconDownloader{
 		beaconCfg: pqAtGenesisConfig(),
@@ -85,24 +87,26 @@ func runPQForwardBatch(t *testing.T, chain []*cltypes.SignedBeaconBlock, failPar
 			run.banned = append(run.banned, pid)
 		},
 		requestBlocksByRange: func(ctx context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			n := calls.Add(1)
-			if n > 4 {
-				<-ctx.Done()
-				return nil, "late-peer", ctx.Err()
-			}
 			mu.Lock()
 			run.requests = append(run.requests, cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: count})
+			n := len(run.requests)
+			fail := failures[start] != 0
+			if failures[start] > 0 {
+				failures[start]--
+			}
 			mu.Unlock()
-			if n == 4 {
+			if n == pqRangeParts {
 				close(allInFlight)
 			}
-			select {
-			case <-allInFlight:
-			case <-ctx.Done():
-				return nil, "", ctx.Err()
+			if n <= pqRangeParts {
+				select {
+				case <-allInFlight:
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				}
 			}
 			pid := fmt.Sprintf("peer-%d", start)
-			if start == failPart {
+			if fail {
 				return nil, pid, errors.New("unavailable")
 			}
 			return blocksInRange(chain, start, count), pid, nil
@@ -118,7 +122,7 @@ func runPQForwardBatch(t *testing.T, chain []*cltypes.SignedBeaconBlock, failPar
 	})
 
 	downloader.RequestMore(t.Context())
-	slices.SortFunc(run.requests, func(a, b cltypes.BeaconBlocksByRangeRequest) int { return int(a.StartSlot) - int(b.StartSlot) })
+	slices.SortStableFunc(run.requests, func(a, b cltypes.BeaconBlocksByRangeRequest) int { return int(a.StartSlot) - int(b.StartSlot) })
 	return run
 }
 
@@ -140,20 +144,41 @@ func slotRange(from, to uint64) []uint64 {
 func TestForwardBeaconDownloaderRequestsConsecutiveRangesInParallelAtPQ(t *testing.T) {
 	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
 
-	run := runPQForwardBatch(t, chain, 0, processAll)
+	run := runPQForwardBatch(t, chain, nil, processAll)
 
 	require.Equal(t, []cltypes.BeaconBlocksByRangeRequest{
-		{StartSlot: 98, Count: 9}, {StartSlot: 107, Count: 8}, {StartSlot: 115, Count: 8}, {StartSlot: 123, Count: 8},
+		{StartSlot: 98, Count: 5},
+		{StartSlot: 103, Count: 4},
+		{StartSlot: 107, Count: 4},
+		{StartSlot: 111, Count: 4},
+		{StartSlot: 115, Count: 4},
+		{StartSlot: 119, Count: 4},
+		{StartSlot: 123, Count: 4},
+		{StartSlot: 127, Count: 4},
 	}, run.requests)
 	require.Equal(t, slotRange(98, 129), run.processed)
 	require.Empty(t, run.banned)
 }
 
-func TestForwardBeaconDownloaderKeepsRangePartsBeforeFailedPart(t *testing.T) {
+func TestForwardBeaconDownloaderRetriesFailedRangePart(t *testing.T) {
 	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
 
-	run := runPQForwardBatch(t, chain, 115, processAll)
+	run := runPQForwardBatch(t, chain, map[uint64]int{98: 1, 115: 2}, processAll)
 
+	require.Len(t, run.requests, pqRangeParts+3)
+	require.Equal(t, slotRange(98, 129), run.processed)
+	require.Empty(t, run.banned)
+}
+
+func TestForwardBeaconDownloaderKeepsRangePartsBeforeFailedPart(t *testing.T) {
+	previousProbeTimeout := forwardBeaconProbeTimeout
+	forwardBeaconProbeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconProbeTimeout = previousProbeTimeout })
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+
+	run := runPQForwardBatch(t, chain, map[uint64]int{115: -1}, processAll)
+
+	require.Greater(t, len(run.requests), pqRangeParts+1)
 	require.Equal(t, slotRange(98, 113), run.processed)
 	require.Empty(t, run.banned)
 }
@@ -164,13 +189,45 @@ func TestForwardBeaconDownloaderDropsUnlinkedRangePart(t *testing.T) {
 	fork[0].Block.ParentRoot = hash(0xff)
 	linkBeaconBlocks(t, fork...)
 
-	run := runPQForwardBatch(t, append(chain, fork...), 0, processAll)
+	run := runPQForwardBatch(t, append(chain, fork...), nil, processAll)
 
 	require.Equal(t, slotRange(98, 113), run.processed)
 	require.Empty(t, run.banned)
 }
 
+func TestForwardBeaconDownloaderSendsOneRangeProbeAtATimeAtPQ(t *testing.T) {
+	previousTimeout, previousInterval := forwardBeaconRequestTimeout, forwardBeaconRequestInterval
+	forwardBeaconRequestTimeout, forwardBeaconRequestInterval = time.Second, 50*time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestTimeout, forwardBeaconRequestInterval = previousTimeout, previousInterval })
+
+	var mu sync.Mutex
+	var starts []uint64
+	downloader := &ForwardBeaconDownloader{
+		beaconCfg: pqAtGenesisConfig(),
+		requestBlocksByRange: func(ctx context.Context, start, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			// A request on a context that has already ended never reaches a peer.
+			if ctx.Err() == nil {
+				mu.Lock()
+				starts = append(starts, start)
+				mu.Unlock()
+			}
+			<-ctx.Done()
+			return nil, "slow-peer", ctx.Err()
+		},
+	}
+	downloader.SetCurrentSlotSampler(func() uint64 { return pqRangeFrontier + 64 })
+	downloader.SetHighestProcessedSlot(pqRangeFrontier)
+
+	downloader.RequestMore(t.Context())
+
+	slices.Sort(starts)
+	require.Equal(t, []uint64{98, 103, 107, 111, 115, 119, 123, 127}, starts)
+}
+
 func TestRequestRangeInPartsIsNotEmptyWhenALaterPartFails(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = 10 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
 	downloader := &ForwardBeaconDownloader{
 		requestBlocksByRange: func(_ context.Context, start, _ uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 			if start == 98 {
@@ -179,11 +236,30 @@ func TestRequestRangeInPartsIsNotEmptyWhenALaterPartFails(t *testing.T) {
 			return nil, "failed-peer", errors.New("unavailable")
 		},
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
 
-	blocks, _, _, err := downloader.requestRangeInParts(t.Context(), 98, 33, 4)
+	blocks, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
 
 	require.ErrorIs(t, err, errIncompleteRange)
 	require.Empty(t, blocks)
+}
+
+func TestRequestRangeInPartsDoesNotRetryWithoutPeers(t *testing.T) {
+	var requests atomic.Int32
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			requests.Add(1)
+			return nil, "", peers.ErrNoPeers
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 8)
+
+	require.ErrorIs(t, err, peers.ErrNoPeers)
+	require.Equal(t, int32(8), requests.Load())
 }
 
 type envelopeRootCountSentinel struct {
@@ -227,7 +303,7 @@ func TestForwardBeaconDownloaderRequestsEnvelopesInPartsAtPQ(t *testing.T) {
 func TestForwardBeaconDownloaderBansPeerOfFailedBlockInRangePart(t *testing.T) {
 	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
 
-	run := runPQForwardBatch(t, chain, 0, func(uint64, []*cltypes.SignedBeaconBlock, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+	run := runPQForwardBatch(t, chain, nil, func(uint64, []*cltypes.SignedBeaconBlock, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
 		return 116, errors.New("invalid block 117")
 	})
 
