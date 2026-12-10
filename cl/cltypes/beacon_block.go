@@ -562,7 +562,7 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 	} else if previousVersion >= clparams.GloasVersion {
 		b.resetPreGloasLists()
 	}
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		b.Eth1Data = &Eth1Data{}
 	}
 
@@ -688,7 +688,7 @@ var hezeBodyActiveFields = func() []bool {
 }()
 
 func (b *BeaconBody) activeFields() []bool {
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		return hezeBodyActiveFields
 	}
 	return gloasBodyActiveFields
@@ -728,7 +728,7 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 		return nil, err
 	}
 	s := make([]any, 0, len(gloasBodyActiveFields))
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		s = append(s, b.RandaoReveal[:], b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], voluntaryExits[:])
 	} else {
 		s = append(s, b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], deposits[:], voluntaryExits[:])
@@ -738,7 +738,7 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 
 func (b *BeaconBody) getSchema(storage bool) []any {
 	var s []any
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		s = []any{b.RandaoReveal[:], b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.VoluntaryExits}
 	} else {
 		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
@@ -848,7 +848,7 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 // MarshalJSON omits the eth1_data and deposits fields removed in Heze.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	type plain BeaconBody
-	if b.Version < clparams.HezeVersion {
+	if !b.Version.IsHezeLineage() {
 		return json.Marshal((*plain)(b))
 	}
 	return json.Marshal(struct {
@@ -917,7 +917,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 
-	isHeze := b.Version >= clparams.HezeVersion
+	isHeze := b.Version.IsHezeLineage()
 	if isHeze {
 		// A presence check, because a null value would leave a typed field unchanged.
 		var removed struct {
