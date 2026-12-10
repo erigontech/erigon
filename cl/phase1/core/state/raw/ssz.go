@@ -147,7 +147,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
 	}
 
@@ -163,7 +163,7 @@ func (b *BeaconState) getSchema() []any {
 	s := []any{
 		&b.genesisTime, b.genesisValidatorsRoot[:], &b.slot, b.fork, b.latestBlockHeader, b.blockRoots, b.stateRoots, b.historicalRoots,
 	}
-	if b.version < clparams.HezeVersion {
+	if !b.version.IsHezeLineage() {
 		s = append(s, b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex)
 	}
 	s = append(s, b.validators, b.balances, b.randaoMixes, b.slashings)
@@ -189,7 +189,7 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.ElectraVersion {
 		// Electra fields
-		if b.version < clparams.HezeVersion {
+		if !b.version.IsHezeLineage() {
 			s = append(s, &b.depositRequestsStartIndex)
 		}
 		s = append(s, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
@@ -265,7 +265,7 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 
 // DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
-	if version < 0 || version > int(clparams.HezeVersion) {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
 		return fmt.Errorf("unknown state version %d", version)
 	}
 	if err := b.prepareDecode(length, version); err != nil {
@@ -284,7 +284,7 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	size = int(b.baseOffsetSSZ())
 	// Add the variable-size field data (only fields where Static() == false).
 	size += b.historicalRoots.EncodingSizeSSZ()
-	if b.version < clparams.HezeVersion {
+	if !b.version.IsHezeLineage() {
 		size += b.eth1DataVotes.EncodingSizeSSZ()
 	}
 	size += b.validators.EncodingSizeSSZ()
