@@ -17,8 +17,12 @@
 package stagedsync
 
 import (
+	"bytes"
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -32,6 +36,8 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -158,10 +164,10 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		}
 		started := cc.prefetch != nil
 		cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{0x02}, lastTxNum, false))
-		finished := cc.prefetch == nil
+		handedOff := cc.prefetch == nil
 		cc.Stop()
 		require.Equal(t, prefetch && !amsterdam, started, "the first touched key starts the prefetch, except on BAL blocks the read-ahead covers")
-		require.True(t, finished, "the prefetch finishes before the round computes")
+		require.True(t, handedOff, "the round hands the prefetch off before it computes")
 		return (<-out).rootHash
 	}
 
@@ -250,4 +256,224 @@ func TestCalculatorRootSameWithFirstTouchBaseCache(t *testing.T) {
 	want := root(false)
 	require.NotEmpty(t, want)
 	require.Equal(t, want, root(true))
+}
+
+type blockingBranchPrefetchDB struct {
+	kv.TemporalRoDB
+	readStarted chan struct{}
+	startOnce   sync.Once
+	release     chan struct{}
+	openTxs     atomic.Int64
+	readsMu     sync.Mutex
+	reads       map[string][]byte
+}
+
+func (db *blockingBranchPrefetchDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	return db.wrap(db.TemporalRoDB.BeginTemporalRo(ctx))
+}
+
+func (db *blockingBranchPrefetchDB) wrap(tx kv.TemporalTx, err error) (kv.Tx, error) {
+	if err != nil {
+		return nil, err
+	}
+	db.openTxs.Add(1)
+	return &blockingBranchPrefetchTx{TemporalTx: tx, db: db}, nil
+}
+
+type blockingBranchPrefetchTx struct {
+	kv.TemporalTx
+	db         *blockingBranchPrefetchDB
+	rolledBack atomic.Bool
+}
+
+func (tx *blockingBranchPrefetchTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == kv.CommitmentDomain {
+		tx.db.startOnce.Do(func() { close(tx.db.readStarted) })
+		<-tx.db.release
+	}
+	v, step, err := tx.TemporalTx.GetLatest(domain, k, opts)
+	if domain == kv.CommitmentDomain && err == nil {
+		tx.db.readsMu.Lock()
+		tx.db.reads[string(k)] = bytes.Clone(v)
+		tx.db.readsMu.Unlock()
+	}
+	return v, step, err
+}
+
+func (tx *blockingBranchPrefetchTx) Rollback() {
+	if tx.rolledBack.CompareAndSwap(false, true) {
+		tx.db.openTxs.Add(-1)
+	}
+	tx.TemporalTx.Rollback()
+}
+
+func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	defer func(readAhead bool, workers int) {
+		dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers
+	}(dbg.ReadAhead, dbg.TrieBALWarmupers)
+
+	ctx := context.Background()
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+
+	addrs := make([]common.Address, 32)
+	for i := range addrs {
+		addrs[i] = common.Address{0: byte(i * 37), 19: byte(i + 1)}
+	}
+	putAccount := func(doms *execctx.SharedDomains, tx kv.TemporalTx, addr common.Address, nonce, txNum uint64) {
+		acc := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(nonce * 10), CodeHash: accounts.EmptyCodeHash}
+		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil))
+	}
+
+	func() {
+		tx, err := db.BeginTemporalRw(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		doms, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithParaTrieDB(db))
+		require.NoError(t, err)
+		defer doms.Close()
+		for _, addr := range addrs {
+			putAccount(doms, tx, addr, 1, 1)
+		}
+		_, err = doms.ComputeCommitment(ctx, tx, true, 0, 1, "", nil)
+		require.NoError(t, err)
+		require.NoError(t, doms.Flush(ctx, tx))
+		require.NoError(t, tx.Commit())
+	}()
+
+	feedBlock := func(cc *commitmentCalculator, doms *execctx.SharedDomains, tx kv.TemporalTx, blockNum uint64) uint64 {
+		firstTxNum := 2 + (blockNum-2)*8
+		vm := newRawViewVM(firstTxNum)
+		for i, addr := range addrs[:8] {
+			txNum := firstTxNum + uint64(i)
+			putAccount(doms, tx, addr, blockNum, txNum)
+			cc.handleMessage(ctx, recordTx(vm, blockNum, common.Hash{byte(blockNum)}, txNum, &chain.Rules{}, nonceBalanceWrites(accounts.InternAddress(addr), blockNum, *uint256.NewInt(blockNum * 10))))
+		}
+		return firstTxNum + 7
+	}
+	blockEnd := func(blockNum, lastTxNum uint64, root common.Hash) *blockResult {
+		r := newTestBlockResult(blockNum, common.Hash{byte(blockNum)}, lastTxNum, false)
+		r.StateRoot = root
+		return r
+	}
+
+	mismatchRoot := func(roots []common.Hash) common.Hash {
+		dbg.ReadAhead, dbg.TrieBALWarmupers = false, 0
+		tx, err := db.BeginTemporalRw(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		doms, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithParaTrieDB(db))
+		require.NoError(t, err)
+		defer doms.Close()
+		doms.SetDisableInlineTouchKey(true)
+		out := make(chan commitmentResult, 8)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		require.NoError(t, err)
+		defer cc.Stop()
+		for i, root := range roots {
+			blockNum := uint64(2 + i)
+			cc.handleMessage(ctx, blockEnd(blockNum, feedBlock(cc, doms, tx, blockNum), root))
+		}
+		require.Len(t, out, 1, "only the last block, submitted with a zero root, reports a mismatch")
+		got := <-out
+		require.Equal(t, uint64(1+len(roots)), got.blockNum)
+		require.Len(t, got.rootHash, 32)
+		return common.BytesToHash(got.rootHash)
+	}
+	root2 := mismatchRoot([]common.Hash{{}})
+	root3 := mismatchRoot([]common.Hash{root2, {}})
+	require.NotEqual(t, root2, root3)
+
+	dbg.ReadAhead, dbg.TrieBALWarmupers = true, 2
+	tx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	provider, ok := tx.AggTx().(branchcache.BranchCacheProvider)
+	require.True(t, ok)
+	cache := provider.BranchCache()
+	require.NotNil(t, cache, "the late-fill check needs the shared branch cache")
+	cache.Clear()
+	doms, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithParaTrieDB(db))
+	require.NoError(t, err)
+	defer doms.Close()
+	require.Equal(t, commitment.VariantParallelHexPatricia, doms.GetCommitmentContext().Trie().Variant())
+	doms.SetDisableInlineTouchKey(true)
+
+	blockingDB := &blockingBranchPrefetchDB{
+		TemporalRoDB: db,
+		readStarted:  make(chan struct{}),
+		release:      make(chan struct{}),
+		reads:        map[string][]byte{},
+	}
+	var releaseOnce sync.Once
+	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
+	defer releasePrefetch()
+
+	out := make(chan commitmentResult, 8)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	require.NoError(t, err)
+	var stopOnce sync.Once
+	stopCalc := func() {
+		releasePrefetch()
+		stopOnce.Do(cc.Stop)
+	}
+	defer stopCalc()
+
+	lastTxNum := feedBlock(cc, doms, tx, 2)
+	select {
+	case <-blockingDB.readStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prefetch worker did not start reading")
+	}
+
+	computeDone := make(chan struct{})
+	go func() {
+		defer close(computeDone)
+		cc.handleMessage(ctx, blockEnd(2, lastTxNum, root2))
+	}()
+	var computeReturned bool
+	select {
+	case <-computeDone:
+		computeReturned = true
+	case <-time.After(time.Second):
+		releasePrefetch()
+		<-computeDone
+	}
+	require.True(t, computeReturned, "compute must return while queued prefetch reads are still blocked")
+	require.Empty(t, out, "block 2 matches its header root")
+	require.NoError(t, cc.computeErr)
+
+	lastTxNum = feedBlock(cc, doms, tx, 3)
+	require.Nil(t, cc.prefetch, "no new prefetch pool starts while the handed-off one still runs")
+	require.LessOrEqual(t, blockingDB.openTxs.Load(), int64(dbg.TrieBALWarmupers))
+
+	cache.Clear()
+	releasePrefetch()
+	require.Eventually(t, func() bool { return blockingDB.openTxs.Load() == 0 }, 5*time.Second, time.Millisecond,
+		"the handed-off prefetch finishes its blocked reads and releases its read txs")
+
+	staleFills := 0
+	blockingDB.readsMu.Lock()
+	for k, old := range blockingDB.reads {
+		cached, _, hit := cache.Get([]byte(k))
+		if !hit || !bytes.Equal(cached, old) {
+			continue
+		}
+		cur, _, err := doms.GetLatest(kv.CommitmentDomain, tx, []byte(k))
+		require.NoError(t, err)
+		if !bytes.Equal(cur, old) {
+			staleFills++
+		}
+	}
+	blockingDB.readsMu.Unlock()
+	require.Positive(t, staleFills, "a late prefetch fill left a pre-block-2 branch in the shared cache")
+
+	cc.handleMessage(ctx, blockEnd(3, lastTxNum, root3))
+	require.Empty(t, out, "block 3 matches its header root although the cache holds stale fills")
+	require.NoError(t, cc.computeErr)
+
+	stopCalc()
+	require.Equal(t, int64(0), blockingDB.openTxs.Load())
 }
