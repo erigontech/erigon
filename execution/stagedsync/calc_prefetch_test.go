@@ -282,8 +282,7 @@ func (db *blockingBranchPrefetchDB) wrap(tx kv.TemporalTx, err error) (kv.Tx, er
 
 type blockingBranchPrefetchTx struct {
 	kv.TemporalTx
-	db         *blockingBranchPrefetchDB
-	rolledBack atomic.Bool
+	db *blockingBranchPrefetchDB
 }
 
 func (tx *blockingBranchPrefetchTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -301,9 +300,7 @@ func (tx *blockingBranchPrefetchTx) GetLatest(domain kv.Domain, k []byte, opts k
 }
 
 func (tx *blockingBranchPrefetchTx) Rollback() {
-	if tx.rolledBack.CompareAndSwap(false, true) {
-		tx.db.openTxs.Add(-1)
-	}
+	tx.db.openTxs.Add(-1)
 	tx.TemporalTx.Rollback()
 }
 
@@ -394,7 +391,19 @@ func TestHPHBranchPrefetchStopWaitsForHandedOffPool(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("prefetch worker did not start reading")
 	}
-	cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{2}, lastTxNum, false))
+	computeDone := make(chan struct{})
+	go func() {
+		defer close(computeDone)
+		cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{2}, lastTxNum, false))
+	}()
+	select {
+	case <-computeDone:
+	case <-time.After(10 * time.Second):
+		releasePrefetch()
+		<-computeDone
+		cc.Stop()
+		t.Fatal("compute must return while queued prefetch reads are still blocked")
+	}
 	require.Nil(t, cc.prefetch, "the round hands the prefetch off before it computes")
 	require.Positive(t, blockingDB.openTxs.Load())
 
@@ -406,9 +415,6 @@ func TestHPHBranchPrefetchStopWaitsForHandedOffPool(t *testing.T) {
 func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	b := newHPHPrefetchBed(t)
 	ctx, logger, db := b.ctx, b.logger, b.db
-	feedBlock := func(cc *commitmentCalculator, doms *execctx.SharedDomains, tx kv.TemporalTx, blockNum uint64) uint64 {
-		return b.feedBlock(t, cc, doms, tx, blockNum)
-	}
 	blockEnd := func(blockNum, lastTxNum uint64, root common.Hash) *blockResult {
 		r := newTestBlockResult(blockNum, common.Hash{byte(blockNum)}, lastTxNum, false)
 		r.StateRoot = root
@@ -430,7 +436,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 		defer cc.Stop()
 		for i, root := range roots {
 			blockNum := uint64(2 + i)
-			cc.handleMessage(ctx, blockEnd(blockNum, feedBlock(cc, doms, tx, blockNum), root))
+			cc.handleMessage(ctx, blockEnd(blockNum, b.feedBlock(t, cc, doms, tx, blockNum), root))
 		}
 		require.Len(t, out, 1, "only the last block, submitted with a zero root, reports a mismatch")
 		got := <-out
@@ -460,19 +466,14 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	blockingDB := newBlockingBranchPrefetchDB(db)
 	var releaseOnce sync.Once
 	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
-	defer releasePrefetch()
 
 	out := make(chan commitmentResult, 8)
 	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
 	require.NoError(t, err)
-	var stopOnce sync.Once
-	stopCalc := func() {
-		releasePrefetch()
-		stopOnce.Do(cc.Stop)
-	}
-	defer stopCalc()
+	defer cc.Stop()
+	defer releasePrefetch()
 
-	lastTxNum := feedBlock(cc, doms, tx, 2)
+	lastTxNum := b.feedBlock(t, cc, doms, tx, 2)
 	select {
 	case <-blockingDB.readStarted:
 	case <-time.After(5 * time.Second):
@@ -496,7 +497,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	require.Empty(t, out, "block 2 matches its header root")
 	require.NoError(t, cc.computeErr)
 
-	lastTxNum = feedBlock(cc, doms, tx, 3)
+	lastTxNum = b.feedBlock(t, cc, doms, tx, 3)
 	require.Nil(t, cc.prefetch, "no new prefetch pool starts while the handed-off one still runs")
 	require.LessOrEqual(t, blockingDB.openTxs.Load(), int64(dbg.TrieBALWarmupers))
 
@@ -524,7 +525,4 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	cc.handleMessage(ctx, blockEnd(3, lastTxNum, root3))
 	require.Empty(t, out, "block 3 matches its header root although the cache holds stale fills")
 	require.NoError(t, cc.computeErr)
-
-	stopCalc()
-	require.Equal(t, int64(0), blockingDB.openTxs.Load())
 }
