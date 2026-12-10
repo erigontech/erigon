@@ -145,7 +145,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		ChainConfig:            cfg.chainConfig,
 		Engine:                 cfg.engine,
 		BlockReader:            cfg.blockReader,
-		ExperimentalBAL:        execCfg.IsExperimentalBAL(),
 		RequireAllTransactions: cfg.requireAllTransactions,
 	}, current)
 

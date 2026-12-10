@@ -131,7 +131,6 @@ type ForkChoiceStore struct {
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
-	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
 	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
 	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
@@ -222,6 +221,7 @@ type ForkChoiceStore struct {
 	proposerLookahead *lru.Cache[uint64, solid.Uint64VectorSSZ]
 
 	mu                             sync.RWMutex
+	attesterSlashingMu             sync.Mutex // one slashing at a time copies keys and verifies outside mu
 	payloadPreparation             PayloadPreparationImports
 	executionPayloadValidationOnce sync.Once
 	executionPayloadValidation     chan struct{}

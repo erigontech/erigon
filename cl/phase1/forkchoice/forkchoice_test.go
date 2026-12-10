@@ -1395,7 +1395,7 @@ func TestAllAttesterSlashingIndicesSeen(t *testing.T) {
 
 func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{}
+	store := attesterSlashingTestStore(state.New(&cfg))
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
@@ -1405,7 +1405,7 @@ func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrAttesterSlashingEmptyIntersection)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -1413,9 +1413,8 @@ func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 
 func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
-	}
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.equivocatingIndicies = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
@@ -1425,7 +1424,7 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
@@ -1460,9 +1459,8 @@ func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 
 func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
-	}
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.equivocatingIndicies = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{2, 1}),
@@ -1472,16 +1470,15 @@ func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
 func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
-	}
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.equivocatingIndicies = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(1, []uint64{2, 1}),
@@ -1491,7 +1488,7 @@ func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false, false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -1499,7 +1496,7 @@ func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 
 func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{}
+	store := attesterSlashingTestStore(state.New(&cfg))
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1 << 63}),
@@ -1511,16 +1508,16 @@ func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 
 	var err error
 	require.NotPanics(t, func() {
-		err = store.onProcessAttesterSlashing(slashing, state.New(&cfg), false, false)
+		err = store.OnAttesterSlashing(slashing, false, false)
 	})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
 func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
-	store, s, slashing := attesterSlashingFixture(t, true)
+	store, _, slashing := attesterSlashingFixture(t, true)
 
-	err := store.onProcessAttesterSlashing(slashing, s, true, false)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
 	require.EqualError(t, err, "no slashable validators in intersection")
 	require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
@@ -1529,9 +1526,9 @@ func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
 }
 
 func TestAttesterSlashingAcceptsWhenAnyValidatorIsSlashable(t *testing.T) {
-	store, s, slashing := attesterSlashingFixture(t, false)
+	store, _, slashing := attesterSlashingFixture(t, false)
 
-	err := store.onProcessAttesterSlashing(slashing, s, true, false)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
 	require.NoError(t, err)
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
@@ -1549,7 +1546,7 @@ func TestAttesterSlashingIgnoresPooledSlashingBeforeValidation(t *testing.T) {
 }
 
 func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
-	store, s, valid := attesterSlashingFixture(t, false)
+	store, _, valid := attesterSlashingFixture(t, false)
 	invalid := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
 		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
@@ -1557,20 +1554,20 @@ func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
 	store.setUnequivocating(0)
 	store.setUnequivocating(1)
 
-	require.EqualError(t, store.onProcessAttesterSlashing(invalid, s, false, true), "invalid attester slashing data")
-	require.ErrorIs(t, store.onProcessAttesterSlashing(valid, s, true, true), ErrIgnore)
+	require.EqualError(t, store.OnAttesterSlashing(invalid, false, true), "invalid attester slashing data")
+	require.ErrorIs(t, store.OnAttesterSlashing(valid, true, true), ErrIgnore)
 	require.Empty(t, store.operationsPool.AttesterSlashingsPool.Raw())
 }
 
 func TestAttesterSlashingRejectsKnownSlashingWithoutSlashableValidators(t *testing.T) {
-	store, s, slashing := attesterSlashingFixture(t, true)
+	store, _, slashing := attesterSlashingFixture(t, true)
 	store.setUnequivocating(0)
 	store.setUnequivocating(1)
 
-	require.EqualError(t, store.onProcessAttesterSlashing(slashing, s, true, true), "no slashable validators in intersection")
+	require.EqualError(t, store.OnAttesterSlashing(slashing, true, true), "no slashable validators in intersection")
 }
 
-func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
+func attesterSlashingFixture(t testing.TB, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := state.New(&cfg)
@@ -1603,7 +1600,7 @@ func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkCh
 			},
 		},
 	}
-	return &ForkChoiceStore{operationsPool: pool.NewOperationsPool(&cfg)}, s, slashing
+	return attesterSlashingTestStore(s), s, slashing
 }
 
 func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {
