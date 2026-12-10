@@ -330,7 +330,8 @@ func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 						if !legacy && slot <= 3 {
 							// Commitment v3 drops the storage subtree: a stored slot needs no tombstone, it reads as removed.
 							require.False(t, ok, "removal %d: slot %d", removal, slot)
-							v, ok = sim.sweptStorage.slot(sd, k)
+							_, ok = sim.sweptStorage[interned]
+							v = writtenSlot(sd, k)
 						}
 						require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
 					}

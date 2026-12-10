@@ -608,16 +608,14 @@ type (
 	sweptAccounts map[accounts.Address]int
 )
 
-// slot returns storage key k of an account whose storage a removal swept: only the simulation's writes hold values.
-func (s sweptAccounts) slot(sd *execctx.SharedDomains, k []byte) (enc []byte, swept bool) {
-	if _, swept = s[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]; !swept {
-		return nil, false
-	}
-	enc, _, _ = sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
+// writtenSlot returns the simulation's write of storage key k, empty if there is none: once a removal swept an
+// account's storage, only these writes hold values.
+func writtenSlot(sd *execctx.SharedDomains, k []byte) []byte {
+	enc, _, _ := sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
 	if enc == nil {
-		enc = []byte{}
+		return []byte{}
 	}
-	return enc, true
+	return enc
 }
 
 // sweptStorageReader reads the storage of an account whose storage a removal swept from the simulation's writes only.
@@ -628,10 +626,10 @@ type sweptStorageReader struct {
 }
 
 func (r sweptStorageReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	enc, swept := r.swept.slot(r.sd, dbutils.GenerateStoragePlainKey(address.Value(), key.Value()))
-	if !swept {
+	if _, swept := r.swept[address]; !swept {
 		return r.StateReader.ReadAccountStorage(address, key)
 	}
+	enc := writtenSlot(r.sd, dbutils.GenerateStoragePlainKey(address.Value(), key.Value()))
 	var v uint256.Int
 	v.SetBytes(enc)
 	return v, len(enc) > 0, nil
@@ -1467,8 +1465,8 @@ func newSimulationPutDel(ctx context.Context, sim *simulator, sd *execctx.Shared
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
 	if domain == kv.StorageDomain {
-		if enc, swept := p.sim.sweptStorage.slot(p.view.sd, k); swept {
-			return enc, nil
+		if _, swept := p.sim.sweptStorage[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]; swept {
+			return writtenSlot(p.view.sd, k), nil
 		}
 	}
 	if prevVal != nil || p.latest {
