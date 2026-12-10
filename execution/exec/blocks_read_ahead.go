@@ -125,6 +125,9 @@ func readAheadGetter(ttx kv.TemporalTx, sc *cache.StateCache, readsCode bool) ex
 }
 
 func (cpg *cachePopulatingGetter) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if readMissFile != "" {
+		rmMarkWarm(name, k)
+	}
 	if opts.MaxStep() == kv.NoStepBound {
 		if v, txNum, ok := cpg.view.GetVisible(name, k); ok {
 			if name == kv.AccountsDomain {
@@ -154,6 +157,9 @@ func (cpg *cachePopulatingGetter) seedCodeHash(addr, account []byte, txNum uint6
 }
 
 func (cpg *cachePopulatingGetter) GetCode(addr []byte, _ uint64) ([]byte, bool, error) {
+	if readMissFile != "" {
+		rmMarkWarm(kv.CodeDomain, addr)
+	}
 	if code, ok := cpg.view.GetCodeByAddressHash(addr); ok {
 		return code, true, nil
 	}

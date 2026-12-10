@@ -134,6 +134,7 @@ type WorkerContext struct {
 	// a non-blocking TrySend hands them off; Close flushes the rest.
 	collectorAcc *kvmetrics.DomainMetrics
 	codeBuf      []byte
+	miss         *missRun
 
 	// execute runs a task's state transition. It defaults to runTransition (the real
 	// transition); the executor's Block-STM scheduler-simulation tests replace it with
@@ -300,7 +301,11 @@ func (rw *WorkerContext) flushCollector() {
 }
 
 func (rw *WorkerContext) getter(tx kv.TemporalTx) execctxapi.StateGetter {
-	return rw.rs.Domains().AsStateGetter(tx, execctxapi.StateGetterOptions{}.WithMetrics(rw.readMetrics).WithCodeBuf(&rw.codeBuf))
+	opts := execctxapi.StateGetterOptions{}.WithMetrics(rw.readMetrics).WithCodeBuf(&rw.codeBuf)
+	if readMissFile != "" && rw.background && tx != nil {
+		return rw.missGetter(tx, opts)
+	}
+	return rw.rs.Domains().AsStateGetter(tx, opts)
 }
 
 func (rw *WorkerContext) ResetTx(chainTx kv.TemporalTx) error {
@@ -481,6 +486,10 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
 	// reusing them; the read metrics are captured before the release clears them.
+	if rw.miss != nil {
+		rw.miss.begin(txTask)
+		defer rw.miss.end()
+	}
 	ts := rw.newRunState(txTask)
 	defer func() {
 		rw.tsRead = readCountersOf(ts)

@@ -1121,6 +1121,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
+				exec.ReadMissFlush(blockResult.BlockNum, len(blockExecutor.tasks))
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
 					wall := npWait + npProc
