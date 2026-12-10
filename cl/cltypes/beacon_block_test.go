@@ -307,7 +307,7 @@ func TestExecutionRequestsJSONRejectsPreGloasBuilderRequests(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestExecutionRequestsJSONPQRegistrationKeysOutsideEIP8483(t *testing.T) {
+func TestExecutionRequestsJSONRejectsPQRegistrationsOutsideEIP8483(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	t.Run("empty lists", func(t *testing.T) {
 		requests := NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
