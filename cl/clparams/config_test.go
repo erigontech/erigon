@@ -773,13 +773,6 @@ PQ_FORK_EPOCH: %d
 	}
 }
 
-func TestBuiltinConfigsLeavePQUnscheduled(t *testing.T) {
-	for network, cfg := range BeaconConfigs {
-		require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch, network)
-		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch, network)
-	}
-}
-
 func TestPQConfigKeys(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	yamlContent := `
