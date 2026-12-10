@@ -24,7 +24,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	sha256 "github.com/minio/sha256-simd"
 	"maps"
 	"math/big"
 	"math/bits"
@@ -38,6 +37,7 @@ import (
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
+	sha256 "github.com/minio/sha256-simd"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/bitutil"
