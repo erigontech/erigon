@@ -4193,6 +4193,29 @@ func TestRemoteReplacementBeforePenaltyNeedsPriceBump(t *testing.T) {
 	require.Len(t, pool.byHash, 9, "the penalty evicts 8 of the 17 pooled transactions")
 }
 
+// A pooled authorization reserves its authority's nonce. The authority's own transaction for that
+// nonce is rejected without a penalty, even when the authority is above its slot limit.
+func TestRemoteTxnForReservedNonceIsNotSpam(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 16
+	seedRemoteNonceChain(t, pool, sender, 16)
+
+	// The SetCode transaction with nonce 16 authorizes the next nonce of its own sender.
+	auth, err := types.SignAuthorization(key, pool.chainID, common.Address{2}, 17)
+	require.NoError(t, err)
+	setCode := newTestSetCodeTxnSlot(16, 0, 1, 2, 100_000)
+	setCode.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, encodeRemoteTxn(t, setCode)))
+
+	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 17))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, reasons)
+	require.Len(t, pool.byHash, 17)
+}
+
 // A blob transaction counts as spam only if it takes a new slot and passes the blob limits and the
 // blob fee cap, which are checked before the sender slot limit.
 func TestRemoteBlobTxnPunishesSenderOnlyForNewSlot(t *testing.T) {
