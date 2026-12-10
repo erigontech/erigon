@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"hash/maphash"
 	"math/bits"
 	"sync"
@@ -53,8 +54,9 @@ func (r prefetchedRecord) size(key string) int64 {
 }
 
 type prefetchedShard struct {
-	mu      sync.RWMutex
-	records map[string]prefetchedRecord
+	mu       sync.RWMutex
+	records  map[string]prefetchedRecord
+	inflight map[string]struct{}
 }
 
 // spareQueue hands a closed prefetcher's queue to the next one: allocating 4 MB per block is visible on the newPayload path.
@@ -69,6 +71,7 @@ type branchPrefetcher struct {
 	bytes  atomic.Int64
 
 	dropped atomic.Uint64
+	probe   bpfProbe
 }
 
 func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetcher {
@@ -89,6 +92,7 @@ func newPrefetchRecords() *branchPrefetcher {
 	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{})}
 	for i := range p.shards {
 		p.shards[i].records = make(map[string]prefetchedRecord)
+		p.shards[i].inflight = make(map[string]struct{})
 	}
 	return p
 }
@@ -222,6 +226,10 @@ func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 			if data, _, ok := p.get(key); ok {
 				return data
 			}
+			if logNpPhases {
+				p.markInflight(key, true)
+				defer p.markInflight(key, false)
+			}
 			data, step, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
 			if err != nil {
 				return nil
@@ -253,4 +261,69 @@ func (it *prefetchItem) touch(read func(key []byte) []byte) {
 		slot = it.slot[:]
 	}
 	v3.PrefetchPath(read, it.account[:], slot)
+}
+
+const (
+	bpfHit = iota
+	bpfMem
+	bpfBound
+	bpfInflight
+	bpfCap
+	bpfBacklog
+	bpfIdleAcc
+	bpfIdleStor
+	bpfClasses
+)
+
+var bpfNames = [bpfClasses]string{"hit", "mem", "bound", "inflight", "cap", "backlog", "idleAcc", "idleStor"}
+
+type bpfProbe struct {
+	n, ns [bpfClasses]atomic.Int64
+}
+
+func (p *branchPrefetcher) markInflight(key []byte, on bool) {
+	s := p.shard(key)
+	s.mu.Lock()
+	if on {
+		s.inflight[string(key)] = struct{}{}
+	} else {
+		delete(s.inflight, string(key))
+	}
+	s.mu.Unlock()
+}
+
+func (p *branchPrefetcher) missClass(inMem, bound bool, key []byte) int {
+	switch {
+	case inMem:
+		return bpfMem
+	case bound:
+		return bpfBound
+	}
+	s := p.shard(key)
+	s.mu.RLock()
+	_, hit := s.records[string(key)]
+	_, inflight := s.inflight[string(key)]
+	s.mu.RUnlock()
+	switch {
+	case hit:
+		return bpfHit
+	case inflight:
+		return bpfInflight
+	case p.bytes.Load() >= branchPrefetchMaxBytes:
+		return bpfCap
+	case len(p.work) > 0:
+		return bpfBacklog
+	case len(key) > 0 && key[0] == v3.PlaneStorage:
+		return bpfIdleStor
+	}
+	return bpfIdleAcc
+}
+
+func (p *branchPrefetcher) probeLogArgs() []any {
+	args := make([]any, 0, 2*bpfClasses+4)
+	for c := range bpfClasses {
+		n, ns := p.probe.n[c].Swap(0), p.probe.ns[c].Swap(0)
+		args = append(args, bpfNames[c], fmt.Sprintf("%d/%.2fms", n, float64(ns)/1e6))
+	}
+	return append(args, "queued", len(p.work), "dropped", p.dropped.Load())
 }

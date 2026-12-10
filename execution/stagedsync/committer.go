@@ -545,6 +545,9 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			cc.logger.Info("[np-phase] stage", "blk", r.BlockNum,
 				"stage", stageWall, "exec", execActive, "commit", commitActive,
 				"overlap", overlap, "gap", gap, "residual", residual)
+			if p := cc.branchPrefetch; p != nil {
+				cc.logger.Info("[np-phase] bpf", append([]any{"blk", r.BlockNum}, p.probeLogArgs()...)...)
+			}
 		}
 		cc.forgetBlock(r.BlockNum)
 		cc.maybeComputeAhead(ctx, r.BlockNum+1)
@@ -1146,14 +1149,10 @@ func (r *asOfStateReader) CheckDataAvailable(d kv.Domain, step kv.Step) error {
 
 func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (enc []byte, step kv.Step, err error) {
 	if d == kv.CommitmentDomain {
-		if enc, step, ok := r.prefetchedBranch(plainKey); ok {
-			return enc, step, nil
+		if logNpPhases && r.prefetched != nil {
+			return r.probedBranch(plainKey)
 		}
-		// Branches: use GetLatest — written only by this calculator, sequential.
-		if r.workerCtx != nil {
-			return r.sd.GetLatestContext(r.workerCtx, d, r.roTx, plainKey)
-		}
-		return r.sd.GetLatest(d, r.roTx, plainKey)
+		return r.readBranch(plainKey)
 	}
 	if stepSize > 0 {
 		step = kv.Step(r.txNum / stepSize)
@@ -1176,6 +1175,27 @@ func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (e
 		enc = nil
 	}
 	return enc, step, nil
+}
+
+func (r *asOfStateReader) readBranch(key []byte) ([]byte, kv.Step, error) {
+	if enc, step, ok := r.prefetchedBranch(key); ok {
+		return enc, step, nil
+	}
+	// Branches: use GetLatest — written only by this calculator, sequential.
+	if r.workerCtx != nil {
+		return r.sd.GetLatestContext(r.workerCtx, kv.CommitmentDomain, r.roTx, key)
+	}
+	return r.sd.GetLatest(kv.CommitmentDomain, r.roTx, key)
+}
+
+func (r *asOfStateReader) probedBranch(key []byte) ([]byte, kv.Step, error) {
+	start := time.Now()
+	_, maxStep, inMem := r.sd.GetLatestFromMemory(kv.CommitmentDomain, key)
+	c := r.prefetched.missClass(inMem, maxStep != kv.NoStepBound, key)
+	enc, step, err := r.readBranch(key)
+	r.prefetched.probe.n[c].Add(1)
+	r.prefetched.probe.ns[c].Add(int64(time.Since(start)))
+	return enc, step, err
 }
 
 func (r *asOfStateReader) prefetchedBranch(key []byte) ([]byte, kv.Step, bool) {
