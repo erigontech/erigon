@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -291,6 +292,12 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		targetEpoch = att.SingleAttestation.Data.Target.Epoch
 		signature = att.SingleAttestation.Signature
 		data = att.SingleAttestation.Data
+		// [IGNORE] There has been no other valid attestation seen on an attestation subnet that has an identical
+		// attestation.data.target.epoch and participating validator index.
+		// Since Electra the attester index is in the message, and the spec runs this check before the REJECT checks.
+		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -347,7 +354,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if !ok {
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
-				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
 				}
 			})
