@@ -19,6 +19,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -135,6 +137,17 @@ func (f *emptySlotFixture) request(t *testing.T, method, endpoint string, body [
 	var resp emptySlotResponse
 	require.NoError(t, json.Unmarshal(out, &resp))
 	return resp
+}
+
+// countStateBuilds counts the parent states the handler takes from the fork
+// choice to build the state at the empty slot.
+func (f *emptySlotFixture) countStateBuilds() *atomic.Int32 {
+	var built atomic.Int32
+	f.fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		built.Add(1)
+		return f.parent.Copy()
+	}
+	return &built
 }
 
 func (f *emptySlotFixture) path(endpoint string) string {
@@ -430,16 +443,76 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEmptySlotFixture(t, tc.version, tc.slot)
-			var built atomic.Int32
-			f.fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
-				built.Add(1)
-				return f.parent.Copy()
-			}
+			built := f.countStateBuilds()
 			status, out := f.do(t, http.MethodGet, f.path(tc.endpoint), nil, "")
 			require.Equal(t, tc.status, status, string(out))
 			require.Zero(t, built.Load())
 		})
 	}
+}
+
+func TestExpectedWithdrawalsAtEmptySlot(t *testing.T) {
+	const path = "/eth/v1/builder/states/%d/expected_withdrawals"
+
+	t.Run("computed from the state at the slot", func(t *testing.T) {
+		const slot = 8352
+		f := newEmptySlotFixture(t, clparams.CapellaVersion, slot)
+		want, err := state.GetExpectedWithdrawals(f.state, state.Epoch(f.state))
+		require.NoError(t, err)
+		require.NotEmpty(t, want.Withdrawals)
+
+		status, out := f.do(t, http.MethodGet, fmt.Sprintf(path, slot), nil, "")
+		require.Equal(t, http.StatusOK, status, string(out))
+		var resp emptySlotResponse
+		require.NoError(t, json.Unmarshal(out, &resp))
+		require.True(t, resp.Finalized)
+		requireJSONData(t, want.Withdrawals, resp.Data)
+	})
+
+	t.Run("before Capella", func(t *testing.T) {
+		const slot = 8300
+		f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+		built := f.countStateBuilds()
+		status, out := f.do(t, http.MethodGet, fmt.Sprintf(path, slot), nil, "")
+		require.Equal(t, http.StatusBadRequest, status, string(out))
+		require.Zero(t, built.Load())
+	})
+}
+
+func TestStateBuildersAtEmptySlot(t *testing.T) {
+	const slot = 8270
+
+	t.Run("read from the state at the slot", func(t *testing.T) {
+		f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
+		cfg := f.handler.beaconChainCfg
+		cfg.FuluForkEpoch, cfg.GloasForkEpoch = 1, 1
+		// The fixture is an Electra chain: the fork choice hands out the parent
+		// state already advanced to the empty slot and marked as a Gloas state.
+		gloas, err := f.state.Copy()
+		require.NoError(t, err)
+		gloas.SetVersion(clparams.GloasVersion)
+		builder := &cltypes.Builder{Pubkey: common.Bytes48{1}, Balance: 11, DepositEpoch: 5, WithdrawableEpoch: math.MaxUint64}
+		registry := solid.NewStaticListSSZ[*cltypes.Builder](int(cfg.BuilderRegistryLimit), builder.EncodingSizeSSZ())
+		registry.Append(builder)
+		gloas.SetBuilders(registry)
+		f.fcu.StateAtBlockRootVal[f.parentRoot] = gloas
+
+		status, out := f.do(t, http.MethodPost, f.path("/builders"), nil, "")
+		require.Equal(t, http.StatusOK, status, string(out))
+		var resp stateBuildersHTTPResponse
+		require.NoError(t, json.Unmarshal(out, &resp))
+		require.True(t, resp.Finalized)
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, builder.Pubkey, resp.Data[0].Builder.Pubkey)
+	})
+
+	t.Run("before Gloas", func(t *testing.T) {
+		f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
+		built := f.countStateBuilds()
+		status, out := f.do(t, http.MethodPost, f.path("/builders"), nil, "")
+		require.Equal(t, http.StatusBadRequest, status, string(out))
+		require.Zero(t, built.Load())
+	})
 }
 
 func TestStateAtEmptySlotFromForkChoice(t *testing.T) {

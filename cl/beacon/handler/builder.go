@@ -207,6 +207,22 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 		return nil, err
 	}
 	defer tx.Rollback()
+	if empty, err := emptySlotFromStateId(tx, stateID); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.GloasVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a gloas state"))
+		}
+		st, err := a.advanceToEmptySlot(r.Context(), tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		data, err := stateBuildersResponse(st, indices, pubkeys, statuses)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(data, empty), nil
+	}
 	root, statusCode, err := a.blockRootFromStateId(tx, stateID)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
@@ -270,6 +286,22 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 			return nil, err
 		}
 		return response, nil
+	}
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.CapellaVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a capella state"))
+		}
+		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		expectedWithdrawals, err := state.GetExpectedWithdrawals(st, state.Epoch(st))
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(expectedWithdrawals.Withdrawals, empty), nil
 	}
 	root, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
