@@ -39,14 +39,15 @@ const leafHeaderMax = 32
 
 // A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
 // kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes,
-// so the buffer holds at most listChunkBytes plus one leaf.
+// so the buffer holds at most listChunkBytes plus one leaf; the byte bound leaves room for
+// four large receipts, so the lanes stay full on blocks with few heavy receipts.
 const (
 	listChunk      = 64
-	listChunkBytes = 512 << 10
+	listChunkBytes = 4 << 20
 )
 
 // maxPooledListBuf bounds the buffer kept for reuse, so one huge item does not pin its memory.
-const maxPooledListBuf = 4 << 20
+const maxPooledListBuf = 2 * listChunkBytes
 
 var listBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
