@@ -362,7 +362,7 @@ func (f *ForkChoiceStore) copyCurrentStatePooledLocked(blockRoot common.Hash) (*
 	return f.copyCurrentStateLocked(blockRoot, reuse)
 }
 
-func (f *ForkChoiceStore) putBaseState(s *state.CachingBeaconState) {
+func (f *ForkChoiceStore) putCopyDestination(s *state.CachingBeaconState) {
 	select {
 	case f.copyDestinations <- s:
 	default:
@@ -397,7 +397,7 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 		if !current {
 			return f.replayCheckpointStateOnce(checkpoint)
 		}
-		defer f.putBaseState(baseState)
+		defer f.putCopyDestination(baseState)
 		return f.buildCheckpointState(checkpoint, baseState)
 	})
 }
@@ -414,7 +414,7 @@ func (f *ForkChoiceStore) getCheckpointStateLocked(checkpoint solid.Checkpoint) 
 		return nil, err
 	}
 	if current {
-		defer f.putBaseState(baseState)
+		defer f.putCopyDestination(baseState)
 		return f.buildCheckpointState(checkpoint, baseState)
 	}
 	return f.replayCheckpointStateOnce(checkpoint)

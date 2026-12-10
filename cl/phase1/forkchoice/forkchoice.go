@@ -1005,7 +1005,7 @@ func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (st *
 	if err != nil {
 		return nil, func() {}, err
 	}
-	return copied, func() { f.putBaseState(copied) }, nil
+	return copied, func() { f.putCopyDestination(copied) }, nil
 }
 
 func (f *ForkChoiceStore) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {
