@@ -347,7 +347,7 @@ func (ts *TransactionState) Reset() {
 	ts.txIndex = 0
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.setVersionMap(NewVersionMap(nil))
 	ts.noConflictDetection = false
 	ts.noOrigins = false
@@ -1855,6 +1855,19 @@ func (ts *TransactionState) GetTransientState(addr accounts.Address, key Transie
 	return ts.transientStorage.Get(addr, key)
 }
 
+// ClearTransientStorage empties transient storage, as at the start of a transaction.
+func (ts *TransactionState) ClearTransientStorage() {
+	clear(ts.transientStorage)
+}
+
+// IsolateTransientStorage gives ts an empty transient storage and returns a function
+// that puts the previous one back, so a read-only call cannot change it.
+func (ts *TransactionState) IsolateTransientStorage() (restore func()) {
+	prev := ts.transientStorage
+	ts.transientStorage = newTransientStorage()
+	return func() { ts.transientStorage = prev }
+}
+
 // create records the creation of addr into the version map and journal.
 // hadPrevious means the account resolved to a live record (a cross-tx-destructed
 // account resolves to nil), so the create is a reset whose fields the journal
@@ -2478,8 +2491,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.reads.access = nil
 	ts.recordAccess = true
 

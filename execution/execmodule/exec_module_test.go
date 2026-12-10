@@ -2087,7 +2087,6 @@ func TestAssembleBlockAmsterdamForkTransition(t *testing.T) {
 		t,
 		execmoduletester.WithTxPool(),
 		execmoduletester.WithChainConfig(cfg),
-		execmoduletester.WithExperimentalBAL(),
 	)
 	txpool := m.TxPoolGrpcServer
 
@@ -3599,7 +3598,6 @@ func TestBALDrivenComputeAheadRemovesTouchedEmptyAccount(t *testing.T) {
 						empty:      tc.account,
 					},
 				}),
-				execmoduletester.WithExperimentalBAL(),
 				execmoduletester.WithAlwaysGenerateChangesets(false),
 				// Blocks 1 and 2 are compute-ahead candidates; block 2 touches the empty account.
 				execmoduletester.WithMaxReorgDepth(1),
@@ -3658,7 +3656,6 @@ func TestBALDrivenComputeAheadWipesStorageOfCreatedAccount(t *testing.T) {
 				target:     {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x09")}},
 			},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		// Blocks 1 and 2 are compute-ahead candidates; block 2 creates the target.
 		execmoduletester.WithMaxReorgDepth(1),
@@ -3726,7 +3723,6 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 			Config: chain.AllProtocolChanges, // Amsterdam-at-0 → every block carries a BAL
 			Alloc:  types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1 * common.Ether)}},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		execmoduletester.WithMaxReorgDepth(maxReorgDepth),
 	)

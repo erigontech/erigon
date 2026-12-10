@@ -126,7 +126,7 @@ func admit(key, gas uint64) bool {
 func precompileCacheKey(p PrecompiledContract) func([]byte) ([]byte, bool) {
 	switch p.(type) {
 	case *ecrecover, *ecrecoverAccountCode:
-		return zeroPaddedKey(128)
+		return zeroPaddedKey(ecRecoverInputLength)
 	case *bigModExp:
 		return modExpKey
 	case *bn254AddIstanbul, *bn254AddByzantium:

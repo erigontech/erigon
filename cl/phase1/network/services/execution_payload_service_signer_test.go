@@ -376,7 +376,7 @@ func TestExecutionPayloadServiceQueuePendingEnvelopeEnforcesSignerLimits(t *test
 		key, err := newPendingEnvelopeKey(signed.Message.BeaconBlockRoot, signed)
 		require.NoError(t, err)
 		signer := envelopeSigner{index: 1}
-		return impl.queuePendingEnvelopeWithKey(key, signed, time.Now(), false, &signer)
+		return impl.queuePendingEnvelopeWithKey(key, signed, time.Now(), &signer)
 	}
 	small := newTestSignedEnvelope(testEnvelopeSlot, common.Hash{}, 1).EncodingSizeSSZ()
 
@@ -425,7 +425,7 @@ func TestExecutionPayloadServiceQueuePendingEnvelopeEnforcesSignerLimits(t *test
 			wg.Go(func() {
 				<-start
 				signer := envelopeSigner{index: 1}
-				queued, err := impl.queuePendingEnvelopeWithKey(keys[i], envelopes[i], time.Now(), false, &signer)
+				queued, err := impl.queuePendingEnvelopeWithKey(keys[i], envelopes[i], time.Now(), &signer)
 				if queued {
 					queuedCount.Add(1)
 				}

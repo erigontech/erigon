@@ -767,7 +767,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
 					go func() {
 						defer close(balDone)
-						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
+						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.dirs.DataDir, pe.logger)
 					}()
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
@@ -818,8 +818,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						failInfra(balErr)
 						continue
 					}
-					if (isAmsterdam || pe.cfg.experimentalBAL) && pe.cfg.balSink != nil {
-						pe.cfg.balSink(applyResult.BlockNum, computedBAL)
+					if tracer := pe.cfg.vmConfig.Tracer; tracer != nil && tracer.OnBlockAccessList != nil {
+						// Amsterdam already built and validated the BAL; otherwise build it
+						// from the execution so the tracer can observe it on any fork.
+						balForHook := computedBAL
+						if balForHook == nil {
+							balForHook = bal.Create(applyResult.BlockNum, built, txIO, pe.cfg.dirs.DataDir, pe.logger)
+						}
+						tracer.OnBlockAccessList(applyResult.BlockNum, balForHook)
 					}
 
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
@@ -3315,7 +3321,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 			// The final task's sets are recorded again at block end, so it is left to the block result.
 			finalIndex := be.tasks[len(be.tasks)-1].TxIndex
-			if (task.Rules().IsAmsterdam || pe.cfg.experimentalBAL) && be.tasks[0].TxIndex == -1 {
+			if task.Rules().IsAmsterdam && be.tasks[0].TxIndex == -1 {
 				applyResult.txIO = be.blockIO
 				applyResult.balSealed = min(task.Version().TxIndex+2, finalIndex+1)
 			}
@@ -3398,7 +3404,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					vio, err = bal.RederiveFromHistory(ctx, pe.cfg.chainConfig, pe.cfg.engine, pe.cfg.blockReader, applyTx, block, blockStartTxNum, pe.logger)
 				}
 				if err == nil {
-					_, err = bal.Process(be.balSidecar, header, nil, vio, true, false, pe.cfg.dirs.DataDir, pe.logger)
+					_, err = bal.Process(be.balSidecar, header, nil, vio, true, pe.cfg.dirs.DataDir, pe.logger)
 				}
 				if errors.Is(err, rules.ErrInvalidBlock) {
 					return be.invalidBlockResult(fmt.Errorf("block %d resumed mid-block: %w", be.blockNum, err)), nil

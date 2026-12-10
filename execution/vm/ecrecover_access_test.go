@@ -20,6 +20,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -158,6 +159,57 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEcrecoverVouchedSignature(t *testing.T) {
+	// The four input words are hash=1, v=27, r=1, s=256. The final zero byte
+	// lets the same signature exercise both right-padding and truncation.
+	var input [128]byte
+	input[31], input[63], input[95], input[126] = 1, 27, 1, 1
+	expected := common.HexToHash("0x8a13d55f8375c74c150994d2f5528592cbe03673")
+	signer := accounts.InternAddress(common.BytesToAddress(expected[:]))
+	slot := state.TransientKey(common.HexToHash("0xd37c5ec1373211b173eaffb2238a405f49efcf4abcc6f749b800782da8ae8a2b").U256())
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(signer, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+	ts.AddAddressToAccessList(signer)
+	precompile := Precompiles(&chain.Rules{IsBogota: true})[accounts.InternAddress(common.HexToAddress("0x01"))]
+	check := func(data, want []byte) {
+		t.Helper()
+		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3200}, ts, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Zero(t, left)
+	}
+
+	value := new(uint256.Int).Lsh(uint256.NewInt(1), 255)
+	ts.SetTransientState(accounts.ZeroAddress, &slot, value)
+	check(input[:], nil)
+
+	snapshot := ts.PushSnapshot()
+	ts.SetTransientState(signer, &slot, value)
+	check(input[:], expected[:])
+	check(input[:127], expected[:])
+	check(append(slices.Clone(input[:]), 0xff), expected[:])
+
+	// Flipping the recovery parity and replacing s with n-s recovers the same signer.
+	other := input
+	other[63] = 28
+	s := uint256.MustFromBig(crypto.S256().Params().N)
+	s.SubUint64(s, 256).WriteToSlice(other[96:])
+	recovered, err := (&ecrecover{}).Run(other[:])
+	require.NoError(t, err)
+	require.Equal(t, expected[:], recovered)
+	check(other[:], nil)
+
+	ts.RevertToSnapshot(snapshot, ErrExecutionReverted)
+	ts.PopSnapshot(snapshot)
+	check(input[:], nil)
+
+	ts.SetTransientState(signer, &slot, value)
+	ts.ResetFrameTransientStorage()
+	check(input[:], nil)
 }
 
 func TestEcrecoverAccountAccess(t *testing.T) {
