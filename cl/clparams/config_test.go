@@ -239,6 +239,15 @@ GLOAS_FORK_EPOCH: 0
 	require.Equal(t, ElectraVersion, cfg.GetCurrentStateVersion(0))
 }
 
+func TestCustomConfigGloasWithoutFuluAgreesWithForkSchedule(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\n"), 0o644))
+	cfg, _, err := CustomConfig(path)
+	require.NoError(t, err)
+	entry := cfg.ForkVersionSchedule[utils.Uint32ToBytes4(uint32(cfg.GloasForkVersion))]
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(0), "ForkVersionSchedule has Gloas at epoch %d", entry.Epoch)
+}
+
 func TestCustomConfigRejectsPQForksWithoutFulu(t *testing.T) {
 	for name, forks := range map[string]string{
 		"EIP8483":    "EIP8483_FORK_EPOCH: 0",
