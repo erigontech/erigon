@@ -53,6 +53,11 @@
   What is deliberately not here: how a class is chosen, when a node moves
   between classes, and which spans a node is asked to serve. This states what
   the two retentions oblige once they are known.
+
+  Also not here: what a rewind does about a target below the frontier. Whether
+  it can be read from is this file's question and is answered above; refusing it
+  is execution's, and execution has no formal spec yet. `spec/METADATA.md`
+  carries that as a requirement.
 -/
 import Archival.Availability
 
@@ -127,21 +132,6 @@ theorem a_rewind_does_not_lower_the_read_frontier (p : Policy) (c : Class) (t : 
   cases p.window c with
   | none => simp
   | some w => exact Nat.sub_le_sub_right t.rewound w
-
-/-- What a rewind target gets from the archive. Below the read frontier the
-    members it would execute from are gone on purpose, so the level cannot read
-    them — and `unreadable` is not `absent`. -/
-def rewindAnswer (f : Frontier) (target : Boundary) : Answer :=
-  if target < f then Answer.unreadable else Answer.value
-
-/-- **A rewind below the read frontier faults; it does not reject.** The node
-    cannot serve the range, and the reason is its own retention rather than
-    anything wrong with the target it was given. A rewind that proceeds anyway
-    executes from state no level could show. -/
-theorem a_rewind_below_the_read_frontier_faults (f : Frontier) (target : Boundary)
-    (h : target < f) :
-    outcome (rewindAnswer f target) = Outcome.faulted := by
-  simp [rewindAnswer, h, outcome]
 
 /-- A node's two retentions. `serves` need not relate to `readFrom` at all:
     that independence is the archive's defining property, not an oversight. -/

@@ -13,6 +13,11 @@ artefacts:
 
 The target is the **release-2** model. Today's code is a waypoint.
 
+This set covers the **archive**, bounded by the components that implement it.
+Storage and execution are not in it: `spec/METADATA.md` holds their requirements
+and informal spec, with no formal rules, which is where they stay until someone
+decides there is time for more.
+
 That list is the model's **scope** — which questions are specified where. It is
 not the document **layering**, which runs informal spec → formal spec →
 traceability → notes and is described in [`READING.md`](READING.md) and in

@@ -61,7 +61,9 @@ disagree, the theorem wins and the comment is a bug.
 **This spec is deliberately partial, and bounded by components.** It covers the
 archive, not Erigon, and each module answers one component's question — see
 `TRACEABILITY.md` § Component alignment, which also names the two modules that
-do not yet. Where a rule needs a fact another component owns, it names the fact
+do not yet. Storage and execution have requirements and an informal spec only,
+in `spec/METADATA.md`, and that is a finished state rather than a gap: they are
+not getting formal rules until someone decides there is time for them. Where a rule needs a fact another component owns, it names the fact
 as an input — `Tip` is the whole of what `Retention` takes from execution — and
 does not model the owner. If you are looking for the chain, the stage loop or
 the datadir, they are not here and are not meant to be. Adding them is the

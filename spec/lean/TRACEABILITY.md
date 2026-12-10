@@ -288,6 +288,10 @@ counting votes with deciding what to serve, which are two questions.
 Neither is resolved here. Recording them is how the boundary rule gets applied
 to the set that predates it rather than only to what comes next.
 
+Two components have no spec at all and are not getting formal rules yet:
+**storage** and **execution**. `spec/METADATA.md` is their requirements and
+informal spec, and stops there on purpose.
+
 ## Archival.Availability
 
 The newest module, and the only one written from a production failure rather
@@ -353,7 +357,6 @@ below the node's own frontier.
 | `Retention.frontierOf`, `Retention.an_archive_keeps_everything`, `Retention.a_bounded_class_keeps_only_its_window` | `RETENTION.md` § The frontier comes from the policy, not the disk | `execution/stagedsync/stage_execute.go` `historyRetireCutoffs` | `SpawnExecuteBlocksStage`, `PruneExecutionStage` ← staged sync | **full** |
 | `Retention.an_offer_does_not_widen_read_retention` | `RETENTION.md` § What the catalogue is for | — | — | **absent** |
 | `Retention.Tip`, `Retention.readFrontierOf`, `Retention.a_rewind_does_not_lower_the_read_frontier` | `RETENTION.md` § The frontier comes from the policy, not the disk | — | — | **absent** |
-| `Retention.rewindAnswer`, `Retention.a_rewind_below_the_read_frontier_faults` | `RETENTION.md` § The frontier comes from the policy, not the disk | — | — | **absent** |
 
 `SetReadFrontier` takes the same `kv.RetireCutoffs` that drive `Retire`, which
 is what keeps the two halves of the rule in step: the set admission refuses is
@@ -381,11 +384,11 @@ disk, so where that mark lives is their decision, not the archive's. Until it is
 made, the in-memory frontier is correct while a node keeps running forward and
 wrong across a rewind.
 
-`a_rewind_below_the_read_frontier_faults` is the retention statement of an
-invariant Erigon already holds — unwinding beyond the data in the snapshots is
-not allowed. It is here so the answer is `unreadable` rather than `absent`: the
-node cannot serve the range, and the reason is its own retention, not the target
-it was handed.
+What a rewind should *do* about such a target is not modelled here. Whether the
+range can be read from is retention's question; refusing it is execution's, and
+execution has no formal spec. `spec/METADATA.md` carries it as a requirement
+instead — the retention form of an invariant Erigon already holds, that there is
+no unwind beyond the data in the snapshots.
 
 ## Archival.Residency
 

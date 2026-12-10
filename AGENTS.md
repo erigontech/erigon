@@ -162,10 +162,37 @@ so that a release ships with its own specification.
 | 3. Traceability | `spec/lean/TRACEABILITY.md`, `implementations.json`, `spec/traced/`, `spec/trace/` | which declaration carries which rule, its hash, whether a test runs it |
 | 4. Notes | `spec/lean/READING.md` | how to read the set, and what is not what it looks like |
 
+Components with layer 1 only: `spec/METADATA.md` — storage and execution.
+
 A change in one obliges the others, in that order: a new rule needs the prose
 section it was written against, a row in the table, a ledger entry, and a line
 in the notes if it will mislead the next reader. Do not leave a layer behind to
 be caught up later — the catching up is what never happens.
+
+**Layer 1 alone is a finished state.** The layers are not a checklist to
+complete per component. A component may have requirements and an informal spec
+and no formal rules at all, indefinitely: `spec/METADATA.md` is storage's and
+execution's, and it stops there on purpose. Formalising is a separate decision
+about when there is time for it — it is never implied by the prose existing, and
+"this component has no Lean yet" is not a gap to close on your own initiative.
+The obligation above binds a change *within* a layer set that already exists; it
+does not oblige a component to acquire one. We are not modelling the whole
+system yet.
+
+### Specifying existing behaviour is a metadata refactoring
+
+When a component that already works gets specified, the mechanism is almost
+never what is missing. It prunes, retires, rewinds and reads, and has for
+releases. What is wrong is the **metadata**: which component computes each fact,
+which owns it, whether it is written down anywhere, and what invariant it owes.
+Every defect in this area has been one component deriving a fact another owns,
+usually from the directory.
+
+So start from an inventory, not from rules — one row per piece of metadata, with
+what it means, who computes it, where it is persisted, the owner it needs, and
+the invariant it owes. The rows with no owner and no home are the specification;
+`spec/METADATA.md` is the worked example. Requirements fall out of the
+inventory, and they read as ownership statements rather than as behaviour.
 
 `spectrace` enforces what it can see (a row naming absent code, a drifted hash,
 an untested claim). It does **not** yet check that every rule cites prose that
