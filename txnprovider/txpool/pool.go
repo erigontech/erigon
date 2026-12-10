@@ -2133,10 +2133,6 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
 				canReuse := p.frameSidecarRulesStable()
-				// Before the rules are stable, check the pooled copy at admission.
-				if !canReuse && p.reusePooledSidecar(a.txn, cells) {
-					return nil
-				}
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 					a.fixedReason = reason
