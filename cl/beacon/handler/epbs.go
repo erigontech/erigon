@@ -589,7 +589,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			req = append(req, msg)
 		}
 	case "application/json":
-		decoder := json.NewDecoder(limitedRequestBody(w, r, maxEpbsJSONSize))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEpbsJSONSize))
 		if err := decoder.Decode(&req); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
@@ -732,7 +732,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 
 	switch contentType {
 	case "application/octet-stream":
-		octets, err := io.ReadAll(limitedRequestBody(w, r, int64(maxProposerPreferencesRequestItems*msgSize)))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(maxProposerPreferencesRequestItems*msgSize)))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
@@ -754,7 +754,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 		}
 		return reqs, true
 	case "application/json":
-		body, err := io.ReadAll(limitedRequestBody(w, r, maxBodySize))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
@@ -1517,7 +1517,7 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 		if contents != nil {
 			target = contents
 		}
-		decoder := json.NewDecoder(limitedRequestBody(w, r, maxExecutionPayloadEnvelopeRequestSize))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
 		if err := decoder.Decode(target); err != nil {
 			return nil, nil, err
 		}
@@ -1525,7 +1525,7 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 			return nil, nil, errors.New("request body contains trailing data")
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(limitedRequestBody(w, r, maxExecutionPayloadEnvelopeRequestSize))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1737,7 +1737,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	}
 	switch contentType {
 	case "application/json":
-		decoder := json.NewDecoder(limitedRequestBody(w, r, maxEpbsJSONSize))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEpbsJSONSize))
 		if err := decoder.Decode(req); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
@@ -1747,7 +1747,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			return
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(limitedRequestBody(w, r, maxSignedExecutionPayloadBidSSZSize()))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedExecutionPayloadBidSSZSize()))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
