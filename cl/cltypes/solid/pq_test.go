@@ -19,6 +19,7 @@ package solid
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -172,6 +173,20 @@ func TestSingleAttestationPQSSZ(t *testing.T) {
 	s.XMSSSignature = s.XMSSSignature[1:]
 	_, err = s.EncodeSSZ(nil)
 	require.Error(t, err)
+}
+
+func TestSingleAttestationPQJSON(t *testing.T) {
+	data := hexutil.MustDecode(pqAttestationSSZ)[4 : 4+AttestationDataSize]
+	enc := binary.LittleEndian.AppendUint64(nil, 5)
+	enc = binary.LittleEndian.AppendUint64(enc, 1234)
+	enc = append(append(enc, data...), pqFill(clparams.XMSSSignatureSize, 0x90)...)
+	s := &SingleAttestation{}
+	require.NoError(t, s.DecodeSSZ(enc, int(clparams.PQVersion)))
+	out, err := json.Marshal(s)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Equal(t, hexutil.Encode(s.XMSSSignature), got["signature"])
 }
 
 func TestSingleAttestationToAttestationPQ(t *testing.T) {

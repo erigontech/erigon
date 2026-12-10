@@ -518,6 +518,21 @@ func (e *ExecutionRequests) MarshalJSON() ([]byte, error) {
 			Consolidations: e.Consolidations,
 		})
 	}
+	if e.effectiveVersion() >= clparams.PQVersion {
+		return json.Marshal(struct {
+			Deposits                  *solid.ListSSZ[*solid.DepositRequest]                  `json:"deposits"`
+			Withdrawals               *solid.ListSSZ[*solid.WithdrawalRequest]               `json:"withdrawals"`
+			Consolidations            *solid.ListSSZ[*solid.ConsolidationRequest]            `json:"consolidations"`
+			BuilderDeposits           *solid.ListSSZ[*solid.BuilderDepositRequest]           `json:"builder_deposits"`
+			BuilderExits              *solid.ListSSZ[*solid.BuilderExitRequest]              `json:"builder_exits"`
+			ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations"`
+			BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations"`
+			VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits"`
+		}{
+			e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits,
+			e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits,
+		})
+	}
 	return json.Marshal(struct {
 		Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
 		Withdrawals     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`

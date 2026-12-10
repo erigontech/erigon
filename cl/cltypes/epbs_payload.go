@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/ssz"
@@ -201,6 +202,14 @@ type PayloadAttestationMessage struct {
 	Signature      common.Bytes96          `json:"signature"`
 	XMSSSignature  []byte                  `json:"-"` // replaces Signature from PQ
 	version        clparams.StateVersion
+}
+
+func (p *PayloadAttestationMessage) MarshalJSON() ([]byte, error) {
+	type plain PayloadAttestationMessage
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(p), solid.SignatureJSON(p.Signature, p.XMSSSignature)})
 }
 
 func (p *PayloadAttestationMessage) EncodingSizeSSZ() int {
@@ -514,6 +523,14 @@ type SignedExecutionPayloadBid struct {
 	pq            bool
 }
 
+func (s *SignedExecutionPayloadBid) MarshalJSON() ([]byte, error) {
+	type plain SignedExecutionPayloadBid
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
+}
+
 func (s *SignedExecutionPayloadBid) signatureField() ([]byte, error) {
 	return solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
 }
@@ -821,6 +838,14 @@ type SignedExecutionPayloadEnvelope struct {
 
 	beaconCfg *clparams.BeaconChainConfig
 	pq        bool
+}
+
+func (s *SignedExecutionPayloadEnvelope) MarshalJSON() ([]byte, error) {
+	type plain SignedExecutionPayloadEnvelope
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
 }
 
 // ValidateForConfig checks structural and protocol constraints before hashing an envelope.

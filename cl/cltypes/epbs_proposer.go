@@ -18,6 +18,7 @@ package cltypes
 
 import (
 	"bytes"
+	"encoding/json"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -25,6 +26,7 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
@@ -95,6 +97,14 @@ type SignedProposerPreferences struct {
 	Signature     common.Bytes96       `json:"signature"`
 	XMSSSignature []byte               `json:"-"` // replaces Signature from PQ
 	pq            bool
+}
+
+func (s *SignedProposerPreferences) MarshalJSON() ([]byte, error) {
+	type plain SignedProposerPreferences
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
 }
 
 func (s *SignedProposerPreferences) EncodingSizeSSZ() int {

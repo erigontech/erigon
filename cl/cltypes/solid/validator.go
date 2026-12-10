@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
@@ -348,17 +349,24 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 }
 
 func (v Validator) MarshalJSON() ([]byte, error) {
+	var vrfRoot *common.Hash
+	if vrfRootSize(len(v)) > 0 {
+		root := v.VrfRoot()
+		vrfRoot = &root
+	}
 	return json.Marshal(struct {
-		PublicKey                  common.Bytes48 `json:"pubkey"`
-		WithdrawalCredentials      common.Hash    `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64         `json:"effective_balance,string"`
-		Slashed                    bool           `json:"slashed"`
-		ActivationEligibilityEpoch uint64         `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64         `json:"activation_epoch,string"`
-		ExitEpoch                  uint64         `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64         `json:"withdrawable_epoch,string"`
+		PublicKey                  hexutil.Bytes `json:"pubkey"`
+		VrfRoot                    *common.Hash  `json:"vrf_root,omitempty"`
+		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
+		EffectiveBalance           uint64        `json:"effective_balance,string"`
+		Slashed                    bool          `json:"slashed"`
+		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
+		ActivationEpoch            uint64        `json:"activation_epoch,string"`
+		ExitEpoch                  uint64        `json:"exit_epoch,string"`
+		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
 	}{
-		PublicKey:                  v.PublicKey(),
+		PublicKey:                  hexutil.Bytes(v[:pubkeySize(len(v))]),
+		VrfRoot:                    vrfRoot,
 		WithdrawalCredentials:      v.WithdrawalCredentials(),
 		EffectiveBalance:           v.EffectiveBalance(),
 		Slashed:                    v.Slashed(),

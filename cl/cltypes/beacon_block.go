@@ -120,6 +120,14 @@ func (b *SignedBeaconBlock) SignedBeaconBlockHeaderWithBodyRoot(bodyRoot common.
 	}
 }
 
+func (b *SignedBeaconBlock) MarshalJSON() ([]byte, error) {
+	type plain SignedBeaconBlock
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(b), solid.SignatureJSON(b.Signature, b.XMSSSignature)})
+}
+
 // Version returns beacon block version.
 func (b *SignedBeaconBlock) Version() clparams.StateVersion {
 	return b.Block.Body.Version
@@ -895,6 +903,35 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 		}
 	}
 	return nil
+}
+
+func (b *BeaconBody) MarshalJSON() ([]byte, error) {
+	type plain BeaconBody
+	if b.Version < clparams.PQVersion {
+		return json.Marshal((*plain)(b))
+	}
+	if len(b.VRFProof) != clparams.VRFProofSize {
+		return nil, errVRFProofSize
+	}
+	vrfProof := make([]common.Hash, len(b.VRFProof)/length.Hash)
+	for i := range vrfProof {
+		copy(vrfProof[i][:], b.VRFProof[i*length.Hash:])
+	}
+	return json.Marshal(struct {
+		RandaoReveal              []common.Hash                      `json:"randao_reveal"`
+		Eth1Data                  *Eth1Data                          `json:"eth1_data"`
+		Graffiti                  common.Hash                        `json:"graffiti"`
+		ProposerSlashings         *solid.ListSSZ[*ProposerSlashing]  `json:"proposer_slashings"`
+		AttesterSlashings         *solid.ListSSZ[*AttesterSlashing]  `json:"attester_slashings"`
+		Attestations              *solid.ListSSZ[*solid.Attestation] `json:"attestations"`
+		Deposits                  *solid.ListSSZ[*Deposit]           `json:"deposits"`
+		SignedExecutionPayloadBid *SignedExecutionPayloadBid         `json:"signed_execution_payload_bid"`
+		ParentExecutionRequests   *ExecutionRequests                 `json:"parent_execution_requests"`
+		Proof                     *solid.ByteListSSZ                 `json:"proof"`
+	}{
+		vrfProof, b.Eth1Data, b.Graffiti, b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits,
+		b.SignedExecutionPayloadBid, b.ParentExecutionRequests, b.Proof,
+	})
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {

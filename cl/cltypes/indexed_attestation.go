@@ -111,6 +111,18 @@ func (i *IndexedAttestation) Static() bool {
 	return false
 }
 
+func (i *IndexedAttestation) MarshalJSON() ([]byte, error) {
+	type plain IndexedAttestation
+	if i.version < clparams.PQVersion {
+		return json.Marshal((*plain)(i))
+	}
+	return json.Marshal(struct {
+		AttestingIndices *solid.RawUint64List   `json:"attesting_indices"`
+		Data             *solid.AttestationData `json:"data"`
+		Proof            *solid.ByteListSSZ     `json:"proof"`
+	}{i.AttestingIndices, i.Data, i.Proof})
+}
+
 func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 	var tmp struct {
 		AttestingIndices json.RawMessage        `json:"attesting_indices"`

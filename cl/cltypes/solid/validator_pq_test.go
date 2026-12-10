@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
 // Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
@@ -101,6 +103,17 @@ func TestValidatorPQ(t *testing.T) {
 	built.SetWithdrawableEpoch(10)
 	require.Equal(t, v, built)
 	require.Len(t, v.Clone().(Validator), ValidatorSizePQ)
+}
+
+func TestValidatorPQJSON(t *testing.T) {
+	v := NewValidatorPQ()
+	require.NoError(t, v.DecodeSSZ(pqValidatorSSZ(7), 0))
+	enc, err := json.Marshal(v)
+	require.NoError(t, err)
+	pk, vrf, wc := pqBytes32(7), pqBytes32(7+0x40), pqBytes32(7+0x80)
+	require.JSONEq(t, `{"pubkey":"`+hexutil.Encode(pk[:])+`","vrf_root":"`+hexutil.Encode(vrf[:])+`","withdrawal_credentials":"`+hexutil.Encode(wc[:])+
+		`","effective_balance":"32000000007","slashed":true,"activation_eligibility_epoch":"7","activation_epoch":"8",`+
+		`"exit_epoch":"18446744073709551615","withdrawable_epoch":"10"}`, string(enc))
 }
 
 func TestValidatorSetPQ(t *testing.T) {

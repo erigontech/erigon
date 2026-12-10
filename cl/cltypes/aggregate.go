@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -51,6 +52,18 @@ func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
 	if a.Aggregate != nil {
 		a.Aggregate.SetVersion(version)
 	}
+}
+
+func (a *AggregateAndProof) MarshalJSON() ([]byte, error) {
+	type plain AggregateAndProof
+	if a.version < clparams.PQVersion {
+		return json.Marshal((*plain)(a))
+	}
+	return json.Marshal(struct {
+		AggregatorIndex uint64             `json:"aggregator_index,string"`
+		Aggregate       *solid.Attestation `json:"aggregate"`
+		Proof           *solid.ByteListSSZ `json:"proof"`
+	}{a.AggregatorIndex, a.Aggregate, a.Proof})
 }
 
 func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
@@ -133,6 +146,14 @@ func (a *SignedAggregateAndProof) SetVersion(version clparams.StateVersion) {
 	if a.Message != nil {
 		a.Message.SetVersion(version)
 	}
+}
+
+func (a *SignedAggregateAndProof) MarshalJSON() ([]byte, error) {
+	type plain SignedAggregateAndProof
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(a), solid.SignatureJSON(a.Signature, a.XMSSSignature)})
 }
 
 func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {

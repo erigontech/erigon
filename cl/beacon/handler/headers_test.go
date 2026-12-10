@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
@@ -216,6 +218,32 @@ func TestGetHeaderByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 	require.Equal(t, common.Hash(root), response.Data.Root)
 	require.True(t, response.Data.Canonical)
 	require.Equal(t, block.Block.Slot, response.Data.Header.Header.Slot)
+}
+
+func TestGetHeaderByRootKeepsXMSSSignatureOfImportedBlock(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.XMSSSignature = bytes.Repeat([]byte{0x5a}, clparams.XMSSSignatureSize)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	forkchoiceStore.Blocks[root] = block
+	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/headers/0x"+common.Bytes2Hex(root[:]), http.NoBody)
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data struct {
+			Header struct {
+				Signature hexutil.Bytes `json:"signature"`
+			} `json:"header"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, hexutil.Bytes(block.XMSSSignature), response.Data.Header.Signature)
 }
 
 func TestGetHeaderByRootKeepsLiveSideBranchNonCanonical(t *testing.T) {

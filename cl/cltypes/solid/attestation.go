@@ -28,6 +28,7 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
@@ -284,6 +285,18 @@ func (a *Attestation) Clone() clonable.Clonable {
 	return &Attestation{}
 }
 
+func (a *Attestation) MarshalJSON() ([]byte, error) {
+	type plain Attestation
+	if a.version < clparams.PQVersion {
+		return json.Marshal((*plain)(a))
+	}
+	return json.Marshal(struct {
+		AggregationBits *BitList         `json:"aggregation_bits"`
+		Data            *AttestationData `json:"data"`
+		CommitteeBits   *BitVector       `json:"committee_bits"`
+	}{a.AggregationBits, a.Data, a.CommitteeBits})
+}
+
 // Implement custom json unmarshalling for Attestation.
 func (a *Attestation) UnmarshalJSON(data []byte) error {
 	// Unmarshal as normal into a temporary struct
@@ -360,6 +373,22 @@ func DecodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xm
 	}
 	*xmss = make([]byte, clparams.XMSSSignatureSize)
 	return *xmss
+}
+
+// SignatureJSON is EncodeSignatureField for JSON: the XMSS signature if the container has one.
+func SignatureJSON(bls common.Bytes96, xmss []byte) hexutil.Bytes {
+	if xmss != nil {
+		return xmss
+	}
+	return bls[:]
+}
+
+func (s *SingleAttestation) MarshalJSON() ([]byte, error) {
+	type plain SingleAttestation
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(s), SignatureJSON(s.Signature, s.XMSSSignature)})
 }
 
 // SignatureSize returns the SSZ size of a validator signature in version.

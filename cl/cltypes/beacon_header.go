@@ -17,11 +17,14 @@
 package cltypes
 
 import (
+	"encoding/json"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 )
 
@@ -74,6 +77,14 @@ type SignedBeaconBlockHeader struct {
 
 func (b *SignedBeaconBlockHeader) Static() bool {
 	return true
+}
+
+func (b *SignedBeaconBlockHeader) MarshalJSON() ([]byte, error) {
+	type plain SignedBeaconBlockHeader
+	return json.Marshal(struct {
+		*plain
+		Signature hexutil.Bytes `json:"signature"`
+	}{(*plain)(b), solid.SignatureJSON(b.Signature, b.XMSSSignature)})
 }
 
 func (b *SignedBeaconBlockHeader) EncodeSSZ(dst []byte) ([]byte, error) {

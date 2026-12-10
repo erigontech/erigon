@@ -163,5 +163,5 @@ func (a *ApiHandler) readHeaderByRoot(ctx context.Context, tx kv.Tx, root common
 	if headerRoot != root {
 		return nil, false, nil
 	}
-	return &cltypes.SignedBeaconBlockHeader{Header: header.Copy(), Signature: blk.Signature}, true, nil
+	return blk.SignedBeaconBlockHeaderWithBodyRoot(header.BodyRoot), true, nil
 }
