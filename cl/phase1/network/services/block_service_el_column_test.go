@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -80,6 +81,33 @@ func TestColumnStartedELImportWithoutBlobsLetsTheBlockTryAgain(t *testing.T) {
 	key := blockGossipKey(block)
 	require.Eventually(t, func() bool { return !b.elImportsStarted.Contains(key) }, elImportTestTimeout, time.Millisecond)
 	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 4))
+
+	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
+	b.startELColumnsImportOnce(t.Context(), block)
+	require.Equal(t, []elImportStart{{root: root}}, *starts)
+}
+
+// A column import that got the blobs but did not store the columns lets the block try again.
+func TestColumnStartedELImportThatFailsToStoreLetsTheBlockTryAgain(t *testing.T) {
+	b, engine, peerDas, _ := setupELBlobsBlockService(t)
+	block, root, hashes := elBlobsTestBlock(t, clparams.FuluVersion, 2)
+	blobs := [][]byte{{1}, {2}}
+	proofs := [][][]byte{{{1}}, {{2}}}
+	column := elColumnOf(t, block, 3)
+	failed := make(chan struct{})
+
+	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, nil)
+	engine.EXPECT().GetBlobs(gomock.Any(), hashes, clparams.FuluVersion).Return(blobs, proofs, nil)
+	peerDas.EXPECT().ImportFuluColumnsFromBlobs(gomock.Any(), column, blobs, proofs).DoAndReturn(
+		func(context.Context, *cltypes.DataColumnSidecar, [][]byte, [][][]byte) ([]*cltypes.DataColumnSidecar, error) {
+			defer close(failed)
+			return nil, errors.New("write failed")
+		})
+
+	b.startELColumnsImportForColumn(t.Context(), column)
+	waitClosed(t, failed, "the failed column import")
+	key := blockGossipKey(block)
+	require.Eventually(t, func() bool { return !b.elImportsStarted.Contains(key) }, elImportTestTimeout, time.Millisecond)
 
 	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
 	b.startELColumnsImportOnce(t.Context(), block)

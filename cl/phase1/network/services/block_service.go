@@ -485,7 +485,7 @@ func (b *blockService) blobCountOutOfRange(slot uint64, commitments *solid.ListS
 }
 
 // startELColumnsImportForColumn starts the EL column import of a Fulu block on its first valid gossip column, which
-// usually arrives before the block. If the EL fails or lacks blobs, the block may start the import once more.
+// usually arrives before the block. If the import does not store the columns, the block may start the import once more.
 func (b *blockService) startELColumnsImportForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
 	if b.engine == nil {
 		return
@@ -499,14 +499,15 @@ func (b *blockService) startELColumnsImportForColumn(ctx context.Context, column
 		return
 	}
 	go func() {
-		if b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column) {
+		if !b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column) {
 			b.elImportsStarted.Remove(key)
 		}
 	}()
 }
 
-// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column.
-func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) (needsRetry bool) {
+// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column. It reports
+// whether it stored the columns.
+func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) (imported bool) {
 	header := column.SignedBlockHeader.Header
 	peerDas := b.forkchoiceStore.GetPeerDas()
 	if peerDas == nil || b.blobCountOutOfRange(header.Slot, column.KzgCommitments) {
@@ -518,9 +519,9 @@ func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, co
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
-	blobs, proofs, ok, needsRetry := b.blobsFromEL(ctx, peerDas, header.Slot, blockRoot, column.Version(), column.KzgCommitments)
+	blobs, proofs, ok, _ := b.blobsFromEL(ctx, peerDas, header.Slot, blockRoot, column.Version(), column.KzgCommitments)
 	if !ok {
-		return needsRetry
+		return false
 	}
 	toPublish, err := peerDas.ImportFuluColumnsFromBlobs(ctx, column, blobs, proofs)
 	if err != nil {
@@ -529,7 +530,7 @@ func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, co
 	}
 	b.dataColumns.PublishColumns(context.WithoutCancel(ctx), toPublish)
 	log.Debug("[blockService] imported columns from EL blobs on a column", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "blobs", len(blobs))
-	return false
+	return true
 }
 
 // blobsFromEL returns every blob of a block with its cell proofs from the EL's pool (engine_getBlobsV2). ok is false when
