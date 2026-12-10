@@ -383,7 +383,7 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 		}
 		builders := newBuildersList()
 		getter := state_accessors.GetValFnTxAndSnapshot(tx, view)
-		require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, 0, clparams.MainnetBeaconConfig.BuilderRegistryLimit, builders))
+		require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, 0, clparams.MainnetBeaconConfig.BuilderRegistryLimit, clparams.GloasVersion, builders))
 		encoded, err := builders.EncodeSSZ(nil)
 		require.NoError(t, err)
 		return encoded

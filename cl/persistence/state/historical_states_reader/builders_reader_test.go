@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -49,8 +50,35 @@ func TestReadBuildersSSZDumpChangesAndAppends(t *testing.T) {
 	})
 
 	got := readerBuilders()
-	require.NoError(t, ReadBuildersSSZ(getter, dumpSlot+2, 0, readerBuilderLimit, got))
+	require.NoError(t, ReadBuildersSSZ(getter, dumpSlot+2, 0, readerBuilderLimit, clparams.GloasVersion, got))
 	require.Equal(t, []uint64{11, 20, 30}, readerBuilderBalances(got))
+}
+
+func TestReadBuildersSSZPQ(t *testing.T) {
+	dumpSlot := uint64(clparams.SlotsPerDump)
+	pqBuilders := func(values ...uint64) *solid.ListSSZ[*cltypes.Builder] {
+		builders := solid.NewStaticListSSZ[*cltypes.Builder](readerBuilderLimit, cltypes.BuilderEncodingSize(clparams.PQVersion))
+		for i, value := range values {
+			builder := &cltypes.Builder{Pubkey: common.Bytes48{16: byte(i + 1)}, Balance: value}
+			builder.SetStateVersion(clparams.PQVersion)
+			builders.Append(builder)
+		}
+		return builders
+	}
+	dump := pqBuilders(10, 20)
+	post := pqBuilders(11, 20, 30)
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.BuildersDump: {string(base_encoding.Encode64ToBytes4(dumpSlot)): compressSSZ(t, dump)},
+		kv.Builders:     {string(base_encoding.Encode64ToBytes4(dumpSlot + 1)): encodeBuildersRow(t, dump, post)},
+	})
+
+	got := pqBuilders()
+	require.NoError(t, ReadBuildersSSZ(getter, dumpSlot+1, 0, readerBuilderLimit, clparams.PQVersion, got))
+	wantRoot, err := post.HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
 }
 
 func TestReadBuildersSSZDistinguishesHolesFromMissedSlots(t *testing.T) {
@@ -97,7 +125,7 @@ func TestReadBuildersSSZDistinguishesHolesFromMissedSlots(t *testing.T) {
 				data[kv.SlotData][string(base_encoding.Encode64ToBytes4(slot))] = []byte{1}
 			}
 			got := readerBuilders()
-			err := ReadBuildersSSZ(mockGetValFn(data), test.target, test.forkSlot, readerBuilderLimit, got)
+			err := ReadBuildersSSZ(mockGetValFn(data), test.target, test.forkSlot, readerBuilderLimit, clparams.GloasVersion, got)
 			if test.hole != 0 {
 				require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 				require.ErrorContains(t, err, kv.Builders)
@@ -141,7 +169,7 @@ func TestReadBuildersSSZChecksTheRowAtTheDumpSlot(t *testing.T) {
 				kv.SlotData:     slotData,
 			})
 			got := readerBuilders()
-			err := ReadBuildersSSZ(getter, dumpSlot, test.forkSlot, readerBuilderLimit, got)
+			err := ReadBuildersSSZ(getter, dumpSlot, test.forkSlot, readerBuilderLimit, clparams.GloasVersion, got)
 			if test.rebuild {
 				require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 				require.ErrorContains(t, err, fmt.Sprintf("slot %d", dumpSlot))
@@ -162,7 +190,7 @@ func TestReadBuildersSSZRejectsLegacyRowWithContext(t *testing.T) {
 		kv.Builders: {string(base_encoding.Encode64ToBytes4(slot)): legacy.Bytes()},
 	})
 
-	err := ReadBuildersSSZ(getter, slot, slot, readerBuilderLimit, readerBuilders())
+	err := ReadBuildersSSZ(getter, slot, slot, readerBuilderLimit, clparams.GloasVersion, readerBuilders())
 	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 	require.ErrorContains(t, err, kv.Builders)
 	require.ErrorContains(t, err, fmt.Sprint(slot))

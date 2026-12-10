@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
@@ -30,8 +31,6 @@ import (
 const (
 	buildersDiffPreambleSize = 14
 	buildersDiffHeaderSize   = buildersDiffPreambleSize + 8 + 4
-	builderSSZSize           = 93
-	buildersDiffEntrySize    = 8 + builderSSZSize
 	buildersDiffVersion      = byte(1)
 	buildersDiffKind         = byte(1)
 )
@@ -79,7 +78,7 @@ func (w *BuildersDiffWriter) WriteDiff(dst io.Writer, post *solid.ListSSZ[*cltyp
 	return err
 }
 
-func CheckBuildersDiffRow(row []byte) error {
+func CheckBuildersDiffRow(row []byte, version clparams.StateVersion) error {
 	if len(row) < buildersDiffPreambleSize {
 		return rebuildRequired("row shorter than preamble")
 	}
@@ -100,15 +99,15 @@ func CheckBuildersDiffRow(row []byte) error {
 	}
 
 	count := binary.LittleEndian.Uint32(row[buildersDiffPreambleSize+8:])
-	expectedLength := uint64(buildersDiffHeaderSize) + uint64(count)*uint64(buildersDiffEntrySize)
+	expectedLength := uint64(buildersDiffHeaderSize) + uint64(count)*uint64(buildersDiffEntrySize(version))
 	if uint64(len(row)) != expectedLength {
 		return rebuildRequired("builders diff length is %d, want %d", len(row), expectedLength)
 	}
 	return nil
 }
 
-func ApplyBuildersDiff(row []byte, builders *solid.ListSSZ[*cltypes.Builder], registryLimit uint64) error {
-	if err := CheckBuildersDiffRow(row); err != nil {
+func ApplyBuildersDiff(row []byte, builders *solid.ListSSZ[*cltypes.Builder], registryLimit uint64, version clparams.StateVersion) error {
+	if err := CheckBuildersDiffRow(row, version); err != nil {
 		return err
 	}
 	newLength := binary.LittleEndian.Uint64(row[buildersDiffPreambleSize:])
@@ -125,11 +124,12 @@ func ApplyBuildersDiff(row []byte, builders *solid.ListSSZ[*cltypes.Builder], re
 		index   uint64
 		builder *cltypes.Builder
 	}
+	entrySize := buildersDiffEntrySize(version)
 	updates := make([]update, 0, count)
 	appendIndex := currentLength
 	var previous uint64
 	for i := range count {
-		offset := buildersDiffHeaderSize + int(i)*buildersDiffEntrySize
+		offset := buildersDiffHeaderSize + int(i)*entrySize
 		index := binary.LittleEndian.Uint64(row[offset:])
 		if i > 0 && index <= previous {
 			return rebuildRequired("builder indices are not strictly increasing")
@@ -144,7 +144,7 @@ func ApplyBuildersDiff(row []byte, builders *solid.ListSSZ[*cltypes.Builder], re
 			appendIndex++
 		}
 		builder := &cltypes.Builder{}
-		if err := builder.DecodeSSZ(row[offset+8:offset+buildersDiffEntrySize], 0); err != nil {
+		if err := builder.DecodeSSZ(row[offset+8:offset+entrySize], int(version)); err != nil {
 			return rebuildRequired("decode builder at index %d: %v", index, err)
 		}
 		updates = append(updates, update{index: index, builder: builder})
@@ -162,6 +162,10 @@ func ApplyBuildersDiff(row []byte, builders *solid.ListSSZ[*cltypes.Builder], re
 		}
 	}
 	return nil
+}
+
+func buildersDiffEntrySize(version clparams.StateVersion) int {
+	return 8 + cltypes.BuilderEncodingSize(version)
 }
 
 func rebuildRequired(reason string, args ...any) error {

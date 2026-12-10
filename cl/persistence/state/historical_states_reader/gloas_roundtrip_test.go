@@ -199,7 +199,7 @@ func TestReadRequiredQueueSSZ_MissingDump(t *testing.T) {
 	getter := mockGetValFn(map[string]map[string][]byte{})
 
 	builders := solid.NewStaticListSSZ[*cltypes.Builder](1024, new(cltypes.Builder).EncodingSizeSSZ())
-	err := ReadBuildersSSZ(getter, slot, forkSlot, 1024, builders)
+	err := ReadBuildersSSZ(getter, slot, forkSlot, 1024, clparams.GloasVersion, builders)
 	require.ErrorIs(t, err, ErrMissingGloasData)
 	require.ErrorContains(t, err, kv.BuildersDump)
 
@@ -218,7 +218,7 @@ func TestReadRequiredQueueSSZ_MissingDump(t *testing.T) {
 	dumpSlot := uint64(clparams.SlotsPerDump)
 	forkJustBeforeDump := dumpSlot - 32
 	afterForkBuilders := solid.NewStaticListSSZ[*cltypes.Builder](1024, new(cltypes.Builder).EncodingSizeSSZ())
-	err = ReadBuildersSSZ(getter, dumpSlot, forkJustBeforeDump, 1024, afterForkBuilders)
+	err = ReadBuildersSSZ(getter, dumpSlot, forkJustBeforeDump, 1024, clparams.GloasVersion, afterForkBuilders)
 	require.ErrorIs(t, err, ErrMissingGloasData)
 	require.ErrorContains(t, err, kv.BuildersDump)
 }
@@ -241,7 +241,7 @@ func TestReadBuildersSSZ_MissedForkSlotBlock(t *testing.T) {
 	})
 
 	got := solid.NewStaticListSSZ[*cltypes.Builder](1024, new(cltypes.Builder).EncodingSizeSSZ())
-	require.NoError(t, ReadBuildersSSZ(getter, slot, forkSlot, 1024, got))
+	require.NoError(t, ReadBuildersSSZ(getter, slot, forkSlot, 1024, clparams.GloasVersion, got))
 	require.Equal(t, 2, got.Len())
 	require.Equal(t, common.Bytes48{0x01}, got.Get(0).Pubkey)
 	require.Equal(t, common.Bytes48{0x02}, got.Get(1).Pubkey)
@@ -274,7 +274,7 @@ func TestReadBuildersSSZ_MissingDumpAtForkSlotWithBlock(t *testing.T) {
 	})
 
 	got := newList()
-	require.NoError(t, ReadBuildersSSZ(getter, slot, forkSlot, 1024, got))
+	require.NoError(t, ReadBuildersSSZ(getter, slot, forkSlot, 1024, clparams.GloasVersion, got))
 	require.Equal(t, 2, got.Len())
 	require.Equal(t, common.Bytes48{0x01}, got.Get(0).Pubkey)
 	require.Equal(t, common.Bytes48{0x02}, got.Get(1).Pubkey)
@@ -300,7 +300,7 @@ func TestReadBuildersSSZ_WithData(t *testing.T) {
 	})
 
 	got := solid.NewStaticListSSZ[*cltypes.Builder](1024, new(cltypes.Builder).EncodingSizeSSZ())
-	require.NoError(t, ReadBuildersSSZ(getter, slot, slot, 1024, got))
+	require.NoError(t, ReadBuildersSSZ(getter, slot, slot, 1024, clparams.GloasVersion, got))
 	require.Equal(t, 1, got.Len())
 	require.Equal(t, common.Bytes48{0x01}, got.Get(0).Pubkey)
 }
@@ -390,7 +390,7 @@ func TestReadBuildersSSZ_Dump(t *testing.T) {
 	})
 
 	got := solid.NewStaticListSSZ[*cltypes.Builder](1024, new(cltypes.Builder).EncodingSizeSSZ())
-	require.NoError(t, ReadBuildersSSZ(getter, slot, 0, 1024, got))
+	require.NoError(t, ReadBuildersSSZ(getter, slot, 0, 1024, clparams.GloasVersion, got))
 
 	require.Equal(t, 2, got.Len())
 

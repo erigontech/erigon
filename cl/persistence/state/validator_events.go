@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 )
 
 // THIS IS EXPERMIENTAL, IT MAY CHANGE
@@ -40,6 +41,7 @@ const (
 	changeActivationEpoch
 	changeActivationEligibilityEpoch
 	changeSlashed
+	addValidatorPQ
 )
 
 type StateEvents struct {
@@ -58,7 +60,11 @@ func NewStateEventsFromBytes(buf []byte) *StateEvents {
 func (se *StateEvents) AddValidator(validatorIndex uint64, validator solid.ValidatorView) {
 	se.mu.Lock()
 	defer se.mu.Unlock()
-	se.buf = append(se.buf, byte(addValidator))
+	event := addValidator
+	if len(validator.PublicKeyBytes()) == length.Hash {
+		event = addValidatorPQ
+	}
+	se.buf = append(se.buf, byte(event))
 	se.buf = binary.BigEndian.AppendUint64(se.buf, validatorIndex)
 	se.buf, _ = validator.EncodeSSZ(se.buf)
 }
@@ -143,11 +149,15 @@ func ReplayEvents(onAddValidator func(validatorIndex uint64, validator solid.Val
 		event := stateEvent(buf[0])
 		buf = buf[1:]
 		switch event {
-		case addValidator:
+		case addValidator, addValidatorPQ:
+			size := solid.ValidatorSize
+			if event == addValidatorPQ {
+				size = solid.ValidatorSizePQ
+			}
 			validatorIndex := binary.BigEndian.Uint64(buf)
 			buf = buf[8:]
-			validator := solid.Validator(buf[:solid.ValidatorSize]).View()
-			buf = buf[solid.ValidatorSize:]
+			validator := solid.Validator(buf[:size]).View()
+			buf = buf[size:]
 			if err := onAddValidator(validatorIndex, validator); err != nil {
 				return err
 			}

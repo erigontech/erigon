@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/common"
 )
 
 const testBuilderRegistryLimit = 1024
@@ -71,13 +72,40 @@ func TestBuildersDiffRoundTrip(t *testing.T) {
 			require.Len(t, row.Bytes(), 26+101*test.expectedCount)
 
 			got := buildersList(test.pre...)
-			require.NoError(t, ApplyBuildersDiff(row.Bytes(), got, testBuilderRegistryLimit))
+			require.NoError(t, ApplyBuildersDiff(row.Bytes(), got, testBuilderRegistryLimit, clparams.GloasVersion))
 			require.Equal(t, post.Len(), got.Len())
 			for i := 0; i < post.Len(); i++ {
 				require.Equal(t, *post.Get(i), *got.Get(i))
 			}
 		})
 	}
+}
+
+func pqBuildersList(values ...uint64) *solid.ListSSZ[*cltypes.Builder] {
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](testBuilderRegistryLimit, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	for i, value := range values {
+		builder := &cltypes.Builder{Pubkey: common.Bytes48{16: byte(i + 1), 47: 0xee}, Balance: value, DepositEpoch: uint64(i + 10)}
+		builder.SetStateVersion(clparams.PQVersion)
+		builders.Append(builder)
+	}
+	return builders
+}
+
+func TestBuildersDiffRoundTripPQ(t *testing.T) {
+	pre := pqBuildersList(1, 2)
+	post := pqBuildersList(10, 2, 3)
+	writer := new(BuildersDiffWriter)
+	writer.Initialize(pre)
+	var row bytes.Buffer
+	require.NoError(t, writer.WriteDiff(&row, post))
+	require.Len(t, row.Bytes(), 26+(8+77)*2)
+
+	require.NoError(t, ApplyBuildersDiff(row.Bytes(), pre, testBuilderRegistryLimit, clparams.PQVersion))
+	require.Equal(t, post.Len(), pre.Len())
+	for i := range post.Len() {
+		require.Equal(t, *post.Get(i), *pre.Get(i))
+	}
+	require.ErrorIs(t, CheckBuildersDiffRow(row.Bytes(), clparams.GloasVersion), ErrHistoryRebuildRequired)
 }
 
 func TestBuildersDiffKeepsSingleFieldChanges(t *testing.T) {
@@ -102,7 +130,7 @@ func TestBuildersDiffKeepsSingleFieldChanges(t *testing.T) {
 			require.NoError(t, writer.WriteDiff(&row, post))
 			require.Len(t, row.Bytes(), 26+101)
 
-			require.NoError(t, ApplyBuildersDiff(row.Bytes(), pre, testBuilderRegistryLimit))
+			require.NoError(t, ApplyBuildersDiff(row.Bytes(), pre, testBuilderRegistryLimit, clparams.GloasVersion))
 			require.Equal(t, changed, *pre.Get(1))
 		})
 	}
@@ -145,7 +173,7 @@ func TestBuildersDiffWriterCopiesBaselineValues(t *testing.T) {
 	require.Len(t, row.Bytes(), 26+101)
 
 	got := buildersList(1)
-	require.NoError(t, ApplyBuildersDiff(row.Bytes(), got, testBuilderRegistryLimit))
+	require.NoError(t, ApplyBuildersDiff(row.Bytes(), got, testBuilderRegistryLimit, clparams.GloasVersion))
 	require.Equal(t, []uint64{2}, builderBalances(got))
 }
 
@@ -227,7 +255,7 @@ func TestApplyBuildersDiffRejectsInvalidRowsWithoutMutation(t *testing.T) {
 			require.NoError(t, err)
 			beforePointers := []*cltypes.Builder{got.Get(0), got.Get(1)}
 
-			err = ApplyBuildersDiff(test.row(), got, testBuilderRegistryLimit)
+			err = ApplyBuildersDiff(test.row(), got, testBuilderRegistryLimit, clparams.GloasVersion)
 			require.ErrorIs(t, err, ErrHistoryRebuildRequired)
 			afterSSZ, encodeErr := got.EncodeSSZ(nil)
 			require.NoError(t, encodeErr)

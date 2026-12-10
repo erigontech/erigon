@@ -355,8 +355,8 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetLatestExecutionPayloadBid(latestBid)
 
 	gloasForkSlot := r.cfg.GloasForkEpoch * r.cfg.SlotsPerEpoch
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](int(r.cfg.BuilderRegistryLimit), new(cltypes.Builder).EncodingSizeSSZ())
-	if err := ReadBuildersSSZ(kvGetter, slot, gloasForkSlot, r.cfg.BuilderRegistryLimit, builders); err != nil {
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](int(r.cfg.BuilderRegistryLimit), cltypes.BuilderEncodingSize(ret.Version()))
+	if err := ReadBuildersSSZ(kvGetter, slot, gloasForkSlot, r.cfg.BuilderRegistryLimit, ret.Version(), builders); err != nil {
 		return nil, fmt.Errorf("failed to read builders: %w", err)
 	}
 	ret.SetBuilders(builders)
@@ -1089,7 +1089,7 @@ func ReadQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValF
 // forkSlot is read as an empty list, because the first Gloas diff holds the full
 // list. The replay then starts at the dump slot, so a diff stored there is not skipped.
 func ReadRequiredQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot, forkSlot uint64, dumpTable, diffsTable string, out *solid.ListSSZ[T]) error {
-	firstDiffSlot, err := readRequiredDump(kvGetter, slot, forkSlot, dumpTable, out)
+	firstDiffSlot, err := readRequiredDump(kvGetter, slot, forkSlot, dumpTable, 0, out)
 	if err != nil {
 		return err
 	}
@@ -1110,7 +1110,7 @@ func ReadRequiredQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors
 	return nil
 }
 
-func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot, forkSlot uint64, dumpTable string, out *solid.ListSSZ[T]) (uint64, error) {
+func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot, forkSlot uint64, dumpTable string, version clparams.StateVersion, out *solid.ListSSZ[T]) (uint64, error) {
 	freshDumpSlot := slot - slot%clparams.SlotsPerDump
 	compressed, err := kvGetter(dumpTable, base_encoding.Encode64ToBytes4(freshDumpSlot))
 	if err != nil {
@@ -1133,15 +1133,15 @@ func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.Get
 		if err != nil {
 			return 0, err
 		}
-		if err := out.DecodeSSZ(sszEnc, 0); err != nil {
+		if err := out.DecodeSSZ(sszEnc, int(version)); err != nil {
 			return 0, err
 		}
 	}
 	return firstDiffSlot, nil
 }
 
-func ReadBuildersSSZ(kvGetter state_accessors.GetValFn, slot, forkSlot, registryLimit uint64, out *solid.ListSSZ[*cltypes.Builder]) error {
-	firstDiffSlot, err := readRequiredDump(kvGetter, slot, forkSlot, kv.BuildersDump, out)
+func ReadBuildersSSZ(kvGetter state_accessors.GetValFn, slot, forkSlot, registryLimit uint64, version clparams.StateVersion, out *solid.ListSSZ[*cltypes.Builder]) error {
+	firstDiffSlot, err := readRequiredDump(kvGetter, slot, forkSlot, kv.BuildersDump, version, out)
 	if err != nil {
 		return err
 	}
@@ -1155,9 +1155,9 @@ func ReadBuildersSSZ(kvGetter state_accessors.GetValFn, slot, forkSlot, registry
 		if len(row) != 0 {
 			// A loaded dump already includes its own slot's row; checking that row still detects legacy history at dump slots.
 			if currSlot < firstDiffSlot {
-				err = state_accessors.CheckBuildersDiffRow(row)
+				err = state_accessors.CheckBuildersDiffRow(row, version)
 			} else {
-				err = state_accessors.ApplyBuildersDiff(row, out, registryLimit)
+				err = state_accessors.ApplyBuildersDiff(row, out, registryLimit, version)
 			}
 			if err != nil {
 				return fmt.Errorf("read builders diff from table %s at slot %d: %w", kv.Builders, currSlot, err)

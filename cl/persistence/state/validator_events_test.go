@@ -24,6 +24,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStateEventsPQValidator(t *testing.T) {
+	validator := solid.NewValidatorPQ()
+	validator.SetPublicKey([48]byte{16: 1, 47: 2})
+	validator.SetVrfRoot(common.Hash{3})
+	validator.SetExitEpoch(7)
+	events := NewStateEvents()
+	events.AddValidator(4, validator.View())
+	events.ChangeExitEpoch(4, 9)
+
+	var added []solid.Validator
+	var exitEpochs []uint64
+	require.NoError(t, ReplayEvents(func(_ uint64, v solid.ValidatorView) error {
+		added = append(added, v.Clone())
+		return nil
+	}, func(_, exitEpoch uint64) error {
+		exitEpochs = append(exitEpochs, exitEpoch)
+		return nil
+	}, nil, nil, nil, nil, nil, events))
+	require.Equal(t, []solid.Validator{validator}, added)
+	require.Equal(t, []uint64{9}, exitEpochs)
+}
+
 func TestStateEvents(t *testing.T) {
 	events := NewStateEvents()
 	events.AddValidator(0, solid.NewValidator().View())

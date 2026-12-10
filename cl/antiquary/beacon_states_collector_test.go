@@ -109,7 +109,7 @@ func TestBeaconStatesCollectorBuildersRoundTrip(t *testing.T) {
 	defer roTx.Rollback()
 	got := newBuildersList()
 	getter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
-	require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, dumpSlot+2, 0, clparams.MainnetBeaconConfig.BuilderRegistryLimit, got))
+	require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, dumpSlot+2, 0, clparams.MainnetBeaconConfig.BuilderRegistryLimit, clparams.GloasVersion, got))
 	require.Equal(t, appended.Len(), got.Len())
 	for i := 0; i < appended.Len(); i++ {
 		require.Equal(t, *appended.Get(i), *got.Get(i))
@@ -160,7 +160,7 @@ func TestBeaconStatesCollectorBuildersAcrossGloasFork(t *testing.T) {
 	getter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
 	for slot, want := range map[uint64][]uint64{forkSlot: afterFork, forkSlot + 1: afterChange} {
 		got := newBuildersList()
-		require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, forkSlot, cfg.BuilderRegistryLimit, got))
+		require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, forkSlot, cfg.BuilderRegistryLimit, clparams.GloasVersion, got))
 		balances := make([]uint64, got.Len())
 		for i := range balances {
 			balances[i] = got.Get(i).Balance
@@ -200,7 +200,7 @@ func TestBeaconStatesCollectorGloasGenesisBuilders(t *testing.T) {
 			getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
 			for slot, want := range map[uint64][]uint64{genesisSlot: {100, 200}, genesisSlot + 1: {100, 250}} {
 				got := newBuildersList()
-				require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, 0, cfg.BuilderRegistryLimit, got))
+				require.NoError(t, historical_states_reader.ReadBuildersSSZ(getter, slot, 0, cfg.BuilderRegistryLimit, clparams.GloasVersion, got))
 				balances := make([]uint64, got.Len())
 				for i := range balances {
 					balances[i] = got.Get(i).Balance
