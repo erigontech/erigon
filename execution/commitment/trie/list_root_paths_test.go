@@ -22,13 +22,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/rlp"
 )
 
-// The batched path must match the serial one across chunk edges (leaf count and byte bound),
+// DeriveListRoot must match the generic trie across chunk edges (leaf count and byte bound),
 // with inline (<32 bytes) and hashed leaves mixed in one chunk.
-func TestDeriveListRootBatchedMatchesSerial(t *testing.T) {
+func TestDeriveListRootMatchesTrie(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
-	lengths := []int{1, 2, 20, 31, 32, 55, 56, 300, 70_000, listChunkBytes}
+	lengths := []int{1, 2, 20, 31, 32, 55, 56, 300, 70_000, 800_000} // the trie hasher buffer holds 1 MB
 	for _, size := range []int{1, 2, 63, 64, 65, 127, 128, 129, 130, 191, 192, 193, 255, 256, 257, 1000, 4097} {
 		values := make([][]byte, size)
 		for i := range values {
@@ -41,7 +44,12 @@ func TestDeriveListRootBatchedMatchesSerial(t *testing.T) {
 				values[i][j] = byte(rng.Uint32())
 			}
 		}
+		tr := NewTestRLPTrie(common.Hash{})
+		var key [maxListIndexBytes]byte
+		for i, v := range values {
+			tr.Update(key[:rlp.EncodeU64ToBuf(uint64(i), key[:])], v)
+		}
 		encode := func(i int, w *bytes.Buffer) { w.Write(values[i]) }
-		require.Equal(t, deriveListRootSerial(size, encode), deriveListRootBatched(size, encode), "size %d", size)
+		require.Equal(t, tr.Hash(), DeriveListRoot(size, encode), "size %d", size)
 	}
 }

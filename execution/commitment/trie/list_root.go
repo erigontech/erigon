@@ -34,9 +34,6 @@ import (
 
 const maxListIndexBytes = 9
 
-// leafHeaderMax bounds a leaf node's header: list prefix, compact key and the value's string prefix.
-const leafHeaderMax = 32
-
 // A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
 // kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes,
 // so the buffer holds at most listChunkBytes plus one leaf; the byte bound leaves room for
@@ -87,41 +84,6 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	if size <= 0 {
 		return empty.RootHash
 	}
-	if keccak.SumManyLanes() == 1 {
-		return deriveListRootSerial(size, encodeIndex)
-	}
-	return deriveListRootBatched(size, encodeIndex)
-}
-
-// deriveListRootSerial hashes each leaf as soon as the next key is known.
-func deriveListRootSerial(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
-	var keys [2]listKey
-	var pending *listKey
-	var pendingValue bytes.Buffer
-	var h listHasher
-	// A missing neighbor has depth -1. Keys with no shared prefix branch at depth 0.
-	prevDepth := -1
-	for pos := range size {
-		next := &keys[pos%2]
-		next.set(listIndex(pos, size))
-		if pending != nil {
-			// The pending leaf's parent branch is at the longest prefix its key
-			// shares with either neighbor, so hashing waits until the next key is known.
-			nextDepth := nibbles.CommonPrefixLen(pending.bytes(), next.bytes())
-			hashLeaf(&h.hashBuilder, pending.hex[max(prevDepth, nextDepth)+1:pending.n], rlp.RlpEncodedBytes(pendingValue.Bytes()))
-			h.closeBranches(pending.bytes(), prevDepth, nextDepth)
-			prevDepth = nextDepth
-		}
-		pending = next
-		pendingValue.Reset()
-		encodeIndex(listIndex(pos, size), &pendingValue)
-	}
-	hashLeaf(&h.hashBuilder, pending.hex[prevDepth+1:pending.n], rlp.RlpEncodedBytes(pendingValue.Bytes()))
-	h.closeBranches(pending.bytes(), prevDepth, -1)
-	return h.stack[0].hash()
-}
-
-func deriveListRootBatched(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
 	// keys[i] and depths[i] belong to leaf first+i. depths[i] is where leaves i-1 and i
 	// branch; a missing neighbor has depth -1, keys with no shared prefix branch at depth 0.
 	var keys [listChunk + 1]listKey
@@ -129,16 +91,12 @@ func deriveListRootBatched(size int, encodeIndex func(int, *bytes.Buffer)) commo
 	var spans [listChunk][2]int
 	var msgs [listChunk][]byte
 	var hashes [listChunk][32]byte
-	var gap [leafHeaderMax]byte
 	var compactBuf [maxListIndexBytes + 2]byte
+	var prefix [9]byte
 	var h listHasher
-	buf := listBufPool.Get().(*bytes.Buffer)
-	defer func() {
-		if buf.Cap() <= maxPooledListBuf {
-			buf.Reset()
-			listBufPool.Put(buf)
-		}
-	}()
+	buf, value := listBufPool.Get().(*bytes.Buffer), listBufPool.Get().(*bytes.Buffer)
+	defer putListBuf(buf)
+	defer putListBuf(value)
 	keys[0].set(listIndex(0, size))
 	depths[0] = -1
 	for first := 0; first < size; {
@@ -151,25 +109,16 @@ func deriveListRootBatched(size int, encodeIndex func(int, *bytes.Buffer)) commo
 			}
 		}
 
-		// Each value is encoded behind a gap that its node header is then written into, so the
-		// node is contiguous without copying the value.
 		buf.Reset()
 		n := 0
 		for n < maxN && buf.Len() < listChunkBytes {
-			buf.Write(gap[:])
-			valueStart := buf.Len()
-			encodeIndex(listIndex(first+n, size), buf)
-			value := buf.Bytes()[valueStart:]
+			value.Reset()
+			encodeIndex(listIndex(first+n, size), value)
 			compact := nibbles.HexToCompactInto(compactBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
-			valueLen := rlp.StringLen(value)
-			payloadLen := rlp.StringLen(compact) + valueLen
-			start := valueStart - rlp.ListPrefixLen(payloadLen) - rlp.StringLen(compact) - (valueLen - len(value))
-			header := buf.Bytes()[start:valueStart]
-			k := rlp.EncodeListPrefixToBuf(payloadLen, header)
-			k += rlp.EncodeStringToBuf(compact, header[k:])
-			if valueLen > len(value) { // a single byte below 0x80 is its own encoding
-				rlp.EncodeStringPrefixToBuf(len(value), header[k:])
-			}
+			start := buf.Len()
+			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+rlp.StringLen(value.Bytes()), buf, prefix[:])
+			_ = rlp.EncodeString(compact, buf, prefix[:])
+			_ = rlp.EncodeString(value.Bytes(), buf, prefix[:])
 			spans[n] = [2]int{start, buf.Len()}
 			n++
 		}
@@ -202,6 +151,13 @@ func deriveListRootBatched(size int, encodeIndex func(int, *bytes.Buffer)) commo
 		first += n
 	}
 	return h.stack[0].hash()
+}
+
+func putListBuf(b *bytes.Buffer) {
+	if b.Cap() <= maxPooledListBuf {
+		b.Reset()
+		listBufPool.Put(b)
+	}
 }
 
 type listHasher struct {
