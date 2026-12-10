@@ -43,7 +43,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		RPCGasCap                       uint64  `toml:",omitempty"`
 		RPCTxFeeCap                     float64 `toml:",omitempty"`
 		StateStream                     bool
-		ExperimentalBAL                 bool
 		Ethstats                        string
 		InternalCL                      bool
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
@@ -79,7 +78,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.RPCGasCap = c.RPCGasCap
 	enc.RPCTxFeeCap = c.RPCTxFeeCap
 	enc.StateStream = c.StateStream
-	enc.ExperimentalBAL = c.ExperimentalBAL
 	enc.Ethstats = c.Ethstats
 	enc.InternalCL = c.InternalCL
 	enc.OverrideOsakaTime = c.OverrideOsakaTime
@@ -119,7 +117,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		RPCGasCap                       *uint64  `toml:",omitempty"`
 		RPCTxFeeCap                     *float64 `toml:",omitempty"`
 		StateStream                     *bool
-		ExperimentalBAL                 *bool
 		Ethstats                        *string
 		InternalCL                      *bool
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
@@ -199,9 +196,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.StateStream != nil {
 		c.StateStream = *dec.StateStream
-	}
-	if dec.ExperimentalBAL != nil {
-		c.ExperimentalBAL = *dec.ExperimentalBAL
 	}
 	if dec.Ethstats != nil {
 		c.Ethstats = *dec.Ethstats
