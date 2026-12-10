@@ -70,11 +70,10 @@ func OpenHPH(ctx context.Context, spec RunSpec) (commitment.Trie, error) {
 	return v2.NewHexPatriciaHashed(20, reader, commitment.DefaultTrieConfig()), nil
 }
 
-func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) observation {
+func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc, dir string) observation {
 	tb.Helper()
 	got := observation{Name: spec.Name, Rounds: make([]roundResult, 0, len(c.Rounds))}
 	state := make(commitmenttest.State)
-	dir := tb.TempDir()
 	var engine commitment.Trie
 	defer func() {
 		if engine != nil {
@@ -122,7 +121,7 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 			require.Equal(tb, spec.expected[i].Root, round.Root, "%s: rebuilt HPH disagrees", label)
 		}
 		if round.Err == nil && spec.Reload {
-			engine = reload(tb, engine, spec, open, &round, uint64(i+1))
+			engine = reload(engine, spec, open, &round, uint64(i+1), dir)
 		}
 		round.Counts, round.Records = spec.Memory.Counts(), spec.Memory.Records()
 		got.Rounds = append(got.Rounds, round)
@@ -134,8 +133,7 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 	return got
 }
 
-func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64) commitment.Trie {
-	tb.Helper()
+func reload(engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64, dir string) commitment.Trie {
 	codec, ok := engine.(commitment.TrieStateCodec)
 	if !ok {
 		round.Err = fmt.Errorf("engine %s has no state codec", spec.Name)
@@ -157,7 +155,7 @@ func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, 
 		round.Err = err
 		return engine
 	}
-	root, err := process(engine, spec.Mode, tb.TempDir(), nil)
+	root, err := process(engine, spec.Mode, dir, nil)
 	round.Err = err
 	if err == nil && (!bytes.Equal(root, round.Root) || blockNum != number || txNum != number) {
 		round.Err = fmt.Errorf("restored root or metadata differs")
@@ -184,11 +182,12 @@ func Compare(tb testing.TB, c commitmenttest.Case, runs []RunSpec, open openFunc
 	tb.Helper()
 	observations := make([]observation, 0, len(runs))
 	verifiedFresh := false
+	dir := tb.TempDir()
 	for i, spec := range runs {
 		if verifiedFresh && spec.Mode == commitment.ModeUpdate && !spec.Fresh {
 			spec.expected = observations[0].Rounds
 		}
-		got := execute(tb, c, spec, open)
+		got := execute(tb, c, spec, open, dir)
 		check(tb, c, got)
 		if i != 0 {
 			for round := range c.Rounds {

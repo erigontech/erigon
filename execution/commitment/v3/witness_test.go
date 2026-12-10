@@ -181,14 +181,24 @@ func randomWitnessAccount(rng *rand.Rand) *commitmenttest.AccountValue {
 	return &value
 }
 
-func craftKey(rng *rand.Rand, size int, prefix []byte, hashed func([]byte) []byte) []byte {
+// craftKey draws random keys until keccak(key) starts with the nibble prefix: an account path, or the storage half of a slot path.
+func craftKey(rng *rand.Rand, size int, prefix []byte) []byte {
+	key := make([]byte, size)
 	for {
-		key := make([]byte, size)
 		_, _ = rng.Read(key)
-		if bytes.HasPrefix(hashed(key), prefix) {
+		if hashHasNibblePrefix(crypto.Keccak256Hash(key), prefix) {
 			return key
 		}
 	}
+}
+
+func hashHasNibblePrefix(h [32]byte, prefix []byte) bool {
+	for i, nibble := range prefix {
+		if h[i/2]>>(4*(1-i%2))&0xf != nibble {
+			return false
+		}
+	}
+	return true
 }
 
 func accountNibbles(addr []byte) []byte { return commitment.KeyToHexNibbleHash(addr) }
@@ -216,7 +226,7 @@ func witnessState(rng *rand.Rand, shape witnessShape) []commitmenttest.Op {
 		if len(shape.accountPrefixes) != 0 {
 			prefix = shape.accountPrefixes[i%len(shape.accountPrefixes)]
 		}
-		addr := craftKey(rng, length.Addr, prefix, accountNibbles)
+		addr := craftKey(rng, length.Addr, prefix)
 		addrs = append(addrs, addr)
 		ops = append(ops, commitmenttest.Op{Key: addr, Account: randomWitnessAccount(rng)})
 	}
@@ -235,7 +245,7 @@ func witnessState(rng *rand.Rand, shape witnessShape) []commitmenttest.Op {
 				ops = append(ops, commitmenttest.Op{Key: append(bytes.Clone(addr), shared[j]...), Storage: commitmenttest.RandomStorage(rng)})
 				continue
 			}
-			slot := craftKey(rng, length.Hash, prefix, slotNibbles(addr))
+			slot := craftKey(rng, length.Hash, prefix)
 			shared = append(shared, slot)
 			ops = append(ops, commitmenttest.Op{Key: append(bytes.Clone(addr), slot...), Storage: commitmenttest.RandomStorage(rng)})
 		}
@@ -256,14 +266,14 @@ func witnessKeySet(rng *rand.Rand, b *witnessBed) witnessKeys {
 		}
 	}
 	for range 1 + rng.Intn(3) {
-		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil, accountNibbles))
+		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil))
 	}
 	for range rng.Intn(4) {
 		if len(b.accounts) == 0 {
 			break
 		}
 		near := accountNibbles(b.accounts[rng.Intn(len(b.accounts))])
-		keys.plain = append(keys.plain, craftKey(rng, length.Addr, near[:1+rng.Intn(3)], accountNibbles))
+		keys.plain = append(keys.plain, craftKey(rng, length.Addr, near[:1+rng.Intn(3)]))
 	}
 	for range rng.Intn(4) {
 		if len(b.slots) == 0 {
@@ -272,7 +282,7 @@ func witnessKeySet(rng *rand.Rand, b *witnessBed) witnessKeys {
 		slot := b.slots[rng.Intn(len(b.slots))]
 		addr := slot[:length.Addr]
 		near := slotNibbles(addr)(slot[length.Addr:])
-		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, near[:rng.Intn(3)], slotNibbles(addr))...))
+		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, near[:rng.Intn(3)])...))
 	}
 	edges := witnessEdgeKeys(rng, b)
 	keys.plain = append(keys.plain, edges.plain...)
@@ -301,7 +311,7 @@ func witnessEdgeKeys(rng *rand.Rand, b *witnessBed) witnessKeys {
 		}
 		near := accountNibbles(b.accounts[rng.Intn(len(b.accounts))])
 		prefix := append(bytes.Clone(near[:depth]), (near[depth]+1+byte(rng.Intn(15)))%16)
-		keys.plain = append(keys.plain, craftKey(rng, length.Addr, prefix, accountNibbles))
+		keys.plain = append(keys.plain, craftKey(rng, length.Addr, prefix))
 	}
 	for depth := range 3 {
 		if len(b.slots) == 0 {
@@ -311,7 +321,7 @@ func witnessEdgeKeys(rng *rand.Rand, b *witnessBed) witnessKeys {
 		addr := slot[:length.Addr]
 		near := slotNibbles(addr)(slot[length.Addr:])
 		prefix := append(bytes.Clone(near[:depth]), (near[depth]+1+byte(rng.Intn(15)))%16)
-		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix, slotNibbles(addr))...))
+		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix)...))
 	}
 	all := append(slices.Clone(b.accounts), b.slots...)
 	if len(all) != 0 {
@@ -451,14 +461,16 @@ func TestWitnessMatchesHPH(t *testing.T) {
 						for _, key := range edges.plain {
 							single := witnessKeys{plain: [][]byte{key}}
 							edgeLabel := fmt.Sprintf("%s plain=%x", label, key)
-							requireSameNodes(t, b.hphWitness(t, single, exclusion), b.v3Witness(t, single, exclusion), edgeLabel)
-							requireSameNodes(t, b.v3Witness(t, single, exclusion), b.v3NativeWitness(t, single, exclusion), edgeLabel+" native")
+							v3 := b.v3Witness(t, single, exclusion)
+							requireSameNodes(t, b.hphWitness(t, single, exclusion), v3, edgeLabel)
+							requireSameNodes(t, v3, b.v3NativeWitness(t, single, exclusion), edgeLabel+" native")
 						}
 						for _, key := range edges.hashed {
 							single := witnessKeys{hashed: [][]byte{key}}
 							edgeLabel := fmt.Sprintf("%s hashed=%x", label, key)
-							requireSameNodes(t, b.hphWitness(t, single, exclusion), b.v3Witness(t, single, exclusion), edgeLabel)
-							requireSameNodes(t, b.v3Witness(t, single, exclusion), b.v3NativeWitness(t, single, exclusion), edgeLabel+" native")
+							v3 := b.v3Witness(t, single, exclusion)
+							requireSameNodes(t, b.hphWitness(t, single, exclusion), v3, edgeLabel)
+							requireSameNodes(t, v3, b.v3NativeWitness(t, single, exclusion), edgeLabel+" native")
 						}
 					}
 				}
@@ -536,7 +548,7 @@ func collapseBatch(rng *rand.Rand, b *witnessBed) []commitmenttest.Op {
 			near := accountNibbles(b.accounts[rng.Intn(len(b.accounts))])
 			prefix = near[:1+rng.Intn(2)]
 		}
-		ops = append(ops, commitmenttest.Op{Key: craftKey(rng, length.Addr, prefix, accountNibbles), Account: randomWitnessAccount(rng)})
+		ops = append(ops, commitmenttest.Op{Key: craftKey(rng, length.Addr, prefix), Account: randomWitnessAccount(rng)})
 	}
 	for range rng.Intn(3) {
 		var prefix []byte
@@ -544,7 +556,7 @@ func collapseBatch(rng *rand.Rand, b *witnessBed) []commitmenttest.Op {
 			near := accountNibbles(b.accounts[rng.Intn(len(b.accounts))])
 			prefix = near[:1+rng.Intn(3)]
 		}
-		ops = append(ops, commitmenttest.DeleteAt(craftKey(rng, length.Addr, prefix, accountNibbles)))
+		ops = append(ops, commitmenttest.DeleteAt(craftKey(rng, length.Addr, prefix)))
 	}
 	for range rng.Intn(4) {
 		if len(b.accounts) == 0 {
@@ -561,7 +573,7 @@ func collapseBatch(rng *rand.Rand, b *witnessBed) []commitmenttest.Op {
 				prefix = slotNibbles(addr)(slot[length.Addr:])[:1+rng.Intn(2)]
 			}
 		}
-		ops = append(ops, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix, slotNibbles(addr))...), Storage: commitmenttest.RandomStorage(rng)})
+		ops = append(ops, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix)...), Storage: commitmenttest.RandomStorage(rng)})
 	}
 	return ops
 }
