@@ -526,6 +526,29 @@ DEPOSIT_REQUEST_TYPE: 0x09
 	require.Contains(t, err.Error(), "DEPOSIT_REQUEST_TYPE mismatch")
 }
 
+func TestCustomConfigRejectsEIP8483RequestTypeMismatch(t *testing.T) {
+	for _, key := range []string{"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE", "BUILDER_PQ_REGISTRATION_REQUEST_TYPE"} {
+		t.Run(key, func(t *testing.T) {
+			yamlContent := fmt.Sprintf(`
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+EIP8483_FORK_EPOCH: 0
+%s: 0x00
+`, key)
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
+
+			_, _, err := CustomConfig(configPath)
+			require.ErrorContains(t, err, key+" mismatch")
+		})
+	}
+}
+
 // TestCustomConfigUnsetForksAreFarFuture verifies that fork epochs omitted from a
 // custom config default to far-future, like other clients, rather than inheriting
 // the finite epochs of the mainnet base config.
