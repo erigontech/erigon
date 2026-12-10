@@ -72,6 +72,7 @@ type ExecutionEngine interface {
 	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error)
 	// ForkChoiceUpdateHead sends a forkchoice update without payload attributes and reports whether the EL
 	// answered VALID for the head, that is, it has validated the chain up to the head.
+	// From Gloas, INVALID returns an InvalidPayloadError or ErrInvalidEnvelope when latestValidHash is null.
 	ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (headValid bool, err error)
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error

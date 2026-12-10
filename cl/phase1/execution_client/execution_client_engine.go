@@ -200,7 +200,11 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, final
 		}
 		return false, nil
 	}
-	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+	err = checkPayloadStatus(resp.PayloadStatus)
+	if version >= clparams.GloasVersion && resp.PayloadStatus.Status == engine_types.InvalidStatus && resp.PayloadId == nil {
+		return false, invalidPayloadError(version, resp.PayloadStatus.LatestValidHash, err)
+	}
+	if err != nil {
 		return false, err
 	}
 	if !cc.EnableFastConfirmation {

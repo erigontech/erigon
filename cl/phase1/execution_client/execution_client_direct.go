@@ -216,27 +216,42 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
+		if version < clparams.GloasVersion {
 			return result, errors.New("bad block as forkchoice")
 		}
-
-		parent := result.RejectedHeaders.ParentHash
-		var latestValidHash *common.Hash
-		// A matching LatestValidHash confirms the parent. Otherwise, check again
-		// because execution may have validated the parent since caching the rejection.
-		if result.LatestValidHash == parent {
-			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
-		} else {
-			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
-		}
+		latest, err := cc.latestValidForkChoiceHash(ctx, head, result)
 		if err != nil {
 			return result, err
 		}
-		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
+		var reason error
+		if result.ValidationError != "" {
+			reason = errors.New(result.ValidationError)
+		}
+		return result, invalidPayloadError(version, latest, reason)
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}
 	return result, nil
+}
+
+func (cc *ExecutionClientDirect) latestValidForkChoiceHash(ctx context.Context, head common.Hash, result execmodule.ForkChoiceResult) (*common.Hash, error) {
+	var parent common.Hash
+	if rejected := result.RejectedHeaders; rejected != nil {
+		// Header cleanup can finish before Caplin receives the verdict.
+		parent = rejected.ParentHash
+	} else {
+		header, err := cc.chainRW.HeaderByHash(ctx, head)
+		if err != nil || header == nil || header.ParentHash == (common.Hash{}) {
+			return nil, err
+		}
+		parent = header.ParentHash
+	}
+	// The execution module returns its recovery checkpoint. Only a matching parent
+	// or an independently validated parent establishes the boundary on this branch.
+	if parent == result.LatestValidHash {
+		return cc.chainRW.LatestValidHash(ctx, parent)
+	}
+	return cc.chainRW.KnownValidHash(ctx, parent)
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

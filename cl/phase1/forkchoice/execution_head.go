@@ -54,6 +54,30 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 	return f.GetEth1Hash(head.Root)
 }
 
+// ApplyGloasHeadVerdict uses the execution hash sent to the EL because an EMPTY or PENDING head
+// names its parent's payload. It reports whether head selection must run again.
+func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, valid bool, err error) bool {
+	invalid, hasHash := errors.AsType[*execution_client.InvalidPayloadError](err)
+	if !valid && !hasHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if valid {
+		if f.executionHashMarkedInvalid(hash) {
+			return true
+		}
+		f.validateOptimisticAncestorsLocked(hash)
+		return false
+	}
+	payload := f.trackedPayloadLocked(hash)
+	if payload == nil {
+		return false
+	}
+	f.invalidateGloasPayloadLocked(hash, payload.parentHash, invalid)
+	return true
+}
+
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.
 func (f *ForkChoiceStore) LockExecutionHead(ctx context.Context) (unlock func(), err error) {
 	if err := f.executionHeadLock.Acquire(ctx, 1); err != nil {
