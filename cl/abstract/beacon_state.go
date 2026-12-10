@@ -134,6 +134,7 @@ type BeaconStateMutator interface {
 	SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error
 	SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error
 	SetValidatorBalance(index int, balance uint64) error
+	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
 	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)

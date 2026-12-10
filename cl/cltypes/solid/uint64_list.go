@@ -84,6 +84,10 @@ func (arr *uint64ListSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
 }
 
+func (arr *uint64ListSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
+}
+
 func (arr *uint64ListSSZ) Length() int {
 	return arr.u.Length()
 }
