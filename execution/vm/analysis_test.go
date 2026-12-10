@@ -88,7 +88,7 @@ func TestValidJumpdestWithoutPushBeforeSkipsAnalysis(t *testing.T) {
 	}
 }
 
-func TestValidJumpdestAnalysesALoopingFrame(t *testing.T) {
+func TestValidJumpdestKeepsAnalysisForALoopingFrame(t *testing.T) {
 	t.Parallel()
 	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(JUMPDEST), byte(PUSH0), byte(JUMP)}
@@ -109,9 +109,10 @@ func TestValidJumpdestMatchesBitmap(t *testing.T) {
 	codes := [][]byte{append(append([]byte{byte(PUSH32)}, make([]byte, 31)...), byte(JUMPDEST))}
 	for range 200 {
 		code := make([]byte, 1+rng.IntN(300))
+		zeroOneIn := 1 + rng.IntN(64)
 		for i := range code {
 			code[i] = ops[rng.IntN(len(ops))]
-			if rng.IntN(8) == 0 {
+			if rng.IntN(zeroOneIn) != 0 {
 				code[i] = 0
 			}
 		}
@@ -119,6 +120,14 @@ func TestValidJumpdestMatchesBitmap(t *testing.T) {
 	}
 	for _, code := range codes {
 		bits := codeBitmapGeneric(code)
+		// One frame jumping to every dest crosses the switch to the full analysis.
+		frame := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		frame.Code = code
+		for _, dest := range rng.Perm(len(code)) {
+			if got, want := frame.validJumpdest(uint256.NewInt(uint64(dest))), bits.isJumpdest(uint64(dest)); got != want {
+				t.Fatalf("one frame, code %x dest %d: got %v, want %v", code, dest, got, want)
+			}
+		}
 		for dest := range code {
 			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			contract.Code = code

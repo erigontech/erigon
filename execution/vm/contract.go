@@ -45,8 +45,8 @@ type Contract struct {
 	selfBalance       uint256.Int
 	selfBalanceCached bool
 
-	// unanalysedJumps counts the jumps validJumpdest checked without an analysis.
-	unanalysedJumps uint8
+	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
+	jumpsWithoutAnalysis uint8
 }
 
 // around 64MB cache in the worst case.
@@ -74,9 +74,9 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	}
 	if c.analysis == nil {
 		// Code without a hash (CREATE initcode) has no cached analysis to reuse. A frame
-		// that keeps jumping is cheaper with one analysis than with a check per jump.
-		if c.CodeHash.IsZero() && c.unanalysedJumps < maxUnanalysedJumps && noPushBefore(c.Code, udest) {
-			c.unanalysedJumps++
+		// with many jumps is cheaper with one analysis than with a check per jump.
+		if c.CodeHash.IsZero() && c.jumpsWithoutAnalysis < maxJumpsWithoutAnalysis && noPushBefore(c.Code, udest) {
+			c.jumpsWithoutAnalysis++
 			return OpCode(c.Code[udest]) == JUMPDEST
 		}
 		c.analysis = c.jumpdestAnalysis()
@@ -84,13 +84,13 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	return c.analysis.isJumpdest(udest)
 }
 
-const maxUnanalysedJumps = 8
+const maxJumpsWithoutAnalysis = 8
 
 // noPushBefore reports that none of the 32 bytes before pos is a PUSH1..PUSH32 opcode,
 // so pos cannot be push data whichever of those bytes are opcodes.
 func noPushBefore(code []byte, pos uint64) bool {
 	for _, b := range code[max(pos, 32)-32 : pos] {
-		if b-byte(PUSH1) <= byte(PUSH32-PUSH1) {
+		if OpCode(b).IsPushWithImmediateArgs() {
 			return false
 		}
 	}
