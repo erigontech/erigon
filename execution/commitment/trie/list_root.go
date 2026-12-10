@@ -35,8 +35,8 @@ const maxListIndexBytes = 9
 
 // A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
 // kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes;
-// the byte bound leaves room for four large receipts, so the lanes stay full on blocks with
-// few heavy receipts. A leaf of listOwnLeafBytes or more gets a buffer of its exact size:
+// the byte bound caps the chunk's memory and fits four leaves of up to 1 MiB, so larger leaves
+// leave lanes empty. A leaf of listOwnLeafBytes or more gets a buffer of its exact size:
 // growing one shared buffer to the byte bound would allocate about twice the chunk.
 const (
 	listChunk        = 64
