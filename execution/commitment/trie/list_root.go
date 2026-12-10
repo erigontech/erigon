@@ -21,7 +21,6 @@ package trie
 
 import (
 	"bytes"
-	"sync"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -42,11 +41,6 @@ const (
 	listChunk      = 64
 	listChunkBytes = 4 << 20
 )
-
-// maxPooledListBuf bounds the buffer kept for reuse, so one huge item does not pin its memory.
-const maxPooledListBuf = 2 * listChunkBytes
-
-var listBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 type listKey struct {
 	n   int
@@ -92,9 +86,7 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	var msgs [listChunk][]byte
 	var hashes [listChunk][32]byte
 	var h listHasher
-	buf, value := listBufPool.Get().(*bytes.Buffer), listBufPool.Get().(*bytes.Buffer)
-	defer putListBuf(buf)
-	defer putListBuf(value)
+	var buf, value bytes.Buffer
 	keys[0].set(listIndex(0, size))
 	depths[0] = -1
 	for first := 0; first < size; {
@@ -111,12 +103,12 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		n := 0
 		for n < maxN && buf.Len() < listChunkBytes {
 			value.Reset()
-			encodeIndex(listIndex(first+n, size), value)
+			encodeIndex(listIndex(first+n, size), &value)
 			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
 			start := buf.Len()
-			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+rlp.StringLen(value.Bytes()), buf, h.prefix[:])
-			_ = rlp.EncodeString(compact, buf, h.prefix[:])
-			_ = rlp.EncodeString(value.Bytes(), buf, h.prefix[:])
+			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+rlp.StringLen(value.Bytes()), &buf, h.prefix[:])
+			_ = rlp.EncodeString(compact, &buf, h.prefix[:])
+			_ = rlp.EncodeString(value.Bytes(), &buf, h.prefix[:])
 			spans[n] = [2]int{start, buf.Len()}
 			n++
 		}
@@ -149,13 +141,6 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		first += n
 	}
 	return h.stack[0].hash()
-}
-
-func putListBuf(b *bytes.Buffer) {
-	if b.Cap() <= maxPooledListBuf {
-		b.Reset()
-		listBufPool.Put(b)
-	}
 }
 
 type listHasher struct {
