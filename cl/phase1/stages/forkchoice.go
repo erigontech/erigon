@@ -156,12 +156,14 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		_, headValid, fcuErr = engine.ForkChoiceUpdate(ctx, update.finalized, update.safe, update.head, nil, headVersion)
 		if headVersion >= clparams.GloasVersion {
 			if cfg.forkChoice.ApplyGloasHeadVerdict(update.head, headValid, fcuErr) {
-				// The justified block's EMPTY fallback can still select the rejected parent payload.
 				next, _, headErr := cfg.forkChoice.GetHeadNode()
 				retry := update
 				if headErr == nil {
 					retry = headForkChoiceUpdate(cfg, next)
 				}
+				// A different beacon head can still use the rejected execution hash. Rerun fork choice
+				// immediately if the execution hash changes. Otherwise delay retries of the selected
+				// update to avoid a tight loop.
 				if retry.head != update.head {
 					return head, update, fcuErr, errHeadSuperseded
 				}

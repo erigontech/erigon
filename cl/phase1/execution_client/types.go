@@ -34,8 +34,10 @@ const (
 	PayloadStatusValidated
 )
 
-// ErrInvalidEnvelope signals a Gloas INVALID verdict with a null latestValidHash.
-// On initial envelope import this rejection applies only to the envelope.
+// ErrInvalidEnvelope signals a Gloas INVALID verdict for which the execution client has no
+// latestValidHash to report. On initial import, fork choice rejects only the envelope.
+// On a head update or a recheck of an optimistically imported envelope, it invalidates
+// the execution payload and its tracked optimistic descendants.
 var ErrInvalidEnvelope = errors.New("execution engine returned INVALID without a latest valid hash")
 
 // InvalidPayloadError carries the latestValidHash from an INVALID verdict. In Gloas,
