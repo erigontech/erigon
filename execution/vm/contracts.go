@@ -21,12 +21,14 @@ package vm
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
 	"math/big"
 	"math/bits"
+	"runtime"
 	"slices"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -37,7 +39,8 @@ import (
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
-	sha256 "github.com/minio/sha256-simd"
+	"github.com/klauspost/cpuid/v2"
+	sha256simd "github.com/minio/sha256-simd"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/bitutil"
@@ -406,8 +409,18 @@ func (c *sha256hash) RequiredGas(input []byte) uint64 {
 	return ToWordSize(uint64(len(input)))*params.Sha256PerWordGas + params.Sha256BaseGas
 }
 
+// sha256Sum takes sha256-simd only with SHA-NI: without it sha256-simd runs pure Go, and on
+// arm64 crypto/sha256 is faster from one 64-byte block up.
+var sha256Sum = sha256.Sum256
+
+func init() {
+	if runtime.GOARCH == "amd64" && cpuid.CPU.Supports(cpuid.SHA, cpuid.SSSE3, cpuid.SSE4) {
+		sha256Sum = sha256simd.Sum256
+	}
+}
+
 func (c *sha256hash) Run(input []byte) ([]byte, error) {
-	h := sha256.Sum256(input)
+	h := sha256Sum(input)
 	return h[:], nil
 }
 

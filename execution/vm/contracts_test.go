@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -865,4 +866,17 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
 	})
+}
+
+func TestSha256SumMatchesStdlib(t *testing.T) {
+	buf := make([]byte, 4*64+8)
+	for i := range buf {
+		buf[i] = byte(i*31 + 7)
+	}
+	for off := range 3 {
+		for n := 0; off+n <= len(buf); n++ {
+			in := buf[off : off+n]
+			require.Equal(t, sha256.Sum256(in), sha256Sum(in), "offset %d, length %d", off, n)
+		}
+	}
 }
