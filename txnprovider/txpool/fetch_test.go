@@ -420,61 +420,49 @@ func TestFetchUnwindMissRecoversSender(t *testing.T) {
 }
 
 func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
-	ctx, pool, _, _, caller := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	signer := *types.LatestSignerForChainID(&pool.chainID)
-
-	hitKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	missKey1, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	missKey2, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	hitTxn := types.MustSignNewTx(hitKey, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
-	hitSlot := encodeRemoteTxn(t, &TxnSlot{Txn: hitTxn})
-	var pooled TxnSlots
-	pooled.Append(hitSlot, caller[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, pooled)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-
-	miss1Txn := types.MustSignNewTx(missKey1, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
-	miss1Slot := encodeRemoteTxn(t, &TxnSlot{Txn: miss1Txn})
-
-	badTxn := types.MustSignNewTx(missKey1, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
-	badTxn.R.Clear()
-	badSlot := encodeRemoteTxn(t, &TxnSlot{Txn: badTxn})
-
-	bad2Txn := types.MustSignNewTx(missKey2, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
-	bad2Txn.R.Clear()
-	bad2Slot := encodeRemoteTxn(t, &TxnSlot{Txn: bad2Txn})
-
-	miss2Txn := types.MustSignNewTx(missKey2, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
-	miss2Slot := encodeRemoteTxn(t, &TxnSlot{Txn: miss2Txn})
-
-	fetch := pool.p2pFetcher
-	for _, slot := range []*TxnSlot{badSlot, bad2Slot} {
-		_, err = fetch.stateChangesParseCtx.ParseTransaction(slot.Rlp, 0, &TxnSlot{}, nil, false, false, nil)
+	ctrl := gomock.NewController(t)
+	signer := *types.LatestSignerForChainID(uint256.NewInt(1))
+	invalidSlot := func() *TxnSlot {
+		key, err := crypto.GenerateKey()
 		require.NoError(t, err)
+		txn := types.MustSignNewTx(key, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+		txn.R.Clear()
+		return encodeRemoteTxn(t, &TxnSlot{Txn: txn})
 	}
+	bad1, bad2 := invalidSlot(), invalidSlot()
+	fixtures := TxnParseMainnetTests[:3]
+	caller := common.Address{0xca}
 
+	var hashes Hashes
+	for _, h := range [][]byte{
+		decodeHex(fixtures[0].IdHashStr), decodeHex(fixtures[1].IdHashStr), bad1.IDHash[:], bad2.IDHash[:], decodeHex(fixtures[2].IdHashStr),
+	} {
+		hashes = append(hashes, h...)
+	}
+	senders := make([]accounts.Address, 5)
+	senders[0] = accounts.InternAddress(caller)
+	pool := NewMockPool(ctrl)
+	pool.EXPECT().PooledSenders(hashes).Return(senders)
+
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, u256.N1, log.New())
 	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
-	batch.ChangeBatch[0].Direction = remoteproto.Direction_FORWARD
-	batch.ChangeBatch[0].Txs = [][]byte{hitSlot.Rlp, miss1Slot.Rlp, badSlot.Rlp, bad2Slot.Rlp, miss2Slot.Rlp}
+	batch.ChangeBatch[0].Txs = [][]byte{
+		decodeHex(fixtures[0].PayloadStr), decodeHex(fixtures[1].PayloadStr), bad1.Rlp, bad2.Rlp, decodeHex(fixtures[2].PayloadStr),
+	}
 	fetch.collectStateChangeTxns(batch)
 
 	expected := []struct {
-		hash   [32]byte
+		hash   string
 		sender common.Address
 	}{
-		{hitSlot.IDHash, caller},
-		{miss1Slot.IDHash, crypto.PubkeyToAddress(missKey1.PublicKey)},
-		{miss2Slot.IDHash, crypto.PubkeyToAddress(missKey2.PublicKey)},
+		{fixtures[0].IdHashStr, caller},
+		{fixtures[1].IdHashStr, common.HexToAddress(fixtures[1].SenderStr)},
+		{fixtures[2].IdHashStr, common.HexToAddress(fixtures[2].SenderStr)},
 	}
 	require.Len(t, fetch.pendingTxnChanges, len(expected))
 	for i, want := range expected {
 		change := fetch.pendingTxnChanges[i]
-		require.Equal(t, want.hash, change.txn.IDHash)
+		require.Equal(t, decodeHex(want.hash), change.txn.IDHash[:])
 		require.Equal(t, want.sender, common.Address(change.sender))
 		gotSender, ok := change.txn.Txn.GetSender()
 		require.True(t, ok)
