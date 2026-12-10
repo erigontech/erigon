@@ -69,8 +69,9 @@ func TestLocalEnginePayloadIDRoundTrip(t *testing.T) {
 			PayloadId: engine_types.ConvertPayloadId(id),
 		}},
 	}
-	payloadID, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.DenebVersion)
+	payloadID, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.DenebVersion)
 	require.NoError(t, err)
+	require.False(t, valid, "a build ID alone does not confirm the head")
 	_, _, _, _, err = client.GetAssembledBlock(t.Context(), payloadID, clparams.DenebVersion)
 	require.NoError(t, err)
 	require.Equal(t, id, module.id)
@@ -246,7 +247,7 @@ func TestForkChoiceUpdateReportsATimeoutRatherThanAnEmptySuccess(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			cc := &ExecutionClientEngine{engine: &fcuEngineStub{err: tc.err}, beaconCfg: &cfg}
 
-			id, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+			id, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 
 			require.Nil(t, id)
 			require.ErrorIs(t, err, ErrForkChoiceUpdateTimeout)
@@ -260,7 +261,7 @@ func TestForkChoiceUpdateDoesNotCallEveryFailureATimeout(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cc := &ExecutionClientEngine{engine: &fcuEngineStub{err: errors.New("boom")}, beaconCfg: &cfg}
 
-	_, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+	_, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrForkChoiceUpdateTimeout)
@@ -275,12 +276,52 @@ func TestForkChoiceUpdateRejectsMissingPayloadIDForPayloadBuild(t *testing.T) {
 		beaconCfg: &cfg,
 	}
 
-	id, err := cc.ForkChoiceUpdate(
+	id, _, err := cc.ForkChoiceUpdate(
 		t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.DenebVersion,
 	)
 
 	require.ErrorIs(t, err, ErrForkChoiceUpdateNoPayloadID)
 	require.Nil(t, id)
+}
+
+func TestGloasPayloadBuildPreservesInvalidVerdict(t *testing.T) {
+	parent := common.Hash{1}
+	reply := &engine_types.ForkChoiceUpdatedResponse{
+		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: &parent},
+	}
+	client := &ExecutionClientEngine{engine: &fcuEngineStub{response: reply}}
+	id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, &engine_types.PayloadAttributes{}, clparams.GloasVersion)
+
+	require.Empty(t, id)
+	require.False(t, valid)
+	var invalid *InvalidPayloadError
+	require.ErrorAs(t, err, &invalid)
+	require.Equal(t, parent, invalid.LatestValidHash)
+}
+
+func TestGloasPayloadBuildVerdictWithoutPayloadID(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reply     *engine_types.ForkChoiceUpdatedResponse
+		wantValid bool
+	}{
+		{name: "missing reply"},
+		{
+			name: "valid",
+			reply: &engine_types.ForkChoiceUpdatedResponse{
+				PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
+			},
+			wantValid: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &ExecutionClientEngine{engine: &fcuEngineStub{response: tc.reply}}
+			id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, &engine_types.PayloadAttributes{}, clparams.GloasVersion)
+			require.Equal(t, tc.wantValid, valid)
+			require.Empty(t, id)
+			require.ErrorIs(t, err, ErrForkChoiceUpdateNoPayloadID)
+		})
+	}
 }
 
 func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
@@ -294,7 +335,7 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 						response.PayloadId = &id
 					}
 					cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
-					id, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+					id, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 					switch {
 					case !enabled || status == engine_types.ValidStatus && !withID:
 						require.NoError(t, err)
@@ -315,7 +356,7 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cc := &ExecutionClientEngine{EnableFastConfirmation: true, engine: &fcuEngineStub{response: response}}
 			require.NotPanics(t, func() {
-				_, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+				_, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 				require.Error(t, err)
 			})
 		})

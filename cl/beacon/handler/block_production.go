@@ -1992,7 +1992,7 @@ func (a *ApiHandler) produceBeaconBody(
 		attrs := a.payloadBuildAttributes(
 			baseState, blockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 		)
-		idBytes, err := a.engine.ForkChoiceUpdate(
+		idBytes, headValid, err := a.engine.ForkChoiceUpdate(
 			ctx,
 			finalizedHash,
 			safeHash,
@@ -2000,6 +2000,13 @@ func (a *ApiHandler) produceBeaconBody(
 			attrs,
 			stateVersion,
 		)
+		if stateVersion >= clparams.GloasVersion {
+			_, invalid := errors.AsType[*execution_client.InvalidPayloadError](err)
+			if a.forkchoiceStore.ApplyGloasHeadVerdict(head, headValid, err) || invalid || errors.Is(err, execution_client.ErrInvalidEnvelope) {
+				executionErr = errors.Join(errForkChoiceHeadChanged, err)
+				return
+			}
+		}
 		if err != nil {
 			executionErr = fmt.Errorf("produceBeaconBody: forkchoice update: %w",
 				preserveProductionCancellation(ctx.Err(), err))
@@ -2241,6 +2248,9 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
+	if errors.Is(executionErr, errForkChoiceHeadChanged) {
+		return nil, nil, executionErr
+	}
 	if syncAggregateErr != nil {
 		if classifyProductionError(executionErr) == productionErrorActionable &&
 			classifyProductionError(syncAggregateErr) == productionErrorActionable {
@@ -3554,7 +3564,7 @@ func (a *ApiHandler) storeBlockAndBlobs(
 		}
 		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
 	} else {
-		_, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
+		_, _, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
 	}
 	if err != nil {
 		// Storing the block does not depend on the execution layer acknowledging the head in time,

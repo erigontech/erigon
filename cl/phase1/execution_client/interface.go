@@ -69,7 +69,8 @@ func isDeadlineExceeded(err error) bool {
 //go:generate mockgen -typed=true -source=./interface.go -destination=./execution_engine_mock.go -package=execution_client . ExecutionEngine
 type ExecutionEngine interface {
 	NewPayload(ctx context.Context, payload *cltypes.Eth1Block, beaconParentRoot *common.Hash, versionedHashes []common.Hash, executionRequestsList []hexutil.Bytes) (PayloadStatus, error)
-	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error)
+	// A VALID head verdict still applies when starting the requested payload build fails.
+	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) (payloadID []byte, headValid bool, err error)
 	// ForkChoiceUpdateHead sends a forkchoice update without payload attributes and reports whether the EL
 	// answered VALID for the head, that is, it has validated the chain up to the head.
 	// From Gloas, INVALID returns an InvalidPayloadError or ErrInvalidEnvelope when latestValidHash is null.

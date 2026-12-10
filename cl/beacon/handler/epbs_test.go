@@ -3219,7 +3219,7 @@ func TestGetValidatorExecutionPayloadBidLabelsTheSlotFork(t *testing.T) {
 	handler, _, payload := setupExecutionPayloadBidTestAt(t, ctrl, clparams.HezeVersion)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return([]byte{1}, nil).AnyTimes()
+		Return([]byte{1}, true, nil).AnyTimes()
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, gomock.Any()).
 		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 			built := *payload
@@ -3245,10 +3245,10 @@ func TestGetValidatorExecutionPayloadBidBuildsUnsignedBidWithoutGossip(t *testin
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	var gotFeeRecipient common.Address
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.GloasVersion).
-		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 			require.False(t, handler.payloadPreparationGate.idle())
 			gotFeeRecipient = attrs.SuggestedFeeRecipient
-			return []byte{1}, nil
+			return []byte{1}, true, nil
 		}).Times(6)
 	var assembled atomic.Uint32
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
@@ -3351,7 +3351,7 @@ func TestGetValidatorExecutionPayloadBidRevalidatesOneHeadSnapshot(t *testing.T)
 	}
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), payload.ParentHash, gomock.Any(), clparams.GloasVersion).
-		Return([]byte{1}, nil)
+		Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(2_000_000_000), nil)
 	handler.engine = engine
@@ -3408,7 +3408,7 @@ func TestGetValidatorExecutionPayloadBidRechecksPtcDecisionWithEnvelopeCache(t *
 			}
 			engine := execution_client.NewMockExecutionEngine(ctrl)
 			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), payload.ParentHash, gomock.Any(), clparams.GloasVersion).
-				Return([]byte{1}, nil)
+				Return([]byte{1}, true, nil)
 			engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 				DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 					if test.evictRequests {
@@ -3490,7 +3490,7 @@ func TestGetValidatorExecutionPayloadBidRevalidatesEmptyFallback(t *testing.T) {
 			}
 			engine := execution_client.NewMockExecutionEngine(ctrl)
 			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), payload.ParentHash, gomock.Any(), clparams.GloasVersion).
-				Return([]byte{1}, nil)
+				Return([]byte{1}, true, nil)
 			engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 				DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 					if test.recoverEnvelope {
@@ -3563,7 +3563,7 @@ func TestGetValidatorExecutionPayloadBidRejectsInactiveBuilder(t *testing.T) {
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.GloasVersion).
-		Return([]byte{1}, nil).AnyTimes()
+		Return([]byte{1}, true, nil).AnyTimes()
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil).AnyTimes()
 	handler.engine = engine
