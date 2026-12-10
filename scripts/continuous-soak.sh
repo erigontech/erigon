@@ -43,6 +43,18 @@ next_leg() {
   if [[ "$1" == "P" ]]; then echo "M"; else echo "P"; fi
 }
 
+# A head that stops because execution keeps rejecting the next block is wedged,
+# not slow: the node will repeat that verdict until something changes on disk.
+# Waiting out the bootstrap cap on it costs most of the cap for a run that was
+# already lost.
+publisher_rejects_its_own_chain() {
+  local log="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}/logs/erigon.log"
+  [[ -r "$log" ]] || return 1
+  local hits
+  hits=$(tail -n 2000 "$log" 2>/dev/null | grep -c "invalid block, block=" || true)
+  (( hits >= 3 ))
+}
+
 wait_publisher_tip() {
   # Wait until the publisher genuinely reaches hoodi tip: head must be
   # (a) > MIN_TIP_BLOCK — past bootstrap, far past 0, and (b) advancing
@@ -54,12 +66,13 @@ wait_publisher_tip() {
   # bootstrap sets the head long before the node starts following the
   # chain, and accepting that reading hands leg M a publisher tens of
   # thousands of blocks behind, advertising files it does not have.
-  local prev="" cur="" prev_dec=0 cur_dec=0 stable=0
+  local prev="" cur="" prev_dec=0 cur_dec=0 stable=0 still=0
   local MIN_TIP_BLOCK="${MIN_TIP_BLOCK:-3000000}"
   local TIP_DELTA="${TIP_DELTA:-10}"
   local MIN_TIP_DELTA="${MIN_TIP_DELTA:-1}"
   local TIP_STABLE_POLLS="${TIP_STABLE_POLLS:-2}"
   local MAX_WAIT_MIN="${MAX_WAIT_MIN:-120}"
+  local STILL_POLLS_BEFORE_WEDGE_CHECK="${STILL_POLLS_BEFORE_WEDGE_CHECK:-3}"
   local POLL_INTERVAL="${POLL_INTERVAL:-60}"
   echo "[continuous-soak] waiting for publisher to reach hoodi tip (min>${MIN_TIP_BLOCK}, ${MIN_TIP_DELTA}<=delta<${TIP_DELTA} x${TIP_STABLE_POLLS}, ${MAX_WAIT_MIN}m cap)..."
   for i in $(seq 1 "$MAX_WAIT_MIN"); do
@@ -91,9 +104,15 @@ wait_publisher_tip() {
         echo "[continuous-soak] publisher head=$cur_dec delta=$delta at chain cadence ($stable/$TIP_STABLE_POLLS)"
       elif (( delta < MIN_TIP_DELTA )); then
         stable=0
+        still=$(( still + 1 ))
         echo "[continuous-soak] publisher head=$cur_dec not advancing (delta=$delta), still bootstrapping"
+        if (( still >= STILL_POLLS_BEFORE_WEDGE_CHECK )) && publisher_rejects_its_own_chain; then
+          echo "[continuous-soak] FAIL: publisher is rejecting block $(( cur_dec + 1 )) as invalid, not bootstrapping" >&2
+          return 1
+        fi
       else
         stable=0
+        still=0
         echo "[continuous-soak] publisher head=$cur_dec (delta=$delta), still catching up"
       fi
     else
@@ -180,6 +199,17 @@ preserve_consumer_logs() {
   if [[ -f "$CONSUMER_STDERR_LOG" ]]; then
     gzip -c "$CONSUMER_STDERR_LOG" >"$out/consumer-stderr.log.gz" || true
   fi
+  preserve_consumer_file_listing "$out"
+}
+
+# A view that stops below the files names the list that stopped it and not the
+# file that is missing, so the logs alone cannot say which name was absent,
+# unindexed or already scheduled for deletion. The next cycle wipes the datadir,
+# so the listing has to be taken while it is still there.
+preserve_consumer_file_listing() {
+  local out="$1" snap="$CONSUMER_DATADIR/snapshots"
+  [[ -d "$snap" ]] || return 0
+  (cd "$snap" && ls -la . domain history idx accessor 2>&1) >"$out/consumer-files.txt" || true
 }
 
 # Leg M exists to exercise the publisher→consumer route. The consumer also has
