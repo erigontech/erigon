@@ -1769,6 +1769,10 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, initial)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	hashes := slot.GetBlobHashes()
+	originalCells := pool.GetBlobs(hashes)[0].Cells
+	require.NotNil(t, originalCells)
+
 	parser := NewTxnParseContext(frame.ChainID)
 	parser.WithSender(false)
 	pool.cfg.TotalBlobPoolLimit = 1
@@ -1789,6 +1793,27 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+
+	wrapped, err := types.DecodeWrappedTransaction(slot.Rlp)
+	require.NoError(t, err)
+	bumped := wrapped.(*types.FrameTxWrapper)
+	bumped.Fees.TipCap.SetUint64(2)
+	bumped.Fees.MaxFee.Mul(&bumped.Fees.MaxFee, uint256.NewInt(2))
+	var encoded bytes.Buffer
+	require.NoError(t, bumped.MarshalBinaryWrapped(&encoded))
+	var replacement TxnSlot
+	_, err = parser.ParseTransaction(encoded.Bytes(), 0, &replacement, nil, false, true, nil)
+	require.NoError(t, err)
+
+	// A remote fee bump has a new hash and must satisfy the sender's blob limit.
+	pool.cfg.BlobSlots = 1
+	txns.Txns[0] = &replacement
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
+	require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
+	require.Same(t, originalCells, pool.GetBlobs(hashes)[0].Cells, "frame fee bump must keep the cached cells")
 }
 
 func TestFramePoolRemoteBlobPriceLimit(t *testing.T) {
