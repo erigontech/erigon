@@ -653,6 +653,13 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 				default:
 				}
 				txn := txns[txIdx]
+				if readAheadSender {
+					if sender, ok := txn.GetSender(); ok {
+						if _, err := stateReader.ReadAccountData(sender); err != nil {
+							log.Warn("[warmTxns] sender read failed", "worker", w, "tx", txIdx, "address", sender, "err", err)
+						}
+					}
+				}
 				// Warm To account and its code if it has one
 				if toAddr := txn.GetTo(); toAddr != nil {
 					to := accounts.InternAddress(*toAddr)

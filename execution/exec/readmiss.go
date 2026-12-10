@@ -308,3 +308,5 @@ func ReadMissFlush(blk uint64, tasks int) {
 	rmWrite(rmOut, blk, tasks, rmTake(blk))
 	rmOut.Flush()
 }
+
+var readAheadSender = dbg.EnvBool("READ_AHEAD_SENDER", false)
