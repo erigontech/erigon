@@ -186,6 +186,31 @@ theorem a_served_span_is_not_in_the_read_listing
     admit r.readFrom l s = l :=
   a_member_below_the_frontier_is_refused r.readFrom l s hbelow
 
+/-- The offer, narrowed to what this node will fetch. A consumer records the
+    whole offer — that is how it knows who serves what — and fetches a part of
+    it. -/
+def fetchable (r : Retention) (l : Listing) : Listing := l.filter (mayFetch r)
+
+/-- **A consumer that serves nothing fetches nothing below its frontier.** The
+    disk and the bandwidth are the cost of the other reading: a span neither
+    door opens for is one the node pays to hold and can never answer from. -/
+theorem a_consumer_fetches_nothing_below_its_frontier (f : Frontier) (s : Span)
+    (hbelow : s.stop ≤ f) :
+    mayFetch ⟨f, fun _ => false⟩ s = false := by
+  simp [mayFetch, mayAdmit, Nat.not_lt.mpr hbelow]
+
+/-- **Narrowing the fetch keeps every readable member.** The bar on the fetch
+    may not become a hole in the read listing: whatever the frontier admits is
+    fetched, so filtering the offer and then reading it gives the same listing
+    as reading the offer whole. This is what makes the saving safe rather than
+    merely cheap. -/
+theorem narrowing_the_fetch_keeps_every_readable_member (r : Retention) (l : Listing) :
+    readable r.readFrom (fetchable r l) = readable r.readFrom l := by
+  simp only [readable, fetchable, mayFetch, mayAdmit, List.filter_filter]
+  congr 1
+  funext s
+  cases h : decide (r.readFrom < s.stop) <;> simp
+
 /-- **What a supplier holds does not widen what a consumer reads.** An archive
     publisher is expected to name ranges a bounded consumer has retired; that is
     the archive working, not a reason to read from them. A consumer whose read

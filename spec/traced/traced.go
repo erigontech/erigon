@@ -219,6 +219,81 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 	},
 }
 
+// SnapshotsyncNewPruneKeeper is the recorded translation of 4 rules into
+// db/snapshotsync/preverified_filter.go, NewPruneKeeper.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.NewPruneKeeper].
+//
+// Code hash 8c0aa230aa983650; a test runs it.
+var SnapshotsyncNewPruneKeeper = Translation{
+	File:     "db/snapshotsync/preverified_filter.go",
+	Decl:     "NewPruneKeeper",
+	Hash:     "8c0aa230aa983650",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	},
+}
+
+// SnapshotsyncPruneKeeper is the recorded translation of 4 rules into
+// db/snapshotsync/preverified_filter.go, PruneKeeper.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.PruneKeeper].
+//
+// Code hash 028870e7b71f2faf; the profile that produced this record does not describe it.
+var SnapshotsyncPruneKeeper = Translation{
+	File:     "db/snapshotsync/preverified_filter.go",
+	Decl:     "PruneKeeper",
+	Hash:     "028870e7b71f2faf",
+	Evidence: "unmeasured",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	},
+}
+
+// SnapshotsyncPruneKeeperKeeps is the recorded translation of 4 rules into
+// db/snapshotsync/preverified_filter.go, PruneKeeper.Keeps.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.PruneKeeper.Keeps].
+//
+// Code hash edeafe680153d014; a test runs it.
+var SnapshotsyncPruneKeeperKeeps = Translation{
+	File:     "db/snapshotsync/preverified_filter.go",
+	Decl:     "PruneKeeper.Keeps",
+	Hash:     "edeafe680153d014",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	},
+}
+
 // StateAggregatorCheckExecutable is the recorded translation of one rule
 // into db/state/aggregator.go, Aggregator.CheckExecutable.
 //
@@ -618,5 +693,76 @@ var ScidValidKeyID = Translation{
 	Rules: []string{
 		"Admission.KeyRef",
 		"Admission.holder",
+	},
+}
+
+// StorageConsumerRetention is the recorded translation of 4 rules into
+// node/components/storage/consumer_retention.go, consumerRetention.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// Code hash 6566c2d077181e00; a test runs it.
+var StorageConsumerRetention = Translation{
+	File:     "node/components/storage/consumer_retention.go",
+	Decl:     "consumerRetention",
+	Hash:     "6566c2d077181e00",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	},
+}
+
+// FlowOrchestratorWants is the recorded translation of 4 rules into
+// node/components/storage/flow/orchestrator.go, Orchestrator.Wants.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.Wants].
+//
+// Code hash a74af4237c74e76d; a test runs it.
+var FlowOrchestratorWants = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.Wants",
+	Hash:     "a74af4237c74e76d",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	},
+}
+
+// FlowOfferedBlockTip is the recorded translation of 4 rules into
+// node/components/storage/flow/orchestrator.go, offeredBlockTip.
+//
+// Rules carried:
+//   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
+//   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
+//   - Retention.fetchable, in spec/lean/Archival/Retention.lean
+//   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
+//
+// Code hash 5a2a18732dc642a2; a test runs it.
+var FlowOfferedBlockTip = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "offeredBlockTip",
+	Hash:     "5a2a18732dc642a2",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_consumer_fetches_nothing_below_its_frontier",
+		"Retention.an_offer_does_not_widen_read_retention",
+		"Retention.fetchable",
+		"Retention.narrowing_the_fetch_keeps_every_readable_member",
 	},
 }

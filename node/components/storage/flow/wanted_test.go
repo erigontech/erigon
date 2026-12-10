@@ -31,7 +31,7 @@ func TestWantedScopesRequestsNotTheOffer(t *testing.T) {
 	bus := newBusForTest()
 	o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	wanted := map[string]bool{"v1.0-accounts.2048-4096.kv": true, "v1.0-000500-001000-headers.seg": true, "salt-state.txt": true}
-	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry) bool { return wanted[e.Name] }))
+	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ uint64) bool { return wanted[e.Name] }))
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
 
@@ -68,7 +68,7 @@ func TestWantedHoldsThroughTheOfferedRecompute(t *testing.T) {
 	bus := newBusForTest()
 	o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	o.SetOfferedDebounce(time.Millisecond)
-	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry) bool { return e.Name == "v1.0-accounts.2048-4096.kv" }))
+	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ uint64) bool { return e.Name == "v1.0-accounts.2048-4096.kv" }))
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
 
@@ -111,5 +111,64 @@ func TestWantedIsFixedAtStart(t *testing.T) {
 	o := NewWithStorage(newBusForTest(), &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
-	require.Error(t, o.SetWanted(func(*snapshot.FileEntry) bool { return true }))
+	require.Error(t, o.SetWanted(func(*snapshot.FileEntry, uint64) bool { return true }))
+}
+
+// A consumer's block window is placed against a tip, and before it syncs the
+// only tip it has is the one the offer reaches — so the orchestrator, which is
+// what sees the offer, has to supply it. A block file's range arrives in
+// FromBlock/ToBlock from the bootstrap path and in FromStep/ToStep from a V2
+// peer manifest, so the tip is read from the name: off either field it would be
+// zero for the other sender, and the window would go unplaced in silence.
+func TestWantedIsGivenTheOfferedTip(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		blocks []*snapshot.FileEntry
+	}{
+		{
+			name: "bootstrap fills the block axis",
+			blocks: []*snapshot.FileEntry{
+				{FromBlock: 0, ToBlock: 500_000, Name: "v1.0-000000-000500-bodies.seg"},
+				{FromBlock: 500_000, ToBlock: 1_000_000, Name: "v1.0-000500-001000-bodies.seg"},
+			},
+		},
+		{
+			name: "a peer manifest fills the step axis",
+			blocks: []*snapshot.FileEntry{
+				{FromStep: 0, ToStep: 500_000, Name: "v1.0-000000-000500-bodies.seg"},
+				{FromStep: 500_000, ToStep: 1_000_000, Name: "v1.0-000500-001000-bodies.seg"},
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bus := newBusForTest()
+			o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
+
+			var (
+				mu    sync.Mutex
+				tips  []uint64
+				names []string
+			)
+			require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, offeredTip uint64) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				tips = append(tips, offeredTip)
+				names = append(names, e.Name)
+				return true
+			}))
+			require.NoError(t, o.Start(context.Background()))
+			t.Cleanup(func() { _ = o.Close() })
+
+			bus.Publish(PeerManifestReceived{PeerID: "peer-A", Blocks: c.blocks})
+			bus.WaitAsync()
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, names, "the predicate must be asked about the offered files")
+			for i, tip := range tips {
+				require.Equal(t, uint64(1_000_000), tip,
+					"%s was judged against a tip below the offer's own reach", names[i])
+			}
+		})
+	}
 }

@@ -109,6 +109,42 @@
     ]
   },
   {
+    "file": "db/snapshotsync/preverified_filter.go",
+    "decl": "NewPruneKeeper",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "8c0aa230aa983650",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/preverified_filter.go",
+    "decl": "PruneKeeper",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "028870e7b71f2faf",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "db/snapshotsync/preverified_filter.go",
+    "decl": "PruneKeeper.Keeps",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "edeafe680153d014",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/state/aggregator.go",
     "decl": "Aggregator.CheckExecutable",
     "rules": [
@@ -322,6 +358,42 @@
       "Admission.holder"
     ],
     "hash": "abbad6a9be3d338f",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/consumer_retention.go",
+    "decl": "consumerRetention",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "6566c2d077181e00",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.Wants",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "a74af4237c74e76d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "offeredBlockTip",
+    "rules": [
+      "Retention.a_consumer_fetches_nothing_below_its_frontier",
+      "Retention.an_offer_does_not_widen_read_retention",
+      "Retention.fetchable",
+      "Retention.narrowing_the_fetch_keeps_every_readable_member"
+    ],
+    "hash": "5a2a18732dc642a2",
     "evidence": "exercised"
   }
 ]

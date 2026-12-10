@@ -264,7 +264,7 @@ type Orchestrator struct {
 	// everyone (default). Set via SetTrust before Start; mid-flight
 	// reconfiguration is not supported.
 	trust  TrustFilter
-	wanted func(*snapshot.FileEntry) bool
+	wanted Wanted
 
 	// proofVerifier re-checks a downloaded file's content against the
 	// manifest's claimed ProofRoot before the orchestrator promotes the
@@ -351,6 +351,7 @@ func (o *Orchestrator) recomputeOffered() {
 	// added wider file was previously skipped as covered by the
 	// narrower files sitting in pending.
 	inv := o.storage.Inventory()
+	offeredTip := offeredBlockTip(slices.Collect(maps.Values(next)))
 	var toRequest []*snapshot.FileEntry
 	for _, name := range added {
 		entry := next[name]
@@ -366,7 +367,7 @@ func (o *Orchestrator) recomputeOffered() {
 		if inv != nil && inv.IsProducing(name) {
 			continue
 		}
-		if !o.wants(entry) {
+		if !o.Wants(entry, offeredTip) {
 			continue
 		}
 		role := fileRole(name)
@@ -971,10 +972,11 @@ func (o *Orchestrator) requestSimpleGaps(peerEntries []*snapshot.FileEntry, peer
 		return
 	}
 
+	offeredTip := offeredBlockTip(peerEntries)
 	toRequest := make([]*snapshot.FileEntry, 0, len(peerEntries))
 	o.peerMu.Lock()
 	for _, entry := range peerEntries {
-		if !o.wants(entry) {
+		if !o.Wants(entry, offeredTip) {
 			continue
 		}
 		// Track phase-1 file names regardless of locality so the
@@ -1077,6 +1079,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 	// A coordinate whose members we hold at mixed generations must be
 	// re-fetched whole, so holding the name is not enough to skip it.
 	stale := staleCoordinates(peerEntries, o.heldHashes(domain))
+	offeredTip := offeredBlockTip(peerEntries)
 	o.peerMu.Lock()
 	for _, entry := range peerEntries {
 		eligibleForPhase1 := domain != "" || entry.Kind != snapshot.KindCaplin
@@ -1093,7 +1096,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		if inv != nil && inv.IsProducing(entry.Name) {
 			continue
 		}
-		if !o.wants(entry) {
+		if !o.Wants(entry, offeredTip) {
 			continue
 		}
 		if !o.isCanonicalForDownloadLocked(entry) {
@@ -2006,9 +2009,14 @@ func blockRangeOverlapsAny(e *snapshot.FileEntry, local []*snapshot.FileEntry) b
 	return false
 }
 
+// Wanted answers whether the node fetches an offered file. offeredTip is the
+// highest block the offer reaches: a node's retention window is placed against
+// a tip, and before it syncs the offer is the only tip it has.
+type Wanted func(e *snapshot.FileEntry, offeredTip uint64) bool
+
 // SetWanted limits the files the orchestrator requests to those wanted reports true for. Peers'
 // offers are recorded whole. Must be called before Start.
-func (o *Orchestrator) SetWanted(wanted func(*snapshot.FileEntry) bool) error {
+func (o *Orchestrator) SetWanted(wanted Wanted) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.started {
@@ -2018,6 +2026,29 @@ func (o *Orchestrator) SetWanted(wanted func(*snapshot.FileEntry) bool) error {
 	return nil
 }
 
-func (o *Orchestrator) wants(e *snapshot.FileEntry) bool {
-	return o.wanted == nil || o.wanted(e)
+// Wants reports whether an offered file is one this node fetches.
+func (o *Orchestrator) Wants(e *snapshot.FileEntry, offeredTip uint64) bool {
+	return o.wanted == nil || o.wanted(e, offeredTip)
+}
+
+// offeredBlockTip is the highest block the offer reaches. Read from the name
+// rather than the entry: a block file's range arrives in FromBlock/ToBlock from
+// the bootstrap path and in FromStep/ToStep from a V2 peer manifest, and a tip
+// read off either field is zero for the other sender. State and caplin files
+// measure in other units and do not contribute.
+func offeredBlockTip(entries []*snapshot.FileEntry) uint64 {
+	var tip uint64
+	for _, e := range entries {
+		if e == nil || e.Kind == snapshot.KindCaplin {
+			continue
+		}
+		info, isStateFile, ok := snaptype.ParseFileName("", e.Name)
+		if !ok || isStateFile {
+			continue
+		}
+		if info.To > tip {
+			tip = info.To
+		}
+	}
+	return tip
 }

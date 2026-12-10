@@ -85,6 +85,19 @@ bounded consumer has retired is correct behaviour on both sides. A consumer
 whose read frontier follows the catalogue has adopted the publisher's retention
 in place of its own.
 
+**So the offer narrows the fetch, not the other way round.** A span the node
+neither serves nor reads is one it pays disk and bandwidth to hold and can never
+answer from, so both doors stay shut: `mayFetch` is `serves || mayAdmit`, and a
+consumer with nothing to serve fetches only what it reads. The saving has to be
+safe as well as cheap, which is the second half of the rule — narrowing the
+fetch keeps every member the frontier would admit, so refusing a file can never
+become a hole in the listing.
+
+A window is placed against a tip, and a node bootstrapping has none of its own.
+The tip it uses is the highest the offer reaches: its own window, measured
+against a boundary the offer names. That is not the same as adopting the
+publisher's retention, and the difference is the whole of this section.
+
 ## The retirement process
 
 Retirement is the mechanism that moves the read frontier, and it is a pipeline.

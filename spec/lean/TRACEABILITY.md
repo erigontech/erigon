@@ -355,7 +355,7 @@ below the node's own frontier.
 |---|---|---|---|---|
 | `Retention.mayAdmit`, `Retention.holding_is_not_reading`, `Retention.a_served_span_is_not_in_the_read_listing` | `RETENTION.md` § Two retentions | `db/state/aggregator.go` `Aggregator.SetReadFrontier`, `db/state/inverted_index.go` `InvertedIndex.setReadFrontier` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
 | `Retention.frontierOf`, `Retention.an_archive_keeps_everything`, `Retention.a_bounded_class_keeps_only_its_window` | `RETENTION.md` § The frontier comes from the policy, not the disk | `execution/stagedsync/stage_execute.go` `historyRetireCutoffs` | `SpawnExecuteBlocksStage`, `PruneExecutionStage` ← staged sync | **full** |
-| `Retention.an_offer_does_not_widen_read_retention` | `RETENTION.md` § What the catalogue is for | — | — | **absent** |
+| `Retention.an_offer_does_not_widen_read_retention`, `Retention.fetchable`, `Retention.a_consumer_fetches_nothing_below_its_frontier`, `Retention.narrowing_the_fetch_keeps_every_readable_member` | `RETENTION.md` § What the catalogue is for | `db/snapshotsync/preverified_filter.go` `PruneKeeper`, `NewPruneKeeper`, `PruneKeeper.Keeps`, `node/components/storage/consumer_retention.go` `consumerRetention`, `node/components/storage/flow/orchestrator.go` `Orchestrator.Wants`, `offeredBlockTip` | `Provider.Initialize` ← storage component, `FilterPreverifiedByPruneMode` ← bootstrap | **full** |
 | `Retention.applyFrontier`, `Retention.the_record_does_not_follow_the_answer_down`, `Retention.a_rewind_lowers_the_answer`, `Retention.a_wider_window_lowers_the_answer`, `Retention.an_unbounded_answer_clears_the_record` | `RETENTION.md` § The frontier comes from the policy, not the disk | `db/state/aggregator.go` `Aggregator.SetReadFrontier`, `Aggregator.loadReadFrontiers` | `SpawnExecuteBlocksStage` ← staged sync, `Aggregator.OpenFolder` ← startup | **full** |
 
 `SetReadFrontier` takes the same `kv.RetireCutoffs` that drive `Retire`, which
@@ -364,30 +364,53 @@ exactly the set retirement removes. The frontier is a function of the prune mode
 and the stage's progress, so nothing on disk is an input — a file present below
 it does not move it, which is the whole point of the policy rules.
 
-`an_offer_does_not_widen_read_retention` has no code because the consumer side
-is the gap the failure exposed: `node/components/storage/flow` has no notion of
-prune or retention anywhere, so a bounded consumer still asks for whatever the
-catalogue names. Refusing admission keeps the reader correct; it does not stop
-the fetch, and stopping the fetch is the open work.
+`an_offer_does_not_widen_read_retention` now has code. Refusing admission keeps
+the reader correct and costs the disk and the bandwidth anyway, so the fetch is
+refused too: `consumerRetention` turns the node's prune mode into the
+orchestrator's `Wanted`, and the orchestrator supplies the only tip a consumer
+has before it syncs — the highest block the offer itself reaches. The safety
+half is `narrowing_the_fetch_keeps_every_readable_member`: whatever the frontier
+admits is still fetched, so the saving cannot become a hole.
 
-**Three implementations of what a node keeps.** `Retention` is formalised, so
-there should be one. There are three: `historyRetireCutoffs` in
+`mayFetch` is `serves || mayAdmit`, and `consumerRetention` implements it with
+`serves` constantly false, because nothing yet configures what a node serves
+beyond what it reads. That axis is where an archive contributor's deeper fetch
+enters when it gains a configuration.
+
+**Three implementations of what a node keeps, now two.** `Retention` is
+formalised, so there should be one. There were three: `historyRetireCutoffs` in
 `execution/stagedsync`, which `SetReadFrontier` and `Retire` both read;
-`FilterPreverifiedByPruneMode` in `db/snapshotsync`, which derives its own
+`FilterPreverifiedByPruneMode` in `db/snapshotsync`, which derived its own
 horizon for the bootstrap manifest; and the inline filter in `SyncSnapshots`,
-which derives another for the running download loop. Only the first is claimed
-here.
+which derives another for the running download loop.
 
-The second carries a stated reason — the two filters answer in different
-contexts, and at fresh bootstrap the head-anchored horizon collapses to "keep
-everything", which is the defect that put the filter there. That is the kind of
-justification the rule allows, but it is stated in a comment beside the code
-rather than against the rule, and it has not been read against `Retention`:
-`applyFrontier` distinguishes the policy's current answer from the recorded
-frontier, which is most of what the two contexts differ by — at fresh bootstrap
-there is no record yet, and "keep everything" is the right answer rather than a
-collapse. Collapsing the three is the open work on the fetch side, and the
-reason is what to check first.
+The consumer fetch would have been a fourth. Instead the bootstrap filter's
+per-file decision became `PruneKeeper`, which both manifest-side paths now ask —
+the bootstrap manifest and the running consumer — so the collapse happened where
+the fourth copy would have gone.
+
+What remains is two answers in two different units. `historyRetireCutoffs` works
+in txNums against the stage's progress, because that is what `Retire` selects
+by; `PruneKeeper` works in file names against a tip, because a file that is not
+on disk has no txNum coordinate the node can trust. They are the same policy read
+in the two coordinate systems retention spans, and the boundary between them is
+`Retention.frontierOf` applied to a tip either side can name.
+
+`SyncSnapshots`' inline filter is the third, and its stated reason holds: it is
+head-anchored and finer, pruning commitment and receipt history by their own
+windows rather than by `History`, which it can do because the node has frozen
+bodies on disk and can place each window in steps. `PruneKeeper` cannot, so its
+`History` axis is all-or-nothing and subsumes commitment and rcache history on
+the manifest path. The cost is a node that keeps commitment history refusing an
+offered copy and rebuilding it by executing — slower, never wrong. Reading that
+reason against the rule is what is left: the finer filter is the same policy at a
+third coordinate system, steps, and the three should meet at `frontierOf`.
+
+The same coarseness drops a domain file's own accessors, which live beside the
+history accessors and which the node then rebuilds locally. That is the
+bootstrap path's established trade and the running consumer now matches it,
+rather than a choice this change made; a keeper that told a `.bt` from a `.vi`
+would save the rebuild.
 
 **The rewind rules were a bar on code that existed, the code moved, and then the
 rule did.** `SpawnExecuteBlocksStage` passes the stage's current progress, so the

@@ -1058,6 +1058,14 @@ func (p *Provider) Initialize(deps Deps) error {
 			flow.NewInventoryStorage(deps.Inventory, validation.DefaultStage1ChainWithDisk(snapDir), snapDir),
 			logger,
 		)
+		if wanted := consumerRetention(config.Prune, p.ChainConfig); wanted != nil {
+			if err := p.Orchestrator.SetWanted(wanted); err != nil {
+				p.LifecycleDriver.Stop()
+				return fmt.Errorf("storage: orchestrator.SetWanted: %w", err)
+			}
+			logger.Info("[storage] fetching only what this node's retention lets it read",
+				"prune.mode", config.Prune.String())
+		}
 
 		// (C) Step 2: wire the post-Indexed callback. Storage now owns
 		// the file-open work that previously lived in
