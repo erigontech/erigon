@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/erigontech/mdbx-go/mdbx"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -77,6 +78,8 @@ import (
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
+	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/engineapi"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
@@ -302,11 +305,20 @@ func New(
 	stack.Config().ExecWorkerCount = config.Sync.ExecWorkerCount
 	rawChainDB, err := node.OpenDatabase(ctx, stack.Config(), dbcfg.ChainDB, "", false, logger)
 	if err != nil {
+		if errors.Is(err, mdbx.Invalid) || errors.Is(err, mdbx.Corrupted) {
+			return nil, fmt.Errorf("cannot open chaindata; remove the chaindata directory and run again with --chain: %w", err)
+		}
 		return nil, err
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
+	var storedIdentity storedChainIdentity
 
-	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) (err error) {
+		storedIdentity, err = checkChainIdentity(tx, config)
+		if err != nil {
+			return err
+		}
+
 		var notChanged bool
 
 		inConfig := config.PersistReceiptsCacheV2
@@ -344,7 +356,11 @@ func New(
 
 		return nil
 	}); err != nil {
+		rawChainDB.Close()
 		return nil, err
+	}
+	if storedIdentity.Kind == chainidentity.Known && !config.ExplicitChain && downloaderCfg != nil {
+		downloaderCfg.ChainName = config.Snapshot.ChainName
 	}
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
@@ -381,6 +397,39 @@ func New(
 	if err != nil {
 		return nil, err
 	}
+	privateChain := storedIdentity.Kind != chainidentity.Known || storedIdentity.Name != config.Snapshot.ChainName
+	if storedIdentity.Kind == chainidentity.Empty {
+		privateChain = chainidentity.Resolve(genesis.Hash(), chainConfig.ChainName) != chainidentity.Known || chainConfig.ChainName != config.Snapshot.ChainName
+	}
+	if privateChain {
+		config.Snapshot.ChainName = ""
+		if downloaderCfg != nil {
+			privateDownloaderCfg := *downloaderCfg
+			privateDownloaderCfg.ChainName = ""
+			privateDownloaderCfg.WebSeedUrls = nil
+			downloaderCfg = &privateDownloaderCfg
+		}
+		if !config.CaplinConfig.IsDevnet() {
+			config.CaplinConfig.NetworkId = clparams.CustomNetwork
+		}
+	} else {
+		_, _, networkID, err := clparams.GetConfigsByNetworkName(config.Snapshot.ChainName)
+		if err == nil {
+			config.CaplinConfig.NetworkId = networkID
+		} else {
+			config.CaplinConfig.NetworkId = clparams.CustomNetwork
+		}
+	}
+	if downloaderCfg != nil && downloaderCfg.ChainName != "" && downloaderCfg.WebSeedUrls == nil {
+		webseeds, ok := snapcfg.Webseeds(ctx, downloaderCfg.ChainName)
+		if ok {
+			if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
+				return nil, fmt.Errorf("parse webseed for chain %q: %w", downloaderCfg.ChainName, err)
+			}
+		}
+	}
+	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
+	config.InternalCL = embeddedCaplin
 	backend.chainConfig = chainConfig
 	backend.genesisBlock = genesis
 	backend.genesisHash = genesis.Hash()
@@ -397,7 +446,7 @@ func New(
 
 	// Check if we have an already initialized chain and fall back to
 	// that if so. Otherwise we need to generate a new genesis spec.
-	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, chainConfig, logger, segmentsBuildLimiter)
+	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, logger, segmentsBuildLimiter)
 	if err != nil {
 		return nil, err
 	}
@@ -916,8 +965,8 @@ func New(
 			config.Sync,
 			bbd,
 		),
-		config.InternalCL && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
-		config.InternalCL, // Suppress "no CL" warning when any embedded CL is active.
+		embeddedCaplin && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
+		embeddedCaplin, // Suppress "no CL" warning when any embedded CL is active.
 		config.Builder.EnabledPOS,
 		true, /* consuming */
 		backend.txPoolRpcClient,
@@ -927,8 +976,7 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+	if embeddedCaplin {
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if config.CaplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
@@ -1166,6 +1214,52 @@ func (s *Ethereum) shutterBlockState(ctx context.Context) (shutter.BlockState, e
 func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
+type storedChainIdentity struct {
+	Kind chainidentity.Kind
+	Name string
+}
+
+func checkChainIdentity(tx kv.Tx, config *ethconfig.Config) (storedChainIdentity, error) {
+	storedHash, storedName, err := rawdb.ReadGenesisIdentity(tx)
+	if err != nil {
+		return storedChainIdentity{}, fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
+	}
+	if storedHash == (common.Hash{}) {
+		return storedChainIdentity{Kind: chainidentity.Empty}, nil
+	}
+	identity := storedChainIdentity{Kind: chainidentity.Resolve(storedHash, storedName), Name: storedName}
+	if identity.Kind == chainidentity.Custom && !config.GenesisFromFile {
+		config.KeepStoredChainConfig = true
+	}
+	if config.GenesisFromFile {
+		suppliedHash, err := genesiswrite.GenesisHashWithOverrides(config.Genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
+		if err != nil {
+			return identity, err
+		}
+		if suppliedHash != storedHash {
+			return identity, &genesiswrite.GenesisMismatchError{Stored: storedHash, New: suppliedHash}
+		}
+		if identity.Kind == chainidentity.Known && !config.ExplicitChain {
+			config.Snapshot.ChainName = storedName
+		}
+		return identity, nil
+	}
+	if identity.Kind == chainidentity.Known && !config.ExplicitChain && config.Snapshot.ChainName == "" {
+		config.Snapshot.ChainName = storedName
+	}
+	switch identity.Kind {
+	case chainidentity.Known:
+		if storedName != config.Snapshot.ChainName {
+			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", storedName, config.Snapshot.ChainName)
+		}
+	case chainidentity.Custom:
+		if config.ExplicitChain && config.Snapshot.ChainName != networkname.Dev {
+			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", config.Snapshot.ChainName, storedHash)
+		}
+	}
+	return identity, nil
+}
+
 func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logger log.Logger, tracer *tracers.Tracer) (*chain.Config, *types.Block, error) {
 	var chainConfig *chain.Config
 	var genesisBlock *types.Block
@@ -1273,12 +1367,11 @@ func (s *Ethereum) NodesInfo(limit int) (*remoteproto.NodesInfoReply, error) {
 	return nodesInfo, nil
 }
 
-func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, chainConfig *chain.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (*freezeblocks.BlockReader, *blockio.BlockWriter, *blocksnapshots.RoSnapshots, kv.TemporalRwDB, error) {
-	snConfig.Snapshot.ChainName = chainConfig.ChainName
+func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (*freezeblocks.BlockReader, *blockio.BlockWriter, *blocksnapshots.RoSnapshots, kv.TemporalRwDB, error) {
 	allSnapshots := blocksnapshots.NewRoSnapshots(snConfig.Snapshot, dirs.Snap, logger)
 	blockReader := freezeblocks.NewBlockReader(allSnapshots)
 
-	_, knownSnapCfg := snapcfg.KnownCfg(chainConfig.ChainName)
+	_, knownSnapCfg := snapcfg.KnownCfg(snConfig.Snapshot.ChainName)
 	createNewSaltFileIfNeeded := snConfig.Snapshot.NoDownloader || snConfig.Snapshot.DisableDownloadE3 || !knownSnapCfg
 	if _, err := snaptype.LoadSalt(dirs.Snap, createNewSaltFileIfNeeded, logger); err != nil {
 		return nil, nil, nil, nil, err
@@ -1556,6 +1649,10 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) GenesisBlock() *types.Block {
+	return s.genesisBlock
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

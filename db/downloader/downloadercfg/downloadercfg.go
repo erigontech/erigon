@@ -137,6 +137,22 @@ func (cfg *Cfg) CloseTorrentLogFile() error {
 	return nil
 }
 
+func (cfg *Cfg) SetWebseeds(webseeds []string) (err error) {
+	if webseeds == nil {
+		return nil
+	}
+	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
+	for _, webseed := range webseeds {
+		var after string
+		after, err = snapcfg.WebseedToUrl(webseed)
+		if err != nil {
+			return err
+		}
+		cfg.WebSeedUrls = append(cfg.WebSeedUrls, after+"/")
+	}
+	return nil
+}
+
 // Before options/flags applied.
 func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// TODO: Add config dump in client status writer output...
@@ -312,16 +328,8 @@ func New(
 		LogPrefix:         "[Downloader] ",
 	}
 
-	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
-	for _, webseed := range webseeds {
-		var after string
-		after, err = snapcfg.WebseedToUrl(webseed)
-		if err != nil {
-			return
-		}
-		// WebSeed URLs must have a trailing slash if the implementation should append the file
-		// name. In Erigon they don't, in anacrolix/torrent they do for our use case.
-		cfg.WebSeedUrls = append(cfg.WebSeedUrls, after+"/")
+	if err = cfg.SetWebseeds(webseeds); err != nil {
+		return
 	}
 
 	for value := range opts.WebseedDownloadRateLimit.Iter {

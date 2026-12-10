@@ -132,15 +132,6 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		return nil, nil, storedErr
 	}
 
-	applyOverrides := func(config *chain.Config) {
-		if overrideOsakaTime != nil {
-			config.OsakaTime = overrideOsakaTime
-		}
-		if overrideAmsterdamTime != nil {
-			config.AmsterdamTime = overrideAmsterdamTime
-		}
-	}
-
 	custom := genesis != nil
 	if genesis == nil && (storedHash == common.Hash{}) {
 		logger.Info("Writing main-net genesis block")
@@ -152,7 +143,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		g := *genesis
 		g.Config = g.Config.Copy()
 		genesis = &g
-		applyOverrides(genesis.Config)
+		applyConfigOverrides(genesis.Config, overrideOsakaTime, overrideAmsterdamTime)
 	}
 
 	if (storedHash == common.Hash{}) {
@@ -191,7 +182,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
 	// overrides go onto a copy or they rewrite the schedule for every later reader.
 	newCfg := configOrDefault(genesis, chainName, storedHash).Copy()
-	applyOverrides(newCfg)
+	applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	storedCfg, storedErr := rawdb.ReadChainConfig(tx, storedHash)
 	if storedErr != nil {
 		return newCfg, nil, storedErr
@@ -228,7 +219,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		// storedCfg is the receiver of CheckCompatible below, so overriding it in
 		// place would compare it against itself and find no conflict.
 		newCfg = storedCfg.Copy()
-		applyOverrides(newCfg)
+		applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	}
 	// The ordering check runs here, not on configOrDefault's result: under
 	// keepStoredChainConfig that one is discarded, so validating it rejects a schedule
@@ -262,6 +253,27 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		return newCfg, nil, err
 	}
 	return newCfg, storedGenesis, nil
+}
+
+func GenesisHashWithOverrides(genesis *types.Genesis, overrideOsakaTime, overrideAmsterdamTime *uint64) (common.Hash, error) {
+	g := *genesis
+	g.Config = g.Config.Copy()
+	applyConfigOverrides(g.Config, overrideOsakaTime, overrideAmsterdamTime)
+	block, txState, err := GenesisToBlock(&g)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	txState.Close()
+	return block.Hash(), nil
+}
+
+func applyConfigOverrides(config *chain.Config, overrideOsakaTime, overrideAmsterdamTime *uint64) {
+	if overrideOsakaTime != nil {
+		config.OsakaTime = overrideOsakaTime
+	}
+	if overrideAmsterdamTime != nil {
+		config.AmsterdamTime = overrideAmsterdamTime
+	}
 }
 
 func sameUint256(a, b *uint256.Int) bool {

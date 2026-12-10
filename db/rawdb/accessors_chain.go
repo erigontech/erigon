@@ -55,7 +55,22 @@ func ReadCanonicalHash(db kv.Getter, number uint64) (common.Hash, error) {
 	if len(data) == 0 {
 		return common.Hash{}, nil
 	}
+	if len(data) != length.Hash {
+		return common.Hash{}, fmt.Errorf("invalid canonical hash length: got %d, want %d", len(data), length.Hash)
+	}
 	return common.BytesToHash(data), nil
+}
+
+func ReadGenesisIdentity(db kv.Getter) (common.Hash, string, error) {
+	genesis, err := ReadCanonicalHash(db, 0)
+	if err != nil || genesis == (common.Hash{}) {
+		return genesis, "", err
+	}
+	config, err := ReadChainConfig(db, genesis)
+	if err != nil || config == nil {
+		return genesis, "", err
+	}
+	return genesis, config.ChainName, nil
 }
 
 // WriteCanonicalHash stores the hash assigned to a canonical block number.

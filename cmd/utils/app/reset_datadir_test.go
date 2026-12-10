@@ -19,7 +19,9 @@ package app
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -28,6 +30,8 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -37,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/chain/spec"
 )
 
 // writeChainMetadata is a test helper that writes a genesis canonical hash and chain config
@@ -82,8 +87,8 @@ func TestGetChainNameFromChainData_OldSchema(t *testing.T) {
 
 	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err, "should not fail on a DB with only metadata tables")
-	require.True(t, result.Ok, "chain name should be detected")
-	require.Equal(t, "mainnet", result.Value)
+	require.NotEqual(t, common.Hash{}, result.Hash, "chain name should be detected")
+	require.Equal(t, "mainnet", result.Name)
 }
 
 // TestGetChainNameFromChainData_CurrentSchema verifies the happy path: a fully migrated
@@ -105,8 +110,8 @@ func TestGetChainNameFromChainData_CurrentSchema(t *testing.T) {
 
 	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err, "should not fail on a current-schema DB")
-	require.True(t, result.Ok)
-	require.Equal(t, "mainnet", result.Value)
+	require.NotEqual(t, common.Hash{}, result.Hash)
+	require.Equal(t, "mainnet", result.Name)
 }
 
 // TestGetChainNameFromChainData_NonMainnet verifies that chain detection is not hardcoded to
@@ -127,8 +132,8 @@ func TestGetChainNameFromChainData_NonMainnet(t *testing.T) {
 
 	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err)
-	require.True(t, result.Ok)
-	require.Equal(t, "sepolia", result.Value)
+	require.NotEqual(t, common.Hash{}, result.Hash)
+	require.Equal(t, "sepolia", result.Name)
 }
 
 // TestGetChainNameFromChainData_EmptyDB verifies behaviour when the database exists but
@@ -149,7 +154,7 @@ func TestGetChainNameFromChainData_EmptyDB(t *testing.T) {
 	// No chain metadata written — the function should return Ok=false with no error.
 	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err)
-	require.False(t, result.Ok, "empty DB should not yield a chain name")
+	require.Equal(t, common.Hash{}, result.Hash, "empty DB should not yield a chain name")
 }
 
 // TestGetChainNameFromChainData_NonExistentDir verifies graceful handling when the
@@ -161,7 +166,7 @@ func TestGetChainNameFromChainData_NonExistentDir(t *testing.T) {
 
 	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.Error(t, err)
-	require.False(t, result.Ok)
+	require.Equal(t, common.Hash{}, result.Hash)
 }
 
 func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
@@ -213,4 +218,335 @@ func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
 	}
 	require.NoError(t, cmd.Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
 	require.Equal(t, statecfg.DefaultCommitmentV3, statecfg.ExperimentalCommitmentV3, "reset is the way off the legacy trie, so the legacy files must not select the manifest")
+}
+
+const (
+	resetManifest = "'salt-blocks.txt' = 'dadadadadadadadadadadadadadadadadadadada'\n"
+	localHeaders  = "v1.1-000000-000100-headers.seg"
+)
+
+func resetCase(t *testing.T, name string, check func(*testing.T, datadir.Dirs)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		const child = "ERIGON_RESET_TEST_CASE"
+		if os.Getenv(child) != t.Name() {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+			cmd.Env = append(os.Environ(), child+"="+t.Name(), "TMPDIR="+t.TempDir())
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			return
+		}
+		dirs := datadir.Open(t.TempDir())
+		require.NoError(t, os.Mkdir(dirs.Snap, 0o700))
+		for path, contents := range map[string]string{
+			dirs.PreverifiedPath():                      resetManifest,
+			filepath.Join(dirs.Snap, "salt-blocks.txt"): "salt",
+			filepath.Join(dirs.Snap, localHeaders):      "local headers",
+		} {
+			require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+		}
+		check(t, dirs)
+	})
+}
+
+func writeResetDB(t *testing.T, dirs datadir.Dirs, write func(kv.RwTx) error) {
+	t.Helper()
+	db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).WithTableCfg(ChaindataSchemaForGenesis).Open(t.Context())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), write))
+	addResetSentinel(t, dirs)
+}
+
+func writeResetIdentity(t *testing.T, dirs datadir.Dirs, name string, hash common.Hash) {
+	t.Helper()
+	cfg := &chain.Config{ChainName: name, ChainID: uint256.NewInt(12345)}
+	if spec, err := chainspec.ChainSpecByName(name); err == nil {
+		cfg.ChainID = spec.Config.ChainID
+	}
+	writeResetDB(t, dirs, func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, hash, cfg)
+	})
+}
+
+func runSnapshotsReset(t *testing.T, dirs datadir.Dirs, chainFlag string) error {
+	t.Helper()
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	args := []string{"--log.dir.disable"}
+	if chainFlag != "" {
+		args = append(args, "--chain="+chainFlag)
+	}
+	args = append(args, "snapshots", "reset", "--datadir", dirs.DataDir, "--preverified", "local")
+	return runErigonCommand(args...)
+}
+
+func requireResetFile(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, want, string(data), "%s", path)
+}
+
+func requireNoReset(t *testing.T, dirs datadir.Dirs, hasDB bool) {
+	t.Helper()
+	require.Empty(t, os.Getenv(snapcfg.RemotePreverifiedEnvKey), "reset entered the local manifest loader")
+	requireResetFile(t, dirs.PreverifiedPath(), resetManifest)
+	requireResetFile(t, filepath.Join(dirs.Snap, localHeaders), "local headers")
+	requireResetFile(t, filepath.Join(dirs.Snap, "salt-blocks.txt"), "salt")
+	if hasDB {
+		require.FileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+		requireResetFile(t, filepath.Join(dirs.Chaindata, "reset-sentinel"), "chain data")
+	} else {
+		require.NoDirExists(t, dirs.Chaindata)
+	}
+}
+
+func addResetSentinel(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "reset-sentinel"), []byte("chain data"), 0o600))
+}
+
+func requireResetByChain(t *testing.T, dirs datadir.Dirs, chainFlag, wantChain string) {
+	t.Helper()
+	err := runSnapshotsReset(t, dirs, chainFlag)
+	require.NoError(t, err)
+	require.Equal(t, dirs.PreverifiedPath(), os.Getenv(snapcfg.RemotePreverifiedEnvKey))
+	require.Equal(t, resetManifest, string(snapcfg.GetToml(wantChain)), "manifest for %s", wantChain)
+	requireResetFile(t, filepath.Join(dirs.Snap, "salt-blocks.txt"), "salt")
+	require.NoFileExists(t, filepath.Join(dirs.Snap, localHeaders))
+	require.NoFileExists(t, dirs.PreverifiedPath())
+	require.NoDirExists(t, dirs.Chaindata)
+}
+
+func requireWrongResetChain(t *testing.T, dirs datadir.Dirs, stored, flag chainspec.Spec) {
+	t.Helper()
+	writeResetIdentity(t, dirs, stored.Name, stored.GenesisHash)
+
+	err := runSnapshotsReset(t, dirs, flag.Name)
+	require.Errorf(t, err, "expected wrong-chain error, got %v", err)
+	message := strings.ToLower(strings.ReplaceAll(err.Error(), dirs.DataDir, ""))
+	require.Contains(t, message, stored.Name)
+	require.Contains(t, message, flag.Name)
+	requireNoReset(t, dirs, true)
+}
+
+func TestResetRejectsDifferentChain(t *testing.T) {
+	for _, pair := range [][2]chainspec.Spec{{chainspec.Sepolia, chainspec.Mainnet}, {chainspec.Hoodi, chainspec.Sepolia}} {
+		resetCase(t, pair[0].Name, func(t *testing.T, dirs datadir.Dirs) {
+			requireWrongResetChain(t, dirs, pair[0], pair[1])
+		})
+	}
+}
+
+func TestResetDistinguishesChainsWithSharedGenesis(t *testing.T) {
+	require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
+	for _, pair := range [][2]chainspec.Spec{{chainspec.Bloatnet, chainspec.Mainnet}, {chainspec.Mainnet, chainspec.Bloatnet}} {
+		resetCase(t, pair[0].Name, func(t *testing.T, dirs datadir.Dirs) {
+			requireWrongResetChain(t, dirs, pair[0], pair[1])
+		})
+	}
+}
+
+func TestResetRejectsCustomGenesis(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored, flag string
+		hash               common.Hash
+	}{
+		{"private", "private", "mainnet", common.HexToHash("0xfade")},
+		{"claimed_mainnet", "mainnet", "mainnet", common.HexToHash("0xbeef")},
+		{"wrong_stored_name", "mainnet", "mainnet", chainspec.Sepolia.GenesisHash},
+		{"flag_matches_hash_only", "mainnet", "sepolia", chainspec.Sepolia.GenesisHash},
+		{"wrong_name_implicit", "sepolia", "", chainspec.Mainnet.GenesisHash},
+		{"empty_name", "", "sepolia", chainspec.Sepolia.GenesisHash},
+		{"dev", "dev", "dev", chainspec.Mainnet.GenesisHash},
+		{"missing_config", "", "mainnet", chainspec.Mainnet.GenesisHash},
+	} {
+		resetCase(t, tc.name, func(t *testing.T, dirs datadir.Dirs) {
+			if tc.name == "missing_config" {
+				writeResetDB(t, dirs, func(tx kv.RwTx) error { return rawdb.WriteCanonicalHash(tx, tc.hash, 0) })
+			} else {
+				writeResetIdentity(t, dirs, tc.stored, tc.hash)
+			}
+
+			err := runSnapshotsReset(t, dirs, tc.flag)
+			require.Errorf(t, err, "expected custom genesis error, got %v", err)
+			require.Regexp(t, "(?i)custom|genesis|unrecogni[sz]ed chain", strings.ReplaceAll(err.Error(), dirs.DataDir, ""))
+			requireNoReset(t, dirs, true)
+		})
+	}
+}
+
+func TestResetUsesStoredChain(t *testing.T) {
+	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Hoodi, chainspec.Bloatnet} {
+		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {
+			writeResetIdentity(t, dirs, spec.Name, spec.GenesisHash)
+			requireResetByChain(t, dirs, "", spec.Name)
+		})
+	}
+}
+
+func TestResetAcceptsMatchingChain(t *testing.T) {
+	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Mainnet, chainspec.Bloatnet} {
+		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {
+			writeResetIdentity(t, dirs, spec.Name, spec.GenesisHash)
+			requireResetByChain(t, dirs, spec.Name, spec.Name)
+		})
+	}
+}
+
+func TestResetEmptyDatadirRequiresChain(t *testing.T) {
+	for _, shape := range []string{"no_chaindata", "no_block_zero"} {
+		for _, flag := range []string{"", "sepolia", "hoodi"} {
+			resetCase(t, shape+"_"+flag, func(t *testing.T, dirs datadir.Dirs) {
+				hasDB := shape == "no_block_zero"
+				if hasDB {
+					writeResetDB(t, dirs, func(kv.RwTx) error { return nil })
+				}
+				if flag != "" {
+					requireResetByChain(t, dirs, flag, flag)
+					return
+				}
+				err := runSnapshotsReset(t, dirs, "")
+				require.Errorf(t, err, "expected missing chain flag error, got %v", err)
+				require.Regexp(t, "(?i)--chain|chain flag", err.Error())
+				requireNoReset(t, dirs, hasDB)
+			})
+		}
+	}
+}
+
+func writeUnreadableResetDB(t *testing.T, dirs datadir.Dirs, badConfig bool) {
+	t.Helper()
+	if badConfig {
+		hash := chainspec.Sepolia.GenesisHash
+		writeResetDB(t, dirs, func(tx kv.RwTx) error {
+			if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
+				return err
+			}
+			return tx.Put(kv.ConfigTable, hash[:], []byte("{"))
+		})
+	} else {
+		require.NoError(t, os.Mkdir(dirs.Chaindata, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), []byte("invalid MDBX"), 0o600))
+		addResetSentinel(t, dirs)
+	}
+}
+
+func TestResetExplainsUnreadableChaindata(t *testing.T) {
+	for _, kind := range []string{"open", "read"} {
+		for _, flag := range []string{"", "mainnet"} {
+			resetCase(t, kind+"_"+flag, func(t *testing.T, dirs datadir.Dirs) {
+				writeUnreadableResetDB(t, dirs, kind == "read")
+				err := runSnapshotsReset(t, dirs, flag)
+				require.Errorf(t, err, "expected chaindata recovery error, got %v", err)
+				message := strings.ToLower(err.Error())
+				require.Regexp(t, "remove|delet|rm -", message)
+				require.Contains(t, message, "chaindata")
+				require.Regexp(t, "run|retry|repeat|try again|invoke|restart|snapshots reset|then (use|pass|specify)", message)
+				require.Contains(t, message, "--chain")
+				requireNoReset(t, dirs, true)
+			})
+		}
+	}
+}
+
+func TestResetLocksBeforeReadingChaindata(t *testing.T) {
+	for _, flag := range []string{"", "mainnet"} {
+		resetCase(t, "locked_"+flag, func(t *testing.T, dirs datadir.Dirs) {
+			writeUnreadableResetDB(t, dirs, true)
+			lockFile := filepath.Join(dirs.Chaindata, "mdbx.lck")
+			require.NoError(t, dir.RemoveAll(lockFile))
+			unlock, err := dirs.TryFlock()
+			require.NoError(t, err)
+			defer unlock()
+			err = runSnapshotsReset(t, dirs, flag)
+			require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+			require.NoFileExists(t, lockFile, "reset opened MDBX while the datadir lock was held")
+			requireNoReset(t, dirs, true)
+		})
+	}
+}
+
+func TestResetRequiresPublishedSnapshots(t *testing.T) {
+	for _, name := range []string{chainspec.Test.Name, "private-network"} {
+		resetCase(t, name, func(t *testing.T, dirs datadir.Dirs) {
+			hasDB := name == chainspec.Test.Name
+			if hasDB {
+				writeResetIdentity(t, dirs, name, chainspec.Test.GenesisHash)
+			}
+			t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+			require.NoError(t, snapcfg.LoadPreverified(t.Context(), "local", &dirs, name, ""))
+			require.Equal(t, resetManifest, string(snapcfg.GetToml(name)))
+			_, known := snapcfg.KnownCfg(name)
+			require.True(t, known, "local manifest registered %s", name)
+
+			err := runSnapshotsReset(t, dirs, name)
+			require.Errorf(t, err, "expected unpublished snapshot source error, got %v", err)
+			message := strings.ToLower(strings.ReplaceAll(err.Error(), dirs.DataDir, ""))
+			require.Contains(t, message, name)
+			require.Regexp(t, "snapshot|preverified|publish|source", message)
+			requireNoReset(t, dirs, hasDB)
+		})
+	}
+}
+
+func TestResetRejectsMalformedBlockZeroHash(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"truncated", []byte{0}},
+		{"oversized", append([]byte{1}, chainspec.Sepolia.GenesisHash[:]...)},
+	} {
+		resetCase(t, tc.name, func(t *testing.T, dirs datadir.Dirs) {
+			writeResetDB(t, dirs, func(tx kv.RwTx) error {
+				if err := tx.Put(kv.HeaderCanonical, hexutil.EncodeTs(0), tc.value); err != nil {
+					return err
+				}
+				return rawdb.WriteChainConfig(tx, chainspec.Sepolia.GenesisHash, chainspec.Sepolia.Config)
+			})
+			err := runSnapshotsReset(t, dirs, "sepolia")
+			_, statErr := os.Stat(filepath.Join(dirs.Chaindata, "reset-sentinel"))
+			if os.IsNotExist(statErr) {
+				t.Fatalf("reset deleted chaindata with a %d-byte block 0 hash (error %v)", len(tc.value), err)
+			}
+			require.Error(t, err)
+			requireNoReset(t, dirs, true)
+		})
+	}
+}
+
+func TestResetRejectsDanglingDatabaseLink(t *testing.T) {
+	for _, entry := range []string{"chaindata", "mdbx.dat"} {
+		resetCase(t, entry, func(t *testing.T, dirs datadir.Dirs) {
+			link := dirs.Chaindata
+			if entry == "mdbx.dat" {
+				require.NoError(t, os.Mkdir(dirs.Chaindata, 0o700))
+				link = filepath.Join(dirs.Chaindata, entry)
+			}
+			require.NoError(t, os.Symlink(filepath.Join(dirs.DataDir, "offline-volume"), link))
+			err := runSnapshotsReset(t, dirs, "mainnet")
+			_, statErr := os.Stat(filepath.Join(dirs.Snap, localHeaders))
+			if os.IsNotExist(statErr) {
+				t.Fatalf("reset deleted local headers with a dangling %s link", entry)
+			}
+			require.Error(t, err)
+			require.Empty(t, os.Getenv(snapcfg.RemotePreverifiedEnvKey))
+			_, err = os.Lstat(link)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestResetReturnsUnreadableCause(t *testing.T) {
+	resetCase(t, "invalid_config", func(t *testing.T, dirs datadir.Dirs) {
+		writeUnreadableResetDB(t, dirs, true)
+		err := runErigonCommand("--log.dir.disable", "--log.console.verbosity=error", "--chain=mainnet",
+			"snapshots", "reset", "--datadir", dirs.DataDir, "--preverified", "local")
+		require.Error(t, err)
+		require.Contains(t, strings.ReplaceAll(err.Error(), dirs.Chaindata, "chaindata"), "invalid chain config JSON")
+	})
 }

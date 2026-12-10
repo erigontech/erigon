@@ -2183,6 +2183,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 
 	cfg.Dirs = nodeConfig.Dirs
+	cfg.ExplicitChain = ctx.IsSet(ChainFlag.Name)
 	cfg.Snapshot.KeepBlocks = ctx.Bool(SnapKeepBlocksFlag.Name)
 	cfg.Snapshot.ProduceE2 = !ctx.Bool(SnapStopFlag.Name)
 	cfg.Snapshot.ProduceE3 = !ctx.Bool(SnapStateStopFlag.Name)
@@ -2326,7 +2327,10 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
 
-	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
+	if _, _, networkID, err := clparams.GetConfigsByNetworkName(chain); err == nil {
+		cfg.CaplinConfig.NetworkId = networkID
+		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
+	} else if cfg.CaplinConfig.IsDevnet() || chain == "" {
 		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
 	}
 
@@ -2346,10 +2350,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if ctx.IsSet(WebSeedsFlag.Name) {
 			// Unfortunately we don't take webseed URL here in the native format.
 			webseedsList = common.CliString2Array(ctx.String(WebSeedsFlag.Name))
-		} else {
-			if known, ok := snapcfg.Webseeds(nodeCtx, chain); ok {
-				webseedsList = append(webseedsList, known...)
-			}
 		}
 		downloaderCfg, err = downloadercfg.New(
 			nodeCtx,
