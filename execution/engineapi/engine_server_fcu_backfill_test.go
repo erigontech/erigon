@@ -159,18 +159,16 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 			engine.rejected = rejected.Hash()
 			status := forkchoiceV2AndWait(t, srv, head.Hash())
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			t.Run("latest valid ancestor", func(t *testing.T) {
-				require.Equal(t, wantAncestor, status.LatestValidHash)
-			})
-			t.Run("stored bodies", func(t *testing.T) {
-				fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
-				requireBodiesServedByHash(t, fresh, []bool{true, false, false, false}, parent.Hash(), rejected.Hash(), child.Hash(), head.Hash())
-				require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
-					body, err := rawdb.ReadRawBody(tx, rejected.Hash(), rejected.NumberU64())
-					require.Nil(t, body)
-					return err
-				}))
-			})
+			require.Equal(t, wantAncestor, status.LatestValidHash)
+
+			fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
+			requireBodiesServedByHash(t, fresh, []bool{true, false, false, false}, parent.Hash(), rejected.Hash(), child.Hash(), head.Hash())
+			require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+				body, err := rawdb.ReadRawBody(tx, rejected.Hash(), rejected.NumberU64())
+				require.Nil(t, body)
+				return err
+			}))
+
 			if !tc.parentValidated {
 				require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
 			}
