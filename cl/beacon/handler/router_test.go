@@ -17,6 +17,8 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +31,8 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 )
 
 func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
@@ -75,6 +79,34 @@ func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBeaconRouterHonorsLargerEndpointLimits(t *testing.T) {
+	handler := &ApiHandler{
+		routerCfg:      &beacon_router_configuration.RouterConfiguration{Beacon: true},
+		beaconChainCfg: &clparams.MainnetBeaconConfig,
+	}
+	post := func(path string, version clparams.StateVersion, value []byte) *httptest.ResponseRecorder {
+		body := io.MultiReader(bytes.NewReader(value), io.LimitReader(publishingPadding{}, defaultRequestBodyLimit))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Eth-Consensus-Version", version.String())
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		return resp
+	}
+
+	t.Run("pool attestations", func(t *testing.T) {
+		resp := post("/eth/v2/beacon/pool/attestations", clparams.ElectraVersion, []byte("[]"))
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	})
+	t.Run("block publishing", func(t *testing.T) {
+		block, err := json.Marshal(cltypes.NewDenebSignedBeaconBlock(handler.beaconChainCfg, clparams.FuluVersion))
+		require.NoError(t, err)
+		resp := post("/eth/v2/beacon/blocks", clparams.FuluVersion, block)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), "block integration service unavailable")
+	})
 }
 
 func TestBuilderRoutes(t *testing.T) {

@@ -622,6 +622,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxCommitteesPerSlot = 2
 	cfg.MaxValidatorsPerCommittee = 3
+	committeeSeats := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
 	ctrl := gomock.NewController(t)
 	exitService := services_mock.NewMockVoluntaryExitService(ctrl)
 	exitService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
@@ -651,11 +652,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	}{
 		{
 			name: "v1 attestations", post: handler.PostEthV1BeaconPoolAttestations, body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
+			limit: poolBodyLimit(t, committeeSeats, attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
 		},
 		{
 			name: "v2 attestations", post: handler.PostEthV2BeaconPoolAttestations, version: "electra", body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
+			limit: poolBodyLimit(t, committeeSeats, singleAttestationJSONBytes),
 		},
 		{
 			name: "voluntary exit", post: handler.PostEthV1BeaconPoolVoluntaryExits, body: exit,
@@ -671,7 +672,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		},
 		{
 			name: "aggregates and proofs", post: handler.PostEthV1ValidatorAggregatesAndProof, body: emptyList,
-			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(&cfg))),
+			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(committeeSeats)),
 		},
 		{
 			name: "sync committee messages", post: handler.PostEthV1BeaconPoolSyncCommittees, body: emptyList,
@@ -768,15 +769,16 @@ func TestDecodeJSONListFraming(t *testing.T) {
 		{"null list", "null", true},
 		{"empty list", "[]", true},
 		{"trailing whitespace", "[1]\t\r\n ", true},
-		{"null item", "[null]", false},
 		{"missing end", "[1", false},
 		{"wrong end", "[1}", false},
 		{"second value", "[]{}", false},
 		{"non-JSON whitespace", "[]\u00a0", false},
+		{"top-level scalar", "1", false},
+		{"top-level object", "{}", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
-			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 1)
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
 			if !tc.want {
 				require.Error(t, err)
 				require.Nil(t, items)
@@ -786,6 +788,22 @@ func TestDecodeJSONListFraming(t *testing.T) {
 			encoded, err := json.Marshal(items)
 			require.NoError(t, err)
 			require.JSONEq(t, tc.body, string(encoded))
+		})
+	}
+}
+
+func TestDecodeJSONListErrors(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
+		{"extra item", `[1,2,"`, "request allows at most 2 items"},
+		{"trailing value", `[]"`, "after top-level value"},
+		{"null item", "[1,null]", "element at index 1 is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, items)
 		})
 	}
 }
@@ -871,9 +889,6 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 	}
 }
 
-// TestPoolBodyLimitElementCounts pins the element counts behind the pool body limits on the mainnet
-// configuration: TestPostPoolBodyLimits uses a single-validator config and derives its expectations from the
-// same helpers as production, so a wrong count factor would not fail it.
 func TestPoolBodyLimitElementCounts(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	perSlot := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee

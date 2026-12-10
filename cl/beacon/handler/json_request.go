@@ -62,6 +62,10 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 		list = make([]*T, 0)
 		for dec.More() {
 			if uint64(len(list)) >= maxItems {
+				// More can return true on a read error. Check for input without decoding another item.
+				if _, err := firstRemainingJSONByte(dec, body); err != nil {
+					return nil, err
+				}
 				return nil, fmt.Errorf("request allows at most %d items", maxItems)
 			}
 			var item *T
@@ -80,24 +84,26 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	default:
 		return nil, errors.New("expected a JSON array")
 	}
-	if err := checkJSONBodyEnd(io.MultiReader(dec.Buffered(), body)); err != nil {
+	c, err := firstRemainingJSONByte(dec, body)
+	if err == nil {
+		return nil, fmt.Errorf("invalid character %q after top-level value", c)
+	}
+	if !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	return list, nil
 }
 
-func checkJSONBodyEnd(tail io.Reader) error {
+func firstRemainingJSONByte(dec *json.Decoder, body io.Reader) (byte, error) {
+	tail := io.MultiReader(dec.Buffered(), body)
 	var buf [4096]byte
 	for {
 		n, err := tail.Read(buf[:])
 		if extra := bytes.TrimLeft(buf[:n], " \t\r\n"); len(extra) != 0 {
-			return fmt.Errorf("invalid character %q after top-level value", extra[0])
-		}
-		if err == io.EOF {
-			return nil
+			return extra[0], nil
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 }
