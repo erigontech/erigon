@@ -734,16 +734,36 @@ func TestGloasForkChoiceKeepsRejectedUntrackedParent(t *testing.T) {
 func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name                        string
-		full                        bool
-		status                      execution_client.PayloadStatus
+		headVariant                 cltypes.PayloadStatus
+		reply                       engine_types.EngineStatus
+		wantParent, wantChild       execution_client.PayloadStatus
 		invalidateChildDuringUpdate bool
 	}{
-		{"valid full", true, execution_client.PayloadStatusValidated, false},
-		{"valid empty", false, execution_client.PayloadStatusValidated, false},
-		{"invalid full", true, execution_client.PayloadStatusInvalidated, false},
-		{"invalid empty", false, execution_client.PayloadStatusInvalidated, false},
-		{"invalid full after newPayload", true, execution_client.PayloadStatusInvalidated, true},
-		{"syncing", true, execution_client.PayloadStatusNotValidated, false},
+		{
+			name: "valid full", headVariant: cltypes.PayloadStatusFull, reply: engine_types.ValidStatus,
+			wantParent: execution_client.PayloadStatusValidated, wantChild: execution_client.PayloadStatusValidated,
+		},
+		{
+			name: "valid empty", headVariant: cltypes.PayloadStatusEmpty, reply: engine_types.ValidStatus,
+			wantParent: execution_client.PayloadStatusValidated, wantChild: execution_client.PayloadStatusNotValidated,
+		},
+		{
+			name: "invalid full", headVariant: cltypes.PayloadStatusFull, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+		},
+		{
+			name: "invalid empty", headVariant: cltypes.PayloadStatusEmpty, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+		},
+		{
+			name: "invalid full after newPayload", headVariant: cltypes.PayloadStatusFull, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+			invalidateChildDuringUpdate: true,
+		},
+		{
+			name: "syncing", headVariant: cltypes.PayloadStatusFull, reply: engine_types.SyncingStatus,
+			wantParent: execution_client.PayloadStatusNotValidated, wantChild: execution_client.PayloadStatusNotValidated,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, graph, parentRoot, parent, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
@@ -762,18 +782,19 @@ func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 			wantHead := parentPayload.BlockHash
 			payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
 			store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusNotValidated, nil)
-			if tc.full {
+			if tc.headVariant == cltypes.PayloadStatusFull {
 				graph.envelopes[childRoot] = &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}}
 				wantHead = bid.BlockHash
 			}
 			head, slot, err := store.GetHeadNode()
 			require.NoError(t, err)
 			require.EqualValues(t, childRoot, head.Root)
+			require.Equal(t, tc.headVariant, head.PayloadStatus)
 			require.Equal(t, wantHead, store.GetHeadExecutionHash(head))
 			require.True(t, store.IsNodeOptimistic(head))
 
-			engine.forkChoiceValid = tc.status == execution_client.PayloadStatusValidated
-			if tc.status == execution_client.PayloadStatusInvalidated {
+			engine.forkChoiceValid = tc.reply == engine_types.ValidStatus
+			if tc.reply == engine_types.InvalidStatus {
 				engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: parentPayload.ParentHash}
 			}
 			if tc.invalidateChildDuringUpdate {
@@ -787,8 +808,8 @@ func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 			require.Equal(t, []common.Hash{wantHead}, engine.forkChoiceHeads)
 			status, found := store.GetRecentExecutionPayloadStatusByRoot(parentRoot)
 			require.True(t, found)
-			require.Equal(t, tc.status, status)
-			if tc.status == execution_client.PayloadStatusInvalidated {
+			require.Equal(t, tc.wantParent, status)
+			if tc.reply == engine_types.InvalidStatus {
 				require.ErrorIs(t, err, errHeadSuperseded)
 				require.NotEqual(t, wantHead, store.LastExecutionHead())
 				next, _, err := store.GetHeadNode()
@@ -798,13 +819,9 @@ func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, wantHead, store.LastExecutionHead())
 			}
-			wantChild := tc.status
-			if !tc.full && tc.status == execution_client.PayloadStatusValidated {
-				wantChild = execution_client.PayloadStatusNotValidated
-			}
 			childStatus, found := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
 			require.True(t, found)
-			require.Equal(t, wantChild, childStatus)
+			require.Equal(t, tc.wantChild, childStatus)
 		})
 	}
 }
