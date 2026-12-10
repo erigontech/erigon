@@ -92,38 +92,32 @@ func (v StateVersion) AfterOrEqual(other StateVersion) bool {
 
 // stringToClVersion converts the string to the current state version.
 func StringToClVersion(s string) (StateVersion, error) {
+	var version StateVersion
 	switch s {
 	case "phase0":
-		return Phase0Version, nil
+		version = Phase0Version
 	case "altair":
-		return AltairVersion, nil
+		version = AltairVersion
 	case "bellatrix":
-		return BellatrixVersion, nil
+		version = BellatrixVersion
 	case "capella":
-		return CapellaVersion, nil
+		version = CapellaVersion
 	case "deneb":
-		return DenebVersion, nil
+		version = DenebVersion
 	case "electra":
-		return ElectraVersion, nil
+		version = ElectraVersion
 	case "fulu":
-		return FuluVersion, nil
+		version = FuluVersion
 	case "gloas":
-		return GloasVersion, nil
+		version = GloasVersion
 	case "heze":
-		return HezeVersion, nil
+		version = HezeVersion
 	case "eip8483":
-		return EIP8483Version, nil
+		version = EIP8483Version
 	case "pq":
-		return PQVersion, nil
+		version = PQVersion
 	default:
 		return 0, fmt.Errorf("unsupported fork version %s", s)
-	}
-}
-
-func StringToImplementedClVersion(s string) (StateVersion, error) {
-	version, err := StringToClVersion(s)
-	if err != nil {
-		return 0, err
 	}
 	if version > HighestImplementedStateVersion {
 		return 0, fmt.Errorf("unsupported fork version %s", s)

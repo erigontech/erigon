@@ -838,3 +838,25 @@ func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
 	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
 	require.ErrorIs(t, err, ErrGloasCannotBlind)
 }
+
+func TestBeaconBodyDecodeRejectsUnimplementedVersions(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	encoded, err := gloasBodyRootCacheTestBody(t).EncodeSSZ(nil)
+	require.NoError(t, err)
+	decoders := map[string]func(*BeaconBody, []byte, int) error{
+		"DecodeSSZ":       (*BeaconBody).DecodeSSZ,
+		"DecodeSSZStrict": (*BeaconBody).DecodeSSZStrict,
+	}
+	for name, decode := range decoders {
+		t.Run(name+"/gloas", func(t *testing.T) {
+			require.NoError(t, decode(NewBeaconBody(&cfg, clparams.GloasVersion), encoded, int(clparams.GloasVersion)))
+		})
+		for _, version := range []int{int(clparams.EIP8483Version), int(clparams.PQVersion), int(clparams.HighestStateVersion) + 1, 256 + int(clparams.GloasVersion), -1} {
+			t.Run(fmt.Sprintf("%s/%d", name, version), func(t *testing.T) {
+				body := NewBeaconBody(&cfg, clparams.GloasVersion)
+				require.EqualError(t, decode(body, encoded, version), fmt.Sprintf("unsupported beacon body consensus version %d", version))
+				require.Equal(t, clparams.GloasVersion, body.Version)
+			})
+		}
+	}
+}

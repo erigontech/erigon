@@ -28,14 +28,11 @@ import (
 	"github.com/erigontech/erigon/cl/spectest/consensus_tests"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/common/dbg"
 )
 
 func TestPQCaseCounts(t *testing.T) {
-	dir, ok := os.LookupEnv("CL_PQ_SPECTEST_DIR")
-	if !ok {
-		dir = filepath.Join("..", "..", "test-fixtures-cache", "cl_pq_mainnet")
-	}
-	require.NotEmpty(t, dir, "CL_PQ_SPECTEST_DIR is empty")
+	dir := dbg.EnvString("CL_PQ_SPECTEST_DIR", filepath.Join("..", "..", "test-fixtures-cache", "cl_pq_mainnet"))
 	root := os.DirFS(filepath.Join(dir, "tests"))
 	cases, err := spectest.ReadTestCases(root, "mainnet/pq")
 	require.NoError(t, err, "reading PQ fixtures in %s", dir)
@@ -55,6 +52,5 @@ func TestPQCaseCounts(t *testing.T) {
 		"sanity":           70,
 		"ssz_static":       300,
 	}, byRunner)
-	t.Logf("%d PQ cases by runner: %v", len(cases), byRunner)
 	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, root, cases)
 }

@@ -527,6 +527,9 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
+	if version < 0 || version > int(clparams.HighestImplementedStateVersion) {
+		return fmt.Errorf("unsupported beacon body consensus version %d", version)
+	}
 	previousVersion := b.Version
 	b.Version = clparams.StateVersion(version)
 	if len(buf) < b.sszSize(false) {

@@ -966,7 +966,6 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		{b.PQForkEpoch, PQVersion},
 	}
 	stateVersion := Phase0Version
-	latestEpoch := uint64(0)
 	for _, fork := range forks {
 		if fork.epoch == math.MaxUint64 {
 			if fork.version <= GloasVersion {
@@ -974,12 +973,8 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 			}
 			continue
 		}
-		if fork.epoch > epoch {
-			continue
-		}
-		if fork.epoch >= latestEpoch {
+		if fork.epoch <= epoch {
 			stateVersion = fork.version
-			latestEpoch = fork.epoch
 		}
 	}
 	return stateVersion
@@ -996,7 +991,7 @@ func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion St
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
 }
 
-// bodySchema returns the first fork of the body layout that v uses, or a value that matches no fork for a layout this build does not implement.
+// bodySchema returns the first fork of the body layout that v uses, or v itself for a fork whose layout this build does not implement.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():
@@ -1006,7 +1001,7 @@ func bodySchema(v StateVersion) StateVersion {
 	case v < GloasVersion:
 		return Phase0Version
 	default:
-		return HighestStateVersion + 1
+		return v
 	}
 }
 
@@ -1405,13 +1400,7 @@ func (b *BeaconChainConfig) validatePQForkSchedule() error {
 		return errors.New("HEZE_FORK_EPOCH and PQ_FORK_EPOCH cannot both be scheduled")
 	case b.HezeForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch != math.MaxUint64:
 		return errors.New("HEZE_FORK_EPOCH and EIP8483_FORK_EPOCH cannot both be scheduled")
-	case b.EIP8483ForkEpoch < b.GloasForkEpoch:
-		return errors.New("EIP8483_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
-	case b.PQForkEpoch < b.GloasForkEpoch:
-		return errors.New("PQ_FORK_EPOCH requires GLOAS_FORK_EPOCH at or before it")
-	case b.PQForkEpoch == 0 && b.EIP8483ForkEpoch == math.MaxUint64:
-		return nil
-	case b.PQForkEpoch < b.EIP8483ForkEpoch:
+	case b.PQForkEpoch != 0 && b.PQForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch == math.MaxUint64:
 		return errors.New("PQ_FORK_EPOCH requires EIP8483_FORK_EPOCH at or before it")
 	}
 	return nil
@@ -1488,7 +1477,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			}
 			continue
 		}
-		if hezeOrLater && unscheduledKey != "" {
+		if unscheduledKey != "" {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {

@@ -97,11 +97,7 @@ ensure_tarball() {
 		(
 			set +x
 			: "${GITHUB_TOKEN:?test-fixtures: $1: set GITHUB_TOKEN to download from api.github.com}"
-			if [[ "$GITHUB_TOKEN" == *[[:cntrl:]\"\\]* ]]; then
-				echo "test-fixtures: $1: invalid GITHUB_TOKEN" >&2
-				exit 1
-			fi
-			printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | curl -q --config - "${curl_args[@]}"
+			printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" | curl -q -H @- "${curl_args[@]}"
 		)
 	else
 		curl --retry-all-errors "${curl_args[@]}"
