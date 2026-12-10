@@ -180,7 +180,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 	f.restartGloasScanAtHead()
 
 	requestStart, hadGloasPending := f.nextRequestStart(true)
-	count := blocksPerRangeRequest(f.beaconCfg, requestStart, 32)
+	count := BlocksPerRangeRequest(f.beaconCfg, requestStart, 32)
 	if f.capAtCurrentSlot(requestStart, 1) == 0 {
 		waitForForwardRequestRetry(ctx)
 		return hadGloasPending

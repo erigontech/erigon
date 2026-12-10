@@ -160,14 +160,15 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 		}
 		from = max(from, cfg.chainTipResumeSlot.Load())
 		currentSlot := cfg.ethClock.GetCurrentSlot()
+		maxCount := network.BlocksPerRangeRequest(cfg.beaconCfg, from, maxChainTipRequestCount)
 		var count uint64
 		if currentSlot >= from {
-			count = min((currentSlot-from)+4, maxChainTipRequestCount)
+			count = min((currentSlot-from)+4, maxCount)
 		} else {
 			count = 4
 		}
 		var next uint64
-		if currentSlot >= from && currentSlot-from >= maxChainTipRequestCount {
+		if currentSlot >= from && currentSlot-from >= maxCount {
 			next = from + count
 		}
 
@@ -303,7 +304,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 	var fetched []*cltypes.SignedBeaconBlock
 	next, end := start, orphan.Block.Slot
 	for requests := 0; next < end && requests < maxAncestorLookupRequests; requests++ {
-		count := min(end-next, maxChainTipRequestCount)
+		count := min(end-next, network.BlocksPerRangeRequest(cfg.beaconCfg, next, maxChainTipRequestCount))
 		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, peer, next, count)
 		switch {
 		case err != nil:

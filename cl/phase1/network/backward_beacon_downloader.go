@@ -164,9 +164,9 @@ const (
 
 var prefetchAttemptTimeout = 10 * time.Second
 
-// blocksPerRangeRequest scales a by-range block count down at PQ, where the STARK proof makes a block about four times
+// BlocksPerRangeRequest scales a by-range block count down at PQ, where the STARK proof makes a block about four times
 // larger, so one response takes about as long as before.
-func blocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) uint64 {
+func BlocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) uint64 {
 	if cfg != nil && cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.PQVersion {
 		return count / 4
 	}
@@ -174,7 +174,7 @@ func blocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) 
 }
 
 func (b *BackwardBeaconDownloader) rangeSlots() uint64 {
-	return blocksPerRangeRequest(b.beaconCfg, b.slotToDownload.Load(), slotsPerRange)
+	return BlocksPerRangeRequest(b.beaconCfg, b.slotToDownload.Load(), slotsPerRange)
 }
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.

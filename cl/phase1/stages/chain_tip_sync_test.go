@@ -100,43 +100,60 @@ func TestStartFetchingBlocksMissedByGossipPacesSuccessfulPolls(t *testing.T) {
 type rangeStartSentinel struct {
 	chainTipBatchEnvelopeSentinel
 	starts []uint64
+	counts []uint64
 }
 
 func (s *rangeStartSentinel) SendRequest(ctx context.Context, req *sentinelproto.RequestData, opts ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	r := &cltypes.BeaconBlocksByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(req.Data), r, clparams.Phase0Version); err == nil {
 		s.starts = append(s.starts, r.StartSlot)
+		s.counts = append(s.counts, r.Count)
 	}
 	return s.chainTipBatchEnvelopeSentinel.SendRequest(ctx, req, opts...)
 }
 
-// A run of skipped slots longer than one request must not make every poll ask for the same empty window.
+// A run of skipped slots longer than one request must not make every poll ask for the same empty window. At PQ a
+// request asks for a quarter of the blocks.
 func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		beaconCfg := clparams.MainnetBeaconConfig
-		beaconCfg.SecondsPerSlot = 1
-		sentinel := &rangeStartSentinel{}
-		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-200, common.Hash{}, &beaconCfg)
-		cfg := &Cfg{
-			beaconCfg:  &beaconCfg,
-			ethClock:   clock,
-			forkChoice: &forkchoice.ForkChoiceStore{},
-			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 2700*time.Millisecond)
-		defer cancel()
-		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
-		go func() {
-			for range respCh {
-			}
-		}()
+	pq := clparams.MainnetBeaconConfig
+	pq.AltairForkEpoch, pq.BellatrixForkEpoch, pq.CapellaForkEpoch, pq.DenebForkEpoch = 0, 0, 0, 0
+	pq.ElectraForkEpoch, pq.FuluForkEpoch, pq.GloasForkEpoch, pq.PQForkEpoch = 0, 0, 0, 0
+	for name, tc := range map[string]struct {
+		cfg   clparams.BeaconChainConfig
+		count uint64
+	}{
+		"mainnet": {clparams.MainnetBeaconConfig, maxChainTipRequestCount},
+		"pq":      {pq, maxChainTipRequestCount / 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				beaconCfg := tc.cfg
+				beaconCfg.SecondsPerSlot = 1
+				sentinel := &rangeStartSentinel{}
+				clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-200, common.Hash{}, &beaconCfg)
+				cfg := &Cfg{
+					beaconCfg:  &beaconCfg,
+					ethClock:   clock,
+					forkChoice: &forkchoice.ForkChoiceStore{},
+					rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2700*time.Millisecond)
+				defer cancel()
+				respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+				go func() {
+					for range respCh {
+					}
+				}()
 
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
-		close(respCh)
+				startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+				close(respCh)
 
-		require.GreaterOrEqual(t, len(sentinel.starts), 2)
-		require.Equal(t, sentinel.starts[0]+maxChainTipRequestCount, sentinel.starts[1], "the next poll must start after the empty window")
-	})
+				require.GreaterOrEqual(t, len(sentinel.starts), 2)
+				require.Equal(t, tc.count, sentinel.counts[0])
+				require.Equal(t, sentinel.starts[0]+tc.count, sentinel.starts[1], "the next poll must start after the empty window")
+			})
+		})
+	}
 }
 
 func TestStartFetchingBlocksMissedByGossipResumesAcrossAttempts(t *testing.T) {

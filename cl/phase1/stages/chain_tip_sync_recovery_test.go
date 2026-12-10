@@ -1987,6 +1987,17 @@ func TestChainTipAncestorLookupAsksNothingWhenTheWindowIsEmpty(t *testing.T) {
 	}
 }
 
+func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	orphan, _ := f.child(f.parent, 200)
+	f.cfg.beaconCfg.GloasForkEpoch, f.cfg.beaconCfg.PQForkEpoch = 0, 0
+
+	_, err := fetchLinkedAncestors(t.Context(), f.cfg, ancestorPeer, orphan, 136)
+
+	require.Error(t, err)
+	require.Equal(t, []ancestorRequest{{pid: ancestorPeer, start: 136, count: maxChainTipRequestCount / 4}}, f.sentinel.requests)
+}
+
 func TestChainTipAncestorLookupDropsAResponseOutsideTheRange(t *testing.T) {
 	const orphanSlot = 200
 	for name, servedSlots := range map[string][]uint64{
