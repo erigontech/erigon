@@ -1931,13 +1931,14 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 				continue
 			}
 			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType {
-				// Only a sender above its slot limit can get a penalty. For such a sender, an earlier
-				// penalty can evict the pooled transaction with this nonce, and the blob then takes
-				// a new slot. So the ordered pass, which knows the planned penalties, must apply the
-				// slot limit before checking the blob's proof. Leave the rest of the batch for that
-				// pass because a bad proof can skip later inputs from the same peer.
+				// Only a penalty from an earlier input of the same sender can evict the pooled
+				// transaction with this nonce, and the blob then takes a new slot. So the ordered
+				// pass, which knows the planned penalties, must apply the slot limit before checking
+				// the blob's proof. Leave the rest of the batch for that pass because a bad proof can
+				// skip later inputs from the same peer. Do not use the sender's slot count here: an
+				// unwind can change it before admission.
 				id, ok := p.senders.getID(a.sender)
-				if ok && uint64(p.all.count(id)) > p.cfg.AccountSlots && p.all.get(id, a.txn.Nonce) != nil {
+				if ok && p.all.get(id, a.txn.Nonce) != nil && hasSender(batch.txns[:i], a.sender) {
 					initial = batch.txns[:i]
 					break
 				}
@@ -1957,6 +1958,16 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	return batch, nil
+}
+
+// hasSender reports whether any of txns comes from sender.
+func hasSender(txns []txnAdmission, sender common.Address) bool {
+	for i := range txns {
+		if txns[i].sender == sender {
+			return true
+		}
+	}
+	return false
 }
 
 // Check whether the nonce, balance and pool limits allow expensive preparation.
