@@ -1115,33 +1115,10 @@ func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes
 			return fmt.Errorf("%s count %d exceeds limit %d", check.name, check.count, check.limit)
 		}
 	}
-	return validateExecutionRequestsLimits(cfg, body.ParentExecutionRequests)
-}
-
-func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *cltypes.ExecutionRequests) error {
-	if cfg == nil || requests == nil {
+	if body.ParentExecutionRequests == nil {
 		return errors.New("missing execution requests")
 	}
-	if requests.Deposits == nil || requests.Withdrawals == nil || requests.Consolidations == nil ||
-		requests.BuilderDeposits == nil || requests.BuilderExits == nil {
-		return errors.New("missing execution request list")
-	}
-	checks := []struct {
-		name  string
-		count int
-		limit uint64
-	}{
-		{"withdrawal requests", requests.Withdrawals.Len(), cfg.MaxWithdrawalRequestsPerPayload},
-		{"consolidation requests", requests.Consolidations.Len(), cfg.MaxConsolidationRequestsPerPayload},
-		{"builder deposit requests", requests.BuilderDeposits.Len(), cfg.MaxBuilderDepositRequestsPerPayload},
-		{"builder exit requests", requests.BuilderExits.Len(), cfg.MaxBuilderExitRequestsPerPayload},
-	}
-	for _, check := range checks {
-		if uint64(check.count) > check.limit {
-			return fmt.Errorf("%s count %d exceeds limit %d", check.name, check.count, check.limit)
-		}
-	}
-	return nil
+	return body.ParentExecutionRequests.ValidateForConfig(cfg)
 }
 
 // publishBlockGossipEvent publishes a block event which has not been processed yet

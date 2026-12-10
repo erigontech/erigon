@@ -2486,6 +2486,36 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
 }
 
+func TestValidateGloasBlockBodyLimitsEIP8483RequestLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		name           string
+		validatorCount int
+		builderCount   int
+		wantError      string
+	}{
+		{"at limits", int(cfg.MaxValidatorPqRegistrationRequestsPerPayload), int(cfg.MaxBuilderPqRegistrationRequestsPerPayload), ""},
+		{"validator over limit", int(cfg.MaxValidatorPqRegistrationRequestsPerPayload) + 1, 0, "validator PQ registrations"},
+		{"builder over limit", 0, int(cfg.MaxBuilderPqRegistrationRequestsPerPayload) + 1, "builder PQ registrations"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := cltypes.NewBeaconBody(&cfg, clparams.EIP8483Version)
+			for range tc.validatorCount {
+				body.ParentExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+			}
+			for range tc.builderCount {
+				body.ParentExecutionRequests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{})
+			}
+			err := validateGloasBlockBodyLimits(&cfg, body)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
 func TestValidateGloasBlockBodyLimitsRejectsDeposit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)

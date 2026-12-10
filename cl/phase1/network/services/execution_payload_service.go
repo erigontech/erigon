@@ -255,12 +255,6 @@ func (s *executionPayloadService) processMessage(
 	log.Trace("Received execution payload via gossip",
 		"beaconBlockRoot", beaconBlockRoot,
 		"builderIndex", builderIndex)
-	if err := validateEnvelopeLimits(s.beaconCfg, envelope); err != nil {
-		if !blockKnown || block == nil {
-			return fmt.Errorf("%w: invalid execution payload envelope for unknown block: %w", ErrIgnore, err)
-		}
-		return err
-	}
 	if err := signedEnvelope.ValidateForConfig(s.beaconCfg); err != nil {
 		if !blockKnown || block == nil {
 			return fmt.Errorf("%w: invalid execution payload envelope for unknown block: %w", ErrIgnore, err)
@@ -431,22 +425,6 @@ func (s *executionPayloadService) importEnvelope(
 		return nil
 	}
 	return err
-}
-
-func validateEnvelopeLimits(cfg *clparams.BeaconChainConfig, envelope *cltypes.ExecutionPayloadEnvelope) error {
-	if cfg == nil || envelope == nil || envelope.Payload == nil {
-		return errors.New("missing execution payload envelope fields")
-	}
-	if err := validateExecutionRequestsLimits(cfg, envelope.ExecutionRequests); err != nil {
-		return err
-	}
-	if envelope.Payload.Withdrawals == nil {
-		return errors.New("missing payload withdrawals")
-	}
-	if uint64(envelope.Payload.Withdrawals.Len()) > cfg.MaxWithdrawalsPerPayload {
-		return fmt.Errorf("payload withdrawals count %d exceeds limit %d", envelope.Payload.Withdrawals.Len(), cfg.MaxWithdrawalsPerPayload)
-	}
-	return nil
 }
 
 func (s *executionPayloadService) emitExecutionPayloadGossip(block *cltypes.SignedBeaconBlock, envelope *cltypes.ExecutionPayloadEnvelope) {

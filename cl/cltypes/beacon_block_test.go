@@ -307,6 +307,20 @@ func TestExecutionRequestsJSONRejectsPreGloasBuilderRequests(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestExecutionRequestsJSONRejectsPQRegistrationsOutsideEIP8483(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	t.Run("empty lists", func(t *testing.T) {
+		requests := NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
+		err := requests.UnmarshalJSON([]byte(`{"validator_pq_registrations":[],"builder_pq_registrations":[]}`))
+		require.NoError(t, err)
+	})
+	t.Run("non-empty validator list", func(t *testing.T) {
+		requests := NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
+		err := requests.UnmarshalJSON([]byte(`{"validator_pq_registrations":[{}]}`))
+		require.ErrorContains(t, err, "validator_pq_registrations")
+	})
+}
+
 func TestExecutionRequestsJSONTreatsNullListsAsEmpty(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(&cfg, clparams.FuluVersion)
