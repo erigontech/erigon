@@ -211,17 +211,19 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 	})
 	if e.effectiveVersion() == clparams.EIP8483Version {
 		e.ValidatorPQRegistrations.Range(func(_ int, request *solid.ValidatorPQRegistrationRequest, _ int) bool {
-			if request != nil {
-				copied := *request
-				out.ValidatorPQRegistrations.Append(&copied)
+			if request == nil {
+				return true
 			}
+			copied := *request
+			out.ValidatorPQRegistrations.Append(&copied)
 			return true
 		})
 		e.BuilderPQRegistrations.Range(func(_ int, request *solid.BuilderPQRegistrationRequest, _ int) bool {
-			if request != nil {
-				copied := *request
-				out.BuilderPQRegistrations.Append(&copied)
+			if request == nil {
+				return true
 			}
+			copied := *request
+			out.BuilderPQRegistrations.Append(&copied)
 			return true
 		})
 	}
