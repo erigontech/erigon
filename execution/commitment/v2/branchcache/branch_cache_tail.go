@@ -123,7 +123,7 @@ func (t *tailLRU) growLocked() bool {
 	newCap := min(curCap*tailGrowFactor, t.maxCap)
 	delta := int64(newCap-curCap) * tailEntryBytes
 	if !cachebudget.Global.Reserve(delta) {
-		return true
+		return false
 	}
 	next := newTailShards(newCap)
 	for _, k := range old.Keys() {

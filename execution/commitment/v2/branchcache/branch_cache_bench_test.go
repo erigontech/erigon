@@ -95,7 +95,7 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 
 	data := make([]byte, 512)
 	var fillTime, concReadTime, postReadTime time.Duration
-	var concHitsTotal, concMissesTotal, postHitsTotal, postMissesTotal int64
+	var concHitsTotal, postHitsTotal int64
 	var reads int
 	for _, path := range paths {
 		reads += len(path)
@@ -133,7 +133,7 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 		start := make(chan struct{})
 		postStart := make(chan struct{})
 		var concElapsed, postElapsed [readers]time.Duration
-		var concHits, concMisses, postHits, postMisses [readers]int64
+		var concHits, postHits [readers]int64
 		for w := range workers {
 			fillers.Go(func() {
 				batch := filled[w][:0]
@@ -150,40 +150,22 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 			})
 		}
 		for r := range readers {
-			concFold.Go(func() {
-				<-start
+			runReader := func(barrier <-chan struct{}, elapsed *time.Duration, hitCount *int64) {
+				<-barrier
 				t := time.Now()
-				var hits, misses int64
+				var hits int64
 				for i := len(paths) - 1 - r; i >= 0; i -= readers {
 					for _, p := range paths[i] {
 						if _, _, ok := cache.Get(p); ok {
 							hits++
-						} else {
-							misses++
 						}
 					}
 				}
-				concElapsed[r] = time.Since(t)
-				concHits[r] = hits
-				concMisses[r] = misses
-			})
-			postFold.Go(func() {
-				<-postStart
-				t := time.Now()
-				var hits, misses int64
-				for i := len(paths) - 1 - r; i >= 0; i -= readers {
-					for _, p := range paths[i] {
-						if _, _, ok := cache.Get(p); ok {
-							hits++
-						} else {
-							misses++
-						}
-					}
-				}
-				postElapsed[r] = time.Since(t)
-				postHits[r] = hits
-				postMisses[r] = misses
-			})
+				*elapsed = time.Since(t)
+				*hitCount = hits
+			}
+			concFold.Go(func() { runReader(start, &concElapsed[r], &concHits[r]) })
+			postFold.Go(func() { runReader(postStart, &postElapsed[r], &postHits[r]) })
 		}
 		b.StartTimer()
 		t := time.Now()
@@ -197,10 +179,8 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 		for r := range readers {
 			concReadTime += concElapsed[r]
 			concHitsTotal += concHits[r]
-			concMissesTotal += concMisses[r]
 			postReadTime += postElapsed[r]
 			postHitsTotal += postHits[r]
-			postMissesTotal += postMisses[r]
 		}
 		if !warm {
 			cache.Close()
@@ -219,6 +199,9 @@ func benchmarkPrefetchBlock(b *testing.B, paths [][][]byte, workers int, warm bo
 			total++
 		}
 	}
+	totalReads := int64(b.N) * int64(reads)
+	concMissesTotal := totalReads - concHitsTotal
+	postMissesTotal := totalReads - postHitsTotal
 	b.ReportMetric(float64(fillTime.Nanoseconds())/float64(b.N), "ns/fill-block")
 	b.ReportMetric(float64(concReadTime.Nanoseconds())/float64(b.N*reads), "ns/concurrent-Get")
 	b.ReportMetric(float64(concHitsTotal)/float64(b.N), "concurrent-hits/op")
