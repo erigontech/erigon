@@ -1,0 +1,418 @@
+// compose.v1: a composer and the sequencer whose chain it follows. The
+// composer dials and calls every RPC; the sequencer asks it for blocks with
+// tickets on the subscription.
+//
+// Presence rules for every message:
+// - Every scalar is `optional` and required unless its comment says Optional.
+//   An absent required scalar is an error, never zero.
+// - A hash is `bytes` of exactly 32, an address of exactly 20. Empty means
+//   absent, which is an error unless the comment says Optional.
+// - Message fields and oneofs are required unless the comment says Optional.
+// - A block is named by its hash, with its number alongside.
+syntax = "proto3";
+
+package compose.v1;
+
+service Compose {
+  // The handshake, then the signed heads in signing order with tickets between
+  // them. Up to 8 composer processes, each in its own session: an older
+  // subscription of the same process ends with ABORTED, and a ninth process
+  // gets RESOURCE_EXHAUSTED unless a disconnected one's session can go.
+  rpc Subscribe(SubscribeRequest) returns (stream Frame);
+  // The answer to a ticket. Every connected composer gets each ticket; the
+  // sequencer takes the best block among the answers.
+  rpc Submit(Answer) returns (SubmitReply);
+  // The composer has applied every outcome and dispose frame up to a
+  // sequence number.
+  rpc Acknowledge(Acknowledgement) returns (Unit);
+  // The blocks under a head the composer cannot place on its chain.
+  rpc Blocks(BlocksRequest) returns (BlocksReply);
+}
+
+// The protocol version and the config both sides must agree on; any
+// difference is refused with FAILED_PRECONDITION naming it. The version is
+// compared before the other fields are read, so a request in another version
+// is refused for it whatever fields it leaves out.
+message SubscribeRequest {
+  optional uint32 version = 1;
+  optional uint64 rollup_id = 2;
+  optional uint64 l2_chain_id = 3;
+  // The L2 genesis block hash.
+  bytes genesis_hash = 4;
+  // The EEZ registry on L1.
+  bytes registry = 5;
+  // The EEZL2 predeploy on L2.
+  bytes eezl2 = 6;
+  optional uint64 l1_block_time_ms = 7;
+  optional uint64 l2_block_time_ms = 8;
+  // A digest of the L2 chain spec: its genesis hash and every hardfork with
+  // its activation condition.
+  bytes chain_spec_digest = 9;
+  // The version of the rules the composer builds and checks blocks by.
+  optional uint32 block_rules_version = 10;
+  // Optional: a name for the sequencer's logs; it proves nothing.
+  string name = 11;
+  // 32 random bytes the composer process chose when it started; their
+  // keccak256's first 16 bytes are its instance, which keys its session.
+  // Submit and Acknowledge carry it too. Neither side logs it.
+  bytes secret = 12;
+  // Optional: the feeCollector of the L2 genesis config, which neither the
+  // genesis hash nor the chain spec digest covers. Empty when the config has
+  // none, so the base fees are burned; the zero address is a fee collector
+  // like any other. Compared like the other fields, absent included.
+  bytes fee_collector = 13;
+}
+
+// The first frame is the welcome; every later one is a head, a ticket, an
+// outcome or a dispose frame. A ticket comes after the head of its parent and
+// after every outcome and dispose frame issued before it.
+message Frame {
+  optional uint64 rollup_id = 1;
+  oneof kind {
+    Welcome welcome = 2;
+    // A signed head: an eez-seq-sig envelope in the p2p overlay's wire
+    // encoding (Snappy-compressed RLP), the bytes the overlay gossips.
+    bytes head = 3;
+    Ticket ticket = 4;
+    Outcome outcome = 5;
+    Dispose dispose = 6;
+  }
+  // Outcome and dispose frames only: the frame's place in the welcome's
+  // numbering, from 1. A frame is known by the welcome's instance and
+  // numbering with this number. Each is kept until acknowledged and sent
+  // again, in order, when the same process subscribes again.
+  optional uint64 seq = 7;
+}
+
+message Welcome {
+  optional uint32 version = 1;
+  // The address that signs the heads.
+  bytes sequencer = 2;
+  // 16 random bytes the sequencer process chose when it started.
+  bytes instance = 3;
+  // The numbering of this process's outcome and dispose frames, one per
+  // session; each sequencer process counts its numberings from 1 again. A
+  // process whose session was dropped gets a new numbering, and the frames it
+  // had not acknowledged are lost. On a welcome with another instance or
+  // another numbering than the last, the composer drops the rich Sync block
+  // awaiting an outcome and re-queues, uncharged, every tx it holds in flight,
+  // that block's and those of the batches it built: no later frame says what
+  // became of them.
+  optional uint64 numbering = 4;
+}
+
+message Unit {}
+
+// An L2 block.
+message BlockRef {
+  optional uint64 number = 1;
+  bytes hash = 2;
+}
+
+// The sequencer's request for one block: the child of `parent` at `timestamp`,
+// answered with Submit within `time_left_ms`. A catch-up block is a Live
+// ticket with a past timestamp.
+message Ticket {
+  // Unique within one sequencer process.
+  optional uint64 id = 1;
+  BlockRef parent = 2;
+  optional uint64 timestamp = 3;
+  oneof kind {
+    Unit live = 4;
+    Unit future = 5;
+    // A Sync block without cross-chain effects.
+    Unit sync_plain = 6;
+    // A Sync block with the held cross-chain txs the composer can settle.
+    SyncTicket sync = 7;
+  }
+  // The time left to answer when the ticket was sent, in milliseconds; each
+  // side counts it on its own monotonic clock.
+  optional uint64 time_left_ms = 8;
+}
+
+// What a Sync block with cross-chain effects is composed against.
+message SyncTicket {
+  // The L1 block the bundle is built on. The composer composes only while its
+  // L1 node's best block is this one.
+  L1BlockRef l1_parent = 1;
+  // The L1 block the bundle targets.
+  BundleTarget target = 2;
+  // The limits the drain charges against.
+  BatchBudget budget = 3;
+  // The L1-confirmed L2 height the slot read.
+  optional uint64 cursor = 4;
+}
+
+// An L1 block.
+message L1BlockRef {
+  optional uint64 number = 1;
+  bytes hash = 2;
+  optional uint64 timestamp = 3;
+}
+
+message BundleTarget {
+  oneof kind {
+    // The next L1 block after the bundle is sent.
+    Unit next_block = 1;
+    // Exactly this L1 block, at any timestamp.
+    uint64 exact_block = 2;
+    // Exactly this L1 block, at this timestamp.
+    ExactTarget exact = 3;
+  }
+}
+
+message ExactTarget {
+  optional uint64 block = 1;
+  optional uint64 timestamp = 2;
+}
+
+// The L1 post limits a Sync block's drain charges against.
+message BatchBudget {
+  // Cap on held txs attempted in one bundle.
+  optional uint64 max_user_txs = 1;
+  // Gas limit every postBatch is signed with.
+  optional uint64 max_gas = 2;
+  // Configured attesters: a batch may carry a proof from each.
+  optional uint64 attesters = 3;
+  oneof blob {
+    // The post carries its data in calldata.
+    Unit calldata = 4;
+    // The blob bytes the post can carry.
+    BlobBytes blob_bytes = 5;
+    // The blob bytes could not be sized, and why.
+    string blob_unsized = 6;
+  }
+}
+
+message BlobBytes {
+  // Stream bytes the post's blobs hold.
+  optional uint64 limit = 1;
+  // Stream bytes reserved so far.
+  optional uint64 used = 2;
+  // Stream bytes of an empty interval.
+  optional uint64 floor = 3;
+}
+
+message Answer {
+  optional uint64 ticket_id = 1;
+  oneof kind {
+    // The block, as consensus RLP, with no system transaction.
+    bytes block = 2;
+    // A Sync block with cross-chain effects.
+    RichSyncBlock rich = 3;
+    // No Sync block with cross-chain effects: nothing to settle survived.
+    Unit nothing = 4;
+    // The composer could not build it, and why.
+    string failed = 5;
+    // The composer had not adopted the parent, or its L1 node the ticket's L1
+    // parent, shortly before the deadline, and why.
+    string not_ready = 6;
+  }
+  // The sequencer process the ticket came from, as its welcome's instance
+  // named it.
+  bytes sequencer_instance = 7;
+  // The composer process's secret, as in its SubscribeRequest.
+  bytes secret = 8;
+}
+
+// A Sync block with cross-chain effects and what its postBatch is built from.
+message RichSyncBlock {
+  // The block, as consensus RLP.
+  bytes block = 1;
+  // The block hash the postBatch's anchor entry claims.
+  bytes anchor = 2;
+  // One block hash per effect, in effect order.
+  repeated bytes per_effect = 3;
+  // Each inbound tx's composition, in drain order.
+  repeated Composition compositions = 4;
+  // Outbound settlement entries, each an ABI-encoded ExecutionEntry.
+  repeated bytes outbound_entries = 5;
+  // The block's outbound user txs, in block order, EIP-2718 encoded.
+  repeated bytes outbound_user_txs = 6;
+  // Probed gas of the outbound target calls the postBatch runs.
+  optional uint64 outbound_target_gas = 7;
+  // The inbound txs' L1 txs, EIP-2718 encoded: the bundle's tail.
+  repeated bytes inbound_l1_txs = 8;
+  // The L1 parent and timestamp the block was composed against.
+  SettlementContext l1_context = 9;
+  // The block's held txs, in pool order.
+  repeated BatchTx txs = 10;
+}
+
+// One inbound tx's composition: its batch on the source rollup and on each
+// target, each an ABI-encoded batch.
+message Composition {
+  optional uint64 source_rollup = 1;
+  bytes source_batch = 2;
+  repeated TargetBatch targets = 3;
+  // The held tx it composes.
+  bytes held_tx = 4;
+}
+
+message TargetBatch {
+  optional uint64 rollup_id = 1;
+  bytes batch = 2;
+}
+
+message SettlementContext {
+  bytes parent_hash = 1;
+  optional uint64 timestamp = 2;
+}
+
+// A held tx as the sequencer's ledger keeps it.
+message BatchTx {
+  bytes hash = 1;
+  bytes sender = 2;
+  Direction direction = 3;
+  optional uint64 nonce = 4;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  // L1 to L2: signed on L1, run in the L1 bundle.
+  DIRECTION_INBOUND = 1;
+  // L2 to L1: signed on L2, run in the Sync block.
+  DIRECTION_OUTBOUND = 2;
+}
+
+// What became of a Sync block with cross-chain effects that the sequencer
+// accepted. A refused answer gets none: its composer releases the block.
+message Outcome {
+  optional uint64 ticket_id = 1;
+  // The block the answer carried.
+  BlockRef block = 2;
+  oneof kind {
+    // Its postBatch is signed and staged: the postBatch's hash.
+    bytes staged = 3;
+    // No postBatch was built for it, or another block was taken: its txs
+    // re-queue uncharged.
+    Unit not_posted = 4;
+    ProverFailed prover_failed = 5;
+    Rejected rejected = 6;
+    // The sequencer's reth refused the block when it imported it: each tx is
+    // charged an attempt and re-queues.
+    Unit block_refused = 7;
+  }
+}
+
+// The prover could not finish its proof: it was unavailable, ran out of time
+// or aborted. Its txs re-queue.
+message ProverFailed {
+  // Whether each tx is charged an attempt.
+  optional bool charge_attempt = 1;
+}
+
+// The prover rejected it. With a culprit, the composer evicts that held tx's
+// nonce suffix and re-queues the rest uncharged for the next Sync slot;
+// without one, each tx is charged an attempt.
+message Rejected {
+  // Optional: the held tx the rejection names.
+  bytes culprit = 1;
+}
+
+// Recovery's decisions on the held txs of settled or failed batches.
+message Dispose {
+  repeated BatchDisposition dispositions = 1;
+}
+
+message BatchDisposition {
+  // The batch's postBatch hash.
+  bytes batch_id = 1;
+  // Optional: the Sync block height the txs come back from; the composer
+  // refuses them there.
+  optional uint64 refuse_at = 2;
+  // Each tx's disposition, in batch order.
+  repeated DisposedTx txs = 3;
+  // The ledger still holds the released txs, so the composer keeps their
+  // bodies.
+  optional bool keep_released = 4;
+}
+
+message DisposedTx {
+  bytes hash = 1;
+  TxDisposition disposition = 2;
+}
+
+enum TxDisposition {
+  TX_DISPOSITION_UNSPECIFIED = 0;
+  // Its nonce is spent: free its reservation.
+  TX_DISPOSITION_RELEASE = 1;
+  // Back to the pool, no attempt counted.
+  TX_DISPOSITION_REQUEUE = 2;
+  // Back to the pool, one failed attempt counted.
+  TX_DISPOSITION_CHARGE = 3;
+  // The ledger no longer holds it: drop its body, leave the pool.
+  TX_DISPOSITION_FORGET = 4;
+  // Back to the pool, one exclusion counted: its bundle was accepted and
+  // missed its target.
+  TX_DISPOSITION_EXCLUDE = 5;
+}
+
+message Acknowledgement {
+  // Every outcome and dispose frame up to and including this sequence number
+  // is applied.
+  optional uint64 through = 1;
+  // The sequencer process that sent the frames, as its welcome's instance
+  // named it.
+  bytes sequencer_instance = 2;
+  // The numbering the frames belong to, as the welcome named it.
+  optional uint64 numbering = 3;
+  // The composer process's secret, as in its SubscribeRequest.
+  bytes secret = 4;
+}
+
+enum SubmitRefusal {
+  SUBMIT_REFUSAL_UNSPECIFIED = 0;
+  // No such ticket was issued to this composer.
+  SUBMIT_REFUSAL_UNKNOWN_TICKET = 1;
+  // The ticket closed before the answer was taken: at its deadline, or
+  // early, once another composer's block arrived.
+  SUBMIT_REFUSAL_LATE = 2;
+  // This composer already answered the ticket.
+  SUBMIT_REFUSAL_DUPLICATE = 3;
+  SUBMIT_REFUSAL_MALFORMED = 4;
+  // The answer is for a ticket of another sequencer process.
+  SUBMIT_REFUSAL_WRONG_SEQUENCER = 5;
+  // No session of this sequencer process belongs to the secret, or the
+  // session the answer arrived in ended while the answer was checked.
+  SUBMIT_REFUSAL_UNKNOWN_SESSION = 6;
+  // The answer fails a check against its ticket, which the detail names: its
+  // kind, a header field the header rule fixes, a system tx, the txs of a
+  // rich Sync block, or its L1 context.
+  SUBMIT_REFUSAL_INVALID = 7;
+  // A Live, Future or plain Sync block carries txs the sequencer refuses:
+  // cross-chain user txs of Sync blocks it dropped, which a plain block
+  // would run as plain L2 calls, spending the nonces their cross-chain retry
+  // needs. SubmitReply.refused_txs names them.
+  SUBMIT_REFUSAL_REFUSED_TXS = 8;
+}
+
+message SubmitReply {
+  oneof outcome {
+    // The sequencer received the answer; it may take another composer's
+    // block for the ticket.
+    Unit accepted = 1;
+    SubmitRefusal refused = 2;
+  }
+  // Optional: what was wrong, for the logs.
+  string detail = 3;
+  // With SUBMIT_REFUSAL_REFUSED_TXS: the hash of each tx of the block the
+  // sequencer refuses, in block order, 32 bytes each; empty otherwise. The
+  // composer refuses them too and drops them from its L2 pool.
+  repeated bytes refused_txs = 4;
+}
+
+message BlocksRequest {
+  // The newest block wanted.
+  bytes from_hash = 1;
+  // How many blocks back from it, at least 1; the reply holds at most 64.
+  optional uint64 count = 2;
+}
+
+// Newest first, each block the parent of the one before it, as consensus RLP;
+// fewer when the walk reaches genesis, a block not on the sequencer's
+// canonical chain (the only one it reads blocks from), or the 16 MiB message
+// cap. The composer checks every link and adopts only signed heads.
+message BlocksReply {
+  repeated bytes blocks = 1;
+}
