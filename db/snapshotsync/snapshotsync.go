@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	storagesnapshot "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
@@ -162,11 +163,20 @@ func blobSegmentBelow(name string, floor uint64) bool {
 }
 
 func isStateSnapshot(name string) bool {
-	return isStateHistory(name) || strings.HasPrefix(name, "domain")
+	rel := storagesnapshot.RelPathForName(name)
+	return isStateHistoryRel(rel) || strings.HasPrefix(rel, "domain")
 }
 
+// isStateHistory classifies the file a name denotes, not the spelling. One file
+// reaches us under both a bare basename and a layout-relative path — a V2 peer
+// manifest mixes the two — and a decision that answered differently for the two
+// would land on part of a contiguous run and hole it.
 func isStateHistory(name string) bool {
-	return strings.HasPrefix(name, "idx") || strings.HasPrefix(name, "history") || strings.HasPrefix(name, "accessor")
+	return isStateHistoryRel(storagesnapshot.RelPathForName(name))
+}
+
+func isStateHistoryRel(rel string) bool {
+	return strings.HasPrefix(rel, "idx") || strings.HasPrefix(rel, "history") || strings.HasPrefix(rel, "accessor")
 }
 
 func localV3CommitmentTip(dirs datadir.Dirs) (tip uint64, found bool, err error) {

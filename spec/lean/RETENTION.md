@@ -98,6 +98,26 @@ The tip it uses is the highest the offer reaches: its own window, measured
 against a boundary the offer names. That is not the same as adopting the
 publisher's retention, and the difference is the whole of this section.
 
+## One file, one decision
+
+A retention decision is about a file, so it has to answer from what a name
+denotes and not from how the name was spelled. One file reaches a consumer under
+more than one spelling: a V2 peer manifest carries a bare basename for some
+entries and a layout-relative path for others, and both name the same bytes.
+
+A filter that reads the spelling is outside the form `fetchable` has, so none of
+its guarantees carry — including the one that says the saving cannot become a
+hole. The cost is specific and is not a lost saving. Refusing a whole contiguous
+run costs nothing, because the frontier then sits above it and no read reaches
+it. Refusing *part* of one leaves the neighbours in place, so the listing is
+contiguous either side and absent in the middle, coverage stops at the refusal
+instead of at the frontier, and the shared cap drags the current state down with
+it.
+
+So the decision normalises the name first, through the one place that already
+owns the layout. A second copy of which directory a file belongs in is how the
+two spellings got different answers in the first place.
+
 ## The retirement process
 
 Retirement is the mechanism that moves the read frontier, and it is a pipeline.

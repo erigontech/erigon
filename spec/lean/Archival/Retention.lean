@@ -224,4 +224,41 @@ theorem an_offer_does_not_widen_read_retention
   have hle : s.stop ≤ frontierOf p c tip := by rw [hfrontier]; exact hbelow
   simp [mayAdmit, Nat.not_lt.mpr hle]
 
+/-- A member as a supplier spelled it. One file reaches a consumer under more
+    than one name — a catalogue carries a bare basename for some entries and a
+    layout-relative path for others — and `canon` is what the name denotes. The
+    two fields are all the model needs: which span the name names, and whether
+    the spelling carried its directory. -/
+structure Spelling where
+  span : Span
+  prefixed : Bool
+
+/-- A decision answers from the member, not the spelling. `fetchable` filters by
+    `mayFetch` on a span, so this is the hypothesis its safety proof already
+    assumes; naming it is what lets a reader check a filter against it. -/
+def decidesByMember (keeps : Spelling → Bool) : Prop :=
+  ∀ a b : Spelling, a.span = b.span → keeps a = keeps b
+
+/-- **A decision that reads the spelling is not a decision about the member.**
+    A filter free to answer two ways about one span is outside `fetchable`'s
+    form, so none of its guarantees carry — including the one that says the
+    saving cannot become a hole. -/
+theorem a_decision_that_reads_the_spelling_is_not_about_the_member
+    (keeps : Spelling → Bool) (s : Span)
+    (hsplit : keeps ⟨s, true⟩ ≠ keeps ⟨s, false⟩) :
+    ¬ decidesByMember keeps :=
+  fun h => hsplit (h ⟨s, true⟩ ⟨s, false⟩ rfl)
+
+/-- **Refusing one member of a run holes it.** This is what a spelling-borne
+    refusal costs. The whole run covers to its end and is not holed; drop the
+    middle member and the neighbours remain, so coverage stops at the first of
+    them and reports a hole. A filter that refused the whole run would have cost
+    nothing — the frontier would simply sit above it. -/
+theorem refusing_one_member_of_a_run_holes_it (s t u : Span)
+    (hmeet : t.start = s.stop) (hnext : u.start = t.stop) (hgap : u.start ≠ s.stop) :
+    coverage [s, t, u] = (u.stop, false) ∧ coverage [s, u] = (s.stop, true) := by
+  constructor
+  · simp [coverage, reaches, hmeet, hnext]
+  · simp [coverage, reaches, hgap]
+
 end Archival

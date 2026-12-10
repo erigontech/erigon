@@ -84,3 +84,45 @@ func TestPruneKeeperWithoutATipKeepsBlocksAndStillRefusesHistory(t *testing.T) {
 	require.True(t, k.Keeps("v1.0-000000-000500-bodies.seg"))
 	require.False(t, k.Keeps("history/v1.0-accountsHistory.0-1024.v"))
 }
+
+// A supplier spells one file more than one way: a V2 peer manifest carries a
+// bare basename for some entries and a layout-relative path for others. A
+// decision taken on the spelling answers two ways about one file, so the filter
+// lands on part of a contiguous run and the saving becomes a hole — coverage
+// stops at the refusal instead of at the frontier.
+func TestPruneKeeperDecidesOneFileTheSameUnderEitherSpelling(t *testing.T) {
+	t.Parallel()
+
+	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000)
+
+	for _, spelling := range [][2]string{
+		{"history/v2.1-accounts.399-400.v", "v2.1-accounts.399-400.v"},
+		{"idx/v3.1-accounts.399-400.ef", "v3.1-accounts.399-400.ef"},
+		{"accessor/v2.0-accounts.399-400.vi", "v2.0-accounts.399-400.vi"},
+		{"accessor/v2.1-accounts.399-400.efi", "v2.1-accounts.399-400.efi"},
+		{"domain/v2.0-accounts.399-400.kv", "v2.0-accounts.399-400.kv"},
+	} {
+		prefixed, bare := spelling[0], spelling[1]
+		require.Equal(t, minimal.Keeps(prefixed), minimal.Keeps(bare),
+			"%s and %s name one file", prefixed, bare)
+	}
+}
+
+// Refusing a whole contiguous run costs nothing: the frontier sits above it and
+// no read reaches it. Refusing part of one is what holes a listing, so the
+// run has to be refused uniformly however its members are spelled.
+func TestPruneKeeperRefusesAContiguousHistoryRunWhole(t *testing.T) {
+	t.Parallel()
+
+	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000)
+
+	for _, name := range []string{
+		"v2.1-accounts.397-398.v",
+		"v2.1-accounts.398-399.v",
+		"history/v2.1-accounts.399-400.v",
+		"v2.1-accounts.400-401.v",
+		"v2.1-accounts.401-402.v",
+	} {
+		require.False(t, minimal.Keeps(name), "%s is history a minimal node never reads", name)
+	}
+}
