@@ -224,19 +224,27 @@ func TestPQStartupGate(t *testing.T) {
 	}
 }
 
-func TestCustomConfigGloasWithoutFuluKeepsElectra(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(`
-ALTAIR_FORK_EPOCH: 0
-BELLATRIX_FORK_EPOCH: 0
-CAPELLA_FORK_EPOCH: 0
-DENEB_FORK_EPOCH: 0
-ELECTRA_FORK_EPOCH: 0
-GLOAS_FORK_EPOCH: 0
-`), 0o644))
-	cfg, _, err := CustomConfig(path)
-	require.NoError(t, err)
-	require.Equal(t, ElectraVersion, cfg.GetCurrentStateVersion(0))
+func TestCustomConfigRejectsAForkAfterAnUnscheduledFork(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml string
+		want string
+	}{
+		"Gloas without Fulu": {
+			yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\n",
+			want: "GLOAS_FORK_EPOCH requires FULU_FORK_EPOCH",
+		},
+		"Fulu without Electra": {
+			yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n",
+			want: "FULU_FORK_EPOCH requires ELECTRA_FORK_EPOCH",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(path)
+			require.EqualError(t, err, tc.want)
+		})
+	}
 }
 
 func TestCustomConfigRejectsPQForksWithoutFulu(t *testing.T) {
