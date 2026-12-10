@@ -1294,6 +1294,7 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		}
 		return accepted, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
 	}
+	imported := false
 	if !accepted {
 		start := time.Now()
 		b.timelines.importStarted(block, start)
@@ -1309,6 +1310,7 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		if !accepted {
 			return false, nil
 		}
+		imported = true
 		go b.importBlockOperations(block)
 	}
 	if !persisted {
@@ -1324,6 +1326,12 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 			return true, fmt.Errorf("%w: write block: %w", errBlockStorage, err)
 		}
 		b.emitter.NotifyBlockIndicesChanged()
+	} else if imported {
+		if err := b.db.Update(ctx, func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHighestFinalized(tx, b.forkchoiceStore.FinalizedSlot())
+		}); err != nil && !isCallerCancellation(ctx, err) {
+			log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
+		}
 	}
 	return true, nil
 }

@@ -257,6 +257,93 @@ func TestProcessAndStoreBlockRestoresFinalizedSlotAfterExternalWrite(t *testing.
 	require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
 }
 
+type finalizedAdvancingStore struct {
+	*mock_services.ForkChoiceStorageMock
+	nextFinalizedSlot uint64
+}
+
+func (s *finalizedAdvancingStore) OnBlock(_ context.Context, block *cltypes.SignedBeaconBlock, _, _, _ bool) error {
+	root, err := block.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
+	s.Headers[root] = block.SignedBeaconBlockHeader().Header
+	s.FinalizedSlotVal = s.nextFinalizedSlot
+	return nil
+}
+
+func TestProcessAndStoreBlockUpdatesFinalizedSlotForPersistedImport(t *testing.T) {
+	store := &finalizedAdvancingStore{
+		ForkChoiceStorageMock: mock_services.NewForkChoiceStorageMock(t),
+		nextFinalizedSlot:     blockServiceFinalizedWriteTestSlot * 2,
+	}
+	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot
+	db := &blockDBError{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+	service := &blockService{db: db, forkchoiceStore: store}
+	block := newFinalizedWriteTestBlock(1)
+
+	require.NoError(t, db.RwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHighestFinalized(tx, blockServiceFinalizedWriteTestSlot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+
+	accepted, err := service.processAndStoreBlock(t.Context(), block, false)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.Equal(t, store.nextFinalizedSlot, storedHighestFinalized(t, db))
+	require.Equal(t, 1, db.updates)
+
+	accepted, err = service.processAndStoreBlock(t.Context(), block, false)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	require.Equal(t, 1, db.updates)
+}
+
+func TestProcessAndStoreBlockIgnoresPersistedFinalizedWriteError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "db error"},
+		{name: "canceled", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &finalizedAdvancingStore{
+				ForkChoiceStorageMock: mock_services.NewForkChoiceStorageMock(t),
+				nextFinalizedSlot:     blockServiceFinalizedWriteTestSlot * 2,
+			}
+			store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot
+			db := &blockDBError{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+			service := &blockService{db: db, forkchoiceStore: store}
+			block := newFinalizedWriteTestBlock(1)
+
+			require.NoError(t, db.RwDB.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := beacon_indicies.WriteHighestFinalized(tx, blockServiceFinalizedWriteTestSlot); err != nil {
+					return err
+				}
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+			}))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				db.beforeUpdate = cancel
+				db.updateErr = context.Canceled
+			} else {
+				db.updateErr = errors.New("database unavailable")
+			}
+
+			accepted, err := service.processAndStoreBlock(ctx, block, false)
+			require.NoError(t, err)
+			require.True(t, accepted)
+			require.Equal(t, 1, db.updates)
+			require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
+		})
+	}
+}
+
 func TestPendingGossipRetriesAcceptedScheduledBlockAfterExpiry(t *testing.T) {
 	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
 	service := api.(*blockService)
