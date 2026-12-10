@@ -2359,11 +2359,17 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 			for _, planned := range a.evictions {
 				// An earlier input in the batch can replace an entry that this penalty plans to
 				// evict. Evict the entry that holds the nonce now, so the penalty frees every slot
-				// that validation counted as freed.
-				if mt, _ := p.all.tree.Get(planned); mt != nil {
-					p.removeFromSubPool(mt, "punishSpammer")
-					p.discardLocked(mt, txpoolcfg.Spammer)
+				// that validation counted as freed. Like planning, stop at a local entry to keep
+				// its nonce chain.
+				mt, _ := p.all.tree.Get(planned)
+				if mt == nil {
+					continue
 				}
+				if mt.subPool&IsLocal != 0 {
+					break
+				}
+				p.removeFromSubPool(mt, "punishSpammer")
+				p.discardLocked(mt, txpoolcfg.Spammer)
 			}
 			continue
 		}

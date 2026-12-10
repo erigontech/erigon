@@ -4204,6 +4204,26 @@ func TestRemoteReplacementBeforePenalty(t *testing.T) {
 	}
 }
 
+// A penalty stops before a local transaction to keep its nonce chain. That includes a local
+// replacement made earlier in the same batch.
+func TestRemotePenaltyKeepsLocalReplacement(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 16
+	seedRemoteNonceChain(t, pool, sender, 17)
+
+	// A local fee bump replaces the highest nonce, which the remote nonce 17's penalty plans to evict.
+	bump := encodeRemoteTxn(t, newTestTxnSlot(16, 0, 2, 4, 100_000))
+	var txns TxnSlots
+	txns.Append(bump, sender[:], true)
+	txns.Append(newTestSenderTxnSlot(t, sender, 17), sender[:], false)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
+	require.Contains(t, pool.byHash, string(bump.IDHash[:]))
+	require.Len(t, pool.byHash, 17, "the penalty stops at the local transaction")
+}
+
 // A pooled authorization reserves its authority's nonce. The authority's own transaction for that
 // nonce is rejected without a penalty, even when the authority is above its slot limit.
 func TestRemoteTxnForReservedNonceIsNotSpam(t *testing.T) {
