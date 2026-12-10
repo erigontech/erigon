@@ -66,7 +66,7 @@ type pqRangeRun struct {
 	banned    []string
 }
 
-const pqRangeParts = 8
+const pqRangeParts = 9
 
 // runPQForwardBatch runs one forward batch at PQ. The first request of each part is answered only after all parts are
 // in flight. failures gives, per part start, how many requests fail before the part is served (-1: every request).
@@ -147,14 +147,15 @@ func TestForwardBeaconDownloaderRequestsConsecutiveRangesInParallelAtPQ(t *testi
 	run := runPQForwardBatch(t, chain, nil, processAll)
 
 	require.Equal(t, []cltypes.BeaconBlocksByRangeRequest{
-		{StartSlot: 98, Count: 5},
-		{StartSlot: 103, Count: 4},
-		{StartSlot: 107, Count: 4},
-		{StartSlot: 111, Count: 4},
-		{StartSlot: 115, Count: 4},
-		{StartSlot: 119, Count: 4},
-		{StartSlot: 123, Count: 4},
-		{StartSlot: 127, Count: 4},
+		{StartSlot: 98, Count: 2},
+		{StartSlot: 100, Count: 4},
+		{StartSlot: 104, Count: 4},
+		{StartSlot: 108, Count: 4},
+		{StartSlot: 112, Count: 4},
+		{StartSlot: 116, Count: 4},
+		{StartSlot: 120, Count: 4},
+		{StartSlot: 124, Count: 4},
+		{StartSlot: 128, Count: 3},
 	}, run.requests)
 	require.Equal(t, slotRange(98, 129), run.processed)
 	require.Empty(t, run.banned)
@@ -163,7 +164,7 @@ func TestForwardBeaconDownloaderRequestsConsecutiveRangesInParallelAtPQ(t *testi
 func TestForwardBeaconDownloaderRetriesFailedRangePart(t *testing.T) {
 	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
 
-	run := runPQForwardBatch(t, chain, map[uint64]int{98: 1, 115: 2}, processAll)
+	run := runPQForwardBatch(t, chain, map[uint64]int{98: 1, 116: 2}, processAll)
 
 	require.Len(t, run.requests, pqRangeParts+3)
 	require.Equal(t, slotRange(98, 129), run.processed)
@@ -176,22 +177,22 @@ func TestForwardBeaconDownloaderKeepsRangePartsBeforeFailedPart(t *testing.T) {
 	t.Cleanup(func() { forwardBeaconProbeTimeout = previousProbeTimeout })
 	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
 
-	run := runPQForwardBatch(t, chain, map[uint64]int{115: -1}, processAll)
+	run := runPQForwardBatch(t, chain, map[uint64]int{116: -1}, processAll)
 
 	require.Greater(t, len(run.requests), pqRangeParts+1)
-	require.Equal(t, slotRange(98, 113), run.processed)
+	require.Equal(t, slotRange(98, 114), run.processed)
 	require.Empty(t, run.banned)
 }
 
 func TestForwardBeaconDownloaderDropsUnlinkedRangePart(t *testing.T) {
-	chain := pqForwardChain(t, pqRangeFrontier-2, 114)
-	fork := pqForwardChain(t, 115, pqRangeFrontier+40)
+	chain := pqForwardChain(t, pqRangeFrontier-2, 115)
+	fork := pqForwardChain(t, 116, pqRangeFrontier+40)
 	fork[0].Block.ParentRoot = hash(0xff)
 	linkBeaconBlocks(t, fork...)
 
 	run := runPQForwardBatch(t, append(chain, fork...), nil, processAll)
 
-	require.Equal(t, slotRange(98, 113), run.processed)
+	require.Equal(t, slotRange(98, 114), run.processed)
 	require.Empty(t, run.banned)
 }
 
@@ -221,7 +222,7 @@ func TestForwardBeaconDownloaderSendsOneRangeProbeAtATimeAtPQ(t *testing.T) {
 	downloader.RequestMore(t.Context())
 
 	slices.Sort(starts)
-	require.Equal(t, []uint64{98, 103, 107, 111, 115, 119, 123, 127}, starts)
+	require.Equal(t, []uint64{98, 100, 104, 108, 112, 116, 120, 124, 128}, starts)
 }
 
 func TestRequestRangeInPartsIsNotEmptyWhenALaterPartFails(t *testing.T) {
@@ -256,10 +257,180 @@ func TestRequestRangeInPartsDoesNotRetryWithoutPeers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 8)
+	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
 
 	require.ErrorIs(t, err, peers.ErrNoPeers)
-	require.Equal(t, int32(8), requests.Load())
+	require.Equal(t, int32(9), requests.Load())
+}
+
+func TestRequestRangeInPartsAsksAgainWhenAnAttemptHangs(t *testing.T) {
+	previousInterval, previousAttemptTime := forwardBeaconRequestInterval, forwardPartAttemptTimePerBlock
+	forwardBeaconRequestInterval, forwardPartAttemptTimePerBlock = 10*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() {
+		forwardBeaconRequestInterval, forwardPartAttemptTimePerBlock = previousInterval, previousAttemptTime
+	})
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+	var partZeroRequests atomic.Int32
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(ctx context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			if start == 98 && partZeroRequests.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, "silent-peer", ctx.Err()
+			}
+			return blocksInRange(chain, start, count), fmt.Sprintf("peer-%d", start), nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	blocks, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
+
+	require.NoError(t, err)
+	require.Len(t, blocks, 33)
+	require.Equal(t, int32(2), partZeroRequests.Load())
+	require.NoError(t, ctx.Err())
+}
+
+func TestRequestRangeInPartsKeepsArrivedPartsWhenPartZeroFails(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = 10 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+	var mu sync.Mutex
+	var starts []uint64
+	partZeroFails := true
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			starts = append(starts, start)
+			if start == 98 && partZeroFails {
+				return nil, "failed-peer", errors.New("unavailable")
+			}
+			return blocksInRange(chain, start, count), fmt.Sprintf("peer-%d", start), nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
+	cancel()
+	require.Error(t, err)
+
+	mu.Lock()
+	partZeroFails, starts = false, nil
+	mu.Unlock()
+	blocks, _, _, err := downloader.requestRangeInParts(t.Context(), 98, 33, 4)
+
+	require.NoError(t, err)
+	require.Len(t, blocks, 33)
+	require.Equal(t, []uint64{98}, starts)
+}
+
+func TestRequestRangeInPartsUsesKeptPartsOnlyOnce(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = 10 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+	var mu sync.Mutex
+	var starts []uint64
+	partZeroFails := true
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			starts = append(starts, start)
+			if start == 98 && partZeroFails {
+				return nil, "failed-peer", errors.New("unavailable")
+			}
+			return blocksInRange(chain, start, count), fmt.Sprintf("peer-%d", start), nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
+	cancel()
+	require.Error(t, err)
+	mu.Lock()
+	partZeroFails = false
+	mu.Unlock()
+	_, _, _, err = downloader.requestRangeInParts(t.Context(), 98, 33, 4)
+	require.NoError(t, err)
+
+	mu.Lock()
+	starts = nil
+	mu.Unlock()
+	_, _, _, err = downloader.requestRangeInParts(t.Context(), 98, 33, 4)
+
+	require.NoError(t, err)
+	slices.Sort(starts)
+	require.Equal(t, []uint64{98, 100, 104, 108, 112, 116, 120, 124, 128}, starts)
+}
+
+func TestRequestRangeInPartsKeepsPartsAfterFailedPartForTheNextRange(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = 10 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+	var mu sync.Mutex
+	var starts []uint64
+	partFails := true
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			starts = append(starts, start)
+			if start == 104 && partFails {
+				return nil, "failed-peer", errors.New("unavailable")
+			}
+			return blocksInRange(chain, start, count), fmt.Sprintf("peer-%d", start), nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	blocks, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
+	cancel()
+	require.NoError(t, err)
+	require.Len(t, blocks, 6)
+
+	mu.Lock()
+	partFails, starts = false, nil
+	mu.Unlock()
+	blocks, _, _, err = downloader.requestRangeInParts(t.Context(), 104, 33, 4)
+
+	require.NoError(t, err)
+	require.Len(t, blocks, 33)
+	slices.Sort(starts)
+	require.Equal(t, []uint64{104, 128, 132, 136}, starts)
+}
+
+func TestRequestRangeInPartsAsksAgainForAKeptPartThatStartsTheRange(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = 10 * time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	chain := pqForwardChain(t, pqRangeFrontier-2, pqRangeFrontier+40)
+	var mu sync.Mutex
+	var starts []uint64
+	downloader := &ForwardBeaconDownloader{
+		requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			starts = append(starts, start)
+			if start == 104 {
+				return nil, "failed-peer", errors.New("unavailable")
+			}
+			return blocksInRange(chain, start, count), fmt.Sprintf("peer-%d", start), nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	_, _, _, err := downloader.requestRangeInParts(ctx, 98, 33, 4)
+	cancel()
+	require.NoError(t, err)
+
+	mu.Lock()
+	starts = nil
+	mu.Unlock()
+	_, _, _, err = downloader.requestRangeInParts(t.Context(), 108, 20, 4)
+
+	require.NoError(t, err)
+	slices.Sort(starts)
+	require.Equal(t, []uint64{108}, starts)
 }
 
 type envelopeRootCountSentinel struct {
@@ -307,5 +478,5 @@ func TestForwardBeaconDownloaderBansPeerOfFailedBlockInRangePart(t *testing.T) {
 		return 116, errors.New("invalid block 117")
 	})
 
-	require.Equal(t, []string{"peer-115"}, run.banned)
+	require.Equal(t, []string{"peer-116"}, run.banned)
 }

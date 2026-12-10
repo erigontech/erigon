@@ -269,8 +269,12 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 	if req.MaxResponseBytes > 0 {
 		httpReq.Header.Set(httpreqresp.MaxResponseBytesHeader, strconv.FormatUint(req.MaxResponseBytes, 10))
 	}
+	requestStart := time.Now()
 	resp, err := httpreqresp.Do(s.peerRequestBackend.ReqRespHandler(), httpReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Debug("[Sentinel] request ended by context before the response", "topic", requestType, "peer", pid, "took", time.Since(requestStart))
+		}
 		// we remove, but dont ban the peer if we fail. this is because its probably not their fault, but maybe it is.
 		return nil, err
 	}
@@ -331,6 +335,8 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		if ctx.Err() != nil {
+			log.Debug("[Sentinel] request ended by context while reading the response", "topic", requestType, "peer", pid,
+				"bytes", len(data), "took", time.Since(requestStart))
 			return nil, ctx.Err()
 		}
 		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status.

@@ -74,6 +74,16 @@ type ForwardBeaconDownloader struct {
 	// gloasDownloadedParents maps the parent root of each downloaded, unprocessed block to its highest child slot; a
 	// held block found in it has a downloaded child.
 	gloasDownloadedParents map[common.Hash]uint64
+	// keptRangeParts maps the start slot of each range part that arrived after a failed part to that part, so the next
+	// range asks only for the parts it lacks (see requestRangeInParts).
+	keptRangeParts map[uint64]rangePart
+}
+
+type rangePart struct {
+	start, count uint64
+	blocks       []*cltypes.SignedBeaconBlock
+	peer         string
+	err          error
 }
 
 const forwardRequestRetryInterval = 300 * time.Millisecond
@@ -187,19 +197,22 @@ var (
 	forwardBeaconProbeTimeout    = 21 * time.Second
 	forwardBeaconFallbackDelay   = 5 * time.Second
 	forwardBeaconResponsePoll    = 10 * time.Millisecond
-	beaconAPIClient              = &http.Client{Timeout: 10 * time.Second}
+	// forwardPartAttemptTimePerBlock sizes the deadline of one range part attempt, so a part held by a slow or silent peer
+	// is asked from another peer before forwardBeaconProbeTimeout ends.
+	forwardPartAttemptTimePerBlock = 3 * time.Second
+	beaconAPIClient                = &http.Client{Timeout: 10 * time.Second}
 )
 
 const maxConcurrentForwardBeaconRequests = 2
 
 // forwardBatchSlots is the slot range of one forward batch. When BlocksPerRangeRequest is smaller, the blocks (in parts of
-// pqForwardPartBlocks) and envelopes of the batch are requested in parts at the same time, and the sentinel picks a
+// pqForwardPartSlots) and envelopes of the batch are requested in parts at the same time, and the sentinel picks a
 // random peer for each part.
 const forwardBatchSlots = uint64(32)
 
-// pqForwardPartBlocks is the block count of one range part at PQ. A peer often serves PQ blocks at about 0.1 MB/s, so a
+// pqForwardPartSlots is the slot count of one range part at PQ. A peer often serves PQ blocks at about 0.1 MB/s, so a
 // part must arrive well within forwardBeaconProbeTimeout.
-const pqForwardPartBlocks = uint64(4)
+const pqForwardPartSlots = uint64(4)
 
 // RequestMore downloads another batch and reports whether a held Gloas tip has no completed successor slot to request.
 func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip bool) {
@@ -209,10 +222,10 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 
 	requestStart, hadGloasPending := f.nextRequestStart(true)
 	const count = forwardBatchSlots
-	rangeParts, concurrentProbes := uint64(1), maxConcurrentForwardBeaconRequests
+	partSlots, concurrentProbes := uint64(0), maxConcurrentForwardBeaconRequests
 	if BlocksPerRangeRequest(f.beaconCfg, requestStart, count) < count {
 		// A failed part is retried on its own, so a second probe for the same range only doubles the load.
-		rangeParts, concurrentProbes = count/pqForwardPartBlocks, 1
+		partSlots, concurrentProbes = pqForwardPartSlots, 1
 	}
 	if f.capAtCurrentSlot(requestStart, 1) == 0 {
 		waitForForwardRequestRetry(ctx)
@@ -454,7 +467,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						log.Trace("Forward beacon downloader gets stuck", "time", time.Since(highestSlotUpdateTime).Seconds(), "highestSlotProcessed", highestSlotProcessed)
 					}
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
-					responses, blockPeers, peerId, err := f.requestRangeInParts(attemptCtx, reqSlot, reqCount, rangeParts)
+					responses, blockPeers, peerId, err := f.requestRangeInParts(attemptCtx, reqSlot, reqCount, partSlots)
 					cancelAttempt()
 					if probeCtx.Err() != nil {
 						return
@@ -709,37 +722,51 @@ Process:
 
 var errIncompleteRange = errors.New("range parts failed or do not link")
 
-// requestRangeInParts requests consecutive parts of the range at the same time and asks a failed part again until ctx
-// ends. It keeps the parts before the first one that fails or does not link to the blocks before it, and gives the peer
-// of each block when there is more than one part. An empty result is returned only when every part answered empty.
-func (f *ForwardBeaconDownloader) requestRangeInParts(ctx context.Context, start, count, parts uint64) ([]*cltypes.SignedBeaconBlock, map[*cltypes.SignedBeaconBlock]string, string, error) {
-	if parts <= 1 {
+// requestRangeInParts requests consecutive parts of the range at the same time and asks a failed or slow part again
+// until ctx ends. Parts end on multiples of partSize, so the parts of consecutive ranges line up. It keeps the parts
+// before the first one that fails or does not link to the blocks before it, and gives the peer of each block when there
+// is more than one part. An empty result is returned only when every part answered empty. A kept part is used at most
+// once and never as the first part, so it is checked against the blocks before it and a stale part cannot block a range.
+func (f *ForwardBeaconDownloader) requestRangeInParts(ctx context.Context, start, count, partSize uint64) ([]*cltypes.SignedBeaconBlock, map[*cltypes.SignedBeaconBlock]string, string, error) {
+	f.mu.Lock()
+	kept := f.keptRangeParts
+	f.keptRangeParts = nil
+	f.mu.Unlock()
+	if partSize == 0 || partSize >= count {
 		blocks, pid, err := f.requestBlocksByRange(ctx, start, count)
 		return blocks, nil, pid, err
 	}
-	type rangePart struct {
-		blocks []*cltypes.SignedBeaconBlock
-		peer   string
-		err    error
-	}
-	parts = min(parts, count)
-	results := make([]rangePart, parts)
-	var wg sync.WaitGroup
-	offset := uint64(0)
-	for i := range results {
-		partStart, partCount := start+offset, count/parts
-		if uint64(i) < count%parts {
-			partCount++
+	var results []rangePart
+	for partStart, last := start, lastSlotInRange(start, count); ; {
+		partLast := partStart - partStart%partSize + partSize - 1
+		if partLast < partStart || partLast > last {
+			partLast = last
 		}
-		offset += partCount
+		results = append(results, rangePart{start: partStart, count: partLast - partStart + 1})
+		if partLast == last {
+			break
+		}
+		partStart = partLast + 1
+	}
+	var wg sync.WaitGroup
+	for i := range results {
+		if part, ok := kept[results[i].start]; ok && i > 0 && part.count == results[i].count {
+			results[i] = part
+			continue
+		}
 		wg.Go(func() {
 			part := &results[i]
+			partStart, partCount := part.start, part.count
 			for {
-				part.blocks, part.peer, part.err = f.requestBlocksByRange(ctx, partStart, partCount)
+				attemptStart := time.Now()
+				attemptCtx, cancelAttempt := context.WithTimeout(ctx, time.Duration(partCount)*forwardPartAttemptTimePerBlock)
+				part.blocks, part.peer, part.err = f.requestBlocksByRange(attemptCtx, partStart, partCount)
+				cancelAttempt()
+				log.Debug("[ForwardBeaconDownloader] range part attempt", "start", partStart, "count", partCount, "peer", part.peer,
+					"blocks", len(part.blocks), "took", time.Since(attemptStart), "err", part.err)
 				if part.err == nil || ctx.Err() != nil || errors.Is(part.err, peers.ErrNoPeers) {
 					return
 				}
-				log.Debug("[ForwardBeaconDownloader] range part failed", "start", partStart, "count", partCount, "peer", part.peer, "err", part.err)
 				select {
 				case <-ctx.Done():
 					return
@@ -749,8 +776,16 @@ func (f *ForwardBeaconDownloader) requestRangeInParts(ctx context.Context, start
 		})
 	}
 	wg.Wait()
-	if results[0].err != nil {
-		return nil, nil, results[0].peer, results[0].err
+	for i := range results {
+		part := &results[i]
+		if part.err != nil {
+			continue
+		}
+		slices.SortFunc(part.blocks, func(a, b *cltypes.SignedBeaconBlock) int { return cmp.Compare(a.Block.Slot, b.Block.Slot) })
+		if !connectedGloasBlocks(part.blocks) {
+			f.rejectInvalidGloasResponse(part.peer)
+			part.err = errIncompleteRange
+		}
 	}
 
 	blocks := []*cltypes.SignedBeaconBlock{}
@@ -758,11 +793,6 @@ func (f *ForwardBeaconDownloader) requestRangeInParts(ctx context.Context, start
 	answered := 0
 	for _, part := range results {
 		if part.err != nil {
-			break
-		}
-		slices.SortFunc(part.blocks, func(a, b *cltypes.SignedBeaconBlock) int { return cmp.Compare(a.Block.Slot, b.Block.Slot) })
-		if !connectedGloasBlocks(part.blocks) {
-			f.rejectInvalidGloasResponse(part.peer)
 			break
 		}
 		if len(blocks) > 0 && len(part.blocks) > 0 && !connectedGloasBlocks([]*cltypes.SignedBeaconBlock{blocks[len(blocks)-1], part.blocks[0]}) {
@@ -774,10 +804,24 @@ func (f *ForwardBeaconDownloader) requestRangeInParts(ctx context.Context, start
 		blocks = append(blocks, part.blocks...)
 		answered++
 	}
-	if len(blocks) == 0 && answered < len(results) {
-		return nil, nil, results[0].peer, errIncompleteRange
+	if answered < len(results) && results[answered].err != nil {
+		kept = map[uint64]rangePart{}
+		for _, part := range results[answered+1:] {
+			if part.err == nil {
+				kept[part.start] = part
+			}
+		}
+		f.mu.Lock()
+		f.keptRangeParts = kept
+		f.mu.Unlock()
 	}
-	return blocks, blockPeers, results[0].peer, nil
+	if len(blocks) > 0 || answered == len(results) {
+		return blocks, blockPeers, results[0].peer, nil
+	}
+	if results[0].err != nil {
+		return nil, nil, results[0].peer, results[0].err
+	}
+	return nil, nil, results[0].peer, errIncompleteRange
 }
 
 func waitForForwardRequestRetry(ctx context.Context) {
