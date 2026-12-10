@@ -235,8 +235,11 @@ func (e *EngineBlockDownloader) RecordRejectedHeaders(result execmodule.ForkChoi
 	e.recordRejectedBranch(rejected.Hashes, rejected.ParentHash, ancestor, result.ValidationError)
 }
 
-// ReportForkChoiceRejection uses a recovery checkpoint only when it matches the
-// oldest rejected header's parent. Otherwise it checks the cached ancestry or asks execution.
+// ReportForkChoiceRejection records the rejected branch and resolves its latest valid ancestor.
+// It checks the failed header's parent, or the requested head's parent if execution did not
+// identify a failed header. Execution can confirm that parent directly or through a matching
+// recovery checkpoint. Otherwise, the downloader checks the cache or asks execution
+// whether the parent is valid.
 func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
 	hashes := []common.Hash{head}
 	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {

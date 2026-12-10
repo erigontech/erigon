@@ -1050,8 +1050,9 @@ func (e *ExecModule) purgeRejectedBranch(ctx context.Context, headNumber uint64,
 	})
 }
 
-// hashes runs from headNumber down the rejected branch. Use the known hashes in
-// each store because the insertion overlay can hold a child whose parent is on disk.
+// Callers must establish that every hash is noncanonical. The list starts at headNumber
+// and follows successive parents. Both stores use the list because a child can be in the
+// insertion overlay while its parent is on disk. Each store stops if it reaches its recorded head.
 func (e *ExecModule) purgeNoncanonicalBlocks(ctx context.Context, baseTx kv.TemporalTx, headNumber uint64, hashes []common.Hash) error {
 	return e.purgeBlockData(ctx, baseTx, func(store kv.RwTx) error {
 		head := rawdb.ReadHeadBlockHash(store)

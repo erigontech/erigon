@@ -224,9 +224,10 @@ func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	}
 }
 
-// The requested block descends from the rejected batch tip, so both have the
-// same last valid ancestor. A checkpoint older than the tip's parent cannot
-// identify that ancestor on its own because the parent may also have been valid.
+// The requested block descends from the rejected batch tip, so both share the same
+// latest valid ancestor. A checkpoint older than the tip's parent can still match
+// the failed header's parent. With a checkpoint farther back, the downloader needs
+// other evidence to confirm that parent.
 func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 	older := &types.Header{Number: *uint256.NewInt(4998)}
 	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}

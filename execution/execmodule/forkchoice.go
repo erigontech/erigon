@@ -296,7 +296,8 @@ func (e *ExecModule) finishedBlockHash(ctx context.Context, tx kv.Tx) (common.Ha
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
-// A header rejection is returned even if looking up its latest valid ancestor fails.
+// If reading execution progress fails after a header is rejected, unwindIfNeeded returns
+// both the rejection and the read error so forkchoice can still report the rejected headers.
 func (e *ExecModule) unwindIfNeeded(
 	ctx context.Context,
 	tx kv.TemporalRwTx,
