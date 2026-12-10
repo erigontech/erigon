@@ -359,9 +359,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		} else {
 			filtered = blockLogs.FilterWith(filter, 0)
 		}
-		slices.Reverse(filtered)
-		if logOptions.LogCount != 0 {
-			filtered = filtered[:min(uint64(len(filtered)), logOptions.LogCount-logCount)]
+		if left := logOptions.LogCount - logCount; logOptions.LogCount != 0 && uint64(len(filtered)) > left {
+			filtered = filtered[uint64(len(filtered))-left:]
 		}
 		if len(filtered) == 0 {
 			continue

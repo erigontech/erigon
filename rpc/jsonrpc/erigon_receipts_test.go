@@ -546,7 +546,7 @@ func TestErigonGetLatestLogsIgnoreTopicsOrderMatchesAnyGroup(t *testing.T) {
 	require.Equal(t, types.Logs{want[1], want[0]}, got)
 }
 
-func TestErigonGetLatestLogsReturnsNewestLogsOfTxFirst(t *testing.T) {
+func TestErigonGetLatestLogsCountKeepsNewestLogsOfTx(t *testing.T) {
 	signer := types.LatestSignerForChainID(nil)
 	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
 		var code []byte
@@ -568,7 +568,7 @@ func TestErigonGetLatestLogsReturnsNewestLogsOfTxFirst(t *testing.T) {
 	require.Equal(t, want[1:], got)
 	got, err = api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 2})
 	require.NoError(t, err)
-	require.Equal(t, types.Logs{want[1], want[0]}, got)
+	require.Equal(t, want, got)
 }
 
 func TestErigonGetLatestLogsCountsOnlyMatchingLogs(t *testing.T) {
@@ -1363,5 +1363,5 @@ func TestErigonGetLatestLogsCountSpansTxs(t *testing.T) {
 	require.Len(t, all, 4)
 	got, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(m.Ctx, blockFilter(1), filters.LogFilterOptions{LogCount: 3})
 	require.NoError(t, err)
-	require.Equal(t, types.Logs{all[3], all[2], all[1]}, got)
+	require.Equal(t, types.Logs{all[2], all[3], all[1]}, got)
 }
