@@ -27,7 +27,6 @@ type AssemblerCfg struct {
 	ChainConfig            *chain.Config
 	Engine                 rules.Engine
 	BlockReader            dbservices.FullBlockReader
-	ExperimentalBAL        bool
 	RequireAllTransactions bool
 }
 
@@ -136,7 +135,7 @@ func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler 
 
 // HasBAL reports whether the assembled block carries a block access list.
 func (ba *BlockAssembler) HasBAL() bool {
-	return ba.cfg.ChainConfig.IsAmsterdam(ba.Header.Time) || ba.cfg.ExperimentalBAL
+	return ba.cfg.ChainConfig.IsAmsterdam(ba.Header.Time)
 }
 
 func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
@@ -397,12 +396,6 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 	cur.FlushWritesToVersionMap(writes)
 	if ba.HasBAL() {
 		ba.BlockAccessList = ba.balBuilder.Build()
-		// Only embed the BAL hash in the header for Amsterdam+ chains.
-		// For pre-Amsterdam chains with ExperimentalBAL, the BAL is computed
-		// and validated but NOT included in the block header, because the
-		// header RLP encoding is positional and skipping intermediate nil
-		// fields (BlobGasUsed, ExcessBlobGas, etc.) would cause a
-		// marshaling mismatch on decode.
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {
 			balHash := ba.BlockAccessList.Hash()
 			header.BlockAccessListHash = &balHash
