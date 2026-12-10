@@ -594,6 +594,20 @@ func (d *peerdas) UpdateValidatorsCustody(cgc uint64) {
 	}
 }
 
+// InitEarliestAvailableSlot advertises the stored columns before the first prune, which runs
+// only once the node reaches the head; until then the zero value would claim the full history.
+func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, currentSlot uint64) {
+	stored, found, err := columnStorage.EarliestStoredSlot()
+	if err != nil {
+		log.Warn("[peerdas] failed to read the earliest stored column slot", "err", err)
+	}
+	if err != nil || !found {
+		state.SetEarliestAvailableSlot(currentSlot + 1)
+		return
+	}
+	state.SetEarliestAvailableSlot(max(beaconConfig.DataColumnSidecarServeRangeStartSlot(currentSlot), stored))
+}
+
 func (d *peerdas) PruneBelow(slot uint64) error {
 	err := d.columnStorage.PruneBelow(slot)
 	if errors.Is(err, blob_storage.ErrPruneNotStarted) {
@@ -604,8 +618,12 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 	// leaves stragglers rather than an untouched store, and the floor only understates them.
 	// The prune floor does not mean the columns above it are stored, so advertise the lowest
 	// stored bucket when it is higher. It drops when a backfill fills lower buckets.
-	stored, storedErr := d.columnStorage.EarliestStoredSlot()
+	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
+		if !found {
+			// Nothing to serve: never move down to the floor.
+			stored = d.state.GetEarliestAvailableSlot()
+		}
 		d.state.SetEarliestAvailableSlot(max(slot, stored))
 		return err
 	}
