@@ -2246,6 +2246,8 @@ func (a *ApiHandler) produceBeaconBody(
 	})
 	wg.Wait()
 	if errors.Is(executionErr, errForkChoiceHeadChanged) {
+		// Every eligible external bid shares the local build's rejected execution parent,
+		// so the proposer must select a new parent.
 		return nil, nil, executionErr
 	}
 	if syncAggregateErr != nil {

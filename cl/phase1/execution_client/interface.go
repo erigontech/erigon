@@ -44,7 +44,8 @@ var ErrForkChoiceUpdateBusy = errors.New("forkchoice update was not started beca
 
 var ErrForkChoiceUpdateSyncing = errors.New("forkchoice update is waiting for execution sync")
 
-// ErrForkChoiceUpdateNoPayloadID reports that an attribute-bearing update did not start a payload build.
+// ErrForkChoiceUpdateNoPayloadID means the client received no payload ID for the requested build.
+// The execution layer may still have validated the head.
 var ErrForkChoiceUpdateNoPayloadID = errors.New("forkchoice update returned no payload ID")
 
 // legacyGrpcDeadlineMessage is what a deadline used to be recognised by. Kept as a last resort for
@@ -63,15 +64,15 @@ func isDeadlineExceeded(err error) bool {
 	return err.Error() == legacyGrpcDeadlineMessage
 }
 
-// ExecutionEngine is used only for syncing up very close to chain tip and to stay in sync.
-// It pretty much mimics engine API.
-
+// ExecutionEngine connects Caplin to the execution layer for sync, fork choice, and block production.
+//
 //go:generate mockgen -typed=true -source=./interface.go -destination=./execution_engine_mock.go -package=execution_client . ExecutionEngine
 type ExecutionEngine interface {
 	NewPayload(ctx context.Context, payload *cltypes.Eth1Block, beaconParentRoot *common.Hash, versionedHashes []common.Hash, executionRequestsList []hexutil.Bytes) (PayloadStatus, error)
 	// ForkChoiceUpdate reports whether the EL validated the head, even if the requested payload build fails.
-	// Nil attributes request a head update only. From Gloas, INVALID returns an InvalidPayloadError
-	// when latestValidHash is supplied and ErrInvalidEnvelope when it is null.
+	// Nil attributes request a head update only. From Gloas, the error for INVALID carries
+	// the latestValidHash in [InvalidPayloadError] if the client can report one.
+	// Otherwise the error wraps [ErrInvalidEnvelope].
 	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) (payloadID []byte, headValid bool, err error)
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error
