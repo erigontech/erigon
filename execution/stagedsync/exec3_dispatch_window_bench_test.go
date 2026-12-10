@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -127,6 +128,31 @@ func makeBenchTx(i int, gl uint64, val uint64, to common.Address, mixed bool, ch
 	return tx
 }
 
+func dispatchBenchBlock(spec dispatchBenchSpec, to common.Address) (*chain.Config, types.Transactions) {
+	var cfg *chain.Config
+	if spec.mixedTxTypes {
+		cfg = chain.AllProtocolChanges.Copy()
+		cfg.BogotaTime = common.NewUint64(0)
+	} else {
+		chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
+		cfg = chainSpec.Config
+	}
+	chainID := *cfg.ChainID
+	frameData := make([]byte, 1024)
+	for i := range frameData {
+		frameData[i] = byte(i%251 + 1)
+	}
+	txs := make(types.Transactions, spec.numTx)
+	for i := range spec.numTx {
+		gl := spec.smallGasLimit
+		if i == spec.earlyHeavy || i == spec.lateHeavy {
+			gl = spec.heavyGasLimit
+		}
+		txs[i] = makeBenchTx(i, gl, 0, to, spec.mixedTxTypes && i != spec.earlyHeavy && i != spec.lateHeavy && i != spec.conflictWriter, chainID, frameData)
+	}
+	return cfg, txs
+}
+
 func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 	ctx := b.Context()
 	dirs := datadir.New(b.TempDir())
@@ -166,27 +192,7 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 	})
 	require.NoError(b, err)
 
-	var cfg *chain.Config
-	if spec.mixedTxTypes {
-		cfg = chain.AllProtocolChanges.Copy()
-		cfg.BogotaTime = common.NewUint64(0)
-	} else {
-		chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
-		cfg = chainSpec.Config
-	}
-	chainID := *cfg.ChainID
-	frameData := make([]byte, 1024)
-	for i := range frameData {
-		frameData[i] = byte(i%251 + 1)
-	}
-	txs := make(types.Transactions, spec.numTx)
-	for i := range spec.numTx {
-		gl := spec.smallGasLimit
-		if i == spec.earlyHeavy || i == spec.lateHeavy {
-			gl = spec.heavyGasLimit
-		}
-		txs[i] = makeBenchTx(i, gl, 0, contractRaw, spec.mixedTxTypes && i != spec.earlyHeavy && i != spec.lateHeavy && i != spec.conflictWriter, chainID, frameData)
-	}
+	cfg, txs := dispatchBenchBlock(spec, contractRaw)
 
 	header := &types.Header{
 		Number:   *uint256.NewInt(1),
@@ -224,15 +230,14 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 		require.NoError(b, err)
 		defer executorCancel(nil)
 
-		var blockStart atomic.Pointer[time.Time]
+		var blockStart time.Time
 		var lateStartNs atomic.Int64
 		lateStartNs.Store(-1)
 		var lateFullLoops atomic.Int64
 		var lateLoopNs atomic.Int64
 		var outsideLoops atomic.Int64
 		var ordinaryNs atomic.Int64
-		warmEarly := make([]atomic.Bool, max(1, spec.heavyReads))
-		warmLate := make([]atomic.Bool, max(1, spec.heavyReads))
+		var earlyWarmed, lateWarmed int
 
 		override := func(txTask *exec.TxTask, _ *vm.EVM, ts *state.TransactionState) *exec.TxResult {
 			txIdx := txTask.TxIndex
@@ -242,9 +247,7 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 			isEarly := txIdx == spec.earlyHeavy
 			isLate := txIdx == spec.lateHeavy
 			if isLate && lateStartNs.Load() < 0 {
-				if start := blockStart.Load(); start != nil {
-					lateStartNs.CompareAndSwap(-1, time.Since(*start).Nanoseconds())
-				}
+				lateStartNs.CompareAndSwap(-1, time.Since(blockStart).Nanoseconds())
 			}
 
 			if isEarly || isLate {
@@ -256,9 +259,9 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 						return &exec.TxResult{Dep: dep}
 					}
 				}
-				warm := warmEarly
+				warmed := &earlyWarmed
 				if isLate {
-					warm = warmLate
+					warmed = &lateWarmed
 				}
 				outside := false
 				if isLate {
@@ -273,7 +276,10 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 						return &exec.TxResult{Err: err, Dep: ts.DepTxIndex()}
 					}
 					if spec.readLatency > 0 {
-						if !spec.cacheWarmsOnRead || !warm[k].Swap(true) {
+						if !spec.cacheWarmsOnRead {
+							time.Sleep(spec.readLatency)
+						} else if k >= *warmed {
+							*warmed = k + 1
 							time.Sleep(spec.readLatency)
 						}
 					}
@@ -367,25 +373,11 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 		}
 
 		b.StartTimer()
-		now := time.Now()
-		blockStart.Store(&now)
-		select {
-		case pe.execRequests <- req:
-		case <-execCtx.Done():
-		}
-
-		var blkRes *blockResult
-		for ar := range applyResults {
-			if br, ok := ar.(*blockResult); ok {
-				blkRes = br
-				break
-			}
-		}
+		blockStart = time.Now()
+		blkRes := submitAndReadBlock(execCtx, pe, req, applyResults)
 		b.StopTimer()
 
-		if pe.cancelExecLoop != nil {
-			pe.cancelExecLoop(nil)
-		}
+		pe.cancelExecLoop(nil)
 		waitErr := pe.wait()
 		require.NoError(b, waitErr)
 		require.NotNil(b, blkRes)
@@ -489,59 +481,34 @@ func BenchmarkDispatchWindow(b *testing.B) {
 		},
 		{
 			name: "OrdinaryMixed2000",
-			spec: dispatchBenchSpec{
-				numTx: 2000, earlyHeavy: -1, lateHeavy: -1,
-				smallGasLimit: 21_000, conflictWriter: -1, mixedTxTypes: true, workers: 16,
-			},
+			spec: ordinaryMixed2000Spec,
 		},
-		{
-			name: "DenseIndepW4",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: -1, denseOrdinary: true, workers: 4,
-			},
-		},
-		{
-			name: "DenseIndepW8",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: -1, denseOrdinary: true, workers: 8,
-			},
-		},
-		{
-			name: "DenseIndepW16",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: -1, denseOrdinary: true, workers: 16,
-			},
-		},
-		{
-			name: "DenseConflictUncachedW4",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: 80, denseOrdinary: true, workers: 4,
-			},
-		},
-		{
-			name: "DenseConflictUncachedW8",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: 80, denseOrdinary: true, workers: 8,
-			},
-		},
-		{
-			name: "DenseConflictUncachedW16",
-			spec: dispatchBenchSpec{
-				numTx: 250, earlyHeavy: 10, lateHeavy: 210,
-				heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
-				readLatency: 100 * time.Microsecond, conflictWriter: 80, denseOrdinary: true, workers: 16,
-			},
-		},
+	}
+
+	denseBase := dispatchBenchSpec{
+		numTx: 250, earlyHeavy: 10, lateHeavy: 210,
+		heavyReads: 200, heavyGasLimit: 10_000_000, smallGasLimit: 100_000,
+		readLatency: 100 * time.Microsecond, denseOrdinary: true,
+	}
+	for _, mode := range []struct {
+		name   string
+		writer int
+	}{
+		{name: "Indep", writer: -1},
+		{name: "ConflictUncached", writer: 80},
+	} {
+		for _, workers := range []int{4, 8, 16} {
+			spec := denseBase
+			spec.conflictWriter = mode.writer
+			spec.workers = workers
+			cases = append(cases, struct {
+				name string
+				spec dispatchBenchSpec
+			}{
+				name: fmt.Sprintf("Dense%sW%d", mode.name, workers),
+				spec: spec,
+			})
+		}
 	}
 
 	for _, tc := range cases {
@@ -551,26 +518,20 @@ func BenchmarkDispatchWindow(b *testing.B) {
 	}
 }
 
+var ordinaryMixed2000Spec = dispatchBenchSpec{
+	numTx: 2000, earlyHeavy: -1, lateHeavy: -1,
+	smallGasLimit: 21_000, conflictWriter: -1, mixedTxTypes: true, workers: 16,
+}
+
 func BenchmarkScheduleInitScan2000(b *testing.B) {
-	const numTx = 2000
-	cfg := chain.AllProtocolChanges.Copy()
-	cfg.BogotaTime = common.NewUint64(0)
-	chainID := *cfg.ChainID
 	contractRaw := common.HexToAddress("0xc000000000000000000000000000000000000001")
-	frameData := make([]byte, 1024)
-	for i := range frameData {
-		frameData[i] = byte(i%251 + 1)
-	}
-	txs := make(types.Transactions, numTx)
-	for i := range numTx {
-		txs[i] = makeBenchTx(i, 21_000, 0, contractRaw, true, chainID, frameData)
-	}
+	cfg, txs := dispatchBenchBlock(ordinaryMixed2000Spec, contractRaw)
 	bc := &exec.BlockContext{
 		Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 100_000_000},
 		Config: cfg,
 		Txs:    txs,
 	}
-	tasks := make([]*exec.TxTask, numTx+2)
+	tasks := make([]*exec.TxTask, len(txs)+2)
 	for i := range tasks {
 		tasks[i] = bc.NewTask(uint64(i), i-1)
 		tasks[i].Index = i

@@ -17,7 +17,6 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -80,17 +79,25 @@ func makeHeavyTestBlock(numTx int, gasLimits map[int]uint64, to common.Address) 
 	return txs
 }
 
+func submitAndReadBlock(execCtx context.Context, pe *parallelExecutor, req *execRequest, applyResults <-chan applyResult) *blockResult {
+	select {
+	case pe.execRequests <- req:
+	case <-execCtx.Done():
+	}
+	for ar := range applyResults {
+		if br, ok := ar.(*blockResult); ok {
+			return br
+		}
+	}
+	return nil
+}
+
 func setupHeavyScheduleTestWithGasLimit(t *testing.T, txs types.Transactions, workers int, blockGasLimit uint64) (*parallelExecutor, *blockExecutor, kv.TemporalTx) {
 	t.Helper()
 	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 	db := newResumeTestDB(t)
 	pe, roTx := newResumeTestExec(t, db, chainSpec.Config)
 	pe.workerCount = workers
-	workersCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	pe.workersCtx = workersCtx
-	pe.pool = newTaskPool(pe, nil)
-	t.Cleanup(pe.runWG.Wait)
 
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: blockGasLimit}
 	bc := &exec.BlockContext{
@@ -148,16 +155,11 @@ func TestScheduleExecutionDispatchesLateHeavyTxPastWindow(t *testing.T) {
 func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
 	contract := common.HexToAddress("0xc000000000000000000000000000000000000006")
 
-	t.Run("below_4m_floor", func(t *testing.T) {
-		txs := makeHeavyTestBlock(250, map[int]uint64{180: 3_500_000}, contract)
+	t.Run("floor_boundary", func(t *testing.T) {
+		txs := makeHeavyTestBlock(250, map[int]uint64{180: 3_500_000, 181: 4_000_000}, contract)
 		_, be, _ := setupHeavyScheduleTestWithGasLimit(t, txs, 16, 30_000_000)
 		require.False(t, be.selfLoopDispatched[181], "3.5 Mgas tx below 4 Mgas floor must stay pending")
-	})
-
-	t.Run("exact_4m_floor", func(t *testing.T) {
-		txs := makeHeavyTestBlock(250, map[int]uint64{180: 4_000_000}, contract)
-		_, be, _ := setupHeavyScheduleTestWithGasLimit(t, txs, 16, 30_000_000)
-		require.True(t, be.selfLoopDispatched[181], "4 Mgas tx at exact floor must dispatch early")
+		require.True(t, be.selfLoopDispatched[182], "4 Mgas tx at exact floor must dispatch early")
 	})
 
 	t.Run("gas_budget_and_over_block_limit", func(t *testing.T) {
@@ -272,31 +274,12 @@ func TestScheduleExecutionRespectsDependencyOnLateHeavyTx(t *testing.T) {
 	require.True(t, be.execTasks.checkInProgress(211))
 }
 
-func rewriteFixtureBlock(t *testing.T, fx *blockreplay.Fixture, mutate func(h *types.Header, txs []types.Transaction)) {
-	t.Helper()
-	blk, err := fx.Block()
-	require.NoError(t, err)
-	h := types.CopyHeader(blk.HeaderNoCopy())
-	txs := make([]types.Transaction, len(blk.Transactions()))
-	copy(txs, blk.Transactions())
-	mutate(h, txs)
-	receipts := make([]*types.Receipt, len(txs))
-	for i := range receipts {
-		receipts[i] = &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: uint64(i+1) * counterTxGas}
-	}
-	rebuilt := types.NewBlock(h, txs, nil, receipts, blk.Withdrawals(), nil)
-	var buf bytes.Buffer
-	require.NoError(t, rebuilt.EncodeRLP(&buf))
-	fx.BlockRLP = buf.Bytes()
-}
-
 func TestParallelLateHeavyTxStartsEarlyAndHandlesConflict(t *testing.T) {
 	const numTx = 250
 	const earlyIdx = 10
 	const lateIdx = 210
 
-	fx := counterChainFixture(t, numTx)
-	rewriteFixtureBlock(t, fx, func(h *types.Header, txs []types.Transaction) {
+	fx := counterChainFixture(t, numTx, func(_ *blockreplay.Fixture, h *types.Header, txs []types.Transaction) {
 		h.GasLimit = 30_000_000
 		txs[earlyIdx].(*types.LegacyTx).GasLimit = 10_000_000
 		txs[lateIdx].(*types.LegacyTx).GasLimit = 10_000_000
@@ -509,21 +492,8 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 		initialTxNum: 0,
 		consumers:    pe.consumers,
 	}
-	select {
-	case pe.execRequests <- req:
-	case <-execCtx.Done():
-	}
-
-	var blkRes *blockResult
-	for ar := range applyResults {
-		if br, ok := ar.(*blockResult); ok {
-			blkRes = br
-			break
-		}
-	}
-	if pe.cancelExecLoop != nil {
-		pe.cancelExecLoop(nil)
-	}
+	blkRes := submitAndReadBlock(execCtx, pe, req, applyResults)
+	pe.cancelExecLoop(nil)
 	require.NoError(t, pe.wait())
 	require.NotNil(t, blkRes)
 	require.NoError(t, blkRes.Err)
@@ -545,7 +515,6 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 
 func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*blockResult, map[int]bool) {
 	t.Helper()
-	t.Setenv("EPHEMERAL_WORKERS", fmt.Sprintf("%d", workers))
 	r, closeFn := setupEphemeralReplay(t, fx)
 	defer closeFn()
 	tx, doms, _ := r.newDomains(t, fx)
@@ -600,21 +569,8 @@ func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*b
 		initialTxNum: r.rng.initialTxNum,
 		consumers:    pe.consumers,
 	}
-	select {
-	case pe.execRequests <- req:
-	case <-execCtx.Done():
-	}
-
-	var blkRes *blockResult
-	for ar := range applyResults {
-		if br, ok := ar.(*blockResult); ok {
-			blkRes = br
-			break
-		}
-	}
-	if pe.cancelExecLoop != nil {
-		pe.cancelExecLoop(nil)
-	}
+	blkRes := submitAndReadBlock(execCtx, pe, req, applyResults)
+	pe.cancelExecLoop(nil)
 	require.NoError(t, pe.wait())
 	be := pe.blockExecutors[r.num]
 	require.NotNil(t, be)
@@ -704,8 +660,7 @@ func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
 		} {
 			name := fmt.Sprintf("%s/%s", cfg.rule, cause.name)
 			t.Run(name, func(t *testing.T) {
-				fx := counterChainFixture(t, cfg.numTx)
-				rewriteFixtureBlock(t, fx, func(h *types.Header, txs []types.Transaction) {
+				fx := counterChainFixture(t, cfg.numTx, func(fx *blockreplay.Fixture, h *types.Header, txs []types.Transaction) {
 					h.GasLimit = cfg.blockGasLimit
 					for idx, gl := range cfg.farGas {
 						txs[idx].(*types.LegacyTx).GasLimit = gl
