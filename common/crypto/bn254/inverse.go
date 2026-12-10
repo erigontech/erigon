@@ -140,10 +140,11 @@ func divsteps(delta int, f, g uint64) (u, v, q, r int64, _ int) {
 			u, q = q, -u
 			v, r = r, -v
 		}
-		// The next min(1-delta, left) divsteps are eliminations. The first k <= 5 of them add
-		// m*f to g for m = -g*f^-1 mod 2^k, and f^-1 = (3f) xor 2 mod 2^5 for odd f.
-		k := min(1-delta, left, 5)
-		m := negG * ((3 * f) ^ 2) & (1<<(k&63) - 1)
+		// The next min(1-delta, left) divsteps are eliminations. The first k <= 6 of them add
+		// m*f to g for m = -g*f^-1 mod 2^k: an odd f is its own inverse mod 2^3, and one Newton
+		// step gives f^-1 = f*(2-f*f) mod 2^6.
+		k := min(1-delta, left, 6)
+		m := negG * f * (2 - f*f) & (1<<(k&63) - 1)
 		g += m * f
 		q += int64(m) * u
 		r += int64(m) * v
