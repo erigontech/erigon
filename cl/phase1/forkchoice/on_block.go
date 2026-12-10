@@ -625,6 +625,11 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		Block:               blockRoot,
 		ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 	}
+	if block.Version() >= clparams.GloasVersion {
+		bid := block.Block.Body.SignedExecutionPayloadBid.Message
+		builderIndex, blockHash := bid.BuilderIndex, bid.BlockHash
+		blockData.BuilderIndex, blockData.BlockHash = &builderIndex, &blockHash
+	}
 	f.queueEmit(func() { f.emitters.State().SendBlock(blockData) })
 	f.mu.Unlock()
 	f.drainQueuedWork()
