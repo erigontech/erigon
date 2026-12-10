@@ -17,6 +17,7 @@
 package composer
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -333,9 +334,10 @@ func (p *HeldPool) held(k chainKey) int {
 func (tx *Held) chainKey() chainKey { return chainKey{tx.Sender, tx.Direction} }
 
 // PushFront returns recovered, drained earlier, to the front in their order,
-// releasing their reservations. A replacement of one of them, queued or in
-// flight, wins: that one and the rest of its chain are dropped. One sent
-// again since and in flight or settled belongs to that copy, which keeps it.
+// releasing their reservations; a chain queued behind them keeps its nonces
+// ascending. A replacement of one of them, queued or in flight, wins: that
+// one and the rest of its chain are dropped. One sent again since and in
+// flight or settled belongs to that copy, which keeps it.
 func (p *HeldPool) PushFront(recovered []*Held) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -357,6 +359,33 @@ func (p *HeldPool) PushFront(recovered []*Held) {
 		front = append(front, tx)
 	}
 	p.txs = append(front, p.txs...)
+	p.order(front)
+}
+
+// order puts the queued transactions of each chain of txs in nonce order,
+// in the places the chain holds: a batch recovered after a later one of its
+// chain, or after a replacement of its nonces taken while it was released,
+// would otherwise queue ahead of it.
+func (p *HeldPool) order(txs []*Held) {
+	chains := map[chainKey][]int{}
+	for _, tx := range txs {
+		chains[tx.chainKey()] = nil
+	}
+	for i, tx := range p.txs {
+		if at, ok := chains[tx.chainKey()]; ok {
+			chains[tx.chainKey()] = append(at, i)
+		}
+	}
+	for _, at := range chains {
+		chain := make([]*Held, len(at))
+		for j, i := range at {
+			chain[j] = p.txs[i]
+		}
+		slices.SortStableFunc(chain, func(a, b *Held) int { return cmp.Compare(a.Nonce, b.Nonce) })
+		for j, i := range at {
+			p.txs[i] = chain[j]
+		}
+	}
 }
 
 // resubmitted reports whether tx's hash is queued, sent again while tx was

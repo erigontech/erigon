@@ -380,6 +380,39 @@ func TestHeldPoolPopN(t *testing.T) {
 	require.Equal(t, []common.Hash{{4}}, hashes(p.PopN(math.MaxInt)))
 }
 
+// TestHeldPoolPushFrontKeepsChainOrder: a batch recovered after a later one
+// of its chain, or a later batch recovered behind a replacement of its
+// chain's first nonce taken while both were released, queues in nonce
+// order; other chains keep their places.
+func TestHeldPoolPushFrontKeepsChainOrder(t *testing.T) {
+	a, b := addr(0xa), addr(0xb)
+	t.Run("an earlier batch recovered first", func(t *testing.T) {
+		p := NewHeldPool()
+		push(t, p, held(a, 0, Inbound, 1), 0)
+		push(t, p, held(a, 1, Inbound, 2), 0)
+		push(t, p, held(a, 2, Inbound, 3), 0)
+		first, later := p.PopN(2), p.PopN(1)
+		push(t, p, held(b, 0, Inbound, 4), 0)
+		p.PushFront(first)
+		p.PushFront(later)
+		require.Equal(t, []common.Hash{{1}, {2}, {3}, {4}}, hashes(p.PopN(math.MaxInt)))
+	})
+	t.Run("behind a replacement", func(t *testing.T) {
+		p := NewHeldPool()
+		push(t, p, held(a, 0, Inbound, 1), 0)
+		first := p.PopN(1)
+		push(t, p, held(a, 1, Inbound, 2), 0)
+		push(t, p, held(a, 2, Inbound, 3), 0)
+		later := p.PopN(2)
+		p.Release(first)
+		p.Release(later)
+		push(t, p, held(a, 0, Inbound, 9), 0)
+		p.PushFront(later)
+		p.PushFront(first)
+		require.Equal(t, []common.Hash{{9}, {2}, {3}}, hashes(p.PopN(math.MaxInt)))
+	})
+}
+
 // TestHeldPoolInvariants drives random sequences: no transaction is in two
 // states, none is lost or duplicated, and each chain stays in nonce order.
 func TestHeldPoolInvariants(t *testing.T) {
