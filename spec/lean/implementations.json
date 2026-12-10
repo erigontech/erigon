@@ -1,0 +1,230 @@
+[
+  {
+    "file": "db/downloader/chaintoml_v2_servable_filter.go",
+    "decl": "FilterManifestByServable",
+    "rules": [
+      "Quorum.mayAdvertise"
+    ],
+    "hash": "997bfa92e427c6e2",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.mayAdvertise"
+    ]
+  },
+  {
+    "file": "db/downloader/residency.go",
+    "decl": "ResidencyDoc.holds",
+    "rules": [
+      "Residency.a_lapsed_lease_stops_counting",
+      "Residency.pieceResident"
+    ],
+    "hash": "63cf0f6af491d444",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/downloader/residency_build.go",
+    "decl": "BuildResidency",
+    "rules": [
+      "Residency.Holding"
+    ],
+    "hash": "faaaffdbbfa178ea",
+    "evidence": "exercised",
+    "tags": [
+      "Residency.Holding"
+    ]
+  },
+  {
+    "file": "db/downloader/residency_publish.go",
+    "decl": "residencyLeaseEnd",
+    "rules": [
+      "Residency.a_lease_outlasts_its_period",
+      "Residency.leaseEnd",
+      "Residency.same_period_same_lease"
+    ],
+    "hash": "d3a25f64ae468b5b",
+    "evidence": "exercised",
+    "tags": [
+      "Residency.leaseEnd"
+    ]
+  },
+  {
+    "file": "db/downloader/residency_view.go",
+    "decl": "ResidencyView.Holders",
+    "rules": [
+      "Residency.a_lapsed_lease_stops_counting",
+      "Residency.pieceResident"
+    ],
+    "hash": "a3364d66b2e8cc80",
+    "evidence": "exercised",
+    "tags": [
+      "Residency.pieceResident"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
+    "decl": "CanonicalView.Demote",
+    "rules": [
+      "Quorum.demote"
+    ],
+    "hash": "93177acdfc8b43b6",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.demote"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
+    "decl": "CanonicalView.IsCanonical",
+    "rules": [
+      "Quorum.hasQuorum"
+    ],
+    "hash": "03dc8caa6153a725",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.hasQuorum"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
+    "decl": "CanonicalView.Observe",
+    "rules": [
+      "Quorum.learn"
+    ],
+    "hash": "fff0f055fe5eee14",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.learn"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
+    "decl": "CanonicalView.quorum",
+    "rules": [
+      "Quorum.floorFor"
+    ],
+    "hash": "9997002279263c2a",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.floorFor"
+    ]
+  },
+  {
+    "file": "node/components/manifest_exchange/consumer_gate.go",
+    "decl": "CanonicalValidator",
+    "rules": [
+      "Quorum.offer_does_not_confer_quorum"
+    ],
+    "hash": "2b36702afaf977d0",
+    "evidence": "exercised",
+    "tags": [
+      "Quorum.offer_does_not_confer_quorum"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/admission.go",
+    "decl": "AdmitArgs",
+    "rules": [
+      "Admission.a_reference_the_grant_does_not_name_is_refused",
+      "Admission.an_override_never_widens",
+      "Admission.exercises",
+      "Admission.mayExercise",
+      "Admission.no_override_is_the_identity_default"
+    ],
+    "hash": "e3221ab442c836da",
+    "evidence": "exercised",
+    "tags": [
+      "Admission.KeyRef"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/admission.go",
+    "decl": "AdmitKeyPolicy",
+    "rules": [
+      "Admission.a_reference_the_grant_does_not_name_is_refused",
+      "Admission.an_override_never_widens",
+      "Admission.exercises",
+      "Admission.mayExercise",
+      "Admission.no_override_is_the_identity_default"
+    ],
+    "hash": "db71cec3ba193bab",
+    "evidence": "exercised",
+    "tags": [
+      "Admission.exercises"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/admission.go",
+    "decl": "AdmitPermitsKey",
+    "rules": [
+      "Admission.a_reference_the_grant_does_not_name_is_refused",
+      "Admission.an_override_never_widens",
+      "Admission.exercises",
+      "Admission.mayExercise",
+      "Admission.no_override_is_the_identity_default"
+    ],
+    "hash": "88756d7eba159258",
+    "evidence": "exercised",
+    "tags": [
+      "Admission.exercises"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/admission.go",
+    "decl": "EvaluatePolicy",
+    "rules": [
+      "Admission.a_reference_the_grant_does_not_name_is_refused",
+      "Admission.an_override_never_widens",
+      "Admission.exercises",
+      "Admission.mayExercise",
+      "Admission.no_override_is_the_identity_default"
+    ],
+    "hash": "61d125b1710d1819",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/snapshotauth/capabilities.go",
+    "decl": "CapAdmit",
+    "rules": [
+      "Admission.Grant",
+      "Admission.admits"
+    ],
+    "hash": "200525a3696793d3",
+    "evidence": "unmeasured",
+    "tags": [
+      "Admission.Grant"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/scid/didurl.go",
+    "decl": "DIDURL",
+    "rules": [
+      "Admission.KeyRef",
+      "Admission.holder"
+    ],
+    "hash": "29b92323d4409bd9",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/snapshotauth/scid/didurl.go",
+    "decl": "ParseDIDURL",
+    "rules": [
+      "Admission.KeyRef",
+      "Admission.holder"
+    ],
+    "hash": "d571fb594fbd79e1",
+    "evidence": "exercised",
+    "tags": [
+      "Admission.KeyRef"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/scid/didurl.go",
+    "decl": "ValidKeyID",
+    "rules": [
+      "Admission.KeyRef",
+      "Admission.holder"
+    ],
+    "hash": "abbad6a9be3d338f",
+    "evidence": "exercised"
+  }
+]

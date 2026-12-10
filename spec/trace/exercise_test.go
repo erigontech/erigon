@@ -38,11 +38,11 @@ github.com/x/p/skip.go:5.30,7.2 1 0
 	impls := map[string][]Impl{
 		"p/run.go": {{
 			Rule: Tag{File: "p/run.go", Line: 4, Module: "Quorum", Decl: "hasQuorum"},
-			Decl: "Ran", StartLine: 5, EndLine: 7, IsFunc: true,
+			Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
 		}},
 		"p/skip.go": {{
 			Rule: Tag{File: "p/skip.go", Line: 4, Module: "Quorum", Decl: "learn"},
-			Decl: "NeverRan", StartLine: 5, EndLine: 7, IsFunc: true,
+			Decl: "NeverRan", Code: Decl{Name: "NeverRan", StartLine: 5, EndLine: 7, IsFunc: true},
 		}},
 	}
 
@@ -53,9 +53,10 @@ github.com/x/p/skip.go:5.30,7.2 1 0
 	require.Contains(t, unexercised[0], "NeverRan")
 }
 
-// A profile covering a different line of the same file says nothing about the
-// tagged declaration, so the overlap has to be with its own range.
-func TestCoverageMustOverlapTheTaggedRange(t *testing.T) {
+// A profile covering a different part of the same file says nothing about this
+// declaration. That is unmeasured, not untested: a profile read by line and
+// taken from another state of the file must not be reported as a missing test.
+func TestAProfileDescribingAnotherPartOfTheFileIsUnmeasured(t *testing.T) {
 	t.Parallel()
 
 	cov, err := ParseCoverage(`mode: set
@@ -65,10 +66,12 @@ github.com/x/p/run.go:40.1,42.2 1 1
 
 	impls := map[string][]Impl{"p/run.go": {{
 		Rule: Tag{File: "p/run.go", Module: "Quorum", Decl: "hasQuorum"},
-		Decl: "Ran", StartLine: 5, EndLine: 7, IsFunc: true,
+		Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
 	}}}
-	unexercised, _ := Exercise(impls, cov)
-	require.Len(t, unexercised, 1)
+	unexercised, unmeasured := Exercise(impls, cov)
+	require.Empty(t, unexercised)
+	require.Len(t, unmeasured, 1)
+	require.Contains(t, unmeasured[0], "does not describe")
 }
 
 // A rule whose implementation could not be located cannot be reported as
@@ -98,7 +101,7 @@ func TestAFileOutsideTheProfileIsUnmeasuredNotUnexercised(t *testing.T) {
 	require.NoError(t, err)
 	impls := map[string][]Impl{"p/run.go": {{
 		Rule: Tag{File: "p/run.go", Module: "Quorum", Decl: "hasQuorum"},
-		Decl: "Ran", StartLine: 5, EndLine: 7, IsFunc: true,
+		Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
 	}}}
 	unexercised, unmeasured := Exercise(impls, cov)
 	require.Empty(t, unexercised)
@@ -115,7 +118,7 @@ func TestADeclarationWithoutStatementsIsUnmeasured(t *testing.T) {
 	require.NoError(t, err)
 	impls := map[string][]Impl{"p/caps.go": {{
 		Rule: Tag{File: "p/caps.go", Module: "Admission", Decl: "Grant"},
-		Decl: "CapAdmit", StartLine: 9, EndLine: 9,
+		Decl: "CapAdmit", Code: Decl{Name: "CapAdmit", StartLine: 9, EndLine: 9},
 	}}}
 	unexercised, unmeasured := Exercise(impls, cov)
 	require.Empty(t, unexercised)

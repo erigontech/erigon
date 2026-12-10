@@ -74,18 +74,21 @@ func ParseCoverage(profile string) (Coverage, error) {
 func Exercise(impls map[string][]Impl, cov Coverage) (unexercised, unmeasured []string) {
 	for file, forFile := range impls {
 		blocks, inScope := cov.blocksFor(file)
-		for _, impl := range forFile {
+		for i := range forFile {
+			impl := &forFile[i]
 			if impl.Decl == "" {
 				continue
 			}
 			where := fmt.Sprintf("%s:%d: %s.%s is implemented by %s",
 				impl.Rule.File, impl.Rule.Line, impl.Rule.Module, impl.Rule.Decl, impl.Decl)
 			switch {
-			case !impl.IsFunc:
+			case !impl.Code.IsFunc:
 				unmeasured = append(unmeasured, where+", which has no statements to count")
 			case !inScope:
 				unmeasured = append(unmeasured, where+", whose file this profile does not cover")
-			case !reached(blocks, impl):
+			case !describes(blocks, impl.Code):
+				unmeasured = append(unmeasured, where+", which this profile does not describe")
+			case !reached(blocks, impl.Code):
 				unexercised = append(unexercised, where+", which no test runs")
 			}
 		}
@@ -95,9 +98,22 @@ func Exercise(impls map[string][]Impl, cov Coverage) (unexercised, unmeasured []
 	return unexercised, unmeasured
 }
 
-func reached(blocks []Covered, impl Impl) bool {
+// describes reports whether the profile has anything to say about this
+// declaration at all. A profile is read by line, so one taken from a different
+// state of the file describes nothing here - and that is unmeasured, not
+// untested: a shifted profile must not be read as a missing test.
+func describes(blocks []Covered, d Decl) bool {
 	for _, b := range blocks {
-		if b.Hits > 0 && b.StartLine <= impl.EndLine && b.EndLine >= impl.StartLine {
+		if b.StartLine >= d.StartLine && b.EndLine <= d.EndLine {
+			return true
+		}
+	}
+	return false
+}
+
+func reached(blocks []Covered, d Decl) bool {
+	for _, b := range blocks {
+		if b.Hits > 0 && b.StartLine <= d.EndLine && b.EndLine >= d.StartLine {
 			return true
 		}
 	}
@@ -118,4 +134,27 @@ func (c Coverage) blocksFor(file string) ([]Covered, bool) {
 		}
 	}
 	return nil, false
+}
+
+// Evidence is what this profile can say about one declaration, in the same
+// three readings Exercise reports: a profile that does not cover the file, or
+// a declaration with no statements, yields no evidence either way.
+func (c Coverage) Evidence(file string, d Decl) string {
+	if c == nil {
+		return EvidenceUnknown
+	}
+	if !d.IsFunc {
+		return EvidenceUnmeasured
+	}
+	blocks, inScope := c.blocksFor(file)
+	if !inScope {
+		return EvidenceUnmeasured
+	}
+	switch {
+	case !describes(blocks, d):
+		return EvidenceUnmeasured
+	case reached(blocks, d):
+		return EvidenceExercised
+	}
+	return EvidenceUntested
 }

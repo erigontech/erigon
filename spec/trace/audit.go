@@ -30,13 +30,16 @@ import (
 // misplaced comment, an unexercised implementation is a missing test, and an
 // untagged rule is work not started.
 type Report struct {
-	Rules       []string
-	Tagged      map[string][]Impl
-	Dangling    []string
-	Unresolved  []string
-	Unexercised []string
-	Unmeasured  []string
-	Untagged    []string
+	Rules  []string
+	Tagged map[string][]Impl
+	// Implementations is every tag resolved, keyed by file, including the ones
+	// reported as broken below: the exercise and drift checks work from it.
+	Implementations map[string][]Impl
+	Dangling        []string
+	Unresolved      []string
+	Unexercised     []string
+	Unmeasured      []string
+	Untagged        []string
 }
 
 // Violations are the findings that should fail a build. An untagged rule is
@@ -119,7 +122,8 @@ func Audit(root string, cov Coverage) (Report, error) {
 	}
 
 	for _, forFile := range impls {
-		for _, impl := range forFile {
+		for i := range forFile {
+			impl := forFile[i]
 			id := impl.Rule.Module + "." + impl.Rule.Decl
 			if known, ok := decls[impl.Rule.Module]; !ok {
 				rep.Dangling = append(rep.Dangling, fmt.Sprintf("%s:%d: no Lean module %q",
@@ -141,6 +145,7 @@ func Audit(root string, cov Coverage) (Report, error) {
 	sort.Strings(rep.Dangling)
 	sort.Strings(rep.Unresolved)
 
+	rep.Implementations = impls
 	if cov != nil {
 		rep.Unexercised, rep.Unmeasured = Exercise(impls, cov)
 	}

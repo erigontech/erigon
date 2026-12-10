@@ -68,8 +68,8 @@ func TestImplementationsResolveTheDeclarationBelowEachTag(t *testing.T) {
 
 	t.Run("the declaration's line range is reported", func(t *testing.T) {
 		p := byRule["Quorum.hasQuorum"]
-		require.Equal(t, 5, p.StartLine)
-		require.Equal(t, 7, p.EndLine)
+		require.Equal(t, 5, p.Code.StartLine)
+		require.Equal(t, 7, p.Code.EndLine)
 	})
 }
 

@@ -104,7 +104,7 @@ func Good() {}
 	require.NoError(t, err)
 	require.Empty(t, rep.Unexercised)
 
-	cov, err := ParseCoverage("mode: set\ngood.go:3.1,5.2 1 0\n")
+	cov, err := ParseCoverage("mode: set\ngood.go:4.14,4.16 1 0\n")
 	require.NoError(t, err)
 	rep, err = Audit(root, cov)
 	require.NoError(t, err)

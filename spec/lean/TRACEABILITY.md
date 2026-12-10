@@ -62,12 +62,14 @@ and the test fails with the file and line of the stale tag — verified by
 renaming `leaseEnd` and watching it point at
 `db/downloader/residency_publish.go:45`.
 
-That is the smaller half of the goal. It catches a tag that has gone stale; it
-cannot catch code that drifted from a rule while keeping the tag. The driver
-below closes part of that gap - it resolves each tag to the declaration it
-marks and asks whether a test ever ran it - but exercised is not correct. The
-useful property is that the claim is falsifiable at all: before this, a tag
-naming nothing read exactly like a tag that was true.
+That was the first iteration, and it mistook the tag for the record. A comment
+is advisory: it has no structural standing, and nothing stops one from drifting
+away from the code it sits beside. The structure is this table and the ledger
+beside it, which is what the driver below works from; the tag checks stay
+because a tag naming nothing misleads a reader whatever its standing.
+
+What neither catches is code that drifted from a rule while the mapping stayed
+put. That is what the hash is for - and even then, exercised is not correct.
 
 ### What the check now covers
 
@@ -88,36 +90,82 @@ defect the admission design resolves.
 
 ## The driver
 
-`go run ./spec/trace/cmd/spectrace -root . -cover cover.out` makes one pass
-over the Lean modules, the Go tree and a coverage profile, and reports five
-kinds of finding:
+`go run ./spec/trace/cmd/spectrace -root . -cover cover.out`.
+
+**The table is the structure.** Each row names the Go declaration that carries
+its rules, and the driver resolves that name against the AST: a row naming code
+that is not there fails. A `// spec:` comment beside the code is advisory - a
+note to whoever reads the function next - so a comment that moved or went is
+reported only under `-tags` and fails nothing. The tag checks that came first
+still run, because a tag naming a rule that does not exist is cheap to catch
+and misleads a reader either way.
+
+**Change detection.** Each claim records the hash of its declaration's code,
+taken from the printed AST with comments stripped and whitespace normalised. A
+reworded doc comment or a reflow is not a change; a rewritten body is. That
+closes the gap the tag check could not: code can be rewritten under a standing
+claim without anyone re-reading the rule, and from then on the row is folklore.
+A changed hash voids the evidence recorded beside it.
+
+**What the evidence is.** With a coverage profile, each claim records
+`exercised`, `untested` or `unmeasured`. `-retest` goes further and answers the
+question itself: for the packages whose claims drifted it runs the tests,
+reports failures, and re-measures from the fresh profile. A changed
+implementation raises one question - does a test still run this code, and does
+it pass - and that is cheaper to answer than to ask.
 
 | Finding | Fails | Means |
 |---|---|---|
-| dangling | yes | the tag names a rule no Lean module declares |
-| unresolved | yes | the tag marks no declaration - it sits where nothing follows |
-| unexercised | yes | the declaration is in the profile's scope and no test ran it |
+| table names absent code | yes | the row's Go declaration does not exist |
+| tests fail | yes | from `-retest`, for a package whose claim drifted |
+| drifted | yes | hash, rules or evidence differ from the ledger |
+| untested | yes | no test runs the code the row claims |
+| dangling / unresolved tag | yes | a tag names no rule, or marks no declaration |
 | unmeasured | no | the profile cannot speak for it |
-| untagged | no | a rule no code claims yet, written to `TODO.md` by `-todo` |
+| unclaimed rule | no | no row names it; written to `TODO.md` by `-todo` |
+| moved or deleted tag | no | advisory, under `-tags` |
 
-A tag resolves to the declaration whose doc comment holds it. Grouped
-`const (...)` and `type (...)` blocks resolve per member, so a tag above one
-member names that member and not the block; a method resolves under its
-receiver, qualified by the receiver's type name.
+`spec/lean/implementations.json` is the ledger: one entry per claimed
+declaration, with its rules, hash, evidence and tags. `-record` rewrites it,
+which is the act of saying the translations still hold - so it is a deliberate
+step, not something the driver does on its own. A test fails while the
+checked-in ledger and the tree disagree.
 
-Untagged does not fail, by design: an unimplemented rule is a known gap, and a
-build that goes red for one would make the honest move - naming the gap -
-the expensive one. `-todo` writes the gap list instead, and a test fails when
-the checked-in copy no longer matches what the driver would write, so a rename
+An unclaimed rule does not fail, by design: an unimplemented rule is a known
+gap, and a build that went red for one would make the honest move - naming the
+gap - the expensive one. `-todo` writes the gap list instead, and a test fails
+when the checked-in copy drifts from what the driver would write, so a rename
 cannot leave a phantom gap behind.
 
-The unmeasured row exists because the driver's first real run produced two
-findings that were artefacts of the measurement, not of the code. Coverage
-counts statements, so a tag on a `const` or on a requirement value can never be
-reached; and a file outside the run's `-coverpkg` scope is absent from the
-profile, which is silence, not evidence of absence. Both now report as
-unmeasured. Reading either as a violation would have driven exactly the wrong
-fix - adding a test to reach a constant.
+The unmeasured row exists because the driver's first real run produced findings
+that were artefacts of the measurement, not of the code. Coverage counts
+statements, so a claim on a `const` or a requirement value can never be
+reached; a file outside the run's `-coverpkg` scope is absent from the profile,
+which is silence rather than evidence of absence; and a profile is read by
+line, so one taken before an edit describes nothing at the declaration's new
+position. Reading any of the three as a violation drives the wrong fix -
+adding a test to reach a constant, or chasing a test that already exists.
+
+The third is worth naming because the hash is deliberately blind to comments: a
+reworded doc comment shifts every line below it without changing a single
+hash, which is correct for the claim and fatal for a profile taken beforehand.
+So a declaration the profile does not describe is unmeasured, and `-retest`,
+which generates the profile as it runs, is what settles the question.
+
+### What the structural check found on its first run
+
+Three rows that the tag check had passed for weeks:
+
+* `db/downloader/residency_view.go` `Holders` - the declaration is a method,
+  `ResidencyView.Holders`, and the row named it unqualified. Nothing resolved
+  it; nothing noticed.
+* `node/components/snapshotauth/scid/didurl.go` `KeyFragment` and
+  `State.AuthorityByFragment` - both deleted when the keyid model replaced the
+  content-addressed one. The row went on claiming them.
+
+The second is the case for doing this at all: the rule changed, the code
+changed with it, and the table kept asserting a mapping to functions that no
+longer existed. Both rows are corrected.
 
 ## Practices taken from Lean-to-Go work elsewhere
 
@@ -223,7 +271,7 @@ wide, ended by a lapsing lease rather than by anyone's judgement.
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
 | `Residency.leaseEnd`, `Residency.same_period_same_lease`, `Residency.a_lease_outlasts_its_period` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | **full** |
-| `Residency.pieceResident`, `Residency.a_lapsed_lease_stops_counting` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency.go` `ResidencyDoc.holds`, `db/downloader/residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | **full** |
+| `Residency.pieceResident`, `Residency.a_lapsed_lease_stops_counting` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency.go` `ResidencyDoc.holds`, `db/downloader/residency_view.go` `ResidencyView.Holders` | `manifest_exchange` `observeResidency` | **full** |
 | `Residency.Holding` | `AVAILABILITY.md` § The archive's defining property | `db/downloader/residency_build.go` `BuildResidency` | publish round | **full** |
 | `Residency.available` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
 | `Residency.quorum_does_not_imply_availability` | `AVAILABILITY.md` § Availability is a different axis | — | — | **absent** |
@@ -278,7 +326,7 @@ coordinate's denominator is pinned to the era it came into being.
 | `Admission.population`, `Admission.replication`, `Admission.replication_le_population`, `Admission.pruning_lowers_the_count_not_the_denominator` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
 | `Admission.population_depends_only_on_the_grants`, `Admission.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
-| `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `KeyFragment`, `ParseDIDURL`, `State.AuthorityByFragment` | — | **partial** |
+| `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `ParseDIDURL`, `DIDURL`, `ValidKeyID` | — | **partial** |
 | `Admission.exercises`, `Admission.mayExercise`, `Admission.a_reference_the_grant_does_not_name_is_refused`, `Admission.no_override_is_the_identity_default`, `Admission.an_override_never_widens` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/admission.go` `AdmitKeyPolicy`, `AdmitArgs`, `AdmitPermitsKey`, `EvaluatePolicy` | — | **unwired** |
 | `Admission.two_keys_of_one_identity_are_one_member`, `Admission.memberOf`, `Admission.admissions_count_by_identity_not_by_key` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.Admitted`, `Admission.validlyAdmitted`, `Admission.Revote`, `Admission.stands`, `Admission.an_admission_outlives_its_grant`, `Admission.only_a_revote_retracts_an_admission`, `Admission.a_one_shot_grant_still_admits` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
