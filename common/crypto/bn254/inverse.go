@@ -99,6 +99,13 @@ func smul(a, b int64) int128 {
 	return int128{hi, lo}
 }
 
+// smulPos is smul for b >= 0.
+func smulPos(a, b int64) int128 {
+	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	hi -= uint64(a>>63) & uint64(b)
+	return int128{hi, lo}
+}
+
 func (x int128) add(y int128) int128 {
 	lo, c := bits.Add64(x.lo, y.lo, 0)
 	return int128{x.hi + y.hi + c, lo}
@@ -128,20 +135,15 @@ func divsteps(delta int, f, g uint64) (u, v, q, r int64, _ int) {
 			return u, v, q, r, delta
 		}
 		// For odd g: swap (delta, f, g) -> (-delta, g, -f) if delta > 0, then eliminate.
-		// The swap is branch-free: its condition is close to random.
-		swap := int64(-delta) >> 63
-		delta = int((int64(delta) ^ swap) - swap)
 		negG := -g
-		t := (f ^ negG) & uint64(swap)
-		negG ^= t
-		f ^= (f ^ g) & uint64(swap)
-		g = -negG
-		tu := (u ^ q) & swap
-		u, q = u^tu, q^tu
-		q = (q ^ swap) - swap
-		tv := (v ^ r) & swap
-		v, r = v^tv, r^tv
-		r = (r ^ swap) - swap
+		if delta > 0 {
+			delta = -delta
+			negG = f
+			f = g
+			g = -negG
+			u, q = q, -u
+			v, r = r, -v
+		}
 		// The next min(1-delta, left) divsteps are eliminations. The first k <= 5 of them add
 		// m*f to g for m = -g*f^-1 mod 2^k, and f^-1 = (3f) xor 2 mod 2^5 for odd f.
 		k := min(1-delta, left, 5)
@@ -154,15 +156,23 @@ func divsteps(delta int, f, g uint64) (u, v, q, r int64, _ int) {
 
 // updateFG sets [f, g] = [u v; q r]*[f, g] / 2^62 on the first size limbs.
 func updateFG(f, g *invLimbsT, size int, u, v, q, r int64) {
-	cf := smul(u, f[0]).add(smul(v, g[0])).shr()
-	cg := smul(q, f[0]).add(smul(r, g[0])).shr()
-	for i := 1; i < size; i++ {
-		cf = cf.add(smul(u, f[i])).add(smul(v, g[i]))
-		cg = cg.add(smul(q, f[i])).add(smul(r, g[i]))
+	if size == 1 {
+		f[0], g[0] = int64(smul(u, f[0]).add(smul(v, g[0])).shr().lo), int64(smul(q, f[0]).add(smul(r, g[0])).shr().lo)
+		return
+	}
+	cf := smulPos(u, f[0]).add(smulPos(v, g[0])).shr()
+	cg := smulPos(q, f[0]).add(smulPos(r, g[0])).shr()
+	for i := 1; i < size-1; i++ {
+		cf = cf.add(smulPos(u, f[i])).add(smulPos(v, g[i]))
+		cg = cg.add(smulPos(q, f[i])).add(smulPos(r, g[i]))
 		f[i-1], g[i-1] = cf.low(), cg.low()
 		cf, cg = cf.shr(), cg.shr()
 	}
-	f[size-1], g[size-1] = int64(cf.lo), int64(cg.lo)
+	top := size - 1
+	cf = cf.add(smul(u, f[top])).add(smul(v, g[top]))
+	cg = cg.add(smul(q, f[top])).add(smul(r, g[top]))
+	f[top-1], g[top-1] = cf.low(), cg.low()
+	f[top], g[top] = int64(cf.shr().lo), int64(cg.shr().lo)
 }
 
 // updateVR sets [vn, rn] = ([u v; q r]*[vn, rn] + p*[mv, mr]) / 2^62, with mv and mr making the
@@ -171,19 +181,23 @@ func updateVR(vn, rn *invLimbsT, u, v, q, r int64) {
 	vnSign, rnSign := vn[invLimbs-1]>>63, rn[invLimbs-1]>>63
 	mv := u&vnSign + v&rnSign
 	mr := q&vnSign + r&rnSign
-	cv := smul(u, vn[0]).add(smul(v, rn[0]))
-	cr := smul(q, vn[0]).add(smul(r, rn[0]))
+	cv := smulPos(u, vn[0]).add(smulPos(v, rn[0]))
+	cr := smulPos(q, vn[0]).add(smulPos(r, rn[0]))
 	mv -= int64((modInv64*cv.lo + uint64(mv)) & invMask)
 	mr -= int64((modInv64*cr.lo + uint64(mr)) & invMask)
-	cv = cv.add(smul(modLimbs[0], mv)).shr()
-	cr = cr.add(smul(modLimbs[0], mr)).shr()
-	for i := 1; i < invLimbs; i++ {
-		cv = cv.add(smul(u, vn[i])).add(smul(v, rn[i])).add(smul(modLimbs[i], mv))
-		cr = cr.add(smul(q, vn[i])).add(smul(r, rn[i])).add(smul(modLimbs[i], mr))
+	cv = cv.add(smulPos(mv, modLimbs[0])).shr()
+	cr = cr.add(smulPos(mr, modLimbs[0])).shr()
+	for i := 1; i < invLimbs-1; i++ {
+		cv = cv.add(smulPos(u, vn[i])).add(smulPos(v, rn[i])).add(smulPos(mv, modLimbs[i]))
+		cr = cr.add(smulPos(q, vn[i])).add(smulPos(r, rn[i])).add(smulPos(mr, modLimbs[i]))
 		vn[i-1], rn[i-1] = cv.low(), cr.low()
 		cv, cr = cv.shr(), cr.shr()
 	}
-	vn[invLimbs-1], rn[invLimbs-1] = int64(cv.lo), int64(cr.lo)
+	const top = invLimbs - 1
+	cv = cv.add(smul(u, vn[top])).add(smul(v, rn[top])).add(smulPos(mv, modLimbs[top]))
+	cr = cr.add(smul(q, vn[top])).add(smul(r, rn[top])).add(smulPos(mr, modLimbs[top]))
+	vn[top-1], rn[top-1] = cv.low(), cr.low()
+	vn[top], rn[top] = int64(cv.shr().lo), int64(cr.shr().lo)
 }
 
 // inverse sets z = 1/x in Montgomery form, or 0 for x = 0. It runs in variable time.
