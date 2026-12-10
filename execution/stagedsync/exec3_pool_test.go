@@ -273,6 +273,7 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	be.committedFrontier.Store(-1)
 	be.poolTasks = make([]*poolTask, tasks)
 	be.runInc = make([]atomic.Int64, tasks)
+	be.noDeferredCredits = make([]atomic.Bool, tasks)
 	for i := range tasks {
 		be.tasks = append(be.tasks, &exec.TxTask{BlockContext: &exec.BlockContext{}, TxIndex: i, Index: i})
 	}
