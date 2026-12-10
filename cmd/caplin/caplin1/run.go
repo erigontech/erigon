@@ -190,6 +190,14 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
+// The state archive tables have no PQ validator layout, preregistrations or aggregation committee window.
+func disableStatesArchiveAtPQ(config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, logger log.Logger) {
+	if config.ArchiveStates && beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+		logger.Warn("[Caplin] The state archive does not support PQ networks, historical states stay off")
+		config.ArchiveStates = false
+	}
+}
+
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
@@ -604,6 +612,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 
+	disableStatesArchiveAtPQ(&config, beaconConfig, logger)
 	vTables := state_accessors.NewStaticValidatorTable()
 	// Read the current table
 	if config.ArchiveStates {

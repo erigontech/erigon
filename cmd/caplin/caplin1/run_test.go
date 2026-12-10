@@ -22,8 +22,20 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 func TestUpgradeGenesisStateRejectsForkWithoutUpgrade(t *testing.T) {
 	require.ErrorContains(t, upgradeGenesisState(nil, clparams.GloasVersion, clparams.PQVersion), "pq")
+}
+
+func TestStatesArchiveIsOffOnAPQNetwork(t *testing.T) {
+	config := clparams.CaplinConfig{ArchiveStates: true}
+	disableStatesArchiveAtPQ(&config, &clparams.MainnetBeaconConfig, log.New())
+	require.True(t, config.ArchiveStates)
+
+	pq := clparams.MainnetBeaconConfig
+	pq.PQForkEpoch = 0
+	disableStatesArchiveAtPQ(&config, &pq, log.New())
+	require.False(t, config.ArchiveStates)
 }

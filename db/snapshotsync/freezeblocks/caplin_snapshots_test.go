@@ -1444,3 +1444,65 @@ func TestBlobCountFromBlocksRejectsMissingCanonicalChild(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "canonical block at slot 8 is missing")
 }
+
+func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	var blocks []*cltypes.SignedBeaconBlock
+	var parentRoot common.Hash
+	// One block every 1000 slots keeps the dump below its limit of skipped slots in a row.
+	for slot := uint64(0); slot < snaptype.CaplinMergeLimit; slot += 1000 {
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+		block.Block.Slot = slot
+		block.Block.ProposerIndex = slot + 7
+		block.Block.ParentRoot = parentRoot
+		block.XMSSSignature = bytes.Repeat([]byte{byte(slot/1000) + 1}, clparams.XMSSSignatureSize)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+		}))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		parentRoot = root
+		blocks = append(blocks, block)
+	}
+
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, DumpBeaconBlocks(t.Context(), db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Equal(t, uint64(snaptype.CaplinMergeLimit-1), snapshots.BlocksAvailable(), "reads must come from the segment")
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for _, want := range blocks {
+			slot := want.Block.Slot
+			wantSSZ, err := want.EncodeSSZ(nil)
+			require.NoError(t, err)
+			root, err := want.Block.HashSSZ()
+			require.NoError(t, err)
+
+			bySlot, err := reader.ReadBlockBySlot(t.Context(), tx, slot)
+			require.NoError(t, err, "slot %d", slot)
+			require.NotNil(t, bySlot, "slot %d", slot)
+			require.Equal(t, clparams.PQVersion, bySlot.Version())
+			gotSSZ, err := bySlot.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, wantSSZ, gotSSZ, "slot %d", slot)
+
+			byRoot, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+			require.NoError(t, err)
+			require.NotNil(t, byRoot, "slot %d", slot)
+			require.Equal(t, want.XMSSSignature, byRoot.XMSSSignature)
+
+			header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+			require.NoError(t, err)
+			require.NotNil(t, header, "slot %d", slot)
+			require.Equal(t, want.XMSSSignature, header.XMSSSignature)
+			headerRoot, err := header.Header.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, root, headerRoot)
+		}
+		return nil
+	}))
+}
