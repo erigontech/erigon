@@ -17,6 +17,7 @@
 package state
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -26,10 +27,10 @@ import (
 // cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a flat
 // sorted slice. A flat slice is the fastest representation for the floor-read hot path at every
 // realistic size (contiguous binary search beats btree pointer-chasing, and a plain atomic load
-// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so production — where a
-// per-block path holds only a handful of versions — stays on it, lock-free. The threshold only
-// keeps a pathologically long path O(log n) by promoting it to a btree; that never fires in
-// production. Tunable (CELL_LINEAR_MAX).
+// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so a path with a handful
+// of versions per block stays on it, lock-free. The threshold only keeps a long path, such as a
+// sender with hundreds of txs in one block, O(log n) by promoting it to a btree, which is read
+// under its own lock. Tunable (CELL_LINEAR_MAX).
 var cellLinearMax = dbg.EnvInt("CELL_LINEAR_MAX", 256)
 
 const cellInitCap = 4
@@ -38,26 +39,35 @@ const cellInitCap = 4
 // is the cellStore's only representation — the store is just an atomic pointer to it. idx/cells
 // are a shared backing array sized to capacity; n is the live length, so the live cells are
 // idx[:n]/cells[:n]. Above cellLinearMax a btree replaces the flat slice. Readers load the snap
-// and then its length with no lock.
+// and then its length with no lock; a btree is read under its read lock.
 //
 // The common mutation, appending a higher-txIdx cell, extends the snap in place: it writes the
 // next backing slot and then releases n (n.Store). A reader that has not yet observed the new n
 // cannot read the slot — it is invisible until the length moves — so the append needs no copy and
-// no new snap. Every other mutation (grow past capacity, middle insert, same-txIdx replace,
+// no new snap. Every other flat mutation (grow past capacity, middle insert, same-txIdx replace,
 // delete, promote) publishes a fresh snap, leaving the one older readers hold untouched.
 type cellSnap[T any] struct {
 	idx   []int
 	cells []*WriteCell[T]
 	n     atomic.Int64
-	tree  *btree.Map[int, *WriteCell[T]]
+	tree  *cellTree[T]
+}
+
+// cellTree is a promoted path. It is changed in place under mu: copying the tree on every write
+// costs a hot path, written by most txs of a block, several node copies per write.
+type cellTree[T any] struct {
+	mu sync.RWMutex
+	m  btree.Map[int, *WriteCell[T]]
 }
 
 func (s *cellSnap[T]) length() int {
 	if s == nil {
 		return 0
 	}
-	if s.tree != nil {
-		return s.tree.Len()
+	if t := s.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		return t.m.Len()
 	}
 	return int(s.n.Load())
 }
@@ -119,8 +129,10 @@ func (s *cellStore[T]) Get(txIdx int) (*WriteCell[T], bool) {
 	if snap == nil {
 		return nil, false
 	}
-	if snap.tree != nil {
-		return snap.tree.Get(txIdx)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		return t.m.Get(txIdx)
 	}
 	n := int(snap.n.Load())
 	if i, ok := linearAt(snap.idx[:n], txIdx); ok {
@@ -136,8 +148,10 @@ func (s *cellStore[T]) Scan(iter func(k int, v *WriteCell[T]) bool) {
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Scan(iter)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		t.m.Scan(iter)
 		return
 	}
 	n := int(snap.n.Load())
@@ -155,8 +169,10 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Descend(pivot, iter)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		t.m.Descend(pivot, iter)
 		return
 	}
 	n := int(snap.n.Load())
@@ -174,12 +190,13 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 func (s *cellStore[T]) Set(txIdx int, c *WriteCell[T]) {
 	cur := s.pub.Load()
 	if cur != nil && cur.tree != nil {
-		if old, ok := cur.tree.Get(txIdx); ok && c.loadInc() > old.loadInc() {
+		t := cur.tree
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if old, ok := t.m.Get(txIdx); ok && c.loadInc() > old.loadInc() {
 			old.state.Or(supersededCell)
 		}
-		nt := cur.tree.Copy()
-		nt.Set(txIdx, c)
-		s.pub.Store(&cellSnap[T]{tree: nt})
+		t.m.Set(txIdx, c)
 		return
 	}
 
@@ -265,16 +282,16 @@ func growCap(old, need int) int {
 }
 
 // promote moves the store from the flat slice to a btree once the path grows past cellLinearMax.
-// Caller holds the write lock. Never fires in production.
+// Caller holds the write lock.
 func (s *cellStore[T]) promote(idx []int, cells []*WriteCell[T]) {
-	tree := &btree.Map[int, *WriteCell[T]]{}
+	tree := &cellTree[T]{}
 	for i := range idx {
-		tree.Set(idx[i], cells[i])
+		tree.m.Set(idx[i], cells[i])
 	}
 	s.pub.Store(&cellSnap[T]{tree: tree})
 }
 
-// promoteAppend promotes with one extra highest cell appended. Never fires in production.
+// promoteAppend promotes with one extra highest cell appended.
 func (s *cellStore[T]) promoteAppend(idx []int, cells []*WriteCell[T], txIdx int, c *WriteCell[T]) {
 	nidx := make([]int, len(idx)+1)
 	ncells := make([]*WriteCell[T], len(cells)+1)
@@ -290,10 +307,10 @@ func (s *cellStore[T]) Delete(txIdx int) {
 	if cur == nil {
 		return
 	}
-	if cur.tree != nil {
-		nt := cur.tree.Copy()
-		nt.Delete(txIdx)
-		s.pub.Store(&cellSnap[T]{tree: nt})
+	if t := cur.tree; t != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.m.Delete(txIdx)
 		return
 	}
 	n := int(cur.n.Load())

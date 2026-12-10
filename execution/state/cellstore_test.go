@@ -17,6 +17,8 @@
 package state
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -80,6 +82,69 @@ func TestCellStorePromotesPastBackstop(t *testing.T) {
 	c, ok := s.Get(cellLinearMax + 5)
 	require.True(t, ok)
 	require.Equal(t, cellLinearMax+5, c.Value)
+}
+
+// Readers of a promoted path see ordered, consistent cells while a writer sets, replaces and
+// deletes in place.
+func TestCellStorePromotedConcurrentReadWrite(t *testing.T) {
+	var s cellStore[int]
+	n := cellLinearMax + 64
+	for i := range n {
+		s.Set(i, cell(0, i))
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for !stop.Load() {
+				if c, ok := s.Get(n / 2); ok && c.Value != n/2 {
+					t.Errorf("Get: key %d holds %d", n/2, c.Value)
+					return
+				}
+				prev := n + 1
+				s.Descend(n, func(k int, v *WriteCell[int]) bool {
+					if k >= prev || v.Value != k {
+						t.Errorf("Descend: k=%d prev=%d v=%d", k, prev, v.Value)
+					}
+					prev = k
+					return true
+				})
+				prev = -1
+				s.Scan(func(k int, v *WriteCell[int]) bool {
+					if k <= prev || v.Value != k {
+						t.Errorf("Scan: k=%d prev=%d v=%d", k, prev, v.Value)
+					}
+					prev = k
+					return true
+				})
+				_ = s.Len()
+			}
+		})
+	}
+	for round := range 100 {
+		for i := range n {
+			if (i+round)%3 == 1 {
+				s.Delete(i)
+			} else {
+				s.Set(i, cell(Incarnation(round+1), i))
+			}
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func TestCellStorePromotedWriteDoesNotCopy(t *testing.T) {
+	var s cellStore[int]
+	for i := range cellLinearMax + 10 {
+		s.Set(i, cell(0, i))
+	}
+	c := cell(1, 0)
+	allocs := testing.AllocsPerRun(50, func() { s.Set(cellLinearMax+5, c) })
+	require.Zero(t, allocs)
+	got, ok := s.Get(cellLinearMax + 5)
+	require.True(t, ok)
+	require.Same(t, c, got)
 }
 
 // After the backing has grown, reset keeps it (length 0, capacity retained) and re-appending the
