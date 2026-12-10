@@ -2793,7 +2793,7 @@ func TestSharedDomain_MarkStorageRemovals(t *testing.T) {
 	}
 	var left [][]byte
 	require.NoError(t, domains.IteratePrefix(kv.StorageDomain, addr[:], rwTx, func(k, _ []byte) (bool, error) {
-		left = append(left, common.Copy(k))
+		left = append(left, bytes.Clone(k))
 		return true, nil
 	}))
 	require.Equal(t, [][]byte{writtenAfter}, left)
