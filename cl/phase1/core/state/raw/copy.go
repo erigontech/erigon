@@ -69,9 +69,11 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 		dst.init()
 		return nil
 	}
-	dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
-	dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
 	b.inactivityScores.CopyTo(dst.inactivityScores)
+	if b.version.HasSyncCommittee() {
+		dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
+		dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
+	}
 
 	if b.version >= clparams.BellatrixVersion {
 		if b.version >= clparams.GloasVersion {

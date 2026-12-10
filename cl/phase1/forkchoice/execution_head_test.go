@@ -17,12 +17,15 @@
 package forkchoice
 
 import (
+	"errors"
 	"testing"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -117,6 +120,77 @@ func TestGetExecutionHeadResolvesNode(t *testing.T) {
 			hash, ready := store.GetExecutionHead(head)
 			require.Equal(t, tc.ready, ready)
 			require.Equal(t, tc.want, hash)
+		})
+	}
+}
+
+func TestGetHeadExecutionHashFallsBackToEth1Hash(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ForkChoiceStore, *executionHeadGraph, *ForkChoiceNode)
+		want   common.Hash
+	}{
+		{name: "Gloas FULL", want: common.Hash{3}},
+		{
+			name: "Gloas EMPTY",
+			mutate: func(_ *ForkChoiceStore, _ *executionHeadGraph, head *ForkChoiceNode) {
+				head.PayloadStatus = cltypes.PayloadStatusEmpty
+			},
+			want: common.Hash{2},
+		},
+		{
+			name: "Gloas PENDING",
+			mutate: func(_ *ForkChoiceStore, _ *executionHeadGraph, head *ForkChoiceNode) {
+				head.PayloadStatus = cltypes.PayloadStatusPending
+			},
+			want: common.Hash{2},
+		},
+		{
+			name: "pre-Gloas block",
+			mutate: func(store *ForkChoiceStore, graph *executionHeadGraph, head *ForkChoiceNode) {
+				graph.blocks[head.Root] = cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion)
+			},
+			want: common.Hash{9},
+		},
+		{
+			name: "block without bid",
+			mutate: func(_ *ForkChoiceStore, graph *executionHeadGraph, head *ForkChoiceNode) {
+				delete(graph.blocks, head.Root)
+			},
+			want: common.Hash{9},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, graph, head := executionHeadFixture(t)
+			var err error
+			store.eth2Roots, err = lru.New[common.Hash, common.Hash](4)
+			require.NoError(t, err)
+			store.eth2Roots.Add(head.Root, common.Hash{9})
+			if tc.mutate != nil {
+				tc.mutate(store, graph, &head)
+			}
+			require.Equal(t, tc.want, store.GetHeadExecutionHash(head))
+		})
+	}
+}
+
+func TestRecordExecutionHead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want common.Hash
+	}{
+		{name: "success", want: common.Hash{2}},
+		{name: "timeout", err: execution_client.ErrForkChoiceUpdateTimeout, want: common.Hash{2}},
+		{name: "busy", err: execution_client.ErrForkChoiceUpdateBusy, want: common.Hash{1}},
+		{name: "syncing", err: execution_client.ErrForkChoiceUpdateSyncing, want: common.Hash{1}},
+		{name: "other error", err: errors.New("rejected"), want: common.Hash{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &ForkChoiceStore{}
+			store.RecordExecutionHead(common.Hash{1}, nil)
+			store.RecordExecutionHead(common.Hash{2}, tc.err)
+			require.Equal(t, tc.want, store.LastExecutionHead())
 		})
 	}
 }

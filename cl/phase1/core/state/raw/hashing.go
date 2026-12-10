@@ -88,6 +88,11 @@ func (b *BeaconState) progressiveSchema() ([]bool, []any) {
 	if b.version.IsHezeLineage() {
 		activeFields = hezeStateActiveFields
 	}
+	if !b.version.HasSyncCommittee() {
+		activeFields = slices.Clone(activeFields)
+		activeFields[CurrentSyncCommitteeLeafIndex] = false
+		activeFields[NextSyncCommitteeLeafIndex] = false
+	}
 	schema := make([]any, 0, len(activeFields))
 	for i, active := range activeFields {
 		if active {
@@ -316,8 +321,10 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		} else {
 			beaconStateHasher.add(InactivityScoresLeafIndex, b.inactivityScores)
 		}
-		beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
-		beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		if b.version.HasSyncCommittee() {
+			beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
+			beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {

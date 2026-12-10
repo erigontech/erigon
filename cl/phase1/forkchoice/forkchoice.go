@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/metrics"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -120,6 +121,8 @@ type ForkChoiceStore struct {
 	blocksProcessing       atomic.Int64
 	blockImportPrepareHook func()
 	blockImportsInFlight   map[common.Hash]chan struct{}
+	executionHeadLock      *semaphore.Weighted
+	lastExecutionHead      atomic.Value // common.Hash
 	// all of *solid.Checkpoint type
 	justifiedCheckpoint           atomic.Value
 	finalizedCheckpoint           atomic.Value
@@ -128,7 +131,7 @@ type ForkChoiceStore struct {
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
-	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
+	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
 	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
@@ -494,6 +497,7 @@ func NewForkChoiceStore(
 	headSet := make(map[common.Hash]struct{})
 	headSet[anchorRoot] = struct{}{}
 	f := &ForkChoiceStore{
+		executionHeadLock:              semaphore.NewWeighted(1),
 		forkGraph:                      forkGraph,
 		equivocatingIndicies:           make([]byte, anchorState.ValidatorLength(), anchorState.ValidatorLength()*2),
 		latestMessages:                 newLatestMessagesStore(anchorState.ValidatorLength()),
@@ -557,6 +561,7 @@ func NewForkChoiceStore(
 	f.highestSeen.Store(anchorState.Slot())
 	f.highestSeenRoot.Store(common.Hash(anchorRoot))
 	f.timeMs.Store(utils.SecondsToMilliseconds(anchorState.GenesisTime() + anchorState.BeaconConfig().SecondsPerSlot*anchorState.Slot()))
+	f.slotStartsRunThrough = f.Slot()
 
 	var anchorTimelinessVotes [clparams.PtcSize]int8
 	var anchorDataAvailabilityVotes [clparams.PtcSize]int8
@@ -847,7 +852,7 @@ func (f *ForkChoiceStore) Engine() execution_client.ExecutionEngine {
 	return f.engine
 }
 
-// FinalizedCheckpoint returns justified checkpoint
+// GetEth1Hash returns the cached execution hash of a beacon root, zero on a miss.
 func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
