@@ -105,7 +105,8 @@ type EngineServer struct {
 	witnessBuilder   *jsonrpc.DebugAPIImpl
 	payloadWitnesses *jsonrpc.WitnessResultCache
 
-	// Set by a SYNCING answer to newPayload or forkchoiceUpdated and cleared by a VALID one:
+	// Set by a SYNCING answer to newPayload or forkchoiceUpdated, except one given because the
+	// execution module was busy, and cleared by a VALID one:
 	// staged sync can catch up while the block downloader is idle.
 	lastAnswerSyncing atomic.Bool
 }
@@ -1062,7 +1063,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 	}
 	if execBusy {
 		e.logger.Warn("[ForkChoiceUpdated] Execution Service busy, could not fulfil Assemble Block request", "parentHash", forkchoiceState.HeadHash)
-		return &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, PayloadId: nil}, nil
+		return &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus, ExecutionBusy: true}, PayloadId: nil}, nil
 	}
 	return &engine_types.ForkChoiceUpdatedResponse{
 		PayloadStatus: &engine_types.PayloadStatus{
@@ -1211,7 +1212,7 @@ func (e *EngineServer) HandleNewPayload(
 
 			if status == execmodule.ExecutionStatusBusy || status == execmodule.ExecutionStatusTooFarAway {
 				e.logger.Debug(fmt.Sprintf("[%s] New payload: Client is still syncing", logPrefix))
-				return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
+				return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus, ExecutionBusy: status == execmodule.ExecutionStatusBusy}, nil
 			} else {
 				return e.validatedPayloadStatus(block, status, validationErr, latestValidHash), nil
 			}
@@ -1294,7 +1295,10 @@ func (e *EngineServer) validatedPayloadStatus(block *types.Block, status execmod
 		e.blockDownloader.ReportBadHeader(block.Hash(), latestValidHash, common.Deref(validationErr))
 	}
 
-	resp := &engine_types.PayloadStatus{Status: convertGrpcStatusToEngineStatus(status)}
+	resp := &engine_types.PayloadStatus{
+		Status:        convertGrpcStatusToEngineStatus(status),
+		ExecutionBusy: status == execmodule.ExecutionStatusBusy,
+	}
 	switch resp.Status {
 	case engine_types.ValidStatus:
 		resp.LatestValidHash = &latestValidHash
@@ -1436,7 +1440,7 @@ func (e *EngineServer) HandleForkChoice(
 	if status == execmodule.ExecutionStatusBusy ||
 		status == execmodule.ExecutionStatusMissingSegment ||
 		status == execmodule.ExecutionStatusTooFarAway {
-		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
+		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus, ExecutionBusy: status == execmodule.ExecutionStatusBusy}, nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
 		// The executor reports its head, which is the last valid ancestor only when it is the parent.
@@ -1468,7 +1472,10 @@ func (e *EngineServer) recordAnswer(answer *engine_types.PayloadStatus) {
 	}
 	switch answer.Status {
 	case engine_types.SyncingStatus:
-		e.lastAnswerSyncing.Store(true)
+		// A busy execution module does not mean the node is behind the chain.
+		if !answer.ExecutionBusy {
+			e.lastAnswerSyncing.Store(true)
+		}
 	case engine_types.ValidStatus:
 		e.lastAnswerSyncing.Store(false)
 	}

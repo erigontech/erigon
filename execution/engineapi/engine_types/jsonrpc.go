@@ -169,6 +169,9 @@ type PayloadStatus struct {
 	ValidationError *StringifiedError `json:"validationError"`
 	LatestValidHash *common.Hash      `json:"latestValidHash"`
 	CriticalError   error             `json:"-"`
+	// ExecutionBusy marks a SYNCING answer given because the execution module was busy:
+	// the node is not behind the chain.
+	ExecutionBusy bool `json:"-"`
 }
 
 type ForkChoiceUpdatedResponse struct {

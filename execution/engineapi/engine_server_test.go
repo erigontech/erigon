@@ -1060,6 +1060,39 @@ func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
 	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
 }
 
+// A synced node whose execution module is busy (a forkchoice update still committing or pruning,
+// or one that took longer than the call) is not syncing: its blob pool still serves blobs.
+func TestGetBlobsV2ServedAfterBusyForkchoice(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	head := makeParentHeader(1000)
+	headHash := head.Hash()
+	fcuStatus := execmodule.ExecutionStatusSuccess
+	module := &stubExecutionModule{
+		getHeaderFunc:    getHeaderReturning(headHash, head),
+		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) { return common.NewUint64(1), nil },
+		readyFunc:        func(context.Context) (bool, error) { return true, nil },
+		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+			return execmodule.ForkChoiceResult{Status: fcuStatus, LatestValidHash: headHash}, nil
+		},
+	}
+	cfg := allForksChainConfig()
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, blobGetterMap{hash: bundle}, 0, 0)
+
+	resp, err := srv.ForkchoiceUpdatedV1(t.Context(), &engine_types.ForkChoiceState{HeadHash: headHash}, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.ValidStatus, resp.PayloadStatus.Status)
+
+	fcuStatus = execmodule.ExecutionStatusBusy
+	resp, err = srv.ForkchoiceUpdatedV1(t.Context(), &engine_types.ForkChoiceState{HeadHash: headHash}, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.SyncingStatus, resp.PayloadStatus.Status)
+
+	got, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+	require.NoError(t, err)
+	require.Len(t, got, 1, "a busy execution module on a synced node turns off engine_getBlobsV2")
+}
+
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
 
 func (f blobGetterFunc) GetBlobs(hashes []common.Hash) []txpool.PoolBlobBundle {
