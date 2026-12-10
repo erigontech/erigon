@@ -25,7 +25,7 @@ import (
 )
 
 func TestUnavailable(t *testing.T) {
-	require.ErrorIs(t, XMSSVerify(nil, 0, [32]byte{}, nil), ErrUnavailable)
+	require.ErrorIs(t, XMSSVerify([XMSSPublicKeySize]byte{}, 0, [32]byte{}, nil), ErrUnavailable)
 	require.ErrorIs(t, VRFVerify([32]byte{}, 0, nil), ErrUnavailable)
 	require.ErrorIs(t, AggregateVerify(nil, nil), ErrUnavailable)
 }

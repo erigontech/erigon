@@ -25,15 +25,12 @@ import (
 	leanpq "leanvm.org/go"
 )
 
-func XMSSVerify(publicKey []byte, leafIndex uint64, message [32]byte, signature []byte) error {
-	if len(publicKey) != XMSSPublicKeySize {
-		return fmt.Errorf("pq: XMSS public key length is %d, want %d", len(publicKey), XMSSPublicKeySize)
-	}
+func XMSSVerify(publicKey [XMSSPublicKeySize]byte, leafIndex uint64, message [32]byte, signature []byte) error {
 	if len(signature) != XMSSSignatureSize {
 		return fmt.Errorf("pq: XMSS signature length is %d, want %d", len(signature), XMSSSignatureSize)
 	}
 	if got := uint64(binary.LittleEndian.Uint32(signature)); got != leafIndex {
 		return fmt.Errorf("pq: XMSS signature leaf index is %d, want %d", got, leafIndex)
 	}
-	return leanpq.XmssVerify([XMSSPublicKeySize]byte(publicKey), message, leanpq.XmssSignature(signature))
+	return leanpq.XmssVerify(publicKey, message, leanpq.XmssSignature(signature))
 }

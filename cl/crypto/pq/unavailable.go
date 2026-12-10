@@ -18,7 +18,7 @@
 
 package pq
 
-func XMSSVerify(publicKey []byte, leafIndex uint64, message [32]byte, signature []byte) error {
+func XMSSVerify(publicKey [XMSSPublicKeySize]byte, leafIndex uint64, message [32]byte, signature []byte) error {
 	return ErrUnavailable
 }
 

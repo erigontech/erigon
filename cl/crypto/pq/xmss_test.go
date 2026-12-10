@@ -45,7 +45,7 @@ func TestXMSSVerify(t *testing.T) {
 	const leaf = 0x01020304
 	message := [32]byte{42}
 	publicKey, sig := signXMSS(t, message, leaf)
-	require.NoError(t, XMSSVerify(publicKey[:], leaf, message, sig[:]))
+	require.NoError(t, XMSSVerify(publicKey, leaf, message, sig[:]))
 }
 
 func TestXMSSRejects(t *testing.T) {
@@ -57,19 +57,17 @@ func TestXMSSRejects(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
-		publicKey []byte
+		publicKey [XMSSPublicKeySize]byte
 		leaf      uint64
 		message   [32]byte
 		signature []byte
 	}{
-		{"wrong message", publicKey[:], leaf, [32]byte{43}, sig[:]},
-		{"wrong public key", otherKey[:], leaf, message, sig[:]},
-		{"wrong leaf", publicKey[:], leaf + 1, message, sig[:]},
-		{"leaf exceeds uint32", publicKey[:], 1<<32 + leaf, message, sig[:]},
-		{"short public key", publicKey[1:], leaf, message, sig[:]},
-		{"long public key", append(publicKey[:], 0), leaf, message, sig[:]},
-		{"short signature", publicKey[:], leaf, message, sig[:len(sig)-1]},
-		{"long signature", publicKey[:], leaf, message, append(sig[:], 0)},
+		{"wrong message", publicKey, leaf, [32]byte{43}, sig[:]},
+		{"wrong public key", otherKey, leaf, message, sig[:]},
+		{"wrong leaf", publicKey, leaf + 1, message, sig[:]},
+		{"leaf exceeds uint32", publicKey, 1<<32 + leaf, message, sig[:]},
+		{"short signature", publicKey, leaf, message, sig[:len(sig)-1]},
+		{"long signature", publicKey, leaf, message, append(sig[:], 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, XMSSVerify(tc.publicKey, tc.leaf, tc.message, tc.signature))
