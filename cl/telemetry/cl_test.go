@@ -93,7 +93,7 @@ func plain(v attribute.Value) any {
 		}
 		return m
 	case attribute.SLICE:
-		var s []any
+		s := []any{}
 		for _, item := range v.AsSlice() {
 			s = append(s, plain(item))
 		}

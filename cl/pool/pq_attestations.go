@@ -31,6 +31,8 @@ import (
 type PQAggregate struct {
 	Attestation *solid.Attestation
 	Proof       []byte
+	// The gossip message it came in, empty when not known.
+	Topic, GossipID string
 }
 
 type pqAggregateKey struct {
@@ -140,9 +142,10 @@ func (p *PQAttestationPool) Covering(att *solid.Attestation) (*PQAggregate, erro
 	return &copied, nil
 }
 
-// AddAggregate keeps att unless a kept aggregate covers it, and drops the kept aggregates it covers. A proof cannot be
-// split or joined with another proof of the same committee, so aggregates that only overlap are all kept.
-func (p *PQAttestationPool) AddAggregate(att *solid.Attestation, proof []byte) (bool, error) {
+// AddAggregate keeps aggregate unless a kept aggregate covers it, and drops the kept aggregates it covers. A proof cannot
+// be split or joined with another proof of the same committee, so aggregates that only overlap are all kept.
+func (p *PQAttestationPool) AddAggregate(aggregate PQAggregate) (bool, error) {
+	att := aggregate.Attestation
 	key, err := aggregateKey(att)
 	if err != nil {
 		return false, err
@@ -162,7 +165,7 @@ func (p *PQAttestationPool) AddAggregate(att *solid.Attestation, proof []byte) (
 		return false, nil
 	}
 	kept := slices.DeleteFunc(byKey[key], func(a PQAggregate) bool { return covers(att, a.Attestation) })
-	byKey[key] = append(kept, PQAggregate{Attestation: att, Proof: proof})
+	byKey[key] = append(kept, aggregate)
 	return true, nil
 }
 

@@ -111,8 +111,19 @@ func (c *CL) submit(ctx context.Context, topicName string, object attribute.Valu
 }
 
 // newPublication starts a publication that the publish call on topicName claims. topic is the full topic when the
-// caller knows it before the call.
+// caller knows it before the call. When ctx already carries a publication on topicName, emit is added to it, so one
+// publish call closes the records of both families.
 func newPublication(ctx context.Context, topicName, topic string, slot time.Duration, emit func(p *Publication, now time.Time, outcome, stage, reason string)) (context.Context, *Publication) {
+	if p, _ := ctx.Value(publicationKey{}).(*Publication); p != nil && p.topicName == topicName {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		first := p.emit
+		p.emit = func(p *Publication, now time.Time, outcome, stage, reason string) {
+			first(p, now, outcome, stage, reason)
+			emit(p, now, outcome, stage, reason)
+		}
+		return ctx, p
+	}
 	p := &Publication{topicName: topicName, topic: topic, handoff: time.Now(), emit: emit}
 	p.mu.Lock()
 	p.timer = time.AfterFunc(clSummaryTimeoutSlots*slot, p.expire)

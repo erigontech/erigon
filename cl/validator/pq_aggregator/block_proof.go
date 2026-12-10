@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -62,6 +63,7 @@ type BlockProofs struct {
 	isLocal    func(validatorIndex uint64) bool
 	now        func() time.Time
 	waitUntil  func(ctx context.Context, at time.Time) error
+	telemetry  *telemetry.PQ
 
 	mu         sync.Mutex
 	slotProofs map[uint64]*slotProof
@@ -74,6 +76,9 @@ type slotProof struct {
 	statements   []pqcrypto.Statement
 	proof        []byte
 	validators   uint64
+	// Where the proof comes from: the merge operation that made it, or the one gossip aggregate it is.
+	operation string
+	reused    []telemetry.Message
 }
 
 type vote struct {
@@ -94,6 +99,18 @@ func NewBlockProofs(ctx context.Context, cfg *clparams.BeaconChainConfig, clock 
 		waitUntil:  waitUntil,
 		slotProofs: make(map[uint64]*slotProof),
 	}
+}
+
+func (b *BlockProofs) SetTelemetry(pq *telemetry.PQ) {
+	b.telemetry = pq
+}
+
+// mergeObserver is the observer of plan, nil for a nil plan, which tells pqcrypto that nobody observes the merge.
+func mergeObserver(plan *telemetry.MergePlan) pqcrypto.MergeObserver {
+	if plan == nil {
+		return nil
+	}
+	return plan
 }
 
 func (b *BlockProofs) slotProof(slot uint64) *slotProof {
@@ -120,9 +137,11 @@ func (b *BlockProofs) prepare(voteSlot uint64) {
 	b.mu.Unlock()
 	local := false
 	if err := b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		for slot := voteSlot + b.cfg.MinAttestationInclusionDelayPQ; slot <= voteSlot+lookbackSlots && !local; slot++ {
-			proposer, ok := headState.ProposerIndexFromLookahead(slot)
-			local = ok && b.isLocal(proposer)
+		for slot := voteSlot + b.cfg.MinAttestationInclusionDelayPQ; slot <= voteSlot+lookbackSlots; slot++ {
+			if proposer, ok := headState.ProposerIndexFromLookahead(slot); ok && b.isLocal(proposer) {
+				local = true
+				b.telemetry.ScheduleProposal(slot, b.clock.GetSlotTime(slot))
+			}
 		}
 		return nil
 	}); err != nil || !local {
@@ -220,6 +239,8 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 	var (
 		built    *slotProof
 		children []pqcrypto.Proof
+		sources  []pool.PQAggregate
+		previous string
 	)
 	// Committees and keys are fixed for the epoch, so the head state serves without advancing it.
 	if err := b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
@@ -231,8 +252,12 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 		if validators == 0 {
 			return nil
 		}
-		if old := b.slotProof(voteSlot); old != nil && (validators <= old.validators || (validators-old.validators)*100 < old.validators*rebuildGainPercent) {
+		old := b.slotProof(voteSlot)
+		if old != nil && (validators <= old.validators || (validators-old.validators)*100 < old.validators*rebuildGainPercent) {
 			return nil
+		}
+		if old != nil {
+			previous = old.operation
 		}
 		built = &slotProof{slot: voteSlot, validators: validators}
 		for _, v := range votes {
@@ -246,6 +271,7 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 			}
 			for i, aggregate := range v.aggregates {
 				children = append(children, pqcrypto.Proof{Statements: statements[i : i+1], Bytes: aggregate.Proof})
+				sources = append(sources, aggregate)
 			}
 			built.attestations = append(built.attestations, att)
 			built.statements = append(built.statements, statements...)
@@ -254,18 +280,25 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 	}); err != nil || built == nil {
 		return err
 	}
+	plan := b.telemetry.AdmitMerge(telemetry.Merge{VoteSlots: []uint64{voteSlot}, Previous: previous})
 	start := b.now()
-	proof, err := pqcrypto.MergeProofs(children)
+	proof, err := pqcrypto.MergeProofs(children, mergeObserver(plan))
+	if err == nil && uint64(len(proof)) > b.cfg.MaxStarkProofSize {
+		err = fmt.Errorf("slot proof of %d bytes, limit %d", len(proof), b.cfg.MaxStarkProofSize)
+	}
 	if err != nil {
+		plan.Complete(0, err)
 		return err
 	}
-	if uint64(len(proof)) > b.cfg.MaxStarkProofSize {
-		return fmt.Errorf("slot proof of %d bytes, limit %d", len(proof), b.cfg.MaxStarkProofSize)
+	built.proof, built.operation = proof, plan.ID()
+	// The proof of a single aggregate is passed on with no merge call.
+	if len(sources) == 1 && sources[0].GossipID != "" {
+		built.reused = []telemetry.Message{{Topic: sources[0].Topic, GossipID: sources[0].GossipID}}
 	}
-	built.proof = proof
 	b.mu.Lock()
 	b.slotProofs[voteSlot] = built
 	b.mu.Unlock()
+	plan.Complete(built.validators, nil)
 	log.Debug("[PQ block proof] built the slot proof", "slot", voteSlot, "attestations", len(built.attestations),
 		"committeeProofs", len(children), "validators", built.validators, "bytes", len(proof), "took", b.now().Sub(start))
 	return nil
@@ -315,28 +348,63 @@ type scored struct {
 	reward uint64
 }
 
+// selection is the proposal candidate of the slot proofs picks, joined into proof by the merge operation.
+func selection(parentRoot common.Hash, picks []scored, proof []byte, operation string) telemetry.Selection {
+	sel := telemetry.Selection{ParentRoot: parentRoot, Proof: proof}
+	if operation != "" {
+		sel.Operations = []string{operation}
+	}
+	for _, pick := range picks {
+		sel.Records += len(pick.proof.attestations)
+		sel.Claims = append(sel.Claims, telemetry.SlotClaims{Slot: pick.proof.slot, Claims: pick.proof.validators})
+	}
+	return sel
+}
+
+// alone is the candidate of one slot proof.
+func alone(parentRoot common.Hash, pick scored) telemetry.Selection {
+	sel := selection(parentRoot, []scored{pick}, pick.proof.proof, pick.proof.operation)
+	sel.Reused = pick.proof.reused
+	return sel
+}
+
 // Pack returns the attestations and the proof for a block at the slot of s, the parent state advanced to that slot.
 // It joins the slot proofs that earn a reward; when the join fails, is too large or is not ready by deadline, the slot
 // proof with the highest reward goes alone. No slot proof gives no attestations and an empty proof.
-func (b *BlockProofs) Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error) {
+func (b *BlockProofs) Pack(s *state.CachingBeaconState, parentRoot common.Hash, deadline time.Time) ([]*solid.Attestation, []byte, error) {
+	duty := b.telemetry.ScheduleProposal(s.Slot(), b.clock.GetSlotTime(s.Slot()))
 	b.mu.Lock()
 	proofs := slices.Collect(maps.Values(b.slotProofs))
 	b.mu.Unlock()
-	var picks []scored
+	var (
+		picks          []scored
+		covered, unfit bool
+	)
 	for _, p := range proofs {
 		if p.slot+b.cfg.MinAttestationInclusionDelayPQ > s.Slot() {
 			continue
 		}
 		r, err := reward(s, p)
 		if err != nil {
+			unfit = true
 			log.Debug("[PQ block proof] slot proof does not fit the block", "slot", p.slot, "proposalSlot", s.Slot(), "err", err)
 			continue
 		}
-		if r > 0 {
-			picks = append(picks, scored{proof: p, reward: r})
+		if r == 0 {
+			covered = true
+			continue
 		}
+		picks = append(picks, scored{proof: p, reward: r})
 	}
 	if len(picks) == 0 {
+		sel := telemetry.Selection{ParentRoot: parentRoot, Outcome: "unavailable", Reason: "no_inputs"}
+		switch {
+		case covered:
+			sel.Outcome, sel.Reason = "empty", telemetry.ReasonAlreadyCovered
+		case unfit:
+			sel.Reason = "other"
+		}
+		duty.Select(sel)
 		return nil, nil, nil
 	}
 	slices.SortFunc(picks, func(x, y scored) int {
@@ -345,7 +413,7 @@ func (b *BlockProofs) Pack(s *state.CachingBeaconState, deadline time.Time) ([]*
 		}
 		return cmp.Compare(y.proof.slot, x.proof.slot)
 	})
-	best := picks[0].proof
+	best := picks[0]
 	var (
 		fitting          []scored
 		attestationCount uint64
@@ -358,36 +426,56 @@ func (b *BlockProofs) Pack(s *state.CachingBeaconState, deadline time.Time) ([]*
 	}
 	// leanVM cannot stop a merge, so no join starts after the deadline.
 	if len(fitting) == 1 || !b.now().Before(deadline) {
-		return best.attestations, best.proof, nil
+		duty.Select(alone(parentRoot, best))
+		return best.proof.attestations, best.proof.proof, nil
 	}
 	slices.SortFunc(fitting, func(x, y scored) int { return cmp.Compare(x.proof.slot, y.proof.slot) })
 	var (
 		attestations []*solid.Attestation
 		children     []pqcrypto.Proof
+		voteSlots    []uint64
+		claims       uint64
 	)
 	for _, pick := range fitting {
 		attestations = append(attestations, pick.proof.attestations...)
 		children = append(children, pqcrypto.Proof{Statements: pick.proof.statements, Bytes: pick.proof.proof})
+		voteSlots = append(voteSlots, pick.proof.slot)
+		claims += pick.proof.validators
 	}
 	type joined struct {
 		proof []byte
 		err   error
 	}
+	plan := b.telemetry.AdmitMerge(telemetry.Merge{Duty: duty, VoteSlots: voteSlots})
 	done := make(chan joined, 1)
 	go func() {
-		proof, err := pqcrypto.MergeProofs(children)
+		proof, err := pqcrypto.MergeProofs(children, mergeObserver(plan))
+		if err == nil && uint64(len(proof)) > b.cfg.MaxStarkProofSize {
+			err = fmt.Errorf("joined proof of %d bytes, limit %d", len(proof), b.cfg.MaxStarkProofSize)
+		}
 		done <- joined{proof: proof, err: err}
 	}()
 	timer := time.NewTimer(deadline.Sub(b.now()))
 	defer timer.Stop()
 	select {
 	case j := <-done:
-		if j.err == nil && uint64(len(j.proof)) <= b.cfg.MaxStarkProofSize {
+		if j.err == nil {
+			plan.Complete(claims, nil)
+			duty.Select(selection(parentRoot, fitting, j.proof, plan.ID()))
 			return attestations, j.proof, nil
 		}
-		log.Warn("[PQ block proof] could not join the slot proofs, packing the best one alone", "proposalSlot", s.Slot(), "bytes", len(j.proof), "err", j.err)
+		plan.Complete(0, j.err)
+		log.Warn("[PQ block proof] could not join the slot proofs, packing the best one alone", "proposalSlot", s.Slot(), "err", j.err)
 	case <-timer.C:
+		go func() {
+			if j := <-done; j.err == nil {
+				plan.Discard()
+			} else {
+				plan.Complete(0, j.err)
+			}
+		}()
 		log.Warn("[PQ block proof] joining the slot proofs took too long, packing the best one alone", "proposalSlot", s.Slot())
 	}
-	return best.attestations, best.proof, nil
+	duty.Select(alone(parentRoot, best))
+	return best.proof.attestations, best.proof.proof, nil
 }

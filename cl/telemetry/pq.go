@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +60,10 @@ type PQ struct {
 	chain    Chain
 	ids      atomic.Uint64
 	receipts *receiptWindow
+
+	mu        sync.Mutex
+	proposals map[uint64]*ProposalDuty
+	sequences map[string]sequenceAttempts
 }
 
 // NewPQ publishes the context record. It returns nil when the pq family is off.
@@ -66,7 +71,13 @@ func NewPQ(em *Emitter, c PQContext) *PQ {
 	if !em.Enabled(FamilyPQ) {
 		return nil
 	}
-	p := &PQ{em: em, chain: c.Chain, receipts: newReceiptWindow(c.Chain, "pq.aggregate_received")}
+	p := &PQ{
+		em:        em,
+		chain:     c.Chain,
+		receipts:  newReceiptWindow(c.Chain, "pq.aggregate_received"),
+		proposals: make(map[uint64]*ProposalDuty),
+		sequences: make(map[string]sequenceAttempts),
+	}
 	p.emitContext(c)
 	return p
 }
@@ -139,6 +150,14 @@ func pqMessage(topic, gossipID string) attribute.KeyValue {
 		attribute.String("transport", "gossipsub"),
 		attribute.String("gossip_message_id", hexBytes([]byte(gossipID))),
 	)
+}
+
+// Message gives the gossip message of the attempt, empty for a nil attempt.
+func (a *AggregateAttempt) Message() (topic, gossipID string) {
+	if a == nil {
+		return "", ""
+	}
+	return a.topic, a.gossipID
 }
 
 func (a *AggregateAttempt) DecodeFailed() {

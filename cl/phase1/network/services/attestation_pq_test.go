@@ -233,7 +233,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 	})
 	t.Run("aggregate covered by a kept aggregate", func(t *testing.T) {
 		service, pqPool := newServiceWithPool(t)
-		added, err := pqPool.AddAggregate(aggregate, []byte{1})
+		added, err := pqPool.AddAggregate(pool.PQAggregate{Attestation: aggregate, Proof: []byte{1}})
 		require.NoError(t, err)
 		require.True(t, added)
 		err = service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf))
@@ -261,9 +261,11 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		require.NotErrorIs(t, err, ErrIgnore)
 	})
 	t.Run("telemetry of a valid aggregate", func(t *testing.T) {
-		service := newService(t)
+		service, pqPool := newServiceWithPool(t)
 		ctx, attempt, processed := receiveAggregate(t)
 		require.NoError(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)))
+		// A block proof that passes this aggregate on names its gossip message.
+		require.Equal(t, []pool.PQAggregate{{Attestation: aggregate, Proof: proof, Topic: "/eth2/e0770090/beacon_aggregate_and_proof/ssz_snappy", GossipID: "id"}}, pqPool.Aggregates())
 		attempt.End(telemetry.Accepted)
 		record := processed()
 		require.Equal(t, "accepted", record["pq.outcome"].AsString())
@@ -274,7 +276,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 	})
 	t.Run("telemetry of a covered aggregate", func(t *testing.T) {
 		service, pqPool := newServiceWithPool(t)
-		added, err := pqPool.AddAggregate(aggregate, []byte{1})
+		added, err := pqPool.AddAggregate(pool.PQAggregate{Attestation: aggregate, Proof: []byte{1}})
 		require.NoError(t, err)
 		require.True(t, added)
 		ctx, attempt, processed := receiveAggregate(t)

@@ -440,7 +440,13 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		if err := a.verifyPQAggregate(pqAttempt, aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
 			return err
 		}
-		added, err := a.opPool.PQAttestations.AddAggregate(aggregate, aggregateAndProof.SignedAggregateAndProof.Message.Proof.Bytes())
+		topic, gossipID := pqAttempt.Message()
+		added, err := a.opPool.PQAttestations.AddAggregate(pool.PQAggregate{
+			Attestation: aggregate,
+			Proof:       aggregateAndProof.SignedAggregateAndProof.Message.Proof.Bytes(),
+			Topic:       topic,
+			GossipID:    gossipID,
+		})
 		pqAttempt.Pooled(added, err)
 		if err != nil {
 			return err

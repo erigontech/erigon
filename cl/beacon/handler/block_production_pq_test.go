@@ -63,7 +63,7 @@ type fakeBlockProofs struct {
 	deadline     time.Time
 }
 
-func (f *fakeBlockProofs) Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error) {
+func (f *fakeBlockProofs) Pack(s *state.CachingBeaconState, _ common.Hash, deadline time.Time) ([]*solid.Attestation, []byte, error) {
 	f.slot, f.deadline = s.Slot(), deadline
 	return f.attestations, f.proof, nil
 }

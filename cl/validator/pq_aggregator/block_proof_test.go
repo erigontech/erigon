@@ -18,6 +18,7 @@ package pq_aggregator
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -63,7 +64,8 @@ func (f *fixture) slotKeys(t *testing.T, slot uint64) []uint64 {
 	return committee
 }
 
-// addAggregate proves the votes of the members of committee 0 at the given positions and adds the aggregate to the pool.
+// addAggregate proves the votes of the members of committee 0 at the given positions and adds the aggregate to the pool,
+// as a gossip message with the pool size before the insert as its ID.
 func (f *fixture) addAggregate(t *testing.T, data *solid.AttestationData, committee []uint64, positions ...int) {
 	t.Helper()
 	domain, err := fork.ComputeDomainAtEpoch(f.cfg, f.cfg.DomainBeaconAttester, data.Target.Epoch, f.headState.GenesisValidatorsRoot())
@@ -84,7 +86,7 @@ func (f *fixture) addAggregate(t *testing.T, data *solid.AttestationData, commit
 	require.NoError(t, err)
 	proof, err := pqcrypto.ProveAggregates(statements, [][][]byte{signatures})
 	require.NoError(t, err)
-	added, err := f.pool.AddAggregate(att, proof)
+	added, err := f.pool.AddAggregate(pool.PQAggregate{Attestation: att, Proof: proof, Topic: testAggregateTopic, GossipID: strconv.Itoa(len(f.pool.Aggregates()))})
 	require.NoError(t, err)
 	require.True(t, added)
 }
@@ -183,13 +185,13 @@ func TestBlockProofPassesProcessStark(t *testing.T) {
 
 	// A vote is included from MIN_ATTESTATION_INCLUSION_DELAY_PQ slots after its slot.
 	s := f.proposalState(t, 3)
-	attestations, proof, err := b.Pack(s, deadline)
+	attestations, proof, err := b.Pack(s, common.Hash{}, deadline)
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{f.dataRoot(t), dataRoots(t, []*solid.Attestation{{Data: other}})[0]}, dataRoots(t, attestations))
 	requireProcessStark(t, s, attestations, proof)
 
 	s = f.proposalState(t, 4)
-	attestations, proof, err = b.Pack(s, deadline)
+	attestations, proof, err = b.Pack(s, common.Hash{}, deadline)
 	require.NoError(t, err)
 	require.Len(t, attestations, 3)
 	require.Equal(t, later, attestations[2].Data)
@@ -199,14 +201,14 @@ func TestBlockProofPassesProcessStark(t *testing.T) {
 	maxProofSize := f.cfg.MaxStarkProofSize
 	f.cfg.MaxStarkProofSize = uint64(max(len(b.slotProofs[1].proof), len(b.slotProofs[2].proof)))
 	require.Greater(t, len(proof), int(f.cfg.MaxStarkProofSize))
-	attestations, proof, err = b.Pack(s, deadline)
+	attestations, proof, err = b.Pack(s, common.Hash{}, deadline)
 	require.NoError(t, err)
 	require.Len(t, attestations, 2)
 	require.Equal(t, b.slotProofs[1].proof, proof)
 	f.cfg.MaxStarkProofSize = maxProofSize
 
 	// No join starts after the deadline.
-	attestations, proof, err = b.Pack(s, f.clock.Now())
+	attestations, proof, err = b.Pack(s, common.Hash{}, f.clock.Now())
 	require.NoError(t, err)
 	require.Len(t, attestations, 2)
 	require.Equal(t, b.slotProofs[1].proof, proof)
@@ -215,7 +217,7 @@ func TestBlockProofPassesProcessStark(t *testing.T) {
 	for _, index := range f.committee {
 		s.SetEpochParticipationForValidatorIndex(true, int(index), 0b111)
 	}
-	attestations, proof, err = b.Pack(s, deadline)
+	attestations, proof, err = b.Pack(s, common.Hash{}, deadline)
 	require.NoError(t, err)
 	require.Len(t, attestations, 1)
 	require.Equal(t, later, attestations[0].Data)
@@ -224,7 +226,7 @@ func TestBlockProofPassesProcessStark(t *testing.T) {
 	for _, index := range slot2 {
 		s.SetEpochParticipationForValidatorIndex(true, int(index), 0b111)
 	}
-	attestations, proof, err = b.Pack(s, deadline)
+	attestations, proof, err = b.Pack(s, common.Hash{}, deadline)
 	require.NoError(t, err)
 	require.Empty(t, attestations)
 	require.Empty(t, proof)

@@ -555,6 +555,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	pqAggregator := pq_aggregator.NewService(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations)
 	pqAggregator.SetTelemetry(pqTelemetry)
 	pqBlockProofs := pq_aggregator.NewBlockProofs(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations, validatorParameters.HasAttachedValidator)
+	pqBlockProofs.SetTelemetry(pqTelemetry)
 	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
 		go pqBlockProofs.Run()
 	}

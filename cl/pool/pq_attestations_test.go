@@ -86,7 +86,7 @@ func TestPQAttestationPoolCovered(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := NewPQAttestationPool()
 			for _, att := range tc.received {
-				added, err := p.AddAggregate(att, []byte{1})
+				added, err := p.AddAggregate(PQAggregate{Attestation: att, Proof: []byte{1}})
 				require.NoError(t, err)
 				require.True(t, added)
 			}
@@ -106,7 +106,7 @@ func TestPQAttestationPoolAggregates(t *testing.T) {
 	p := NewPQAttestationPool()
 	data := pqData(33, 32, 1)
 	add := func(att *solid.Attestation, proof byte) bool {
-		added, err := p.AddAggregate(att, []byte{proof})
+		added, err := p.AddAggregate(PQAggregate{Attestation: att, Proof: []byte{proof}})
 		require.NoError(t, err)
 		return added
 	}
@@ -122,11 +122,11 @@ func TestPQAttestationPoolAggregates(t *testing.T) {
 		{Attestation: otherCommittee, Proof: []byte{5}},
 	}, p.Aggregates())
 
-	_, err := p.AddAggregate(pqAggregate(data, 0, "1000"), nil)
+	_, err := p.AddAggregate(PQAggregate{Attestation: pqAggregate(data, 0, "1000")})
 	require.NoError(t, err)
 	twoCommittees := pqAggregate(data, 0, "1000")
 	require.NoError(t, twoCommittees.CommitteeBits.SetBitAt(1, true))
-	_, err = p.AddAggregate(twoCommittees, nil)
+	_, err = p.AddAggregate(PQAggregate{Attestation: twoCommittees})
 	require.Error(t, err)
 }
 
@@ -135,7 +135,7 @@ func TestPQAttestationPoolPrunesOldEpochs(t *testing.T) {
 	p := NewPQAttestationPool()
 	old := pqData(5*32, 32, 1)
 	require.True(t, p.AddSingle(&solid.SingleAttestation{AttesterIndex: 1, Data: old}))
-	added, err := p.AddAggregate(pqAggregate(old, 0, "1"), nil)
+	added, err := p.AddAggregate(PQAggregate{Attestation: pqAggregate(old, 0, "1")})
 	require.NoError(t, err)
 	require.True(t, added)
 
@@ -146,7 +146,7 @@ func TestPQAttestationPoolPrunesOldEpochs(t *testing.T) {
 	require.Empty(t, p.SingleAttestations(5*32, 0))
 	require.Empty(t, p.Aggregates())
 	require.False(t, p.AddSingle(&solid.SingleAttestation{AttesterIndex: 2, Data: old}))
-	added, err = p.AddAggregate(pqAggregate(old, 0, "1"), nil)
+	added, err = p.AddAggregate(PQAggregate{Attestation: pqAggregate(old, 0, "1")})
 	require.NoError(t, err)
 	require.False(t, added)
 }

@@ -133,8 +133,11 @@ func gossipPublish(ctx context.Context, name string, err error) error {
 
 func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	cl, take := newTestTelemetry(t)
+	em, take := newTestEmitter(t, telemetry.FamilyCL+","+telemetry.FamilyPQ)
+	chain := telemetry.Chain{SlotDuration: 12 * time.Second}
+	cl, pq := telemetry.NewCL(em, chain), telemetry.NewPQ(em, telemetry.PQContext{Chain: chain})
 	handler.SetTelemetry(cl)
+	handler.SetPQTelemetry(pq)
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
 	block.Block.Slot = blocks[1].Block.Slot
 	root, err := block.Block.HashSSZ()
@@ -152,7 +155,7 @@ func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	gossipManager := mock_services.NewMockGossip(ctrl)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).DoAndReturn(
-		func(ctx context.Context, name string, _ []byte) error { return gossipPublish(ctx, name, nil) }).Times(2)
+		func(ctx context.Context, name string, _ []byte) error { return gossipPublish(ctx, name, nil) }).Times(3)
 	handler.gossipManager = gossipManager
 
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
@@ -161,6 +164,12 @@ func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	cl.Built(block.Block.Slot, root)
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
 	require.Equal(t, []string{"beacon_block/originator/accepted"}, take())
+
+	// The publish call of a local proposal closes its duty, also with the cl family off.
+	handler.SetTelemetry(nil)
+	pq.ScheduleProposal(block.Block.Slot, time.Now()).Select(telemetry.Selection{ParentRoot: block.Block.ParentRoot})
+	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
+	require.Equal(t, []string{"duty/published"}, take())
 }
 
 func TestProducedSelfBuildBlockIsBuiltForTelemetry(t *testing.T) {

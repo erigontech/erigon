@@ -249,7 +249,7 @@ func TestAggregatorReusesACoveringAggregate(t *testing.T) {
 		CommitteeBits:   committeeBits,
 		AggregationBits: solid.BitlistFromBytes([]byte{0b111}, int(f.cfg.MaxValidatorsPerCommittee*f.cfg.MaxCommitteesPerSlotPQ)),
 	}
-	added, err := f.pool.AddAggregate(received, []byte{1})
+	added, err := f.pool.AddAggregate(pool.PQAggregate{Attestation: received, Proof: []byte{1}})
 	require.NoError(t, err)
 	require.True(t, added)
 

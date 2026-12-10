@@ -307,7 +307,7 @@ type ApiHandler struct {
 
 // pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
 type pqBlockPacker interface {
-	Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error)
+	Pack(s *state.CachingBeaconState, parentRoot common.Hash, deadline time.Time) ([]*solid.Attestation, []byte, error)
 }
 
 // pqAggregateSource gives the aggregate the node proved for a committee and data root, or nil if it has none, and links

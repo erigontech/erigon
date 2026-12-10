@@ -2,8 +2,9 @@ package pqcrypto
 
 import (
 	"fmt"
-	"slices"
+	"maps"
 	"sync"
+	"time"
 
 	leanpq "leanvm.org/go"
 )
@@ -99,14 +100,40 @@ func ProveAggregatesObserved(statements []Statement, signatures [][][]byte, obse
 	return proof.Bytes()
 }
 
-// MergeProofs is the spec stark_merge_proofs, in a tree of leanVM calls with at most 16 children each.
-// Proofs of no statements are left out; if none is left, the result is an empty proof.
-func MergeProofs(proofs []Proof) ([]byte, error) {
-	return mergeProofs(proofs, maxMergeChildren)
+// MergeObserver is told about each leanVM call of a merge: right before the call, with its input proofs and the
+// distinct messages of their statements, and after it, with the time the call returned and the size of its proof.
+type MergeObserver interface {
+	CallStarted(inputs, messages int)
+	CallFinished(returned time.Time, proofBytes int, err error)
 }
 
-func mergeProofs(proofs []Proof, maxChildren int) ([]byte, error) {
-	var level []*leanpq.Aggregate
+// mergeCall tells a MergeObserver about one leanVM call.
+type mergeCall struct {
+	observer         MergeObserver
+	inputs, messages int
+	started          bool
+	returned         time.Time
+}
+
+func (c *mergeCall) BackendStarted() {
+	c.started = true
+	c.observer.CallStarted(c.inputs, c.messages)
+}
+
+func (c *mergeCall) BackendFinished() { c.returned = time.Now() }
+
+// MergeProofs is the spec stark_merge_proofs, in a tree of leanVM calls with at most 16 children each, and tells
+// observer, if not nil, about each call. Proofs of no statements are left out; if none is left, the result is an empty proof.
+func MergeProofs(proofs []Proof, observer MergeObserver) ([]byte, error) {
+	return mergeProofsObserved(proofs, maxMergeChildren, observer)
+}
+
+func mergeProofsObserved(proofs []Proof, maxChildren int, observer MergeObserver) ([]byte, error) {
+	var (
+		level []*leanpq.Aggregate
+		// The messages of the statements under each aggregate of level, kept only for the observer.
+		messages []map[[32]byte]struct{}
+	)
 	defer func() { closeAggregates(level) }()
 	for i, proof := range proofs {
 		claims := statementClaims(proof.Statements)
@@ -121,19 +148,38 @@ func mergeProofs(proofs []Proof, maxChildren int) ([]byte, error) {
 			return nil, fmt.Errorf("proof %d: %w: %w", i, ErrInvalidProof, err)
 		}
 		level = append(level, child)
+		if observer != nil {
+			own := make(map[[32]byte]struct{})
+			for _, s := range proof.Statements {
+				own[s.Message] = struct{}{}
+			}
+			messages = append(messages, own)
+		}
 	}
 	if len(level) == 0 {
 		return nil, nil
 	}
 	// Close is idempotent, so the deferred close of level may close an aggregate a second time.
 	for len(level) > 1 {
-		var next []*leanpq.Aggregate
-		for chunk := range slices.Chunk(level, maxChildren) {
+		var (
+			next         []*leanpq.Aggregate
+			nextMessages []map[[32]byte]struct{}
+		)
+		for start := 0; start < len(level); start += maxChildren {
+			chunk := level[start:min(start+maxChildren, len(level))]
+			var union map[[32]byte]struct{}
+			if observer != nil {
+				union = make(map[[32]byte]struct{})
+				for _, own := range messages[start : start+len(chunk)] {
+					maps.Copy(union, own)
+				}
+				nextMessages = append(nextMessages, union)
+			}
 			if len(chunk) == 1 {
 				next = append(next, chunk[0])
 				continue
 			}
-			merged, err := aggregate(chunk, nil, nil)
+			merged, err := mergeCallObserved(chunk, observer, len(union))
 			if err != nil {
 				closeAggregates(next)
 				return nil, err
@@ -141,9 +187,32 @@ func mergeProofs(proofs []Proof, maxChildren int) ([]byte, error) {
 			closeAggregates(chunk)
 			next = append(next, merged)
 		}
-		level = next
+		level, messages = next, nextMessages
 	}
 	return level[0].Bytes()
+}
+
+// mergeCallObserved makes one leanVM merge call and tells observer about it, if the call was made.
+func mergeCallObserved(children []*leanpq.Aggregate, observer MergeObserver, messages int) (*leanpq.Aggregate, error) {
+	if observer == nil {
+		return aggregate(children, nil, nil)
+	}
+	call := &mergeCall{observer: observer, inputs: len(children), messages: messages}
+	merged, err := aggregate(children, nil, call)
+	if !call.started {
+		return merged, err
+	}
+	size := 0
+	if err == nil {
+		proof, bytesErr := merged.Bytes()
+		size, err = len(proof), bytesErr
+		if err != nil {
+			merged.Close()
+			merged = nil
+		}
+	}
+	observer.CallFinished(call.returned, size, err)
+	return merged, err
 }
 
 func closeAggregates(aggregates []*leanpq.Aggregate) {

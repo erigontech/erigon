@@ -2230,7 +2230,7 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
 		if stateVersion >= clparams.PQVersion {
 			if options := gloasBlockOptionsFromContext(ctx); options == nil || !options.bidRequest {
-				a.packPQAttestations(operationsState, targetSlot, beaconBody)
+				a.packPQAttestations(operationsState, baseBlockRoot, targetSlot, beaconBody)
 			}
 			return
 		}
@@ -2314,12 +2314,12 @@ func (a *ApiHandler) produceBeaconBody(
 
 // packPQAttestations sets the attestations and their proof from the prepared block proofs. A join of proofs runs at most
 // until three quarters of the attestation due time, so the block is signed and published in time.
-func (a *ApiHandler) packPQAttestations(s *state.CachingBeaconState, targetSlot uint64, body *cltypes.BeaconBody) {
+func (a *ApiHandler) packPQAttestations(s *state.CachingBeaconState, parentRoot common.Hash, targetSlot uint64, body *cltypes.BeaconBody) {
 	if a.pqBlockProofs == nil {
 		return
 	}
 	deadline := a.ethClock.GetSlotTime(targetSlot).Add(attestationDue(a.beaconChainCfg, body.Version) * 3 / 4)
-	attestations, proof, err := a.pqBlockProofs.Pack(s, deadline)
+	attestations, proof, err := a.pqBlockProofs.Pack(s, parentRoot, deadline)
 	if err == nil {
 		err = body.Proof.SetBytes(proof)
 	}
@@ -3176,6 +3176,12 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	publishCtx, publication := a.telemetry.SubmitBlock(ctx, blk.Block, blockRoot)
 	defer publication.Abandon()
+	var proof []byte
+	if blk.Block.Body.Proof != nil {
+		proof = blk.Block.Body.Proof.Bytes()
+	}
+	publishCtx, proposal := a.pqTelemetry.SubmitBlock(publishCtx, blk.Block.Slot, blk.Block.ParentRoot, proof)
+	defer proposal.Abandon()
 	blkSSZ, err := blk.EncodeSSZ(nil)
 	if err != nil {
 		return err

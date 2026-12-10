@@ -1,6 +1,7 @@
 package pqcrypto
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -79,6 +80,24 @@ func (o *recordingObserver) BackendStarted() { o.calls = append(o.calls, "starte
 
 func (o *recordingObserver) BackendFinished() { o.calls = append(o.calls, "finished") }
 
+type recordingMergeObserver struct {
+	calls []string
+	bytes []int
+}
+
+func (o *recordingMergeObserver) CallStarted(inputs, messages int) {
+	o.calls = append(o.calls, fmt.Sprintf("started %d/%d", inputs, messages))
+}
+
+func (o *recordingMergeObserver) CallFinished(returned time.Time, proofBytes int, err error) {
+	if returned.IsZero() || err != nil {
+		o.calls = append(o.calls, "finished with no time or an error")
+		return
+	}
+	o.calls = append(o.calls, "finished")
+	o.bytes = append(o.bytes, proofBytes)
+}
+
 func TestProveAggregatesObserved(t *testing.T) {
 	a := newSigner(t, 1)
 	statements := make([]Statement, 1)
@@ -129,7 +148,7 @@ func TestMergeProofs(t *testing.T) {
 
 	for _, count := range []int{2, 16} {
 		start := time.Now()
-		merged, err := MergeProofs(children[:count])
+		merged, err := MergeProofs(children[:count], nil)
 		require.NoError(t, err)
 		t.Logf("merge of %d proofs: %s, %d bytes", count, time.Since(start), len(merged))
 		require.NoError(t, VerifyAggregates(statementsOf(children[:count]), merged))
@@ -137,22 +156,38 @@ func TestMergeProofs(t *testing.T) {
 	}
 
 	start := time.Now()
-	merged, err := mergeProofs(children[:5], 2)
+	merged, err := mergeProofsObserved(children[:5], 2, nil)
 	require.NoError(t, err)
 	t.Logf("merge of 5 proofs, 2 per call: %s", time.Since(start))
 	require.NoError(t, VerifyAggregates(statementsOf(children[:5]), merged))
 
-	merged, err = MergeProofs([]Proof{children[3], {}})
+	observer := &recordingMergeObserver{}
+	observed, err := mergeProofsObserved(children[:5], 2, observer)
+	require.NoError(t, err)
+	// A call takes the distinct messages of the proofs under it.
+	require.Equal(t, []string{"started 2/2", "finished", "started 2/2", "finished", "started 2/4", "finished", "started 2/5", "finished"}, observer.calls)
+	require.Equal(t, len(observed), observer.bytes[len(observer.bytes)-1])
+	for _, size := range observer.bytes {
+		require.Positive(t, size)
+	}
+
+	// One proof needs no call.
+	observer = &recordingMergeObserver{}
+	_, err = MergeProofs([]Proof{children[3]}, observer)
+	require.NoError(t, err)
+	require.Empty(t, observer.calls)
+
+	merged, err = MergeProofs([]Proof{children[3], {}}, nil)
 	require.NoError(t, err)
 	require.Equal(t, children[3].Bytes, merged)
 
-	merged, err = MergeProofs([]Proof{{}, {}})
+	merged, err = MergeProofs([]Proof{{}, {}}, nil)
 	require.NoError(t, err)
 	require.Nil(t, merged)
 
-	_, err = MergeProofs([]Proof{children[0], {Statements: children[1].Statements}})
+	_, err = MergeProofs([]Proof{children[0], {Statements: children[1].Statements}}, nil)
 	require.Error(t, err)
-	_, err = MergeProofs([]Proof{children[0], {Statements: children[2].Statements, Bytes: children[1].Bytes}})
+	_, err = MergeProofs([]Proof{children[0], {Statements: children[2].Statements, Bytes: children[1].Bytes}}, nil)
 	require.Error(t, err)
 }
 
