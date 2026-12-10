@@ -58,9 +58,12 @@ type ProposerSlashingService serviceinterface.Service[*cltypes.ProposerSlashing]
 //go:generate mockgen -typed=true -destination=./mock_services/data_column_sidecar_service_mock.go -package=mock_services . DataColumnSidecarService
 type DataColumnSidecarService interface {
 	serviceinterface.Service[*cltypes.DataColumnSidecar]
-	// PublishColumns handles columns built from local EL blobs or recovered as if they arrived on gossip.
+	// PublishColumns publishes EL-built or recovered columns accepted by ClaimColumns. The caller supplies
+	// columns from one block on subnets this node subscribes to.
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
-	// ClaimColumns marks the unseen columns of one block as seen and returns a function that publishes them.
+	// ClaimColumns marks eligible unseen columns of one block as seen. Fulu gossip and local publication share
+	// a limit of two roots per slot and proposer. The returned function publishes the claimed columns and
+	// releases any column it fails to publish.
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
 }
 

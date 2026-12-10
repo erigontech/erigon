@@ -156,10 +156,15 @@ func TestPublishColumnsReleasesTheClaimOfAFailedPublish(t *testing.T) {
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
 	publisher.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("topic not found")).Times(1)
 
-	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{elBuiltSidecar(100, 3)})
+	sidecar := elBuiltSidecar(100, 3)
+	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{sidecar})
 
-	_, ok := service.seenSidecar.Get(seenSidecarKey{slot: 100, proposerIndex: 7, index: 3})
-	require.False(t, ok)
+	key := seenSidecarKey{slot: 100, proposerIndex: 7, index: 3}
+	require.False(t, service.seenSidecar.Contains(key))
+	root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
+	require.NoError(t, err)
+	roots, _ := service.seenFuluRoots.Peek(key.proposal())
+	require.Contains(t, roots, common.Hash(root))
 }
 
 func TestPublishColumnsReleasesTheClaimOfAFailedGloasPublish(t *testing.T) {

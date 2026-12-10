@@ -409,6 +409,7 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return err
 	}
 
+	// Gossip or local publication can claim this index or fill the root limit during validation, so recheck both atomically.
 	if !s.claimFuluSidecar(seenKey, blockRoot) {
 		return ErrIgnore
 	}
@@ -463,14 +464,14 @@ func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Has
 	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
 }
 
-// PublishColumns marks each sidecar of one block as seen and publishes it on its subnet, unless the sidecar was seen
-// already. The sidecars must be on subnets this node subscribes to.
+// PublishColumns marks eligible unseen sidecars of one block as seen and publishes each on its subnet.
+// The sidecars must be on subnets this node subscribes to.
 func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
 	s.ClaimColumns(sidecars)(ctx)
 }
 
-// ClaimColumns marks the unseen sidecars of one block as seen. The returned function publishes the claimed ones and
-// releases the mark of each one it fails to publish.
+// ClaimColumns marks eligible unseen sidecars of one block as seen. For Fulu, it applies the same root limit as gossip.
+// The returned function publishes the claimed ones and releases the mark of each one it fails to publish.
 func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context)) {
 	if len(sidecars) == 0 {
 		return func(context.Context) {}
