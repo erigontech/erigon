@@ -335,13 +335,21 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 	for _, root := range []common.Hash{head.Root, v.finalized.Root, rule.confirmedRoot, rule.currentSlotHead, rule.previousSlotHead, rule.currentObserved.Root, rule.previousObserved.Root, rule.greatestUnrealized.Root} {
 		addChain(root)
 	}
-	f.latestMessages.mu.RLock()
-	defer f.latestMessages.mu.RUnlock()
+	messages, release := f.latestMessages.readView()
+	store := messages.l
+	defer release()
 	if f.hasEquivocator {
 		v.equivocating = slices.Clone(f.equivocatingIndicies)
 	}
-	v.votes = make([]fcrVote, len(f.latestMessages.latestMessages))
-	for i, message := range f.latestMessages.latestMessages {
+	v.votes = make([]fcrVote, messages.len())
+	for i := range v.votes {
+		var message LatestMessage
+		if c := &store.messages[i]; c.slotAndPayload&messagePresentBit != 0 {
+			message.Root, message.Epoch = c.Root, uint64(c.Epoch)
+			message.Slot, message.PayloadPresent = uint64(c.slotAndPayload)&maxCompactSlot, c.slotAndPayload>>31 != 0
+		} else {
+			message, _ = store.overflowGet(i)
+		}
 		var vote fcrVote
 		if message.Root != (common.Hash{}) && message.Slot < slot {
 			vote.root, vote.epoch, vote.status = message.Root, message.Epoch, cltypes.PayloadStatusPending
