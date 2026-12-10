@@ -27,10 +27,10 @@ import (
 // cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a flat
 // sorted slice. A flat slice is the fastest representation for the floor-read hot path at every
 // realistic size (contiguous binary search beats btree pointer-chasing, and a plain atomic load
-// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so production — where a
-// per-block path holds only a handful of versions — stays on it, lock-free. The threshold only
-// keeps a long path, such as a sender with hundreds of txs in one block, O(log n) by promoting it
-// to a btree. Tunable (CELL_LINEAR_MAX).
+// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so a path with a handful
+// of versions per block stays on it, lock-free. The threshold only keeps a long path, such as a
+// sender with hundreds of txs in one block, O(log n) by promoting it to a btree, which is read
+// under its own lock. Tunable (CELL_LINEAR_MAX).
 var cellLinearMax = dbg.EnvInt("CELL_LINEAR_MAX", 256)
 
 const cellInitCap = 4
@@ -39,7 +39,7 @@ const cellInitCap = 4
 // is the cellStore's only representation — the store is just an atomic pointer to it. idx/cells
 // are a shared backing array sized to capacity; n is the live length, so the live cells are
 // idx[:n]/cells[:n]. Above cellLinearMax a btree replaces the flat slice. Readers load the snap
-// and then its length with no lock.
+// and then its length with no lock; a btree is read under its read lock.
 //
 // The common mutation, appending a higher-txIdx cell, extends the snap in place: it writes the
 // next backing slot and then releases n (n.Store). A reader that has not yet observed the new n
