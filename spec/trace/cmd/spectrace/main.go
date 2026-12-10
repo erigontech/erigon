@@ -39,6 +39,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/erigontech/erigon/spec/trace"
 )
@@ -53,6 +54,7 @@ func main() {
 	record := flag.Bool("record", false, "rewrite the ledger from the tree, affirming every claim")
 	retest := flag.Bool("retest", false, "run the tests of the packages whose claims drifted")
 	tags := flag.Bool("tags", false, "also report spec comments that moved or went")
+	godoc := flag.Bool("godoc", false, "render the recorded ledger as "+trace.GodocPath)
 	flag.Parse()
 
 	cov := readCoverage(*cover)
@@ -130,6 +132,18 @@ func main() {
 			fail(err)
 		}
 		fmt.Printf("\nrecorded %d claims in %s\n", len(claims), *ledger)
+		recorded = claims
+	}
+
+	// The rendered record follows the ledger, never the working tree: an
+	// unaffirmed translation has no business being published as one.
+	if *godoc {
+		if err := writeGodoc(*root, recorded); err != nil {
+			fail(err)
+		}
+		fmt.Printf("\nrendered %d claims in %s\n", len(recorded), trace.GodocPath)
+	}
+	if *record {
 		return
 	}
 
@@ -138,6 +152,35 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", fatal)
 		os.Exit(1)
 	}
+}
+
+func writeGodoc(root string, claims []trace.Claim) error {
+	modulePath, err := modulePathOf(root)
+	if err != nil {
+		return err
+	}
+	body, err := trace.MarshalGodoc(modulePath, claims)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(root, filepath.FromSlash(trace.GodocPath))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, body, 0o644)
+}
+
+// modulePathOf reads the module path, which doc links need to name code in
+// another package.
+func modulePathOf(root string) (string, error) {
+	body, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return "", err
+	}
+	if path := trace.ModulePath(string(body)); path != "" {
+		return path, nil
+	}
+	return "", fmt.Errorf("no module path in %s/go.mod", root)
 }
 
 func evidence(of string) string {
