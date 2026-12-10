@@ -95,9 +95,6 @@ func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, final
 		return nil, c.forkChoiceErr
 	}
 	id, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
-	if c.afterForkChoice != nil {
-		c.afterForkChoice()
-	}
 	if attrs != nil {
 		c.productionID = bytes.Clone(id)
 	}
@@ -111,7 +108,11 @@ func (c *preparationExecutionClient) ForkChoiceUpdateHead(ctx context.Context, f
 	if c.forkChoiceErr != nil {
 		return false, c.forkChoiceErr
 	}
-	return c.ExecutionClientDirect.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+	valid, err := c.ExecutionClientDirect.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+	if c.afterForkChoice != nil {
+		c.afterForkChoice()
+	}
+	return valid, err
 }
 
 func (c *preparationExecutionClient) GetAssembledBlock(ctx context.Context, id []byte, version clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
@@ -610,6 +611,7 @@ func TestGloasCanonicalForkChoiceAdvancesExecutionHeadOverUnverifiedFullHead(t *
 
 		_, sent := runGloasIntegrationForkChoice(t, store, importEngine, fixture.handler, synced)
 		require.Equal(t, childPayload.Payload.BlockHash, sent)
+		require.True(t, store.IsPayloadVerified(childRoot))
 		require.Equal(t, childRoot, synced.HeadRoot())
 		importModule.ExecModule.WaitIdle(t.Context())
 		after, _, _, err := importReader.GetForkChoice(t.Context())
@@ -1123,6 +1125,35 @@ func TestStoreBlockAndBlobsSendsBidBlockHashForUnverifiedFullHead(t *testing.T) 
 		require.Equal(t, []common.Hash{bid.BlockHash}, fixture.engine.forkChoiceHeads[callsBefore:])
 		require.Equal(t, stageHash, fixture.store.LastExecutionHead(), "a busy FCU is not recorded")
 	})
+}
+
+func TestPublicationAppliesGloasHeadVerdict(t *testing.T) {
+	for name, status := range map[string]execution_client.PayloadStatus{
+		"valid":   execution_client.PayloadStatusValidated,
+		"invalid": execution_client.PayloadStatusInvalidated,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGloasPreparationIntegrationFixtureWithParentEnvelope(t, false)
+			f.engine.newPayloadHook = func(ctx context.Context, payload *cltypes.Eth1Block, parent *common.Hash, hashes []common.Hash, requests []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+				_, err := f.engine.ExecutionClientDirect.NewPayload(ctx, payload, parent, hashes, requests)
+				return execution_client.PayloadStatusNotValidated, err
+			}
+			acceptGossipIntegrationEnvelope(t, f.store, f.parentBlock, f.parentEnvelope)
+			f.module.ExecModule.WaitIdle(t.Context())
+			head, _, err := f.store.GetHeadNode()
+			require.NoError(t, err)
+			require.True(t, f.store.IsNodeOptimistic(head))
+			if status == execution_client.PayloadStatusInvalidated {
+				f.engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: f.seedHash}
+			}
+
+			err = publishGloasIntegrationBlock(t, f, f.parentBlock, f.parentSlot)
+			require.ErrorIs(t, err, f.engine.forkChoiceErr)
+			got, found := f.store.GetRecentExecutionPayloadStatusByRoot(f.parentRoot)
+			require.True(t, found)
+			require.Equal(t, status, got)
+		})
+	}
 }
 
 // checkpointAfterLockStore reports old checkpoints until its execution head lock is taken, then new ones.

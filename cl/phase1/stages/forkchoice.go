@@ -152,7 +152,11 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		logger.Debug("Caplin is sending forkchoice")
 		var headValid bool
 		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
-		if headValid {
+		if headVersion >= clparams.GloasVersion {
+			if cfg.forkChoice.ApplyGloasHeadVerdict(update.head, headValid, fcuErr) {
+				return head, update, fcuErr, errHeadSuperseded
+			}
+		} else if headValid {
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)
 		}
 	}

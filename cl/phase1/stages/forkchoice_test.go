@@ -712,6 +712,105 @@ func TestComputeForkChoiceSendsGloasEmptyExecutionHead(t *testing.T) {
 	require.Equal(t, bid.ParentBlockHash, cfg.forkChoice.LastExecutionHead())
 }
 
+func TestGloasHeadForkChoiceVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		full                        bool
+		status                      execution_client.PayloadStatus
+		invalidateChildDuringUpdate bool
+	}{
+		{"valid full", true, execution_client.PayloadStatusValidated, false},
+		{"valid empty", false, execution_client.PayloadStatusValidated, false},
+		{"invalid full", true, execution_client.PayloadStatusInvalidated, false},
+		{"invalid empty", false, execution_client.PayloadStatusInvalidated, false},
+		{"invalid full after newPayload", true, execution_client.PayloadStatusInvalidated, true},
+		{"syncing", true, execution_client.PayloadStatusNotValidated, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, graph, parentRoot, parent, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+			store := cfg.forkChoice
+			parentPayload := envelope.Message.Payload
+			store.RecordGloasPayloadResult(parentRoot, parentPayload, execution_client.PayloadStatusNotValidated, nil)
+			child := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+			child.Block.Slot = parent.Block.Slot + 1
+			child.Block.ParentRoot = parentRoot
+			bid := child.Block.Body.GetSignedExecutionPayloadBid().Message
+			bid.BlockHash, bid.ParentBlockHash = common.Hash{0xdd}, parentPayload.BlockHash
+			store.OnTick(utils.SecondsToMilliseconds((child.Block.Slot + 2) * cfg.beaconCfg.SecondsPerSlot))
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			childRoot, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			wantHead := parentPayload.BlockHash
+			payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
+			store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+			if tc.full {
+				graph.envelopes[childRoot] = &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}}
+				wantHead = bid.BlockHash
+			}
+			head, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.EqualValues(t, childRoot, head.Root)
+			require.Equal(t, wantHead, store.GetHeadExecutionHash(head))
+			require.True(t, store.IsNodeOptimistic(head))
+
+			engine.forkChoiceValid = tc.status == execution_client.PayloadStatusValidated
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: parentPayload.ParentHash}
+			}
+			if tc.invalidateChildDuringUpdate {
+				engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+					store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+					return nil, engine.forkChoiceErr
+				}
+			}
+			err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+
+			require.Equal(t, []common.Hash{wantHead}, engine.forkChoiceHeads)
+			status, found := store.GetRecentExecutionPayloadStatusByRoot(parentRoot)
+			require.True(t, found)
+			require.Equal(t, tc.status, status)
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				require.ErrorIs(t, err, errHeadSuperseded)
+				require.NotEqual(t, wantHead, store.LastExecutionHead())
+				next, _, err := store.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, parentPayload.ParentHash, store.GetHeadExecutionHash(next))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, wantHead, store.LastExecutionHead())
+			}
+			wantChild := tc.status
+			if !tc.full && tc.status == execution_client.PayloadStatusValidated {
+				wantChild = execution_client.PayloadStatusNotValidated
+			}
+			childStatus, found := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
+			require.True(t, found)
+			require.Equal(t, wantChild, childStatus)
+		})
+	}
+}
+
+func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
+	for _, verdict := range []error{execution_client.ErrInvalidEnvelope, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}} {
+		cfg, _, root, _, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+		store := cfg.forkChoice
+		store.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated, nil)
+		head, slot, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
+		engine.forkChoiceErr = verdict
+
+		err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+		require.ErrorIs(t, err, errHeadSuperseded)
+		require.True(t, store.ApplyGloasHeadVerdict(envelope.Message.Payload.BlockHash, true, nil),
+			"a late VALID reply for an invalidated head must also rerun head selection")
+		next, _, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)
+		require.False(t, store.IsEnvelopeRejected(root))
+	}
+}
+
 func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))

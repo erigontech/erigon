@@ -737,7 +737,8 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
-		f.invalidateGloasPayloadLocked(payload, validationErr)
+		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
+		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid)
 	}
 	return effective, true
 }
@@ -780,33 +781,41 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 
 func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) {
 	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	for parent := payload.ParentHash; ; {
-		next, found := f.optimisticPayloads.Load(parent)
+	f.validateOptimisticAncestorsLocked(payload.ParentHash)
+}
+
+func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) {
+	for {
+		next, found := f.optimisticPayloads.Load(hash)
 		if !found {
 			return
 		}
-		f.resolveOptimisticPayloadLocked(parent, execution_client.PayloadStatusValidated)
-		parent = next.(*optimisticPayload).parentHash
+		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
+		hash = next.(*optimisticPayload).parentHash
 	}
 }
 
-func (f *ForkChoiceStore) invalidateGloasPayloadLocked(payload *cltypes.Eth1Block, validationErr error) {
+func (f *ForkChoiceStore) trackedPayloadLocked(hash common.Hash) *optimisticPayload {
+	entry, ok := f.optimisticPayloads.Load(hash)
+	if !ok && f.invalidatedExecutionPayloads != nil {
+		entry, _ = f.invalidatedExecutionPayloads.Load(hash)
+	}
+	payload, _ := entry.(*optimisticPayload)
+	return payload
+}
+
+func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError) {
 	// Retain the parent link even when INVALID is the first verdict for this payload.
-	f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
+	f.invalidatedExecutionPayloads.Store(hash, &optimisticPayload{parentHash: parentHash})
 
 	// Include the ancestors back to the child of latestValidHash only if the
 	// retained links reach it. An unknown latestValidHash invalidates just the
 	// reported payload and its descendants.
-	invalidHashes := []common.Hash{payload.BlockHash}
-	if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
+	invalidHashes := []common.Hash{hash}
+	if invalid != nil {
 		visited := make(map[common.Hash]bool)
-		for parent := payload.ParentHash; parent != invalid.LatestValidHash; {
-			entry, ok := f.optimisticPayloads.Load(parent)
-			if !ok {
-				// A previous verdict can move a link out of the optimistic set.
-				entry, _ = f.invalidatedExecutionPayloads.Load(parent)
-			}
-			next, _ := entry.(*optimisticPayload)
+		for parent := parentHash; parent != invalid.LatestValidHash; {
+			next := f.trackedPayloadLocked(parent)
 			if next == nil || visited[parent] {
 				invalidHashes = invalidHashes[:1]
 				break

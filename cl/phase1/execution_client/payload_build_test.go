@@ -306,6 +306,74 @@ func TestDirectForkChoiceUpdateAllowsBusyUpdateInProgress(t *testing.T) {
 	require.NoError(t, err)
 }
 
+type rejectedHeadModule struct {
+	payloadBuildModuleStub
+	head, parent *types.Header
+	parentValid  bool
+	lookupErr    error
+}
+
+func (m *rejectedHeadModule) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	switch *hash {
+	case m.head.Hash():
+		return m.head, nil
+	case m.parent.Hash():
+		return m.parent, m.lookupErr
+	}
+	return nil, nil
+}
+
+func (m *rejectedHeadModule) IsCanonicalHash(context.Context, common.Hash) (bool, error) {
+	return false, nil
+}
+
+func (m *rejectedHeadModule) IsValidated(hash common.Hash) bool {
+	return m.parentValid && hash == m.parent.Hash()
+}
+
+func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
+	parent := &types.Header{}
+	parentHash := parent.Hash()
+	for _, tc := range []struct {
+		name        string
+		status      execmodule.ExecutionStatus
+		checkpoint  common.Hash
+		parentValid bool
+		wantHash    *common.Hash
+		lookupErr   error
+	}{
+		{"parent checkpoint", execmodule.ExecutionStatusBadBlock, parentHash, false, &parentHash, nil},
+		{"validated parent", execmodule.ExecutionStatusBadBlock, common.Hash{99}, true, &parentHash, nil},
+		{"unrelated checkpoint", execmodule.ExecutionStatusBadBlock, common.Hash{99}, false, nil, nil},
+		{"ancestor read failed after rejection", execmodule.ExecutionStatusBadBlock, parentHash, false, nil, context.DeadlineExceeded},
+		{"invalid forkchoice state", execmodule.ExecutionStatusInvalidForkchoice, parentHash, true, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &rejectedHeadModule{head: &types.Header{ParentHash: parentHash}, parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
+			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint}
+			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
+			require.NoError(t, err)
+			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, m.head.Hash(), clparams.GloasVersion)
+			require.False(t, valid)
+			require.Error(t, err)
+			if tc.lookupErr != nil {
+				require.ErrorIs(t, err, tc.lookupErr)
+			}
+			var invalid *InvalidPayloadError
+			switch {
+			case tc.status == execmodule.ExecutionStatusInvalidForkchoice:
+				require.NotErrorAs(t, err, &invalid)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			case tc.wantHash == nil:
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
+			default:
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, *tc.wantHash, invalid.LatestValidHash)
+			}
+		})
+	}
+}
+
 // The direct client reports the head valid only when the EL made it its head.
 func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
 	for _, tc := range []struct {

@@ -215,21 +215,38 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		if rejected := result.RejectedHeaders; version >= clparams.GloasVersion && rejected != nil {
-			parent := rejected.ParentHash
-			var latest *common.Hash
-			if result.LatestValidHash == parent {
-				latest, err = cc.chainRW.LatestValidHash(ctx, parent)
-			} else {
-				latest, err = cc.chainRW.KnownValidHash(ctx, parent)
-			}
-			return result, invalidPayloadError(version, latest, errors.Join(errors.New(result.ValidationError), err))
+		if version < clparams.GloasVersion {
+			return result, errors.New("bad block as forkchoice")
 		}
-		return result, errors.New("bad block as forkchoice")
+		latest, err := cc.latestValidForkChoiceHash(ctx, head, result)
+		if result.ValidationError != "" {
+			err = errors.Join(errors.New(result.ValidationError), err)
+		}
+		return result, invalidPayloadError(version, latest, err)
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}
 	return result, nil
+}
+
+func (cc *ExecutionClientDirect) latestValidForkChoiceHash(ctx context.Context, head common.Hash, result execmodule.ForkChoiceResult) (*common.Hash, error) {
+	var parent common.Hash
+	if rejected := result.RejectedHeaders; rejected != nil {
+		// Header cleanup can finish before Caplin receives the verdict.
+		parent = rejected.ParentHash
+	} else {
+		header, err := cc.chainRW.HeaderByHash(ctx, head)
+		if err != nil || header == nil || header.ParentHash == (common.Hash{}) {
+			return nil, err
+		}
+		parent = header.ParentHash
+	}
+	// The execution module returns its recovery checkpoint. Only a matching parent
+	// or an independently validated parent establishes the boundary on this branch.
+	if parent == result.LatestValidHash {
+		return cc.chainRW.LatestValidHash(ctx, parent)
+	}
+	return cc.chainRW.KnownValidHash(ctx, parent)
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

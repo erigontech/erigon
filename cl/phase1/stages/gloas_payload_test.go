@@ -2214,6 +2214,7 @@ type testExecutionEngine struct {
 	newPayloadCalls  int
 	newPayloadFn     func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error)
 	forkChoiceHeads  []common.Hash
+	forkChoiceValid  bool
 	forkChoiceErr    error
 	forkChoiceFn     func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error)
 }
@@ -2251,7 +2252,7 @@ func (t *testExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, s
 
 func (t *testExecutionEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	_, err := t.ForkChoiceUpdate(ctx, finalized, safe, head, nil, version)
-	return false, err
+	return t.forkChoiceValid && err == nil, err
 }
 
 func (t *testExecutionEngine) SupportInsertion() bool { return t.supportInsertion }

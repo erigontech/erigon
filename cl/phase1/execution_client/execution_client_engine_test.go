@@ -95,6 +95,10 @@ func (s *fcuEngineStub) ForkchoiceUpdatedV3(context.Context, *engine_types.ForkC
 	return s.response, s.err
 }
 
+func (s *fcuEngineStub) ForkchoiceUpdatedV4(context.Context, *engine_types.ForkChoiceState, *engine_types.PayloadAttributes, *engine_types.CustodyColumns) (*engine_types.ForkChoiceUpdatedResponse, error) {
+	return s.response, s.err
+}
+
 type getPayloadEngineStub struct {
 	engineapi.EngineAPI
 	response *engine_types.GetPayloadResponse
@@ -534,6 +538,39 @@ func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
 			var invalid *InvalidPayloadError
 			require.ErrorAs(t, err, &invalid)
 			require.Equal(t, *hash, invalid.LatestValidHash)
+		}
+	}
+}
+
+func TestGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
+	for name, status := range map[string]*engine_types.PayloadStatus{
+		"null hash": {Status: engine_types.InvalidStatus},
+		"zero hash": {Status: engine_types.InvalidStatus, LatestValidHash: new(common.Hash)},
+		"ancestor":  {Status: engine_types.InvalidStatus, LatestValidHash: &common.Hash{1}},
+		"with reason": {
+			Status:          engine_types.InvalidStatus,
+			LatestValidHash: &common.Hash{1},
+			ValidationError: engine_types.NewStringifiedErrorFromString("invalid state root"),
+		},
+	} {
+		for _, fastConfirmation := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fastConfirmation=%t", name, fastConfirmation), func(t *testing.T) {
+				client := &ExecutionClientEngine{EnableFastConfirmation: fastConfirmation, engine: &fcuEngineStub{
+					response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status},
+				}}
+				valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, clparams.GloasVersion)
+				require.False(t, valid)
+				if status.LatestValidHash == nil {
+					require.ErrorIs(t, err, ErrInvalidEnvelope)
+				} else {
+					var invalid *InvalidPayloadError
+					require.ErrorAs(t, err, &invalid)
+					require.Equal(t, *status.LatestValidHash, invalid.LatestValidHash)
+				}
+				if status.ValidationError != nil {
+					require.ErrorContains(t, err, "invalid state root")
+				}
+			})
 		}
 	}
 }
