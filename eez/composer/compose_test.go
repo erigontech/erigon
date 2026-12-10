@@ -115,6 +115,8 @@ type crossFixture struct {
 	escrow        *uint256.Int
 	// escrowAt records the L1 block the escrow was read at.
 	escrowAt common.Hash
+	// assembleErr, when set, fails the Sync block's assembly.
+	assembleErr error
 }
 
 func newCrossFixture(t *testing.T) *crossFixture {
@@ -187,6 +189,12 @@ func newCrossFixture(t *testing.T) *crossFixture {
 		L2:     func(_ context.Context, _ *types.Header, read func(PreState) error) error { return read(pre) },
 		Header: func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
 			return types.CopyHeader(w.sync.Header()), nil
+		},
+		Assemble: func(_ context.Context, _ *types.Header, txs []types.Transaction) (*types.Block, error) {
+			if f.assembleErr != nil {
+				return nil, f.assembleErr
+			}
+			return f.sealed(t, txs), nil
 		},
 		L2Config: w.config, Engine: w.engine, Sync: w.ctx(),
 		Escrow: func(_ context.Context, block common.Hash) (*uint256.Int, error) {
@@ -732,19 +740,34 @@ func TestUncommittedCompositionRequeues(t *testing.T) {
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		c, _, _, chain := f.poster(t, nil)
 		ts := f.w.sync.Time()
-		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady).Txs, 1)
+		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady).Block.Transactions(), 1)
 		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
-		require.Len(t, composed.Txs, 1, "composed again")
+		require.Len(t, composed.Block.Transactions(), 1, "composed again")
 		require.Equal(t, []*Held{trigger}, c.pending.fx.held)
 	})
 	t.Run("another block", func(t *testing.T) {
 		f := newCrossFixture(t)
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		c, _, _, chain := f.poster(t, nil)
-		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady).Txs, 1)
+		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady).Block.Transactions(), 1)
 		c.SyncCommitted(t.Context(), chain[467].Header())
 		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	})
+}
+
+// TestUnassembledCompositionWaits: a composition whose Sync block fails to
+// assemble waits uncharged, and the slot posts an anchor on an empty block.
+func TestUnassembledCompositionWaits(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	f.assembleErr = errors.New("assembly failed")
+	c, _, _, chain := f.poster(t, nil)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Equal(t, emitAnchor, c.pending.kind)
+	require.Nil(t, c.pending.fx)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
 }
 
 // TestComposeLeavesTheEvictedChains: a composition stopped after an
@@ -875,7 +898,7 @@ func TestComposedSyncBlockWithoutAWitness(t *testing.T) {
 	f.witnesses = missingAt{syncWitness{f.w.witness}, 468}
 	c, prover, _, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	sync := f.sealed(t, composed.Txs)
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	c.SyncCommitted(t.Context(), sync.Header())
 	require.Empty(t, prover.proven)
@@ -935,7 +958,7 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 			if c.unread {
 				delete(chain, 462)
 			}
-			sync := f.sealed(t, composed.Txs)
+			sync := composed.Block
 			chain[sync.NumberU64()] = sync
 			if c.rewound {
 				h := sync.Header()
@@ -1049,8 +1072,8 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 			lines := captureLogs(comp)
 			prover.err = c.err(first, second, trigger)
 			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-			require.Len(t, composed.Txs, 5)
-			sync := f.sealed(t, composed.Txs)
+			require.Len(t, composed.Block.Transactions(), 5)
+			sync := composed.Block
 			chain[sync.NumberU64()] = sync
 			comp.SyncCommitted(t.Context(), sync.Header())
 			p, ok := comp.ledger.TakeFailed(0)
@@ -1213,8 +1236,8 @@ func TestComposedWindowPosts(t *testing.T) {
 	c, prover, poster, chain := f.poster(t, nil)
 	lines := captureLogs(c)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 5)
-	sync := f.sealed(t, composed.Txs)
+	require.Len(t, composed.Block.Transactions(), 5)
+	sync := composed.Block
 	require.Equal(t, f.w.sync.Hash(), sync.Hash())
 	chain[sync.NumberU64()] = sync
 	c.SyncCommitted(t.Context(), sync.Header())
@@ -1473,7 +1496,7 @@ func TestComposedWindowCountsTargetGas(t *testing.T) {
 		if over {
 			c.cfg.MaxGas--
 		}
-		sync := f.sealed(t, composed.Txs)
+		sync := composed.Block
 		chain[sync.NumberU64()] = sync
 		c.SyncCommitted(t.Context(), sync.Header())
 		p, failed := c.ledger.TakeFailed(0)
@@ -1495,9 +1518,9 @@ func TestSyncCommittedKeepsItsOutbound(t *testing.T) {
 		out := f.holdOutbound(t, 0)
 		c, _, _, chain := f.poster(t, nil)
 		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-		require.Len(t, composed.Txs, 2)
+		require.Len(t, composed.Block.Transactions(), 2)
 		if committed {
-			sync := f.sealed(t, composed.Txs)
+			sync := composed.Block
 			chain[sync.NumberU64()] = sync
 			c.SyncCommitted(t.Context(), sync.Header())
 		}
@@ -1517,8 +1540,8 @@ func TestComposedOutboundRecoveredStaysHeld(t *testing.T) {
 	comp.Recover(f.pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 	prover.err = status.Error(codes.InvalidArgument, "window refused")
 	composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 2)
-	sync := f.sealed(t, composed.Txs)
+	require.Len(t, composed.Block.Transactions(), 2)
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	comp.SyncCommitted(t.Context(), sync.Header())
 	comp.RecoverFailed(t.Context())
@@ -1677,9 +1700,9 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	c, prover, poster, chain := f.poster(t, nil)
 	ts := f.w.sync.Time()
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
+	require.Len(t, composed.Block.Transactions(), 1)
 	fx := c.pending.fx
-	sync := f.sealed(t, composed.Txs)
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	target := post.Target{Block: 101, Time: ts}
 	c.SyncCommitted(t.Context(), sync.Header())
@@ -1740,7 +1763,7 @@ func TestComposedSyncBlockWithinTheGasLimit(t *testing.T) {
 			continue
 		}
 		composed++
-		sync := f.sealed(t, got.Txs)
+		sync := got.Block
 		chain[sync.NumberU64()] = sync
 		c.SyncCommitted(t.Context(), sync.Header())
 		require.Len(t, prover.proven, 1, "max gas %d: posted within it", c.cfg.MaxGas)
@@ -1770,8 +1793,8 @@ func TestComposedSyncBlockOfOtherTransactions(t *testing.T) {
 	f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
-	sync := f.sealed(t, composed.Txs)
+	require.Len(t, composed.Block.Transactions(), 1)
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	c.pending.fx.txs = []types.Transaction{f.w.sync.Transactions()[0]}
 	c.SyncCommitted(t.Context(), sync.Header())
@@ -1821,7 +1844,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
+	require.Len(t, composed.Block.Transactions(), 1)
 	// The same delivery claiming another output reverts.
 	d := c.pending.fx.deliveries[0]
 	wrong := *d.Call

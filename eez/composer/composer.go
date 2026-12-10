@@ -259,10 +259,10 @@ func (c *Composer) decide(cursor, sync, ts, target uint64, mode sequencer.Mode, 
 	return emission{kind: emitAnchor, cursor: cursor, sync: sync, target: post.Target{Block: target, Time: ts}}
 }
 
-// ComposeSyncSlot answers the Sync block's transactions in a steady slot
-// that composes held transactions, else an empty Sync block: an
-// anchor-only batch carries no actions, from which derivation would rebuild
-// its transactions.
+// ComposeSyncSlot answers the sealed Sync block in a steady slot that
+// composes held transactions, else an empty Sync block: an anchor-only
+// batch carries no actions, from which derivation would rebuild its
+// transactions. A composition whose block fails to assemble waits, uncharged.
 func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, target uint64, mode sequencer.Mode) sequencer.Composed {
 	c.abandon()
 	c.logger.Info("[eez] Sync slot", "event", "eez.composer.sync_slot.invoked", "timestamp", ts, "mode", mode, "target", target)
@@ -284,8 +284,14 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 		fx := c.compose(cctx, cursor, parent, target, ts)
 		cancel()
 		if fx != nil {
-			e.kind, e.fx = emitEffects, fx
-			return sequencer.Composed{Txs: fx.txs}
+			block, err := c.x.Assemble(ctx, parent, fx.txs)
+			if err == nil {
+				e.kind, e.fx = emitEffects, fx
+				return sequencer.Composed{Block: block}
+			}
+			c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
+				"sync", sync, "held", len(fx.held), "err", err)
+			c.x.Pool.PushFront(fx.held)
 		}
 	}
 	return sequencer.Composed{Empty: true}

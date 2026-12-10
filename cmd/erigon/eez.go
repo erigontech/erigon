@@ -400,7 +400,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 			return batches, err
 		}
 		cross = func(seq *sequencer.Sequencer) ([]front, error) {
-			return crossChain(ctx, comp, seq, pool, c, chainConfig, engine, chain, node, logger)
+			return crossChain(ctx, comp, seq, f, pool, c, chainConfig, engine, chain, node, logger)
 		}
 	}
 	comp = composer.New(composer.Config{
@@ -428,7 +428,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 // crossChain has comp compose the transactions pool holds on the Sync
 // blocks of seq, and returns the fronts holding them: the L1 front, whose
 // transactions call into the chain, and the L2 front, whose call L1.
-func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Sequencer, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
+func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Sequencer, f *follower.Follower, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
 	l2chain *deriver.ExecChain, node *l1.RPC, logger log.Logger,
 ) ([]front, error) {
 	l2 := chainConfig.L2.(*config.L2Config)
@@ -449,6 +449,9 @@ func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Seq
 		},
 		Header: func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error) {
 			return composer.SyncHeader(chainConfig, engine, headers, parent, seq.Inputs(parent))
+		},
+		Assemble: func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.Block, error) {
+			return f.Assemble(ctx, seq.Inputs(parent), txs)
 		},
 		L2Config: chainConfig, Engine: engine,
 		Sync: protocol.SyncTxContext{ChainID: chainConfig.ChainID.Uint64(), RollupID: l2.RollupID, EEZL2: protocol.EEZL2Address},

@@ -212,7 +212,6 @@ type composed struct {
 type slotComposer struct {
 	calls     []composed
 	answer    func(parent *types.Header) *types.Block
-	txs       []types.Transaction
 	empty     bool
 	committed []common.Hash
 	recover   func(ctx context.Context)
@@ -221,9 +220,6 @@ type slotComposer struct {
 
 func (c *slotComposer) ComposeSyncSlot(_ context.Context, parent *types.Header, ts, target uint64, mode sequencer.Mode) sequencer.Composed {
 	c.calls = append(c.calls, composed{parent: parent.Hash(), ts: ts, target: target, mode: mode})
-	if c.txs != nil {
-		return sequencer.Composed{Txs: c.txs}
-	}
 	if c.answer == nil {
 		return sequencer.Composed{Empty: c.empty}
 	}
@@ -831,16 +827,21 @@ func TestRestartDropsTheTail(t *testing.T) {
 	require.Equal(t, uint64(6), f.Status().Safe)
 }
 
-// TestComposerTxs: a composer's transactions are the Sync block's, in
-// order, whatever the pool holds, and the block's witness is recorded.
-func TestComposerTxs(t *testing.T) {
+// TestComposerBlock: a composer's Sync block, assembled on the head, is
+// committed whatever the pool holds, and its witness is recorded.
+func TestComposerBlock(t *testing.T) {
 	h := newHarness(t)
 	w := &witnesses{follower: h.follower, pinned: map[common.Hash]common.Hash{}}
 	txs := h.pool.decode(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1), h.c.Transfer(common.HexToAddress("0xb0b"), 2))
 	h.pool.hold(5)
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xca1"), 3))
-	c := &slotComposer{txs: txs}
-	s := h.sequencerOf(t, sequencer.Config{Composer: c, Witnesses: w})
+	var s *sequencer.Sequencer
+	c := &slotComposer{answer: func(parent *types.Header) *types.Block {
+		b, err := h.follower.Assemble(t.Context(), s.Inputs(parent), txs)
+		require.NoError(t, err)
+		return b
+	}}
+	s = h.sequencerOf(t, sequencer.Config{Composer: c, Witnesses: w})
 	g := h.genesis.Time
 	s.SetClock(func() time.Time { return onTime(g + 12) })
 	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
@@ -855,13 +856,13 @@ func TestComposerTxs(t *testing.T) {
 	require.Equal(t, h.block(t, 5).Hash(), w.pinned[sync.Hash()])
 }
 
-// TestComposerNoTxs: a composer's empty transaction list is an empty Sync
-// block, whatever the pool holds.
-func TestComposerNoTxs(t *testing.T) {
+// TestComposerEmpty: a composer's empty answer is an empty Sync block,
+// whatever the pool holds.
+func TestComposerEmpty(t *testing.T) {
 	h := newHarness(t)
 	h.pool.hold(5)
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xca1"), 3))
-	c := &slotComposer{txs: []types.Transaction{}}
+	c := &slotComposer{empty: true}
 	s := h.sequencerOf(t, sequencer.Config{Composer: c})
 	g := h.genesis.Time
 	s.SetClock(func() time.Time { return onTime(g + 12) })

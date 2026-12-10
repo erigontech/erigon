@@ -59,8 +59,11 @@ type CrossChain struct {
 	// L2 runs read on what the block after parent executes on; Header
 	// returns the header the sequencer's Sync block on parent gets, roots
 	// aside.
-	L2       func(ctx context.Context, parent *types.Header, read func(PreState) error) error
-	Header   func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error)
+	L2     func(ctx context.Context, parent *types.Header, read func(PreState) error) error
+	Header func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error)
+	// Assemble seals the Sync block of exactly txs on parent, the head,
+	// without committing it.
+	Assemble func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.Block, error)
 	L2Config *chain.Config
 	Engine   rules.Engine
 	Sync     protocol.SyncTxContext

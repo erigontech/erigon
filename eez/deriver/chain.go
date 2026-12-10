@@ -81,6 +81,9 @@ type Chain interface {
 	// inserts it and makes it the head; safe and finalized must not be above
 	// parent.
 	Extend(ctx context.Context, parent *types.Header, in HeaderInputs, txs []types.Transaction, safe, finalized common.Hash) (*types.BlockWithReceipts, error)
+	// Assemble builds the block of exactly txs on the head with header
+	// inputs in, without inserting it.
+	Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error)
 	// Build builds a block on the head with header inputs in and the
 	// transactions of txs that fit, inserts it and makes it the head; safe
 	// and finalized must not be above the head.
@@ -289,13 +292,24 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 			return nil, err
 		}
 	}
-	// Assembly binds a native transaction's gas limit to its position.
-	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
+	built, err := c.Assemble(ctx, in, txs)
 	if err != nil {
 		return nil, err
 	}
 	if err := c.commit(ctx, in, built.Block, safe, finalized); err != nil {
 		return nil, err
+	}
+	return built, nil
+}
+
+func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
+	// Assembly binds a native transaction's gas limit to its position.
+	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
+	if err != nil {
+		return nil, err
+	}
+	if !in.Matches(built.Block.Header()) {
+		return nil, fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
 	}
 	return built, nil
 }
