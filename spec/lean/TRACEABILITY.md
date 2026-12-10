@@ -63,9 +63,11 @@ renaming `leaseEnd` and watching it point at
 `db/downloader/residency_publish.go:45`.
 
 That is the smaller half of the goal. It catches a tag that has gone stale; it
-cannot yet catch code that drifted from a rule while keeping the tag, which
-needs the AST work. The useful property is that the claim is now falsifiable at
-all: before this, a tag naming nothing read exactly like a tag that was true.
+cannot catch code that drifted from a rule while keeping the tag. The driver
+below closes part of that gap - it resolves each tag to the declaration it
+marks and asks whether a test ever ran it - but exercised is not correct. The
+useful property is that the claim is falsifiable at all: before this, a tag
+naming nothing read exactly like a tag that was true.
 
 ### What the check now covers
 
@@ -83,6 +85,62 @@ built under this process; the four modules that predate it are mostly untraced
 - `Quorum` 8 rules absent, `Ownership` 7, `Roster` all 4, `Residency` 2. That
 `Roster` has no rows is the sharpest of those, since `Roster.lean` names the
 defect the admission design resolves.
+
+## The driver
+
+`go run ./spec/trace/cmd/spectrace -root . -cover cover.out` makes one pass
+over the Lean modules, the Go tree and a coverage profile, and reports five
+kinds of finding:
+
+| Finding | Fails | Means |
+|---|---|---|
+| dangling | yes | the tag names a rule no Lean module declares |
+| unresolved | yes | the tag marks no declaration - it sits where nothing follows |
+| unexercised | yes | the declaration is in the profile's scope and no test ran it |
+| unmeasured | no | the profile cannot speak for it |
+| untagged | no | a rule no code claims yet, written to `TODO.md` by `-todo` |
+
+A tag resolves to the declaration whose doc comment holds it. Grouped
+`const (...)` and `type (...)` blocks resolve per member, so a tag above one
+member names that member and not the block; a method resolves under its
+receiver, qualified by the receiver's type name.
+
+Untagged does not fail, by design: an unimplemented rule is a known gap, and a
+build that goes red for one would make the honest move - naming the gap -
+the expensive one. `-todo` writes the gap list instead, and a test fails when
+the checked-in copy no longer matches what the driver would write, so a rename
+cannot leave a phantom gap behind.
+
+The unmeasured row exists because the driver's first real run produced two
+findings that were artefacts of the measurement, not of the code. Coverage
+counts statements, so a tag on a `const` or on a requirement value can never be
+reached; and a file outside the run's `-coverpkg` scope is absent from the
+profile, which is silence, not evidence of absence. Both now report as
+unmeasured. Reading either as a violation would have driven exactly the wrong
+fix - adding a test to reach a constant.
+
+## Practices taken from Lean-to-Go work elsewhere
+
+Three, with what we did about each:
+
+* **A tag is worth what CI checks about it.** Hand-maintained traceability
+  tables rot silently. Taken: the three resolution tests plus the driver's
+  non-zero exit, so a rename breaks a build rather than a reader's trust.
+* **Share the inputs, not just the statements.** The strong version of this is a
+  differential test where one side enumerates the cases and the other runs
+  them, so drift fails. `spec/scenario` is half of it: the matrix and the
+  outcomes are written in Go, so Lean and Go can still disagree without anyone
+  noticing. Generating the matrix from the Lean definitions is the next step,
+  not something we have.
+* **A property that cannot fail against a plausible wrong implementation proves
+  nothing.** Taken as a habit: mutate the implementation and watch the new test
+  go red before trusting it. Done for the undefined-outcome check in
+  `spec/scenario`.
+
+The limit worth stating plainly: Lean's kernel guarantees the statement, never
+its correspondence to the Go. Tags, coverage and scenario agreement are three
+independent pieces of evidence for that correspondence; none of them is a
+proof of it.
 
 ## The inner layer already had traceability, with two heads
 
@@ -221,7 +279,7 @@ coordinate's denominator is pinned to the era it came into being.
 | `Admission.population_depends_only_on_the_grants`, `Admission.every_grant_assignment_is_an_anchor` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.rootAnchor`, `Admission.a_root_holds_the_role`, `Admission.a_non_root_cannot_admit_by_default`, `Admission.a_single_root_is_a_population_of_one` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.KeyRef`, `Admission.holder` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/scid/didurl.go` `KeyFragment`, `ParseDIDURL`, `State.AuthorityByFragment` | — | **partial** |
-| `Admission.exercises`, `Admission.mayExercise`, `Admission.a_rotated_key_does_not_inherit_the_role`, `Admission.no_override_is_the_identity_default`, `Admission.an_override_never_widens` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/admission.go` `AdmitKeyPolicy`, `AdmitArgs`, `AdmitPermitsKey`, `EvaluatePolicy` | — | **unwired** |
+| `Admission.exercises`, `Admission.mayExercise`, `Admission.a_reference_the_grant_does_not_name_is_refused`, `Admission.no_override_is_the_identity_default`, `Admission.an_override_never_widens` | `AVAILABILITY.md` § Which population a count is measured against | `node/components/snapshotauth/admission.go` `AdmitKeyPolicy`, `AdmitArgs`, `AdmitPermitsKey`, `EvaluatePolicy` | — | **unwired** |
 | `Admission.two_keys_of_one_identity_are_one_member`, `Admission.memberOf`, `Admission.admissions_count_by_identity_not_by_key` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 | `Admission.Admitted`, `Admission.validlyAdmitted`, `Admission.Revote`, `Admission.stands`, `Admission.an_admission_outlives_its_grant`, `Admission.only_a_revote_retracts_an_admission`, `Admission.a_one_shot_grant_still_admits` | `AVAILABILITY.md` § Which population a count is measured against | — | — | **absent** |
 
@@ -261,7 +319,7 @@ between". So an `aud` fragment is inert rather than unidiomatic — a conformant
 verifier honours a grant to `did#k1` presented by `did#k2` of the same identity
 — and the spec's own alternative, `did:key`, is a single frozen key. The two
 together admit one key per identity for delegation purposes.
-`a_rotated_key_does_not_inherit_the_role` therefore cannot ride on the audience.
+`a_reference_the_grant_does_not_name_is_refused` therefore cannot ride on the audience.
 It rides in the delegation's `pol` over the invocation's `args`, which is where
 the envelope already carries constraints on how a grant is used and which no
 conformant verifier may ignore: `AdmitKeyPolicy` mints the predicate,

@@ -91,7 +91,10 @@ func TestEverySpecTagNamesARealRule(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
+		// A tag belongs on production code. In a test file the same text is
+		// fixture material, so reading it as a claim turns a driver test's own
+		// strings into findings.
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		body, readErr := os.ReadFile(path)

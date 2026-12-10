@@ -1,0 +1,208 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package trace
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Report is what one audit of the tree found. Each field is a way the claim
+// "this rule is implemented and checked" can fail, kept separate because the
+// remedies differ: a dangling tag is a rename, an unresolved tag is a
+// misplaced comment, an unexercised implementation is a missing test, and an
+// untagged rule is work not started.
+type Report struct {
+	Rules       []string
+	Tagged      map[string][]Impl
+	Dangling    []string
+	Unresolved  []string
+	Unexercised []string
+	Unmeasured  []string
+	Untagged    []string
+}
+
+// Violations are the findings that should fail a build. An untagged rule is
+// not one: it is a TODO, and a spec is allowed to run ahead of its code.
+func (r Report) Violations() []string {
+	out := make([]string, 0, len(r.Dangling)+len(r.Unresolved)+len(r.Unexercised))
+	out = append(out, r.Dangling...)
+	out = append(out, r.Unresolved...)
+	out = append(out, r.Unexercised...)
+	return out
+}
+
+var skipDirs = map[string]struct{}{
+	".git": {}, "build": {}, ".lake": {}, "node_modules": {}, "tests": {}, "testdata": {},
+}
+
+// Audit walks the tree, resolves every tag to a declaration, and reports the
+// ways traceability can be broken. cov may be nil, in which case the
+// exercise check is skipped rather than reported as universally failing - a
+// missing profile is the caller's omission, not the code's.
+func Audit(root string, cov Coverage) (Report, error) {
+	dir := filepath.Join(root, "spec", "lean", "Archival")
+	decls, err := leanDeclarations(dir, ParseDecls)
+	if err != nil {
+		return Report{}, err
+	}
+	theorems, err := leanDeclarations(dir, ParseTheorems)
+	if err != nil {
+		return Report{}, err
+	}
+
+	rep := Report{Tagged: map[string][]Impl{}}
+	for module, named := range theorems {
+		for decl := range named {
+			rep.Rules = append(rep.Rules, module+"."+decl)
+		}
+	}
+	sort.Strings(rep.Rules)
+
+	impls := map[string][]Impl{}
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if _, skip := skipDirs[d.Name()]; skip {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// A tag belongs on production code; in a test file the text is
+		// fixture material, and reading it as a claim makes a test's own
+		// strings into findings.
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		body, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if !strings.Contains(string(body), "spec:") {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		rel = filepath.ToSlash(rel)
+		found, implErr := Implementations(rel, string(body))
+		if implErr != nil {
+			return implErr
+		}
+		if len(found) > 0 {
+			impls[rel] = found
+		}
+		return nil
+	})
+	if err != nil {
+		return Report{}, err
+	}
+
+	for _, forFile := range impls {
+		for _, impl := range forFile {
+			id := impl.Rule.Module + "." + impl.Rule.Decl
+			if known, ok := decls[impl.Rule.Module]; !ok {
+				rep.Dangling = append(rep.Dangling, fmt.Sprintf("%s:%d: no Lean module %q",
+					impl.Rule.File, impl.Rule.Line, impl.Rule.Module))
+				continue
+			} else if _, ok := known[impl.Rule.Decl]; !ok {
+				rep.Dangling = append(rep.Dangling, fmt.Sprintf("%s:%d: %s declares no %q",
+					impl.Rule.File, impl.Rule.Line, impl.Rule.Module, impl.Rule.Decl))
+				continue
+			}
+			if impl.Decl == "" {
+				rep.Unresolved = append(rep.Unresolved, fmt.Sprintf("%s:%d: %s marks no declaration",
+					impl.Rule.File, impl.Rule.Line, id))
+				continue
+			}
+			rep.Tagged[id] = append(rep.Tagged[id], impl)
+		}
+	}
+	sort.Strings(rep.Dangling)
+	sort.Strings(rep.Unresolved)
+
+	if cov != nil {
+		rep.Unexercised, rep.Unmeasured = Exercise(impls, cov)
+	}
+
+	for _, id := range rep.Rules {
+		if _, ok := rep.Tagged[id]; !ok {
+			rep.Untagged = append(rep.Untagged, id)
+		}
+	}
+	return rep, nil
+}
+
+// leanDeclarations reads each module in dir through one of the Lean parsers,
+// so the same walk serves both the rules a report is about and the wider set
+// of names a tag may legitimately resolve to.
+func leanDeclarations(dir string, parse func(string) map[string]struct{}) (map[string]map[string]struct{}, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[string]struct{}{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lean") {
+			continue
+		}
+		body, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if readErr != nil {
+			return nil, readErr
+		}
+		out[strings.TrimSuffix(e.Name(), ".lean")] = parse(string(body))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s: no Lean modules", dir)
+	}
+	return out, nil
+}
+
+// TodoList renders the rules no code claims yet, as a document rather than a
+// build failure: a proven rule with no implementation is work queued, and the
+// list is worth keeping where it can be read rather than only printed.
+func TodoList(rep Report) string {
+	var b strings.Builder
+	b.WriteString("# Rules no code claims yet\n\n")
+	b.WriteString("Generated by `spec/trace/cmd/spectrace -todo`. Do not edit by hand.\n\n")
+	b.WriteString(fmt.Sprintf("%d of %d rules carry a `// spec:` tag; the %d below do not.\n\n",
+		len(rep.Rules)-len(rep.Untagged), len(rep.Rules), len(rep.Untagged)))
+	byModule := map[string][]string{}
+	for _, id := range rep.Untagged {
+		parts := strings.SplitN(id, ".", 2)
+		byModule[parts[0]] = append(byModule[parts[0]], parts[1])
+	}
+	modules := make([]string, 0, len(byModule))
+	for m := range byModule {
+		modules = append(modules, m)
+	}
+	sort.Strings(modules)
+	for _, m := range modules {
+		b.WriteString(fmt.Sprintf("## %s\n\n", m))
+		for _, decl := range byModule[m] {
+			b.WriteString(fmt.Sprintf("- [ ] `%s.%s`\n", m, decl))
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}

@@ -309,17 +309,17 @@ def exercises (ka : KeyAnchor) (f : Format) (t : Instant) (r : KeyRef) : Bool :=
   | none   => false
   | some g => standing g t && g.speaks f
 
-/-- **A key the grant does not name cannot exercise the role, even under an
-    identity that holds it.** So a rotation does not inherit the role: the new
-    key is outside the grant until the anchor names it. Naming only the identity
-    would make every future key of it an admitter by default, which is authority
-    granted to a key that did not exist when the grant was made. -/
-theorem a_rotated_key_does_not_inherit_the_role
-    (ka : KeyAnchor) (f : Format) (t : Instant) (held rotated : KeyRef)
-    (_hsame : rotated.did = held.did)
-    (hfresh : ka.grantedTo rotated = none) :
-    exercises ka f t rotated = false := by
-  simp [exercises, hfresh]
+/-- **A reference the grant does not name is refused, even under an identity
+    that holds the role.** The grant names a key id, not key material, so
+    rolling what sits behind a named id is a DID document change and leaves the
+    grant standing; a different id is outside it until the anchor names that
+    one too. -/
+theorem a_reference_the_grant_does_not_name_is_refused
+    (ka : KeyAnchor) (f : Format) (t : Instant) (named other : KeyRef)
+    (_hsame : other.did = named.did)
+    (hunnamed : ka.grantedTo other = none) :
+    exercises ka f t other = false := by
+  simp [exercises, hunnamed]
 
 /-- **Two keys of one identity are one member.** Naming a key distinguishes what
     may sign; it does not multiply the denominator. An identity that names two

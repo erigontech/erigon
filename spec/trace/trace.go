@@ -43,6 +43,7 @@ var (
 	tagPattern     = regexp.MustCompile(`//\s*spec:(deprecated:)?([A-Z][A-Za-z0-9_]*)\.([A-Za-z0-9_']+)`)
 	ruleRefPattern = regexp.MustCompile("`([A-Z][A-Za-z0-9_]*)\\.([a-zA-Z0-9_']+)`")
 	declPattern    = regexp.MustCompile(`(?m)^\s*(?:theorem|def|abbrev|structure|inductive)\s+([A-Za-z0-9_']+)`)
+	theoremPattern = regexp.MustCompile(`(?m)^\s*theorem\s+([A-Za-z0-9_']+)`)
 	pathPattern    = regexp.MustCompile("`([A-Za-z0-9_./-]+\\.(?:go|lean|md))`")
 	citePattern    = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
 	headPattern    = regexp.MustCompile(`(?m)^#+\s+(.+)$`)
@@ -162,6 +163,18 @@ func RuleRefs(contents string) []Tag {
 func ParseDecls(contents string) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, m := range declPattern.FindAllStringSubmatch(contents, -1) {
+		out[m[1]] = struct{}{}
+	}
+	return out
+}
+
+// ParseTheorems finds the rules one Lean module proves. A rule is a theorem:
+// the structures and abbreviations beside it are the vocabulary the rules are
+// written in, and a tag may name one, but no code owes a type an
+// implementation.
+func ParseTheorems(contents string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, m := range theoremPattern.FindAllStringSubmatch(contents, -1) {
 		out[m[1]] = struct{}{}
 	}
 	return out

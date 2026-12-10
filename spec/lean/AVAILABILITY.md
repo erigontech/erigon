@@ -108,7 +108,7 @@ consequences:
 
 * An `aud` fragment is **inert**, not merely unidiomatic. A conformant verifier
   honours a grant addressed to `did#k1` when `did#k2` of the same identity
-  presents it, so `a_rotated_key_does_not_inherit_the_role` cannot be
+  presents it, so `a_reference_the_grant_does_not_name_is_refused` cannot be
   implemented by putting the key in the audience.
 * `did:key` buys key selection by **giving up rotation** — the identity is the
   key. Taken together the spec admits only one key per identity for delegation
