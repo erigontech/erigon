@@ -96,6 +96,10 @@ func (t *dataColumnSidecarTestSuite) SetupTest() {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SlotsPerEpoch = testSlotsPerEpoch
 	cfg.NumberOfColumns = 4
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
 	cfg.ElectraForkEpoch = 0
 	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 100000
