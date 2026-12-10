@@ -4,7 +4,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     supernode: true
     count: 2
   - cl_type: caplin
@@ -14,7 +13,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     use_separate_vc: true
     vc_type: lighthouse
     vc_image: ethpandaops/lighthouse:unstable-da4b294
