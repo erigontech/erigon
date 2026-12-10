@@ -445,16 +445,22 @@ func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
 	badTxn.R.Clear()
 	badSlot := encodeRemoteTxn(t, &TxnSlot{Txn: badTxn})
 
+	bad2Txn := types.MustSignNewTx(missKey2, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+	bad2Txn.R.Clear()
+	bad2Slot := encodeRemoteTxn(t, &TxnSlot{Txn: bad2Txn})
+
 	miss2Txn := types.MustSignNewTx(missKey2, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
 	miss2Slot := encodeRemoteTxn(t, &TxnSlot{Txn: miss2Txn})
 
 	fetch := pool.p2pFetcher
-	_, err = fetch.stateChangesParseCtx.ParseTransaction(badSlot.Rlp, 0, &TxnSlot{}, nil, false, false, nil)
-	require.NoError(t, err)
+	for _, slot := range []*TxnSlot{badSlot, bad2Slot} {
+		_, err = fetch.stateChangesParseCtx.ParseTransaction(slot.Rlp, 0, &TxnSlot{}, nil, false, false, nil)
+		require.NoError(t, err)
+	}
 
 	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
 	batch.ChangeBatch[0].Direction = remoteproto.Direction_FORWARD
-	batch.ChangeBatch[0].Txs = [][]byte{hitSlot.Rlp, miss1Slot.Rlp, badSlot.Rlp, miss2Slot.Rlp}
+	batch.ChangeBatch[0].Txs = [][]byte{hitSlot.Rlp, miss1Slot.Rlp, badSlot.Rlp, bad2Slot.Rlp, miss2Slot.Rlp}
 	fetch.collectStateChangeTxns(batch)
 
 	expected := []struct {
@@ -473,6 +479,9 @@ func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
 		gotSender, ok := change.txn.Txn.GetSender()
 		require.True(t, ok)
 		require.Equal(t, want.sender, gotSender.Value())
+	}
+	for _, dropped := range fetch.pendingTxnChanges[len(expected):cap(fetch.pendingTxnChanges)] {
+		require.Nil(t, dropped.txn)
 	}
 }
 
