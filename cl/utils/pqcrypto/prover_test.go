@@ -1,0 +1,120 @@
+package pqcrypto
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestSign(t *testing.T) {
+	const leafIndex = 70_000
+	s := newSigner(t, 1)
+	message := [32]byte{2}
+
+	sig, err := Sign(s.key, leafIndex, message)
+	require.NoError(t, err)
+	require.NoError(t, VerifyXMSS(s.pubkey, leafIndex, message, sig))
+
+	_, err = Sign(s.key, math.MaxUint32+1, message)
+	require.Error(t, err)
+}
+
+// signStatement signs the statement's message at its leaf with every signer, in the order of its pubkeys.
+func signStatement(t testing.TB, signers []signer, statement *Statement, message [32]byte, leafIndex uint64) [][]byte {
+	t.Helper()
+	statement.Message, statement.LeafIndex = message, leafIndex
+	signatures := make([][]byte, len(signers))
+	for i, s := range signers {
+		statement.Pubkeys = append(statement.Pubkeys, s.pubkey)
+		sig, err := Sign(s.key, leafIndex, message)
+		require.NoError(t, err)
+		signatures[i] = sig
+	}
+	return signatures
+}
+
+func TestProveAggregates(t *testing.T) {
+	a, b, c := newSigner(t, 1), newSigner(t, 2), newSigner(t, 3)
+	statements := make([]Statement, 2)
+	signatures := [][][]byte{
+		signStatement(t, []signer{a, b}, &statements[0], [32]byte{0x11}, AttestationLeafIndex(4)),
+		signStatement(t, []signer{c}, &statements[1], [32]byte{0x22}, AttestationLeafIndex(5)),
+	}
+
+	start := time.Now()
+	proof, err := ProveAggregates(statements, signatures)
+	require.NoError(t, err)
+	t.Logf("prove of 3 signatures: %s, %d bytes", time.Since(start), len(proof))
+	require.NoError(t, VerifyAggregates(statements, proof))
+
+	wrongClaim := []Statement{statements[0], {Pubkeys: statements[1].Pubkeys, Message: statements[0].Message}}
+	require.ErrorIs(t, VerifyAggregates(wrongClaim, proof), ErrInvalidProof)
+
+	proof, err = ProveAggregates(nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, proof)
+
+	wrongLeaf := []Statement{statements[0], statements[1]}
+	wrongLeaf[1].LeafIndex++
+	_, err = ProveAggregates(wrongLeaf, signatures)
+	require.ErrorContains(t, err, "leaf")
+
+	_, err = ProveAggregates(wrongClaim, signatures)
+	require.Error(t, err)
+	_, err = ProveAggregates(statements, signatures[:1])
+	require.Error(t, err)
+	_, err = ProveAggregates(statements, [][][]byte{signatures[0][:1], signatures[1]})
+	require.Error(t, err)
+	_, err = ProveAggregates(statements[1:], [][][]byte{{signatures[1][0][:100]}})
+	require.Error(t, err)
+}
+
+func TestMergeProofs(t *testing.T) {
+	// One key signs a distinct message per child: key generation takes seconds, and the claims still differ.
+	s := newSigner(t, 1)
+	children := make([]Proof, 16)
+	for i := range children {
+		var statement Statement
+		signatures := signStatement(t, []signer{s}, &statement, [32]byte{byte(i)}, AttestationLeafIndex(7))
+		proof, err := ProveAggregates([]Statement{statement}, [][][]byte{signatures})
+		require.NoError(t, err)
+		children[i] = Proof{Statements: []Statement{statement}, Bytes: proof}
+	}
+	statementsOf := func(proofs []Proof) []Statement {
+		var statements []Statement
+		for _, p := range proofs {
+			statements = append(statements, p.Statements...)
+		}
+		return statements
+	}
+
+	for _, count := range []int{2, 16} {
+		start := time.Now()
+		merged, err := MergeProofs(children[:count])
+		require.NoError(t, err)
+		t.Logf("merge of %d proofs: %s, %d bytes", count, time.Since(start), len(merged))
+		require.NoError(t, VerifyAggregates(statementsOf(children[:count]), merged))
+		require.ErrorIs(t, VerifyAggregates(statementsOf(children[:count-1]), merged), ErrInvalidProof)
+	}
+
+	start := time.Now()
+	merged, err := mergeProofs(children[:5], 2)
+	require.NoError(t, err)
+	t.Logf("merge of 5 proofs, 2 per call: %s", time.Since(start))
+	require.NoError(t, VerifyAggregates(statementsOf(children[:5]), merged))
+
+	merged, err = MergeProofs([]Proof{children[3], {}})
+	require.NoError(t, err)
+	require.Equal(t, children[3].Bytes, merged)
+
+	merged, err = MergeProofs([]Proof{{}, {}})
+	require.NoError(t, err)
+	require.Nil(t, merged)
+
+	_, err = MergeProofs([]Proof{children[0], {Statements: children[1].Statements}})
+	require.Error(t, err)
+	_, err = MergeProofs([]Proof{children[0], {Statements: children[2].Statements, Bytes: children[1].Bytes}})
+	require.Error(t, err)
+}

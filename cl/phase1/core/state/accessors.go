@@ -173,7 +173,7 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 	}
 
 	if b.Version() >= clparams.PQVersion {
-		statement := pqcrypto.Statement{Message: signingRoot}
+		statement := pqcrypto.Statement{LeafIndex: pqcrypto.AttestationLeafIndex(att.Data.Target.Epoch), Message: signingRoot}
 		if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 			val, err := b.ValidatorForValidatorIndex(int(v))
 			if err != nil {
@@ -237,7 +237,7 @@ func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attesta
 		if err != nil {
 			return nil, err
 		}
-		statement := pqcrypto.Statement{Message: message}
+		statement := pqcrypto.Statement{LeafIndex: pqcrypto.AttestationLeafIndex(data.Target.Epoch), Message: message}
 		for i, validatorIndex := range committee {
 			if !attestation.AggregationBits.GetBitAt(committeeOffset + i) {
 				continue

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	leanpq "leanvm.org/go"
 )
@@ -46,10 +47,24 @@ var (
 	ErrInvalidVRFProof  = errors.New("invalid VRF proof")
 )
 
-// Statement is the spec XMSSAggregateStatement without its leaf index, which a proof does not commit to.
+// Statement is the spec XMSSAggregateStatement. A proof does not commit to LeafIndex, so only the prover
+// checks it, against the leaf each signature carries.
 type Statement struct {
-	Pubkeys [][PubkeyLength]byte
-	Message [32]byte
+	Pubkeys   [][PubkeyLength]byte
+	LeafIndex uint64
+	Message   [32]byte
+}
+
+// Sign is the spec xmss_sign. leanVM leaf indices are 32 bits wide.
+func Sign(key *leanpq.XmssSecretKey, leafIndex uint64, message [32]byte) ([]byte, error) {
+	if leafIndex > math.MaxUint32 {
+		return nil, fmt.Errorf("leaf index %d does not fit in 32 bits", leafIndex)
+	}
+	sig, err := key.Sign(message, uint32(leafIndex))
+	if err != nil {
+		return nil, err
+	}
+	return sig[:], nil
 }
 
 // VerifyXMSS is the spec xmss_verify. leanVM verifies at the leaf the signature names, so the leaf is checked here.
@@ -87,12 +102,7 @@ func signatureLeafIndex(sig []byte) uint64 {
 
 // VerifyAggregates is the spec stark_verify_aggregates. No statements and an empty proof are valid.
 func VerifyAggregates(statements []Statement, proof []byte) error {
-	var claims []leanpq.Claim
-	for _, s := range statements {
-		for _, pubkey := range s.Pubkeys {
-			claims = append(claims, leanpq.Claim{PublicKey: pubkey, Message: s.Message})
-		}
-	}
+	claims := statementClaims(statements)
 	if len(claims) == 0 || len(proof) == 0 {
 		if len(claims) == len(proof) {
 			return nil
@@ -105,6 +115,16 @@ func VerifyAggregates(statements []Statement, proof []byte) error {
 	}
 	aggregate.Close()
 	return nil
+}
+
+func statementClaims(statements []Statement) []leanpq.Claim {
+	var claims []leanpq.Claim
+	for _, s := range statements {
+		for _, pubkey := range s.Pubkeys {
+			claims = append(claims, leanpq.Claim{PublicKey: pubkey, Message: s.Message})
+		}
+	}
+	return claims
 }
 
 // VerifyVRF is the spec is_valid_vrf_proof against the validator's vrf_root.

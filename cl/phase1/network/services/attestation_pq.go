@@ -108,7 +108,10 @@ func (a *aggregateAndProofServiceImpl) verifyPQAggregate(signedAggregate *cltype
 	if !slices.Contains(aggregators, signedAggregate.Message.AggregatorIndex) {
 		return errNotAggregator
 	}
-	statement := pqcrypto.Statement{Pubkeys: make([][pqcrypto.PubkeyLength]byte, 0, len(attestingIndices))}
+	statement := pqcrypto.Statement{
+		Pubkeys:   make([][pqcrypto.PubkeyLength]byte, 0, len(attestingIndices)),
+		LeafIndex: pqcrypto.AttestationLeafIndex(data.Target.Epoch),
+	}
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		if err := verifyAggregatorXMSS(headState, signedAggregate); err != nil {
 			return err

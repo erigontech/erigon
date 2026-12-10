@@ -16,7 +16,7 @@ type signer struct {
 	pubkey [PubkeyLength]byte
 }
 
-func newSigner(t *testing.T, seed byte) signer {
+func newSigner(t testing.TB, seed byte) signer {
 	t.Helper()
 	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{seed})
 	require.NoError(t, err)
