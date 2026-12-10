@@ -117,7 +117,7 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 	}
 	for _, fixture := range blockAttestationFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
-			want, wantCount := gossipedBodyAttestations(t, fixture.load)
+			want := gossipedBodyAttestations(t, fixture.load)
 			for _, imp := range imports {
 				t.Run(imp.name, func(t *testing.T) {
 					blocks, anchor, _ := fixture.load()
@@ -125,7 +125,6 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 					for _, block := range blocks {
 						require.NoError(t, imp.run(got, t.Context(), block))
 					}
-					require.Equal(t, wantCount, countLatestMessages(got))
 					require.Equal(t, want, got.latestMessages.latestMessages)
 				})
 			}
@@ -133,9 +132,7 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 	}
 }
 
-// gossipedBodyAttestations imports the blocks without their body attestations and then gossips
-// those attestations, returning the latest messages and their count.
-func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)) ([]LatestMessage, int) {
+func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)) []LatestMessage {
 	t.Helper()
 	blocks, anchor, _ := load()
 	want := newBlockAttestationStore(t, blocks, anchor, true)
@@ -153,9 +150,8 @@ func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeacon
 			return true
 		})
 	}
-	count := countLatestMessages(want)
-	require.NotZero(t, count)
-	return want.latestMessages.latestMessages, count
+	require.NotZero(t, countLatestMessages(want))
+	return want.latestMessages.latestMessages
 }
 
 func TestOnBlockReadsBodyAttestationCommitteesFromBlockState(t *testing.T) {
