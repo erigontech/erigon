@@ -67,18 +67,21 @@ const (
 	// already listening but SetStatus hasn't propagated yet.
 	awaitStatusTimeout = 10 * time.Second
 	maxPermitsPerPeer  = 4 // How many outstanding requests per peer we may have
-	// peerTasksQueueSize and peerTasksByteLimit bound the outbound messages
-	// waiting in each peer's queue. The message being written is outside the
-	// byte budget, which is above the largest eth message.
+	// The outbound queue evicts its oldest tasks to stay within these limits.
+	// Replies waiting for bandwidth count toward both. The byte budget admits
+	// a maximum-size ETH message and excludes the write already in progress.
 	peerTasksQueueSize = 32
 	peerTasksByteLimit = 16 * 1024 * 1024
 
+	// The writer charges a pooled reply in full before sending it. The
+	// limiter's burst must therefore fit the largest reply ETH permits.
 	pooledTxReplyBytesPerSecond = 1024 * 1024
 )
 
 type peerTask struct {
-	run  func()
-	size int
+	run         func()
+	size        int
+	pooledReply bool
 }
 
 // PeerInfo collects various extra bits of information about the peer,
@@ -95,15 +98,16 @@ type PeerInfo struct {
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
-	// this channel is closed on Remove()
+	// Closing removed publishes removeReason. Remove cancels ctx first so
+	// ctx.Err() already reports cancellation when the reason becomes visible.
 	removed      chan struct{}
 	removeReason *p2p.PeerError
 	removeOnce   sync.Once
 
-	// each peer has own worker (goroutine) - all funcs from this queue will execute on this worker
-	// if this queue is full by count or bytes (means peer is slow) - old messages will be dropped
-	// channel closed on peer remove
-	tasks            chan peerTask
+	// A single writer takes tasks under the peer lock and runs them after
+	// releasing it, so callers can keep queueing work during a slow write.
+	tasks            []peerTask
+	taskAdded        chan struct{}
 	queuedBytes      atomic.Int64
 	pooledReplyBytes *rate.Limiter
 }
@@ -156,34 +160,19 @@ func NewPeerInfo(peer *p2p.Peer, rw p2p.MsgReadWriter) *PeerInfo {
 		peer:             peer,
 		rw:               rw,
 		removed:          make(chan struct{}),
-		tasks:            make(chan peerTask, peerTasksQueueSize),
+		tasks:            make([]peerTask, 0, peerTasksQueueSize),
+		taskAdded:        make(chan struct{}, 1),
 		ctx:              ctx,
 		ctxCancel:        cancel,
 		pooledReplyBytes: rate.NewLimiter(pooledTxReplyBytesPerSecond, eth.ProtocolMaxMsgSize),
 	}
 
-	p.lock.RLock()
-	t := p.tasks
-	p.lock.RUnlock()
-
-	go func() { // each peer has own worker, then slow
-		for task := range t {
-			p.queuedBytes.Add(-int64(task.size))
-			task.run()
-		}
-	}()
+	go p.runTasks()
 	return p
 }
 
 func (pi *PeerInfo) Close() {
-	pi.lock.Lock()
-	defer pi.lock.Unlock()
 	pi.ctxCancel()
-	if pi.tasks != nil {
-		close(pi.tasks)
-		// Setting this to nil because other functions detect the closure of the channel by checking pi.tasks == nil
-		pi.tasks = nil
-	}
 }
 
 func (pi *PeerInfo) ID() [64]byte {
@@ -304,52 +293,111 @@ func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 // Async queues f on the peer's worker. size is the number of payload bytes f
 // keeps alive until it has run.
 func (pi *PeerInfo) Async(f func(), size int, logger log.Logger) {
+	pi.enqueueTask(peerTask{run: f, size: size}, logger)
+}
+
+func (pi *PeerInfo) enqueueTask(task peerTask, logger log.Logger) {
 	pi.lock.Lock()
 	defer pi.lock.Unlock()
-	if pi.tasks == nil {
-		// Too late, the task channel has been closed
+	if pi.ctx.Err() != nil {
 		return
 	}
-	if size > peerTasksByteLimit {
-		logger.Debug("[sentry] dropping outbound message above the peer queue byte limit", "name", pi.peer.Name(), "size", size)
+	if task.size > peerTasksByteLimit || (task.pooledReply && task.size > pi.pooledReplyBytes.Burst()) {
+		logger.Debug("[sentry] dropping oversized outbound message", "name", pi.peer.Name(), "size", task.size)
 		return
 	}
 	dropped := false
-	for pi.queuedBytes.Load()+int64(size) > peerTasksByteLimit && pi.dropOldestTask() {
+	for pi.queuedBytes.Load()+int64(task.size) > peerTasksByteLimit {
+		pi.removeTaskLocked(0)
 		dropped = true
 	}
-	pi.queuedBytes.Add(int64(size))
-	select {
-	case <-pi.removed: // noop if peer removed
-		pi.queuedBytes.Add(-int64(size))
-	case <-pi.ctx.Done():
-		pi.queuedBytes.Add(-int64(size))
-		if pi.tasks != nil {
-			close(pi.tasks)
-			// Setting this to nil because other functions detect the closure of the channel by checking pi.tasks == nil
-			pi.tasks = nil
+	pi.tasks = append(pi.tasks, task)
+	pi.queuedBytes.Add(int64(task.size))
+	if len(pi.tasks) == peerTasksQueueSize {
+		for range peerTasksQueueSize / 2 {
+			pi.removeTaskLocked(0)
 		}
-	case pi.tasks <- peerTask{run: f, size: size}:
-		if len(pi.tasks) == cap(pi.tasks) { // if channel full - discard old messages
-			for i := 0; i < cap(pi.tasks)/2; i++ {
-				pi.dropOldestTask()
-			}
-			dropped = true
-		}
+		dropped = true
 	}
 	if dropped {
 		logger.Trace("[sentry] slow peer or too many requests, dropping its old requests", "name", pi.peer.Name())
 	}
+
+	// The writer rechecks the queue on wakeup, so one pending signal covers
+	// all tasks that arrive during a bandwidth wait.
+	select {
+	case pi.taskAdded <- struct{}{}:
+	default:
+	}
 }
 
-// dropOldestTask requires pi.lock to be held. It reports whether a queued task was dropped.
-func (pi *PeerInfo) dropOldestTask() bool {
-	select {
-	case task := <-pi.tasks:
-		pi.queuedBytes.Add(-int64(task.size))
-		return true
-	default:
-		return false
+func (pi *PeerInfo) removeTaskLocked(i int) peerTask {
+	task := pi.tasks[i]
+	pi.tasks = slices.Delete(pi.tasks, i, i+1)
+	pi.queuedBytes.Add(-int64(task.size))
+	return task
+}
+
+// nextTask normally takes the oldest task. While a pooled reply waits for
+// bandwidth, other message types can pass it. Keeping pooled replies in order
+// prevents smaller replies from starving a larger one.
+//
+// With no ready task, the delay is the wait for credit, or zero for an empty
+// queue. The final result is false only when the queue is empty and the peer
+// context has been canceled.
+func (pi *PeerInfo) nextTask() (peerTask, time.Duration, bool) {
+	pi.lock.Lock()
+	defer pi.lock.Unlock()
+	if len(pi.tasks) == 0 {
+		return peerTask{}, 0, pi.ctx.Err() == nil
+	}
+	i := 0
+	if pi.tasks[0].pooledReply && pi.ctx.Err() == nil {
+		now := time.Now()
+		reservation := pi.pooledReplyBytes.ReserveN(now, pi.tasks[0].size)
+		if delay := reservation.DelayFrom(now); delay > 0 {
+			// Use the reservation to find the wakeup time. Release it so an
+			// evicted reply costs no credit and a later check cannot charge the
+			// same reply twice. Charging at selection also preserves the burst
+			// limit after a slow socket write.
+			reservation.CancelAt(now)
+			i = slices.IndexFunc(pi.tasks, func(task peerTask) bool { return !task.pooledReply })
+			if i < 0 {
+				return peerTask{}, delay, true
+			}
+		}
+	}
+	return pi.removeTaskLocked(i), 0, true
+}
+
+func (pi *PeerInfo) runTasks() {
+	var timer *time.Timer
+	for {
+		task, delay, open := pi.nextTask()
+		if !open {
+			return
+		}
+		if task.run != nil {
+			task.run()
+			continue
+		}
+		var credit <-chan time.Time
+		if delay > 0 {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				timer.Reset(delay)
+			}
+			credit = timer.C
+		}
+		select {
+		case <-credit:
+		case <-pi.taskAdded:
+		case <-pi.ctx.Done():
+		}
+		if credit != nil {
+			timer.Stop()
+		}
 	}
 }
 
@@ -949,13 +997,9 @@ func (ss *GrpcServer) deletePeer(peerID [64]byte) {
 }
 
 func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode uint64, data []byte, ttl time.Duration) {
-	peerInfo.Async(func() {
-		if msgcode == eth.PooledTransactionsMsg {
-			if err := peerInfo.pooledReplyBytes.WaitN(peerInfo.ctx, len(data)); err != nil {
-				return
-			}
-		}
-		// The connection can close while a write is queued or waiting for bandwidth.
+	write := func() {
+		// The worker drains queued tasks on shutdown. Recheck cancellation
+		// here because the peer can close even after the task leaves the queue.
 		if peerInfo.ctx.Err() != nil {
 			return
 		}
@@ -966,7 +1010,8 @@ func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode ui
 		} else if ttl > 0 {
 			peerInfo.AddDeadline(time.Now().Add(ttl))
 		}
-	}, len(data), ss.logger)
+	}
+	peerInfo.enqueueTask(peerTask{run: write, size: len(data), pooledReply: msgcode == eth.PooledTransactionsMsg}, ss.logger)
 }
 
 func (ss *GrpcServer) getBlockHeaders(ctx context.Context, bestHash common.Hash, peerID [64]byte) error {

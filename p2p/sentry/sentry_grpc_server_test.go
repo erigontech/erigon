@@ -1008,12 +1008,13 @@ func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
 		packet := make([]byte, eth.ProtocolMaxMsgSize)
 		next := packet[:256*1024]
 		ss.writePeer("", peer, eth.PooledTransactionsMsg, packet, 0)
-		ss.writePeer("", peer, eth.BlockHeadersMsg, next, 0)
 		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
+		synctest.Wait()
+		ss.writePeer("", peer, eth.GetBlockHeadersMsg, nil, 0)
 		ss.writePeer("", other, eth.PooledTransactionsMsg, next, 0)
 
 		synctest.Wait()
-		require.Equal(t, 2, writes.count())
+		require.Equal(t, 2, writes.count(), "a block request can pass a reply waiting for bandwidth")
 		require.Equal(t, 1, otherWrites.count())
 		time.Sleep(249 * time.Millisecond)
 		synctest.Wait()
@@ -1023,15 +1024,64 @@ func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
 		require.Equal(t, 3, writes.count())
 
 		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
-		ss.writePeer("", peer, eth.BlockHeadersMsg, next, 0)
-		drained := make(chan struct{})
-		peer.Async(func() { close(drained) }, 0, ss.logger)
 		synctest.Wait()
+		require.Equal(t, int64(len(next)), peer.queuedBytes.Load(), "a reply waiting for credit stays in the queue byte budget")
 		closedAt := time.Now()
 		peer.Close()
-		<-drained
+		synctest.Wait()
+		require.Zero(t, peer.queuedBytes.Load(), "closing the connection releases deferred replies")
 		require.Equal(t, closedAt, time.Now(), "closing the connection interrupts the bandwidth wait")
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
 		require.Equal(t, 3, writes.count(), "closing the connection cancels pending writes")
+	})
+}
+
+func TestWritePeer_PacesPooledRepliesWhenWriterResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		peer, _ := newTestPeerInfoWithEth(t)
+		wire := peer.rw.(*RLPReadWriter).writeCh
+		peer.pooledReplyBytes.SetBurst(4)
+		peer.pooledReplyBytes.SetLimit(4)
+		resume := blockPeerWorker(t, peer, 0)
+		first, second, third := []byte{1, 1, 1, 1}, []byte{2, 2, 2, 2}, []byte{3}
+		for _, data := range [][]byte{first, second, third} {
+			ss.writePeer("", peer, eth.PooledTransactionsMsg, data, 0)
+		}
+		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
+		time.Sleep(3 * time.Second)
+		resume()
+		synctest.Wait()
+		require.Len(t, wire, 2)
+		require.Equal(t, first, (<-wire).Data)
+		require.EqualValues(t, eth.BlockHeadersMsg, (<-wire).Code)
+
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, wire, "the smaller reply must wait for the earlier reply")
+		time.Sleep(750 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, wire, 1)
+		require.Equal(t, second, (<-wire).Data)
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, wire, 1)
+		require.Equal(t, third, (<-wire).Data)
+	})
+}
+
+func TestWritePeer_DropsPooledReplyAboveBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		peer, _ := newTestPeerInfoWithEth(t)
+		peer.pooledReplyBytes.SetBurst(1)
+		wire := peer.rw.(*RLPReadWriter).writeCh
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, []byte{1, 2}, 0)
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, []byte{3}, 0)
+		synctest.Wait()
+		require.Len(t, wire, 1)
+		require.Equal(t, []byte{3}, (<-wire).Data)
 	})
 }
 
