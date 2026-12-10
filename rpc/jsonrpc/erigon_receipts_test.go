@@ -532,6 +532,45 @@ func TestErigonGetLatestLogsIgnoreTopics(t *testing.T) {
 	assert.EqualValues(expectedRPCLogs, actual)
 }
 
+func TestErigonGetLatestLogsIgnoreTopicsOrderMatchesAnyGroup(t *testing.T) {
+	m := newLatestLogsTestChain(t)
+	crit := blockFilter(1)
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+
+	crit.Topics = [][]common.Hash{{{0x11}}, {{0x22}}}
+	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3, IgnoreTopicsOrder: true})
+	require.NoError(t, err)
+	require.Equal(t, types.Logs{want[1], want[0]}, got)
+}
+
+func TestErigonGetLatestLogsReturnsNewestLogsOfTxFirst(t *testing.T) {
+	signer := types.LatestSignerForChainID(nil)
+	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
+		var code []byte
+		for _, topic := range []common.Hash{{0x11}, {0x22}} {
+			code = append(append(append(code, 0x7f), topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1) // PUSH32 topic PUSH1 0 PUSH1 0 LOG1
+		}
+		txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
+	crit := blockFilter(1)
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 2)
+
+	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1})
+	require.NoError(t, err)
+	require.Equal(t, want[1:], got)
+	got, err = api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 2})
+	require.NoError(t, err)
+	require.Equal(t, types.Logs{want[1], want[0]}, got)
+}
+
 var (
 	// testKey is a private key to use for funding a tester account.
 	testKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")

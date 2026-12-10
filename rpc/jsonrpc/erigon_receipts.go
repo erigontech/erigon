@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -262,12 +264,6 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	if err != nil {
 		return nil, err
 	}
-	// The Logs should retrieve from latest to oldest order=Descend
-	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, crit, order.Desc)
-	if err != nil {
-		return nil, err
-	}
-
 	addrMap := make(map[common.Address]struct{}, len(crit.Addresses))
 	for _, v := range crit.Addresses {
 		addrMap[v] = struct{}{}
@@ -277,6 +273,15 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		for j := range crit.Topics[i] {
 			topicsMap[crit.Topics[i][j]] = struct{}{}
 		}
+	}
+	indexCrit := crit
+	if logOptions.IgnoreTopicsOrder {
+		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
+	}
+	// The Logs should retrieve from latest to oldest order=Descend
+	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, indexCrit, order.Desc)
+	if err != nil {
+		return nil, err
 	}
 	filter := types.NewLogFilter(crit.Addresses, crit.Topics)
 
@@ -347,7 +352,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if err != nil {
 			return nil, err
 		}
-		blockLogs := receipt.Logs
+		blockLogs := slices.Clone(receipt.Logs)
+		slices.Reverse(blockLogs)
 		var filtered types.Logs
 		var maxLogCount uint64
 		maxLogCount = 0
