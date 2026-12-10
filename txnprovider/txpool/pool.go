@@ -1509,12 +1509,15 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 	// ones that the pool would reject anyway. So a transaction counts as spam only if it passes
 	// the checks above and checkInsertion, and would take a new slot: no pooled transaction of
 	// the sender has its nonce, or an earlier penalty in the batch evicts that transaction.
-	// Keep this check after the other checks in this function. A SetCode or blob transaction
-	// can reach it before signer recovery and sidecar verification, so spam skips that work.
+	// Keep this check after the other checks in this function.
 	//
-	// An unwind can return a transaction when the sender is already above its
-	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
-	// transactions and leave others queued behind the missing nonce.
+	// For a SetCode or blob transaction, the precheck reaches this check before signer recovery
+	// and sidecar verification, so spam skips that expensive work. It counts as spam even if its
+	// authorizations or sidecar would fail later.
+	//
+	// An unwind can return a transaction when the sender is already above its per-account slot
+	// limit. Rejecting it as spam would evict some higher-nonce transactions and leave others
+	// queued behind the missing nonce, so unwinding skips this check.
 	if !unwinding && !isLocal {
 		penalty := view.bySender[txn.SenderID]
 		slots := p.all.count(txn.SenderID) - penalty.count
@@ -1929,9 +1932,10 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			}
 			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType {
 				// Only a sender above its slot limit can get a penalty. For such a sender, an earlier
-				// penalty can evict the pooled transaction with this nonce, so the ordered pass must
-				// check the blob's slots before its proof. Leave the rest of the batch for that pass
-				// because a bad proof can skip later inputs from the same peer.
+				// penalty can evict the pooled transaction with this nonce, and the blob then takes
+				// a new slot. So the ordered pass, which knows the planned penalties, must apply the
+				// slot limit before checking the blob's proof. Leave the rest of the batch for that
+				// pass because a bad proof can skip later inputs from the same peer.
 				id, ok := p.senders.getID(a.sender)
 				if ok && uint64(p.all.count(id)) > p.cfg.AccountSlots && p.all.get(id, a.txn.Nonce) != nil {
 					initial = batch.txns[:i]
@@ -2353,8 +2357,9 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		txn := a.txn
 		if a.reason != txpoolcfg.NotSet {
 			for _, mt := range a.evictions {
-				// An earlier input can replace a planned entry. Evict the entry that holds the
-				// nonce now, so the penalty frees every slot that validation counted as freed.
+				// An earlier input in the batch can replace an entry that this penalty plans to
+				// evict. Evict the entry that holds the nonce now, so the penalty frees every slot
+				// that validation counted as freed.
 				if mt.discardReason != txpoolcfg.NotSet {
 					if mt, _ = p.all.tree.Get(mt); mt == nil {
 						continue
@@ -2679,7 +2684,8 @@ func (p *TxPool) checkInsertion(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardR
 		}
 	}
 
-	// A SetCode transaction cannot carry an authorization that another pooled transaction holds.
+	// A SetCode transaction cannot carry a self-authorization for the wrong nonce, or an
+	// authorization that another pooled transaction holds.
 	if txn.TxType() == SetCodeTxnType {
 		for _, a := range txn.AuthAndNonces {
 			// Execution increments the sender's nonce before it applies authorizations, so a

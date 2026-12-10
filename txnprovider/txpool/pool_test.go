@@ -4188,7 +4188,7 @@ func TestRemoteReplacementBeforePenalty(t *testing.T) {
 		want        txpoolcfg.DiscardReason
 	}{
 		{name: "fee too low", tip: 1, feeCap: 1, want: txpoolcfg.NotReplaced},
-		{name: "fee bump", tip: 2, feeCap: 4, want: txpoolcfg.Spammer},
+		{name: "fee bump", tip: 2, feeCap: 4, want: txpoolcfg.Spammer}, // replaces nonce 16, then the penalty evicts it
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
