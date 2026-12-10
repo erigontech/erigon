@@ -55,7 +55,6 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	//lint:ignore SA1019 Needed for precompile
 )
 
 // PrecompiledContract is the input-dependent part of a native Go contract.
