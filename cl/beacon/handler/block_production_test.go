@@ -926,7 +926,7 @@ func TestDecodeGloasBlockProductionOptionsJSONAndSSZ(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v4/validator/blocks/10?include_payload=true", bytes.NewReader(tc.body))
 			req.Header.Set("Content-Type", tc.contentType)
 			req.Header.Set("Eth-Consensus-Version", "gloas")
-			opts, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			opts, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 			require.NoError(t, err)
 			require.True(t, opts.includePayload)
 			require.Equal(t, config.MinBid, opts.builderConfig.MinBid)
@@ -941,7 +941,7 @@ func TestDecodeGloasBlockProductionOptionsRejectsInvalidBuildersPerEntry(t *test
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 1)
 	require.Equal(t, "https://builder.example", options.builderConfig.Builders[0].URL)
@@ -966,7 +966,7 @@ func TestDecodeGloasBlockProductionOptionsIsolatesDuplicateEntriesJSON(t *testin
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 2)
 	require.Equal(t, []byte("auth-one"), []byte(options.builderConfig.Builders[0].Auth.Message.Data))
@@ -1007,7 +1007,7 @@ func TestDecodeGloasBlockProductionOptionsDeduplicatesPoliciesForOneRequest(t *t
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Eth-Consensus-Version", "gloas")
 
-			options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 			require.NoError(t, err)
 			require.Len(t, options.builderConfig.Builders, 1)
 		})
@@ -1037,7 +1037,7 @@ func TestDecodeGloasBlockProductionOptionsIsolatesInvalidAndDuplicateEntriesSSZ(
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 2)
 	require.Equal(t, []byte("auth-one-unique"), []byte(options.builderConfig.Builders[0].Auth.Message.Data))
@@ -1064,7 +1064,7 @@ func TestDecodeGloasBlockProductionOptionsRejectsInvalidMetadata(t *testing.T) {
 			if tc.version != "" {
 				req.Header.Set("Eth-Consensus-Version", tc.version)
 			}
-			_, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			_, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 			require.Error(t, err)
 		})
 	}
@@ -1089,7 +1089,7 @@ func TestDecodeGloasBlockProductionOptionsAcceptsMaximumJSONConfig(t *testing.T)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v4/validator/blocks/10?include_payload=false", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
-	_, err = decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	_, err = decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10, clparams.GloasVersion)
 	require.NoError(t, err)
 }
 

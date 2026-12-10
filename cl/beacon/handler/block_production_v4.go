@@ -45,18 +45,19 @@ type gloasBlockProductionOptions struct {
 	payloadFeeRecipient  *common.Address
 	deferPayloadCache    bool
 	bidRequest           bool
+	vrfProof             []byte // the randao reveal from PQ
 }
 
 type gloasBlockProductionOptionsKey struct{}
 
-func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, targetSlot uint64) (*gloasBlockProductionOptions, error) {
+func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, targetSlot uint64, consensusVersion clparams.StateVersion) (*gloasBlockProductionOptions, error) {
 	version := r.Header.Get("Eth-Consensus-Version")
 	if version == "" {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("Eth-Consensus-Version header is required"))
 	}
 	parsedVersion, err := clparams.StringToClVersion(version)
-	if err != nil || parsedVersion != clparams.GloasVersion {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("v4 block production requires gloas consensus version"))
+	if err != nil || parsedVersion != consensusVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("v4 block production at this slot requires %s consensus version", consensusVersion))
 	}
 	includePayloadValue := r.URL.Query().Get("include_payload")
 	if includePayloadValue == "" {
@@ -144,7 +145,11 @@ func (a *ApiHandler) PostEthV4ValidatorBlock(w http.ResponseWriter, r *http.Requ
 	if a.beaconChainCfg.SlotsPerEpoch == 0 || targetSlot/a.beaconChainCfg.SlotsPerEpoch < a.beaconChainCfg.GloasForkEpoch {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("v4 block production is unavailable before Gloas"))
 	}
-	options, err := decodeGloasBlockProductionOptions(w, r, targetSlot)
+	consensusVersion := clparams.GloasVersion
+	if a.beaconChainCfg.GetCurrentStateVersion(targetSlot/a.beaconChainCfg.SlotsPerEpoch) >= clparams.PQVersion {
+		consensusVersion = clparams.PQVersion
+	}
+	options, err := decodeGloasBlockProductionOptions(w, r, targetSlot, consensusVersion)
 	if err != nil {
 		return nil, err
 	}

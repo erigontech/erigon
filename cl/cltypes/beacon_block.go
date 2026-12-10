@@ -346,6 +346,8 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 	if version >= clparams.PQVersion {
 		body.VRFProof = make([]byte, clparams.VRFProofSize)
 		body.Proof = newAttestationProof(beaconCfg)
+		body.SignedExecutionPayloadBid.pq = true
+		body.SignedExecutionPayloadBid.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
 	}
 
 	return body

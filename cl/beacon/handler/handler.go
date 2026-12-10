@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -296,6 +297,13 @@ type ApiHandler struct {
 	builderRoutes                           *builderRouteStore
 	// Keyed by envelope root: it covers the block root and builder index, so a second envelope for the same block and builder does not hide the first.
 	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
+
+	pqBlockProofs pqBlockPacker
+}
+
+// pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
+type pqBlockPacker interface {
+	Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error)
 }
 
 type envelopeRebuilder interface {
@@ -345,6 +353,7 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
+	pqBlockProofs pqBlockPacker,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
@@ -433,6 +442,7 @@ func NewApiHandler(
 		builderRoutes:                      builderRoutes,
 		parentExecutionRequests:            parentExecutionRequests,
 		executionPayloadEnvelopeBroadcasts: executionPayloadEnvelopeBroadcasts,
+		pqBlockProofs:                      pqBlockProofs,
 	}
 }
 

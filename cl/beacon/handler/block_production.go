@@ -915,20 +915,11 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 		}
 	}()
 	// parse request data
-	randaoRevealString := r.URL.Query().Get("randao_reveal")
-	var randaoReveal common.Bytes96
-	if err := randaoReveal.UnmarshalText([]byte(randaoRevealString)); err != nil {
-		return nil, beaconhttp.NewEndpointError(
-			http.StatusBadRequest,
-			fmt.Errorf("invalid randao_reveal: %w", err),
-		)
-	}
-	if r.URL.Query().Has("skip_randao_verification") {
-		randaoReveal = common.Bytes96{0xc0} // infinity bls signature
-	}
 	query := r.URL.Query()
-	graffiti := a.requestGraffiti(query.Has("graffiti"), graffitiFromHex(query.Get("graffiti")))
-
+	var randaoRevealBytes hexutil.Bytes
+	if err := randaoRevealBytes.UnmarshalText([]byte(query.Get("randao_reveal"))); err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid randao_reveal: %w", err))
+	}
 	targetSlotStr := chi.URLParam(r, "slot")
 	targetSlot, err := strconv.ParseUint(targetSlotStr, 10, 64)
 	if err != nil {
@@ -937,9 +928,30 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 			fmt.Errorf("invalid slot: %w", err),
 		)
 	}
-	if gloasOptions == nil && a.beaconChainCfg.GetCurrentStateVersion(targetSlot/a.beaconChainCfg.SlotsPerEpoch) >= clparams.GloasVersion {
+	targetVersion := a.beaconChainCfg.GetCurrentStateVersion(targetSlot / a.beaconChainCfg.SlotsPerEpoch)
+	if gloasOptions == nil && targetVersion >= clparams.GloasVersion {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("block production from Gloas requires POST /eth/v4/validator/blocks/{slot}"))
 	}
+	// From PQ the randao reveal is a VRF proof, not a BLS signature.
+	revealSize := len(common.Bytes96{})
+	if targetVersion >= clparams.PQVersion {
+		revealSize = clparams.VRFProofSize
+	}
+	if len(randaoRevealBytes) != revealSize {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest,
+			fmt.Errorf("invalid randao_reveal: %d bytes, want %d", len(randaoRevealBytes), revealSize))
+	}
+	var randaoReveal common.Bytes96
+	switch {
+	case targetVersion >= clparams.PQVersion:
+		gloasOptions.vrfProof = randaoRevealBytes
+	case query.Has("skip_randao_verification"):
+		randaoReveal = common.Bytes96{0xc0} // infinity bls signature
+	default:
+		randaoReveal = common.Bytes96(randaoRevealBytes)
+	}
+	graffiti := a.requestGraffiti(query.Has("graffiti"), graffitiFromHex(query.Get("graffiti")))
+
 	if err := checkBlockProductionSlot(targetSlot, a.ethClock.GetCurrentSlot()); err != nil {
 		return nil, err
 	}
@@ -1089,7 +1101,7 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 				if cached := gloasOptions.selfBuildPayload; cached != nil {
 					cachedReqs := cached.ExecutionRequests
 					if cachedReqs == nil {
-						cachedReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+						cachedReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, block.Version())
 					}
 					envelope := &cltypes.ExecutionPayloadEnvelope{
 						Payload:               cached.Payload,
@@ -1877,6 +1889,9 @@ func (a *ApiHandler) produceBeaconBody(
 	beaconBody := cltypes.NewBeaconBody(a.beaconChainCfg, stateVersion)
 	// Setup body.
 	beaconBody.RandaoReveal = randaoReveal
+	if options := gloasBlockOptionsFromContext(ctx); options != nil && options.vrfProof != nil {
+		beaconBody.VRFProof = options.vrfProof
+	}
 	beaconBody.Graffiti = graffiti
 	beaconBody.Version = stateVersion
 
@@ -1938,7 +1953,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// Always initialize for GLOAS so EncodeSSZ never sees nil sub-fields.
 	var gloasExecRequests *cltypes.ExecutionRequests
 	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, stateVersion)
 	}
 
 	blockRoot := baseBlockRoot
@@ -2179,18 +2194,20 @@ func (a *ApiHandler) produceBeaconBody(
 		a.cacheExecutionBody(payload)
 	})
 	// process the sync aggregate in parallel
-	wg.Go(func() {
-		start := time.Now()
-		defer func() {
-			log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
-		}()
-		aggregate, err := a.syncMessagePool.GetSyncAggregate(targetSlot-1, blockRoot)
-		if err != nil {
-			syncAggregateErr = fmt.Errorf("produceBeaconBody: sync aggregate: %w", err)
-			return
-		}
-		beaconBody.SyncAggregate = aggregate
-	})
+	if stateVersion < clparams.PQVersion {
+		wg.Go(func() {
+			start := time.Now()
+			defer func() {
+				log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
+			}()
+			aggregate, err := a.syncMessagePool.GetSyncAggregate(targetSlot-1, blockRoot)
+			if err != nil {
+				syncAggregateErr = fmt.Errorf("produceBeaconBody: sync aggregate: %w", err)
+				return
+			}
+			beaconBody.SyncAggregate = aggregate
+		})
+	}
 	// Process operations all in parallel with each other.
 	wg.Go(func() {
 		start := time.Now()
@@ -2206,10 +2223,18 @@ func (a *ApiHandler) produceBeaconBody(
 			}
 			log.Info("BlockProduction: GetBlockOperations&findBestAttestations took", "duration", time.Since(start), "poolSize", poolSize, "localAggregates", localAggregates, "selectedAtts", attCount)
 		}()
-		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings, beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = a.getBlockOperations(
+		attesterSlashings, proposerSlashings, voluntaryExits, executionChanges := a.getBlockOperations(
 			operationsState,
 			targetSlot,
 		)
+		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
+		if stateVersion >= clparams.PQVersion {
+			if options := gloasBlockOptionsFromContext(ctx); options == nil || !options.bidRequest {
+				a.packPQAttestations(operationsState, targetSlot, beaconBody)
+			}
+			return
+		}
+		beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = voluntaryExits, executionChanges
 		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
@@ -2227,7 +2252,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// The spec requires data.slot + 1 == state.slot, so we collect PTC votes
 	// for slot targetSlot-1 (= state.slot - 1), NOT baseBlockSlot. When slots
 	// are skipped the two differ and using baseBlockSlot produces invalid blocks.
-	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
+	if stateVersion.AfterOrEqual(clparams.GloasVersion) && stateVersion < clparams.PQVersion {
 		start := time.Now()
 		beaconBody.PayloadAttestations = a.aggregatePayloadAttestations(baseState, targetSlot-1, baseBlockRoot)
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
@@ -2256,13 +2281,16 @@ func (a *ApiHandler) produceBeaconBody(
 		bid.Value = 0
 		bid.ExecutionPayment = 0
 		bid.ExecutionRequestsRoot = executionRequestsRoot
-		// BlobKzgCommitments are already populated during bundle processing above
-		beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
+		// BlobKzgCommitments are already populated during bundle processing above.
+		// From PQ a new body already has the empty XMSS signature of a self-build bid.
+		if stateVersion < clparams.PQVersion {
+			beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
+		}
 
 		// Retain the payload until the validator publishes its signed envelope.
 		cachedExecReqs := gloasExecRequests
 		if cachedExecReqs == nil {
-			cachedExecReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+			cachedExecReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, stateVersion)
 		}
 		cachedPayload := &selfBuildPayload{
 			Payload:           executionPayload,
@@ -2282,6 +2310,26 @@ func (a *ApiHandler) produceBeaconBody(
 
 	beaconBody.ExecutionPayload = executionPayload
 	return beaconBody, executionValue, nil
+}
+
+// packPQAttestations sets the attestations and their proof from the prepared block proofs. A join of proofs runs at most
+// until three quarters of the attestation due time, so the block is signed and published in time.
+func (a *ApiHandler) packPQAttestations(s *state.CachingBeaconState, targetSlot uint64, body *cltypes.BeaconBody) {
+	if a.pqBlockProofs == nil {
+		return
+	}
+	deadline := a.ethClock.GetSlotTime(targetSlot).Add(attestationDue(a.beaconChainCfg, body.Version) * 3 / 4)
+	attestations, proof, err := a.pqBlockProofs.Pack(s, deadline)
+	if err == nil {
+		err = body.Proof.SetBytes(proof)
+	}
+	if err != nil {
+		a.logger.Warn("BlockProduction: no PQ attestations packed", "slot", targetSlot, "err", err)
+		return
+	}
+	for _, attestation := range attestations {
+		body.Attestations.Append(attestation)
+	}
 }
 
 func (a *ApiHandler) payloadBuildFinalityHashes(baseState *state.CachingBeaconState, parentHash common.Hash) (common.Hash, common.Hash) {

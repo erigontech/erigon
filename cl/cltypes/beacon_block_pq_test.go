@@ -145,6 +145,14 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	require.ErrorContains(t, requests.validateForConfig(&clparams.MainnetBeaconConfig), "voluntary exits")
 }
 
+func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {
+	bid := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.PQVersion).SignedExecutionPayloadBid
+	require.Equal(t, make([]byte, clparams.XMSSSignatureSize), bid.XMSSSignature)
+	enc, err := bid.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Len(t, enc, 4+clparams.XMSSSignatureSize+bid.Message.EncodingSizeSSZ())
+}
+
 func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
 	_, err := block.HashSSZ()

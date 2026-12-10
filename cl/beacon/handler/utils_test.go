@@ -297,6 +297,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 		nil,
 		nil,
 		nil,
+		nil,
 	) // TODO: add tests
 	h.o.Do(h.init)
 	return

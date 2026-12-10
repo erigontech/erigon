@@ -102,6 +102,13 @@ func (b *BlockProofs) slotProof(slot uint64) *slotProof {
 	return b.slotProofs[slot]
 }
 
+// Run prepares the slot proof of every slot from the current one, at the start of the slot, until the context ends.
+func (b *BlockProofs) Run() {
+	for slot := b.clock.GetCurrentSlot(); b.waitUntil(b.ctx, b.clock.GetSlotTime(slot)) == nil; slot++ {
+		go b.prepare(slot)
+	}
+}
+
 // prepare builds the slot proof of voteSlot from three quarters into the slot until its votes can be included, if a
 // local validator proposes in the slots that can include them.
 func (b *BlockProofs) prepare(voteSlot uint64) {

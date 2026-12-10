@@ -526,6 +526,10 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	pqAggregator := pq_aggregator.NewService(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations)
+	pqBlockProofs := pq_aggregator.NewBlockProofs(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations, validatorParameters.HasAttachedValidator)
+	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+		go pqBlockProofs.Run()
+	}
 	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool, ethClock, validatorParameters, pqAggregator)
 	go committeeSub.RunProposalWindows(ctx)
 	batchSignatureVerifier := services.NewBatchSignatureVerifier(ctx, sentinel)
@@ -693,6 +697,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			payloadAttestationService,
 			proposerPreferencesService,
 			envelopeRebuilder,
+			pqBlockProofs,
 		)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)

@@ -241,11 +241,14 @@ func TestSlotProofIsBuiltBeforeALocalProposal(t *testing.T) {
 	b.prepare(f.data.Slot)
 	require.Empty(t, b.slotProofs)
 
+	// Run prepares each slot from its start.
+	ctx, cancel := context.WithCancel(context.Background())
 	b = f.blockProofs(t, func(index uint64) bool { return index == proposer })
+	b.ctx = ctx
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.prepare(f.data.Slot)
+		b.Run()
 	}()
 	threeQuarters := f.at(f.cfg.BpsToMs(7500))
 	f.clock.set(threeQuarters.Add(-time.Millisecond))
@@ -253,6 +256,6 @@ func TestSlotProofIsBuiltBeforeALocalProposal(t *testing.T) {
 	require.Nil(t, b.slotProof(f.data.Slot))
 	f.clock.set(threeQuarters)
 	require.Eventually(t, func() bool { return b.slotProof(f.data.Slot) != nil }, 10*time.Second, 10*time.Millisecond)
-	f.clock.set(f.ethClock.GetSlotTime(proposalSlot))
+	cancel()
 	<-done
 }
