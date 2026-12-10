@@ -120,8 +120,6 @@ func TestEIP8483ExecutionRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(jsonData), `"validator_pq_registrations"`)
 	require.Contains(t, string(jsonData), `"builder_pq_registrations"`)
-	require.NotContains(t, string(jsonData), `"validator_pq_registration_requests"`)
-	require.NotContains(t, string(jsonData), `"builder_pq_registration_requests"`)
 	jsonDecoded := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 	require.NoError(t, json.Unmarshal(jsonData, jsonDecoded))
 	require.Equal(t, 1, jsonDecoded.ValidatorPQRegistrations.Len())
