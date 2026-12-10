@@ -263,9 +263,23 @@ type blockingBranchPrefetchDB struct {
 	readStarted chan struct{}
 	startOnce   sync.Once
 	release     chan struct{}
+	releaseOnce sync.Once
 	openTxs     atomic.Int64
 	readsMu     sync.Mutex
 	reads       map[string][]byte
+}
+
+func (db *blockingBranchPrefetchDB) releaseReads() {
+	db.releaseOnce.Do(func() { close(db.release) })
+}
+
+func (db *blockingBranchPrefetchDB) waitRead(t *testing.T) {
+	t.Helper()
+	select {
+	case <-db.readStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prefetch worker did not start reading")
+	}
 }
 
 func (db *blockingBranchPrefetchDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -378,19 +392,15 @@ func TestHPHBranchPrefetchStopWaitsForHandedOffPool(t *testing.T) {
 	doms.SetDisableInlineTouchKey(true)
 
 	blockingDB := newBlockingBranchPrefetchDB(b.db)
-	var releaseOnce sync.Once
-	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
-	defer releasePrefetch()
-
 	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, make(chan commitmentResult, 8), state.NewLayeredDomainReader(doms, nil, nil), nil)
 	require.NoError(t, err)
+	var stopOnce sync.Once
+	stopCalc := func() { stopOnce.Do(cc.Stop) }
+	defer stopCalc()
+	defer blockingDB.releaseReads()
 
 	lastTxNum := b.feedBlock(t, cc, doms, tx, 2)
-	select {
-	case <-blockingDB.readStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("prefetch worker did not start reading")
-	}
+	blockingDB.waitRead(t)
 	computeDone := make(chan struct{})
 	go func() {
 		defer close(computeDone)
@@ -399,16 +409,15 @@ func TestHPHBranchPrefetchStopWaitsForHandedOffPool(t *testing.T) {
 	select {
 	case <-computeDone:
 	case <-time.After(10 * time.Second):
-		releasePrefetch()
+		blockingDB.releaseReads()
 		<-computeDone
-		cc.Stop()
 		t.Fatal("compute must return while queued prefetch reads are still blocked")
 	}
 	require.Nil(t, cc.prefetch, "the round hands the prefetch off before it computes")
 	require.Positive(t, blockingDB.openTxs.Load())
 
-	time.AfterFunc(50*time.Millisecond, releasePrefetch)
-	cc.Stop()
+	time.AfterFunc(50*time.Millisecond, blockingDB.releaseReads)
+	stopCalc()
 	require.Equal(t, int64(0), blockingDB.openTxs.Load(), "Stop returns only after the handed-off pool releases its read txs")
 }
 
@@ -464,21 +473,14 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	doms.SetDisableInlineTouchKey(true)
 
 	blockingDB := newBlockingBranchPrefetchDB(db)
-	var releaseOnce sync.Once
-	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
-
 	out := make(chan commitmentResult, 8)
 	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
 	require.NoError(t, err)
 	defer cc.Stop()
-	defer releasePrefetch()
+	defer blockingDB.releaseReads()
 
 	lastTxNum := b.feedBlock(t, cc, doms, tx, 2)
-	select {
-	case <-blockingDB.readStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("prefetch worker did not start reading")
-	}
+	blockingDB.waitRead(t)
 
 	computeDone := make(chan struct{})
 	go func() {
@@ -490,7 +492,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	case <-computeDone:
 		computeReturned = true
 	case <-time.After(10 * time.Second):
-		releasePrefetch()
+		blockingDB.releaseReads()
 		<-computeDone
 	}
 	require.True(t, computeReturned, "compute must return while queued prefetch reads are still blocked")
@@ -502,7 +504,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	require.LessOrEqual(t, blockingDB.openTxs.Load(), int64(dbg.TrieBALWarmupers))
 
 	cache.Clear()
-	releasePrefetch()
+	blockingDB.releaseReads()
 	require.Eventually(t, func() bool { return blockingDB.openTxs.Load() == 0 }, 5*time.Second, time.Millisecond,
 		"the handed-off prefetch finishes its blocked reads and releases its read txs")
 
