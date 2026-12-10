@@ -15,6 +15,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	grpcmetadata "google.golang.org/grpc/metadata"
 
 	"github.com/erigontech/erigon/common"
@@ -983,8 +984,14 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 
 func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q := pooledTxRequests{pending: make(chan []byte, 2)}
-		q.bytes.Store(eth.ProtocolMaxMsgSize - 3)
+		var forwarded [][]byte
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(rate.Inf, 1),
+			send:    func(data []byte) { forwarded = append(forwarded, data) },
+			pending: make(chan []byte, 2),
+		}
+		const reservedBytes int64 = eth.ProtocolMaxMsgSize - 3
+		q.bytes.Store(reservedBytes)
 		data := []byte{1, 2}
 		q.forward(t.Context(), data)
 		clear(data)
@@ -993,8 +1000,14 @@ func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
 		q.forward(t.Context(), nil)
 		require.Len(t, q.pending, 2)
 		require.Equal(t, int64(eth.ProtocolMaxMsgSize), q.bytes.Load())
-		require.Equal(t, []byte{1, 2}, <-q.pending)
-		require.Equal(t, []byte{5}, <-q.pending)
+
+		go q.drain(t.Context())
+		synctest.Wait()
+		// The next request needs all three bytes released by the first two.
+		q.forward(t.Context(), []byte{6, 7, 8})
+		synctest.Wait()
+		require.Equal(t, [][]byte{{1, 2}, {5}, {6, 7, 8}}, forwarded)
+		require.Equal(t, reservedBytes, q.bytes.Load())
 	})
 }
 
