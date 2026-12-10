@@ -788,6 +788,27 @@ func fillTailTo(c *BranchCache, n int) {
 	}
 }
 
+func TestBranchCacheFillGrowsTailOnEviction(t *testing.T) {
+	c := NewBranchCache(tailStartCapacity * tailGrowFactor)
+	t.Cleanup(c.Close)
+	data := []byte("branch")
+	key := make([]byte, 5)
+	var i uint32
+	for c.tailLen() < tailStartCapacity {
+		binary.BigEndian.PutUint32(key[1:], i)
+		c.Fill(key, data, 0, 1)
+		i++
+	}
+	c.Fill(key, data, 0, 1)
+	require.Equal(t, uint32(tailStartCapacity), c.tail.Load().curCap.Load(), "replacing a resident branch must not grow the tail")
+	binary.BigEndian.PutUint32(key[1:], i)
+	c.Fill(key, data, 0, 1)
+	require.Equal(t, uint32(tailStartCapacity*tailGrowFactor), c.tail.Load().curCap.Load())
+	got, _, ok := c.Get(key)
+	require.True(t, ok)
+	require.Equal(t, data, got)
+}
+
 func TestBranchCacheTailGrowKeepsCommittedChanges(t *testing.T) {
 	deleted := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}
 	updated := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x22}
