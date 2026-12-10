@@ -57,16 +57,17 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 
 // ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
 // For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
-// It returns true when fork choice knows the hash is invalid. A recorded rejection takes
-// precedence over a later SYNCING or VALID reply.
-func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, valid bool, err error) bool {
-	invalid, hasHash := errors.AsType[*execution_client.InvalidPayloadError](err)
-	if !valid && !hasHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
+// It tells the caller to discard the head if this reply rejects the hash or fork choice
+// already knows it is invalid. A later VALID or SYNCING reply cannot clear a rejection.
+func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool) {
+	invalid, rejectedWithHash := errors.AsType[*execution_client.InvalidPayloadError](err)
+	hasDefinitiveVerdict := engineReportedValid || rejectedWithHash || errors.Is(err, execution_client.ErrInvalidEnvelope)
+	if !hasDefinitiveVerdict {
 		return f.executionHashMarkedInvalid(hash)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if valid {
+	if engineReportedValid {
 		if f.executionHashMarkedInvalid(hash) {
 			return true
 		}

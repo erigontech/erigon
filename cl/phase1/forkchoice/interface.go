@@ -167,7 +167,7 @@ type ForkChoiceStorageReader interface {
 type ForkChoiceStorageWriter interface {
 	LockExecutionHead(ctx context.Context) (unlock func(), err error)
 	TryLockExecutionHead() (unlock func(), ok bool)
-	ApplyGloasHeadVerdict(hash common.Hash, valid bool, err error) bool
+	ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()

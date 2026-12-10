@@ -1992,7 +1992,7 @@ func (a *ApiHandler) produceBeaconBody(
 		attrs := a.payloadBuildAttributes(
 			baseState, blockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 		)
-		idBytes, headValid, err := a.engine.ForkChoiceUpdate(
+		idBytes, engineReportedValid, err := a.engine.ForkChoiceUpdate(
 			ctx,
 			finalizedHash,
 			safeHash,
@@ -2000,7 +2000,8 @@ func (a *ApiHandler) produceBeaconBody(
 			attrs,
 			stateVersion,
 		)
-		if stateVersion >= clparams.GloasVersion && a.forkchoiceStore.ApplyGloasHeadVerdict(head, headValid, err) {
+		discardHead := stateVersion >= clparams.GloasVersion && a.forkchoiceStore.ApplyGloasHeadVerdict(head, engineReportedValid, err)
+		if discardHead {
 			executionErr = errors.Join(errForkChoiceHeadChanged, err)
 			return
 		}
@@ -3555,9 +3556,10 @@ func (a *ApiHandler) storeBlockAndBlobs(
 		executionHead = a.forkchoiceStore.GetEth1Hash(headRoot)
 	}
 	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
-	_, valid, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
+	_, engineReportedValid, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
 	if isGloas {
-		if a.forkchoiceStore.ApplyGloasHeadVerdict(executionHead, valid, err) {
+		discardHead := a.forkchoiceStore.ApplyGloasHeadVerdict(executionHead, engineReportedValid, err)
+		if discardHead {
 			return err
 		}
 		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
