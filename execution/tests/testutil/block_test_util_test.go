@@ -178,6 +178,19 @@ func TestBlockTestRejectsWrongStateRootBelowTheTip(t *testing.T) {
 	}
 }
 
+func TestBlockTestKeepsRejectionsInFixtureOrderAcrossAnUndecodableBlock(t *testing.T) {
+	bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(fixture map[string]any, blocks []any) {
+		setHeaderField(t, fixture, blocks[1].(map[string]any), "stateRoot", func(h *types.Header) common.Hash {
+			h.Root = common.HexToHash("0x33")
+			return h.Root
+		})
+		blocks[2] = map[string]any{"rlp": "0xdead", "expectException": "BlockException.RLP_STRUCTURES_ENCODING"}
+	})
+	require.ErrorContains(t, bt.Run(t), "insertion failed for block 2,")
+	require.Len(t, bt.Rejections, 1)
+	require.Equal(t, 1, bt.Rejections[0].Index)
+}
+
 type tipGasLimitReader struct {
 	dbservices.FullBlockReader
 	tip common.Hash

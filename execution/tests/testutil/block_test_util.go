@@ -460,7 +460,10 @@ func (bt *BlockTest) headIsPoSBlock(i int) bool {
 // through the forkchoice commit and is checked in the committed database.
 func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int, validBlocks []btBlock) error {
 	b := bt.json.Blocks[i]
-	cb, err := bt.prepareBlock(i, b)
+	cb, decodeErr, err := bt.prepareBlock(b)
+	if decodeErr != nil {
+		bt.Reject(i, nil, decodeErr.Error())
+	}
 	if err != nil {
 		return err
 	}
@@ -652,12 +655,19 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		return nil
 	}
 	for bi, b := range blocks {
-		cb, err := bt.prepareBlock(bi, b)
+		cb, decodeErr, err := bt.prepareBlock(b)
 		if err != nil {
+			// The pending blocks come first in the fixture: their rejections go first.
+			if err := insertRun(); err != nil {
+				return nil, err
+			}
+			if decodeErr != nil {
+				bt.Reject(bi, nil, decodeErr.Error())
+			}
 			if b.BlockHeader == nil {
 				continue // OK - block is supposed to be invalid, continue with next block
 			}
-			return nil, errors.Join(insertRun(), err)
+			return nil, err
 		}
 		if b.BlockHeader != nil {
 			// validate RLP decoding by checking all values against test file JSON
@@ -714,12 +724,12 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 	return validBlocks, insertRun()
 }
 
-// prepareBlock decodes block i with its access list and checks its hash against the fixture.
-func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
-	cb, err := b.decode()
+// prepareBlock decodes block b with its access list and checks its hash against the fixture.
+// A decoding failure is also returned as decodeErr, for the caller to record as a rejection.
+func (bt *BlockTest) prepareBlock(b btBlock) (cb *types.Block, decodeErr, err error) {
+	cb, err = b.decode()
 	if err != nil {
-		bt.Reject(i, nil, err.Error())
-		return nil, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
+		return nil, err, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
 	}
 	accessList, dropped := b.accessList(cb.HeaderNoCopy())
 	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
@@ -727,9 +737,9 @@ func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
 		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
 	}
 	if b.BlockHeader != nil && b.BlockHeader.Hash != cb.Hash() {
-		return nil, fmt.Errorf("block hash: want: %x have: %x", b.BlockHeader.Hash, cb.Hash())
+		return nil, nil, fmt.Errorf("block hash: want: %x have: %x", b.BlockHeader.Hash, cb.Hash())
 	}
-	return cb, nil
+	return cb, nil, nil
 }
 
 func (bt *BlockTest) preByzantiumReceiptHash(m *execmoduletester.ExecModuleTester, block *types.Block) (common.Hash, error) {
