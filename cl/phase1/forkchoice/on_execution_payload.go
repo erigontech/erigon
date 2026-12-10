@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -395,7 +396,9 @@ func (f *ForkChoiceStore) validatePayloadWithEL(
 
 	// Call NewPayload to validate execution payload with EL
 	parentBlockRoot := block.Block.ParentRoot
+	ctx = f.telemetry.WithEngineCall(ctx)
 	payloadStatus, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, envelope.Payload, &parentBlockRoot, versionedHashes, executionRequestsList)
+	f.telemetry.Executed(ctx, envelope, payloadStatusName(payloadStatus), err)
 	log.Trace("[validatePayloadWithEL] NewPayload", "status", payloadStatus, "beaconBlockRoot", beaconBlockRoot)
 	return payloadStatus, err
 }
@@ -418,6 +421,7 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	f.mu.Unlock()
 	defer f.mu.Lock()
 	return f.withPayloadValidationAdmission(ctx, func() (execution_client.PayloadStatus, error) {
+		telemetry.EngineCalled(ctx)
 		return f.engine.NewPayload(ctx, payload, parentBlockRoot, versionedHashes, executionRequestsList)
 	})
 }
@@ -1174,7 +1178,8 @@ func (f *ForkChoiceStore) applyEnvelope(
 	commitmentsValidated bool,
 	missingMode missingEnvelopeMode,
 	receivedAt time.Time,
-) (bool, error) {
+) (applied bool, err error) {
+	defer func() { f.recordEnvelopeImport(ctx, signedEnvelope.Message, applied, err) }()
 	if signedEnvelope.Message == nil {
 		log.Warn("[applyEnvelope] received signed envelope with nil message")
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
@@ -1526,7 +1531,9 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 		return err
 	}
 	if checkBlobData {
-		if err := f.checkDataAvailability(block, root); err != nil {
+		err := f.checkDataAvailability(block, root)
+		f.recordDataAvailability(ctx, signedEnvelope.Message, err)
+		if err != nil {
 			return err
 		}
 	}
@@ -1712,7 +1719,9 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		return false, err
 	}
 	if checkBlobData {
-		if err := f.checkDataAvailability(block, common.Hash(beaconBlockRoot)); err != nil {
+		err := f.checkDataAvailability(block, common.Hash(beaconBlockRoot))
+		f.recordDataAvailability(ctx, envelope, err)
+		if err != nil {
 			if missingMode == queueMissingEnvelope && errors.Is(err, ErrEIP7594ColumnDataNotAvailable) {
 				f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
 				f.emitters.WakePendingEnvelopeRetry()
@@ -2301,7 +2310,9 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 }
 
 // applyLocalSelfBuildEnvelope coordinates fork-choice ownership around local envelope processing.
-func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (bool, error) {
+func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (applied bool, err error) {
+	ctx = telemetry.Local(ctx)
+	defer func() { f.recordEnvelopeImport(ctx, signedEnvelope.Message, applied, err) }()
 	if signedEnvelope.Message == nil {
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
 	}

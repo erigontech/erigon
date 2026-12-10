@@ -28,8 +28,10 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
 )
 
 type outcomeExporter struct {
@@ -97,4 +99,57 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRecordsTelemetry() {
 
 	s.Require().NoError(em.Flush(context.Background()))
 	s.Equal([]string{"accepted", "rejected", "rejected", "decode_error"}, exporter.outcomes)
+}
+
+type attemptExporter struct {
+	mu sync.Mutex
+	// The attempt of each processed record and the related attempt of each stage record, by event name.
+	attempts map[string][]string
+}
+
+func (a *attemptExporter) Export(_ context.Context, records []sdklog.Record) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range records {
+		event := records[i].EventName()
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			if kv.Key == "eth.cl.attempt" || kv.Key == "eth.cl.related_attempt" {
+				a.attempts[event] = append(a.attempts[event], kv.Value.String())
+			}
+			return true
+		})
+	}
+	return nil
+}
+
+func (*attemptExporter) Shutdown(context.Context) error   { return nil }
+func (*attemptExporter) ForceFlush(context.Context) error { return nil }
+
+func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorGivesTheAttemptToTheService() {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		s.T().Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		s.T().Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	s.T().Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
+	exporter := &attemptExporter{attempts: map[string][]string{}}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL, Exporter: exporter})
+	s.Require().NoError(err)
+	defer func() { _ = em.Shutdown(context.Background()) }()
+	cl := telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second})
+	s.gm.SetTelemetry(cl)
+
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	process := func(ctx context.Context, _ *uint64, _ any) error {
+		cl.BlockImported(ctx, block.Block, common.Hash{1}, "success", "none")
+		return nil
+	}
+	decode := func(_ peer.ID, data []byte, _ clparams.StateVersion) (any, error) { return string(data), nil }
+	validator := s.gm.newPubsubValidator(&mockService{decodeFunc: decode, processFunc: process})
+	msg := createMockMessage("/eth2/abcd1234/beacon_block/ssz_snappy", utils.CompressSnappy([]byte("good")))
+	msg.ID = "id"
+	s.Equal(pubsub.ValidationAccept, validator(context.Background(), peer.ID("peer"), msg))
+
+	s.Require().NoError(em.Flush(context.Background()))
+	s.Len(exporter.attempts["eth.cl.object_processed"], 1)
+	s.Equal(exporter.attempts["eth.cl.object_processed"], exporter.attempts["eth.cl.object_stage"])
 }

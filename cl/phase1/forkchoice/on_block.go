@@ -100,11 +100,15 @@ func invalidKzgCommitmentsError(err error) error {
 }
 
 func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
-	return f.onBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability, false)
+	err := f.onBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability, false)
+	f.recordBlockImportFailure(ctx, block, err)
+	return err
 }
 
 func (f *ForkChoiceStore) OnBlockWithEquivocationCheck(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
-	return f.onBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability, true)
+	err := f.onBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability, true)
+	f.recordBlockImportFailure(ctx, block, err)
+	return err
 }
 
 func (f *ForkChoiceStore) ValidateBlockForPublishing(block *cltypes.SignedBeaconBlock, rejectEquivocation bool) error {
@@ -592,6 +596,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if err != nil {
 		return err
 	}
+	f.telemetry.BlockImported(ctx, block.Block, blockRoot, "success", "none")
 	if !isVerifiedExecutionPayload {
 		log.Debug("OnBlock", "elapsed", time.Since(start), "slot", block.Block.Slot)
 	}

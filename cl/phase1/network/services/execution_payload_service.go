@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	gossipmgr "github.com/erigontech/erigon/cl/phase1/network/gossip"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -384,7 +385,7 @@ func (s *executionPayloadService) processMessage(
 	// importEnvelope now owns the admission token, the seen entry and the hold.
 	if preclaimedAdmission != nil {
 		handedOff, hasAdmission = true, false
-		if err := s.importEnvelope(signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope); err != nil {
+		if err := s.importEnvelope(ctx, signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope); err != nil {
 			return err
 		}
 		s.emitExecutionPayloadGossip(block, envelope)
@@ -393,13 +394,15 @@ func (s *executionPayloadService) processMessage(
 	s.emitExecutionPayloadGossip(block, envelope)
 	handedOff, hasAdmission = true, false
 	go func() {
-		_ = s.importEnvelope(signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope)
+		_ = s.importEnvelope(ctx, signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope)
 	}()
 
 	return nil
 }
 
+// importEnvelope runs with the service context and keeps only the telemetry owner of the caller's context.
 func (s *executionPayloadService) importEnvelope(
+	caller context.Context,
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	receivedAt time.Time,
 	seenKey seenEnvelopeKey,
@@ -419,7 +422,7 @@ func (s *executionPayloadService) importEnvelope(
 		s.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(token, keepSeen)
 		finishPendingEnvelope()
 	}()
-	ctx, cancel := context.WithTimeout(s.ctx, executionPayloadImportTimeout)
+	ctx, cancel := context.WithTimeout(telemetry.CarryOwner(s.ctx, caller), executionPayloadImportTimeout)
 	defer cancel()
 	var err error
 	if store, ok := s.forkchoiceStore.(interface {

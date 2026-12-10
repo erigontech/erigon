@@ -250,32 +250,38 @@ func (a *Attempt) Validating(msg any) {
 func objectOf(msg any) attribute.Value {
 	switch msg := msg.(type) {
 	case *cltypes.SignedBeaconBlock:
-		b := msg.Block
-		if b.Slot > maxWireInteger || b.ProposerIndex > maxWireInteger {
-			return missing("not_exposed")
-		}
-		return attribute.MapValue(
-			attribute.String("kind", KindBlock),
-			attribute.Int64("slot", int64(b.Slot)),
-			// The validation hashes the signed block, not its message; hashing it again only for telemetry is not worth it.
-			attribute.KeyValue{Key: "beacon_block_root", Value: missing("not_exposed")},
-			attribute.Int64("proposer_index", int64(b.ProposerIndex)),
-		)
+		// The validation hashes the signed block, not its message; hashing it again only for telemetry is not worth it.
+		return blockObject(msg.Block, missing("not_exposed"))
 	case *cltypes.SignedExecutionPayloadEnvelope:
-		e := msg.Message
-		if e.Payload.SlotNumber > maxWireInteger {
-			return missing("not_exposed")
-		}
-		return attribute.MapValue(
-			attribute.String("kind", KindEnvelope),
-			attribute.Int64("slot", int64(e.Payload.SlotNumber)),
-			attribute.String("beacon_block_root", hexBytes(e.BeaconBlockRoot[:])),
-			attribute.String("builder_index", strconv.FormatUint(e.BuilderIndex, 10)),
-			attribute.String("execution_block_hash", hexBytes(e.Payload.BlockHash[:])),
-			attribute.KeyValue{Key: "signed_envelope_root", Value: missing("not_exposed")},
-		)
+		return envelopeObject(msg.Message)
 	}
 	return missing("not_exposed")
+}
+
+func blockObject(b *cltypes.BeaconBlock, root attribute.Value) attribute.Value {
+	if b.Slot > maxWireInteger || b.ProposerIndex > maxWireInteger {
+		return missing("not_exposed")
+	}
+	return attribute.MapValue(
+		attribute.String("kind", KindBlock),
+		attribute.Int64("slot", int64(b.Slot)),
+		attribute.KeyValue{Key: "beacon_block_root", Value: root},
+		attribute.Int64("proposer_index", int64(b.ProposerIndex)),
+	)
+}
+
+func envelopeObject(e *cltypes.ExecutionPayloadEnvelope) attribute.Value {
+	if e == nil || e.Payload == nil || e.Payload.SlotNumber > maxWireInteger {
+		return missing("not_exposed")
+	}
+	return attribute.MapValue(
+		attribute.String("kind", KindEnvelope),
+		attribute.Int64("slot", int64(e.Payload.SlotNumber)),
+		attribute.String("beacon_block_root", hexBytes(e.BeaconBlockRoot[:])),
+		attribute.String("builder_index", strconv.FormatUint(e.BuilderIndex, 10)),
+		attribute.String("execution_block_hash", hexBytes(e.Payload.BlockHash[:])),
+		attribute.KeyValue{Key: "signed_envelope_root", Value: missing("not_exposed")},
+	)
 }
 
 // End closes the attempt with the validation result, unless it has expired.
@@ -354,12 +360,16 @@ func hook(name, status, description string) attribute.KeyValue {
 }
 
 const (
-	notPublished  = "Not exposed: publications of this node are not recorded"
-	receiptHook   = "cl/phase1/network/gossip GossipManager.newPubsubValidator, the gossipsub topic validator callback, after the topic name is parsed and before the fork digest gate, the topic conditions and decoding. Gossipsub has already decompressed the payload once to compute the message ID (cl/p2p msgId), dropped copies it has seen and passed the message through its validation queue. gossip_id is the 20-byte consensus-specs message-id, SHA256(MESSAGE_DOMAIN_VALID_SNAPPY + uint_to_bytes(uint64(len(topic))) + topic + snappy_decompress(data))[:20], with the invalid snappy domain and the raw data when decompression fails, as 0x hex. Only gossip from other peers is covered: messages this node published are accepted before this point, and req/resp by range or by root, the beacon API and the HTTP sync fallback are not covered"
-	decodeHook    = "cl/phase1/network/gossip GossipManager.newPubsubValidator around gossip.DecompressMessage and the service DecodeGossipMessage, snappy and SSZ together. A nil payload is rejected before decoding"
-	validationEnd = "The call runs inline in the gossipsub validator callback, so submitted and admission are not_applicable. A nil error is accepted, an error marked IGNORE (also not synced and already seen) is ignored with reason other, any other error is rejected with reason invalid. The summary closes at the return. One still open two slots after the delivery is closed as pending with cause expired, and the call goes on"
-	noStage       = "Not exposed: no stage record is emitted"
-	stageless     = "Not applicable: on the split envelope profile a block carries no payload, data availability and execution results belong to the envelope"
+	notPublished   = "Not exposed: publications of this node are not recorded"
+	receiptHook    = "cl/phase1/network/gossip GossipManager.newPubsubValidator, the gossipsub topic validator callback, after the topic name is parsed and before the fork digest gate, the topic conditions and decoding. Gossipsub has already decompressed the payload once to compute the message ID (cl/p2p msgId), dropped copies it has seen and passed the message through its validation queue. gossip_id is the 20-byte consensus-specs message-id, SHA256(MESSAGE_DOMAIN_VALID_SNAPPY + uint_to_bytes(uint64(len(topic))) + topic + snappy_decompress(data))[:20], with the invalid snappy domain and the raw data when decompression fails, as 0x hex. Only gossip from other peers is covered: messages this node published are accepted before this point, and req/resp by range or by root, the beacon API and the HTTP sync fallback are not covered"
+	decodeHook     = "cl/phase1/network/gossip GossipManager.newPubsubValidator around gossip.DecompressMessage and the service DecodeGossipMessage, snappy and SSZ together. A nil payload is rejected before decoding"
+	validationEnd  = "The call runs inline in the gossipsub validator callback, so submitted and admission are not_applicable. A nil error is accepted, an error marked IGNORE (also not synced and already seen) is ignored with reason other, any other error is rejected with reason invalid. The summary closes at the return. One still open two slots after the delivery is closed as pending with cause expired, and the call goes on"
+	stageless      = "Not applicable: on the split envelope profile a block carries no payload, data availability and execution results belong to the envelope"
+	stageRefs      = " The related refs are those of the gossip attempt whose validator call runs the work, not_applicable for local production and not_exposed on other paths"
+	blockImport    = "cl/phase1/forkchoice ForkChoiceStore.OnBlock and OnBlockWithEquivocationCheck, for Gloas and later blocks from every path (gossip, req/resp sync, the beacon API, retries of waiting blocks). success right after the block and its post-state are in the fork choice store, before the block event and the database index write. error with invalid_object for a block that fork choice rejects as invalid, timeout or cancelled for an ended context. A known block, a block that waits (future slot, missing segment, parent envelope, data columns) and other errors give no result." + stageRefs
+	envelopeImport = "cl/phase1/forkchoice ForkChoiceStore.applyEnvelope (gossip, req/resp sync, the beacon API, envelopes that waited for their block or columns) and applyLocalSelfBuildEnvelope (local production), at the return after the envelope is stored and the store lock is released. success when it was applied; error with invalid_object, or storage_error for a failed envelope write, timeout or cancelled for an ended context. An envelope stored before, or one that waits for its block, its state or its columns, gives no result. A gossip envelope is imported in a background goroutine that keeps the refs of its attempt; an envelope that waited for its block has refs not_exposed." + stageRefs
+	availability   = "cl/phase1/forkchoice applyEnvelopeCoordinated, at the return of checkDataAvailability: the PeerDAS check of the custody columns for the blob commitments of the committed bid, after the envelope state transition and before newPayload, with the store lock held. success also for no blobs; error with other when the check fails. Missing columns give no result: the envelope waits, and the retry that finds them reports success (data last). Each check that runs, also on a retry after a failed newPayload, gives its own result. Paths that import without the blob check (some sync calls, local production) give no result." + stageRefs
+	execution      = "cl/phase1/forkchoice validatePayloadWithEL, around the newPayload call made under the payload validation admission, for envelope import and the beacon API envelope check. The Engine API client gives the status of its answer (VALID, INVALID, INVALID_BLOCK_HASH, SYNCING, ACCEPTED). The embedded EL client gives no status: its result maps to valid, invalid, and syncing for not validated. A failed call is rpc_error, an ended context timeout or cancelled. A cached verdict and a wait for admission that ends before the call give no result. Batch revalidation of stored envelopes in forward sync and chain tip sync is not covered." + stageRefs
 )
 
 func (c *CL) emitContext() {
@@ -380,7 +390,7 @@ func (c *CL) emitContext() {
 		hook("receipt", "available", receiptHook),
 		hook("decode", "available", decodeHook+". beacon_block_root is not exposed: the validation hashes the signed block, not its message"),
 		hook("validation", "available", "cl/phase1/network/services blockService.ProcessMessage, from its first check to its return. It runs the gossip checks (seen and finalized gates, the parent lookup, the proposer index and signature, the bid checks) and then the import (state transition, fork choice insertion and database write), so the interval includes the import. A block that waits for its parent envelope or its data columns is scheduled for a later import and accepted. "+validationEnd),
-		hook("import", "not_exposed", noStage),
+		hook("import", "available", blockImport),
 		hook("payload_available", "not_applicable", stageless),
 		hook("execution_validation", "not_applicable", stageless),
 	)
@@ -390,9 +400,9 @@ func (c *CL) emitContext() {
 		hook("receipt", "available", receiptHook),
 		hook("decode", "available", decodeHook+". signed_envelope_root is not exposed"),
 		hook("validation", "available", "cl/phase1/network/services executionPayloadService.ProcessMessage, from its first check to its return. It runs the gossip checks (finalized and future slot gates, the block lookup, the seen check, the bid consistency checks, the builder signature) and then the import or its hand-off to a background import, so the interval can include the import. An envelope whose block is unknown is kept in the pending store and ignored with reason other; its later import reports no attempt. "+validationEnd),
-		hook("import", "not_exposed", noStage),
-		hook("payload_available", "not_exposed", noStage),
-		hook("execution_validation", "not_exposed", noStage),
+		hook("import", "available", envelopeImport),
+		hook("payload_available", "available", availability),
+		hook("execution_validation", "available", execution),
 	)
 	c.emit("eth.cl.context", time.Now(), "",
 		attribute.Map("eth.cl.chain",

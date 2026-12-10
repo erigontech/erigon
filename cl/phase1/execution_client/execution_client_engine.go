@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -148,6 +149,7 @@ func (cc *ExecutionClientEngine) NewPayload(
 	if payloadStatus == nil {
 		return PayloadStatusNone, errors.New("engine NewPayload returned nil status")
 	}
+	telemetry.EngineAnswered(ctx, string(payloadStatus.Status))
 
 	if payloadStatus.Status == engine_types.AcceptedStatus {
 		log.Info("[ExecutionClientEngine] New block accepted")

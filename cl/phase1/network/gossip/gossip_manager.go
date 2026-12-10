@@ -328,7 +328,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			subnetId = &subnetIdVal
 		}
 		attempt.Validating(msgObj)
-		err = service.ProcessMessage(serviceintf.WithGossipPeer(ctx, pid), subnetId, msgObj)
+		err = service.ProcessMessage(attempt.Linked(serviceintf.WithGossipPeer(ctx, pid)), subnetId, msgObj)
 		if errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore")) {
 			// services.ErrIgnore is a big package. To avoid circular dependency, we use a simple string check.
 			log.Trace("[GossipManager] ignore message", "topic", name, "err", err)
