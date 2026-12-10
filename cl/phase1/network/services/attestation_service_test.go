@@ -107,7 +107,7 @@ func (t *attestationTestSuite) SetupTest() {
 	go batchSignatureVerifier.Start()
 	ctx, cn := context.WithCancel(context.Background())
 	cn()
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, t.beaconConfig, netConfig, emitters, batchSignatureVerifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, nil, t.ethClock, t.syncedData, t.beaconConfig, netConfig, emitters, batchSignatureVerifier)
 }
 
 func (t *attestationTestSuite) TearDownTest() {
@@ -439,7 +439,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, nil, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
 	return headState, slot, epoch
 }
 
@@ -1264,6 +1264,7 @@ func (t *attestationTestSuite) TestAttestationGossipPreForkAttestationOnPostFork
 		context.Background(),
 		t.mockForkChoice,
 		t.aggregationPool,
+		nil,
 		t.ethClock,
 		t.syncedData,
 		&cfg,
@@ -1391,7 +1392,7 @@ func (t *attestationTestSuite) TestElectraAttestationChecksEpochRangeBeforeStruc
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, nil, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
 
 	slot := mockSlot + 2*mockSlotsPerEpoch
 	epoch := slot / mockSlotsPerEpoch
@@ -1548,7 +1549,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		go batchSignatureVerifier.Start()
 		ctx, cn := context.WithCancel(context.Background())
 		cn()
-		t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, gloasConfig, netConfig, emitters, batchSignatureVerifier)
+		t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, nil, t.ethClock, t.syncedData, gloasConfig, netConfig, emitters, batchSignatureVerifier)
 
 		tt.mock()
 		err := t.attService.ProcessMessage(tt.args.ctx, tt.args.subnet, &AttestationForGossip{
@@ -1611,7 +1612,7 @@ func newLateBlockAttestationService(t *testing.T, aggregationPool aggregation.Ag
 	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
 	verifier.Start()
 	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
-	service := NewAttestationService(t.Context(), forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
+	service := NewAttestationService(t.Context(), forkChoice, aggregationPool, nil, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
 	return service, forkChoice
 }
 
@@ -1721,7 +1722,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
 	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
-	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
+	service := NewAttestationService(ctx, forkChoice, aggregationPool, nil, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att}))
 	select {

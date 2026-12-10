@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -177,6 +178,7 @@ type attestationService struct {
 	ctx                    context.Context
 	forkchoiceStore        forkchoice.ForkChoiceStorage
 	aggregationPool        aggregation.AggregationPool
+	pqAttestations         *pool.PQAttestationPool
 	ethClock               eth_clock.EthereumClock
 	syncedDataManager      synced_data.SyncedData
 	beaconCfg              *clparams.BeaconChainConfig
@@ -206,6 +208,7 @@ func NewAttestationService(
 	ctx context.Context,
 	forkchoiceStore forkchoice.ForkChoiceStorage,
 	aggregationPool aggregation.AggregationPool,
+	pqAttestations *pool.PQAttestationPool,
 	ethClock eth_clock.EthereumClock,
 	syncedDataManager synced_data.SyncedData,
 	beaconCfg *clparams.BeaconChainConfig,
@@ -217,6 +220,7 @@ func NewAttestationService(
 		ctx:                    ctx,
 		forkchoiceStore:        forkchoiceStore,
 		aggregationPool:        aggregationPool,
+		pqAttestations:         pqAttestations,
 		ethClock:               ethClock,
 		syncedDataManager:      syncedDataManager,
 		beaconCfg:              beaconCfg,

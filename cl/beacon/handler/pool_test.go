@@ -946,7 +946,16 @@ func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
 	require.Equal(t, []poolingFailure{{Index: 0, Message: services.ErrIgnore.Error()}}, response.Failures)
 }
 
+// A known aggregator and an aggregate covered by a seen one are ignored without a failure and are not published.
 func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
+	for _, ignored := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateCovered} {
+		t.Run(ignored.Error(), func(t *testing.T) {
+			testPoolAggregatesAndProofsDoesNotPublish(t, ignored)
+		})
+	}
+}
+
+func testPoolAggregatesAndProofsDoesNotPublish(t *testing.T, ignored error) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockAggregateAndProofService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -973,7 +982,7 @@ func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
 	require.NoError(t, err)
 
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(
-		fmt.Errorf("%w: %w", services.ErrIgnore, services.ErrAggregatorAlreadyKnown),
+		fmt.Errorf("%w: %w", services.ErrIgnore, ignored),
 	)
 	handler := &ApiHandler{
 		logger:                    log.Root(),

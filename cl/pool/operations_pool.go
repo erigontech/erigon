@@ -76,6 +76,7 @@ type OperationsPool struct {
 	ProposerSlashingsPool     *OperationPool[common.Bytes96, *cltypes.ProposerSlashing]
 	BLSToExecutionChangesPool *OperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange]
 	VoluntaryExitsPool        *OperationPool[uint64, *cltypes.SignedVoluntaryExit]
+	PQAttestations            *PQAttestationPool
 }
 
 func NewOperationsPool(beaconCfg *clparams.BeaconChainConfig) OperationsPool {
@@ -85,6 +86,7 @@ func NewOperationsPool(beaconCfg *clparams.BeaconChainConfig) OperationsPool {
 		ProposerSlashingsPool:     NewOperationPool[common.Bytes96, *cltypes.ProposerSlashing](proposerSlashingsCapacity, "proposerSlashingsPool"),
 		BLSToExecutionChangesPool: NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](blsToExecutionChangesCapacity, "blsExecutionChangesPool"),
 		VoluntaryExitsPool:        NewOperationPool[uint64, *cltypes.SignedVoluntaryExit](voluntaryExitsCapacity, "voluntaryExitsPool"),
+		PQAttestations:            NewPQAttestationPool(),
 	}
 }
 

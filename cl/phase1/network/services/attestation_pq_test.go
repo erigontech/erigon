@@ -131,15 +131,16 @@ func (f *pqGossipFixture) sign(t *testing.T, validatorIndex uint64, message [32]
 	return sig
 }
 
-func (f *pqGossipFixture) attestationService(t *testing.T) AttestationService {
+func (f *pqGossipFixture) attestationService(t *testing.T) (AttestationService, *pool.PQAttestationPool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	// The pool keeps BLS aggregates, so a PQ attestation must not reach it.
 	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
-	return NewAttestationService(ctx, f.fc, aggregationPool, f.clock, f.syncedData, f.cfg, &netCfg,
-		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil))
+	pqPool := pool.NewPQAttestationPool()
+	return NewAttestationService(ctx, f.fc, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
+		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil)), pqPool
 }
 
 func TestAttestationServicePQ(t *testing.T) {
@@ -153,20 +154,22 @@ func TestAttestationServicePQ(t *testing.T) {
 	}
 
 	t.Run("valid signature", func(t *testing.T) {
-		service := f.attestationService(t)
+		service, pqPool := f.attestationService(t)
 		att := newAttestation(f.sign(t, attester, message, pqcrypto.AttestationLeafIndex(0)))
 		require.NoError(t, service.ProcessMessage(t.Context(), &subnet, att))
+		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.SingleAttestations(f.data.Slot, 0))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), ErrIgnore)
 	})
 	t.Run("signature at another leaf", func(t *testing.T) {
-		service := f.attestationService(t)
+		service, pqPool := f.attestationService(t)
 		att := newAttestation(f.sign(t, attester, message, pqcrypto.AttestationLeafIndex(1)))
 		err := service.ProcessMessage(t.Context(), &subnet, att)
 		require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
 		require.NotErrorIs(t, err, ErrIgnore)
+		require.Empty(t, pqPool.SingleAttestations(f.data.Slot, 0))
 	})
 	t.Run("signature of another validator", func(t *testing.T) {
-		service := f.attestationService(t)
+		service, _ := f.attestationService(t)
 		att := newAttestation(f.sign(t, f.committee[0], message, pqcrypto.AttestationLeafIndex(0)))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), pqcrypto.ErrInvalidSignature)
 	})
@@ -207,19 +210,33 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		signedAggregate.SetVersion(clparams.PQVersion)
 		return &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signedAggregate, ImmediateProcess: true}
 	}
-	newService := func(t *testing.T) AggregateAndProofService {
+	newServiceWithPool := func(t *testing.T) (AggregateAndProofService, *pool.PQAttestationPool) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
-		return NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, opPool, false, NewBatchSignatureVerifier(ctx, nil))
+		opPool := pool.NewOperationsPool(f.cfg)
+		return NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, opPool, false, NewBatchSignatureVerifier(ctx, nil)), opPool.PQAttestations
+	}
+	newService := func(t *testing.T) AggregateAndProofService {
+		service, _ := newServiceWithPool(t)
+		return service
 	}
 	aggregator, other := f.committee[0], f.committee[1]
 
 	t.Run("valid aggregate", func(t *testing.T) {
-		service := newService(t)
+		service, pqPool := newServiceWithPool(t)
 		msg := newAggregate(aggregator, proof, aggregator, aggregatorLeaf)
 		require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
+		require.Equal(t, []pool.PQAggregate{{Attestation: aggregate, Proof: proof}}, pqPool.Aggregates())
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
+	})
+	t.Run("aggregate covered by a kept aggregate", func(t *testing.T) {
+		service, pqPool := newServiceWithPool(t)
+		added, err := pqPool.AddAggregate(aggregate, []byte{1})
+		require.NoError(t, err)
+		require.True(t, added)
+		err = service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf))
+		require.ErrorIs(t, err, ErrIgnore)
+		require.ErrorIs(t, err, ErrAggregateCovered)
 	})
 	t.Run("aggregator outside the aggregation committee", func(t *testing.T) {
 		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(other, proof, other, aggregatorLeaf))

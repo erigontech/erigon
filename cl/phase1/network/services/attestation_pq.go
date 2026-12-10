@@ -48,8 +48,8 @@ func verifyAttestationXMSS(syncedData synced_data.SyncedData, cfg *clparams.Beac
 	return pqcrypto.VerifyXMSS(xmssPublicKey(pubkey), pqcrypto.AttestationLeafIndex(data.Target.Epoch), signingRoot, sig)
 }
 
-// processPQAttestation verifies the XMSS signature and records the vote. The aggregation pool keeps BLS aggregates,
-// so the attestation does not go there.
+// processPQAttestation verifies the XMSS signature, records the vote and keeps the attestation in the PQ pool.
+// The aggregation pool keeps BLS aggregates, so the attestation does not go there.
 func (s *attestationService) processPQAttestation(validatorIndex uint64, att *AttestationForGossip) error {
 	single := att.SingleAttestation
 	if err := verifyAttestationXMSS(s.syncedDataManager, s.beaconCfg, single.Data, validatorIndex, single.XMSSSignature); err != nil {
@@ -58,6 +58,7 @@ func (s *attestationService) processPQAttestation(validatorIndex uint64, att *At
 	if !s.validatorVotes.claim(validatorIndex, single.Data.Target.Epoch) {
 		return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 	}
+	s.pqAttestations.AddSingle(single)
 	s.emitters.Operation().SendSingleAttestation(single)
 	return nil
 }

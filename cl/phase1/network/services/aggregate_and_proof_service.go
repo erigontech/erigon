@@ -305,6 +305,20 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
+	if clversion >= clparams.PQVersion {
+		// Both checks ignore; the aggregator check goes first so that a resubmitted aggregate is reported as seen.
+		if _, _, err := a.checkSeenAggregator(aggregateAndProof); err != nil {
+			return err
+		}
+		// [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen
+		covered, err := a.opPool.PQAttestations.IsCovered(aggregate)
+		if err != nil {
+			return err
+		}
+		if covered {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
+		}
+	}
 
 	var (
 		aggregateRoot    common.Hash
@@ -414,7 +428,14 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		if err := a.verifyPQAggregate(aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
 			return err
 		}
-		// The operations pool keys aggregates by BLS signature, so a PQ aggregate does not go there.
+		added, err := a.opPool.PQAttestations.AddAggregate(aggregate, aggregateAndProof.SignedAggregateAndProof.Message.Proof.Bytes())
+		if err != nil {
+			return err
+		}
+		// A superset can arrive while this aggregate is verified.
+		if !added {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
+		}
 		a.forkchoiceStore.ProcessAttestingIndicies(aggregate, attestingIndices)
 		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
 		return nil
