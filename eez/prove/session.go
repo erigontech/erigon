@@ -513,8 +513,9 @@ func (c *Client) reconcile(ctx context.Context, a *attachment, w *Window) (uint6
 	return target.number + 1, nil
 }
 
-// prove has the session validate w's blocks from from and finalize w.
-func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint64, settlement *provepb.SettlementInput) (outcome, error) {
+// prove has the session validate w's blocks from from and finalize w, by
+// start unless it is zero.
+func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint64, settlement *provepb.SettlementInput, start time.Time) (outcome, error) {
 	s := c.sess
 	if from <= w.To {
 		s.keep(from - 1)
@@ -528,6 +529,9 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 	}
 	return c.exchange(ctx, a, s.id, s.epoch, width, n, func(ctx context.Context, i int) (*pending, error) {
 		if i == n-1 {
+			if late := time.Since(start); !start.IsZero() && late > 0 {
+				return nil, fmt.Errorf("%w: blocks ready %v past it", ErrTooLate, late.Round(time.Millisecond))
+			}
 			return &pending{frame: &provepb.ClientFrame{Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
 				FromBlock: w.From, ToBlock: w.To, TerminalHash: terminal[:], Settlement: settlement,
 			}}}, finalize: true}, nil
@@ -555,7 +559,7 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 // one at w's anchor and backfills w, the same request (control-RPC SPEC §1,
 // §4).
 // It returns the proof with the number of blocks it sent.
-func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput) (*provepb.Proof, uint64, error) {
+func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput, start time.Time) (*provepb.Proof, uint64, error) {
 	for tries := 0; ; tries++ {
 		kept := c.sess != nil && c.sess.live != nil && c.sess.rollupID == w.RollupID
 		a, began, err := c.attach(ctx, w.RollupID, w.Anchor)
@@ -566,7 +570,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		from, err := c.reconcile(ctx, a, w)
 		var out outcome
 		if err == nil {
-			out, err = c.prove(ctx, a, w, from, settlement)
+			out, err = c.prove(ctx, a, w, from, settlement, start)
 		}
 		retry := tries < 3
 		switch {

@@ -238,6 +238,12 @@ func (c *Client) log() log.Logger {
 // of w's batch, from the client's session: the blocks of w the session does
 // not hold yet, then Finalize over the window.
 func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
+	return c.attempt(ctx, w, time.Time{})
+}
+
+// attempt is Prove, refusing ErrTooLate a Finalize ready past start unless
+// start is zero.
+func (c *Client) attempt(ctx context.Context, w *Window, start time.Time) ([]byte, error) {
 	if w.From == 0 || w.To < w.From {
 		return nil, fmt.Errorf("window %d..%d", w.From, w.To)
 	}
@@ -270,12 +276,12 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	start := time.Now()
+	began := time.Now()
 	defer c.priority.enter()()
 	if err := c.acquire(ctx); err != nil {
 		return nil, ended(ctx)
 	}
-	proof, sent, err := c.proveOnSession(ctx, w, settlement)
+	proof, sent, err := c.proveOnSession(ctx, w, settlement, start)
 	c.release()
 	if err != nil {
 		return nil, err
@@ -287,7 +293,7 @@ func (c *Client) Prove(ctx context.Context, w *Window) ([]byte, error) {
 	if got != want {
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
-	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(start))
+	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(began))
 	return proof.Proof, nil
 }
 
@@ -346,14 +352,14 @@ func blockWitness(block *types.Block, wit *Witness) (*provepb.BlockWitness, comm
 }
 
 // ErrTooLate reports a proof request whose start passed before it could be
-// sent: the node's delay, not the window's.
+// sent, or before its blocks were ready: the node's delay, not the window's.
 var ErrTooLate = errors.New("too late to start a proof request")
 
 // ProveBy proves w, repeating the request after a transient failure while a
 // request can start by start. Each request has per, or with per zero what is
-// left before start.
+// left before start, and starts its proof, the Finalize, by start.
 func (c *Client) ProveBy(ctx context.Context, w *Window, start time.Time, per time.Duration) ([]byte, error) {
-	return retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.Prove(ctx, w) })
+	return retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.attempt(ctx, w, start) })
 }
 
 // Charged reports a failure of a request its composition answers for: a

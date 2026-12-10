@@ -492,3 +492,36 @@ func TestQuorumGraceEndsAtTheDeadline(t *testing.T) {
 	require.Equal(t, []common.Address{a.ps}, proofSystemsOf(atts))
 	require.Less(t, time.Since(begin), time.Second)
 }
+
+// busy keeps a's client taken for d: its requests wait for it.
+func (a *attester) busy(t *testing.T, d time.Duration) {
+	t.Helper()
+	require.NoError(t, a.member.Client.acquire(t.Context()))
+	time.AfterFunc(d, a.member.Client.release)
+}
+
+// TestQuorumEndsAtACutoffMiss: a member whose blocks are ready past the
+// start sends no Finalize. The start being every member's, its miss ends
+// the quorum uncharged without waiting for the others, or, past the
+// threshold, ends the grace with the attestations gathered.
+func TestQuorumEndsAtACutoffMiss(t *testing.T) {
+	a, late, stuck := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, 5*time.Second, nil)
+	late.busy(t, 400*time.Millisecond)
+	begin := time.Now()
+	_, err := (&Quorum{Members: members(a, late, stuck), Register: registered(2, a, late, stuck), Grace: 5 * time.Second}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, late.ps, stuck.ps), time.Now().Add(200*time.Millisecond), 5*time.Second)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Less(t, time.Since(begin), 2*time.Second, "the stuck member is cancelled")
+	require.Nil(t, late.p.finalized())
+
+	a, late, stuck = newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, 5*time.Second, nil)
+	late.busy(t, 400*time.Millisecond)
+	begin = time.Now()
+	atts, err := (&Quorum{Members: members(a, late, stuck), Register: registered(1, a, late, stuck), Grace: 5 * time.Second}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, late.ps, stuck.ps), time.Now().Add(200*time.Millisecond), 5*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{a.ps}, proofSystemsOf(atts))
+	require.Less(t, time.Since(begin), 2*time.Second, "the miss ends the grace")
+	require.Nil(t, late.p.finalized())
+}
