@@ -35,17 +35,21 @@ import (
 )
 
 func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
-	const limit = 32 << 20
+	const (
+		defaultLimit = 32 << 20
+		bodySize     = defaultLimit + 1
+	)
 
 	for _, tc := range []struct {
-		name     string
-		explicit bool
-		outer    int64
-		want     int64
+		name           string
+		endpointLimit  int64
+		outerLimit     int64
+		wantBytes      int64
+		wantLimitError bool
 	}{
-		{"default", false, 0, limit},
-		{"larger endpoint limit", true, 0, limit + 1},
-		{"outer server limit", true, 4, 4},
+		{name: "default", wantBytes: defaultLimit, wantLimitError: true},
+		{name: "larger endpoint limit", endpointLimit: bodySize, wantBytes: bodySize},
+		{name: "outer server limit", endpointLimit: bodySize, outerLimit: 4, wantBytes: 4, wantLimitError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := &ApiHandler{routerCfg: &beacon_router_configuration.RouterConfiguration{}}
@@ -54,24 +58,24 @@ func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
 			var readErr error
 			handler.mux.Post("/read", func(w http.ResponseWriter, r *http.Request) {
 				src := r.Body
-				if tc.explicit {
-					src = limitedRequestBody(w, r, limit+1)
+				if tc.endpointLimit > 0 {
+					src = limitedRequestBody(w, r, tc.endpointLimit)
 				}
 				n, readErr = io.Copy(io.Discard, src)
 			})
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.LimitReader(publishingPadding{}, limit+1))
-			if tc.outer > 0 {
-				req.Body = http.MaxBytesReader(nil, req.Body, tc.outer)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.LimitReader(publishingPadding{}, bodySize))
+			if tc.outerLimit > 0 {
+				req.Body = http.MaxBytesReader(nil, req.Body, tc.outerLimit)
 			}
 			handler.ServeHTTP(httptest.NewRecorder(), req)
-			require.Equal(t, tc.want, n)
-			if tc.want == limit+1 {
+			require.Equal(t, tc.wantBytes, n)
+			if !tc.wantLimitError {
 				require.NoError(t, readErr)
-			} else {
-				var tooLarge *http.MaxBytesError
-				require.ErrorAs(t, readErr, &tooLarge)
-				require.Equal(t, tc.want, tooLarge.Limit)
+				return
 			}
+			var tooLarge *http.MaxBytesError
+			require.ErrorAs(t, readErr, &tooLarge)
+			require.Equal(t, tc.wantBytes, tooLarge.Limit)
 		})
 	}
 }

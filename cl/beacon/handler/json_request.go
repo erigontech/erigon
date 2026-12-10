@@ -63,15 +63,7 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 		list = make([]*T, 0)
 		for dec.More() {
 			if uint64(len(list)) >= maxItems {
-				// More can return true on a syntax or read error. Check where the next value starts without decoding it.
-				c, err := firstRemainingJSONByte(dec, body, len(list) > 0)
-				if err != nil {
-					return nil, err
-				}
-				if strings.IndexByte(`{["-0123456789tfn`, c) < 0 {
-					return nil, fmt.Errorf("invalid character %q looking for beginning of value", c)
-				}
-				return nil, fmt.Errorf("request allows at most %d items", maxItems)
+				return nil, jsonListErrorAtLimit(dec, body, maxItems, len(list) > 0)
 			}
 			var item *T
 			if err := dec.Decode(&item); err != nil {
@@ -97,6 +89,20 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 		return nil, err
 	}
 	return list, nil
+}
+
+func jsonListErrorAtLimit(dec *json.Decoder, body io.Reader, maxItems uint64, expectComma bool) error {
+	const valueStartBytes = `{["-0123456789tfn`
+
+	// More can return true on a syntax or read error. Check where the next value starts without decoding it.
+	c, err := firstRemainingJSONByte(dec, body, expectComma)
+	if err != nil {
+		return err
+	}
+	if strings.IndexByte(valueStartBytes, c) < 0 {
+		return fmt.Errorf("invalid character %q looking for beginning of value", c)
+	}
+	return fmt.Errorf("request allows at most %d items", maxItems)
 }
 
 // firstRemainingJSONByte scans the decoder's buffered bytes, then the body, skipping JSON whitespace

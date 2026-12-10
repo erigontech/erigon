@@ -48,7 +48,7 @@ import (
 // This limit applies to SSZ aggregate batches. With full Electra aggregation bitlists,
 // MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregates take about 17 MB
 // on mainnet. JSON batches use a separate byte budget.
-const maxAggregateAndProofsRequestSize = 32 << 20
+const maxAggregateAndProofsSSZSize = 32 << 20
 
 const (
 	attesterSlashingJSONOverhead = 4 << 10
@@ -631,7 +631,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version header: %w", err))
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAggregateAndProofsRequestSize))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAggregateAndProofsSSZSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}

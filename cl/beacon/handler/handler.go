@@ -522,7 +522,10 @@ type defaultLimitedBody struct {
 func withDefaultBodyLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil && r.Body != http.NoBody {
-			r.Body = defaultLimitedBody{http.MaxBytesReader(w, r.Body, defaultRequestBodyLimit), r.Body}
+			r.Body = defaultLimitedBody{
+				ReadCloser: http.MaxBytesReader(w, r.Body, defaultRequestBodyLimit),
+				original:   r.Body,
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
