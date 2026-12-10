@@ -85,6 +85,9 @@ func fastOps() []fastOp {
 		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
+		{name: "SHL", execute: "opSHL", gas: "GasFastestStep", pop: 2, push: 1, fork: true},
+		{name: "SHR", execute: "opSHR", gas: "GasFastestStep", pop: 2, push: 1, fork: true},
+		{name: "SAR", execute: "opSAR", gas: "GasFastestStep", pop: 2, push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
 		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)"},
 	}
@@ -122,9 +125,6 @@ func coldOps() []fastOp {
 		alu("XOR", "opXor", 2),
 		alu("NOT", "opNot", 1),
 		alu("BYTE", "opByte", 2),
-		forked(alu("SHL", "opSHL", 2)),
-		forked(alu("SHR", "opSHR", 2)),
-		forked(alu("SAR", "opSAR", 2)),
 		op("ADDRESS", "opAddress"),
 		op("ORIGIN", "opOrigin"),
 		op("CALLER", "opCaller"),

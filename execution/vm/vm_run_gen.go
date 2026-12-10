@@ -338,6 +338,55 @@ run:
 					pc++
 					continue run
 				}
+			case SHL:
+				if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					gasLeft -= GasFastestStep
+					shift, value := callContext.Stack.pop1Peek1()
+					if shift.LtUint64(256) {
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						value.Lsh(value, uint(shift.Uint64()))
+						gasLeft, pc = callContext.gas, callContext.savedPC
+					} else {
+						value.Clear()
+					}
+					pc++
+					continue run
+				}
+			case SHR:
+				if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					gasLeft -= GasFastestStep
+					shift, value := callContext.Stack.pop1Peek1()
+					if shift.LtUint64(256) {
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						value.Rsh(value, uint(shift.Uint64()))
+						gasLeft, pc = callContext.gas, callContext.savedPC
+					} else {
+						value.Clear()
+					}
+					pc++
+					continue run
+				}
+			case SAR:
+				if jt[SAR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					gasLeft -= GasFastestStep
+					shift, value := callContext.Stack.pop1Peek1()
+					if shift.GtUint64(255) {
+						if value.Sign() >= 0 {
+							value.Clear()
+						} else {
+
+							value.SetAllOne()
+						}
+						pc++
+						continue run
+					}
+					n := uint(shift.Uint64())
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					value.SRsh(value, n)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+					pc++
+					continue run
+				}
 			case MCOPY:
 				if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 					gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
@@ -520,55 +569,6 @@ run:
 						th, val := callContext.Stack.pop1Peek1()
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						val.Byte(th)
-						gasLeft, pc = callContext.gas, callContext.savedPC
-						pc++
-						continue run
-					}
-				case SHL:
-					if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
-							callContext.gas, callContext.savedPC = gasLeft, pc
-							value.Lsh(value, uint(shift.Uint64()))
-							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
-							value.Clear()
-						}
-						pc++
-						continue run
-					}
-				case SHR:
-					if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
-							callContext.gas, callContext.savedPC = gasLeft, pc
-							value.Rsh(value, uint(shift.Uint64()))
-							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
-							value.Clear()
-						}
-						pc++
-						continue run
-					}
-				case SAR:
-					if jt[SAR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						shift, value := callContext.Stack.pop1Peek1()
-						if shift.GtUint64(255) {
-							if value.Sign() >= 0 {
-								value.Clear()
-							} else {
-
-								value.SetAllOne()
-							}
-							pc++
-							continue run
-						}
-						n := uint(shift.Uint64())
-						callContext.gas, callContext.savedPC = gasLeft, pc
-						value.SRsh(value, n)
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
 						continue run
@@ -1014,9 +1014,6 @@ var isColdOp = [256]bool{
 	XOR:            true,
 	NOT:            true,
 	BYTE:           true,
-	SHL:            true,
-	SHR:            true,
-	SAR:            true,
 	ADDRESS:        true,
 	ORIGIN:         true,
 	CALLER:         true,
