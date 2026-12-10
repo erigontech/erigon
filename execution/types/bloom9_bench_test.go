@@ -127,6 +127,23 @@ func BenchmarkCreateBloom(b *testing.B) {
 			CreateBloom(rErc20)
 		}
 	})
+	// 64 blocks of distinct transfers: more inputs than the keccak cache holds, so most hashes miss it.
+	cold := make([]Receipts, 64)
+	for c := range cold {
+		cold[c] = Receipts{&Receipt{}}
+		for i := range 5000 {
+			from, to := int64(c*10_000+2*i), int64(c*10_000+2*i+1)
+			cold[c][0].Logs = append(cold[c][0].Logs, &Log{Address: contract, Topics: []common.Hash{transfer, common.BigToHash(big.NewInt(from)), common.BigToHash(big.NewInt(to))}})
+		}
+	}
+	b.Run("erc20-transfers-cold", func(b *testing.B) {
+		b.ReportAllocs()
+		c := 0
+		for b.Loop() {
+			CreateBloom(cold[c%len(cold)])
+			c++
+		}
+	})
 	b.Run("large/or-receipt-blooms", func(b *testing.B) {
 		b.ReportAllocs()
 		var bl Bloom
