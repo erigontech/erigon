@@ -227,14 +227,22 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 	for i := range maxSimReplacedSlots * 6 / 10 {
 		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 	}
-	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
+	replace := func(address common.Address, storage map[common.Hash]common.Hash) SimulatedBlock {
+		return SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(address): {State: &storage}}}
+	}
+	empty := common.HexToAddress("0xe0")
 	for _, v3 := range []bool{false, true} {
 		restore := statecfg.SetCommitmentV3(v3)
 		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 		for _, base := range simulateBases {
-			_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{replaced, replaced}}, base.base)
-			require.NoError(t, err, "v3 %v, %s", v3, base.name)
+			for name, blocks := range map[string][]SimulatedBlock{
+				"stored slots":  {replace(contract, nil), replace(contract, nil)},
+				"written slots": {replace(empty, storage), replace(empty, nil), replace(empty, nil)},
+			} {
+				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, base.base)
+				require.NoError(t, err, "%s, v3 %v, %s", name, v3, base.name)
+			}
 		}
 		restore()
 	}
