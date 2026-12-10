@@ -216,12 +216,15 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 		pe := newSimExecutor(cfg, db, domains, discardLog)
 		pe.workerCount = spec.workers
 		pe.prevBlocks = state.NewPrevBlockList()
+		applyResults := make(chan applyResult, spec.numTx+16)
+		pe.consumers = newResultStream()
+		pe.consumers.register("applyResults", applyResults)
 
-		_, executorCancel, err := pe.run(ctx)
+		execCtx, executorCancel, err := pe.run(ctx)
 		require.NoError(b, err)
 		defer executorCancel(nil)
 
-		var blockStart atomic.Int64
+		var blockStart atomic.Pointer[time.Time]
 		var lateStartNs atomic.Int64
 		lateStartNs.Store(-1)
 		var lateFullLoops atomic.Int64
@@ -239,9 +242,8 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 			isEarly := txIdx == spec.earlyHeavy
 			isLate := txIdx == spec.lateHeavy
 			if isLate && lateStartNs.Load() < 0 {
-				start := blockStart.Load()
-				if start > 0 {
-					lateStartNs.CompareAndSwap(-1, time.Now().UnixNano()-start)
+				if start := blockStart.Load(); start != nil {
+					lateStartNs.CompareAndSwap(-1, time.Since(*start).Nanoseconds())
 				}
 			}
 
@@ -355,21 +357,22 @@ func runDispatchWindowBench(b *testing.B, spec dispatchBenchSpec) {
 			Engine:          pe.cfg.engine,
 			Logger:          discardLog,
 		}
-		applyResults := make(chan applyResult, spec.numTx+16)
-		consumers := newResultStream()
-		consumers.register("applyResults", applyResults)
 		req := &execRequest{
 			blockNum:     1,
 			blockContext: bc,
 			gasPool:      new(protocol.GasPool).AddGas(header.GasLimit),
 			firstTxNum:   0,
 			initialTxNum: 0,
-			consumers:    consumers,
+			consumers:    pe.consumers,
 		}
 
 		b.StartTimer()
-		blockStart.Store(time.Now().UnixNano())
-		pe.execRequests <- req
+		now := time.Now()
+		blockStart.Store(&now)
+		select {
+		case pe.execRequests <- req:
+		case <-execCtx.Done():
+		}
 
 		var blkRes *blockResult
 		for ar := range applyResults {

@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -153,6 +154,12 @@ func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
 		require.False(t, be.selfLoopDispatched[181], "3.5 Mgas tx below 4 Mgas floor must stay pending")
 	})
 
+	t.Run("exact_4m_floor", func(t *testing.T) {
+		txs := makeHeavyTestBlock(250, map[int]uint64{180: 4_000_000}, contract)
+		_, be, _ := setupHeavyScheduleTestWithGasLimit(t, txs, 16, 30_000_000)
+		require.True(t, be.selfLoopDispatched[181], "4 Mgas tx at exact floor must dispatch early")
+	})
+
 	t.Run("gas_budget_and_over_block_limit", func(t *testing.T) {
 		gasLimits := map[int]uint64{
 			150: 30_000_000,
@@ -214,6 +221,8 @@ func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
 			{workers: 8, want: 2},
 			{workers: 12, want: 3},
 			{workers: 16, want: 4},
+			{workers: 20, want: 4},
+			{workers: 32, want: 4},
 		} {
 			t.Run(fmt.Sprintf("workers=%d", tc.workers), func(t *testing.T) {
 				txs := makeHeavyTestBlock(250, gasLimits, contract)
@@ -378,12 +387,15 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 	pe := newSimExecutor(chainSpec.Config, db, domains, discardLog)
 	pe.workerCount = workers
 	pe.prevBlocks = state.NewPrevBlockList()
+	applyResults := make(chan applyResult, numTx+16)
+	pe.consumers = newResultStream()
+	pe.consumers.register("applyResults", applyResults)
 
-	_, executorCancel, err := pe.run(ctx)
+	execCtx, executorCancel, err := pe.run(ctx)
 	require.NoError(t, err)
 	defer executorCancel(nil)
 
-	lateRun1Started := make(chan struct{})
+	lateRun1Read := make(chan struct{})
 	lateRun2Started := make(chan struct{})
 	var run1Once, run2Once sync.Once
 	var earlySawLateRun1 atomic.Bool
@@ -399,7 +411,7 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 		switch txIdx {
 		case earlyIdx:
 			select {
-			case <-lateRun1Started:
+			case <-lateRun1Read:
 				earlySawLateRun1.Store(true)
 			case <-time.After(2 * time.Second):
 			}
@@ -446,14 +458,14 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 			lateStartFrontiers = append(lateStartFrontiers, f)
 			n := len(lateStartFrontiers)
 			mu.Unlock()
-			if n == 1 {
-				run1Once.Do(func() { close(lateRun1Started) })
-			} else {
-				run2Once.Do(func() { close(lateRun2Started) })
-			}
 			v, _ := ts.GetState(contractAddr, conflictKey)
 			if dep := ts.DepTxIndex(); dep >= 0 {
 				return &exec.TxResult{Dep: dep}
+			}
+			if n == 1 {
+				run1Once.Do(func() { close(lateRun1Read) })
+			} else {
+				run2Once.Do(func() { close(lateRun2Started) })
 			}
 			_ = ts.SetState(contractAddr, resultKey, v)
 		default:
@@ -489,16 +501,17 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 		Engine:          pe.cfg.engine,
 		Logger:          discardLog,
 	}
-	applyResults := make(chan applyResult, numTx+16)
-	consumers := newResultStream()
-	consumers.register("applyResults", applyResults)
-	pe.execRequests <- &execRequest{
+	req := &execRequest{
 		blockNum:     1,
 		blockContext: bc,
 		gasPool:      new(protocol.GasPool).AddGas(header.GasLimit),
 		firstTxNum:   0,
 		initialTxNum: 0,
-		consumers:    consumers,
+		consumers:    pe.consumers,
+	}
+	select {
+	case pe.execRequests <- req:
+	case <-execCtx.Done():
 	}
 
 	var blkRes *blockResult
@@ -552,8 +565,11 @@ func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*b
 	}
 	pe.prevBlocks = state.NewPrevBlockList()
 	pe.maxBlockNum = r.num
+	applyResults := make(chan applyResult, len(r.block.Transactions())+16)
+	pe.consumers = newResultStream()
+	pe.consumers.register("applyResults", applyResults)
 
-	_, executorCancel, err := pe.run(r.ctx)
+	execCtx, executorCancel, err := pe.run(r.ctx)
 	require.NoError(t, err)
 	defer executorCancel(nil)
 
@@ -574,18 +590,19 @@ func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*b
 		Engine:          r.cfg.engine,
 		Logger:          r.logger,
 	}
-	applyResults := make(chan applyResult, len(blockCtx.Txs)+16)
-	consumers := newResultStream()
-	consumers.register("applyResults", applyResults)
 
-	pe.execRequests <- &execRequest{
+	req := &execRequest{
 		blockNum:     r.num,
 		blockHash:    r.block.Hash(),
 		gasPool:      protocol.NewGasPool(r.block.GasLimit(), r.cfg.chainConfig.GetMaxBlobGasPerBlock(r.block.Time())),
 		blockContext: blockCtx,
 		firstTxNum:   r.inputTxNum,
 		initialTxNum: r.rng.initialTxNum,
-		consumers:    consumers,
+		consumers:    pe.consumers,
+	}
+	select {
+	case pe.execRequests <- req:
+	case <-execCtx.Done():
 	}
 
 	var blkRes *blockResult
@@ -698,7 +715,8 @@ func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
 
 				blkRes, dispatched := runRealInvalidBlock(t, fx, cfg.workers)
 				require.NotNil(t, blkRes)
-				require.Error(t, blkRes.Err)
+				require.False(t, blkRes.Operational, "rejection must be a block-validity verdict, not operational")
+				require.ErrorIs(t, blkRes.Err, rules.ErrInvalidBlock)
 				require.ErrorContains(t, blkRes.Err, cause.wantErr)
 
 				farThreshold := cause.failTx + dispatchWindow(cfg.workers)

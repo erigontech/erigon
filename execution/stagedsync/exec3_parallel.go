@@ -2612,7 +2612,7 @@ func pathBit(p state.AccountPath) uint16 { return 1 << p }
 
 func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 
-// dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
+// dispatchWindow bounds how far past the commit frontier ordinary dispatch enqueues tasks.
 func dispatchWindow(workers int) int {
 	return min(128, max(32, 8*workers))
 }
