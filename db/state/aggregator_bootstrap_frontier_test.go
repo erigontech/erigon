@@ -64,6 +64,7 @@ func TestVisibleFilesAligned_HistoryThatLostItsOldestInWindowFileIsHoled(t *test
 	_, _, stoppedBy := agg.VisibleGap()
 	require.Equal(t, "accounts:history:holed", stoppedBy)
 }
+
 // A view clamped below the files is the state execution must not run on: it
 // computes commitment from a stale view and persists a verdict rejecting a valid
 // block. The DB can be whole while that is true, so a check that only compares

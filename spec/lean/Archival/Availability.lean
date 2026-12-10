@@ -291,4 +291,25 @@ theorem the_cause_is_the_level_that_lowers_the_starting_cap :
   · simp [blameable, lowers, holedLevel]
   · simp [blameable, lowers, shortenedLevel]
 
+/-- The first absent range in a listing: where coverage stops, and where the next
+    member begins. `none` when the listing is contiguous. -/
+def gapAfter : Listing → Option (Boundary × Boundary)
+  | [] => none
+  | [_] => none
+  | s :: t :: rest => if s.stop = t.start then gapAfter (t :: rest) else some (s.stop, t.start)
+
+/-- **A gap is named by the range that is absent, not by the members that bound
+    it.** Both neighbours are present and whole, so a report naming them sends the
+    reader to members that are not the problem — the cause-and-consequence fault
+    one coordinate below the level. What a reader needs is the absent range, and
+    for each member on the disk that intersects it, why that member was refused. -/
+theorem a_gap_is_named_by_the_absent_range (s t : Span) (hgap : s.stop ≠ t.start) :
+    gapAfter [s, t] = some (s.stop, t.start) := by
+  simp [gapAfter, hgap]
+
+/-- A contiguous listing names no gap, however high it starts. -/
+theorem a_contiguous_listing_names_no_gap (s t : Span) (hmeet : s.stop = t.start) :
+    gapAfter [s, t] = none := by
+  simp [gapAfter, hmeet]
+
 end Archival

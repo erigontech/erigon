@@ -206,6 +206,28 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/state/dirty_files.go",
+    "decl": "gapReport",
+    "rules": [
+      "Availability.a_contiguous_listing_names_no_gap",
+      "Availability.a_gap_is_named_by_the_absent_range",
+      "Availability.gapAfter"
+    ],
+    "hash": "67706335ff080ef0",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/dirty_files.go",
+    "decl": "visibilityRefusal",
+    "rules": [
+      "Availability.a_contiguous_listing_names_no_gap",
+      "Availability.a_gap_is_named_by_the_absent_range",
+      "Availability.gapAfter"
+    ],
+    "hash": "1d969ea5d891314b",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/state/history.go",
     "decl": "coverageEndFrom",
     "rules": [

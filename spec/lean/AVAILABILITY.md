@@ -308,6 +308,15 @@ with it. In the soak that cost a day of reading `accounts`, whose files were
 complete, while the hole was in `code`. A diagnostic that can name a non-cause
 is a fault in what the level is allowed to conclude, not a logging nit.
 
+The same holds one coordinate down, among a level's own members. A hole truncates
+a listing as often as it splits it, so the members either side of where coverage
+stops are present and whole in both shapes; a report naming them sends the reader
+to members that are not the problem. What settles it is the boundary coverage
+reaches, how far the members on the disk reach, and for each member above that
+boundary the reason it cannot be read. A member merely above the cap is not
+refused — it is not reached yet, and the cap is already somebody else's
+consequence.
+
 **An unreadable level faults; it never rejects.** This is what the three answers
 are for. A reader that carries on past `unreadable` computes from state the
 level could not show, disagrees with what it was given, and blames the input —

@@ -416,6 +416,48 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 	},
 }
 
+// StateGapReport is the recorded translation of 3 rules into
+// db/state/dirty_files.go, gapReport.
+//
+// Rules carried:
+//   - Availability.a_contiguous_listing_names_no_gap, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
+//   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
+//
+// Code hash 67706335ff080ef0; a test runs it.
+var StateGapReport = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "gapReport",
+	Hash:     "67706335ff080ef0",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.a_contiguous_listing_names_no_gap",
+		"Availability.a_gap_is_named_by_the_absent_range",
+		"Availability.gapAfter",
+	},
+}
+
+// StateVisibilityRefusal is the recorded translation of 3 rules into
+// db/state/dirty_files.go, visibilityRefusal.
+//
+// Rules carried:
+//   - Availability.a_contiguous_listing_names_no_gap, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
+//   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
+//
+// Code hash 1d969ea5d891314b; a test runs it.
+var StateVisibilityRefusal = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "visibilityRefusal",
+	Hash:     "1d969ea5d891314b",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.a_contiguous_listing_names_no_gap",
+		"Availability.a_gap_is_named_by_the_absent_range",
+		"Availability.gapAfter",
+	},
+}
+
 // StateCoverageEndFrom is the recorded translation of 7 rules into
 // db/state/history.go, coverageEndFrom.
 //

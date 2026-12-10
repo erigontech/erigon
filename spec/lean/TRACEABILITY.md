@@ -303,6 +303,7 @@ block's own root. Each of those is now a rule.
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
 | `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
+| `Availability.gapAfter`, `Availability.a_gap_is_named_by_the_absent_range`, `Availability.a_contiguous_listing_names_no_gap` | `AVAILABILITY.md` § A consequence is not a cause | `db/state/dirty_files.go` `gapReport`, `visibilityRefusal` | `calcVisibleFiles` ← every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
 | `Availability.readable`, `Availability.a_member_below_the_frontier_is_refused` | `AVAILABILITY.md` § A level answers three things | `db/state/inverted_index.go` `admittedAbove` | every file-change notification | **full** |
 | `Availability.coverageFrom`, `Availability.remnants`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_listing_that_never_reached_the_frontier_is_behind`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles`, `Aggregator.CheckExecutable` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup, `SpawnExecuteBlocksStage` ← stage loop | **full** |
@@ -359,6 +360,17 @@ and the tip, so a listing cannot be asked how far retirement got.
 production without it: the check compared the files against the DB only, and a
 view stopping below whole files on its own passed. `AssertFilesGap` already
 asked that question and had no caller outside the offline integrity command.
+
+**The cause-and-consequence rule applies among a level's members too.** The warning
+a holed listing printed named the two files that bound the stop, both present and
+whole, and never the range that was absent or why a file on disk could not fill it
+— so a leg-M failure whose accounts values stopped eighteen steps below the files
+left nothing to read but the names of innocent files. `gapReport` names the
+boundary, how far the files reach, and one refusal per file above it, and stays
+silent for a list that is only above the cap: that list is behind, and the cap is
+already somebody else's consequence. `visibilityRefusal` holds the refusal reasons
+once, so `checkForVisibility` and the report cannot disagree about what unreadable
+means.
 
 ## Archival.Retention
 

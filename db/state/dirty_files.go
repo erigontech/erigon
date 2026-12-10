@@ -1018,55 +1018,22 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 		newVisibleFiles = visibleFiles{}
 	}
 
-	// Check for gaps in visible files and warn if found
-	for i := 1; i < len(newVisibleFiles); i++ {
-		prev := newVisibleFiles[i-1]
-		curr := newVisibleFiles[i]
-		if prev.endTxNum != curr.startTxNum {
-			log.Warn("[agg] gap in visible files", "prev", prev.src.decompressor.FileName(),
-				"prevEnd", prev.endTxNum, "curr", curr.src.decompressor.FileName(), "currStart", curr.startTxNum,
-				"gap", curr.startTxNum-prev.endTxNum)
-		}
+	if report := gapReport(files, l, checker, toTxNum, newVisibleFiles); report != "" {
+		log.Warn("[agg] visible files stop below the files on disk", "detail", report)
 	}
 
 	return newVisibleFiles
 }
 
 func checkForVisibility(item *FilesItem, l statecfg.Accessors, trace bool) (canBeVisible bool) {
-	if item.canDelete.Load() {
-		if trace {
-			log.Warn("[dbg] canDelete=true", "f", item.decompressor.FileName())
-		}
-		return false
+	refusal := visibilityRefusal(item, l, nil)
+	if refusal == "" {
+		return true
 	}
-	if item.decompressor == nil {
-		if trace {
-			log.Warn("[dbg] decompressor not opened", "from", item.startTxNum, "to", item.endTxNum)
-		}
-		return false
+	if trace {
+		log.Warn("[dbg] checkForVisibility: "+refusal, "f", itemName(item))
 	}
-	if l.Has(statecfg.AccessorBTree) && item.bindex == nil {
-		if trace {
-			log.Warn("[dbg] checkForVisibility: BTindex not opened", "f", item.decompressor.FileName())
-		}
-		//panic(fmt.Errorf("btindex nil: %s", item.decompressor.FileName()))
-		return false
-	}
-	if l.Has(statecfg.AccessorHashMap) && item.index == nil && item.vAccessor == nil {
-		if trace {
-			log.Warn("[dbg] checkForVisibility: RecSplit not opened", "f", item.decompressor.FileName())
-		}
-		//panic(fmt.Errorf("index nil: %s", item.decompressor.FileName()))
-		return false
-	}
-	if l.Has(statecfg.AccessorExistence) && item.existence == nil {
-		if trace {
-			log.Warn("[dbg] checkForVisibility: Existence not opened", "f", item.decompressor.FileName())
-		}
-		//panic(fmt.Errorf("existence nil: %s", item.decompressor.FileName()))
-		return false
-	}
-	return true
+	return false
 }
 
 // coveredByVisibleFiles reports whether item's [startTxNum, endTxNum) range is fully
@@ -1270,3 +1237,66 @@ func (s stagedAccessors) Publish() error {
 }
 
 func (s stagedAccessors) Discard() { discardStagedAccessors(s...) }
+
+// gapReport says why a visible list stops where it does: the boundary coverage
+// reaches, how far the files on disk reach, and for every file above that boundary
+// the reason it is not in the list. A hole truncates the list as often as it splits
+// it, so the files either side of the boundary are present and whole either way,
+// and naming them sends the reader to files that are not the problem.
+//
+// A list whose files above the boundary are only above the cap is behind, not
+// holed: the cap is already the consequence of whichever list cut it, so reporting
+// one here would name a list with nothing wrong with it.
+func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, toTxNum uint64, visible visibleFiles) string {
+	from := contiguousEnd(visible)
+	var filesEnd uint64
+	refused := make([]string, 0, files.Len())
+	files.Scan(func(item *FilesItem) bool {
+		filesEnd = max(filesEnd, item.endTxNum)
+		if item.endTxNum <= from || item.endTxNum > toTxNum {
+			return true
+		}
+		refusal := visibilityRefusal(item, l, checker)
+		if refusal == "" {
+			refusal = "subsumed by a wider file"
+		}
+		refused = append(refused, fmt.Sprintf("%s: %s", itemName(item), refusal))
+		return true
+	})
+	if filesEnd <= from || len(refused) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("coverage stops at %d while files reach %d; %s",
+		from, filesEnd, strings.Join(refused, "; "))
+}
+
+// itemName is the file's name, or its range when the data file is not open to
+// supply one.
+func itemName(item *FilesItem) string {
+	if item.decompressor == nil {
+		return fmt.Sprintf("[%d-%d]", item.startTxNum, item.endTxNum)
+	}
+	return item.decompressor.FileName()
+}
+
+// visibilityRefusal says why a file on disk cannot be read, or "" when nothing
+// refuses it. The cap is not asked about here: a file above it is not refused, it
+// is simply not reached yet.
+func visibilityRefusal(item *FilesItem, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool) string {
+	switch {
+	case item.canDelete.Load():
+		return "scheduled for deletion"
+	case item.decompressor == nil:
+		return "data file not opened"
+	case l.Has(statecfg.AccessorBTree) && item.bindex == nil:
+		return "btindex not opened"
+	case l.Has(statecfg.AccessorHashMap) && item.index == nil && item.vAccessor == nil:
+		return "recsplit index not opened"
+	case l.Has(statecfg.AccessorExistence) && item.existence == nil:
+		return "existence filter not opened"
+	case checker != nil && !checker(item.startTxNum, item.endTxNum):
+		return "a dependent entity's file is gone"
+	default:
+		return ""
+	}
+}
