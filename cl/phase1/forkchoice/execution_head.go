@@ -17,7 +17,11 @@
 package forkchoice
 
 import (
+	"context"
+	"errors"
+
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -39,4 +43,48 @@ func (f *ForkChoiceStore) executionHead(head ForkChoiceNode) (common.Hash, bool)
 		return bid.BlockHash, true
 	}
 	return bid.ParentBlockHash, true
+}
+
+// GetHeadExecutionHash is the execution hash an FCU names for the head: the resolved bid hash,
+// or the block's cached hash when no bid resolves.
+func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash {
+	if hash, ok := f.GetExecutionHead(head); ok {
+		return hash
+	}
+	return f.GetEth1Hash(head.Root)
+}
+
+// LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.
+func (f *ForkChoiceStore) LockExecutionHead(ctx context.Context) (unlock func(), err error) {
+	if err := f.executionHeadLock.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { f.executionHeadLock.Release(1) }, nil
+}
+
+// TryLockExecutionHead is LockExecutionHead that gives up at once when the lock is held.
+func (f *ForkChoiceStore) TryLockExecutionHead() (unlock func(), ok bool) {
+	if !f.executionHeadLock.TryAcquire(1) {
+		return nil, false
+	}
+	return func() { f.executionHeadLock.Release(1) }, true
+}
+
+// ForkChoiceUpdateApplied reports whether an FCU result counts as applied: a success or a timeout.
+// A busy or failed FCU does not.
+func ForkChoiceUpdateApplied(err error) bool {
+	return err == nil || errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout)
+}
+
+// RecordExecutionHead stores the execution head of an FCU if it was applied.
+func (f *ForkChoiceStore) RecordExecutionHead(hash common.Hash, fcuErr error) {
+	if ForkChoiceUpdateApplied(fcuErr) {
+		f.lastExecutionHead.Store(hash)
+	}
+}
+
+// LastExecutionHead is the hash of the last FCU recorded by RecordExecutionHead.
+func (f *ForkChoiceStore) LastExecutionHead() common.Hash {
+	hash, _ := f.lastExecutionHead.Load().(common.Hash)
+	return hash
 }

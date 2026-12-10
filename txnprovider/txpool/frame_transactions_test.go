@@ -286,8 +286,9 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	fetch := NewFetch(ctx, nil, pool, nil, nil, frame.ChainID, log.New())
 	var slot TxnSlot
 	var parsedSender common.Address
-	_, err = fetch.stateChangesParseCtx.ParseTransaction(encoded.Bytes(), 0, &slot, parsedSender[:], false, false, nil)
+	_, err = fetch.stateChangesParseCtx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false, false, nil)
 	require.NoError(t, err)
+	require.NoError(t, fetch.stateChangesParseCtx.recoverSender(slot.Txn, parsedSender[:]))
 	require.Equal(t, sender, parsedSender)
 
 	var txns TxnSlots
@@ -1298,6 +1299,27 @@ func TestFramePoolBatchKeepsFirstValidationForRepeatedSlot(t *testing.T) {
 	require.NotContains(t, pool.frameReservations, secondPayer)
 }
 
+func TestRemoteFrameAdmissionAfterSenderPenalty(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	pool.cfg.AccountSlots = 1
+	blocker := framePoolSlotWithNonce(t, sender, 2, 1, 2)
+	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), blocker)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.Len(t, pool.remoteFrames.ready, 1)
+	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+	require.Contains(t, pool.byHash, string(blocker.IDHash[:]))
+
+	// Gossip admits ordinary transactions before dispatching frames from the same
+	// batch. Their penalties can free a frame's slot even when the frame arrived first.
+	candidate := framePoolSlotWithNonce(t, sender, 1, 1, 2)
+	reasons = submitRemoteTxns(t, pool, sender, candidate, newTestSenderTxnSlot(t, sender, 3))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(blocker.IDHash[:]))
+	require.Len(t, pool.remoteFrames.ready, 1)
+	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+	require.Contains(t, pool.byHash, string(candidate.IDHash[:]))
+}
+
 func TestAdmissionPreparesDeferredBlobAndSetCodeAfterStateChange(t *testing.T) {
 	ctx, pool, blob, txns := newPoolWithBlobTxn(t, "Bogota")
 	sender := txns.Senders.AddressAt(0)
@@ -1375,7 +1397,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			verifiedCells := batch.cellsByHash[hash]
 			require.NotNil(t, verifiedCells)
 
-			require.NoError(t, pool.prepareCandidates(ctx, &batch))
+			require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
 			if tc.newHead {
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 				require.ErrorIs(t, validate(), errFrameStateChanged)
@@ -1685,6 +1707,37 @@ func TestFramePoolBlobFeeFloor(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow}, reasons)
 	require.Zero(t, pool.totalBlobsInPool.Load())
 	require.Empty(t, pool.frameReservations)
+}
+
+func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
+	slot := framePoolSlotWithBlob(t, frame)
+	pool.cfg.BlobSlots = 0
+	var initial TxnSlots
+	initial.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, initial)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	parser := NewTxnParseContext(frame.ChainID)
+	parser.WithSender(false)
+	pool.cfg.TotalBlobPoolLimit = 1
+
+	var replay TxnSlot
+	_, err = parser.ParseTransaction(slot.Rlp, 0, &replay, nil, false, true, nil)
+	require.NoError(t, err)
+	var txns TxnSlots
+	txns.Append(&replay, sender[:], false)
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+
+	replay.BlobBundles[0].Proofs[0][0] ^= 1
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 }
 
 func TestFramePoolRemoteBlobPriceLimit(t *testing.T) {

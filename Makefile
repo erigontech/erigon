@@ -365,6 +365,10 @@ check-large-files:
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
 
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
+
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))
 test-group: test-filtered
@@ -396,7 +400,7 @@ test-hive:
 EEST_DEVNET_URL = $(shell jq -r '."eest_devnet".url' test-fixtures.json)
 EEST_DEVNET_REF = $(shell jq -r '."eest_devnet".ref' test-fixtures.json)
 EEST_STABLE_ERIGON_FLAGS = --fcu.background.prune=false --fcu.timeout=0
-EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS) --experimental.bal
+EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS)
 EEST_HIVE_REPOSITORY = $(shell jq -r '.hive_repository' .github/workflows/hive-versions.json)
 EEST_HIVE_REF = $(shell jq -r '.hive_ref' .github/workflows/hive-versions.json)
 HIVE_SIM_PARALLELISM ?= 8

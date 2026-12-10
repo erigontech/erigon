@@ -1044,15 +1044,29 @@ func TestErigonGetLatestLogsBlockLogIndex(t *testing.T) {
 			require.Len(t, want, 3)
 			slices.Reverse(want)
 
-			api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+			var bodyCalls int
+			base := newBaseApiForTest(m)
+			base._blockReader = countingBodyReader{base._blockReader, &bodyCalls}
+			api := NewErigonAPI(base, m.DB, nil)
 			if rcache {
 				requirePersistedReceipt(t, m, api.BaseAPI)
 			}
 			got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3})
 			require.NoError(t, err)
 			require.Equal(t, want, got)
+			require.Zero(t, bodyCalls)
 		})
 	}
+}
+
+type countingBodyReader struct {
+	dbservices.FullBlockReader
+	calls *int
+}
+
+func (r countingBodyReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
+	*r.calls++
+	return r.FullBlockReader.BodyWithTransactions(ctx, tx, hash, blockHeight)
 }
 
 func enableHistoricalRCache(t *testing.T) {

@@ -150,6 +150,11 @@ type (
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
 
+	// BlockAccessListHook is called after a block is executed with the block access
+	// list built from its execution. It lets a caller observe the BAL on any fork
+	// (the consensus BAL path runs only once Amsterdam is active), without a build flag.
+	BlockAccessListHook = func(blockNum uint64, bal types.BlockAccessList)
+
 	// GenesisBlockHook is called when the genesis block is being processed.
 	GenesisBlockHook = func(genesis *types.Block, alloc types.GenesisAlloc)
 
@@ -224,6 +229,7 @@ type Hooks struct {
 	OnBlockchainInit    BlockchainInitHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockAccessList   BlockAccessListHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook
 	OnSystemCallStartV2 OnSystemCallStartHookV2
