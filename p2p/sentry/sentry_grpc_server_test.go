@@ -903,6 +903,7 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 		for _, tc := range []struct {
 			requests, forwarded int
 		}{
+			// The second peer gets a fresh burst before the clock advances.
 			{16, 16},
 			{16, 16},
 			{17, 0},

@@ -98,7 +98,8 @@ type PeerInfo struct {
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
-	// Remove cancels the writer before publishing the reason.
+	// Remove cancels the peer context before publishing the reason. A write
+	// already in progress can still finish after the reason becomes visible.
 	removeReason atomic.Pointer[p2p.PeerError]
 	removeOnce   sync.Once
 
@@ -286,8 +287,8 @@ func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 	})
 }
 
-// Async queues f on the peer's worker. size is the number of payload bytes f
-// keeps alive until it has run.
+// Async queues f on the peer's writer. Pass the payload size in bytes.
+// The queue counts those bytes until the task is selected or evicted.
 func (pi *PeerInfo) Async(f func(), size int, logger log.Logger) {
 	pi.enqueueTask(peerTask{run: f, size: size}, logger)
 }
@@ -354,8 +355,8 @@ func (pi *PeerInfo) nextTask() (peerTask, time.Duration, bool) {
 		if delay := reservation.DelayFrom(now); delay > 0 {
 			// Use the reservation to find the wakeup time. Release it so an
 			// evicted reply costs no credit and a later check cannot charge the
-			// same reply twice. Charging at selection also preserves the burst
-			// limit after a slow socket write.
+			// same reply twice. After a slow socket write, the next reply must
+			// fit the credit available when the writer selects it.
 			reservation.CancelAt(now)
 			i = slices.IndexFunc(pi.tasks, func(task peerTask) bool { return !task.pooledReply })
 			if i < 0 {
@@ -469,11 +470,15 @@ func newBlockHashesExceedsCap(payload []byte) bool {
 	return false
 }
 
+// pooledTxRequests forwards requests directly until one must wait for credit.
+// From then on, the worker forwards accepted requests in arrival order, leaving
+// the peer reader free to handle other ETH messages. An incoming request is
+// dropped if it would exceed either queue limit.
 type pooledTxRequests struct {
 	limiter *rate.Limiter
 	send    func([]byte)
 	pending chan []byte
-	bytes   atomic.Int64 // includes the request waiting for its allowance
+	bytes   atomic.Int64 // payload bytes in pending plus the size of the worker's current request
 	worker  sync.WaitGroup
 }
 
@@ -542,6 +547,8 @@ func runPeer(
 		limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
 		send:    func(data []byte) { send(pooledRequestID, peerID, data) },
 	}
+	// Peer removal or server shutdown must wake a worker waiting for credit,
+	// even while the reader is blocked in ReadMsg.
 	pooledCtx, cancelPooled := context.WithCancel(peerInfo.ctx)
 	stopOnShutdown := context.AfterFunc(ctx, cancelPooled)
 	defer func() {
@@ -550,9 +557,9 @@ func runPeer(
 		pooled.worker.Wait()
 	}()
 
-	// prev is the previous iteration's message. Its bytes are cloned into
-	// whatever was forwarded, so it is released once the next iteration starts
-	// or the loop returns.
+	// ReadMsg may return a pooled buffer. Copy its payload before forwarding
+	// a message or queuing a request so the reader can release the original
+	// on the next iteration or when the loop returns.
 	var prev p2p.Msg
 	defer func() { prev.Release() }()
 	for {
