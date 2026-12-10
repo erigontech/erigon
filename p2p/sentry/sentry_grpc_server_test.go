@@ -901,12 +901,14 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, tc := range []struct {
-			requests, forwarded int
+			requests       int
+			hasSubscribers bool
+			wantForwarded  int
 		}{
+			{requests: 16, hasSubscribers: true, wantForwarded: 16},
 			// The second peer gets a fresh burst before the clock advances.
-			{16, 16},
-			{16, 16},
-			{17, 0},
+			{requests: 16, hasSubscribers: true, wantForwarded: 16},
+			{requests: 17, hasSubscribers: false, wantForwarded: 0},
 		} {
 			peer, id := newTestPeerInfoWithEth(t)
 			rw := NewMockMsgReadWriter()
@@ -920,9 +922,9 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 				rw, peer, func(msgID sentryproto.MessageId, _ [64]byte, _ []byte) {
 					require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, msgID)
 					forwarded++
-				}, func(sentryproto.MessageId) bool { return tc.forwarded > 0 }, log.Root())
+				}, func(sentryproto.MessageId) bool { return tc.hasSubscribers }, log.Root())
 			require.ErrorIs(t, peerErr.Err, io.EOF)
-			require.Equal(t, tc.forwarded, forwarded)
+			require.Equal(t, tc.wantForwarded, forwarded)
 			require.Equal(t, start, time.Now())
 		}
 	})
@@ -932,7 +934,11 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		peer, id := newTestPeerInfoWithEth(t)
 		rw := peer.rw.(*RLPReadWriter)
-		const requests = 40
+		const (
+			requests = 40
+			burst    = 16
+			interval = 250 * time.Millisecond
+		)
 		rw.readCh = make(chan p2p.Msg, requests+1)
 		for i := range requests {
 			rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{byte(i)}}
@@ -954,12 +960,12 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		require.True(t, headers, "a block reply can pass a full burst of transaction requests")
-		require.Len(t, forwarded, 16)
-		time.Sleep(250 * time.Millisecond)
+		require.True(t, headers, "block headers arrive while excess transaction requests wait for credit")
+		require.Len(t, forwarded, burst)
+		time.Sleep(interval)
 		synctest.Wait()
-		require.Len(t, forwarded, 17)
-		time.Sleep(23 * 250 * time.Millisecond)
+		require.Len(t, forwarded, burst+1)
+		time.Sleep((requests - burst - 1) * interval)
 		synctest.Wait()
 		require.Len(t, forwarded, requests)
 		for i := range requests {
@@ -969,7 +975,7 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{requests}}
 		synctest.Wait()
 		peer.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(interval)
 		synctest.Wait()
 		require.Empty(t, forwarded, "removing the peer cancels a deferred request")
 	})

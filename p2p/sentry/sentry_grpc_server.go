@@ -339,14 +339,14 @@ func (pi *PeerInfo) removeTaskLocked(i int) peerTask {
 // bandwidth, other message types can pass it. Keeping pooled replies in order
 // prevents smaller replies from starving a larger one.
 //
-// With no ready task, the delay is the wait for credit, or zero for an empty
-// queue. The final result is false only when the queue is empty and the peer
-// context has been canceled.
-func (pi *PeerInfo) nextTask() (peerTask, time.Duration, bool) {
+// With no ready task, retryAfter is the wait for credit, or zero for an empty
+// queue. The writer is done once the peer context is canceled and the queue
+// is empty.
+func (pi *PeerInfo) nextTask() (run func(), retryAfter time.Duration, done bool) {
 	pi.lock.Lock()
 	defer pi.lock.Unlock()
 	if len(pi.tasks) == 0 {
-		return peerTask{}, 0, pi.ctx.Err() == nil
+		return nil, 0, pi.ctx.Err() != nil
 	}
 	i := 0
 	if pi.tasks[0].pooledReply && pi.ctx.Err() == nil {
@@ -360,30 +360,30 @@ func (pi *PeerInfo) nextTask() (peerTask, time.Duration, bool) {
 			reservation.CancelAt(now)
 			i = slices.IndexFunc(pi.tasks, func(task peerTask) bool { return !task.pooledReply })
 			if i < 0 {
-				return peerTask{}, delay, true
+				return nil, delay, false
 			}
 		}
 	}
-	return pi.removeTaskLocked(i), 0, true
+	return pi.removeTaskLocked(i).run, 0, false
 }
 
 func (pi *PeerInfo) runTasks() {
 	var timer *time.Timer
 	for {
-		task, delay, open := pi.nextTask()
-		if !open {
+		run, retryAfter, done := pi.nextTask()
+		if done {
 			return
 		}
-		if task.run != nil {
-			task.run()
+		if run != nil {
+			run()
 			continue
 		}
 		var credit <-chan time.Time
-		if delay > 0 {
+		if retryAfter > 0 {
 			if timer == nil {
-				timer = time.NewTimer(delay)
+				timer = time.NewTimer(retryAfter)
 			} else {
-				timer.Reset(delay)
+				timer.Reset(retryAfter)
 			}
 			credit = timer.C
 		}
