@@ -1099,7 +1099,7 @@ func (g *GossipManager) TopicReceiverForTest(t *testing.T, name string) func(pee
 	}
 }
 
-func TestVersionBoundsIgnoreMessagesOutsideTheServiceForks(t *testing.T) {
+func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 	const fuluEpoch, gloasEpoch = 10, 20
 	tests := []struct {
 		name          string
@@ -1108,7 +1108,8 @@ func TestVersionBoundsIgnoreMessagesOutsideTheServiceForks(t *testing.T) {
 		currentEpoch  uint64
 		want          pubsub.ValidationResult
 	}{
-		{"gloas topic before the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch - 1, pubsub.ValidationIgnore},
+		// The service applies the clock disparity allowance to a message on the new digest just before the fork.
+		{"gloas topic before the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch - 1, pubsub.ValidationAccept},
 		{"gloas topic from the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch, pubsub.ValidationAccept},
 		{"electra topic before fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch - 1, pubsub.ValidationAccept},
 		{"electra topic from fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationIgnore},

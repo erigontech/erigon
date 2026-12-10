@@ -46,7 +46,7 @@ func (b versionBound) apply(s *GossipService) {
 	}
 }
 
-// WithBeginVersion limits the service to forks from begin on: both its messages and its subscriptions.
+// WithBeginVersion limits the service to the fork digests from begin on.
 func WithBeginVersion(begin clparams.StateVersion) ServiceOption {
 	return versionBound{begin: begin}
 }
@@ -57,10 +57,12 @@ func WithEndVersion(end clparams.StateVersion) ServiceOption {
 }
 
 type GossipService struct {
-	Service      serviceintf.Service[any]
-	conditions   []ConditionFunc
-	names        []string
-	validator    pubsub.ValidatorEx
+	Service    serviceintf.Service[any]
+	conditions []ConditionFunc
+	names      []string
+	validator  pubsub.ValidatorEx
+	// beginVersion only limits which fork digests are joined: a message on a joined digest that arrives just
+	// before its fork must reach the service, which applies the clock disparity allowance.
 	beginVersion clparams.StateVersion
 	// endVersion is zero when the service has no end.
 	endVersion clparams.StateVersion
@@ -71,7 +73,7 @@ func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {
 }
 
 func (s *GossipService) SatisfiesConditions(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-	if !s.inVersionRange(curVersion) {
+	if s.endVersion != 0 && curVersion >= s.endVersion {
 		return false
 	}
 	for _, condition := range s.conditions {

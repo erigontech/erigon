@@ -715,9 +715,6 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 					allTopics := g.subscriptions.AllTopics()
 					for _, topic := range allTopics {
 						if strings.Contains(topic, oldForkDigest) {
-							if err := g.subscriptions.Unsubscribe(topic); err != nil {
-								log.Warn("[GossipManager] failed to unsubscribe from old topic", "topic", topic, "err", err)
-							}
 							if err := g.subscriptions.Remove(topic); err != nil {
 								log.Warn("[GossipManager] failed to remove old topic", "topic", topic, "err", err)
 							}
