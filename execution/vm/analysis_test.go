@@ -92,13 +92,13 @@ func TestValidJumpdestKeepsAnalysisForALoopingFrame(t *testing.T) {
 	t.Parallel()
 	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(JUMPDEST), byte(PUSH0), byte(JUMP)}
-	for range 100 {
+	for jump := 1; jump <= 100; jump++ {
 		if !contract.validJumpdest(uint256.NewInt(0)) {
 			t.Fatal("dest 0: expected a JUMPDEST")
 		}
-	}
-	if contract.analysis == nil {
-		t.Fatal("a frame that jumps many times should keep an analysis")
+		if analysed := contract.analysis != nil; analysed != (jump > maxJumpsWithoutAnalysis) {
+			t.Fatalf("jump %d: analysed %v", jump, analysed)
+		}
 	}
 }
 
