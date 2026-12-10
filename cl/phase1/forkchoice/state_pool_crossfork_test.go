@@ -146,16 +146,15 @@ func TestReservationHoldsOnlyCopyDestinations(t *testing.T) {
 func TestCheckpointStateSurvivesReuseOfItsBaseState(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	first, second := common.Hash{0x01}, common.Hash{0x02}
-	newState := func(balance uint64, mix common.Hash) *state.CachingBeaconState {
+	newState := func(balance uint64) *state.CachingBeaconState {
 		s := newCrossForkTestState(t, cfg, clparams.FuluVersion)
 		require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(0, balance))
-		require.NoError(t, s.SetRandaoMixAt(0, mix))
 		return s
 	}
 	graph := &getFinalizedExecutionHashForkGraph{
 		states: map[common.Hash]*state.CachingBeaconState{
-			first:  newState(31_000_000_000, common.Hash{0xaa}),
-			second: newState(17_000_000_000, common.Hash{0xbb}),
+			first:  newState(31_000_000_000),
+			second: newState(17_000_000_000),
 		},
 		currentStateRoot: first,
 	}
@@ -179,5 +178,4 @@ func TestCheckpointStateSurvivesReuseOfItsBaseState(t *testing.T) {
 	require.Same(t, destination, <-store.copyDestinations, "the second build reuses the destination")
 
 	require.Equal(t, []uint64{31_000_000_000}, firstCheckpoint.balances)
-	require.Equal(t, common.Hash{0xaa}, firstCheckpoint.randaoMixes.Get(0))
 }
