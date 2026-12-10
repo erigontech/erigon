@@ -1115,14 +1115,10 @@ func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes
 			return fmt.Errorf("%s count %d exceeds limit %d", check.name, check.count, check.limit)
 		}
 	}
-	return validateExecutionRequestsLimits(cfg, body.ParentExecutionRequests)
-}
-
-func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *cltypes.ExecutionRequests) error {
-	if cfg == nil || requests == nil {
+	if body.ParentExecutionRequests == nil {
 		return errors.New("missing execution requests")
 	}
-	return requests.ValidateForConfig(cfg)
+	return body.ParentExecutionRequests.ValidateForConfig(cfg)
 }
 
 // publishBlockGossipEvent publishes a block event which has not been processed yet

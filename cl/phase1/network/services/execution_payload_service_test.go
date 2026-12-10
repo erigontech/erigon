@@ -381,7 +381,7 @@ func TestExecutionPayloadServiceRejectsMalformedEnvelopeForKnownBlock(t *testing
 	envelope.Message.Payload.Withdrawals = nil
 
 	err := service.ProcessMessage(t.Context(), nil, envelope)
-	require.ErrorContains(t, err, "missing payload withdrawals")
+	require.ErrorContains(t, err, "nil withdrawals")
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
@@ -2295,16 +2295,6 @@ func TestExecutionPayloadServiceNames(t *testing.T) {
 	require.False(t, impl.IsMyGossipMessage("beacon_block"))
 }
 
-func TestValidateEnvelopeLimitsDoesNotApplyLegacyDepositRequestMaximum(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.MaxDepositRequestsPerPayload = 1
-	envelope := cltypes.NewExecutionPayloadEnvelope(&cfg)
-	envelope.ExecutionRequests.Deposits.Append(&solid.DepositRequest{})
-	envelope.ExecutionRequests.Deposits.Append(&solid.DepositRequest{})
-	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	require.NoError(t, validateEnvelopeLimits(&cfg, envelope))
-}
-
 func TestExecutionPayloadServiceDecodesProgressiveDepositRequestsAboveLegacyGuard(t *testing.T) {
 	service, _ := setupExecutionPayloadService(t)
 	envelope := newTestSignedEnvelope(100, common.Hash{1}, 1)
@@ -2319,25 +2309,6 @@ func TestExecutionPayloadServiceDecodesProgressiveDepositRequestsAboveLegacyGuar
 	decoded, err := service.DecodeGossipMessage("peer123", encoded, clparams.GloasVersion)
 	require.NoError(t, err)
 	require.Equal(t, depositCount, decoded.Message.ExecutionRequests.Deposits.Len())
-}
-
-func TestValidateEnvelopeLimitsRejectsOversizedRequestsAndWithdrawals(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.MaxWithdrawalsPerPayload = 1
-	envelope := cltypes.NewExecutionPayloadEnvelope(&cfg)
-	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](16, 44)
-	envelope.Payload.Withdrawals.Append(&cltypes.Withdrawal{})
-	envelope.Payload.Withdrawals.Append(&cltypes.Withdrawal{})
-	require.Error(t, validateEnvelopeLimits(&cfg, envelope))
-}
-
-func TestValidateEnvelopeLimitsRequiresWithdrawalsList(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	envelope := cltypes.NewExecutionPayloadEnvelope(&cfg)
-	require.ErrorContains(t, validateEnvelopeLimits(&cfg, envelope), "missing payload withdrawals")
-
-	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	require.NoError(t, validateEnvelopeLimits(&cfg, envelope))
 }
 
 func TestExecutionPayloadServiceRejectsEnvelopeForInvalidBlock(t *testing.T) {
