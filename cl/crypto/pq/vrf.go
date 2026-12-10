@@ -28,7 +28,5 @@ func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
 	if len(proof) != VRFProofSize {
 		return fmt.Errorf("pq: VRF proof length is %d, want %d", len(proof), VRFProofSize)
 	}
-	var nativeProof leanpq.VrfProof
-	copy(nativeProof[:], proof)
-	return leanpq.VrfVerify(root, slot, nativeProof)
+	return leanpq.VrfVerify(root, slot, leanpq.VrfProof(proof))
 }
