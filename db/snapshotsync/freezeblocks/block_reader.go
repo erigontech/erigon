@@ -848,21 +848,47 @@ func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, ha
 // BodyWithRawTransactions is BodyWithTransactions with each transaction left in its binary
 // (canonical EIP-2718) encoding instead of decoded.
 func (r *BlockReader) BodyWithRawTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.RawBody, error) {
-	return readBody(ctx, r, tx, hash, blockHeight, rawdb.ReadRawBody,
-		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.RawBody, error) {
-			txs := make([][]byte, txCount)
-			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(i uint32, _, stored []byte) error {
-				txn, err := types.BinaryFromStoredTxn(stored)
-				if err != nil {
-					return err
-				}
-				txs[i] = bytes.Clone(txn)
-				return nil
+	var txs [][]byte
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		txs = make([][]byte, 0, txCount)
+		return func(stored []byte) error {
+			txn, err := types.BinaryFromStoredTxn(stored)
+			if err != nil {
+				return err
+			}
+			txs = append(txs, bytes.Clone(txn))
+			return nil
+		}
+	})
+	if err != nil || body == nil {
+		return nil, err
+	}
+	return &types.RawBody{Transactions: txs, Uncles: body.Uncles, Withdrawals: body.Withdrawals}, nil
+}
+
+// readStoredTxns finds the body like readBody and calls each(txCount) once per body read, then
+// the function it returns with the stored encoding of each txn; the encoding is only valid during that call.
+func readStoredTxns(ctx context.Context, r *BlockReader, tx kv.Getter, hash common.Hash, blockHeight uint64, each func(txCount uint32) func(stored []byte) error) (*types.Body, error) {
+	return readBody(ctx, r, tx, hash, blockHeight,
+		func(tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
+			body, firstTxId, txCount := rawdb.ReadBody(tx, hash, blockHeight)
+			if body == nil {
+				return nil, nil
+			}
+			fn := each(txCount)
+			return body, tx.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, stored []byte) error {
+				return fn(stored)
+			})
+		},
+		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+			fn := each(txCount)
+			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
+				return fn(stored)
 			})
 			if err != nil || !ok {
 				return nil, err
 			}
-			return &types.RawBody{Transactions: txs, Uncles: body.Uncles, Withdrawals: body.Withdrawals}, nil
+			return body, nil
 		})
 }
 
@@ -955,37 +981,18 @@ func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Has
 			txnRlpBufPool.Put(buf)
 		}
 	}()
-	add := func(stored []byte) error {
-		start := len(items)
-		var err error
-		items, err = types.AppendRlpFromStoredTxn(items, stored)
-		if err != nil {
-			return err
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		txns = make([][]byte, 0, txCount)
+		return func(stored []byte) error {
+			start := len(items)
+			var err error
+			if items, err = types.AppendRlpFromStoredTxn(items, stored); err != nil {
+				return err
+			}
+			txns = append(txns, items[start:])
+			return nil
 		}
-		txns = append(txns, items[start:])
-		return nil
-	}
-	body, err := readBody(ctx, r, tx, hash, blockHeight,
-		func(tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
-			dbBody, firstTxId, txCount := rawdb.ReadBody(tx, hash, blockHeight)
-			if dbBody == nil {
-				return nil, nil
-			}
-			txns = make([][]byte, 0, txCount)
-			return dbBody, tx.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, stored []byte) error {
-				return add(stored)
-			})
-		},
-		func(snapshotBody *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
-			txns = make([][]byte, 0, txCount)
-			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
-				return add(stored)
-			})
-			if err != nil || !ok {
-				return nil, err
-			}
-			return snapshotBody, nil
-		})
+	})
 	if err != nil {
 		return nil, err
 	}

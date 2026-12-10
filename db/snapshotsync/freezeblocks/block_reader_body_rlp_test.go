@@ -17,6 +17,7 @@
 package freezeblocks
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -24,6 +25,10 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/race"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -82,4 +87,44 @@ func TestBodyRlpAllocations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBodyRlpServesStoredTxnBytes(t *testing.T) {
+	var legacy bytes.Buffer
+	require.NoError(t, makeBodyRlpTransactions(t)[120].MarshalBinary(&legacy))
+	fields, _, err := rlp.SplitList(legacy.Bytes())
+	require.NoError(t, err)
+	_, _, afterNonce, err := rlp.Split(fields)
+	require.NoError(t, err)
+	fields = append([]byte{0x82, 0x00, 0x05}, afterNonce...) // nonce 5 with a leading zero byte
+	nonCanonical := make([]byte, rlp.ListPrefixLen(len(fields)), rlp.ListPrefixLen(len(fields))+len(fields))
+	rlp.EncodeListPrefixToBuf(len(fields), nonCanonical)
+	nonCanonical = append(nonCanonical, fields...)
+	_, err = types.DecodeTransaction(nonCanonical)
+	require.Error(t, err)
+
+	t.Run("non-canonical field", func(t *testing.T) {
+		want, err := rlp.EncodeToBytes(&types.RawBody{Transactions: [][]byte{nonCanonical}})
+		require.NoError(t, err)
+		got, err := bodyRlpOfStoredTxns(t, nonCanonical)
+		require.NoError(t, err)
+		require.Equal(t, want, []byte(got))
+	})
+	t.Run("malformed framing", func(t *testing.T) {
+		got, err := bodyRlpOfStoredTxns(t, legacy.Bytes(), []byte{types.DynamicFeeTxType, 0xc0})
+		require.Error(t, err)
+		require.Nil(t, got)
+	})
+}
+
+func bodyRlpOfStoredTxns(t *testing.T, stored ...[]byte) (rlp.RawValue, error) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		_, err := rawdb.WriteRawBody(tx, common.Hash{}, 1, &types.RawBody{Transactions: stored})
+		return err
+	}))
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	return NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()).BodyRlp(t.Context(), tx, common.Hash{}, 1)
 }
