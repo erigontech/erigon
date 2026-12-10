@@ -44,7 +44,6 @@ type witnessBed struct {
 	v3State  []byte
 	accounts [][]byte
 	slots    [][]byte
-	tmpDir   string
 }
 
 type witnessKeys struct {
@@ -64,7 +63,7 @@ func (k witnessKeys) touch(u *commitment.Updates) {
 func newWitnessBed(t testing.TB, ops []commitmenttest.Op) *witnessBed {
 	t.Helper()
 	ctx := context.Background()
-	b := &witnessBed{hphMem: runner.NewMemory(runner.ContextSpec{}), v3Mem: runner.NewMemory(runner.ContextSpec{}), tmpDir: t.TempDir()}
+	b := &witnessBed{hphMem: runner.NewMemory(runner.ContextSpec{}), v3Mem: runner.NewMemory(runner.ContextSpec{})}
 	b.hphMem.Apply(ops)
 	b.v3Mem.Apply(ops)
 	for _, op := range ops {
@@ -104,7 +103,7 @@ func (b *witnessBed) hphWitness(t testing.TB, keys witnessKeys, exclusion bool) 
 	reader, _ := b.hphMem.Open(ctx)
 	hph := v2.NewHexPatriciaHashed(length.Addr, reader, commitment.DefaultTrieConfig())
 	require.NoError(t, hph.SetState(b.hphState))
-	u := commitment.NewUpdates(commitment.ModeUpdate, b.tmpDir, commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeUpdate, "", commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	byHash, proved, root, err := hph.WitnessesByHash(ctx, u, exclusion)
@@ -120,7 +119,7 @@ func (b *witnessBed) v3Witness(t testing.TB, keys witnessKeys, exclusion bool) [
 	tr := b.openV3(ctx)
 	_, _, err := tr.RestoreState(b.v3State)
 	require.NoError(t, err)
-	u := commitment.NewUpdates(commitment.ModeCollect, b.tmpDir, commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	byHash, proved, root, err := tr.WitnessesByHash(ctx, u, exclusion)
@@ -136,7 +135,7 @@ func (b *witnessBed) v3NativeWitness(t testing.TB, keys witnessKeys, exclusion b
 	tr := b.openV3(ctx)
 	_, _, err := tr.RestoreState(b.v3State)
 	require.NoError(t, err)
-	u := commitment.NewUpdates(commitment.ModeCollect, b.tmpDir, commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	nodes, root, err := tr.WitnessNodes(ctx, u, exclusion)
@@ -181,33 +180,18 @@ func randomWitnessAccount(rng *rand.Rand) *commitmenttest.AccountValue {
 	return &value
 }
 
-// craftKey draws random keys until keccak(key) starts with the nibble prefix: an account path, or the storage half of a slot path.
 func craftKey(rng *rand.Rand, size int, prefix []byte) []byte {
 	key := make([]byte, size)
 	for {
 		_, _ = rng.Read(key)
-		if hashHasNibblePrefix(crypto.Keccak256Hash(key), prefix) {
+		h := crypto.Keccak256Hash(key)
+		if PackedMatches(h[:PackedLen(len(prefix))], prefix) {
 			return key
 		}
 	}
 }
 
-func hashHasNibblePrefix(h [32]byte, prefix []byte) bool {
-	for i, nibble := range prefix {
-		if h[i/2]>>(4*(1-i%2))&0xf != nibble {
-			return false
-		}
-	}
-	return true
-}
-
 func accountNibbles(addr []byte) []byte { return commitment.KeyToHexNibbleHash(addr) }
-
-func slotNibbles(addr []byte) func([]byte) []byte {
-	return func(slot []byte) []byte {
-		return commitment.KeyToHexNibbleHash(append(bytes.Clone(addr), slot...))[64:]
-	}
-}
 
 type witnessShape struct {
 	name            string
@@ -281,7 +265,7 @@ func witnessKeySet(rng *rand.Rand, b *witnessBed) witnessKeys {
 		}
 		slot := b.slots[rng.Intn(len(b.slots))]
 		addr := slot[:length.Addr]
-		near := slotNibbles(addr)(slot[length.Addr:])
+		near := commitment.KeyToNibblizedHash(slot[length.Addr:])
 		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, near[:rng.Intn(3)])...))
 	}
 	edges := witnessEdgeKeys(rng, b)
@@ -319,7 +303,7 @@ func witnessEdgeKeys(rng *rand.Rand, b *witnessBed) witnessKeys {
 		}
 		slot := b.slots[rng.Intn(len(b.slots))]
 		addr := slot[:length.Addr]
-		near := slotNibbles(addr)(slot[length.Addr:])
+		near := commitment.KeyToNibblizedHash(slot[length.Addr:])
 		prefix := append(bytes.Clone(near[:depth]), (near[depth]+1+byte(rng.Intn(15)))%16)
 		keys.plain = append(keys.plain, append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix)...))
 	}
@@ -570,7 +554,7 @@ func collapseBatch(rng *rand.Rand, b *witnessBed) []commitmenttest.Op {
 		if len(b.slots) != 0 && rng.Intn(2) == 0 {
 			slot := b.slots[rng.Intn(len(b.slots))]
 			if bytes.Equal(slot[:length.Addr], addr) {
-				prefix = slotNibbles(addr)(slot[length.Addr:])[:1+rng.Intn(2)]
+				prefix = commitment.KeyToNibblizedHash(slot[length.Addr:])[:1+rng.Intn(2)]
 			}
 		}
 		ops = append(ops, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, prefix)...), Storage: commitmenttest.RandomStorage(rng)})

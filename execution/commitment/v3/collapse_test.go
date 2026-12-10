@@ -105,11 +105,10 @@ func accountCollapseEvent(a, b []byte) collapseTestEvent {
 
 func storageCollapseEvent(addr, slot, other []byte) collapseTestEvent {
 	addrPath := accountNibbles(addr)
-	slotPath := slotNibbles(addr)
-	otherPath := slotPath(other)
+	otherPath := commitment.KeyToNibblizedHash(other)
 	return collapseTestEvent{
 		sibling: slices.Concat(addrPath, otherPath),
-		prefix:  slices.Concat(addrPath, commonNibblePrefix(slotPath(slot), otherPath)),
+		prefix:  slices.Concat(addrPath, commonNibblePrefix(commitment.KeyToNibblizedHash(slot), otherPath)),
 	}
 }
 
