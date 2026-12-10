@@ -44,22 +44,33 @@ func TestGetShuffledIndicies(t *testing.T) {
 	mainShuffle := []uint32{1, 2, 3}
 	lookaheadShuffle := []uint32{3, 2, 1}
 
-	t.Run("rejects non-one MinSeedLookahead", func(t *testing.T) {
-		for _, lookahead := range []uint64{0, 2} {
-			useFreshCaches(t)
-			cfg := clparams.MainnetBeaconConfig
-			cfg.MinSeedLookahead = lookahead
-			caches.ShuffledIndiciesCacheGlobal.Put(2, blockRoot, mainShuffle)
-			caches.LookaheadShuffledIndiciesCacheGlobal.Put(2, stateRoot, lookaheadShuffle)
+	t.Run("skips when MinSeedLookahead or MaxSeedLookahead is zero", func(t *testing.T) {
+		cases := []struct {
+			name string
+			min  uint64
+			max  uint64
+		}{
+			{name: "MinSeedLookahead zero", min: 0, max: clparams.MainnetBeaconConfig.MaxSeedLookahead},
+			{name: "MaxSeedLookahead zero", min: 1, max: 0},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				useFreshCaches(t)
+				cfg := clparams.MainnetBeaconConfig
+				cfg.MinSeedLookahead = tc.min
+				cfg.MaxSeedLookahead = tc.max
+				caches.ShuffledIndiciesCacheGlobal.Put(2, blockRoot, mainShuffle)
+				caches.LookaheadShuffledIndiciesCacheGlobal.Put(2, stateRoot, lookaheadShuffle)
 
-			called := false
-			got, ok := caches.GetShuffledIndicies(&cfg, 2, func(uint64) (common.Hash, common.Hash, bool) {
-				called = true
-				return blockRoot, stateRoot, true
+				called := false
+				got, ok := caches.GetShuffledIndicies(&cfg, 2, func(uint64) (common.Hash, common.Hash, bool) {
+					called = true
+					return blockRoot, stateRoot, true
+				})
+				require.False(t, ok)
+				require.Nil(t, got)
+				require.False(t, called)
 			})
-			require.False(t, ok)
-			require.Nil(t, got)
-			require.False(t, called)
 		}
 	})
 
@@ -85,19 +96,22 @@ func TestGetShuffledIndicies(t *testing.T) {
 	})
 
 	t.Run("uses expected key slot and prefers main over lookahead", func(t *testing.T) {
-		useFreshCaches(t)
-		cfg := clparams.MainnetBeaconConfig
-		caches.ShuffledIndiciesCacheGlobal.Put(3, blockRoot, mainShuffle)
-		caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
+		for _, lookahead := range []uint64{1, 2} {
+			useFreshCaches(t)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.MinSeedLookahead = lookahead
+			caches.ShuffledIndiciesCacheGlobal.Put(3, blockRoot, mainShuffle)
+			caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
 
-		var gotSlot uint64
-		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(slot uint64) (common.Hash, common.Hash, bool) {
-			gotSlot = slot
-			return blockRoot, stateRoot, true
-		})
-		require.True(t, ok)
-		require.Equal(t, 2*cfg.SlotsPerEpoch-1, gotSlot)
-		require.Equal(t, mainShuffle, got)
+			var gotSlot uint64
+			got, ok := caches.GetShuffledIndicies(&cfg, 3, func(slot uint64) (common.Hash, common.Hash, bool) {
+				gotSlot = slot
+				return blockRoot, stateRoot, true
+			})
+			require.True(t, ok)
+			require.Equal(t, 2*cfg.SlotsPerEpoch-1, gotSlot)
+			require.Equal(t, mainShuffle, got)
+		}
 	})
 
 	t.Run("falls back to lookahead cache", func(t *testing.T) {

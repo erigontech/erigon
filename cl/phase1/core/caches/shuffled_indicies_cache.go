@@ -48,7 +48,7 @@ func GetShuffledIndicies(
 	epoch uint64,
 	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
 ) ([]uint32, bool) {
-	if cfg == nil || cfg.MinSeedLookahead != 1 || epoch < 2 || cfg.SlotsPerEpoch == 0 {
+	if cfg == nil || cfg.MinSeedLookahead == 0 || cfg.MaxSeedLookahead == 0 || epoch < 2 || cfg.SlotsPerEpoch == 0 {
 		return nil, false
 	}
 	blockRoot, stateRoot, ok := rootsAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)

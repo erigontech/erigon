@@ -1225,7 +1225,7 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
 }
 
-func newHeadEpochCommitteeStateTestFixture(t *testing.T, minSeedLookahead uint64) (*ForkChoiceStore, common.Hash, uint64, *checkpointState, common.Hash, common.Hash, []uint32) {
+func newHeadEpochCommitteeStateTestFixture(t *testing.T, minSeedLookahead uint64, emptyEpoch1 bool) (*ForkChoiceStore, common.Hash, uint64, *checkpointState, common.Hash, []uint32) {
 	t.Helper()
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	cfg := *f.beaconCfg
@@ -1240,16 +1240,20 @@ func newHeadEpochCommitteeStateTestFixture(t *testing.T, minSeedLookahead uint64
 	graph.headers[decisionRoot] = decisionBlock.SignedBeaconBlockHeader().Header
 	graph.blocks[decisionRoot] = decisionBlock
 
-	laterRoot := common.Hash{0xdd, 0x02}
-	laterBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
-	laterBlock.Block.Slot = cfg.SlotsPerEpoch
-	laterBlock.Block.ParentRoot = decisionRoot
-	graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
-	graph.blocks[laterRoot] = laterBlock
+	headParent := decisionRoot
+	if !emptyEpoch1 {
+		laterRoot := common.Hash{0xdd, 0x02}
+		laterBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+		laterBlock.Block.Slot = cfg.SlotsPerEpoch
+		laterBlock.Block.ParentRoot = decisionRoot
+		graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
+		graph.blocks[laterRoot] = laterBlock
+		headParent = laterRoot
+	}
 
 	headBlock := graph.blocks[headRoot]
 	headBlock.Block.Slot = 2*cfg.SlotsPerEpoch + 8
-	headBlock.Block.ParentRoot = laterRoot
+	headBlock.Block.ParentRoot = headParent
 	graph.headers[headRoot] = headBlock.SignedBeaconBlockHeader().Header
 
 	previous := caches.ShuffledIndiciesCacheGlobal
@@ -1260,12 +1264,11 @@ func newHeadEpochCommitteeStateTestFixture(t *testing.T, minSeedLookahead uint64
 	for i := range planted {
 		planted[i] = uint32(len(planted) - 1 - i)
 	}
-	return f, headRoot, headBlock.Block.Slot, justifiedState, decisionRoot, laterRoot, planted
+	return f, headRoot, headBlock.Block.Slot, justifiedState, decisionRoot, planted
 }
 
 func TestHeadEpochCommitteeStateSkipsSharedShuffleCacheWhenMinSeedLookaheadIsZero(t *testing.T) {
-	f, headRoot, headSlot, justifiedState, decisionRoot, laterRoot, planted := newHeadEpochCommitteeStateTestFixture(t, 0)
-	caches.ShuffledIndiciesCacheGlobal.Put(2, laterRoot, planted)
+	f, headRoot, headSlot, justifiedState, decisionRoot, planted := newHeadEpochCommitteeStateTestFixture(t, 0, true)
 	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, planted)
 
 	got := f.headEpochCommitteeState(headRoot, headSlot, justifiedState)
@@ -1274,10 +1277,19 @@ func TestHeadEpochCommitteeStateSkipsSharedShuffleCacheWhenMinSeedLookaheadIsZer
 }
 
 func TestHeadEpochCommitteeStateUsesSharedShuffleCacheWhenMinSeedLookaheadIsOne(t *testing.T) {
-	f, headRoot, headSlot, justifiedState, decisionRoot, _, planted := newHeadEpochCommitteeStateTestFixture(t, 1)
+	f, headRoot, headSlot, justifiedState, decisionRoot, planted := newHeadEpochCommitteeStateTestFixture(t, 1, false)
 	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, planted)
 
 	got := f.headEpochCommitteeState(headRoot, headSlot, justifiedState)
+	require.Equal(t, planted, got.shuffledSet)
+}
+
+func TestHeadEpochCommitteeStateUsesSharedShuffleCacheWhenMinSeedLookaheadIsTwo(t *testing.T) {
+	f, headRoot, headSlot, justifiedState, decisionRoot, planted := newHeadEpochCommitteeStateTestFixture(t, 2, false)
+	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, planted)
+
+	got := f.headEpochCommitteeState(headRoot, headSlot, justifiedState)
+	require.NotSame(t, justifiedState, got)
 	require.Equal(t, planted, got.shuffledSet)
 }
 
