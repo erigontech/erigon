@@ -302,6 +302,7 @@ type ApiHandler struct {
 	pqBlockProofs pqBlockPacker
 	pqAggregates  pqAggregateSource
 	telemetry     *telemetry.CL
+	pqTelemetry   *telemetry.PQ
 }
 
 // pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
@@ -458,6 +459,10 @@ func NewApiHandler(
 
 func (a *ApiHandler) SetTelemetry(cl *telemetry.CL) {
 	a.telemetry = cl
+}
+
+func (a *ApiHandler) SetPQTelemetry(pq *telemetry.PQ) {
+	a.pqTelemetry = pq
 }
 
 func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(

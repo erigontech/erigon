@@ -619,7 +619,10 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ); err != nil {
+		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof))
+		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ)
+		publication.Abandon()
+		if err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish aggregate and proof to gossip", "err", err)
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}

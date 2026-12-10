@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/gossip"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
@@ -143,7 +144,10 @@ func TestPoolAggregatesAndProofsPQ(t *testing.T) {
 			return nil
 		})
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), digest, gomock.Any(), wantSSZ).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), digest, gossip.TopicNameBeaconAggregateAndProof, wantSSZ).DoAndReturn(
+		func(ctx context.Context, _ common.Bytes4, name string, _ []byte) error {
+			return gossipPublish(ctx, name, nil)
+		})
 	h := &ApiHandler{
 		logger:                    log.Root(),
 		ethClock:                  clock,
@@ -151,11 +155,14 @@ func TestPoolAggregatesAndProofsPQ(t *testing.T) {
 		aggregateAndProofsService: service,
 		gossipManager:             gossipManager,
 	}
+	pq, take := newTestPQTelemetry(t)
+	h.SetPQTelemetry(pq)
 
 	body := fmt.Sprintf(`[{"message":{"aggregator_index":"5","aggregate":{"aggregation_bits":"0x0b","data":%s,"committee_bits":"0x0200"},"proof":%q},"signature":%q}]`,
 		pqAttestationDataJSON, hexutil.Encode(proof.Bytes()), hexutil.Encode(want.XMSSSignature))
 	recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.PQVersion, body)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, []string{"pq/accepted"}, take())
 
 	// A BLS aggregate for a PQ slot is a failure of that aggregate, not a server error.
 	body = fmt.Sprintf(`[{"message":{"aggregator_index":"5","aggregate":{"aggregation_bits":"0x0b","data":%s,"committee_bits":"0x0200"},"selection_proof":%q},"signature":%q}]`,

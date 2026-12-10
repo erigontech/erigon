@@ -1,12 +1,9 @@
 package p2p
 
 import (
-	"crypto/sha256"
-
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/utils"
 )
 
 // Spec:BeaconConfig()
@@ -28,11 +25,5 @@ func (p *p2pManager) msgId(pmsg *pubsubpb.Message) string {
 	} else {
 		payload = decoded
 	}
-	h := sha256.New()
-	h.Write(domain[:])
-	h.Write(utils.Uint64ToLE(uint64(len(topic))))
-	h.Write([]byte(topic))
-	h.Write(payload)
-	sum := h.Sum(nil)
-	return string(sum[:20])
+	return gossip.MessageID(domain, topic, payload)
 }

@@ -35,12 +35,12 @@ func TestCLPublicationOfABuiltBlock(t *testing.T) {
 	cl.Built(83, common.Hash{9})
 
 	ctx, p := cl.SubmitBlock(context.Background(), block, common.Hash{9})
-	require.Nil(t, Invoke(ctx, gossip.TopicNameExecutionPayload, envelopeTopic), "a publication is claimed by its own topic only")
-	claimed := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic)
+	require.Nil(t, Invoke(ctx, gossip.TopicNameExecutionPayload, envelopeTopic, 1), "a publication is claimed by its own topic only")
+	claimed := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1)
 	require.Same(t, p, claimed)
-	require.Nil(t, Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic), "a publication is claimed once")
+	require.Nil(t, Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1), "a publication is claimed once")
 	claimed.Validated("\xab\xcd")
-	claimed.Returned(ctx, nil)
+	claimed.Returned(ctx, nil, noDeliveredID)
 	p.Abandon()
 
 	records := exporter.take(t, e)
@@ -68,9 +68,9 @@ func TestCLPublicationRoleOfAnEnvelope(t *testing.T) {
 	envelope := testEnvelope().Message
 	publish := func() map[string]any {
 		ctx, _ := cl.SubmitEnvelope(context.Background(), envelope)
-		p := Invoke(ctx, gossip.TopicNameExecutionPayload, envelopeTopic)
+		p := Invoke(ctx, gossip.TopicNameExecutionPayload, envelopeTopic, 1)
 		p.Validated("\x01")
-		p.Returned(ctx, nil)
+		p.Returned(ctx, nil, noDeliveredID)
 		records := exporter.take(t, e)
 		require.Len(t, records, 1)
 		return records[0].data
@@ -112,7 +112,7 @@ func TestCLPublicationResults(t *testing.T) {
 		{
 			name: "suppressed duplicate", ctx: context.Background(),
 			result:  map[string]any{"outcome": "duplicate_suppressed", "stage": "network", "at": "<point>", "reason": "duplicate"},
-			message: map[string]any{"missing": "not_exposed"},
+			message: map[string]any{"topic": blockTopic, "gossip_id": "0x0c0d"},
 		},
 		{
 			name: "failed", ctx: context.Background(), err: errors.New("closed topic"),
@@ -137,11 +137,11 @@ func TestCLPublicationResults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, _ := cl.SubmitBlock(tc.ctx, testBlock().Block, common.Hash{9})
-			p := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic)
+			p := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1)
 			if tc.validated {
 				p.Validated("\x01")
 			}
-			p.Returned(ctx, tc.err)
+			p.Returned(ctx, tc.err, func() string { return "\x0c\x0d" })
 			records := exporter.take(t, e)
 			require.Len(t, records, 1)
 			require.Equal(t, tc.errorType, records[0].errorType)
@@ -174,14 +174,14 @@ func TestCLPublicationExpires(t *testing.T) {
 	cl, e, exporter := newTestCL(t, 10*time.Millisecond)
 	exporter.take(t, e)
 	ctx, _ := cl.SubmitBlock(context.Background(), testBlock().Block, common.Hash{9})
-	p := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic)
+	p := Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1)
 	var published []record
 	require.Eventually(t, func() bool {
 		published = append(published, exporter.take(t, e)...)
 		return len(published) > 0
 	}, 5*time.Second, 5*time.Millisecond)
 	p.Validated("\x01")
-	p.Returned(ctx, nil)
+	p.Returned(ctx, nil, noDeliveredID)
 	require.Empty(t, exporter.take(t, e), "an expired publication is closed once")
 
 	require.Len(t, published, 1)
@@ -200,9 +200,9 @@ func TestCLPublicationOfANilCL(t *testing.T) {
 	require.Equal(t, context.Background(), ctx)
 	_, p = cl.SubmitEnvelope(context.Background(), testEnvelope().Message)
 	require.Nil(t, p)
-	p = Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic)
+	p = Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1)
 	require.Nil(t, p)
 	p.Validated("\x01")
-	p.Returned(ctx, nil)
+	p.Returned(ctx, nil, noDeliveredID)
 	p.Abandon()
 }

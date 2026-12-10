@@ -56,6 +56,7 @@ type PQContext struct {
 // PQ records the pq family. A nil PQ records nothing.
 type PQ struct {
 	em       *Emitter
+	chain    Chain
 	ids      atomic.Uint64
 	receipts *receiptWindow
 }
@@ -65,7 +66,7 @@ func NewPQ(em *Emitter, c PQContext) *PQ {
 	if !em.Enabled(FamilyPQ) {
 		return nil
 	}
-	p := &PQ{em: em, receipts: newReceiptWindow(c.Chain, "pq.aggregate_received")}
+	p := &PQ{em: em, chain: c.Chain, receipts: newReceiptWindow(c.Chain, "pq.aggregate_received")}
 	p.emitContext(c)
 	return p
 }
@@ -100,7 +101,7 @@ func (p *PQ) ReceiveAggregate(topicName, topic, gossipID string, compressed int)
 	// The first attempt of a message is its receipt.
 	a.receipt, first = p.receipts.observe(topic+gossipID, now, func() string { return a.id })
 	if first {
-		p.em.Emit("pq.aggregate_received", now, pqContextID, "", a.message(), p.ref("pq.attempt", a.id), p.point("pq.received", now))
+		p.em.Emit("pq.aggregate_received", now, pqContextID, "", pqMessage(a.topic, a.gossipID), p.ref("pq.attempt", a.id), p.point("pq.received", now))
 	}
 	return a
 }
@@ -132,11 +133,11 @@ type AggregateAttempt struct {
 	ended     bool
 }
 
-func (a *AggregateAttempt) message() attribute.KeyValue {
+func pqMessage(topic, gossipID string) attribute.KeyValue {
 	return attribute.Map("pq.message",
-		attribute.String("topic", a.topic),
+		attribute.String("topic", topic),
 		attribute.String("transport", "gossipsub"),
-		attribute.String("gossip_message_id", hexBytes([]byte(a.gossipID))),
+		attribute.String("gossip_message_id", hexBytes([]byte(gossipID))),
 	)
 }
 
@@ -151,6 +152,15 @@ func (a *AggregateAttempt) Decoded(signed *cltypes.SignedAggregateAndProof) {
 	if a == nil {
 		return
 	}
+	vote, sizes := aggregateClaims(signed)
+	a.vote = vote
+	a.committee = missing("not_checked")
+	a.sizes = attribute.Map("pq.sizes", append(sizes, attribute.Int("compressed_payload_bytes", a.compressed))...)
+}
+
+// aggregateClaims gives the vote without its committee and the sizes without the compressed payload length. The caller
+// has checked that the fields of the aggregate are not nil.
+func aggregateClaims(signed *cltypes.SignedAggregateAndProof) (vote, sizes []attribute.KeyValue) {
 	aggregate := signed.Message.Aggregate
 	committeeIndex := attribute.KeyValue{Key: "committee_index", Value: missing("invalid_committee_bits")}
 	if aggregate.CommitteeBits != nil {
@@ -163,17 +173,12 @@ func (a *AggregateAttempt) Decoded(signed *cltypes.SignedAggregateAndProof) {
 		dataRoot = attribute.String("attestation_data_root", hexBytes(root[:]))
 	}
 	signers, bits := aggregationBits(aggregate.AggregationBits)
-	a.vote = []attribute.KeyValue{wireInteger("slot", aggregate.Data.Slot), committeeIndex, dataRoot, signers, bits}
-	a.committee = missing("not_checked")
 	proof := attribute.KeyValue{Key: "proof_bytes", Value: missing("not_exposed")}
 	if signed.Message.Proof != nil {
 		proof = attribute.Int("proof_bytes", signed.Message.Proof.Len())
 	}
-	a.sizes = attribute.Map("pq.sizes",
-		attribute.Int("ssz_bytes", signed.EncodingSizeSSZ()),
-		attribute.Int("compressed_payload_bytes", a.compressed),
-		proof,
-	)
+	return []attribute.KeyValue{wireInteger("slot", aggregate.Data.Slot), committeeIndex, dataRoot, signers, bits},
+		[]attribute.KeyValue{attribute.Int("ssz_bytes", signed.EncodingSizeSSZ()), proof}
 }
 
 func wireInteger(key string, v uint64) attribute.KeyValue {
@@ -303,7 +308,7 @@ func (a *AggregateAttempt) End(result Outcome) {
 		receipt = p.em.Ref(a.receipt)
 	}
 	attrs := []attribute.KeyValue{
-		a.message(),
+		pqMessage(a.topic, a.gossipID),
 		p.ref("pq.attempt", a.id),
 		{Key: "pq.receipt_attempt", Value: receipt},
 		p.pointOr("pq.submitted", a.submitted, "not_applicable"),
@@ -351,6 +356,44 @@ func (a *AggregateAttempt) End(result Outcome) {
 	p.em.Emit("pq.aggregate_processed", now, pqContextID, errorType, attrs...)
 }
 
+// SubmitAggregate starts the publication of a signed aggregate on topic. The one publish call on the aggregate topic made
+// with the returned context claims it. The caller has checked that the fields of the aggregate are not nil.
+func (p *PQ) SubmitAggregate(ctx context.Context, signed *cltypes.SignedAggregateAndProof, topic string) (context.Context, *Publication) {
+	if p == nil {
+		return ctx, nil
+	}
+	vote, sizes := aggregateClaims(signed)
+	// The committee was consulted by the validation before the handoff, not on the publish path.
+	vote = append(vote, attribute.KeyValue{Key: "committee", Value: missing("not_exposed")})
+	return newPublication(ctx, gossip.TopicNameBeaconAggregateAndProof, topic, p.chain.SlotDuration, func(pub *Publication, now time.Time, outcome, stage, reason string) {
+		message := attribute.Map("pq.message", attribute.String("topic", pub.topic), attribute.String("transport", "gossipsub"), attribute.String("missing", "not_created"))
+		if pub.gossipID != "" {
+			message = pqMessage(pub.topic, pub.gossipID)
+		}
+		compressed := attribute.KeyValue{Key: "compressed_payload_bytes", Value: missing("not_exposed")}
+		if pub.claimed {
+			compressed = attribute.Int("compressed_payload_bytes", pub.payload)
+		}
+		// Gossipsub hands the message to its peer queues on its own event loop, which the publish path does not observe.
+		dispatch := "not_reached"
+		if outcome == "accepted" || (stage == "" && pub.claimed) {
+			dispatch = "not_exposed"
+		}
+		p.em.Emit("pq.aggregate_publication", now, pqContextID, publicationErrorType(outcome, reason),
+			message,
+			p.ref("pq.publication", p.nextID("pub")),
+			p.point("pq.handoff", pub.handoff),
+			p.pointOr("pq.invoked", pub.invoked, "not_reached"),
+			attribute.KeyValue{Key: "pq.origin_dispatch", Value: missing(dispatch)},
+			publicationResult(p.em, "pq.result", now, outcome, stage, reason),
+			publicationClosed(p.em, "pq.closed", now, stage),
+			attribute.String("pq.metadata_status", "decoded"),
+			attribute.Map("pq.vote", vote...),
+			attribute.Map("pq.sizes", append(sizes, compressed)...),
+		)
+	})
+}
+
 type aggregateAttemptKey struct{}
 
 func WithAggregateAttempt(ctx context.Context, a *AggregateAttempt) context.Context {
@@ -379,11 +422,12 @@ func proverRevision() string {
 }
 
 const (
-	pqReceiptHook        = "cl/phase1/network/gossip GossipManager.newPubsubValidator, the gossipsub topic validator callback, after the topic name is parsed and before the fork digest gate, the topic conditions and decoding. Gossipsub has already decompressed the payload once to compute the message ID and dropped copies it has seen. The first attempt of a message is its receipt, kept for %d slots and at most %d messages; a later delivery of the same message (after gossipsub forgot it) is a new attempt on that receipt. Only aggregates from other peers are covered: aggregates this node publishes are accepted before this point"
-	pqPublishNotRecorded = "Not exposed: publications of aggregates are not recorded"
-	pqValidation         = "cl/phase1/network/services aggregateAndProofService.ProcessMessage, right before the beacon committee lookup, after SSZ decoding and the cheap gates (fork digest, committee bits, the seen aggregator and superset checks, the epoch range, the target epoch, the block lookup). Validation runs inline in the gossipsub validator callback with no application queue, so submitted and admission are not_applicable. The one queue is the block arrival queue for an aggregate whose block is unknown: that attempt carries submitted at the handoff and admission at the answer; accepted ends the attempt as deferred with reason missing_state, a full queue is a rejected admission. The replay after the block arrives is a new attempt on the same receipt"
-	pqBackendScope       = "One synchronous cgo call of leanpq.AggregateSignatures in leanvm.org/go, with the native conversion and internal waiting it does. Signature and claim conversion in Go and the process-wide prover lock are before started. A merge of more than 16 proofs makes several calls. No prover queue counters are exposed"
-	pqVerifyScope        = "caller: elapsed in pqcrypto.VerifyAggregates inside verifyPQAggregate, which decodes the aggregate proof and verifies it with leanVM. The aggregation committee lookup, the aggregator XMSS signature check and the statement building run before it and are not included; an attempt that ends in them has no value. Not CPU time"
+	pqReceiptHook    = "cl/phase1/network/gossip GossipManager.newPubsubValidator, the gossipsub topic validator callback, after the topic name is parsed and before the fork digest gate, the topic conditions and decoding. Gossipsub has already decompressed the payload once to compute the message ID and dropped copies it has seen. The first attempt of a message is its receipt, kept for %d slots and at most %d messages; a later delivery of the same message (after gossipsub forgot it) is a new attempt on that receipt. Only aggregates from other peers are covered: aggregates this node publishes are accepted before this point"
+	pqPublishHook    = "handoff in cl/beacon/handler ApiHandler.PostEthV1ValidatorAggregatesAndProof (POST /eth/v2/validator/aggregate_and_proofs), for each aggregate the local aggregate validation accepted, after the SSZ encoding and right before the call into the gossip manager, which compresses the payload. Aggregates are published only from this endpoint: the validator client signs the aggregates this node proves and posts them here. invoked in cl/phase1/network/gossip GossipManager.PublishToForkDigest right before the gossipsub Topic.Publish call, and the result at its return. A failure before the call (topic not joined) is a local failed result with reason other. Gossipsub runs the topic validator inside the call for a message it has not delivered before, and that validator takes the message ID. A nil return after the validator ran is accepted: the message was handed to the router, which says nothing about peers. A nil return without the validator run is duplicate_suppressed, with the message ID computed again from the payload. Gossipsub marks a message delivered in its event loop after the call returns, so a repeat publish right after the first one is reported as accepted. An error is cancelled, failed with timeout for an ended context, or failed with other. A publication still open two slots after the handoff is closed as pending with cause expired. The committee is not exposed: the validation before the handoff consulted it"
+	pqOriginDispatch = "Not exposed: gossipsub pushes the message to its peer queues on its own event loop, before or after Topic.Publish returns, and that push is not tied back to the publish call. An accepted publication, and one that expired after the publish call started, has not_exposed; any other result has not_reached"
+	pqValidation     = "cl/phase1/network/services aggregateAndProofService.ProcessMessage, right before the beacon committee lookup, after SSZ decoding and the cheap gates (fork digest, committee bits, the seen aggregator and superset checks, the epoch range, the target epoch, the block lookup). Validation runs inline in the gossipsub validator callback with no application queue, so submitted and admission are not_applicable. The one queue is the block arrival queue for an aggregate whose block is unknown: that attempt carries submitted at the handoff and admission at the answer; accepted ends the attempt as deferred with reason missing_state, a full queue is a rejected admission. The replay after the block arrives is a new attempt on the same receipt"
+	pqBackendScope   = "One synchronous cgo call of leanpq.AggregateSignatures in leanvm.org/go, with the native conversion and internal waiting it does. Signature and claim conversion in Go and the process-wide prover lock are before started. A merge of more than 16 proofs makes several calls. No prover queue counters are exposed"
+	pqVerifyScope    = "caller: elapsed in pqcrypto.VerifyAggregates inside verifyPQAggregate, which decodes the aggregate proof and verifies it with leanVM. The aggregation committee lookup, the aggregator XMSS signature check and the statement building run before it and are not included; an attempt that ends in them has no value. Not CPU time"
 )
 
 func (p *PQ) emitContext(c PQContext) {
@@ -411,9 +455,9 @@ func (p *PQ) emitContext(c PQContext) {
 					attribute.String("code_location", "Not applicable: gossipsub delivers a complete payload or nothing, there is no tracking before delivery"),
 				),
 				attribute.Map("publish",
-					attribute.String("code_location", pqPublishNotRecorded),
+					attribute.String("code_location", pqPublishHook),
 					attribute.String("acceptance", "unknown"),
-					attribute.String("origin_dispatch", pqPublishNotRecorded),
+					attribute.String("origin_dispatch", pqOriginDispatch),
 				),
 			),
 		),

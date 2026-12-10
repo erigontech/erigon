@@ -560,9 +560,11 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 	}
 	// Note: before publishing the message to the network, Publish() internally runs the validator function.
 	// Removed MinTopicSize(1) - don't fail if no peers on subnet, message will propagate when peers join
-	publication := telemetry.Invoke(ctx, name, topic)
+	publication := telemetry.Invoke(ctx, name, topic, len(compressedData))
 	err := topicHandle.Publish(ctx, compressedData, pubsub.WithValidatorData(publication))
-	publication.Returned(ctx, err)
+	publication.Returned(ctx, err, func() string {
+		return gossip.MessageID(g.networkConfig.MessageDomainValidSnappy, topic, data)
+	})
 	return err
 }
 
@@ -903,5 +905,5 @@ func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficP
 }
 
 func composeTopic(forkDigest common.Bytes4, name string) string {
-	return fmt.Sprintf("/eth2/%x/%s/%s", forkDigest, name, gossip.SSZSnappyCodec)
+	return gossip.Topic(forkDigest, name)
 }

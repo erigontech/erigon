@@ -17,6 +17,8 @@
 package gossip
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -48,6 +50,17 @@ const (
 )
 
 const SSZSnappyCodec = "ssz_snappy"
+
+// MessageID is the gossip message-id of payload on topic in domain: the first 20 bytes of
+// SHA256(domain + uint_to_bytes(uint64(len(topic))) + topic + payload).
+func MessageID(domain [4]byte, topic string, payload []byte) string {
+	h := sha256.New()
+	h.Write(domain[:])
+	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(topic))))
+	h.Write([]byte(topic))
+	h.Write(payload)
+	return string(h.Sum(nil)[:20])
+}
 
 // GossipSubD is the libp2p pubsub topic stable mesh target count (the
 // Ethereum consensus-layer spec value).

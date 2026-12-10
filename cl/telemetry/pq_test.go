@@ -115,7 +115,9 @@ func TestPQContext(t *testing.T) {
 	require.Equal(t, "before", receipt["decompression"])
 	require.Equal(t, "before", receipt["deduplication"])
 	require.Equal(t, "not_applicable", gossipsub["incomplete_receive"].(map[string]any)["coverage"])
-	require.Contains(t, []any{"unknown", "not_applicable", "peer_queue", "origin_admission"}, gossipsub["publish"].(map[string]any)["acceptance"])
+	publish := gossipsub["publish"].(map[string]any)
+	require.Contains(t, []any{"unknown", "not_applicable", "peer_queue", "origin_admission"}, publish["acceptance"])
+	require.Contains(t, publish["code_location"], "PostEthV1ValidatorAggregatesAndProof")
 
 	hooks := data["hooks"].(map[string]any)
 	require.Equal(t, "individual", hooks["validation_batching"])

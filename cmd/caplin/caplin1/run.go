@@ -536,9 +536,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// Create the gossip manager
 	gossipManager := gossip.NewGossipManager(ctx, p2p, beaconConfig, networkConfig, ethClock, config.SubscribeAllTopics, uint64(len(activeIndicies)), config.MaxInboundTrafficPerPeer, config.MaxOutboundTrafficPerPeer, config.AdptableTrafficRequirements)
 	gossipManager.SetTelemetry(clTelemetry)
+	var pqTelemetry *telemetry.PQ
 	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
-		gossipManager.SetPQTelemetry(telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads}))
+		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads})
 	}
+	gossipManager.SetPQTelemetry(pqTelemetry)
 
 	peerDasState.SetLocalNodeID(localNode)
 	gossipManager.SetLocalNodeID(localNode.ID())
@@ -726,6 +728,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			pqAggregator,
 		)
 		apiHandler.SetTelemetry(clTelemetry)
+		apiHandler.SetPQTelemetry(pqTelemetry)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)
 		go func() {

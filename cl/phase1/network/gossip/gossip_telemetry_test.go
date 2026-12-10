@@ -18,7 +18,6 @@ package gossip
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"sync"
@@ -37,6 +36,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	gossipnames "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/p2p/mock_services"
 	"github.com/erigontech/erigon/cl/telemetry"
@@ -241,7 +241,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorGivesTheAttemptToThe
 
 type publicationExporter struct {
 	mu sync.Mutex
-	// The result outcome and the message fields of each publication record.
+	// The result outcome and the message fields of each publication record of both families.
 	outcomes []string
 	messages []string
 }
@@ -250,15 +250,16 @@ func (p *publicationExporter) Export(_ context.Context, records []sdklog.Record)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range records {
-		if records[i].EventName() != "eth.cl.object_publication" {
+		prefix := map[string]string{"eth.cl.object_publication": "eth.cl.", "pq.aggregate_publication": "pq."}[records[i].EventName()]
+		if prefix == "" {
 			continue
 		}
 		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			for _, field := range kv.Value.AsMap() {
 				switch {
-				case kv.Key == "eth.cl.result" && field.Key == "outcome":
+				case string(kv.Key) == prefix+"result" && field.Key == "outcome":
 					p.outcomes = append(p.outcomes, field.Value.AsString())
-				case kv.Key == "eth.cl.message":
+				case string(kv.Key) == prefix+"message":
 					p.messages = append(p.messages, string(field.Key)+"="+field.Value.AsString())
 				}
 			}
@@ -288,17 +289,21 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	}
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
 	exporter := &publicationExporter{}
-	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL, Exporter: exporter})
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL + "," + telemetry.FamilyPQ, Exporter: exporter})
 	require.NoError(t, err)
 	defer func() { _ = em.Shutdown(context.Background()) }()
-	cl := telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second})
+	chain := telemetry.Chain{SlotDuration: 12 * time.Second}
+	cl := telemetry.NewCL(em, chain)
+	pq := telemetry.NewPQ(em, telemetry.PQContext{Chain: chain})
 
+	mainnet := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	h, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
 	ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithMessageIdFn(func(m *pb.Message) string {
-		id := sha256.Sum256(m.Data)
-		return string(id[:20])
+		data, err := utils.DecompressSnappy(m.Data, false)
+		require.NoError(t, err)
+		return gossipnames.MessageID(mainnet.MessageDomainValidSnappy, m.GetTopic(), data)
 	}))
 	require.NoError(t, err)
 	ctrl := gomock.NewController(t)
@@ -308,19 +313,22 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	digest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
-	mainnet := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	gm := NewGossipManager(t.Context(), p2p, &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}, &mainnet,
 		clock, false, 0, datasize.MB, datasize.MB, false)
 	defer gm.Close()
 	gm.SetTelemetry(cl)
+	gm.SetPQTelemetry(pq)
+	join := func(name string) string {
+		topic := composeTopic(digest, name)
+		handle, err := ps.Join(topic)
+		require.NoError(t, err)
+		validator := gm.newPubsubValidator(&mockService{})
+		require.NoError(t, ps.RegisterTopicValidator(topic, validator))
+		require.NoError(t, gm.subscriptions.Add(topic, handle, validator))
+		return topic
+	}
 
-	topic := composeTopic(digest, gossipnames.TopicNameBeaconBlock)
-	handle, err := ps.Join(topic)
-	require.NoError(t, err)
-	validator := gm.newPubsubValidator(&mockService{})
-	require.NoError(t, ps.RegisterTopicValidator(topic, validator))
-	require.NoError(t, gm.subscriptions.Add(topic, handle, validator))
-
+	topic := join(gossipnames.TopicNameBeaconBlock)
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion).Block
 	publish := func(digest common.Bytes4) error {
 		ctx, publication := cl.SubmitBlock(t.Context(), block, common.Hash{1})
@@ -330,15 +338,19 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	require.NoError(t, publish(digest))
 	outcomes, messages := exporter.take(t, em)
 	require.Equal(t, []string{"accepted"}, outcomes)
-	id := sha256.Sum256(utils.CompressSnappy([]byte("block")))
-	require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=0x" + hex.EncodeToString(id[:20])}, messages)
+	id := "0x" + hex.EncodeToString([]byte(gossipnames.MessageID(mainnet.MessageDomainValidSnappy, topic, []byte("block"))))
+	require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=" + id}, messages)
 
 	// Gossipsub marks the message delivered in its event loop, after the first call returned.
 	require.Eventually(t, func() bool {
 		require.NoError(t, publish(digest))
-		outcomes, _ := exporter.take(t, em)
+		outcomes, messages := exporter.take(t, em)
 		require.Len(t, outcomes, 1)
-		return outcomes[0] == "duplicate_suppressed"
+		if outcomes[0] != "duplicate_suppressed" {
+			return false
+		}
+		require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=" + id}, messages, "the ID of a suppressed duplicate is the one gossipsub gave")
+		return true
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// A topic that is not joined fails before the publish call.
@@ -346,4 +358,18 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	outcomes, messages = exporter.take(t, em)
 	require.Equal(t, []string{"failed"}, outcomes)
 	require.Equal(t, []string{"missing=not_applicable"}, messages)
+
+	topic = join(gossipnames.TopicNameBeaconAggregateAndProof)
+	committeeBits := solid.NewBitVector(16)
+	require.NoError(t, committeeBits.SetBitAt(0, true))
+	aggregate := &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{Aggregate: &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, 2048), Data: &solid.AttestationData{}, CommitteeBits: committeeBits,
+	}}}
+	ctx, publication := pq.SubmitAggregate(t.Context(), aggregate, topic)
+	require.NoError(t, gm.PublishToForkDigest(ctx, digest, gossipnames.TopicNameBeaconAggregateAndProof, []byte("aggregate")))
+	publication.Abandon()
+	outcomes, messages = exporter.take(t, em)
+	require.Equal(t, []string{"accepted"}, outcomes)
+	id = "0x" + hex.EncodeToString([]byte(gossipnames.MessageID(mainnet.MessageDomainValidSnappy, topic, []byte("aggregate"))))
+	require.ElementsMatch(t, []string{"topic=" + topic, "transport=gossipsub", "gossip_message_id=" + id}, messages)
 }

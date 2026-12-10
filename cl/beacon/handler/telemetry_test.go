@@ -41,7 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// publicationRecorder keeps "kind/role/outcome" of each publication record.
+// publicationRecorder keeps "kind/role/outcome" of each cl publication record and "pq/outcome" of each pq one.
 type publicationRecorder struct {
 	mu           sync.Mutex
 	publications []string
@@ -51,17 +51,21 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range records {
-		if records[i].EventName() != "eth.cl.object_publication" {
+		var kind, role, outcome string
+		switch records[i].EventName() {
+		case "eth.cl.object_publication":
+		case "pq.aggregate_publication":
+			kind = "pq"
+		default:
 			continue
 		}
-		var kind, role, outcome string
 		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			switch kv.Key {
 			case "eth.cl.object_kind":
 				kind = kv.Value.AsString()
 			case "eth.cl.role":
-				role = kv.Value.AsString()
-			case "eth.cl.result":
+				role = kv.Value.AsString() + "/"
+			case "eth.cl.result", "pq.result":
 				for _, field := range kv.Value.AsMap() {
 					if field.Key == "outcome" {
 						outcome = field.Value.AsString()
@@ -70,7 +74,7 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 			}
 			return true
 		})
-		p.publications = append(p.publications, kind+"/"+role+"/"+outcome)
+		p.publications = append(p.publications, kind+"/"+role+outcome)
 	}
 	return nil
 }
@@ -80,13 +84,25 @@ func (*publicationRecorder) ForceFlush(context.Context) error { return nil }
 
 func newTestTelemetry(t *testing.T) (*telemetry.CL, func() []string) {
 	t.Helper()
+	em, take := newTestEmitter(t, telemetry.FamilyCL)
+	return telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second}), take
+}
+
+func newTestPQTelemetry(t *testing.T) (*telemetry.PQ, func() []string) {
+	t.Helper()
+	em, take := newTestEmitter(t, telemetry.FamilyPQ)
+	return telemetry.NewPQ(em, telemetry.PQContext{Chain: telemetry.Chain{SlotDuration: 12 * time.Second}}), take
+}
+
+func newTestEmitter(t *testing.T, families string) (*telemetry.Emitter, func() []string) {
+	t.Helper()
 	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
 		t.Setenv("OTEL_EXPORTER_OTLP_"+name, "")
 	}
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
 	recorder := &publicationRecorder{}
-	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL, Exporter: recorder})
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: families, Exporter: recorder})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = em.Shutdown(context.Background()) })
 	take := func() []string {
@@ -97,16 +113,16 @@ func newTestTelemetry(t *testing.T) (*telemetry.CL, func() []string) {
 		recorder.publications = nil
 		return publications
 	}
-	return telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second}), take
+	return em, take
 }
 
 // gossipPublish is the telemetry part of the gossip manager publish call.
 func gossipPublish(ctx context.Context, name string, err error) error {
-	publication := telemetry.Invoke(ctx, name, "/eth2/00000000/"+name+"/ssz_snappy")
+	publication := telemetry.Invoke(ctx, name, "/eth2/00000000/"+name+"/ssz_snappy", 1)
 	if err == nil {
 		publication.Validated("\x01")
 	}
-	publication.Returned(ctx, err)
+	publication.Returned(ctx, err, func() string { return "\x02" })
 	return err
 }
 
