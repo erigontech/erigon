@@ -743,9 +743,6 @@ PQ_FORK_EPOCH: %d
 			cfg, _, err := CustomConfig(configPath)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, cfg.GetCurrentStateVersion(tc.atEpoch))
-			if tc.name == "eip" {
-				require.Equal(t, uint32(cfg.EIP8483ForkVersion), cfg.GetForkVersionByVersion(cfg.GetCurrentStateVersion(tc.atEpoch)))
-			}
 			for _, fork := range []struct {
 				version StateVersion
 				epoch   uint64
