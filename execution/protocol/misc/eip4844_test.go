@@ -25,6 +25,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
@@ -125,4 +126,39 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 	parent := &types.Header{ExcessBlobGas: &excess, BlobGasUsed: &used, BaseFee: uint256.NewInt(1_000_000_000)}
 	target := config.GetTargetBlobsPerBlock(headerTime) * params.GasPerBlob
 	require.Equal(t, excess+used-target, CalcExcessBlobGas(config, parent, headerTime))
+}
+
+func TestValidateBlobHashesNilActualMatchesEmptyExpected(t *testing.T) {
+	require.NoError(t, ValidateBlobHashes(0, params.GasPerBlob, 1, []common.Hash{}, nil))
+	require.ErrorIs(t, ValidateBlobHashes(0, params.GasPerBlob, 1, nil, nil), ErrNilBlobHashes)
+}
+
+type blobHashProbeTx struct {
+	types.Transaction
+	visited bool
+}
+
+func (p *blobHashProbeTx) GetBlobHashes() []common.Hash {
+	p.visited = true
+	return nil
+}
+
+func TestValidateBlobsEarlyReturns(t *testing.T) {
+	t.Run("nil expected before loop", func(t *testing.T) {
+		probe := &blobHashProbeTx{}
+		txs := []types.Transaction{probe}
+		err := ValidateBlobs(0, params.GasPerBlob, 1, nil, &txs)
+		require.ErrorIs(t, err, ErrNilBlobHashes)
+		require.False(t, probe.visited)
+	})
+	t.Run("invalid version stops loop", func(t *testing.T) {
+		probe := &blobHashProbeTx{}
+		txs := []types.Transaction{
+			&types.BlobTx{BlobVersionedHashes: []common.Hash{{0x02}}},
+			probe,
+		}
+		err := ValidateBlobs(0, params.GasPerBlob, 1, []common.Hash{}, &txs)
+		require.ErrorIs(t, err, ErrInvalidVersionedHash)
+		require.False(t, probe.visited)
+	})
 }

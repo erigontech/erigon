@@ -22,7 +22,7 @@ package misc
 import (
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -164,9 +164,17 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 }
 
 func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
+	if expectedBlobHashes == nil {
+		return ErrNilBlobHashes
+	}
 	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
 	for _, txn := range *transactions {
-		actualBlobHashes = append(actualBlobHashes, txn.GetBlobHashes()...)
+		for _, h := range txn.GetBlobHashes() {
+			if h[0] != kzg.BlobCommitmentVersionKZG {
+				return ErrInvalidVersionedHash
+			}
+			actualBlobHashes = append(actualBlobHashes, h)
+		}
 	}
 	return ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
 }
@@ -184,7 +192,7 @@ func ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expec
 		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
 		return ErrMaxBlobGasUsed
 	}
-	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
+	if !slices.Equal(actualBlobHashes, expectedBlobHashes) {
 		return ErrMismatchBlobHashes
 	}
 	return nil

@@ -132,5 +132,5 @@ func TestBlobHashesFromTransactionsBinaryRLPStringEnvelope(t *testing.T) {
 func TestBlobHashesFromTransactionsBinarySkipsByTypeByte(t *testing.T) {
 	hashes, err := BlobHashesFromTransactionsBinary([][]byte{{AccessListTxType}, {DynamicFeeTxType}, {SetCodeTxType}, {0xc0}})
 	require.NoError(t, err)
-	require.Empty(t, hashes)
+	require.Nil(t, hashes)
 }
