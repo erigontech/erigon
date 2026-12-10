@@ -1316,7 +1316,8 @@ func clientLimitExceededError(message string) error {
 // Read routing:
 //   - sd.GetMemBatch() hit (any domain): post-simulation value from previous or current block.
 //   - CommitmentDomain miss: GetAsOf at commitmentAsOfTxNum = base-parent commitment.
-//   - Other domains miss: GetAsOf at plainStateAsOfTxNum = base-parent account state.
+//   - Storage miss of a swept account: removed.
+//   - Other misses: GetAsOf at plainStateAsOfTxNum = base-parent account state.
 type simulationStateReader struct {
 	sd                  *execctx.SharedDomains
 	roTx                kv.TemporalTx

@@ -306,8 +306,6 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		for _, history := range []bool{false, true} {
 			func() {
 				defer statecfg.SetCommitmentV3(v3)()
-				schema := statecfg.Schema
-				defer func() { statecfg.Schema = schema }()
 				if history {
 					statecfg.EnableHistoricalCommitment()
 				}
