@@ -613,6 +613,15 @@ func writtenSlot(sd *execctx.SharedDomains, k []byte) []byte {
 	return enc
 }
 
+// isSwept reports whether storage key k belongs to an account whose storage a removal swept.
+func isSwept(swept map[accounts.Address]struct{}, k []byte) bool {
+	if len(swept) == 0 {
+		return false
+	}
+	_, ok := swept[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]
+	return ok
+}
+
 // sweptStorageReader reads the storage of an account whose storage a removal swept from the simulation's writes only.
 type sweptStorageReader struct {
 	state.StateReader
@@ -1368,10 +1377,8 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
-	if d == kv.StorageDomain && len(r.sweptStorage) > 0 {
-		if _, swept := r.sweptStorage[accounts.InternAddress(common.BytesToAddress(plainKey[:length.Addr]))]; swept {
-			return nil, kv.Step(asOf / stepSize), nil
-		}
+	if d == kv.StorageDomain && isSwept(r.sweptStorage, plainKey) {
+		return nil, kv.Step(asOf / stepSize), nil
 	}
 	if d == kv.CommitmentDomain {
 		asOf = r.commitmentAsOfTxNum
@@ -1442,10 +1449,8 @@ type simulationPutDel struct {
 }
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if domain == kv.StorageDomain && len(p.sweptStorage) > 0 {
-		if _, swept := p.sweptStorage[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]; swept {
-			return writtenSlot(p.view.sd, k), nil
-		}
+	if domain == kv.StorageDomain && isSwept(p.sweptStorage, k) {
+		return writtenSlot(p.view.sd, k), nil
 	}
 	if prevVal != nil || p.latest {
 		return prevVal, nil

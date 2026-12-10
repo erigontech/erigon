@@ -231,8 +231,7 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 		return SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(address): {State: &storage}}}
 	}
 	empty := common.HexToAddress("0xe0")
-	for _, v3 := range []bool{false, true} {
-		restore := statecfg.SetCommitmentV3(v3)
+	runCommitmentV3Tests(t, func(t *testing.T, _ bool) {
 		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 		for _, base := range simulateBases {
@@ -241,11 +240,10 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 				"written slots": {replace(empty, storage), replace(empty, nil), replace(empty, nil)},
 			} {
 				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, base.base)
-				require.NoError(t, err, "%s, v3 %v, %s", name, v3, base.name)
+				require.NoError(t, err, "%s, %s", name, base.name)
 			}
 		}
-		restore()
-	}
+	})
 }
 
 // The legacy trie removes each stored slot of a removed storage, commitment v3 drops the storage subtree at once:
@@ -306,24 +304,25 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 	for _, v3 := range []bool{false, true} {
 		results[v3] = map[string]SimulationResult{}
 		for _, history := range []bool{false, true} {
-			restore := statecfg.SetCommitmentV3(v3)
-			schema := statecfg.Schema
-			if history {
-				statecfg.EnableHistoricalCommitment()
-			}
-			m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
-			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
-			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-			for _, sc := range scenarios {
-				for _, base := range simulateBases {
-					name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
-					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
-					require.NoError(t, err, "%s v3=%v", name, v3)
-					results[v3][name] = result
+			func() {
+				defer statecfg.SetCommitmentV3(v3)()
+				schema := statecfg.Schema
+				defer func() { statecfg.Schema = schema }()
+				if history {
+					statecfg.EnableHistoricalCommitment()
 				}
-			}
-			statecfg.Schema = schema
-			restore()
+				m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+				require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+				for _, sc := range scenarios {
+					for _, base := range simulateBases {
+						name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
+						result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+						require.NoError(t, err, "%s v3=%v", name, v3)
+						results[v3][name] = result
+					}
+				}
+			}()
 		}
 	}
 	for _, sc := range scenarios {
