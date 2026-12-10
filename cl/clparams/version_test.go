@@ -50,26 +50,22 @@ func TestHezeLineage(t *testing.T) {
 		if got := v.String(); got != name {
 			t.Errorf("%d.String() = %q, want %q", v, got, name)
 		}
-		parsed, err := StringToClVersion(name)
-		if err != nil || parsed != v {
-			t.Errorf("StringToClVersion(%q) = %d, %v; want %d", name, parsed, err, v)
-		}
 	}
 	if (HighestStateVersion + 1).IsHezeLineage() {
 		t.Error("unknown version has Heze lineage")
 	}
 }
 
-func TestStringToImplementedClVersion(t *testing.T) {
+func TestStringToClVersion(t *testing.T) {
 	for name, want := range map[string]StateVersion{"phase0": Phase0Version, "gloas": GloasVersion, "heze": HezeVersion} {
-		got, err := StringToImplementedClVersion(name)
+		got, err := StringToClVersion(name)
 		if err != nil || got != want {
-			t.Errorf("StringToImplementedClVersion(%q) = %d, %v; want %d", name, got, err, want)
+			t.Errorf("StringToClVersion(%q) = %d, %v; want %d", name, got, err, want)
 		}
 	}
 	for _, name := range []string{"eip8483", "pq", "unknown", ""} {
-		if got, err := StringToImplementedClVersion(name); err == nil {
-			t.Errorf("StringToImplementedClVersion(%q) = %d, want an error", name, got)
+		if got, err := StringToClVersion(name); err == nil {
+			t.Errorf("StringToClVersion(%q) = %d, want an error", name, got)
 		}
 	}
 }
