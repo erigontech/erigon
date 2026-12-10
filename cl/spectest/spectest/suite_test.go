@@ -51,7 +51,6 @@ func TestReadTestCasesSkipsHiddenDirs(t *testing.T) {
 		".hidden/pq/fork/fork/pyspec_tests/case/pre.ssz_snappy":         {},
 		"mainnet/.hidden/fork/fork/pyspec_tests/case/pre.ssz_snappy":    {},
 		"mainnet/pq/fork/fork/pyspec_tests/.hidden/case/pre.ssz_snappy": {},
-		"mainnet/pq/fork/fork/pyspec_tests/.hidden":                     {},
 	}
 	cases, err := ReadTestCases(fsys, ".")
 	require.NoError(t, err)
