@@ -668,7 +668,7 @@ func TestReadAllBodyLarge(t *testing.T) {
 					require.NoError(t, err)
 					require.True(t, bytes.Equal(want, got), "n %d size %d chunk %d: content differs", n, size, chunk)
 					if size == n {
-						require.LessOrEqual(t, cap(got), n+n*3/10+8192, "n %d true size", n)
+						require.Equal(t, max(n+1, 512), cap(got), "n %d true size", n)
 					}
 				}
 			}
@@ -681,9 +681,17 @@ type capReader struct {
 	data     []byte
 	read     int
 	maxRatio float64
+	lastCap  int
+	grows    int
 }
 
 func (r *capReader) Read(p []byte) (int, error) {
+	if c := r.read + len(p); c != r.lastCap {
+		if r.lastCap != 0 {
+			r.grows++
+		}
+		r.lastCap = c
+	}
 	if r.read >= int(smallBodyLimit) {
 		r.maxRatio = max(r.maxRatio, float64(r.read+len(p))/float64(r.read))
 	}
@@ -704,6 +712,17 @@ func TestReadAllBodyGrowthBound(t *testing.T) {
 		_, err := readAllBody(r, size)
 		require.NoError(t, err)
 		require.LessOrEqual(t, r.maxRatio, 2.5, "size %d", size)
+	}
+}
+
+// TestReadAllBodyTrueSizeGrows checks that a body with a true size grows no more often than it must.
+func TestReadAllBodyTrueSizeGrows(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, tc := range []struct{ n, grows int }{{lim, 0}, {lim + 1, 0}, {2*lim + 10, 1}, {5*lim + 300_000, 3}} {
+		r := &capReader{data: make([]byte, tc.n)}
+		_, err := readAllBody(r, tc.n)
+		require.NoError(t, err)
+		require.Equal(t, tc.grows, r.grows, "n %d", tc.n)
 	}
 }
 

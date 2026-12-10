@@ -296,19 +296,20 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 
 // readAllBody reads r to the end. size is the declared body size, 0 when unknown.
 // A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
-// up to the uncharged smallBodyLimit. Past that each step asks for the bytes already read,
-// which append's growth rounds up to at most 2.5x of them; the declared size caps the request,
-// so an honest body ends in a buffer at most 30% above its size.
+// up to the uncharged smallBodyLimit. Past that each step doubles the bytes already read, or goes
+// straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
+// The byte past the size lets a body of exactly size bytes see EOF without one more grow.
 func readAllBody(r io.Reader, size int) ([]byte, error) {
-	// A byte past the size, so a body of exactly size bytes sees EOF without one more grow.
-	buf := make([]byte, 0, max(min(size, int(smallBodyLimit))+1, 512))
+	buf := make([]byte, 0, max(min(size, int(smallBodyLimit)+1)+1, 512))
 	for {
 		if len(buf) == cap(buf) {
 			grow := len(buf)
-			if size >= len(buf) {
-				grow = min(grow, size+1-len(buf))
+			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
+				grow = rest
 			}
-			buf = slices.Grow(buf, max(grow, 512))
+			next := make([]byte, len(buf), len(buf)+grow)
+			copy(next, buf)
+			buf = next
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
