@@ -62,25 +62,3 @@ func TestInverseMatchesGnark(t *testing.T) {
 		check(x)
 	}
 }
-
-func BenchmarkInverse(b *testing.B) {
-	xs := make([]fp.Element, 1024)
-	for i := range xs {
-		_, _ = xs[i].SetRandom()
-	}
-	var z fp.Element
-	b.Run("gnark", func(b *testing.B) {
-		i := 0
-		for b.Loop() {
-			z.Inverse(&xs[i%len(xs)])
-			i++
-		}
-	})
-	b.Run("safegcd", func(b *testing.B) {
-		i := 0
-		for b.Loop() {
-			inverse(&z, &xs[i%len(xs)])
-			i++
-		}
-	})
-}
