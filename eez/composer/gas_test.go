@@ -303,3 +303,20 @@ func TestPostBatchGasPerProofSystem(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, triple.projected-single.projected, uint64(2*14_000+2*16*128))
 }
+
+// TestWindowBudgetCountsProofSystems: composition prices a window by the
+// number of proof systems alone, each as the costliest address, whatever
+// their addresses.
+func TestWindowBudgetCountsProofSystems(t *testing.T) {
+	blocks, _, _ := window(t, "captured-devnet-anchor-402")
+	budget := func(proofSystems ...common.Address) *budget {
+		batcher := devnetBatcher(proofSystems[0])
+		batcher.ProofSystems = proofSystems
+		b, err := windowBudget(batcher, MaxPostBatchGas, 0, blocks)
+		require.NoError(t, err)
+		return b
+	}
+	sparse := budget(common.Address{19: 0x0a}, common.Address{19: 0x0b})
+	require.Equal(t, budget(common.Address{0xaa, 0xbb, 0xcc}, common.Address{0xdd, 0xee}), sparse)
+	require.Equal(t, budget(proofSystemPlaceholder, proofSystemPlaceholder), sparse)
+}

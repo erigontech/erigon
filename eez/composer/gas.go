@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"slices"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -46,6 +47,10 @@ const (
 // proofSystemGas is the execution of each proof system's verification past
 // the first, which postBatchBaseGas covers.
 const proofSystemGas = 14_000
+
+// proofSystemPlaceholder stands for a proof system composition does not
+// know: no zero byte, the costliest calldata.
+var proofSystemPlaceholder = common.BytesToAddress(bytes.Repeat([]byte{0xff}, 20))
 
 // proofPlaceholder stands for the proof of a batch not yet proven: longer
 // than a 65-byte ECDSA attestation and all non-zero, so it prices above it.
@@ -139,10 +144,15 @@ func newBudget(maxGas, blockGas uint64) *budget {
 
 // windowBudget returns the budget of a batch settling blocks, the chain from
 // the cursor's child to an empty Sync block, from its anchor-only batch.
+// Only the number of proof systems is known to composition, each priced as
+// the costliest address.
 func windowBudget(batcher *Batcher, maxGas, blockGas uint64, blocks []*types.Block) (*budget, error) {
 	batch, err := batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
 	if err != nil {
 		return nil, err
+	}
+	for i := range batch.ProofSystems {
+		batch.ProofSystems[i] = proofSystemPlaceholder
 	}
 	b := newBudget(maxGas, blockGas)
 	if b.projected, b.tokens, err = postBatchGas(batch); err != nil {
