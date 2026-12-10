@@ -222,3 +222,24 @@ func BenchmarkValidateAccountReads(b *testing.B) {
 		})
 	}
 }
+
+// A sender writes its account record in every tx of a block; the lifecycle check of each
+// later tx must not cost a walk over all of them.
+func BenchmarkAccountLifecycleLongLivePath(b *testing.B) {
+	for _, n := range []int{16, 4096} {
+		b.Run(fmt.Sprintf("cells=%d", n), func(b *testing.B) {
+			vm := NewVersionMap(nil)
+			addr := getAddress(3)
+			acc := accounts.NewAccount()
+			for i := range n {
+				acc.Nonce = uint64(i)
+				vm.WriteAccountValues(addr, Version{TxIndex: i}, &acc, true)
+			}
+			for b.Loop() {
+				if state, _, _, _ := vm.AccountLifecycleAt(addr, n); state != LifecycleLive {
+					b.Fatal(state)
+				}
+			}
+		})
+	}
+}
