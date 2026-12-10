@@ -2376,8 +2376,6 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   - Default: the client version string
 
-- `--experimental.bal`: Generates block access lists.
-  - Default: `false`
 
 - `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   - Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
