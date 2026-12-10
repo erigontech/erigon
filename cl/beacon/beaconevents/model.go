@@ -161,6 +161,9 @@ type BlockData struct {
 	Slot                uint64      `json:"slot,string"`
 	Block               common.Hash `json:"block"`
 	ExecutionOptimistic bool        `json:"execution_optimistic"`
+	// From Gloas, taken from the block's execution payload bid.
+	BuilderIndex *uint64      `json:"builder_index,string,omitempty"`
+	BlockHash    *common.Hash `json:"block_hash,omitempty"`
 }
 
 type BlockGossipData struct {

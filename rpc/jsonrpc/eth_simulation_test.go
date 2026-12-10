@@ -1385,47 +1385,27 @@ func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
 	}
 }
 
-func TestSimulateV1EIP8253AcrossBlocks(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		bogotaTime uint64
-	}{
-		{name: "already active", bogotaTime: 1},
-		{name: "activation in simulation", bogotaTime: 30},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			target := common.HexToAddress("0x8253")
-			cfg := chain.AllProtocolChanges.Copy()
-			cfg.BogotaTime = &tc.bogotaTime
-			cfg.ZeroNonceStorageAccounts = []common.Address{target}
-			m, bank := contractGenesis(t, cfg, target, types.GenesisAccount{
-				Balance: big.NewInt(1_000_000_000_000_000_000),
-				Storage: map[common.Hash]common.Hash{{}: {31: 42}},
-			})
-			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-			call := ethapi.CallArgs{From: &target, To: &bank, Gas: newUint64(30_000), MaxFeePerGas: newBig(1_000_000_000_000)}
-			result, err := api.SimulateV1(t.Context(), SimulationRequest{
-				Validation:             true,
-				ReturnFullTransactions: true,
-				BlockStateCalls: []SimulatedBlock{
-					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(20)}},
-					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(30)}, Calls: []ethapi.CallArgs{call}},
-					{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(40)}, Calls: []ethapi.CallArgs{call}},
-				},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
-			require.NoError(t, err)
-			require.Len(t, result, 3)
-			for i, wantNonce := range []uint64{1, 2} {
-				block := result[i+1]
-				require.Equal(t, *result[i].Hash, block.ParentHash)
-				require.Len(t, block.Calls, 1)
-				require.EqualValues(t, types.ReceiptStatusSuccessful, block.Calls[0].Status)
-				txns, ok := block.Transactions.([]*ethapi.RPCTransaction)
-				require.True(t, ok)
-				require.Len(t, txns, 1)
-				require.EqualValues(t, wantNonce, txns[0].Nonce)
-			}
-		})
+func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {
+	target := common.HexToAddress("0xc0de")
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BalancerTime = common.NewUint64(30)
+	cfg.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: returningByte(2)}
+	m, bank := contractGenesis(t, cfg, target, types.GenesisAccount{Code: returningByte(1), Balance: new(big.Int)})
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	call := ethapi.CallArgs{From: &bank, To: &target}
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{
+		BlockStateCalls: []SimulatedBlock{
+			{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(20)}, Calls: []ethapi.CallArgs{call}},
+			{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(30)}, Calls: []ethapi.CallArgs{call}},
+			{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(40)}, Calls: []ethapi.CallArgs{call}},
+		},
+	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	require.NoError(t, err)
+	require.Len(t, result, 3)
+	for i, want := range []int{1, 2, 2} {
+		require.Len(t, result[i].Calls, 1)
+		require.EqualValues(t, types.ReceiptStatusSuccessful, result[i].Calls[0].Status)
+		require.Equal(t, fmt.Sprintf("0x%064x", want), result[i].Calls[0].ReturnData)
 	}
 }
 
@@ -1929,6 +1909,10 @@ func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
 // touched keys of the overridden account bounded by its base storage, and the state roots
 // follow a chain that clears the same storage.
 func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T) {
+	runCommitmentV3Tests(t, testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded)
+}
+
+func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T, v3 bool) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)
@@ -2011,7 +1995,11 @@ func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 		require.NoError(t, err)
 		require.Equal(t, wants[i].Root(), result.StateRoot, "block %d", wants[i].NumberU64())
 		touched := len(sim.touchedKeys[accounts.InternAddress(cleared)])
-		require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		if v3 {
+			require.Zero(t, touched, "touched keys after block %d: the commitment drops the storage subtree", wants[i].NumberU64())
+		} else {
+			require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		headers[i] = current.Header()
 		parent = current.Header()

@@ -198,7 +198,7 @@ func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
 	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
 	batch, err := pool.prepareTxns(ctx, txns, nil)
 	require.NoError(t, err)
-	err = pool.withLockedState(ctx, &txns, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+	err = pool.withLockedState(ctx, &txns, func(view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	})
 	require.NoError(t, err)

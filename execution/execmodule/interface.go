@@ -143,6 +143,11 @@ type ExecutionModule interface {
 
 	// --- Chain validation -------------------------------------------------
 
+	// ScheduleBadBlockPurge queues removal of a single noncanonical block. Call it only after
+	// verifying the block hash and finding an error in the block itself. A full queue or shutdown
+	// can skip cleanup. A later insertion can store the block again.
+	ScheduleBadBlockPurge(hash common.Hash, number uint64)
+
 	// ValidateChain validates the chain ending at block.
 	ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error)
 

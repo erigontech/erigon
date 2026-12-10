@@ -29,27 +29,25 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/event"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-// Msg defines the structure of a p2p message.
+// Msg defines the structure of a p2p message. Data holds the whole payload by
+// value, so a Msg carries its payload through channels without an io.Reader
+// indirection and can be read any number of times.
 //
-// Note that a Msg can only be sent once since the Payload reader is
-// consumed during sending. It is not possible to create a Msg and
-// send it any number of times. If you want to reuse an encoded
-// structure, encode the payload into a byte array and create a
-// separate Msg with a bytes.Reader as Payload for each send.
+// An inbound Msg from ReadMsg owns a pooled Data buffer; its final consumer must
+// Release it once done so the buffer can be recycled.
 type Msg struct {
 	Code       uint64
-	Size       uint32 // Size of the raw payload
-	Payload    io.Reader
+	Data       []byte
 	ReceivedAt time.Time
 
-	meterCap  Cap    // Protocol name and version for egress metering
-	meterCode uint64 // Message within protocol for egress metering
-	meterSize uint32 // Compressed message size for ingress metering
+	buf       *[]byte // readMsgPool entry that backs Data; nil if Data is not pooled
+	meterCap  Cap     // Protocol name and version for egress metering
+	meterCode uint64  // Message within protocol for egress metering
+	meterSize uint32  // Compressed message size for ingress metering
 }
 
 // Decode parses the RLP content of a message into
@@ -57,23 +55,28 @@ type Msg struct {
 //
 // For the decoding rules, please see package rlp.
 func (msg Msg) Decode(val any) error {
-	s := rlp.NewStream(msg.Payload, uint64(msg.Size))
-	if err := s.Decode(val); err != nil {
-		return NewPeerError(PeerErrorInvalidMessage, DiscProtocolError, err, fmt.Sprintf("(code %x) (size %d)", msg.Code, msg.Size))
+	if err := rlp.DecodeBytesPartial(msg.Data, val); err != nil {
+		return NewPeerError(PeerErrorInvalidMessage, DiscProtocolError, err, fmt.Sprintf("(code %x) (size %d)", msg.Code, len(msg.Data)))
 	}
 	return nil
 }
 
 func (msg Msg) String() string {
-	return fmt.Sprintf("msg #%v (%v bytes)", msg.Code, msg.Size)
+	return fmt.Sprintf("msg #%v (%v bytes)", msg.Code, len(msg.Data))
 }
 
-// Discard reads any remaining payload data into a black hole.
-func (msg Msg) Discard() {
-	_, err := io.Copy(io.Discard, msg.Payload)
-	if err != nil {
-		log.Error("[p2p] discard msg", "code", msg.Code, "size", msg.Size, "err", err)
+// Release returns a pooled inbound payload buffer to the pool once the message
+// is no longer needed. It is a no-op for non-pooled messages and idempotent for
+// a given Msg value; the final consumer of an inbound message must call it
+// exactly once (intermediate hops that pass the message on must not).
+func (msg *Msg) Release() {
+	if msg.buf == nil {
+		return
 	}
+	if cap(*msg.buf) <= maxPooledMsgCap {
+		readMsgPool.Put(msg.buf)
+	}
+	msg.buf, msg.Data = nil, nil
 }
 
 func (msg Msg) Time() time.Time {
@@ -104,11 +107,11 @@ type MsgReadWriter interface {
 // Send writes an RLP-encoded message with the given code.
 // data should encode as an RLP list.
 func Send(w MsgWriter, msgcode uint64, data any) error {
-	size, r, err := rlp.EncodeToReader(data)
+	enc, err := rlp.EncodeToBytes(data)
 	if err != nil {
 		return err
 	}
-	return w.WriteMsg(Msg{Code: msgcode, Size: uint32(size), Payload: r})
+	return w.WriteMsg(Msg{Code: msgcode, Data: enc})
 }
 
 // SendItems writes an RLP with the given code and data elements.
@@ -122,36 +125,6 @@ func Send(w MsgWriter, msgcode uint64, data any) error {
 func SendItems(w MsgWriter, msgcode uint64, elems ...any) error {
 	defer dbg.LogPanic()
 	return Send(w, msgcode, elems)
-}
-
-// eofSignal wraps a reader with eof signaling. the eof channel is
-// closed when the wrapped reader returns an error or when count bytes
-// have been read.
-type eofSignal struct {
-	wrapped io.Reader
-	count   uint32 // number of bytes left
-	eof     chan<- struct{}
-}
-
-// note: when using eofSignal to detect whether a message payload
-// has been read, Read might not be called for zero sized messages.
-func (r *eofSignal) Read(buf []byte) (int, error) {
-	if r.count == 0 {
-		if r.eof != nil {
-			r.eof <- struct{}{}
-			r.eof = nil
-		}
-		return 0, io.EOF
-	}
-
-	max := min(int(r.count), len(buf))
-	n, err := r.wrapped.Read(buf[:max])
-	r.count -= uint32(n)
-	if (err != nil || r.count == 0) && r.eof != nil {
-		r.eof <- struct{}{} // tell Peer that msg has been consumed
-		r.eof = nil
-	}
-	return n, err
 }
 
 // MsgPipe creates a message pipe. Reads on one end are matched
@@ -180,21 +153,13 @@ type MsgPipeRW struct {
 	closed  *atomic.Bool
 }
 
-// WriteMsg sends a message on the pipe.
-// It blocks until the receiver has consumed the message payload.
+// WriteMsg sends a copy of the message payload on the pipe. It returns once
+// the receiver has taken the message, so the sender may reuse its buffer.
 func (p *MsgPipeRW) WriteMsg(msg Msg) error {
 	if !p.closed.Load() {
-		consumed := make(chan struct{}, 1)
-		msg.Payload = &eofSignal{msg.Payload, msg.Size, consumed}
+		msg.Data, msg.buf = bytes.Clone(msg.Data), nil
 		select {
 		case p.w <- msg:
-			if msg.Size > 0 {
-				// wait for payload read or discard
-				select {
-				case <-consumed:
-				case <-p.closing:
-				}
-			}
 			return nil
 		case <-p.closing:
 		}
@@ -234,26 +199,22 @@ func ExpectMsg(r MsgReader, code uint64, content any) error {
 	if err != nil {
 		return err
 	}
+	defer msg.Release()
 	if msg.Code != code {
 		return fmt.Errorf("message code mismatch: got %d, expected %d", msg.Code, code)
 	}
 	if content == nil {
-		msg.Discard()
 		return nil
 	}
 	contentEnc, err := rlp.EncodeToBytes(content)
 	if err != nil {
 		panic("content encode error: " + err.Error())
 	}
-	if int(msg.Size) != len(contentEnc) {
-		return fmt.Errorf("message size mismatch: got %d, want %d", msg.Size, len(contentEnc))
+	if len(msg.Data) != len(contentEnc) {
+		return fmt.Errorf("message size mismatch: got %d, want %d", len(msg.Data), len(contentEnc))
 	}
-	actualContent, err := io.ReadAll(msg.Payload)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(actualContent, contentEnc) {
-		return fmt.Errorf("message payload mismatch:\ngot:  %x\nwant: %x", actualContent, contentEnc)
+	if !bytes.Equal(msg.Data, contentEnc) {
+		return fmt.Errorf("message payload mismatch:\ngot:  %x\nwant: %x", msg.Data, contentEnc)
 	}
 	return nil
 }
@@ -290,12 +251,13 @@ func (ev *msgEventer) ReadMsg() (Msg, error) {
 	if err != nil {
 		return msg, err
 	}
+	size := uint32(len(msg.Data))
 	ev.feed.Send(&PeerEvent{
 		Type:          PeerEventTypeMsgRecv,
 		Peer:          ev.peerID,
 		Protocol:      ev.Protocol,
 		MsgCode:       &msg.Code,
-		MsgSize:       &msg.Size,
+		MsgSize:       &size,
 		LocalAddress:  ev.localAddress,
 		RemoteAddress: ev.remoteAddress,
 	})
@@ -309,12 +271,13 @@ func (ev *msgEventer) WriteMsg(msg Msg) error {
 	if err != nil {
 		return err
 	}
+	size := uint32(len(msg.Data))
 	ev.feed.Send(&PeerEvent{
 		Type:          PeerEventTypeMsgSend,
 		Peer:          ev.peerID,
 		Protocol:      ev.Protocol,
 		MsgCode:       &msg.Code,
-		MsgSize:       &msg.Size,
+		MsgSize:       &size,
 		LocalAddress:  ev.localAddress,
 		RemoteAddress: ev.remoteAddress,
 	})
