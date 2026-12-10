@@ -41,10 +41,15 @@ import (
 
 type newPayloadModuleStub struct {
 	execmodule.ExecutionModule
+	scheduled       []common.Hash
 	inserted        []*types.Block
 	validationCalls int
 	recoveries      map[common.Hash]*exec.SendersRecovery
 	validation      execmodule.ValidationResult
+	canonicalHash   common.Hash
+	validatedHash   common.Hash
+	canonicalErr    error
+	parent          *types.Header
 }
 
 func (s *newPayloadModuleStub) AddSendersRecovery(blockHash common.Hash, r *exec.SendersRecovery) {
@@ -59,8 +64,27 @@ func (s *newPayloadModuleStub) InsertBlocks(_ context.Context, blocks []*types.B
 	return execmodule.ExecutionStatusSuccess, nil
 }
 
+func (s *newPayloadModuleStub) ScheduleBadBlockPurge(hash common.Hash, _ uint64) {
+	s.scheduled = append(s.scheduled, hash)
+}
+
 func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, error) {
 	return &types.Header{}, nil
+}
+
+func (s *newPayloadModuleStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if hash != nil && s.parent != nil && *hash == s.parent.Hash() {
+		return s.parent, nil
+	}
+	return nil, nil
+}
+
+func (s *newPayloadModuleStub) IsCanonicalHash(_ context.Context, hash common.Hash) (bool, error) {
+	return hash != (common.Hash{}) && hash == s.canonicalHash, s.canonicalErr
+}
+
+func (s *newPayloadModuleStub) IsValidated(hash common.Hash) bool {
+	return hash != (common.Hash{}) && hash == s.validatedHash
 }
 
 func (s *newPayloadModuleStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -160,24 +184,31 @@ func TestDirectNewPayloadRegistersSendersRecovery(t *testing.T) {
 }
 
 func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
-	lvh := common.Hash{0x42}
+	posParent := &types.Header{}
+	powParent := &types.Header{}
+	powParent.Difficulty.SetUint64(1)
+	posHash := posParent.Hash()
 	for _, tc := range []struct {
 		name            string
 		version         clparams.StateVersion
 		status          execmodule.ExecutionStatus
-		lvh             common.Hash
-		wantLVH         common.Hash
+		ancestor        *types.Header
+		wantLVH         *common.Hash
 		invalidEnvelope bool
 	}{
-		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
 		{name: "Fulu bad block without lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock},
-		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh},
-		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent},
+		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
+		{name: "Gloas bad block with PoW ancestor", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: new(common.Hash)},
 		{name: "Gloas bad block without lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, invalidEnvelope: true},
-		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh, invalidEnvelope: true},
+		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent, invalidEnvelope: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			module := &newPayloadModuleStub{validation: execmodule.ValidationResult{ValidationStatus: tc.status, LatestValidHash: tc.lvh}}
+			module := &newPayloadModuleStub{parent: tc.ancestor, validation: execmodule.ValidationResult{ValidationStatus: tc.status}}
+			if tc.ancestor != nil {
+				module.validation.LatestValidHash = tc.ancestor.Hash()
+			}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 			require.NoError(t, err)
 
@@ -199,12 +230,12 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, tc.invalidEnvelope, errors.Is(err, ErrInvalidEnvelope))
 			var invalid *InvalidPayloadError
-			if tc.wantLVH == (common.Hash{}) {
+			if tc.wantLVH == nil {
 				require.NotErrorAs(t, err, &invalid)
 				return
 			}
 			require.ErrorAs(t, err, &invalid)
-			require.Equal(t, tc.wantLVH, invalid.LatestValidHash)
+			require.Equal(t, *tc.wantLVH, invalid.LatestValidHash)
 		})
 	}
 }
@@ -327,6 +358,7 @@ func TestDirectNewPayloadRejectsBlobHashesTheBidDidNotCommitTo(t *testing.T) {
 			require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 			require.EqualValues(t, PayloadStatusInvalidated, status)
 			require.Empty(t, module.inserted)
+			require.Empty(t, module.scheduled)
 		})
 	}
 }
@@ -340,6 +372,89 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, PayloadStatusValidated, status)
 	require.Len(t, module.inserted, 1)
+}
+
+func TestDirectNewPayloadDefersPurgeForInvalidBlobHashVersion(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	hashes := []common.Hash{{0x02}}
+	payload := gloasPayloadWithBlobTx(t, hashes...)
+
+	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+	require.ErrorIs(t, err, misc.ErrInvalidVersionedHash)
+	require.Equal(t, []common.Hash{payload.BlockHash}, module.scheduled)
+}
+
+func TestDirectNewPayloadDefersPurgeOnHashMismatch(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	payload := gloasPayloadWithBlobTx(t, common.Hash{0x01})
+	payload.BlobGasUsed = 0
+	root := &common.Hash{}
+	hash, err := payload.ComputeBlockHash(root, cltypes.ComputeExecutionRequestHash(nil), nil)
+	require.NoError(t, err)
+	payload.BlockHash = hash
+
+	status, err := client.NewPayload(t.Context(), payload, root, []common.Hash{}, nil)
+	require.Equal(t, []common.Hash{hash}, module.scheduled)
+	require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+}
+
+func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
+	hashes := []common.Hash{{0x01}}
+	posParent := &types.Header{}
+	powParent := &types.Header{}
+	powParent.Difficulty.SetUint64(1)
+	posHash := posParent.Hash()
+
+	for _, tc := range []struct {
+		name          string
+		parent        *types.Header
+		canonicalHash common.Hash
+		validatedHash common.Hash
+		canonicalErr  error
+		wantHash      *common.Hash
+	}{
+		{name: "stored parent awaiting validation", parent: posParent},
+		{name: "canonical parent", parent: posParent, canonicalHash: posHash, wantHash: &posHash},
+		{name: "validated side-chain parent", parent: posParent, validatedHash: posHash, wantHash: &posHash},
+		{name: "proof-of-work parent", parent: powParent, canonicalHash: powParent.Hash(), wantHash: new(common.Hash)},
+		{name: "parent lookup failed", parent: posParent, canonicalErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, module := newDirectClientForNewPayload(t)
+			module.parent = tc.parent
+			module.canonicalHash = tc.canonicalHash
+			module.validatedHash = tc.validatedHash
+			module.canonicalErr = tc.canonicalErr
+			payload := gloasPayloadWithBlobTx(t, hashes...)
+			payload.ParentHash = tc.parent.Hash()
+			payload.BlobGasUsed = 0
+			blockHash, err := payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), nil)
+			require.NoError(t, err)
+			payload.BlockHash = blockHash
+
+			status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+			require.Empty(t, module.inserted)
+			require.Equal(t, []common.Hash{blockHash}, module.scheduled)
+			if tc.canonicalErr != nil {
+				require.ErrorIs(t, err, context.Canceled)
+				require.EqualValues(t, PayloadStatusNone, status)
+				return
+			}
+			require.ErrorContains(t, err, "blobGasUsed by execution")
+			require.EqualValues(t, PayloadStatusInvalidated, status)
+			var invalid *InvalidPayloadError
+			if tc.wantHash != nil {
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, *tc.wantHash, invalid.LatestValidHash)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
+				require.NotErrorAs(t, err, &invalid)
+			}
+		})
+	}
 }
 
 func TestDirectNewPayloadTreatsNilBlobHashesAsACallerError(t *testing.T) {

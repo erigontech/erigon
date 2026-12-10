@@ -272,28 +272,28 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 				codes: map[common.Address][]byte{reader.Value(): code},
 			}
 			recorded := NewRecordingState(inner)
-			ibs := state.New(recorded)
-			defer ibs.Close()
-			transactions.VersionedBlockState(ibs)
-			ibs.SetTxContext(1, 0)
+			ts := state.New(recorded)
+			defer ts.Close()
+			transactions.VersionedBlockState(ts)
+			ts.WithTxContext(1, 0)
 			read := func() error {
 				switch operation {
 				case "size":
-					_, err := ibs.GetCodeSize(reader)
+					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ibs.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader)
 					return err
 				default:
-					_, err := ibs.GetCode(reader)
+					_, err := ts.GetCode(reader)
 					return err
 				}
 			}
-			snapshot := ibs.PushSnapshot()
-			require.NoError(t, ibs.SetCode(writer, code, tracing.CodeChangeContractCreation))
+			snapshot := ts.PushSnapshot()
+			require.NoError(t, ts.SetCode(writer, code, tracing.CodeChangeContractCreation))
 			require.NoError(t, read())
 			require.Empty(t, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
-			ibs.RevertToSnapshot(snapshot, nil)
+			ts.RevertToSnapshot(snapshot, nil)
 			require.NoError(t, read())
 			require.Equal(t, []hexutil.Bytes{code}, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
 		})
@@ -302,37 +302,37 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 
 func TestWitnessReplayRevertsCodeWrites(t *testing.T) {
 	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
-	ibs := state.NewVersionedBlock(replay)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ts := state.NewVersionedBlock(replay)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	code := accounts.NewCode([]byte{byte(vm.STOP)})
-	outer := ibs.PushSnapshot()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(common.Address{1}), code.Bytes, tracing.CodeChangeContractCreation))
-	inner := ibs.PushSnapshot()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(common.Address{2}), code.Bytes, tracing.CodeChangeContractCreation))
+	outer := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.Address{1}), code.Bytes, tracing.CodeChangeContractCreation))
+	inner := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.Address{2}), code.Bytes, tracing.CodeChangeContractCreation))
 
-	ibs.RevertToSnapshot(inner, nil)
+	ts.RevertToSnapshot(inner, nil)
 	require.Equal(t, code.Bytes, replay.codeUpdates[code.Hash.Value()])
-	ibs.RevertToSnapshot(outer, nil)
+	ts.RevertToSnapshot(outer, nil)
 	require.Empty(t, replay.codeUpdates)
 }
 
 func TestWitnessReplayRevertsRedelegation(t *testing.T) {
 	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
-	ibs := state.NewVersionedBlock(replay)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ts := state.NewVersionedBlock(replay)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	authority := accounts.InternAddress(common.Address{1})
 	first := accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
 	second := accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{3})))
-	require.NoError(t, ibs.SetCode(authority, first.Bytes, tracing.CodeChangeAuthorization))
-	snapshot := ibs.PushSnapshot()
-	require.NoError(t, ibs.SetCode(authority, second.Bytes, tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(authority, first.Bytes, tracing.CodeChangeAuthorization))
+	snapshot := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(authority, second.Bytes, tracing.CodeChangeAuthorization))
 	require.Equal(t, second.Bytes, replay.codeUpdates[second.Hash.Value()])
 
-	ibs.RevertToSnapshot(snapshot, nil)
+	ts.RevertToSnapshot(snapshot, nil)
 	require.NotContains(t, replay.codeUpdates, second.Hash.Value())
 	require.Equal(t, first.Bytes, replay.codeUpdates[first.Hash.Value()])
 }
@@ -986,7 +986,7 @@ func TestCanonicalWitnessReplaysCodeDestroyedInEarlierTransaction(t *testing.T) 
 		existing: {Nonce: 1, Code: runtimeCode},
 	}, runtimeCode, factory, existing)
 	created := types.CreateAddress2(factory, [32]byte{}, accounts.NewCode(initcode).Hash)
-	code, err := eth.GetCode(t.Context(), created, &at)
+	code, err := ethGetCode(eth, t.Context(), created, &at)
 	require.NoError(t, err)
 	require.Empty(t, code)
 	balance, err := eth.GetBalance(t.Context(), beneficiary, &at)
@@ -1054,17 +1054,17 @@ func TestWitnessParentForAuRaGasLimit(t *testing.T) {
 	require.Nil(t, reader.GetHeaderByHash(header.Hash()))
 }
 
-func TestExecBlockStatelesslyEIP8253(t *testing.T) {
+func TestExecBlockStatelesslyBalancer(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		parentTime        uint64
-		before, wantNonce uint64
+		name        string
+		parentTime  uint64
+		wantRewrite bool
 	}{
-		{name: "activation", parentTime: 99, wantNonce: 1},
-		{name: "after activation", parentTime: 100, before: 2, wantNonce: 2},
+		{name: "activation", parentTime: 99, wantRewrite: true},
+		{name: "after activation", parentTime: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			witness, block, config := eip8253ReplayWitness(t, tc.parentTime, tc.before, tc.wantNonce)
+			witness, block, config := balancerReplayWitness(t, tc.parentTime, tc.wantRewrite)
 			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()))
 			require.NoError(t, err)
 			require.Equal(t, block.Root(), root)
@@ -1072,8 +1072,8 @@ func TestExecBlockStatelesslyEIP8253(t *testing.T) {
 	}
 }
 
-func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
-	witness, block, config := eip8253ReplayWitness(t, 99, 0, 1)
+func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
+	witness, block, config := balancerReplayWitness(t, 99, true)
 	parentNumber := block.NumberU64() - 1
 	parent := witness.headerByNumber[parentNumber]
 	parentAtWrongHeight := types.CopyHeader(parent)
@@ -1103,49 +1103,46 @@ func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
 	}
 }
 
-func eip8253ReplayWitness(t *testing.T, parentTime, beforeNonce, afterNonce uint64) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
+func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
 	t.Helper()
-	target := common.HexToAddress("0x8253")
+	target := common.HexToAddress("0xc0de")
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
 	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(100)
-	config.ZeroNonceStorageAccounts = []common.Address{target}
+	config.BalancerTime = common.NewUint64(100)
+	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
 
-	storage := trie.NewInMemoryTrie(nil)
-	key := common.Hash{1}
-	storage.Update(crypto.Keccak256(key[:]), []byte{42})
-	account := accounts.NewAccount()
-	account.Balance.SetUint64(100)
-	account.Nonce = beforeNonce
-	account.Root = storage.Hash()
-	prestate := trie.NewInMemoryTrie(nil)
+	rewriteAccount := accounts.NewAccount()
+	rewriteAccount.Balance.SetUint64(100)
+	stateTrie := trie.NewInMemoryTrie(nil)
 	addressHash := crypto.Keccak256(target[:])
-	prestate.UpdateAccount(addressHash, &account)
-	code := []byte{byte(vm.STOP)}
+	stateTrie.UpdateAccount(addressHash, &rewriteAccount)
 	requestContract := accounts.NewAccount()
 	requestContract.Nonce = 1
-	requestContract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	requestContract.CodeHash = code.Hash
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
 	} {
 		value := address.Value()
-		prestate.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
+		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
 	}
-	nodes, err := prestate.RLPEncode()
+	nodes, err := stateTrie.RLPEncode()
 	require.NoError(t, err)
-	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code}}
+	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
 	for _, node := range nodes {
 		witness.State = append(witness.State, node)
 	}
 
-	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: prestate.Hash()}
+	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: stateTrie.Hash()}
 	witness.headerByNumber = map[uint64]*types.Header{1: parent}
 
-	account.Nonce = afterNonce
-	prestate.UpdateAccount(addressHash, &account)
+	if wantRewrite {
+		rewriteAccount.CodeHash = code.Hash
+		stateTrie.UpdateAccount(addressHash, &rewriteAccount)
+	}
 	header := &types.Header{
 		Number: *uint256.NewInt(2), Time: parentTime + 1, ParentHash: parent.Hash(),
-		GasLimit: 30_000_000, Root: prestate.Hash(),
+		GasLimit: 30_000_000, Root: stateTrie.Hash(),
 	}
 	return witness, types.NewBlockWithHeader(header, nil), config
 }

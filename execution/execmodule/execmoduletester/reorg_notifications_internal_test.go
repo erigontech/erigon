@@ -43,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/notifications"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -171,7 +170,7 @@ func newReorgChains(t *testing.T, canonicalLen, sideLen int, opts ...Option) (*E
 
 func subscribeStateChangeHeads(t *testing.T, m *ExecModuleTester) func(common.Hash) *remoteproto.StateChangeBatch {
 	batches := make(chan *remoteproto.StateChangeBatch, 16)
-	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{}, grpc.WaitForReady(true))
+	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{WithStorage: true}, grpc.WaitForReady(true))
 	require.NoError(t, err)
 	go func() {
 		for {
@@ -344,7 +343,7 @@ func TestReorgAccountNotificationAcrossSteps(t *testing.T) {
 	}))
 }
 
-func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
+func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -352,27 +351,17 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(1)
 	frameSender := common.Address{0xcc}
-	data := make([]byte, 72)
-	data[0], data[39], data[71] = 1, 1, 2
 	frame := &types.FrameTransaction{
 		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: frameSender,
-		Frames: []types.Frame{
-			{Mode: types.FrameVerify, Target: &types.FrameRecentRootVerifier, Data: data, Limits: mdgas.MdGas{Execution: 20_000}},
-			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-		},
-		Fees: types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
+		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
+		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}
-	refs := protocol.FrameTransactionRecentRoots(frame)
-	require.Len(t, refs, 1)
 	m := New(t, WithKey(key), WithGenesisSpec(&types.Genesis{
-		Config: cfg, SlotNumber: common.NewUint64(0),
+		Config: cfg,
 		Alloc: types.GenesisAlloc{
 			sender:      {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 			contract:    {Balance: big.NewInt(1)},
 			frameSender: {Balance: big.NewInt(1_000_000_000_000_000_000), Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
-			types.FrameRecentRootVerifier: {Code: protocol.RecentRootCode, Storage: map[common.Hash]common.Hash{
-				refs[0].StorageKey: refs[0].EntryHash,
-			}},
 		},
 	}))
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
@@ -435,7 +424,7 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	batch := waitForBatchWithHead(side.TopBlock.Hash())
 	require.NoError(t, pool.OnNewBlock(ctx, batch, txpool.TxnSlots{}, txpool.TxnSlots{}, txpool.TxnSlots{}))
 	hash := frame.Hash()
-	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the recent-root transaction pooled")
+	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the frame transaction pooled")
 	require.False(t, batch.StateChangesIncomplete, "a streamed code rollback must preserve unrelated frame validations")
 	var restored *remoteproto.AccountChange
 	for _, change := range batch.ChangeBatch {
@@ -879,30 +868,15 @@ func TestBelowFinalityForkchoiceKeepsPendingNotifications(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 	m.ExecModule.WaitIdle(t.Context())
 
-	header := types.CopyHeader(chain.TopBlock.HeaderNoCopy())
-	header.Root[0] ^= 1
-	badTip := types.NewBlockFromNetwork(header, chain.TopBlock.Body(), chain.TopBlock.BlockAccessListSidecar())
-	blocks := append([]*types.Block(nil), chain.Blocks[2:]...)
-	blocks[len(blocks)-1] = badTip
-	status, err := m.InsertBlocks(t.Context(), blocks)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-	fcu, err = m.UpdateForkChoice(t.Context(), badTip.Header())
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
-	m.ExecModule.WaitIdle(t.Context())
-
+	committed := rejectBadTipCatchup(t, m, chain, 2)
 	retained := append([]notifications.StateChange(nil), m.Notifications.Accumulator.Changes()...)
 	require.NotEmpty(t, retained)
-	var committed uint64
-	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		committed, err = stages.GetStageProgress(tx, stages.Finish)
-		require.Equal(t, badTip.Hash(), rawdb.ReadCurrentHeader(tx).Hash(), "the rejected catch-up left its requested head marker")
-		return err
-	}))
 	require.Greater(t, committed, uint64(2))
-	require.Less(t, committed, badTip.NumberU64())
+	require.Less(t, committed, chain.TopBlock.NumberU64())
+	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+		require.Equal(t, chain.Blocks[committed-1].Hash(), rawdb.ReadCurrentHeader(tx).Hash())
+		return nil
+	}))
 	fcu, err = m.UpdateForkChoice(t.Context(), chain.Blocks[0].Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
@@ -980,9 +954,19 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			sameHead := name == "committed head"
 			m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
 			waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+
+			// Removed logs come from receipts cached while the old branch was canonical.
+			logs, unsubscribeLogs := m.Notifications.Events.AddLogsSubscription()
+			t.Cleanup(unsubscribeLogs)
+			m.Notifications.Events.EmptyLogSubscription(false)
+			receipts, unsubscribeReceipts := m.Notifications.Events.AddReceiptsSubscription()
+			t.Cleanup(unsubscribeReceipts)
+			m.Notifications.Events.EmptyReceiptSubscription(false)
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
 			m.ExecModule.WaitIdle(t.Context())
-			waitForBatchWithHead(canonical.TopBlock.Hash())
+			oldTip := canonical.TopBlock.Hash()
+			waitForBatchWithHead(oldTip)
+			require.Equal(t, 1, collectReorgSubscriptions(nil, logs, receipts).logCount(oldTip, false))
 
 			committed := rejectBadTipCatchup(t, m, side, 1)
 			require.Greater(t, committed, canonical.TopBlock.NumberU64(), "catch-up must commit before the rejected cycle")
@@ -1024,15 +1008,35 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			for _, block := range side.Blocks[1:newHead.NumberU64()] {
 				wantHeaders = append(wantHeaders, block.Hash())
 			}
-			got := collectReorgSubscriptions(headers, nil, nil)
+			got := collectReorgSubscriptions(headers, logs, receipts)
 			require.Equal(t, wantHeaders, got.headerHashes(t), "headers from committed catch-up cycles must also be delivered")
+			require.Equal(t, 1, got.logCount(oldTip, true), "the old tip's log must be announced as removed")
+			require.Zero(t, got.logCount(oldTip, false))
+			replacement := side.Blocks[1]
+			require.Equal(t, 1, got.logCount(replacement.Hash(), false))
+			require.Equal(t, 1, got.receiptCount(replacement.Hash(), replacement.Transactions()[0].Hash()))
+			require.Equal(t, 1, got.logCount(newHead.Hash(), false))
+			require.Equal(t, 1, got.receiptCount(newHead.Hash(), newHead.Transactions()[0].Hash()))
 
 			fcu, err = m.UpdateForkChoice(t.Context(), newHead.Header())
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 			m.ExecModule.WaitIdle(t.Context())
 			require.Empty(t, m.Notifications.Accumulator.Changes())
-			require.Empty(t, collectReorgSubscriptions(headers, nil, nil).headers, "repeated forkchoice must not repeat delivered headers")
+			require.Equal(t, &reorgSubscriptions{}, collectReorgSubscriptions(headers, logs, receipts), "repeated forkchoice must not repeat notifications")
+			if !sameHead {
+				return
+			}
+
+			// An empty child at a reused height exposes receipts left by the discarded block.
+			child, err := m.GenerateChainFrom(newHead, 1, nil)
+			require.NoError(t, err)
+			require.Empty(t, child.TopBlock.Transactions())
+			insertAndSwitchTo(t, m, child.Blocks)
+			waitForBatchWithHead(child.TopBlock.Hash())
+			got = collectReorgSubscriptions(nil, logs, receipts)
+			require.Empty(t, got.receipts, "an empty block must not announce receipts")
+			require.Empty(t, got.logs, "an empty block must not announce logs")
 		})
 	}
 }

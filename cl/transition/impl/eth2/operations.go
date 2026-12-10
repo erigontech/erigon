@@ -433,7 +433,7 @@ func applyWithdrawals(s abstract.BeaconState, withdrawals *solid.ListSSZ[*cltype
 		// [Modified in Gloas:EIP7732]
 		if s.Version() >= clparams.GloasVersion && state.IsBuilderIndex(w.Validator) {
 			builderIndex := state.ConvertValidatorIndexToBuilderIndex(w.Validator)
-			if builders == nil || int(builderIndex) >= builders.Len() {
+			if builders == nil || builderIndex >= uint64(builders.Len()) {
 				buildersLen := 0
 				if builders != nil {
 					buildersLen = builders.Len()
@@ -513,7 +513,7 @@ func (imp *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltype
 			return invalidExecutionPayloadBid("processExecutionPayloadBid: builder is not active")
 		}
 		builders := s.GetBuilders()
-		if builders == nil || int(builderIndex) >= builders.Len() || builders.Get(int(builderIndex)) == nil {
+		if builders == nil || builderIndex >= uint64(builders.Len()) || builders.Get(int(builderIndex)) == nil {
 			return invalidExecutionPayloadBid("processExecutionPayloadBid: invalid builder index")
 		}
 		if builders.Get(int(builderIndex)).Version != s.BeaconConfig().PayloadBuilderVersion {
@@ -1674,6 +1674,12 @@ func (imp *impl) ProcessSlots(s abstract.BeaconState, slot uint64) error {
 				return err
 			}
 		}
+
+		if state.Epoch(s) == beaconConfig.HezeForkEpoch {
+			if err := s.UpgradeToHeze(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -1893,10 +1899,11 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 	}
 
 	// Initiate source validator exit and append pending consolidation
-	if err := s.SetExitEpochForValidatorAtIndex(int(sourceIndex), computeConsolidationEpochAndUpdateChurn(s, sourceValidator.EffectiveBalance())); err != nil {
+	exitEpoch := computeConsolidationEpochAndUpdateChurn(s, sourceValidator.EffectiveBalance())
+	if err := s.SetExitEpochForValidatorAtIndex(int(sourceIndex), exitEpoch); err != nil {
 		return err
 	}
-	if err := s.SetWithdrawableEpochForValidatorAtIndex(int(sourceIndex), sourceValidator.ExitEpoch()+s.BeaconConfig().MinValidatorWithdrawabilityDelay); err != nil {
+	if err := s.SetWithdrawableEpochForValidatorAtIndex(int(sourceIndex), exitEpoch+s.BeaconConfig().MinValidatorWithdrawabilityDelay); err != nil {
 		return err
 	}
 
@@ -1956,7 +1963,11 @@ func switchToCompoundingValidator(s abstract.BeaconState, vindex uint64) error {
 	if err := s.SetWithdrawalCredentialForValidatorAtIndex(int(vindex), newWc); err != nil {
 		return err
 	}
-	return state.QueueExcessActiveBalance(s, vindex, &validator)
+	validator, err = s.ValidatorForValidatorIndex(int(vindex))
+	if err != nil {
+		return err
+	}
+	return state.QueueExcessActiveBalance(s, vindex, validator)
 }
 
 // compute_consolidation_epoch_and_update_churn

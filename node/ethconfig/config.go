@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -111,7 +110,6 @@ var Defaults = Config{
 	},
 	FcuTimeout:         1 * time.Second,
 	FcuBackgroundPrune: true,
-	ExperimentalBAL:    false,
 	WarmupKzgCtxOnInit: true,
 }
 
@@ -211,7 +209,6 @@ type Config struct {
 	BadBlockHash common.Hash // hash of the block marked as bad
 
 	Snapshot     BlocksFreezing
-	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
 
 	Dirs datadir.Dirs
@@ -246,8 +243,6 @@ type Config struct {
 	RPCTxFeeCap float64 `toml:",omitempty"`
 
 	StateStream bool
-
-	ExperimentalBAL bool
 
 	// Ethstats service
 	Ethstats string

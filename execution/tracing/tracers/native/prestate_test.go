@@ -74,11 +74,12 @@ func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 // fakeOpContext is a minimal tracing.OpContext carrying only a stack and the
 // executing contract address, as seen by OnOpcode.
 type fakeOpContext struct {
-	stack []uint256.Int
-	addr  accounts.Address
+	stack  []uint256.Int
+	addr   accounts.Address
+	memory []byte
 }
 
-func (c *fakeOpContext) MemoryData() []byte          { return nil }
+func (c *fakeOpContext) MemoryData() []byte          { return c.memory }
 func (c *fakeOpContext) StackData() []uint256.Int    { return c.stack }
 func (c *fakeOpContext) Gas() mdgas.MdGas            { return mdgas.MdGas{} }
 func (c *fakeOpContext) Caller() accounts.Address    { return c.addr }
@@ -87,6 +88,7 @@ func (c *fakeOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (c *fakeOpContext) CallInput() []byte           { return nil }
 func (c *fakeOpContext) Code() []byte                { return nil }
 func (c *fakeOpContext) CodeHash() accounts.CodeHash { return accounts.EmptyCodeHash }
+func (c *fakeOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // TestPrestateTracerOnOpcodeFaultedSkipsLookup verifies that an opcode invoked
 // with a non-nil err (fault path, e.g. out-of-gas at the opcode itself) does not
@@ -178,20 +180,20 @@ func TestPrestateTracerDiffModeDeletedAccount(t *testing.T) {
 }
 
 func TestPrestateTracerDiffModeAfterFinalization(t *testing.T) {
-	ibs := executionstate.New(executionstate.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := executionstate.New(executionstate.NewNoopReader())
+	t.Cleanup(ts.Close)
 	from := accounts.InternAddress(common.HexToAddress("0x1000"))
 	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
-	require.NoError(t, ibs.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tracer, err := newPrestateTracer(nil, json.RawMessage(`{"diffMode":true}`))
 	require.NoError(t, err)
 	tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
-	tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{}, Coinbase: accounts.ZeroAddress, TransactionState: ibs}, tx, from)
+	tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{}, Coinbase: accounts.ZeroAddress, TransactionState: ts}, tx, from)
 	tracer.OnOpcodeV2(0, byte(vm.SELFDESTRUCT), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{addr: contract, stack: []uint256.Int{{1}}}, nil, 1, nil)
-	_, err = ibs.Selfdestruct(contract, false)
+	_, err = ts.Selfdestruct(contract, false)
 	require.NoError(t, err)
 	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
-	ibs.EndTransaction()
+	ts.EndTransaction()
 	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
 	result, err := tracer.GetResult()
 	require.NoError(t, err)
@@ -215,11 +217,11 @@ func TestPrestateTracerRetainedBalance(t *testing.T) {
 		{name: "before Amsterdam"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := executionstate.New(executionstate.NewNoopReader())
-			t.Cleanup(ibs.Close)
+			ts := executionstate.New(executionstate.NewNoopReader())
+			t.Cleanup(ts.Close)
 			from := accounts.InternAddress(common.HexToAddress("0x1000"))
 			contract := accounts.InternAddress(common.HexToAddress("0x2000"))
-			require.NoError(t, ibs.SetBalance(contract, *uint256.NewInt(tc.prefund), tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetBalance(contract, *uint256.NewInt(tc.prefund), tracing.BalanceChangeUnspecified))
 			cfg := &chain.Config{}
 			if tc.amsterdam {
 				cfg.AmsterdamTime = common.NewUint64(0)
@@ -227,17 +229,17 @@ func TestPrestateTracerRetainedBalance(t *testing.T) {
 			tracer, err := newPrestateTracer(nil, json.RawMessage(`{"diffMode":true}`))
 			require.NoError(t, err)
 			tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
-			tracer.OnTxStart(&tracing.VMContext{ChainConfig: cfg, Coinbase: accounts.ZeroAddress, TransactionState: ibs}, tx, from)
-			require.NoError(t, ibs.CreateAccount(contract, true))
-			require.NoError(t, ibs.SetNonce(contract, 1, tracing.NonceChangeUnspecified))
-			require.NoError(t, ibs.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			tracer.OnTxStart(&tracing.VMContext{ChainConfig: cfg, Coinbase: accounts.ZeroAddress, TransactionState: ts}, tx, from)
+			require.NoError(t, ts.CreateAccount(contract, true))
+			require.NoError(t, ts.SetNonce(contract, 1, tracing.NonceChangeUnspecified))
+			require.NoError(t, ts.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 			tracer.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{addr: contract, stack: []uint256.Int{{1}, {}}}, nil, 1, nil)
-			require.NoError(t, ibs.SetState(contract, accounts.InternKey(common.Hash{}), uint256.Int{1}))
-			_, err = ibs.Selfdestruct(contract, tc.amsterdam)
+			require.NoError(t, ts.SetState(contract, accounts.InternKey(common.Hash{}), uint256.Int{1}))
+			_, err = ts.Selfdestruct(contract, tc.amsterdam)
 			require.NoError(t, err)
 			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 			// Settlement can credit an account after the root call has returned.
-			require.NoError(t, ibs.SetBalance(contract, uint256.Int{7}, tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetBalance(contract, uint256.Int{7}, tracing.BalanceChangeUnspecified))
 			tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
 			result, err := tracer.GetResult()
 			require.NoError(t, err)

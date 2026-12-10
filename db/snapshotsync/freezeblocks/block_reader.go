@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -277,7 +278,7 @@ func NewRemoteBlockReader(client remoteproto.ETHBACKENDClient) *RemoteBlockReade
 	return br
 }
 
-func (r *RemoteBlockReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r *RemoteBlockReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	reply, err := r.client.TxnLookup(ctx, &remoteproto.TxnLookupRequest{TxnHash: gointerfaces.ConvertHashToH256(txnHash)})
 	if err != nil {
 		return 0, 0, false, err
@@ -847,21 +848,47 @@ func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, ha
 // BodyWithRawTransactions is BodyWithTransactions with each transaction left in its binary
 // (canonical EIP-2718) encoding instead of decoded.
 func (r *BlockReader) BodyWithRawTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.RawBody, error) {
-	return readBody(ctx, r, tx, hash, blockHeight, rawdb.ReadRawBody,
-		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.RawBody, error) {
-			txs := make([][]byte, txCount)
-			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(i uint32, _, stored []byte) error {
-				txn, err := types.BinaryFromStoredTxn(stored)
-				if err != nil {
-					return err
-				}
-				txs[i] = bytes.Clone(txn)
-				return nil
+	var txs [][]byte
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		txs = make([][]byte, 0, txCount)
+		return func(stored []byte) error {
+			txn, err := types.BinaryFromStoredTxn(stored)
+			if err != nil {
+				return err
+			}
+			txs = append(txs, bytes.Clone(txn))
+			return nil
+		}
+	})
+	if err != nil || body == nil {
+		return nil, err
+	}
+	return &types.RawBody{Transactions: txs, Uncles: body.Uncles, Withdrawals: body.Withdrawals}, nil
+}
+
+// readStoredTxns finds the body like readBody and calls each(txCount) once per body read, then
+// the function it returns with the stored encoding of each txn; the encoding is only valid during that call.
+func readStoredTxns(ctx context.Context, r *BlockReader, tx kv.Getter, hash common.Hash, blockHeight uint64, each func(txCount uint32) func(stored []byte) error) (*types.Body, error) {
+	return readBody(ctx, r, tx, hash, blockHeight,
+		func(tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
+			body, firstTxId, txCount := rawdb.ReadBody(tx, hash, blockHeight)
+			if body == nil {
+				return nil, nil
+			}
+			fn := each(txCount)
+			return body, tx.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, stored []byte) error {
+				return fn(stored)
+			})
+		},
+		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+			fn := each(txCount)
+			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
+				return fn(stored)
 			})
 			if err != nil || !ok {
 				return nil, err
 			}
-			return &types.RawBody{Transactions: txs, Uncles: body.Uncles, Withdrawals: body.Withdrawals}, nil
+			return body, nil
 		})
 }
 
@@ -945,7 +972,27 @@ func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash com
 }
 
 func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (bodyRlp rlp.RawValue, err error) {
-	body, err := r.BodyWithTransactions(ctx, tx, hash, blockHeight)
+	buf := txnRlpBufPool.Get().(*[]byte)
+	items := (*buf)[:0]
+	var txns [][]byte
+	defer func() {
+		*buf = items
+		if cap(*buf) <= maxPooledTxnRlp {
+			txnRlpBufPool.Put(buf)
+		}
+	}()
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		txns = make([][]byte, 0, txCount)
+		return func(stored []byte) error {
+			start := len(items)
+			var err error
+			if items, err = types.AppendRlpFromStoredTxn(items, stored); err != nil {
+				return err
+			}
+			txns = append(txns, items[start:])
+			return nil
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -954,11 +1001,8 @@ func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Has
 		// apart from a block that genuinely holds no transactions.
 		return nil, nil
 	}
-	bodyRlp, err = rlp.EncodeToBytes(body)
-	if err != nil {
-		return nil, err
-	}
-	return bodyRlp, nil
+	wireBody := &types.RawBody{Transactions: txns, Uncles: body.Uncles, Withdrawals: body.Withdrawals}
+	return rlp.EncodeToBytes(wireBody)
 }
 
 func (r *BlockReader) Body(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, txCount uint32, err error) {
@@ -1538,7 +1582,7 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 }
 
 // TxnLookup - find blockNumber and txnID by txnHash
-func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Getter, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
+func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
 	blockNumPointer, txNumPointer, err := rawdb.ReadTxLookupEntry(tx, txnHash)
 	if err != nil {
 		return 0, 0, false, err

@@ -606,13 +606,22 @@ func manifest() error {
 		//".ef", ".efi", //e3 idx
 		".txt", // salt-state.txt, salt-blocks.txt, manifest.txt
 	}
-	for _, sub := range []struct{ path, prefix string }{
-		{dirs.Snap, ""},
-		{dirs.SnapDomain, "domain/"},
-		{dirs.SnapHistory, "history/"},
-		{dirs.SnapIdx, "idx/"},
+	torrentsOnly := []string{".torrent"} // SeedableFiles already lists the caplin .txt files
+	for _, sub := range []struct {
+		path, prefix string
+		exts         []string
+	}{
+		{dirs.Snap, "", extList},
+		{dirs.SnapDomain, "domain/", extList},
+		{dirs.SnapHistory, "history/", extList},
+		{dirs.SnapIdx, "idx/", extList},
+		{dirs.SnapAccessors, "accessor/", torrentsOnly},
+		{dirs.SnapCaplin, "caplin/", torrentsOnly},
 	} {
-		l, err := dir.ListFiles(sub.path, extList...)
+		l, err := dir.ListFiles(sub.path, sub.exts...)
+		if errors.Is(err, fs.ErrNotExist) && sub.path == dirs.SnapCaplin {
+			continue // optional, as in SeedableFiles
+		}
 		if err != nil {
 			return err
 		}
@@ -661,7 +670,14 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	}
 
 	for _, t := range torrents {
-		res[t.DisplayName] = t.InfoHash.String()
+		key, err := snapshotTorrentKey(t.InfoBytes)
+		if err != nil {
+			return fmt.Errorf("torrent %s: %w", t.InfoHash, err)
+		}
+		if prev, dup := res[key]; dup {
+			panic(fmt.Sprintf("duplicate torrent key %q: %s and %s", key, prev, t.InfoHash))
+		}
+		res[key] = t.InfoHash.String()
 	}
 	if diffMode {
 		return doDiffTorrentHashes(ctx, res)
@@ -693,6 +709,20 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// snapshotTorrentKey returns the slash-separated path of the only file in the torrent, relative to
+// the snapshots dir. It is the same for v1, hybrid and v2-only torrents of that file.
+func snapshotTorrentKey(infoBytes []byte) (string, error) {
+	info, err := (&metainfo.MetaInfo{InfoBytes: infoBytes}).UnmarshalInfo()
+	if err != nil {
+		return "", err
+	}
+	files := info.UpvertedFiles()
+	if len(files) != 1 {
+		return "", fmt.Errorf("expected exactly one file, got %d", len(files))
+	}
+	return strings.Join(files[0].PathComponents(&info), "/"), nil
 }
 
 type hashChange struct{ name, released, local string }

@@ -24,6 +24,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -104,26 +105,26 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 func (evm *EVM) consumeFrameNonce() error {
 	ctx := evm.FrameContext
 	tx := ctx.Transaction
-	ibs := evm.intraBlockState
+	ts := evm.intraBlockState
 	if tx.UsesLegacyNonce() {
 		sender := accounts.InternAddress(tx.SenderAddress)
 		// Earlier frames may have changed the account nonce. Increment its current
 		// value rather than assigning the transaction's sequence plus one.
-		nonce, err := ibs.GetNonce(sender)
+		nonce, err := ts.GetNonce(sender)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if nonce == math.MaxUint64 {
 			return ErrNonceUintOverflow
 		}
-		empty, err := ibs.Empty(sender)
+		empty, err := ts.Empty(sender)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 			return ErrOutOfGas
 		}
-		if err := ibs.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
+		if err := ts.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		return nil
@@ -135,7 +136,7 @@ func (evm *EVM) consumeFrameNonce() error {
 	var stateGas uint64
 	for i, key := range tx.NonceKeys {
 		slots[i] = accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key))
-		sequence, err := ibs.GetState(manager, slots[i])
+		sequence, err := ts.GetState(manager, slots[i])
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
@@ -152,7 +153,7 @@ func (evm *EVM) consumeFrameNonce() error {
 		sequence.AddUint64(&sequence, 1)
 	}
 	for _, slot := range slots[:len(tx.NonceKeys)] {
-		if err := ibs.SetState(manager, slot, sequence); err != nil {
+		if err := ts.SetState(manager, slot, sequence); err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
@@ -171,8 +172,9 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if frame.Mode == types.FrameSender {
 		caller = accounts.InternAddress(tx.SenderAddress)
 	}
+	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		// Default verification and failures before the EVM call still need a frame entry.
 		defer func() {
 			if entered {
@@ -270,7 +272,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
-	if !tracer.HasEnterHook() && !tracer.HasExitHook() {
+	traced := tracer.HasEnterHook() || tracer.HasExitHook()
+	if !traced && evm.traceFroms == nil {
 		return
 	}
 	tx := evm.FrameContext.Transaction
@@ -281,6 +284,11 @@ func (evm *EVM) TraceSkippedFrame(index int) {
 	} else if frame.IsStatic() {
 		typ = STATICCALL
 	}
-	tracer.EmitEnter(1, byte(typ), caller, accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress)), false, frame.Data, frame.Limits, frame.Value, nil)
+	target := accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))
+	evm.TraceFrame(caller, target)
+	if !traced {
+		return
+	}
+	tracer.EmitEnter(1, byte(typ), caller, target, false, frame.Data, frame.Limits, frame.Value, nil)
 	tracer.EmitExit(1, nil, mdgas.MdGasUsage{}, ErrFrameSkipped, true)
 }

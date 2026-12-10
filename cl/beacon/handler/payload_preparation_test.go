@@ -1095,7 +1095,7 @@ func TestExecutionPayloadSourceAtGloasGenesis(t *testing.T) {
 
 			require.Equal(t, genesisHash, source.head)
 			require.Equal(t, gloasPayloadPathEmpty, source.gloasPath)
-			withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, source)
+			withdrawalsState, err := parentPayloadAppliedState(baseState, source)
 			require.NoError(t, err)
 			require.Nil(t, withdrawalsState, "an EMPTY genesis parent must keep the cached withdrawals")
 		})
@@ -1795,7 +1795,7 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.DenebVersion)

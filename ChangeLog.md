@@ -1,5 +1,25 @@
 # Erigon v3.10.0 — TBD
 
+### Breaking Changes
+
+- txpool: the public pool rejects the EIP-8272 recent-root verification prefix for frame transactions. Block execution still accepts ordinary calls to the verifier contract. [Bogota devnet-3 specification](https://notes.ethereum.org/@ethpandaops/bogota-devnet-3) (#27516).
+- db: latest state values in `chaindata` are now ordered by step, so a commit and prune rewrite about 60% fewer pages. The first start converts the existing `chaindata`. It needs free disk space for a second copy of the latest-state tables and for temporary files of the largest one; if it fails, the old `chaindata` stays usable. The DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. Don't run older `integration` or `erigon seg` on it: they don't check the version. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start and upgrade it together with `erigon`. The standalone `downloader` and `erigon seg` refuse `chaindata` until that start (#27249).
+- db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start converts the table, and the DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start. The private KV API is now version 7.5.0: upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27312).
+- rpc, txpool: the private ETHBACKEND API is now version 5.1.0. Frame validation includes EIP-8151 signer dependencies; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27286).
+- cl/beacon: request bodies of the endpoints that take a list of validators are limited to 32 MiB; a larger body gets `400` with `http: request body too large`. It covers `POST /eth/v1/beacon/rewards/attestations/{epoch}`, `/eth/v1/beacon/rewards/sync_committee/{block_id}`, `/eth/v1/beacon/states/{state_id}/validators`, `/eth/v1/beacon/states/{state_id}/validator_balances`, `/eth/v1/validator/liveness/{epoch}`, `/eth/v1/validator/duties/attester/{epoch}`, `/eth/v1/validator/duties/sync/{epoch}` and `/eth/v1/validator/sync_committee_subscriptions`, which read bodies of any size before, and `/eth/v1/beacon/states/{state_id}/validator_identities`, which had 1 MiB. The `validators`, `validator_balances`, `liveness`, attester duties, sync duties and `sync_committee_subscriptions` endpoints now reject data other than whitespace after the JSON value, as the other three already did. Attestation rewards return each requested validator once, in index order, and skip unknown validators (#27416).
+- cl/beacon: limit the request bodies of `/eth/v1/validator/beacon_committee_subscriptions` and `prepare_beacon_proposer` to 8 MiB and of `register_validator` to 64 MiB (about 150k registrations); a larger body, or data after the JSON array, gets `400`. `beacon_committee_subscriptions`, `sync_committee_subscriptions` and `prepare_beacon_proposer` make a validator local (custody requirement, sync contribution processing, proposal subnets) only when its index is in the head state's validator registry, and none while the node has no head state; the validator client's next request, normally one epoch later, does it. `prepare_beacon_proposer` keeps fee recipients only for those indices and ignores the others, also when there is no head state (#27443).
+
+### Added
+
+- txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
+- execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
+
+### Changed
+
+- execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
+- execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
+- cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes

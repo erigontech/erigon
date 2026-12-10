@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -50,7 +51,7 @@ func TestAggregateAndProofServiceRejectsMalformedNestedInput(t *testing.T) {
 	cfg.ElectraForkEpoch = 0
 	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 0
-	service := &aggregateAndProofServiceImpl{beaconCfg: &cfg}
+	service := &aggregateAndProofServiceImpl{beaconCfg: &cfg, netCfg: aggregateTestNetworkConfig, ethClock: clockAtSlot(&cfg, 0, 0)}
 
 	tests := []struct {
 		name  string
@@ -107,21 +108,27 @@ func getAggregateAndProofAndState() (*SignedAggregateAndProofForGossip, *state.C
 	return a, s
 }
 
+const aggregateTestGenesisTime = 1_000_000
+
+var aggregateTestNetworkConfig = &clparams.NetworkConfig{
+	AttestationPropagationSlotRange: 32,
+	MaximumGossipClockDisparity:     clparams.ConfigDurationMSec(500 * time.Millisecond),
+}
+
+func clockAtSlot(cfg *clparams.BeaconChainConfig, slot uint64, offset time.Duration) eth_clock.EthereumClock {
+	now := time.Unix(int64(aggregateTestGenesisTime+cfg.SecondsPerSlot*slot), 0).Add(offset)
+	return eth_clock.NewEthereumClockWithNow(aggregateTestGenesisTime, common.Hash{}, cfg, func() time.Time { return now })
+}
+
+// headSlotClock keeps the wall clock at the start of the head state's slot, as on a synced node.
+func headSlotClock(cfg *clparams.BeaconChainConfig, syncedData *synced_data.SyncedDataManager) eth_clock.EthereumClock {
+	return eth_clock.NewEthereumClockWithNow(aggregateTestGenesisTime, common.Hash{}, cfg, func() time.Time {
+		return time.Unix(int64(aggregateTestGenesisTime+cfg.SecondsPerSlot*syncedData.HeadSlot()), 0)
+	})
+}
+
 func setupAggregateAndProofTest(t *testing.T) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
-	ctx, cn := context.WithCancel(context.Background())
-	cn()
-	cfg := &clparams.MainnetBeaconConfig
-	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
-	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	p := pool.OperationsPool{}
-	p.AttestationsPool = pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")
-	verifierCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
-	go batchSignatureVerifier.Start()
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier)
-	return blockService, syncedDataManager, forkchoiceMock
+	return setupAggregateAndProofTestWithConfig(t, &clparams.MainnetBeaconConfig)
 }
 
 func TestAggregateAndProofServiceUnsynced(t *testing.T) {
@@ -245,6 +252,7 @@ func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {
 	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = nextEpoch
 
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.HighestSeenVal = nextEpochSlot
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
@@ -271,9 +279,6 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-
 			agg, s := getAggregateAndProofAndState()
 			slot := s.Slot() + test.epochDelta*clparams.MainnetBeaconConfig.SlotsPerEpoch
 			epoch := slot / clparams.MainnetBeaconConfig.SlotsPerEpoch
@@ -293,16 +298,16 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 			require.NotEmpty(t, committee)
 			agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
 
-			clock := eth_clock.NewMockEthereumClock(ctrl)
-			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
-			aggService.(*aggregateAndProofServiceImpl).ethClock = clock
+			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, slot, 0)
 
 			require.NoError(t, aggService.ProcessMessage(context.Background(), nil, agg))
 		})
 	}
 }
 
-func TestAggregateAndProofRejectsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
+// The shared gossip window admits an aggregate for the first slot of the next epoch within the clock disparity,
+// so the epoch range counts the admitted slot even before fork choice has seen the next-epoch block.
+func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -314,12 +319,20 @@ func TestAggregateAndProofRejectsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T
 	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = nextEpoch
 
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.HighestSeenVal = s.Slot()
+	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
+	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	committee, err := s.GetBeaconCommitee(nextEpochSlot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
 
-	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "epoch outside validation range")
+	err = aggService.ProcessMessage(context.Background(), nil, agg)
+	require.NoError(t, err)
 }
 
 func TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt(t *testing.T) {
@@ -334,6 +347,7 @@ func TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt(t 
 	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = beyondNextEpoch
 
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, beyondNextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.HighestSeenVal = beyondNextEpochSlot
 
@@ -388,8 +402,9 @@ func TestAggregateAndProofSuccess(t *testing.T) {
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Ancestors[agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
-	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
-	require.NoError(t, aggService.ProcessMessage(context.Background(), nil, agg))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	require.NoError(t, aggService.ProcessMessage(t.Context(), nil, agg))
 }
 
 type captureAttestingIndicesForkChoice struct {
@@ -490,6 +505,37 @@ func TestAggregateAndProofUsesTargetShuffling(t *testing.T) {
 	}
 	require.Equal(t, wantAttesters, capture.attestingIndices)
 	require.Equal(t, []string{"bls", "target", "bls"}, callOrder)
+}
+
+func TestAggregateAndProofFutureBlockVoteOptIn(t *testing.T) {
+	for _, mode := range []string{"observer", "fcr"} {
+		for _, offset := range []int{-1, 0, 1} {
+			t.Run(fmt.Sprintf("%s/offset=%d", mode, offset), func(t *testing.T) {
+				aggregate, s := getAggregateAndProofAndState()
+				service, sd, fc := setupAggregateAndProofTest(t)
+				impl := service.(*aggregateAndProofServiceImpl)
+				impl.test = false
+				impl.enableFastConfirmation = mode == "fcr"
+
+				require.NoError(t, sd.OnHeadState(s))
+				data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+				committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+				require.NoError(t, err)
+				prepareTargetShufflingAggregate(t, s, fc, aggregate, committee, true)
+				fc.Headers[data.BeaconBlockRoot].Slot = uint64(int(data.Slot) + offset)
+				capture := &captureAttestingIndicesForkChoice{ForkChoiceStorageMock: fc}
+				impl.forkchoiceStore = capture
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, aggregate))
+				require.NoError(t, impl.batchSignatureVerifier.FlushAttestations(t.Context()))
+				require.Equal(t, 1, impl.opPool.AttestationsPool.Len())
+				if mode == "fcr" && offset > 0 {
+					require.Empty(t, capture.attestingIndices)
+				} else {
+					require.NotEmpty(t, capture.attestingIndices)
+				}
+			})
+		}
+	}
 }
 
 func TestAggregateAndProofRejectsInvalidSignatureBeforeTargetShuffling(t *testing.T) {
@@ -845,26 +891,43 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
 }
 
-// With the head in epoch 10, validationEpochRange admits epochs 9 through 12.
+// On the minimal preset before Deneb the gossip slot window spans six epochs, so seenAggregators keeps epochs 9 to 14.
 func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
-	seen := newSeenAggregators()
+	minimal := clparams.MainnetBeaconConfig
+	minimal.SlotsPerEpoch = 8
+	seen := newSeenAggregators(validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
-	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
+
+	_, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
 
 	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 7})
 	require.True(t, ok)
 	require.Equal(t, common.Hash{1}, root)
-	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
-	require.False(t, ok)
 
-	seen.add(seenAggregateIndex{epoch: 13, index: 1}, common.Hash{4})
+	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
 	require.Len(t, seen.byEpoch, 2)
 	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.True(t, ok)
 	require.Zero(t, root)
 	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
 	require.Len(t, seen.byEpoch, 2)
+}
+
+func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
+	seen := newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
+	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
+	require.Zero(t, root)
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	require.Len(t, seen.byEpoch, 2)
+	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.True(t, ok)
+	require.Zero(t, root)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {
@@ -942,8 +1005,8 @@ func setupAggregateAndProofTestWithConfig(t *testing.T, cfg *clparams.BeaconChai
 	t.Cleanup(cancel)
 	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
 	go batchSignatureVerifier.Start()
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier)
+	clock := headSlotClock(cfg, syncedDataManager)
+	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, aggregateTestNetworkConfig, p, true, batchSignatureVerifier, false)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
@@ -1453,17 +1516,24 @@ func TestAggregateAndProofElectraRejectIndexNot0(t *testing.T) {
 	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 999999 // Far in the future, so we stay in Fulu
 
-	agg, s := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
+	// The REJECT comes before the slot checks in the spec, so an aggregate outside the gossip window is rejected too.
+	for _, slotDelta := range []uint64{0, 2} {
+		agg, s := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
 
-	// Set CommitteeIndex to 1 (invalid for Electra/Fulu, must be 0)
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+		// Set CommitteeIndex to 1 (invalid for Electra/Fulu, must be 0)
+		agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+		agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot += slotDelta
 
-	aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
-	require.NoError(t, sd.OnHeadState(s))
+		aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
+		require.NoError(t, sd.OnHeadState(s))
+		impl := aggService.(*aggregateAndProofServiceImpl)
+		require.Equal(t, slotDelta == 0, inGossipSlotWindow(&cfg, impl.netCfg, impl.ethClock, s.Slot()+slotDelta))
 
-	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid committee_index in aggregate and proof")
+		err := aggService.ProcessMessage(context.Background(), nil, agg)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.Contains(t, err.Error(), "invalid committee_index in aggregate and proof")
+	}
 }
 
 func aggregationBitsWithLength(length int, trailingSet bool, limit int) *solid.BitList {
@@ -1656,8 +1726,8 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
 	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier)
+	clock := headSlotClock(cfg, syncedDataManager)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, aggregateTestNetworkConfig, opPool, false, verifier, false)
 
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, agg), ErrIgnore)
 
@@ -1719,8 +1789,8 @@ func TestAggregateAndProofIsVerifiedWithoutValidators(t *testing.T) {
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
 	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier)
+	clock := headSlotClock(cfg, syncedDataManager)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, aggregateTestNetworkConfig, opPool, false, verifier, false)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
 	require.Eventually(t, func() bool {
@@ -1730,4 +1800,49 @@ func TestAggregateAndProofIsVerifiedWithoutValidators(t *testing.T) {
 	require.Eventually(t, func() bool { return len(forkChoice.calls()) > 0 }, 5*time.Second, 10*time.Millisecond,
 		"a verified aggregate must reach fork choice")
 	require.Equal(t, [][]uint64{expectedIndices}, forkChoice.calls())
+}
+
+func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) {
+	denebCfg := clparams.MainnetBeaconConfig
+	denebCfg.AltairForkEpoch = 0
+	denebCfg.BellatrixForkEpoch = 0
+	denebCfg.CapellaForkEpoch = 0
+	denebCfg.DenebForkEpoch = 0
+	for _, tc := range []struct {
+		name      string
+		cfg       *clparams.BeaconChainConfig
+		slotDelta uint64
+		nowSlot   uint64
+		ignored   bool
+	}{
+		{name: "current slot", cfg: &clparams.MainnetBeaconConfig, nowSlot: 160},
+		{name: "future slot in the head epoch", cfg: &clparams.MainnetBeaconConfig, slotDelta: 5, nowSlot: 160, ignored: true},
+		{name: "deneb previous epoch", cfg: &denebCfg, nowSlot: 223},
+		{name: "deneb two epochs old while the head lags", cfg: &denebCfg, nowSlot: 225, ignored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg, s := getAggregateAndProofAndState()
+			data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+			data.Slot += tc.slotDelta
+			aggService, sd, fcu := setupAggregateAndProofTestWithConfig(t, tc.cfg)
+			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(tc.cfg, tc.nowSlot, 0)
+			require.NoError(t, sd.OnHeadState(s))
+			fcu.HighestSeenVal = s.Slot()
+			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+			fcu.Ancestors[data.Target.Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+			fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+			committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+			require.NoError(t, err)
+			agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
+
+			err = aggService.ProcessMessage(context.Background(), nil, agg)
+			if !tc.ignored {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorContains(t, err, "not in propagation range")
+		})
+	}
 }
