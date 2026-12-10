@@ -963,14 +963,10 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 	stateVersion := Phase0Version
 	latestEpoch := uint64(0)
 	for _, fork := range forks {
-		reached := fork.epoch != math.MaxUint64 && fork.epoch <= epoch
-		switch {
-		case fork.version <= GloasVersion:
-			if !reached {
-				return stateVersion
-			}
-			stateVersion = fork.version
-		case reached && fork.epoch >= latestEpoch:
+		if fork.epoch == math.MaxUint64 || fork.epoch > epoch {
+			continue
+		}
+		if fork.epoch >= latestEpoch {
 			stateVersion = fork.version
 			latestEpoch = fork.epoch
 		}
@@ -1471,14 +1467,14 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
-		hezeOrLater := fork.epoch == &beaconCfg.HezeForkEpoch || fork.epoch == &beaconCfg.EIP8483ForkEpoch || fork.epoch == &beaconCfg.PQForkEpoch
+		pqFork := fork.epoch == &beaconCfg.EIP8483ForkEpoch || fork.epoch == &beaconCfg.PQForkEpoch
 		if *fork.epoch == math.MaxUint64 {
-			if unscheduledKey == "" && !hezeOrLater {
+			if unscheduledKey == "" && !pqFork {
 				unscheduledKey = fork.key
 			}
 			continue
 		}
-		if hezeOrLater && unscheduledKey != "" {
+		if !pqFork && unscheduledKey != "" {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
