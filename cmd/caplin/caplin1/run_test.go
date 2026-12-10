@@ -17,7 +17,6 @@
 package caplin1
 
 import (
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,8 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/clparams/devgenesis"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
 )
 
@@ -35,18 +32,8 @@ func TestRunCaplinServiceRefusesPQ(t *testing.T) {
 		CustomConfigPath:       "../../../cl/clparams/testdata/pq-devnet-2/config.yaml",
 		CustomGenesisStatePath: filepath.Join(t.TempDir(), "genesis.ssz"),
 	}
-	gloasConfig, _, err := clparams.CustomConfig(cfg.CustomConfigPath)
-	require.NoError(t, err)
-	gloasConfig.PQForkEpoch = math.MaxUint64
-	gloasConfig.InitializeForkSchedule()
-	genesis, _, err := devgenesis.BuildGenesisState("startup-test", 1, &gloasConfig, gloasConfig.MinGenesisTime, common.Hash{})
-	require.NoError(t, err)
-	encoded, err := genesis.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(cfg.CustomGenesisStatePath, encoded, 0o644))
-
 	dirs := datadir.Open(t.TempDir())
-	err = RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, nil)
+	err := RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, nil)
 	require.EqualError(t, err, "PQ support is incomplete")
 	files, err := os.ReadDir(dirs.DataDir)
 	require.NoError(t, err)

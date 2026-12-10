@@ -597,7 +597,7 @@ sudo apt install build-essential cmake -y
 
 **1.3 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -705,7 +705,7 @@ Git is a tool that helps download and manage the Erigon source code. To install 
 
 **1.4 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -2376,9 +2376,6 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   - Default: the client version string
 
-- `--experimental.bal`: Generates block access lists.
-  - Default: `false`
-
 - `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   - Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
 
@@ -3274,6 +3271,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 - `DOWNLOADER_HTTP_READ_BUFFER_SIZE` - Read buffer for webseed HTTP responses, in bytes (default: `2097152`, i.e. 2 MiB)
 - `DOWNLOADER_TCP_READ_BUFFER_SIZE` - TCP read buffer size, in bytes (default: `0`, leaving the OS default in place)
 - `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
+
+`DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
 
 ### Memory and Debugging Variables
 
@@ -5644,7 +5643,7 @@ Proofs are then available for the blocks whose commitment history the node keeps
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| requests | OBJECT | Maps each account address to an array of 32-byte storage slot keys (hex-encoded) |
+| requests | OBJECT | Maps each account address to an array of storage slot keys of up to 32 bytes (hex-encoded) |
 | blockNumber | STRING or NUMBER | Optional. Block number, block hash or tag (`"latest"`, `"earliest"`, etc.). Defaults to `"latest"` |
 
 **Example**
@@ -6281,6 +6280,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -6741,6 +6741,35 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
 
+### debug_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block |
+| config | Object | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
+
 ### debug_setMemoryLimit
 
 Sets the GOMEMLIMIT for the process.
@@ -7159,11 +7188,11 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation.
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation. At a frame transaction root, `gas` is the transaction gas limit, state gas included, and `gasUsed` is the receipt `gasUsed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`create` actions) State gas available to the creation. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |
@@ -8854,7 +8883,7 @@ The Erigon node software is developed in the [erigontech/erigon](https://github.
    cd erigon
    ```
 
-2. Build the project (requires Go 1.27+ and a C++ compiler):
+2. Build the project (requires Go 1.27.4+ and a C++ compiler):
 
    ```bash
    make erigon

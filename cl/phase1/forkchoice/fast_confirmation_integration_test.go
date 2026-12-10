@@ -56,7 +56,7 @@ func TestFastConfirmationMissedDeadlineResetsToFinalized(t *testing.T) {
 	store.SetSynced(true)
 	slotStart := store.genesisTime*1000 + store.beaconCfg.SecondsPerSlot*1000
 	now := slotStart + store.getAttestationDueMs(0)
-	store.timeMs.Store(now)
+	store.setTimeWithSlotStartsRun(now)
 	require.NoError(t, store.OnFastConfirmation(t.Context(), now, nil))
 	require.Equal(t, head.Root, store.fastConfirmation.result.Load().root)
 	select {
@@ -267,7 +267,7 @@ func TestFastConfirmationPublishedHashExpires(t *testing.T) {
 	<-store.FastConfirmationChanged()
 
 	expiry := 2 * store.beaconCfg.SlotsPerEpoch * store.beaconCfg.SecondsPerSlot * 1000
-	store.timeMs.Store(expiry - 1)
+	store.setTimeWithSlotStartsRun(expiry - 1)
 	_, safe := store.GetExecutionFinalityHashes(confirmed, common.Hash{}, common.Hash{})
 	require.Equal(t, common.Hash{20}, safe)
 	store.OnTick(expiry)
@@ -284,7 +284,7 @@ func TestFastConfirmationMissedEpochStartPublication(t *testing.T) {
 	store, confirmed := newPublishedConfirmationStore(t)
 	slotMs := store.beaconCfg.SecondsPerSlot * 1000
 	lastSlot := store.beaconCfg.SlotsPerEpoch - 1
-	store.timeMs.Store(lastSlot * slotMs)
+	store.setTimeWithSlotStartsRun(lastSlot * slotMs)
 	store.publishConfirmation(confirmed, lastSlot)
 	require.Len(t, store.FastConfirmationChanged(), 1)
 	<-store.FastConfirmationChanged()
@@ -607,7 +607,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			require.Equal(t, tc.inlineParent, store.cutOffByInvalidation(parent))
 			require.Equal(t, cutOff, store.cutOffByInvalidation(child))
 			store.headHash, store.headSlot = child, 2
-			store.timeMs.Store(3 * store.beaconCfg.SecondsPerSlot * 1000)
+			store.setTimeWithSlotStartsRun(3 * store.beaconCfg.SecondsPerSlot * 1000)
 			store.EnableFastConfirmation(checkpoint)
 			for i := range 4 {
 				store.latestMessages.set(i, LatestMessage{Root: child, Slot: 2})
@@ -639,7 +639,7 @@ func TestFastConfirmationHeadAfterEligibleVote(t *testing.T) {
 	f.unrealizedJustifiedCheckpoint.Store(cp)
 	f.checkpointStates.Store(cp, &checkpointState{beaconConfig: f.beaconCfg, balances: []uint64{32}, actives: []byte{1}, slasheds: []byte{0}, validatorSetSize: 1})
 	slot := g.headers[cp.Root].Slot + 2
-	f.timeMs.Store(slot * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(slot * f.beaconCfg.SecondsPerSlot * 1000)
 	f.EnableFastConfirmation(cp)
 	supported, other := common.Hash{0x41}, common.Hash{0x42}
 	for _, r := range []common.Hash{supported, other} {
@@ -709,7 +709,7 @@ func TestFastConfirmationIgnoresGossipOutsideTargetEpochWindow(t *testing.T) {
 	cp := solid.Checkpoint{Root: common.Hash{1}}
 	f.finalizedCheckpoint.Store(cp)
 	slots := f.beaconCfg.SlotsPerEpoch
-	f.timeMs.Store(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
 	f.EnableFastConfirmation(cp)
 	for _, epoch := range []uint64{1, 2} {
 		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
