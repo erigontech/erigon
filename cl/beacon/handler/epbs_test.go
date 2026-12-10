@@ -2877,14 +2877,17 @@ func TestPostPtcDutiesCountsTrailingBytesAgainstLimit(t *testing.T) {
 	headState.BeaconConfig().GloasForkEpoch = 0
 	headState.SetVersion(clparams.GloasVersion)
 	publishPtcDutiesHead(t, syncedData, headState, common.Hash{})
-	post := func(size int) error {
-		const value = `["1"]`
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/ptc/5", strings.NewReader(value+strings.Repeat(" ", size-len(value))))
+	postBody := func(body string) error {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/ptc/5", strings.NewReader(body))
 		rctx := chi.NewRouteContext()
 		rctx.URLParams.Add("epoch", "5")
 		request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, rctx))
 		_, err := handler.PostEthV1ValidatorDutiesPtc(httptest.NewRecorder(), request)
 		return err
+	}
+	post := func(size int) error {
+		const value = `["1"]`
+		return postBody(value + strings.Repeat(" ", size-len(value)))
 	}
 
 	require.NoError(t, post(maxEpbsJSONSize))
@@ -2894,6 +2897,11 @@ func TestPostPtcDutiesCountsTrailingBytesAgainstLimit(t *testing.T) {
 	require.ErrorAs(t, err, &endpointErr)
 	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 	require.ErrorContains(t, err, "request body too large")
+
+	err = postBody(`["1"] x`)
+	require.ErrorAs(t, err, &endpointErr)
+	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+	require.ErrorContains(t, err, "after top-level value")
 }
 
 func scheduleForksThroughGloas(cfg *clparams.BeaconChainConfig) {

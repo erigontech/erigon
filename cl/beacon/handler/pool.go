@@ -97,32 +97,6 @@ func checkedMul(a, b uint64) (uint64, error) {
 	return a * b, nil
 }
 
-// decodeJSONBody reads body to EOF, so a size limit on body also covers bytes after the JSON value.
-func decodeJSONBody(body io.Reader, v any) error {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, v)
-}
-
-// decodeBoundedJSONList is decodeJSONList over a body that is read to EOF, so the size limit
-// also covers bytes after the JSON value.
-func decodeBoundedJSONList[T any](body io.Reader) ([]*T, error) {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return nil, err
-	}
-	list := []*T{}
-	if err := json.Unmarshal(data, &list); err != nil {
-		return nil, err
-	}
-	if err := checkNoNullElements(list); err != nil {
-		return nil, err
-	}
-	return list, nil
-}
-
 // hexBitlistJSONBytes is the hex length of an SSZ bitlist of up to maxBits bits.
 func hexBitlistJSONBytes(maxBits uint64) uint64 {
 	return 2 * (maxBits/8 + 1)
@@ -239,7 +213,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	req, err := decodeBoundedJSONList[solid.Attestation](http.MaxBytesReader(w, r.Body, maxBodySize))
+	req, err := decodeBoundedJSONList[solid.Attestation](w, r, maxBodySize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -326,7 +300,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	req, err := decodeBoundedJSONList[solid.SingleAttestation](http.MaxBytesReader(w, r.Body, maxBodySize))
+	req, err := decodeBoundedJSONList[solid.SingleAttestation](w, r, maxBodySize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -437,7 +411,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	if err := decodeJSONBody(http.MaxBytesReader(w, r.Body, maxBodySize), &req); err != nil {
+	if err := readJSONBody(w, r, maxBodySize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -554,7 +528,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	if err := decodeJSONBody(http.MaxBytesReader(w, r.Body, maxBodySize), &req); err != nil {
+	if err := readJSONBody(w, r, maxBodySize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -605,7 +579,7 @@ func (a *ApiHandler) writePoolingFailures(w http.ResponseWriter, failures []pool
 
 func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWriter, r *http.Request) {
 	maxBodySize := int64(poolJSONOverhead + maxBLSToExecutionChangesJSONBytes)
-	req, err := decodeBoundedJSONList[cltypes.SignedBLSToExecutionChange](http.MaxBytesReader(w, r.Body, maxBodySize))
+	req, err := decodeBoundedJSONList[cltypes.SignedBLSToExecutionChange](w, r, maxBodySize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -665,7 +639,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
-		req, err := decodeBoundedJSONList[cltypes.SignedAggregateAndProof](http.MaxBytesReader(w, r.Body, maxBodySize))
+		req, err := decodeBoundedJSONList[cltypes.SignedAggregateAndProof](w, r, maxBodySize)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
@@ -765,7 +739,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	msgs, err := decodeBoundedJSONList[cltypes.SyncCommitteeMessage](http.MaxBytesReader(w, r.Body, maxBodySize))
+	msgs, err := decodeBoundedJSONList[cltypes.SyncCommitteeMessage](w, r, maxBodySize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -873,7 +847,7 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
 	}
-	msgs, err := decodeBoundedJSONList[cltypes.SignedContributionAndProof](http.MaxBytesReader(w, r.Body, maxBodySize))
+	msgs, err := decodeBoundedJSONList[cltypes.SignedContributionAndProof](w, r, maxBodySize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return

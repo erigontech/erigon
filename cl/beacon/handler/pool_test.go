@@ -617,9 +617,11 @@ func poolBodyLimit(t *testing.T, maxElements, elementBytes uint64) int64 {
 }
 
 func TestPostPoolBodyLimits(t *testing.T) {
+	// Distinct committees and validators per committee, both above one, so a limit that drops either factor
+	// does not match the body size the test expects.
 	cfg := clparams.MainnetBeaconConfig
-	cfg.MaxCommitteesPerSlot = 1
-	cfg.MaxValidatorsPerCommittee = 1
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.MaxValidatorsPerCommittee = 3
 	ctrl := gomock.NewController(t)
 	exitService := services_mock.NewMockVoluntaryExitService(ctrl)
 	exitService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
@@ -704,6 +706,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 					require.Contains(t, resp.Body.String(), "request body too large")
 				})
 			}
+			t.Run("data after the value", func(t *testing.T) {
+				resp := post(slices.Concat(tc.body, []byte("x")))
+				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+				require.Contains(t, resp.Body.String(), "after top-level value")
+			})
 		})
 	}
 }
@@ -845,8 +852,10 @@ func TestPoolBodyLimitElementCounts(t *testing.T) {
 
 	change, err := json.Marshal(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: math.MaxUint64}})
 	require.NoError(t, err)
+	require.Equal(t, uint64(16384*blsToExecutionChangeJSONBytes), uint64(maxBLSToExecutionChangesJSONBytes),
+		"the BLS-to-execution-change limit is chosen, not derived from a protocol maximum")
 	require.GreaterOrEqual(t, int64(maxBLSToExecutionChangesJSONBytes), int64(16384)*int64(len(change)),
-		"the BLS-to-execution-change limit is chosen, not derived from a protocol maximum: 16384 changes must fit")
+		"16384 changes must fit at their compact JSON size")
 }
 
 func TestPoolProposerSlashings(t *testing.T) {
