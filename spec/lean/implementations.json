@@ -119,11 +119,72 @@
   },
   {
     "file": "db/state/aggregator.go",
+    "decl": "Aggregator.SetReadFrontier",
+    "rules": [
+      "Retention.a_served_span_is_not_in_the_read_listing",
+      "Retention.holding_is_not_reading",
+      "Retention.mayAdmit"
+    ],
+    "hash": "695041514439cb9b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
     "decl": "Aggregator.recalcVisibleFiles",
     "rules": [
+      "Availability.a_gap_above_the_frontier_still_holes",
+      "Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
+      "Availability.a_gap_spanning_the_frontier_is_a_hole",
+      "Availability.a_listing_entirely_below_the_frontier_reaches_it",
+      "Availability.coverageFrom",
       "Availability.the_cause_is_the_level_that_lowers_the_starting_cap"
     ],
-    "hash": "d1a327b3e38a934a",
+    "hash": "152eb1e16ddbcb38",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/history.go",
+    "decl": "coverageEndFrom",
+    "rules": [
+      "Availability.a_gap_above_the_frontier_still_holes",
+      "Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
+      "Availability.a_gap_spanning_the_frontier_is_a_hole",
+      "Availability.a_listing_entirely_below_the_frontier_reaches_it",
+      "Availability.coverageFrom"
+    ],
+    "hash": "f95ed8dc90f315e9",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/inverted_index.go",
+    "decl": "InvertedIndex.setReadFrontier",
+    "rules": [
+      "Retention.a_served_span_is_not_in_the_read_listing",
+      "Retention.holding_is_not_reading",
+      "Retention.mayAdmit"
+    ],
+    "hash": "63855b8327604186",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/inverted_index.go",
+    "decl": "admittedAbove",
+    "rules": [
+      "Availability.a_member_below_the_frontier_is_refused",
+      "Availability.readable"
+    ],
+    "hash": "267a938b4b0ea9b5",
+    "evidence": "exercised"
+  },
+  {
+    "file": "execution/stagedsync/stage_execute.go",
+    "decl": "historyRetireCutoffs",
+    "rules": [
+      "Retention.a_bounded_class_keeps_only_its_window",
+      "Retention.an_archive_keeps_everything",
+      "Retention.frontierOf"
+    ],
+    "hash": "47ece914500a8cdf",
     "evidence": "exercised"
   },
   {

@@ -98,10 +98,12 @@ structure Reclaim where
   gives : Span → Bool
 
 /-- A configuration is sound for a retention when it never offers to give back
-    what the node must still read from. It mentions the node's own retention and
-    nothing else: reclaiming is never conditional on what peers hold. -/
+    what the node must still read from — entirely below the read frontier, the
+    same line retirement and admission draw. It mentions the node's own
+    retention and nothing else: reclaiming is never conditional on what peers
+    hold. -/
 def soundFor (q : Reclaim) (r : Retention) : Prop :=
-  ∀ s, q.gives s = true → s.start < r.readFrom
+  ∀ s, q.gives s = true → s.stop ≤ r.readFrom
 
 /-- **A sound policy never takes what reading needs.** Whatever it gives back
     sits below the read frontier, so the read listing would have refused it

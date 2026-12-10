@@ -449,6 +449,13 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	}
 	if hasAgg, ok := cfg.db.(state.HasAgg); ok {
 		if agg, ok := hasAgg.Agg().(*state.Aggregator); ok {
+			// The frontier follows the prune policy and the progress, not the directory: a
+			// supplier's deeper history may be on disk and is still not ours to read from.
+			cutoffs, err := historyRetireCutoffs(ctx, rwTx, cfg.blockReader, cfg.prune, s.BlockNumber)
+			if err != nil {
+				return err
+			}
+			agg.SetReadFrontier(cutoffs)
 			if err := agg.CheckExecutable(rwTx); err != nil {
 				return err
 			}

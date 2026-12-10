@@ -65,6 +65,7 @@ type InvertedIndex struct {
 	noFsync bool // fsync is enabled by default, but tests can manually disable
 
 	lastInDB          atomic.Pointer[lastTxNumInView] // lastTxNumInDB of the latest read-only view
+	readFrontier      atomic.Uint64                   // step-floored txNum the retention policy reads from; files below it are remnants
 	stepSize          uint64                          // amount of transactions inside single aggregation step
 	stepsInFrozenFile uint64                          // starting from this number of steps, the file is considered frozen
 
@@ -281,6 +282,25 @@ func (ii *InvertedIndex) SetChecker(checker *DependencyIntegrityChecker) {
 // assemble a cross-entity snapshot published atomically as aggregatorVisible.
 func (ii *InvertedIndex) calcVisibleFiles(toTxNum uint64) *iiVisible {
 	return newIIVisible(ii.FilenameBase, calcVisibleFiles(ii.dirtyFiles, ii.Accessors, ii.dependentsPresent(), false, toTxNum))
+}
+
+// setReadFrontier records where this entity's retention policy reads from, floored to a
+// step so it names the same boundary Retire selects by. Reports whether it moved.
+func (ii *InvertedIndex) setReadFrontier(txNum uint64) bool {
+	aligned := txNum / ii.stepSize * ii.stepSize
+	return ii.readFrontier.Swap(aligned) != aligned
+}
+
+// admittedAbove is the part of a list the node reads from. A file entirely below the read
+// frontier is a remnant the retire pass has yet to collect, so a gap between two of them
+// is not a gap in anything this list answers.
+func admittedAbove(files visibleFiles, frontier uint64) visibleFiles {
+	for i, f := range files {
+		if f.endTxNum > frontier {
+			return files[i:]
+		}
+	}
+	return nil
 }
 
 // dependentsPresent is Domain.dependentsPresent for an index.

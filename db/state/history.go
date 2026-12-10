@@ -1209,6 +1209,21 @@ func contiguousEnd(files visibleFiles) uint64 {
 	return end
 }
 
+// coverageEndFrom is coverageEnd for a list read from a frontier. Retirement leaves a file
+// that straddles the frontier, so a list may begin at or below it; one that begins above it
+// has a gap the node reads through, which coverageEnd on its own cannot see. A zero frontier
+// is no policy rather than a frontier at zero: there the list is read as before, because
+// nothing says how far retirement got.
+func coverageEndFrom(read visibleFiles, frontier uint64) (end uint64, holed bool) {
+	if len(read) == 0 {
+		return frontier, false
+	}
+	if frontier > 0 && read[0].startTxNum > frontier {
+		return frontier, true
+	}
+	return coverageEnd(read)
+}
+
 // coverageEnd reports where a list's coverage ends, and whether it ends at a hole: a later file
 // exists that the coverage does not reach. A list that simply runs out of files is behind, which
 // for a list whose files Retire removes, or whose next file spans the cap, is its normal state.
@@ -1230,7 +1245,10 @@ func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {
 	if err != nil {
 		return err
 	}
-	if end := min(contiguousEnd(ht.files), contiguousEnd(ht.iit.files)); prg.TxTo > end {
+	frontier := ht.h.readFrontier.Load()
+	historyEnd, _ := coverageEndFrom(admittedAbove(ht.files, frontier), frontier)
+	idxEnd, _ := coverageEndFrom(admittedAbove(ht.iit.files, frontier), frontier)
+	if end := min(historyEnd, idxEnd); prg.TxTo > end {
 		return fmt.Errorf("gap between snapshot files and DB for history %s: readable files end at txNum %d but the DB was pruned up to %d; if only accessor files are missing, run `erigon snapshots index --datadir <datadir>` to rebuild them, otherwise run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", ht.h.FilenameBase, end, prg.TxTo)
 	}
 	return nil

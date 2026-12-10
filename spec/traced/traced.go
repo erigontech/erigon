@@ -238,20 +238,139 @@ var StateAggregatorCheckExecutable = Translation{
 	},
 }
 
-// StateAggregatorRecalcVisibleFiles is the recorded translation of one rule
+// StateAggregatorSetReadFrontier is the recorded translation of 3 rules
+// into db/state/aggregator.go, Aggregator.SetReadFrontier.
+//
+// Rules carried:
+//   - Retention.a_served_span_is_not_in_the_read_listing, in spec/lean/Archival/Retention.lean
+//   - Retention.holding_is_not_reading, in spec/lean/Archival/Retention.lean
+//   - Retention.mayAdmit, in spec/lean/Archival/Retention.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.Aggregator.SetReadFrontier].
+//
+// Code hash 695041514439cb9b; a test runs it.
+var StateAggregatorSetReadFrontier = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.SetReadFrontier",
+	Hash:     "695041514439cb9b",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_served_span_is_not_in_the_read_listing",
+		"Retention.holding_is_not_reading",
+		"Retention.mayAdmit",
+	},
+}
+
+// StateAggregatorRecalcVisibleFiles is the recorded translation of 6 rules
 // into db/state/aggregator.go, Aggregator.recalcVisibleFiles.
 //
 // Rules carried:
+//   - Availability.a_gap_above_the_frontier_still_holes, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
+//   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
 //
-// Code hash d1a327b3e38a934a; a test runs it.
+// Code hash 152eb1e16ddbcb38; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
-	Hash:     "d1a327b3e38a934a",
+	Hash:     "152eb1e16ddbcb38",
 	Evidence: "exercised",
 	Rules: []string{
+		"Availability.a_gap_above_the_frontier_still_holes",
+		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
+		"Availability.a_gap_spanning_the_frontier_is_a_hole",
+		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
+		"Availability.coverageFrom",
 		"Availability.the_cause_is_the_level_that_lowers_the_starting_cap",
+	},
+}
+
+// StateCoverageEndFrom is the recorded translation of 5 rules into
+// db/state/history.go, coverageEndFrom.
+//
+// Rules carried:
+//   - Availability.a_gap_above_the_frontier_still_holes, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
+//   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
+//
+// Code hash f95ed8dc90f315e9; a test runs it.
+var StateCoverageEndFrom = Translation{
+	File:     "db/state/history.go",
+	Decl:     "coverageEndFrom",
+	Hash:     "f95ed8dc90f315e9",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.a_gap_above_the_frontier_still_holes",
+		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
+		"Availability.a_gap_spanning_the_frontier_is_a_hole",
+		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
+		"Availability.coverageFrom",
+	},
+}
+
+// StateInvertedIndexSetReadFrontier is the recorded translation of 3 rules
+// into db/state/inverted_index.go, InvertedIndex.setReadFrontier.
+//
+// Rules carried:
+//   - Retention.a_served_span_is_not_in_the_read_listing, in spec/lean/Archival/Retention.lean
+//   - Retention.holding_is_not_reading, in spec/lean/Archival/Retention.lean
+//   - Retention.mayAdmit, in spec/lean/Archival/Retention.lean
+//
+// Code hash 63855b8327604186; a test runs it.
+var StateInvertedIndexSetReadFrontier = Translation{
+	File:     "db/state/inverted_index.go",
+	Decl:     "InvertedIndex.setReadFrontier",
+	Hash:     "63855b8327604186",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_served_span_is_not_in_the_read_listing",
+		"Retention.holding_is_not_reading",
+		"Retention.mayAdmit",
+	},
+}
+
+// StateAdmittedAbove is the recorded translation of 2 rules into
+// db/state/inverted_index.go, admittedAbove.
+//
+// Rules carried:
+//   - Availability.a_member_below_the_frontier_is_refused, in spec/lean/Archival/Availability.lean
+//   - Availability.readable, in spec/lean/Archival/Availability.lean
+//
+// Code hash 267a938b4b0ea9b5; a test runs it.
+var StateAdmittedAbove = Translation{
+	File:     "db/state/inverted_index.go",
+	Decl:     "admittedAbove",
+	Hash:     "267a938b4b0ea9b5",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.a_member_below_the_frontier_is_refused",
+		"Availability.readable",
+	},
+}
+
+// StagedsyncHistoryRetireCutoffs is the recorded translation of 3 rules
+// into execution/stagedsync/stage_execute.go, historyRetireCutoffs.
+//
+// Rules carried:
+//   - Retention.a_bounded_class_keeps_only_its_window, in spec/lean/Archival/Retention.lean
+//   - Retention.an_archive_keeps_everything, in spec/lean/Archival/Retention.lean
+//   - Retention.frontierOf, in spec/lean/Archival/Retention.lean
+//
+// Code hash 47ece914500a8cdf; a test runs it.
+var StagedsyncHistoryRetireCutoffs = Translation{
+	File:     "execution/stagedsync/stage_execute.go",
+	Decl:     "historyRetireCutoffs",
+	Hash:     "47ece914500a8cdf",
+	Evidence: "exercised",
+	Rules: []string{
+		"Retention.a_bounded_class_keeps_only_its_window",
+		"Retention.an_archive_keeps_everything",
+		"Retention.frontierOf",
 	},
 }
 

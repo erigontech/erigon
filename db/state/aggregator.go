@@ -2563,8 +2563,14 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		// unwind builds index files that span the state's frontier, which is exactly that case.
 		// admits reports whether a file's dependents are still there; one whose dependent was
 		// retired can never be visible, so the cap admitting it says nothing about readability.
-		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, admits func(startTxNum, endTxNum uint64) bool, label string) {
+		// frontier is where the node's retention policy reads from: below it a file is a remnant
+		// the retire pass collects, so neither its presence nor a gap between two of them says
+		// anything about what this list can answer.
+		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, frontier uint64, admits func(startTxNum, endTxNum uint64) bool, label string) {
 			capAdmits := func(f *FilesItem) uint64 {
+				if f.endTxNum <= frontier {
+					return math.MaxUint64
+				}
 				if admits != nil && !admits(f.startTxNum, f.endTxNum) {
 					return math.MaxUint64
 				}
@@ -2574,7 +2580,8 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				// Nothing the cap admits: the list is behind the cap, not holed below it.
 				return
 			}
-			if len(visible) == 0 {
+			read := admittedAbove(visible, frontier)
+			if len(read) == 0 {
 				// The cap admits a file this list still cannot show, so it is unreadable.
 				lowerTo(0, label+":unreadable")
 				return
@@ -2582,7 +2589,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			// Otherwise only a hole cuts. These lists end early whenever their next file spans
 			// the cap, which a mid-step unwind target guarantees, and cutting state to that
 			// makes execution read values from before the target.
-			if end, holed := coverageEnd(visible); holed {
+			if end, holed := coverageEndFrom(read, frontier); holed {
 				lowerTo(end, label+":holed")
 			}
 		}
@@ -2614,7 +2621,8 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lowerToFirstFile(d.dirtyFiles, next.d[id].files, label)
 			}
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
-				lowerRetired(d.History.dirtyFiles, next.dh[id], nil, label+":history")
+				frontier := d.History.readFrontier.Load()
+				lowerRetired(d.History.dirtyFiles, next.dh[id], frontier, nil, label+":history")
 				// An index file whose history is gone is retired territory only while some history
 				// is left; an index nothing backs at all cannot be read, so the cap admitting it
 				// does say the list is unreadable.
@@ -2622,7 +2630,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				if d.History.dirtyFiles.Len() == 0 {
 					idxAdmits = nil
 				}
-				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files, idxAdmits, label+":idx")
+				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files, frontier, idxAdmits, label+":idx")
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -2631,7 +2639,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
-				lowerRetired(ii.dirtyFiles, next.iis[id].files, ii.dependentsPresent(), ii.FilenameBase)
+				lowerRetired(ii.dirtyFiles, next.iis[id].files, ii.readFrontier.Load(), ii.dependentsPresent(), ii.FilenameBase)
 			}
 		}
 		return next, lowestEnd, lowestBy
@@ -3965,6 +3973,36 @@ func lastIdInDB(db kv.RoDB, domain *Domain) (lstInDb kv.Step) {
 		log.Warn("[snapshots] lastIdInDB", "history", domain.HistoryDisabled, "err", err)
 	}
 	return lstInDb
+}
+
+// SetReadFrontier tells each entity where its retention policy reads from, in the same
+// cutoffs Retire is driven by. A node holds ranges it never reads from — that is what
+// makes the archive work — so a file below the frontier is a remnant for the retire pass
+// to collect, not a member of the listing the view's cap is computed from.
+func (a *Aggregator) SetReadFrontier(cutoffs kv.RetireCutoffs) {
+	a.dirtyFilesLock.Lock()
+	defer a.dirtyFilesLock.Unlock()
+
+	moved := false
+	for id, d := range a.d {
+		if d == nil || d.History == nil {
+			continue
+		}
+		txNum := cutoffs.Default
+		if perDomain, ok := cutoffs.PerDomain[kv.Domain(id)]; ok {
+			txNum = perDomain
+		}
+		moved = d.History.setReadFrontier(txNum) || moved
+	}
+	for _, ii := range a.standaloneIIs() {
+		if ii == nil {
+			continue
+		}
+		moved = ii.setReadFrontier(cutoffs.Default) || moved
+	}
+	if moved {
+		a.recalcVisibleFiles(nil)
+	}
 }
 
 // VisibleGap reports where the published view stops, where the files end, and

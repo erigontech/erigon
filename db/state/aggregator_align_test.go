@@ -213,6 +213,87 @@ func TestVisibleFilesWithAMissingFile(t *testing.T) {
 	}
 }
 
+// A node that keeps only a window reads from the frontier its policy puts it at. Files
+// retirement removed below that frontier are gone on purpose, so a gap among them is not a
+// hole in what the node reads, and must not stop the view below the files.
+func TestVisibleFilesAligned_AGapBelowTheReadFrontierIsNotAHole(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	const filesEnd = 4 * alignStepSize
+	requireVisibleEnd(t, agg, 2*alignStepSize)
+
+	agg.SetReadFrontier(kv.RetireCutoffs{Default: 3 * alignStepSize})
+	requireVisibleEnd(t, agg, filesEnd)
+	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
+}
+
+// The standalone indexes answer to the same frontier: a gap among the remnants of one is
+// not a reason to stop the view either.
+func TestVisibleFilesAligned_AGapBelowTheReadFrontierInAStandaloneIndexIsNotAHole(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapIdx, "logaddrs", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	const filesEnd = 4 * alignStepSize
+	requireVisibleEnd(t, agg, 2*alignStepSize)
+
+	agg.SetReadFrontier(kv.RetireCutoffs{Default: 3 * alignStepSize})
+	requireVisibleEnd(t, agg, filesEnd)
+	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
+}
+
+// A frontier at or above every file leaves a list with nothing to show. That is the
+// retention policy reading from where its files end, not a list the view cannot read:
+// unreadable has to mean the cap admits a file above the frontier that is not there.
+func TestVisibleFilesAligned_AFrontierAtTheFilesEndIsNotUnreadable(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	require.NoError(t, agg.OpenFolder(db))
+
+	const filesEnd = 4 * alignStepSize
+	agg.SetReadFrontier(kv.RetireCutoffs{Default: filesEnd})
+	requireVisibleEnd(t, agg, filesEnd)
+	require.NoError(t, pruneEverythingTo(t, db, agg, filesEnd, nil, nil))
+}
+
+// The refusal is not a licence to stop looking. A gap that spans the frontier is a gap in
+// the range the node answers from, so the view stops at the frontier rather than reading
+// through to the files above it.
+func TestVisibleFilesAligned_AGapSpanningTheReadFrontierStopsTheView(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "code", testFileRange{2, 3})
+	require.NoError(t, agg.OpenFolder(db))
+
+	agg.SetReadFrontier(kv.RetireCutoffs{Default: 2 * alignStepSize})
+	requireVisibleEnd(t, agg, 2*alignStepSize)
+	require.ErrorContains(t, pruneEverythingTo(t, db, agg, 4*alignStepSize, nil, nil), "gap between snapshot files and DB")
+}
+
 // Startup must accept the datadirs that normal operation and recovery leave behind.
 func TestVisibleFilesAfterRecoveryFlows(t *testing.T) {
 	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}

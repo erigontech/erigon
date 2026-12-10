@@ -15,7 +15,9 @@
     frontier are gone on purpose. A listing that begins at the frontier is
     complete, and reading it as holed is the first mistake. Worse, admitting
     one member back from below the frontier turns a correct listing into a
-    holed one — one arriving file is enough.
+    holed one — one arriving file is enough. A gap between two members that are
+    both below the frontier is not a hole either: what a verdict rests on is
+    the listing from the frontier up.
   * **A transient is not a verdict.** A member being written or fetched is
     neither readable nor missing. A level that counts it as either reports a
     conclusion about a state that is about to change.
@@ -64,20 +66,25 @@ def holed (l : Listing) : Bool := (coverage l).2
     listing that starts here is complete and not short. -/
 abbrev Frontier := Boundary
 
-/-- **A member below the frontier is refused.** `admit` is the only way a
-    member joins a listing, and retirement has already decided that what sits
+/-- **A member entirely below the frontier is refused.** `admit` is the only way
+    a member joins a listing, and retirement has already decided that what sits
     below the frontier is not there. Fetching it, or opening it because it
-    happens to still be on disk, re-admits it. -/
+    happens to still be on disk, re-admits it.
+
+    Entirely, not partly: retirement removes a member only when the whole of it
+    is below the frontier, so a member that straddles the frontier is still
+    there and still read from. Admission has to draw the line in the same place
+    or the straddling member is refused by one and kept by the other. -/
 def admit (f : Frontier) (l : Listing) (s : Span) : Listing :=
-  if f ≤ s.start then l ++ [s] else l
+  if f < s.stop then l ++ [s] else l
 
 /-- **A member below the frontier is refused even when its bytes are present.**
     Presence on disk is not admissibility: the frontier, not the directory, says
     what the listing has. -/
 theorem a_member_below_the_frontier_is_refused
-    (f : Frontier) (l : Listing) (s : Span) (h : s.start < f) :
+    (f : Frontier) (l : Listing) (s : Span) (h : s.stop ≤ f) :
     admit f l s = l := by
-  simp [admit, Nat.not_le.mpr h]
+  simp [admit, Nat.not_lt.mpr h]
 
 /-- **A member below the frontier holes the listing retirement had made
     correct.** This is why the refusal above has to be the only door: the
@@ -95,6 +102,63 @@ theorem a_member_below_the_frontier_holes_the_listing
 theorem members_that_meet_are_not_holed (s t : Span) (hmeet : t.start = s.stop) :
     holed [s, t] = false := by
   simp [holed, coverage, reaches, hmeet]
+
+/-- The members a verdict may rest on, once the frontier has had its say. A
+    listing read without this filter is a listing of whatever the directory
+    happens to hold. -/
+def readable (f : Frontier) (l : Listing) : Listing :=
+  l.filter (fun s => decide (f < s.stop))
+
+/-- Where a listing read from a frontier reaches, and whether it stops at a
+    hole. Two cases `coverage` cannot see on its own, because it is told nothing
+    about retirement: a listing with nothing above the frontier reaches the
+    frontier rather than zero — everything below is gone on purpose, so there is
+    nothing left for it to be short of — and a listing whose lowest member
+    begins *above* the frontier has a gap the reader would otherwise read
+    straight through. -/
+def coverageFrom (f : Frontier) (l : Listing) : Boundary × Bool :=
+  match readable f l with
+  | [] => (f, false)
+  | s :: rest => if f < s.start then (f, true) else reaches s.stop rest
+
+/-- **A gap between two members below the frontier does not stop the reader.**
+    This is the shape retirement leaves behind and the shape the cap fold kept
+    reading as a hole: two remnants with a gap between them, and above both the
+    member the node actually reads from. -/
+theorem a_gap_below_the_frontier_does_not_stop_the_reader
+    (f : Frontier) (s t u : Span)
+    (hs : s.stop ≤ f) (ht : t.stop ≤ f) (hu : f < u.stop) (hmeet : u.start ≤ f) :
+    coverageFrom f [s, t, u] = (u.stop, false) := by
+  simp [coverageFrom, readable, reaches, Nat.not_lt.mpr hs, Nat.not_lt.mpr ht, hu,
+    Nat.not_lt.mpr hmeet]
+
+/-- **A listing with nothing above the frontier reaches the frontier.** Its
+    members are all remnants, so it is not behind and it is not holed — it has
+    answered everything it was ever going to be asked. Reading it as reaching
+    zero makes a node refuse its own correct datadir. -/
+theorem a_listing_entirely_below_the_frontier_reaches_it
+    (f : Frontier) (s t : Span) (hs : s.stop ≤ f) (ht : t.stop ≤ f) :
+    coverageFrom f [s, t] = (f, false) := by
+  simp [coverageFrom, readable, Nat.not_lt.mpr hs, Nat.not_lt.mpr ht]
+
+/-- **A gap that spans the frontier is a hole at the frontier.** The refusal
+    below the frontier is not a licence to start reading wherever the next
+    member happens to begin: the range between the frontier and that member is
+    one the node answers from and does not have. -/
+theorem a_gap_spanning_the_frontier_is_a_hole
+    (f : Frontier) (s t : Span) (hs : s.stop ≤ f) (ht : f < t.stop)
+    (hgap : f < t.start) :
+    coverageFrom f [s, t] = (f, true) := by
+  simp [coverageFrom, readable, Nat.not_lt.mpr hs, ht, hgap]
+
+/-- **A gap above the frontier still holes it.** The refusal is not a licence to
+    stop looking: a member the node reads from, missing, is unreadable however
+    many remnants sit below. -/
+theorem a_gap_above_the_frontier_still_holes
+    (f : Frontier) (s t : Span)
+    (hs : f < s.stop) (ht : f < t.stop) (hgap : s.stop < t.start) :
+    holed (readable f [s, t]) = true := by
+  simp [readable, holed, coverage, reaches, hs, ht, (Nat.ne_of_lt hgap).symm]
 
 /-- What a level may answer about a coordinate. `unreadable` is not `absent`:
     the first says the level could not tell, the second says it could. -/

@@ -18,6 +18,12 @@ frontier: nothing below it belongs in a read listing, and a listing that begins
 at it is complete rather than short. It follows from the node's class —
 `minimal`, `full`, `archive` — and the chain tip, and from nothing else.
 
+Below the frontier means *entirely* below. Retirement removes a file only when
+all of it sits below the cutoff, so a file straddling the frontier is still
+read from, and admission has to draw the line in the same place. A frontier
+that refused the straddler would refuse what retirement keeps, and the file
+would be dropped by one pass and held by the other for as long as it exists.
+
 **Serve retention** is what the node holds for the population. The archive's
 defining property is that the whole canonical set is available though every
 supplier holds a part, so a node is *expected* to hold ranges it never reads
@@ -44,6 +50,22 @@ directory.
 So the frontier is a function of the class and the tip. Files present below it
 do not move it. Files missing above it do not either — those are a hole, and a
 hole is a fault.
+
+**Which tip, though.** The policy is stated against the current tip, but
+retirement acted at the frontier the tip had reached when it ran, and that act
+cannot be undone. So a *reader* measures against the policy applied to the tip's
+high-water mark, not to where the chain is now. A rewind moves what the node
+executes; it does not move what the node can read from. A frontier that followed
+the tip down would re-admit members retirement has removed and hole a listing
+retirement had made correct — the same failure, reached from the other
+direction.
+
+The two numbers are execution's. The disk is storage's. Retention reads both and
+owns neither, which is why it names them rather than deriving them: a frontier
+computed from the directory is storage answering a question only execution can
+answer. A rewind to a target below the read frontier is therefore **unreadable**
+rather than absent — the node cannot serve the range, and the reason is its own
+retention rather than anything wrong with the target.
 
 ## What the catalogue is for
 

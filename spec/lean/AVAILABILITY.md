@@ -267,6 +267,22 @@ member back from below the frontier turns a correct listing into a holed one.
 One arriving accessor is enough, and it needs no new bytes — the data file can
 have been sitting there all along.
 
+A gap *between* two members that are both below the frontier is not a hole
+either. Both are remnants the retire pass has yet to collect, and what a verdict
+rests on is the listing from the frontier up — so the filter has to come before
+the coverage walk, not after it. "Below the frontier" means the whole member is:
+retirement removes a file only when all of it is below, so a member straddling
+the frontier is still read from, and admission that drew the line anywhere else
+would refuse what retirement keeps.
+
+Two shapes the filter creates and the coverage walk cannot read on its own.
+A listing with **nothing** above the frontier reaches the frontier, not zero: its
+members are all remnants, it has answered everything it will be asked, and
+reading it as empty makes a node refuse its own correct datadir. And a listing
+whose lowest member begins **above** the frontier has a gap between the two that
+the node does answer from — the refusal below the frontier is not a licence to
+start reading wherever the next member happens to begin.
+
 **A transient is not a verdict.** A member being written or fetched is neither
 readable nor missing, and it is about to change. A level that counts it as
 either reports a conclusion about a state that no longer holds by the time

@@ -262,6 +262,32 @@ Prose: `docs/plans/20261205-snapshot-distribution-and-manifest.md`.
 | Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | **full** |
 | Residency: highest seq wins per issuer | §12 | `db/downloader/residency_view.go` | **full** |
 
+## Component alignment
+
+A spec module is bounded by a component, so a module's Go column should stay
+inside one. Where the modules stand against that today:
+
+| Module | Component | |
+|---|---|---|
+| `Admission` | `node/components/snapshotauth` | aligned |
+| `Availability` | `db/state` | aligned |
+| `Ownership` | `node/components/storage` | aligned |
+| `Residency` | `db/downloader` | aligned |
+| `Retention` | `db/state` **+ `execution/stagedsync`** | crosses two |
+| `Quorum` | `db/snapshotsync` **+ `db/downloader` + `node/components/manifest_exchange`** | crosses three |
+| `Roster`, `Reclamation` | — | no code yet |
+
+The two misalignments are work, not notes. `Retention` claims
+`historyRetireCutoffs`, which lives in execution because the policy is applied
+to a stage's progress — so either that rule belongs to an execution-bounded
+module and `Retention` names the frontier at its boundary as it already names
+the tip, or the policy function belongs on the storage side and the stage only
+supplies the tip. `Quorum` spreads over three components because it mixes
+counting votes with deciding what to serve, which are two questions.
+
+Neither is resolved here. Recording them is how the boundary rule gets applied
+to the set that predates it rather than only to what comes next.
+
 ## Archival.Availability
 
 The newest module, and the only one written from a production failure rather
@@ -274,6 +300,8 @@ block's own root. Each of those is now a rule.
 |---|---|---|---|---|
 | `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
+| `Availability.readable`, `Availability.a_member_below_the_frontier_is_refused` | `AVAILABILITY.md` § A level answers three things | `db/state/inverted_index.go` `admittedAbove` | every file-change notification | **full** |
+| `Availability.coverageFrom`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup | **full** |
 
 The blame rule is worth the row on its own. `recalcVisibleFiles` folds the cap
 to a fixpoint, and it used to report the list that lowered on the *last* pass.
@@ -283,12 +311,81 @@ reading the wrong files. A diagnostic that can name a non-cause is a spec
 fault, not a logging nit, which is why the rule is about what a report may
 conclude rather than about what the code must compute.
 
-The frontier rules in the module — `a_member_below_the_frontier_is_refused` and
-`a_member_below_the_frontier_holes_the_listing` — are **prospective**. They were
-written while the failure still looked like a retired coordinate coming back,
+The frontier rules were **prospective** when the module was written. They were
+drafted while the failure still looked like a retired coordinate coming back,
 and the measurement then showed the missing span was named by the node's own
-canonical view: a real hole, not a remnant. The rules hold and the case is
-worth barring, but no code claims them yet.
+canonical view — a real hole below a frontier the code did not have. Giving the
+aggregator the frontier is what turned them into claims: the missing span is a
+remnant once the node's own retention is the thing measured against, and
+`admittedAbove` is the filter that puts the coverage walk above it.
+
+Writing that filter corrected the rule. The first draft refused a member whose
+*start* was below the frontier, which would have refused a member straddling it
+— and retirement keeps a straddling member, because it removes a file only when
+all of it is below the cutoff step. Admission drawing the line elsewhere would
+have left the straddler refused by one pass and kept by the other, so the rule
+now reads "entirely below" and `Retention.soundFor` follows it.
+
+`a_member_below_the_frontier_holes_the_listing` stays **prospective**: nothing
+re-admits a member from below the frontier today, and the rule is there to bar
+the shape rather than to describe code.
+
+Three of the four `coverageFrom` rules exist because the first implementation
+got the two degenerate shapes wrong in opposite directions — a listing with
+nothing above the frontier read as reaching zero, which makes a node refuse its
+own correct datadir, and a listing whose lowest member begins above the frontier
+read as contiguous, which reads straight through a gap the node answers from.
+Neither is visible from `coverage`, which is told nothing about retirement. A
+zero frontier is **no policy** rather than a frontier at zero: there the list is
+read as before, because nothing says how far retirement got.
+
+## Archival.Retention
+
+Written 2026-12-10 from the same soak failure, after the measurement showed the
+code had no notion of retention at all: a `--prune.mode=minimal` consumer took
+the canonical catalogue as its wanted set, fetched an archive publisher's deep
+`code` history, and each arrival joined the listing the cap is computed from
+below the node's own frontier.
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `Retention.mayAdmit`, `Retention.holding_is_not_reading`, `Retention.a_served_span_is_not_in_the_read_listing` | `RETENTION.md` § Two retentions | `db/state/aggregator.go` `Aggregator.SetReadFrontier`, `db/state/inverted_index.go` `InvertedIndex.setReadFrontier` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
+| `Retention.frontierOf`, `Retention.an_archive_keeps_everything`, `Retention.a_bounded_class_keeps_only_its_window` | `RETENTION.md` § The frontier comes from the policy, not the disk | `execution/stagedsync/stage_execute.go` `historyRetireCutoffs` | `SpawnExecuteBlocksStage`, `PruneExecutionStage` ← staged sync | **full** |
+| `Retention.an_offer_does_not_widen_read_retention` | `RETENTION.md` § What the catalogue is for | — | — | **absent** |
+| `Retention.Tip`, `Retention.readFrontierOf`, `Retention.a_rewind_does_not_lower_the_read_frontier` | `RETENTION.md` § The frontier comes from the policy, not the disk | — | — | **absent** |
+| `Retention.rewindAnswer`, `Retention.a_rewind_below_the_read_frontier_faults` | `RETENTION.md` § The frontier comes from the policy, not the disk | — | — | **absent** |
+
+`SetReadFrontier` takes the same `kv.RetireCutoffs` that drive `Retire`, which
+is what keeps the two halves of the rule in step: the set admission refuses is
+exactly the set retirement removes. The frontier is a function of the prune mode
+and the stage's progress, so nothing on disk is an input — a file present below
+it does not move it, which is the whole point of the policy rules.
+
+`an_offer_does_not_widen_read_retention` has no code because the consumer side
+is the gap the failure exposed: `node/components/storage/flow` has no notion of
+prune or retention anywhere, so a bounded consumer still asks for whatever the
+catalogue names. Refusing admission keeps the reader correct; it does not stop
+the fetch, and stopping the fetch is the open work.
+
+**The rewind rules are a bar on code that exists.** `SpawnExecuteBlocksStage`
+passes `s.BlockNumber` — the stage's *current* progress — so the frontier the
+reader measures against is `frontierOf p c tip`, recomputed down whenever the
+tip moves down. `a_rewind_does_not_lower_the_read_frontier` says it may not:
+retirement already ran at the higher frontier and cannot be undone, so a deep
+rewind re-admits members that are gone and holes a listing retirement had made
+correct — the leg-M shape, reached from the other direction. The rule is here
+before the fix because the fix turns on a question this module does not own:
+`readFrontierOf` needs the tip's high-water mark, which survives a rewind and
+therefore has to be kept somewhere. Execution owns the tip and storage owns the
+disk, so where that mark lives is their decision, not the archive's. Until it is
+made, the in-memory frontier is correct while a node keeps running forward and
+wrong across a rewind.
+
+`a_rewind_below_the_read_frontier_faults` is the retention statement of an
+invariant Erigon already holds — unwinding beyond the data in the snapshots is
+not allowed. It is here so the answer is `unreadable` rather than `absent`: the
+node cannot serve the range, and the reason is its own retention, not the target
+it was handed.
 
 ## Archival.Residency
 
