@@ -459,7 +459,7 @@ func (g failingDumpForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingB
 }
 
 // The periodic state dump is a local disk write too: its error must not ban the peer that served the block.
-// Forward sync dumps in two places, one for pre-Gloas blocks and one for Gloas blocks, so both are covered.
+// Pre-Gloas and Gloas blocks both reach the dump, so both are covered.
 func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
 	dumpErr := errors.New("disk full")
 
@@ -475,6 +475,12 @@ func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
 	t.Run("Gloas", func(t *testing.T) {
 		beaconCfg := clparams.MainnetBeaconConfig
 		clparams.ApplyMinimalPreset(&beaconCfg)
+		beaconCfg.AltairForkEpoch = 0
+		beaconCfg.BellatrixForkEpoch = 0
+		beaconCfg.CapellaForkEpoch = 0
+		beaconCfg.DenebForkEpoch = 0
+		beaconCfg.ElectraForkEpoch = 0
+		beaconCfg.FuluForkEpoch = 0
 		beaconCfg.GloasForkEpoch = 0
 		beaconCfg.GloasForkVersion = 0x80000038
 		beaconCfg.InitializeForkSchedule()
