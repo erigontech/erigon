@@ -62,7 +62,14 @@ func TestRemoteCheckpointSyncChecksStateVersion(t *testing.T) {
 			defer server.Close()
 			setCheckpointURLs(t, server.URL)
 
-			syncer := NewRemoteCheckpointSync(fixture.Config, chainspec.MainnetChainID)
+			cfg := *fixture.Config
+			switch version {
+			case clparams.EIP8483Version:
+				cfg.EIP8483ForkEpoch = 0
+			case clparams.PQVersion:
+				cfg.PQForkEpoch = 0
+			}
+			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID)
 			got, err := syncer.GetLatestBeaconState(t.Context())
 			if version == clparams.GloasVersion {
 				require.NoError(t, err)
@@ -287,7 +294,11 @@ func TestRemoteCheckpointSyncRejectsUnsupportedEnvelopeVersions(t *testing.T) {
 			syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second}
 
 			got, err := syncer.fetchEnvelope(t.Context(), server.URL+beaconStatePath)
-			require.EqualError(t, err, fmt.Sprintf("finalized envelope consensus version: unsupported execution payload envelope consensus version %d", version))
+			if version == clparams.FuluVersion {
+				require.EqualError(t, err, fmt.Sprintf("finalized envelope consensus version: unsupported execution payload envelope consensus version %d", version))
+			} else {
+				require.EqualError(t, err, fmt.Sprintf("finalized envelope consensus version: unsupported fork version %s", version))
+			}
 			require.Nil(t, got)
 		})
 	}

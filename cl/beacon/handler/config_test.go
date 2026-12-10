@@ -45,6 +45,8 @@ func specData(t *testing.T, cfg *clparams.BeaconChainConfig, net *clparams.Netwo
 	return spec.Data
 }
 
+const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+
 func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	for _, test := range []struct {
 		name         string
@@ -54,10 +56,10 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	}{
 		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
-		{name: "custom omitted", customConfig: "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
-		{name: "custom empty value", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
-		{name: "custom null", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
-		{name: "custom empty array", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
+		{name: "custom omitted", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
+		{name: "custom empty value", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
+		{name: "custom null", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
+		{name: "custom empty array", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var network *clparams.NetworkConfig
