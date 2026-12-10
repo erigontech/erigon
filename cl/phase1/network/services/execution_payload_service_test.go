@@ -211,6 +211,25 @@ func TestExecutionPayloadServiceRejectsUnsupportedEnvelopeVersions(t *testing.T)
 	require.NotNil(t, decoded)
 }
 
+func TestExecutionPayloadServiceDecodesTheEnvelopeLayoutOfTheFork(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	cfg := &clparams.MainnetBeaconConfig
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)}
+	envelope.Message.Payload.Extra = solid.NewExtraData()
+	envelope.Message.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{0xc0}})
+	envelope.Message.ExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	decoded, err := service.DecodeGossipMessage("", encoded, clparams.HezeVersion)
+	require.NoError(t, err)
+	require.Equal(t, 1, decoded.Message.ExecutionRequests.ValidatorPQRegistrations.Len())
+
+	_, err = service.DecodeGossipMessage("", encoded, clparams.GloasVersion)
+	require.Error(t, err)
+}
+
 func TestExecutionPayloadServiceRejectsMalformedEnvelopeBeforePendingHash(t *testing.T) {
 	service, _ := setupExecutionPayloadService(t)
 	envelope := newTestSignedEnvelope(100, common.HexToHash("0x1234"), 1)
@@ -2083,7 +2102,38 @@ func TestExecutionPayloadServiceRepublishesPendingEnvelopeAfterBlockArrives(t *t
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	gossipMock.EXPECT().PublishBackground(gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	gossipMock.EXPECT().PublishBackgroundToForkDigest(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	impl.pending.processPending(t.Context())
+
+	require.Zero(t, impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceRepublishesPendingEnvelopeOnItsSlotFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 4
+	cfg.InitializeForkSchedule()
+	now := time.Unix(int64(1_000_000*cfg.SecondsPerSlot), 0)
+	clock := eth_clock.NewEthereumClockWithNow(0, common.Hash{}, &cfg, func() time.Time { return now })
+	envelopeDigest, err := clock.ComputeForkDigest(100 / cfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	currentDigest, err := clock.CurrentForkDigest()
+	require.NoError(t, err)
+	require.NotEqual(t, envelopeDigest, currentDigest)
+
+	gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
+	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, clock, &cfg, beaconevents.NewEventEmitter(), gossipMock)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
+	blockRoot := common.Hash{1}
+	envelope := signEnvelopeWithConfig(&cfg, newTestSignedEnvelope(100, blockRoot, 1), testEnvelopeKey("builder", 1))
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+	gossipMock.EXPECT().PublishBackgroundToForkDigest(envelopeDigest, gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 	impl.pending.processPending(t.Context())
 
 	require.Zero(t, impl.pending.count.Load())
@@ -2126,7 +2176,7 @@ func TestExecutionPayloadServicePendingEnvelopePublicationUsesGossipVerdict(t *t
 
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 		forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-		gossipMock.EXPECT().PublishBackground(gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+		gossipMock.EXPECT().PublishBackgroundToForkDigest(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 		impl.pending.processPending(t.Context())
 		receiveWithTimeout(t, imported, "pending envelope was not imported")
 

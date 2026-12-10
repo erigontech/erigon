@@ -1113,6 +1113,14 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 	}
+	if r.isHeze() {
+		if r.ValidatorPQRegistrations != nil && !appendRequests(byte(beaconCfg.ValidatorPQRegistrationRequestType), r.ValidatorPQRegistrations) {
+			return nil
+		}
+		if r.BuilderPQRegistrations != nil && !appendRequests(byte(beaconCfg.BuilderPQRegistrationRequestType), r.BuilderPQRegistrations) {
+			return nil
+		}
+	}
 	return ret
 }
 

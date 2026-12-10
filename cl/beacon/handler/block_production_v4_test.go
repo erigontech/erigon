@@ -40,6 +40,55 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+// hezeScheduleConfig makes slot 10 a Gloas slot and slot 32 the first Heze slot.
+func hezeScheduleConfig() *clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 32
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	return &cfg
+}
+
+func TestDecodeGloasBlockProductionOptionsRequiresTheSlotForkVersion(t *testing.T) {
+	body := `{"min_bid":"0","builder_boost_factor":"100","builders":[]}`
+	for _, tc := range []struct {
+		name    string
+		version string
+		slot    uint64
+		wantErr bool
+	}{
+		{"heze at a heze slot", "heze", 32, false},
+		{"gloas at a heze slot", "gloas", 32, true},
+		{"heze at a gloas slot", "heze", 10, true},
+		{"gloas at a gloas slot", "gloas", 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/eth/v4/validator/blocks/%d?include_payload=true", tc.slot), strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", tc.version)
+			_, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), tc.slot)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestPostEthV4ValidatorBlockAcceptsTheHezeVersionAtAHezeSlot(t *testing.T) {
+	fixture := newGloasBidSelectionFixture(t, gloasBidSelectionOptions{slotOffset: 1, version: clparams.HezeVersion})
+	handler, _ := newGloasProductionHandler(t, &fixture, 1, big.NewInt(1))
+	request := postV4BlockRequest(t.Context(), fixture.block.Slot, false, "", v4RequestBody(0, 100))
+	request.Header.Set("Eth-Consensus-Version", "heze")
+
+	response, err := handler.PostEthV4ValidatorBlock(httptest.NewRecorder(), request)
+
+	require.NoError(t, err)
+	require.NotNil(t, response.Version)
+	require.Equal(t, clparams.HezeVersion, *response.Version)
+}
+
 func producedBuilderIndex(t *testing.T, handler *ApiHandler, fixture gloasBidSelectionFixture, body string) uint64 {
 	t.Helper()
 	response, err := handler.PostEthV4ValidatorBlock(httptest.NewRecorder(), postV4BlockRequest(t.Context(), fixture.block.Slot, false, "", body))

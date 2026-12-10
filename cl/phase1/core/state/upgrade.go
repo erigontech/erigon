@@ -395,6 +395,8 @@ func (b *CachingBeaconState) UpgradeToHeze() error {
 	b.ResetEth1DataVotes()
 	b.SetEth1DepositIndex(0)
 	b.SetDepositRequestsStartIndex(0)
+	b.SetValidatorPQRegistrations(solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit))
+	b.SetBuilderPQRegistrations(solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit))
 
 	b.SetVersion(clparams.HezeVersion)
 

@@ -136,6 +136,14 @@ func (blockSignatureProcessor) ProcessBuilderExitRequest(abstract.BeaconState, *
 	return nil
 }
 
+func (blockSignatureProcessor) ProcessValidatorPQRegistrationRequest(abstract.BeaconState, *solid.ValidatorPQRegistrationRequest) error {
+	return nil
+}
+
+func (blockSignatureProcessor) ProcessBuilderPQRegistrationRequest(abstract.BeaconState, *solid.BuilderPQRegistrationRequest) error {
+	return nil
+}
+
 func (blockSignatureProcessor) ProcessPayloadAttestation(abstract.BeaconState, *cltypes.PayloadAttestation) error {
 	return nil
 }

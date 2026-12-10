@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/merkle_tree"
@@ -369,6 +370,18 @@ func (l *ListSSZ[T]) Set(index int, value T) {
 func (l *ListSSZ[T]) Append(obj T) {
 	l.list = append(l.list, obj)
 	l.invalidateRoots()
+}
+
+// DeleteFunc removes, in place and keeping order, the elements for which del returns true.
+// It reports whether any element was removed.
+func (l *ListSSZ[T]) DeleteFunc(del func(T) bool) bool {
+	n := len(l.list)
+	l.list = slices.DeleteFunc(l.list, del)
+	if len(l.list) == n {
+		return false
+	}
+	l.invalidateRoots()
+	return true
 }
 
 func (l *ListSSZ[T]) Clear() {

@@ -267,7 +267,7 @@ func TestExecutionPayloadServicePendingDropsTerminalResults(t *testing.T) {
 				return tc.importErr
 			}
 			if tc.wantPublished {
-				gossipMock.EXPECT().PublishBackground(gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+				gossipMock.EXPECT().PublishBackgroundToForkDigest(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 			}
 			service.pending.processPending(t.Context())
 			require.Zero(t, service.pending.count.Load())

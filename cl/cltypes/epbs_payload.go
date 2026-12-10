@@ -676,6 +676,9 @@ func validateExecutionPayloadEnvelopeCommitments(beaconCfg *clparams.BeaconChain
 	if envelope.ExecutionRequests == nil {
 		return errors.New("execution payload envelope has no execution requests")
 	}
+	if envelope.ExecutionRequests.Version() != block.Version() {
+		return fmt.Errorf("envelope execution requests version %d does not match block version %d", envelope.ExecutionRequests.Version(), block.Version())
+	}
 	requestsRoot, err := envelope.ExecutionRequests.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("hash execution requests: %w", err)

@@ -600,6 +600,7 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 	}
 	cfg := s.BeaconConfig()
 	withdrawalCount, consolidationCount, builderDepositCount, builderExitCount := 0, 0, 0, 0
+	validatorPQRegistrationCount, builderPQRegistrationCount := 0, 0
 	if requests.Withdrawals != nil {
 		withdrawalCount = requests.Withdrawals.Len()
 	}
@@ -612,6 +613,12 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 	if requests.BuilderExits != nil {
 		builderExitCount = requests.BuilderExits.Len()
 	}
+	if requests.ValidatorPQRegistrations != nil {
+		validatorPQRegistrationCount = requests.ValidatorPQRegistrations.Len()
+	}
+	if requests.BuilderPQRegistrations != nil {
+		builderPQRegistrationCount = requests.BuilderPQRegistrations.Len()
+	}
 	requestCounts := []struct {
 		name  string
 		count int
@@ -621,6 +628,8 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 		{"consolidation", consolidationCount, cfg.MaxConsolidationRequestsPerPayload},
 		{"builder deposit", builderDepositCount, cfg.MaxBuilderDepositRequestsPerPayload},
 		{"builder exit", builderExitCount, cfg.MaxBuilderExitRequestsPerPayload},
+		{"validator PQ registration", validatorPQRegistrationCount, cfg.MaxValidatorPQRegistrationRequestsPerPayload},
+		{"builder PQ registration", builderPQRegistrationCount, cfg.MaxBuilderPQRegistrationRequestsPerPayload},
 	}
 	for _, requestCount := range requestCounts {
 		if uint64(requestCount.count) > requestCount.limit {
@@ -707,6 +716,18 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderExitRequest: %w", err)
 		}
 	}
+	if s.Version() >= clparams.HezeVersion {
+		if requests.ValidatorPQRegistrations != nil {
+			if err := processValidatorPQRegistrations(s, requests.ValidatorPQRegistrations); err != nil {
+				return fmt.Errorf("ApplyParentExecutionPayload: ProcessValidatorPQRegistrationRequest: %w", err)
+			}
+		}
+		if requests.BuilderPQRegistrations != nil {
+			if err := processBuilderPQRegistrations(s, requests.BuilderPQRegistrations); err != nil {
+				return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderPQRegistrationRequest: %w", err)
+			}
+		}
+	}
 
 	// Update state
 	s.SetExecutionPayloadAvailability(parentSlot, true)
@@ -748,7 +769,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 				(parentExecutionRequests.Withdrawals != nil && parentExecutionRequests.Withdrawals.Len() > 0) ||
 				(parentExecutionRequests.Consolidations != nil && parentExecutionRequests.Consolidations.Len() > 0) ||
 				(parentExecutionRequests.BuilderDeposits != nil && parentExecutionRequests.BuilderDeposits.Len() > 0) ||
-				(parentExecutionRequests.BuilderExits != nil && parentExecutionRequests.BuilderExits.Len() > 0) {
+				(parentExecutionRequests.BuilderExits != nil && parentExecutionRequests.BuilderExits.Len() > 0) ||
+				parentExecutionRequests.HasPQRegistrations() {
 				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
 			}
 		}
@@ -759,7 +781,14 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	if parentExecutionRequests == nil {
 		return errors.New("ProcessParentExecutionPayload: parent was full but parent_execution_requests is nil")
 	}
-	requestsRoot, err := parentExecutionRequests.HashSSZ()
+	committedRequests := parentExecutionRequests
+	if s.Version() >= clparams.HezeVersion && parentBid.Slot/s.BeaconConfig().SlotsPerEpoch < s.BeaconConfig().HezeForkEpoch {
+		if parentExecutionRequests.HasPQRegistrations() {
+			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry PQ registration requests")
+		}
+		committedRequests = parentExecutionRequests.ToGloas()
+	}
+	requestsRoot, err := committedRequests.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("ProcessParentExecutionPayload: failed to hash parent_execution_requests: %w", err)
 	}
@@ -1784,25 +1813,11 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 	if req == nil {
 		return errors.New("ProcessBuilderExitRequest: nil request")
 	}
-	builders := s.GetBuilders()
-	if builders == nil {
+	builderIndex, ok := state.BuilderIndexByPubkey(s, req.PubKey)
+	if !ok {
 		return nil
 	}
-
-	// Find builder by pubkey
-	builderIndex := -1
-	for i := 0; i < builders.Len(); i++ {
-		builder := builders.Get(i)
-		if builder != nil && builder.Pubkey == req.PubKey {
-			builderIndex = i
-			break
-		}
-	}
-	if builderIndex < 0 {
-		return nil
-	}
-
-	builder := builders.Get(builderIndex)
+	builder := s.GetBuilders().Get(builderIndex)
 
 	if req.SourceAddress != builder.ExecutionAddress {
 		return nil
@@ -1818,6 +1833,198 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 	}
 
 	s.InitiateBuilderExit(uint64(builderIndex))
+	return nil
+}
+
+func (imp *impl) ProcessValidatorPQRegistrationRequest(s abstract.BeaconState, req *solid.ValidatorPQRegistrationRequest) error {
+	return processValidatorPQRegistration(s, req, nil)
+}
+
+func (imp *impl) ProcessBuilderPQRegistrationRequest(s abstract.BeaconState, req *solid.BuilderPQRegistrationRequest) error {
+	return processBuilderPQRegistration(s, req, nil)
+}
+
+// processValidatorPQRegistrations applies the requests in order. A batch of several requests
+// indexes the registration list once instead of scanning it for every request.
+func processValidatorPQRegistrations(s abstract.BeaconState, requests *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest]) error {
+	var index *validatorPQIndex
+	if requests.Len() > 1 {
+		index = newValidatorPQIndex(s.GetValidatorPQRegistrations())
+	}
+	return solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
+		return processValidatorPQRegistration(s, req, index)
+	})
+}
+
+func processBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]) error {
+	var index *builderPQIndex
+	if requests.Len() > 1 {
+		index = newBuilderPQIndex(s.GetBuilderPQRegistrations())
+	}
+	return solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
+		return processBuilderPQRegistration(s, req, index)
+	})
+}
+
+// validatorPQIndex mirrors a validator registration list. The list holds at most one entry per
+// validator and per first 32 bytes of PQ data, so both maps are exact.
+type validatorPQIndex struct {
+	position    map[uint64]int
+	prefixOwner map[[32]byte]uint64
+}
+
+func newValidatorPQIndex(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) *validatorPQIndex {
+	index := &validatorPQIndex{
+		position:    make(map[uint64]int, registrations.Len()),
+		prefixOwner: make(map[[32]byte]uint64, registrations.Len()),
+	}
+	registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
+		index.position[registration.ValidatorIndex] = i
+		index.prefixOwner[[32]byte(registration.PQData[:32])] = registration.ValidatorIndex
+		return true
+	})
+	return index
+}
+
+func processValidatorPQRegistration(s abstract.BeaconState, req *solid.ValidatorPQRegistrationRequest, index *validatorPQIndex) error {
+	if req == nil {
+		return errors.New("ProcessValidatorPQRegistrationRequest: nil request")
+	}
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	if !exist {
+		return nil
+	}
+	validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
+	if err != nil {
+		return err
+	}
+	cfg := s.BeaconConfig()
+	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasCompoundingWithdrawalCredential(validator, cfg) {
+		return nil
+	}
+	withdrawalCredentials := validator.WithdrawalCredentials()
+	if !bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]) {
+		return nil
+	}
+
+	registrations := s.GetValidatorPQRegistrations()
+	overwrite := -1
+	duplicate := false
+	prefix := [32]byte(req.PQData[:32])
+	if index != nil {
+		if position, ok := index.position[validatorIndex]; ok {
+			overwrite = position
+		}
+		owner, taken := index.prefixOwner[prefix]
+		duplicate = taken && owner != validatorIndex
+	} else {
+		registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
+			if registration.ValidatorIndex == validatorIndex {
+				overwrite = i
+				return true
+			}
+			if bytes.Equal(registration.PQData[:32], prefix[:]) {
+				duplicate = true
+				return false
+			}
+			return true
+		})
+	}
+	if duplicate {
+		return nil
+	}
+	registration := &solid.ValidatorPQRegistration{ValidatorIndex: validatorIndex, PQData: req.PQData}
+	if overwrite >= 0 {
+		if index != nil {
+			delete(index.prefixOwner, [32]byte(registrations.Get(overwrite).PQData[:32]))
+		}
+		registrations.Set(overwrite, registration)
+	} else {
+		if index != nil {
+			index.position[validatorIndex] = registrations.Len()
+		}
+		registrations.Append(registration)
+	}
+	if index != nil {
+		index.prefixOwner[prefix] = validatorIndex
+	}
+	s.SetValidatorPQRegistrations(registrations)
+	return nil
+}
+
+// builderPQIndex mirrors a builder registration list, which holds at most one entry per builder
+// and per PQ data value.
+type builderPQIndex struct {
+	position map[common.Bytes48]int
+	pqData   map[common.Hash]struct{}
+}
+
+func newBuilderPQIndex(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) *builderPQIndex {
+	index := &builderPQIndex{
+		position: make(map[common.Bytes48]int, registrations.Len()),
+		pqData:   make(map[common.Hash]struct{}, registrations.Len()),
+	}
+	registrations.Range(func(i int, registration *solid.BuilderPQRegistration, _ int) bool {
+		index.position[registration.BuilderPubkey] = i
+		index.pqData[registration.PQData] = struct{}{}
+		return true
+	})
+	return index
+}
+
+func processBuilderPQRegistration(s abstract.BeaconState, req *solid.BuilderPQRegistrationRequest, index *builderPQIndex) error {
+	if req == nil {
+		return errors.New("ProcessBuilderPQRegistrationRequest: nil request")
+	}
+	builderIndex, ok := state.BuilderIndexByPubkey(s, req.BuilderPubkey)
+	if !ok {
+		return nil
+	}
+	builder := s.GetBuilders().Get(builderIndex)
+	if builder.WithdrawableEpoch != s.BeaconConfig().FarFutureEpoch ||
+		builder.ExecutionAddress != req.SourceAddress {
+		return nil
+	}
+
+	registrations := s.GetBuilderPQRegistrations()
+	overwrite := -1
+	duplicate := false
+	if index != nil {
+		if position, ok := index.position[req.BuilderPubkey]; ok {
+			overwrite = position
+		}
+		_, duplicate = index.pqData[req.PQData]
+	} else {
+		registrations.Range(func(i int, registration *solid.BuilderPQRegistration, _ int) bool {
+			if registration.PQData == req.PQData {
+				duplicate = true
+				return false
+			}
+			if registration.BuilderPubkey == req.BuilderPubkey {
+				overwrite = i
+			}
+			return true
+		})
+	}
+	if duplicate {
+		return nil
+	}
+	registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData}
+	if overwrite >= 0 {
+		if index != nil {
+			delete(index.pqData, registrations.Get(overwrite).PQData)
+		}
+		registrations.Set(overwrite, registration)
+	} else {
+		if index != nil {
+			index.position[req.BuilderPubkey] = registrations.Len()
+		}
+		registrations.Append(registration)
+	}
+	if index != nil {
+		index.pqData[req.PQData] = struct{}{}
+	}
+	s.SetBuilderPQRegistrations(registrations)
 	return nil
 }
 
@@ -1911,6 +2118,7 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		SourceIndex: sourceIndex,
 		TargetIndex: targetIndex,
 	})
+	state.RemoveValidatorPQRegistration(s, sourceIndex)
 	return nil
 }
 

@@ -55,6 +55,7 @@ type PreparedRebuild struct {
 	parentRoot        common.Hash
 	bid               *cltypes.ExecutionPayloadBid
 	signature         common.Bytes96
+	version           clparams.StateVersion
 	executionRequests *cltypes.ExecutionRequests
 }
 
@@ -135,6 +136,7 @@ func (r *Rebuilder) prepareParent(tx kv.Tx, slot uint64, blockRoot common.Hash, 
 		parentRoot: block.Block.ParentRoot,
 		bid:        bid,
 		signature:  signature,
+		version:    block.Version(),
 	}, nil
 }
 
@@ -151,6 +153,9 @@ func (r *Rebuilder) prepareChild(prepared *PreparedRebuild, block *cltypes.Signe
 	if executionRequests == nil {
 		r.unavailable(prepared.blockRoot, "parent execution requests are unavailable")
 		return nil
+	}
+	if prepared.version < clparams.HezeVersion {
+		executionRequests = executionRequests.ToGloas()
 	}
 	prepared.executionRequests = executionRequests
 	return prepared
@@ -206,7 +211,8 @@ func (r *Rebuilder) rebuild(ctx context.Context, prepared *PreparedRebuild) (*cl
 		r.unavailable(prepared.blockRoot, "block access list is invalid")
 		return nil, nil
 	}
-	message := cltypes.NewExecutionPayloadEnvelope(r.beaconCfg)
+	payload.SetVersion(prepared.version)
+	message := cltypes.NewExecutionPayloadEnvelopeWithVersion(r.beaconCfg, prepared.version)
 	message.Payload = payload
 	message.ExecutionRequests = prepared.executionRequests
 	message.BuilderIndex = prepared.bid.BuilderIndex

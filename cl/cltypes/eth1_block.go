@@ -627,6 +627,11 @@ func (b *Eth1Block) Version() clparams.StateVersion {
 	return b.version
 }
 
+// SetVersion sets the fork whose SSZ type the block is encoded with.
+func (b *Eth1Block) SetVersion(version clparams.StateVersion) {
+	b.version = version
+}
+
 // Body returns the equivalent raw body (only eth1 body section).
 func (b *Eth1Block) Body() *types.RawBody {
 	withdrawals := make([]*types.Withdrawal, b.Withdrawals.Len())
