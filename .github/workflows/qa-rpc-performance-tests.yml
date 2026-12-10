@@ -90,6 +90,7 @@ jobs:
       RUN_ID: ${{ needs.setup.outputs.run_id }}
       NETWORK: ${{ needs.setup.outputs.network }}
       ERIGON_TESTBED_AREA: /opt/erigon-testbed
+      ERIGON_TESTBED_DATA_DIR: /opt/erigon-testbed/datadir
       ERIGON_QA_PATH: /home/qarunner/erigon-qa
       GETH_INSTALL_DIR: /opt/go-ethereum
       CLIENT: ${{ matrix.client }}
@@ -177,14 +178,18 @@ jobs:
         run: |
           python3 $ERIGON_QA_PATH/test_system/db-producer/pause_production.py || true
 
-      - name: Save Erigon Chaindata Directory
+      - name: Save Erigon datadir Directory
         if: matrix.client == 'erigon'
-        id: save_chaindata_step
+        id: save_datadir_step
         run: |
-          rm -rf $ERIGON_TESTBED_AREA/chaindata-prev || true
-          echo "Backup chaindata"
-          cp -r $ERIGON_REFERENCE_DATA_DIR/chaindata $ERIGON_TESTBED_AREA/chaindata-prev
-          rm -f $ERIGON_REFERENCE_DATA_DIR/logs/rpcdaemon.log || true
+          rm -rf $ERIGON_TESTBED_DATA_DIR || true
+
+          echo "Mirror datadir"
+          if ! "$GITHUB_WORKSPACE/cmd/scripts/mirror-datadir.sh" "$ERIGON_REFERENCE_DATA_DIR" "$ERIGON_TESTBED_DATA_DIR" > /dev/null 2>&1; then
+            echo "::error::Failed to mirror datadir from $ERIGON_REFERENCE_DATA_DIR to $ERIGON_TESTBED_DATA_DIR"
+            exit 1
+          fi
+          rm -f $ERIGON_TESTBED_DATA_DIR/logs/rpcdaemon.log || true
           echo "datadir_saved=true" >> $GITHUB_OUTPUT
 
       - name: Kill any lingering rpcdaemon processes
@@ -205,12 +210,12 @@ jobs:
           fi
 
       - name: Run Migrations
-        if: matrix.client == 'erigon' && steps.save_chaindata_step.outputs.datadir_saved == 'true'
+        if: matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'
         working-directory: ${{ github.workspace }}/build/bin
         run: |
           set -euo pipefail
           echo "Running migrations on datadir..."
-          ./integration run_migrations --datadir $ERIGON_REFERENCE_DATA_DIR --chain $CHAIN
+          ./integration run_migrations --datadir $ERIGON_TESTBED_DATA_DIR --chain $CHAIN
 
       - name: Run RpcDaemon
         id: rpcdaemon_running_step
@@ -219,7 +224,7 @@ jobs:
         run: |
           echo "Starting RpcDaemon..."
 
-          ./rpcdaemon --datadir $ERIGON_REFERENCE_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net > erigon.log 2>&1 &
+          ./rpcdaemon --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net > erigon.log 2>&1 &
 
           RPC_DAEMON_PID=$!
           echo "RPC_DAEMON_PID=$RPC_DAEMON_PID" >> $GITHUB_ENV
@@ -439,16 +444,10 @@ jobs:
           name: rpcdaemon-logs
           path: ${{ github.workspace }}/build/bin/erigon.log
 
-      - name: Restore Erigon Chaindata Directory
-        if: always() && matrix.client == 'erigon' && steps.save_chaindata_step.outputs.datadir_saved == 'true'
-        env:
-          SAVE_CHAINDATA_OUTCOME: ${{ steps.save_chaindata_step.outcome }}
+      - name: Delete Erigon Testbed Data Directory
+        if: always() && matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'
         run: |
-          if [ -d "$ERIGON_TESTBED_AREA/chaindata-prev" ] && [ "$SAVE_CHAINDATA_OUTCOME" == "success" ]; then
-          rm -rf $ERIGON_REFERENCE_DATA_DIR/chaindata
-          echo "Restore chaindata"
-          mv $ERIGON_TESTBED_AREA/chaindata-prev $ERIGON_REFERENCE_DATA_DIR/chaindata
-          fi
+          rm -rf $ERIGON_TESTBED_DATA_DIR
 
       - name: Resume the Erigon instance dedicated to db maintenance
         if: always() && matrix.client == 'erigon'
