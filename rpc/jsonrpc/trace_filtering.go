@@ -403,9 +403,7 @@ func (api *TraceAPIImpl) resolveFilterBlockHash(ctx context.Context, tx kv.Tx, h
 }
 
 func unknownBlockAsResourceNotFound(err error) error {
-	var unresolvedTag *rpc.CustomError
-	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) ||
-		(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) {
 		return &rpc.ResourceNotFoundError{Message: err.Error()}
 	}
 	return err

@@ -94,6 +94,20 @@ func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix
 // Set the with sender flag
 func (ctx *TxnParseContext) WithSender(v bool) { ctx.withSender = v }
 
+func (ctx *TxnParseContext) recoverSender(txn types.Transaction, sender []byte) error {
+	signer := ctx.signer
+	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
+		signer = ctx.malleableSigner
+	}
+	addr, err := txn.Sender(*signer)
+	if err != nil {
+		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
+	}
+	addrBytes := addr.Value()
+	copy(sender, addrBytes[:])
+	return nil
+}
+
 // Set the AllowPreEIP2s flag
 func (ctx *TxnParseContext) WithAllowPreEip2s(v bool) { ctx.allowPreEip2s = v }
 
@@ -485,17 +499,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.Nonce = txn.GetNonce()
 
 	// Step 8: Recover sender if needed.
-	if ctx.withSender && len(sender) == length.Addr {
-		signer := ctx.signer
-		if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
-			signer = ctx.malleableSigner
-		}
-		addr, senderErr := txn.Sender(*signer)
-		if senderErr != nil {
-			return p, fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, senderErr)
-		}
-		addrBytes := addr.Value()
-		copy(sender, addrBytes[:])
+	if ctx.withSender {
+		return p, ctx.recoverSender(slot.Txn, sender)
 	}
 
 	return p, nil

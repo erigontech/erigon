@@ -150,6 +150,11 @@ type (
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
 
+	// BlockAccessListHook is called after a block is executed with the block access
+	// list built from its execution. It lets a caller observe the BAL on any fork
+	// (the consensus BAL path runs only once Amsterdam is active), without a build flag.
+	BlockAccessListHook = func(blockNum uint64, bal types.BlockAccessList)
+
 	// GenesisBlockHook is called when the genesis block is being processed.
 	GenesisBlockHook = func(genesis *types.Block, alloc types.GenesisAlloc)
 
@@ -224,6 +229,7 @@ type Hooks struct {
 	OnBlockchainInit    BlockchainInitHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockAccessList   BlockAccessListHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook
 	OnSystemCallStartV2 OnSystemCallStartHookV2
@@ -451,7 +457,7 @@ const (
 	GasChangeCallPrecompiledContract GasChangeReason = 12
 	// GasChangeCallStorageColdAccess is the amount of gas that will be charged for a cold storage access as controlled by EIP2929 rules.
 	GasChangeCallStorageColdAccess GasChangeReason = 13
-	// GasChangeCallFailedExecution is the burning of the remaining gas when the execution failed without a revert.
+	// GasChangeCallFailedExecution burns the remaining execution gas on an exceptional halt or a rejected proof.
 	GasChangeCallFailedExecution GasChangeReason = 14
 	// GasChangeDelegatedDesignation is the amount of gas that will be charged for resolution of delegated designation.
 	GasChangeDelegatedDesignation GasChangeReason = 15
@@ -471,6 +477,10 @@ const (
 	GasChangeRefundAccountCreation GasChangeReason = 21
 	// gas charged to reach the transaction calldata floor.
 	GasChangeTxDataFloor GasChangeReason = 22
+	// GasChangeCallFrameEntry is gas charged on entry to a transaction frame before its code runs.
+	GasChangeCallFrameEntry GasChangeReason = 23
+	// GasChangeCallProof charges the rest of a successful proof frame's execution budget.
+	GasChangeCallProof GasChangeReason = 24
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.

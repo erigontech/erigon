@@ -135,6 +135,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	ctx := evm.FrameContext
 	tx := ctx.Transaction
 	frame := &tx.Frames[ctx.Index]
+	gas := frame.Limits
 	target := accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))
 	caller := FrameEntryPoint
 	if frame.Mode == types.FrameSender {
@@ -156,8 +157,11 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			if frame.Mode == types.FrameProof && len(input) >= types.FrameProofHeaderSize && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
 				input = proofCallData(input, ctx.SigningHash())
 			}
-			evm.captureBegin(0, typ, caller, target, false, input, frame.Limits, frame.Value, nil)
-			evm.captureEnd(0, typ, caller, target, mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}, mdgas.MdGasUsage{}, ret, err)
+			left := mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}
+			gas.State = left.State
+			evm.captureBegin(0, typ, caller, target, false, input, gas, frame.Value, nil)
+			evm.traceFrameGasBurn(gas, left, err)
+			evm.captureEnd(0, typ, caller, target, left, mdgas.MdGasUsage{}, ret, err)
 		}()
 	}
 	if frame.Mode == types.FrameProof {
@@ -165,9 +169,11 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			return nil, 0, ErrFrameParameter
 		}
 		claim := frame.Claim(ctx.SigningHash())
-		// AsMessage has already checked native proofs. Contract proofs need the current code.
-		if !evm.IsProtocolVerifier(target) {
-			code, gas, err := evm.prepareContractProof(target, frame.Limits)
+		if evm.IsProtocolVerifier(target) {
+			// AsMessage has already checked the native proof and its minimum gas.
+			gas.Execution -= params.WarmStorageReadCostEIP2929
+		} else {
+			code, err := evm.prepareContractProof(target, &gas)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -180,7 +186,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		ctx.RecordClaim(claim)
 		return nil, 0, nil // A successful proof spends its full execution budget.
 	}
-	gas := frame.Limits
 	accessCost := coldAccountAccessCost(evm.chainRules)
 	if evm.intraBlockState.AddressInAccessList(target) {
 		accessCost = params.WarmStorageReadCostEIP2929
@@ -258,7 +263,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	return ret, left.Execution, err
 }
 
-func (evm *EVM) prepareContractProof(target accounts.Address, gas mdgas.MdGas) (accounts.Code, mdgas.MdGas, error) {
+func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) (accounts.Code, error) {
 	// A contract verifier starts cold even if the transaction has already warmed it.
 	// For an active precompile, check the warm entry cost before rejecting the target.
 	cost := coldAccountAccessCost(evm.chainRules)
@@ -267,21 +272,21 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas mdgas.MdGas) (
 		cost = params.WarmStorageReadCostEIP2929
 	}
 	if gas.Execution < cost {
-		return accounts.Code{}, mdgas.MdGas{}, ErrOutOfGas
+		return accounts.Code{}, ErrOutOfGas
 	}
+	gas.Execution -= cost
 	evm.intraBlockState.MarkAddressAccess(target, false)
 	if precompile {
-		return accounts.Code{}, mdgas.MdGas{}, ErrExecutionReverted
+		return accounts.Code{}, ErrExecutionReverted
 	}
 	code, err := evm.intraBlockState.ResolveCode(target, false)
 	if err != nil {
-		return accounts.Code{}, mdgas.MdGas{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return accounts.Code{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	if _, delegated := types.ParseDelegation(code.Bytes); code.IsEmpty() || delegated {
-		return accounts.Code{}, mdgas.MdGas{}, ErrExecutionReverted
+		return accounts.Code{}, ErrExecutionReverted
 	}
-	gas.Execution -= cost
-	return code, gas, nil
+	return code, nil
 }
 
 func proofCallData(data []byte, signingHash common.Hash) []byte {
@@ -296,18 +301,31 @@ func proofCallData(data []byte, signingHash common.Hash) []byte {
 // A proof spends its full frame budget, including the part its verifier leaves unused.
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
 	var output []byte
+	var left mdgas.MdGas
 	tracer := evm.Config().Tracer
 	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
+			evm.traceFrameGasBurn(left, mdgas.MdGas{}, err)
 			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, output, err)
 		}()
 	}
 	previous := evm.jt
 	evm.jt, evm.pure = &proofInstructionSet, true
 	defer func() { evm.jt, evm.pure = previous, false }()
-	output, _, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
+	output, left, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
 	return err
+}
+
+func (evm *EVM) traceFrameGasBurn(before, after mdgas.MdGas, err error) {
+	if before == after {
+		return
+	}
+	reason := tracing.GasChangeCallProof
+	if err != nil {
+		reason = tracing.GasChangeCallFailedExecution
+	}
+	evm.config.Tracer.EmitGasChange(before, after, reason)
 }
 
 func (evm *EVM) TraceSkippedFrame(index int) {

@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -1435,9 +1436,7 @@ func rlpFromBinaryTxn(binaryTxn []byte) []byte {
 	if len(binaryTxn) == 0 || binaryTxn[0] >= 0x80 {
 		return binaryTxn
 	}
-	wrapped := make([]byte, rlp.StringLen(binaryTxn))
-	rlp.EncodeStringToBuf(binaryTxn, wrapped)
-	return wrapped
+	return appendRlpFromBinaryTxn(nil, binaryTxn)
 }
 
 // BinaryFromStoredTxn returns the canonical bytes of one stored transaction after
@@ -1469,6 +1468,25 @@ func unwrapStoredTxn(stored []byte) ([]byte, error) {
 		binary = content
 	}
 	return binary, nil
+}
+
+func AppendRlpFromStoredTxn(dst, stored []byte) ([]byte, error) {
+	binary, err := BinaryFromStoredTxn(stored)
+	if err != nil {
+		return dst, err
+	}
+	if stored[0] >= 0x80 {
+		return append(dst, stored...), nil
+	}
+	return appendRlpFromBinaryTxn(dst, binary), nil
+}
+
+func appendRlpFromBinaryTxn(dst, binaryTxn []byte) []byte {
+	n := len(dst)
+	size := rlp.StringLen(binaryTxn)
+	dst = slices.Grow(dst, size)[:n+size]
+	rlp.EncodeStringToBuf(binaryTxn, dst[n:])
+	return dst
 }
 
 // txnFieldCount lists the types whose RLP framing can be checked without decoding.
