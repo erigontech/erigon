@@ -49,7 +49,8 @@ func TestVerifyKzgCommitmentsAgainstTransactions(t *testing.T) {
 			if test.extraCommit {
 				block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
 			}
-			err := verifyKzgCommitmentsAgainstTransactions(cfg, block)
+			expectedBlobHashes := cltypes.VersionedHashesFromCommitments(block.Body.BlobKzgCommitments)
+			err := verifyKzgCommitmentsAgainstTransactions(cfg, block, expectedBlobHashes)
 			if test.want == nil {
 				require.NoError(t, err)
 				return

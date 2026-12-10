@@ -2,6 +2,7 @@
 
 ### Breaking Changes
 
+- txpool: the public pool rejects the EIP-8272 recent-root verification prefix for frame transactions. Block execution still accepts ordinary calls to the verifier contract. [Bogota devnet-3 specification](https://notes.ethereum.org/@ethpandaops/bogota-devnet-3) (#27516).
 - db: latest state values in `chaindata` are now ordered by step, so a commit and prune rewrite about 60% fewer pages. The first start converts the existing `chaindata`. It needs free disk space for a second copy of the latest-state tables and for temporary files of the largest one; if it fails, the old `chaindata` stays usable. The DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. Don't run older `integration` or `erigon seg` on it: they don't check the version. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start and upgrade it together with `erigon`. The standalone `downloader` and `erigon seg` refuse `chaindata` until that start (#27249).
 - db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start converts the table, and the DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start. The private KV API is now version 7.5.0: upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27312).
 - rpc, txpool: the private ETHBACKEND API is now version 5.1.0. Frame validation includes EIP-8151 signer dependencies; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27286).
@@ -15,7 +16,9 @@
 
 ### Changed
 
-- execution: remove EIP-4758 for Hegota devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
+- execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
+- execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
+- cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
 
 # Erigon v3.9.0 — TBD
 

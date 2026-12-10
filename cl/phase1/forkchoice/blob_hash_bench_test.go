@@ -19,15 +19,18 @@ package forkchoice
 import (
 	"fmt"
 	"testing"
+
+	"github.com/erigontech/erigon/cl/cltypes"
 )
 
 func BenchmarkVerifyKzgCommitmentsAgainstTransactions(b *testing.B) {
 	for _, blobCount := range []int{0, 3, 6} {
 		b.Run(fmt.Sprintf("blobs=%d", blobCount), func(b *testing.B) {
 			cfg, block := kzgCommitmentFixture(b, 200, blobCount)
+			expectedBlobHashes := cltypes.VersionedHashesFromCommitments(block.Body.BlobKzgCommitments)
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := verifyKzgCommitmentsAgainstTransactions(cfg, block); err != nil {
+				if err := verifyKzgCommitmentsAgainstTransactions(cfg, block, expectedBlobHashes); err != nil {
 					b.Fatal(err)
 				}
 			}

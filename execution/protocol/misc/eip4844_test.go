@@ -129,36 +129,35 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 }
 
 func TestValidateBlobHashesNilActualMatchesEmptyExpected(t *testing.T) {
-	require.NoError(t, ValidateBlobHashes(0, params.GasPerBlob, 1, []common.Hash{}, nil))
-	require.ErrorIs(t, ValidateBlobHashes(0, params.GasPerBlob, 1, nil, nil), ErrNilBlobHashes)
+	require.NoError(t, ValidateBlobHashes(1, []common.Hash{}, nil))
+	require.ErrorIs(t, ValidateBlobHashes(1, nil, nil), ErrNilBlobHashes)
 }
 
-type blobHashProbeTx struct {
-	types.Transaction
-	visited bool
+func TestValidateBlobsMismatchAfterInvalidVersion(t *testing.T) {
+	hashes := []common.Hash{{0x02}, {0x01, 1}}
+	expected := []common.Hash{hashes[0], {0x01, 2}}
+	txs := []types.Transaction{&types.BlobTx{BlobVersionedHashes: hashes}}
+
+	hashErr, blockErr := validateBlobs(1, nil, expected, txs)
+	require.ErrorIs(t, hashErr, ErrMismatchBlobHashes)
+	require.ErrorIs(t, blockErr, ErrInvalidVersionedHash)
 }
 
-func (p *blobHashProbeTx) GetBlobHashes() []common.Hash {
-	p.visited = true
-	return nil
-}
-
-func TestValidateBlobsEarlyReturns(t *testing.T) {
-	t.Run("nil expected before loop", func(t *testing.T) {
-		probe := &blobHashProbeTx{}
-		txs := []types.Transaction{probe}
-		err := ValidateBlobs(0, params.GasPerBlob, 1, nil, &txs)
-		require.ErrorIs(t, err, ErrNilBlobHashes)
-		require.False(t, probe.visited)
-	})
-	t.Run("invalid version stops loop", func(t *testing.T) {
-		probe := &blobHashProbeTx{}
-		txs := []types.Transaction{
-			&types.BlobTx{BlobVersionedHashes: []common.Hash{{0x02}}},
-			probe,
-		}
-		err := ValidateBlobs(0, params.GasPerBlob, 1, []common.Hash{}, &txs)
-		require.ErrorIs(t, err, ErrInvalidVersionedHash)
-		require.False(t, probe.visited)
-	})
+func TestValidatePayloadBlobsDoesNotAllocate(t *testing.T) {
+	first, second := common.Hash{0x01, 1}, common.Hash{0x01, 2}
+	txs := []types.Transaction{
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{first}},
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{second}},
+	}
+	for name, expected := range map[string][]common.Hash{"SSZ": nil, "JSON": {first, second}} {
+		t.Run(name, func(t *testing.T) {
+			var hashErr, blockErr error
+			allocs := testing.AllocsPerRun(100, func() {
+				hashErr, blockErr = ValidatePayloadBlobs(chain.TestChainOsakaConfig, 0, GetBlobGasUsed(2), expected, txs)
+			})
+			require.NoError(t, hashErr)
+			require.NoError(t, blockErr)
+			require.Zero(t, allocs)
+		})
+	}
 }
