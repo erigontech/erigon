@@ -92,12 +92,22 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	if payload.Version() >= clparams.DenebVersion {
-		cfg := cc.chainRW.Config()
-		if err := misc.ValidateBlobs(payload.BlobGasUsed, cfg.GetMaxBlobGasPerBlock(payload.Time), cfg.GetMaxBlobsPerBlock(payload.Time), versionedHashes, &txs); err != nil {
-			if errors.Is(err, misc.ErrNilBlobHashes) {
-				return PayloadStatusNone, err
+		if versionedHashes == nil {
+			return PayloadStatusNone, misc.ErrNilBlobHashes
+		}
+		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
+		if blockErr != nil {
+			cc.chainRW.ScheduleBadBlockPurge(payload.BlockHash, payload.BlockNumber)
+		}
+		if hashErr != nil {
+			return PayloadStatusInvalidated, hashErr
+		}
+		if blockErr != nil {
+			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
+			if lookupErr != nil {
+				return PayloadStatusNone, lookupErr
 			}
-			return PayloadStatusInvalidated, err
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
