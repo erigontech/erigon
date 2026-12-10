@@ -69,6 +69,15 @@ func TestAggregateVerify(t *testing.T) {
 	t.Run("missing claim", func(t *testing.T) {
 		require.Error(t, AggregateVerify(claims[:len(claims)-1], proof))
 	})
+	t.Run("extra unsigned claim", func(t *testing.T) {
+		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(len(messages) + 1)})
+		require.NoError(t, err)
+		t.Cleanup(key.Close)
+		publicKey, err := key.PublicKey()
+		require.NoError(t, err)
+		extra := Claim{PublicKey: publicKey, Message: [32]byte{byte(len(messages) + 1)}}
+		require.Error(t, AggregateVerify(append(append([]Claim(nil), claims...), extra), proof))
+	})
 
 	overSize := make([]byte, MaxSTARKProofSize+1)
 	err = AggregateVerify(claims, overSize)
