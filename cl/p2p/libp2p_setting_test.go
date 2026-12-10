@@ -192,6 +192,38 @@ func TestPubsubOptionsRefuseNonGossipTopics(t *testing.T) {
 	require.ErrorContains(t, err, "subscription filter")
 }
 
+type joinTracer struct {
+	pubsub.RawTracer
+	joined []string
+}
+
+func (j *joinTracer) Join(topic string) { j.joined = append(j.joined, topic) }
+
+func TestPubsubOptionsInstallTheTracer(t *testing.T) {
+	t.Parallel()
+	mn := mocknet.New()
+	t.Cleanup(func() { require.NoError(t, mn.Close()) })
+	host, err := mn.GenPeer()
+	require.NoError(t, err)
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
+	require.NoError(t, err)
+	tracer := &joinTracer{}
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig, PubsubTracer: tracer}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	digests, err := manager.scheduledForkDigests(beaconConfig)
+	require.NoError(t, err)
+	psOpts, err := manager.pubsubOptions(beaconConfig)
+	require.NoError(t, err)
+	ps, err := pubsub.NewGossipSub(t.Context(), host, psOpts...)
+	require.NoError(t, err)
+
+	topic := "/eth2/" + digests[0] + "/" + gossip.TopicNameBeaconAggregateAndProof + "/" + gossip.SSZSnappyCodec
+	handle, err := ps.Join(topic)
+	require.NoError(t, err)
+	_, err = handle.Subscribe()
+	require.NoError(t, err)
+	require.Equal(t, []string{topic}, tracer.joined)
+}
+
 func TestGossipMessageHasPriority(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"time"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/spf13/afero"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/credentials"
@@ -430,6 +431,15 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	clTelemetry := telemetry.NewCL(emitter, telemetryChain)
 	forkChoice.SetTelemetry(clTelemetry)
+	var pqTelemetry *telemetry.PQ
+	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads})
+	}
+	var pubsubTracer pubsub.RawTracer
+	if traffic := telemetry.NewAggregateTraffic(pqTelemetry); traffic != nil {
+		defer traffic.Stop()
+		pubsubTracer = traffic
+	}
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
@@ -472,6 +482,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		MaxPeerCount:         config.MaxPeerCount,
 		DisableIPBlockLimits: config.DisableIPBlockLimits,
 		TrustedCIDRs:         config.TrustedCIDRs,
+		PubsubTracer:         pubsubTracer,
 	}, logger, ethClock)
 	if err != nil {
 		return err
@@ -536,10 +547,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// Create the gossip manager
 	gossipManager := gossip.NewGossipManager(ctx, p2p, beaconConfig, networkConfig, ethClock, config.SubscribeAllTopics, uint64(len(activeIndicies)), config.MaxInboundTrafficPerPeer, config.MaxOutboundTrafficPerPeer, config.AdptableTrafficRequirements)
 	gossipManager.SetTelemetry(clTelemetry)
-	var pqTelemetry *telemetry.PQ
-	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
-		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads})
-	}
 	gossipManager.SetPQTelemetry(pqTelemetry)
 
 	peerDasState.SetLocalNodeID(localNode)

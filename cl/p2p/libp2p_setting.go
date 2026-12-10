@@ -77,6 +77,9 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
 	}
+	if p.cfg.PubsubTracer != nil {
+		psOpts = append(psOpts, pubsub.WithRawTracer(p.cfg.PubsubTracer))
+	}
 	return psOpts, nil
 }
 
