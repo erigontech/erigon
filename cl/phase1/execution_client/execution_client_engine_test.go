@@ -284,21 +284,6 @@ func TestForkChoiceUpdateRejectsMissingPayloadIDForPayloadBuild(t *testing.T) {
 	require.Nil(t, id)
 }
 
-func TestGloasPayloadBuildPreservesInvalidVerdict(t *testing.T) {
-	parent := common.Hash{1}
-	reply := &engine_types.ForkChoiceUpdatedResponse{
-		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: &parent},
-	}
-	client := &ExecutionClientEngine{engine: &fcuEngineStub{response: reply}}
-	id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, &engine_types.PayloadAttributes{}, clparams.GloasVersion)
-
-	require.Empty(t, id)
-	require.False(t, valid)
-	var invalid *InvalidPayloadError
-	require.ErrorAs(t, err, &invalid)
-	require.Equal(t, parent, invalid.LatestValidHash)
-}
-
 func TestGloasPayloadBuildVerdictWithoutPayloadID(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -583,11 +568,12 @@ func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
 	}
 }
 
-func TestGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
+func TestGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 	for name, tc := range map[string]struct {
 		latestValidHash *common.Hash
 		validationError *engine_types.StringifiedError
 		payloadID       *hexutil.Bytes
+		attributes      *engine_types.PayloadAttributes
 	}{
 		"null hash": {},
 		"zero hash": {latestValidHash: new(common.Hash)},
@@ -596,6 +582,7 @@ func TestGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 			latestValidHash: &common.Hash{1},
 			validationError: engine_types.NewStringifiedErrorFromString("invalid state root"),
 		},
+		"payload build":         {latestValidHash: &common.Hash{1}, attributes: &engine_types.PayloadAttributes{}},
 		"unexpected payload ID": {latestValidHash: &common.Hash{1}, payloadID: engine_types.ConvertPayloadId(1)},
 	} {
 		status := &engine_types.PayloadStatus{
@@ -608,7 +595,8 @@ func TestGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 				client := &ExecutionClientEngine{EnableFastConfirmation: fastConfirmation, engine: &fcuEngineStub{
 					response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status, PayloadId: tc.payloadID},
 				}}
-				valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, clparams.GloasVersion)
+				id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, clparams.GloasVersion)
+				require.Empty(t, id)
 				require.False(t, valid)
 				if status.LatestValidHash == nil {
 					require.ErrorIs(t, err, ErrInvalidEnvelope)

@@ -2250,11 +2250,6 @@ func (t *testExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, s
 	return nil, t.forkChoiceValid && t.forkChoiceErr == nil, t.forkChoiceErr
 }
 
-func (t *testExecutionEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	_, valid, err := t.ForkChoiceUpdate(ctx, finalized, safe, head, nil, version)
-	return valid, err
-}
-
 func (t *testExecutionEngine) SupportInsertion() bool { return t.supportInsertion }
 
 func (t *testExecutionEngine) InsertBlocks(context.Context, []*types.Block) error {

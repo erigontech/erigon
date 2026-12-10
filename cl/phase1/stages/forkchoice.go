@@ -153,7 +153,7 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 	if engine := cfg.forkChoice.Engine(); engine != nil {
 		logger.Debug("Caplin is sending forkchoice")
 		var headValid bool
-		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
+		_, headValid, fcuErr = engine.ForkChoiceUpdate(ctx, update.finalized, update.safe, update.head, nil, headVersion)
 		if headVersion >= clparams.GloasVersion {
 			if cfg.forkChoice.ApplyGloasHeadVerdict(update.head, headValid, fcuErr) {
 				// The justified block's EMPTY fallback can still select the rejected parent payload.

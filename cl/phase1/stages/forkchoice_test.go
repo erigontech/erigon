@@ -616,8 +616,8 @@ func TestComputeForkChoiceSendsPreGloasExecutionHeadEveryPass(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
-		Return(false, nil).Times(2)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.Phase0Version).
+		Return(nil, false, nil).Times(2)
 
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 	require.NoError(t, err)
@@ -644,8 +644,8 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
-		Return(false, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.Phase0Version).
+		Return(nil, false, nil)
 	head, headSlot, err := selectForkChoiceHead(fixture.cfg)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -894,8 +894,8 @@ func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, true, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.GloasVersion).
-		Return(false, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.GloasVersion).
+		Return(nil, false, nil)
 
 	_, computedRoot, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 
@@ -2791,10 +2791,10 @@ func TestPendingSafeUpdateRefreshesFinalityAfterWait(t *testing.T) {
 	head := forkchoice.ForkChoiceNode{Root: common.Hash{1}}
 	headHash, finalizedHash := common.Hash{2}, common.Hash{3}
 	cfg.forkChoice.MarkPayloadVerified(head.Root, headHash)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), common.Hash{}, common.Hash{}, headHash, gomock.Any()).
-		Return(false, execution_client.ErrForkChoiceUpdateBusy)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), finalizedHash, finalizedHash, headHash, gomock.Any()).
-		Return(true, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), common.Hash{}, common.Hash{}, headHash, nil, gomock.Any()).
+		Return(nil, false, execution_client.ErrForkChoiceUpdateBusy)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), finalizedHash, finalizedHash, headHash, nil, gomock.Any()).
+		Return(nil, true, nil)
 
 	synctest.Test(t, func(t *testing.T) {
 		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
@@ -2923,8 +2923,8 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 			headRoot, err := head.Block.HashSSZ()
 			require.NoError(t, err)
 			require.True(t, store.IsRootOptimistic(headRoot))
-			engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), gomock.Any(), gomock.Any(), head.Block.Body.ExecutionPayload.BlockHash, gomock.Any()).
-				Return(headValid, nil)
+			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), head.Block.Body.ExecutionPayload.BlockHash, nil, gomock.Any()).
+				Return(nil, headValid, nil)
 			cfg := &Cfg{
 				forkChoice: store,
 				beaconCfg:  beaconCfg,
