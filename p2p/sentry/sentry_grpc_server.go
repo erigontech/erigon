@@ -98,10 +98,8 @@ type PeerInfo struct {
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
-	// Closing removed publishes removeReason. Remove cancels ctx first so
-	// ctx.Err() already reports cancellation when the reason becomes visible.
-	removed      chan struct{}
-	removeReason *p2p.PeerError
+	// Remove cancels the writer before publishing the reason.
+	removeReason atomic.Pointer[p2p.PeerError]
 	removeOnce   sync.Once
 
 	// A single writer takes tasks under the peer lock and runs them after
@@ -159,7 +157,6 @@ func NewPeerInfo(peer *p2p.Peer, rw p2p.MsgReadWriter) *PeerInfo {
 	p := &PeerInfo{
 		peer:             peer,
 		rw:               rw,
-		removed:          make(chan struct{}),
 		tasks:            make([]peerTask, 0, peerTasksQueueSize),
 		taskAdded:        make(chan struct{}, 1),
 		ctx:              ctx,
@@ -283,9 +280,8 @@ func (pi *PeerInfo) LatestDeadline() time.Time {
 
 func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 	pi.removeOnce.Do(func() {
-		pi.removeReason = reason
-		pi.ctxCancel()
-		close(pi.removed)
+		pi.Close()
+		pi.removeReason.Store(reason)
 		pi.peer.Disconnect(reason)
 	})
 }
@@ -402,12 +398,7 @@ func (pi *PeerInfo) runTasks() {
 }
 
 func (pi *PeerInfo) RemoveReason() *p2p.PeerError {
-	select {
-	case <-pi.removed:
-		return pi.removeReason
-	default:
-		return nil
-	}
+	return pi.removeReason.Load()
 }
 
 // ConvertH512ToPeerID ensures the return type is [64]byte
@@ -546,9 +537,10 @@ func runPeer(
 	newBlockLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
+	pooledRequestID := eth.ToProto[protocol][eth.GetPooledTransactionsMsg]
 	pooled := pooledTxRequests{
 		limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
-		send:    func(data []byte) { send(sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, peerID, data) },
+		send:    func(data []byte) { send(pooledRequestID, peerID, data) },
 	}
 	pooledCtx, cancelPooled := context.WithCancel(peerInfo.ctx)
 	stopOnShutdown := context.AfterFunc(ctx, cancelPooled)
@@ -615,7 +607,7 @@ func runPeer(
 			givePermit = true
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.GetPooledTransactionsMsg:
-			if !hasSubscribers(sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66) {
+			if !hasSubscribers(pooledRequestID) {
 				continue
 			}
 			pooled.forward(pooledCtx, msg.Data)
