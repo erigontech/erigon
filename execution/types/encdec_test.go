@@ -749,8 +749,10 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 	}}
 	cases := []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog, manyLogs, zeros, emptyLogs, prefixEdges}
 	for _, v := range []uint64{127, 128, math.MaxUint32, math.MaxUint64} {
-		cases = append(cases, &Receipt{Type: LegacyTxType, CumulativeGasUsed: v, FirstLogIndexWithinBlock: uint32(min(v, math.MaxUint32)),
-			TransactionIndex: uint(v), GasUsed: v, ContractAddress: tr.RandAddress()})
+		cases = append(cases, &Receipt{
+			Type: LegacyTxType, CumulativeGasUsed: v, FirstLogIndexWithinBlock: uint32(min(v, math.MaxUint32)),
+			TransactionIndex: uint(v), GasUsed: v, ContractAddress: tr.RandAddress(),
+		})
 	}
 
 	for i, r := range cases {
