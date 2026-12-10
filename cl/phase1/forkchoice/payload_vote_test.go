@@ -1218,8 +1218,8 @@ type optimisticTestGraph struct {
 	blocks map[common.Hash]*cltypes.SignedBeaconBlock
 }
 
-func newOptimisticTestGraph(f *ForkChoiceStore) optimisticTestGraph {
-	g := optimisticTestGraph{
+func newOptimisticTestGraph(f *ForkChoiceStore) *optimisticTestGraph {
+	g := &optimisticTestGraph{
 		payloadVoteForkGraph: payloadVoteForkGraph{hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool), rejectedEnvelopes: make(map[common.Hash]bool)},
 		cfg:                  f.beaconCfg,
 		blocks:               make(map[common.Hash]*cltypes.SignedBeaconBlock),
@@ -1283,7 +1283,6 @@ func TestInvalidInlinePayloadSurvivesCacheEviction(t *testing.T) {
 			f := newGloasPayloadTestStore(t)
 			g := newOptimisticTestGraph(f)
 			g.invalidatedHeader = new(common.Hash)
-			f.forkGraph = g
 			f.verifiedExecutionPayloadHashes.Resize(1)
 			f.executionPayloadStatus.Resize(1)
 			for i, root := range []common.Hash{firstRoot, secondRoot} {
@@ -1470,7 +1469,6 @@ func TestGloasInvalidatedFullStaysExcludedAfterCacheEviction(t *testing.T) {
 			f := newGloasPayloadTestStore(t)
 			g := newOptimisticTestGraph(f)
 			g.unavailablePayload = new(common.Hash)
-			f.forkGraph = g
 			f.verifiedExecutionPayloadHashes.Resize(1)
 			f.eth2Roots.Resize(1)
 			f.executionPayloadStatus.Resize(1)

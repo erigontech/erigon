@@ -152,7 +152,7 @@ type ForkChoiceStore struct {
 	// Keyed by execution hash. A nil value records INVALID without a parent link.
 	// Keep that verdict while a cached root names the hash or a retained block carries
 	// the same inline payload. Pruning keeps parent links reachable from retained blocks.
-	invalidatedExecutionPayloads *sync.Map
+	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
@@ -512,8 +512,6 @@ func NewForkChoiceStore(
 		probabilisticHeadGetter:        probabilisticHeadGetter,
 		publicKeysRegistry:             publicKeysRegistry,
 		verifiedExecutionPayload:       verifiedExecutionPayload,
-		executionPayloadRoots:          make(map[common.Hash]map[common.Hash]struct{}),
-		invalidatedExecutionPayloads:   &sync.Map{},
 		inFlightInvalidPayloads:        &sync.Map{},
 		localValidators:                localValidators,
 		pendingConsolidations:          pendingConsolidations,
@@ -1269,10 +1267,8 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if !ok {
 		return false
 	}
-	if f.invalidatedExecutionPayloads != nil {
-		if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
-			return true
-		}
+	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
+		return true
 	}
 	if f.executionPayloadStatus == nil {
 		return false
@@ -1311,9 +1307,6 @@ func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, execution
 		return
 	}
 	delete(f.executionPayloadRoots, executionBlockHash)
-	if f.invalidatedExecutionPayloads == nil {
-		return
-	}
 	if link, invalid := f.invalidatedExecutionPayloads.Load(executionBlockHash); !invalid || link != nil {
 		return
 	}
@@ -1457,10 +1450,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	}
 	f.trackExecutionPayloadRootLocked(blockRoot, executionBlockHash)
 	effective := status
-	if f.invalidatedExecutionPayloads != nil {
-		if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
-			effective = execution_client.PayloadStatusInvalidated
-		}
+	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
+		effective = execution_client.PayloadStatusInvalidated
 	}
 	if f.executionPayloadStatus != nil {
 		if executionStatus, ok := f.executionPayloadStatus.Get(executionBlockHash); ok && executionStatus == execution_client.PayloadStatusInvalidated {
@@ -1483,9 +1474,6 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		}
 	}
 	if effective == execution_client.PayloadStatusInvalidated {
-		if f.invalidatedExecutionPayloads == nil {
-			f.invalidatedExecutionPayloads = &sync.Map{}
-		}
 		f.invalidatedExecutionPayloads.LoadOrStore(executionBlockHash, nil)
 		for root := range f.executionPayloadRoots[executionBlockHash] {
 			if root == blockRoot {

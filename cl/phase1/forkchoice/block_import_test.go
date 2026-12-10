@@ -18,7 +18,6 @@ package forkchoice
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -616,7 +615,6 @@ func TestGloasEmptyBlockInvalidationFollowsOwnBidParentHash(t *testing.T) {
 	store.mu.Lock()
 	store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
 	store.mu.Unlock()
-	store.invalidatedExecutionPayloads = &sync.Map{}
 
 	store.invalidatedExecutionPayloads.Store(parentPayloadHash, struct{}{})
 	require.False(t, store.payloadExecutionHashInvalidated(childRoot))

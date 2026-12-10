@@ -419,10 +419,8 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.Hash) bool {
 	// invalidatedExecutionPayloads outlives the bounded status caches, so it has to be
 	// consulted too or the verdict is lost once the entry is evicted.
-	if f.invalidatedExecutionPayloads != nil {
-		if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
-			return true
-		}
+	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
+		return true
 	}
 	if f.inFlightInvalidPayloads != nil {
 		if _, invalidated := f.inFlightInvalidPayloads.Load(executionBlockHash); invalidated {
@@ -896,9 +894,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		return true
 	}
 	f.optimisticPayloads.Range(collect)
-	if f.invalidatedExecutionPayloads != nil {
-		f.invalidatedExecutionPayloads.Range(collect)
-	}
+	f.invalidatedExecutionPayloads.Range(collect)
 	if len(unreferenced) == 0 && len(uncachedInvalid) == 0 {
 		return
 	}
