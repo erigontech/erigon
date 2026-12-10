@@ -398,17 +398,12 @@ func (r *bufRotor) put(v []byte) []byte {
 type historyPagers []*seg.PagedReader
 
 func (p *historyPagers) value(hc *HistoryRoTx, i int, offset, txNum uint64, key []byte) ([]byte, error) {
-	d := hc.files[i].src.decompressor
-	pageSize := d.CompressedPageValuesCount()
-	if d.CompressionFormatVersion() == seg.FileCompressionFormatV0 {
-		pageSize = hc.h.HistoryValuesOnCompressedPage
-	}
 	if *p == nil {
 		*p = make(historyPagers, len(hc.files))
 	}
 	g := (*p)[i]
 	if g == nil {
-		g = seg.NewPagedReader(hc.statelessGetter(i), pageSize, true)
+		g = seg.NewPagedReader(hc.statelessGetter(i), true)
 		(*p)[i] = g
 	}
 	g.Reset(offset)
@@ -812,16 +807,11 @@ func (ht *HistoryTraceKeyFiles) advance() error {
 
 		compressedPageValuesCount := historyItem.src.decompressor.CompressedPageValuesCount()
 
-		if historyItem.src.decompressor.CompressionFormatVersion() == seg.FileCompressionFormatV0 {
-			compressedPageValuesCount = ht.hc.h.HistoryValuesOnCompressedPage
-		}
-
 		if ht.histReader == nil {
 			getter := ht.hc.statelessGetter(historyItem.i)
 			getter.Reset(0)
 			ht.histReader = seg.NewPagedReader(
 				getter,
-				compressedPageValuesCount,
 				true,
 			)
 			offset, ok := historyItem.src.vOffset(ht.keyOrdinal, ht.rank, txNum, ht.key)
