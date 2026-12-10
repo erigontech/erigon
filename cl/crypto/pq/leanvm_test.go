@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	leanpq "leanvm.org/go"
+
+	"github.com/erigontech/erigon/common"
 )
 
 func TestProtocolVersion(t *testing.T) {
@@ -92,6 +94,16 @@ func TestVRFVerify(t *testing.T) {
 	tampered := append([]byte(nil), proof[:]...)
 	tampered[len(tampered)-1] ^= 1
 	require.Error(t, VRFVerify(root, 2, tampered))
+}
+
+func TestVRFVerifySpecVector(t *testing.T) {
+	proof := make([]byte, VRFProofSize)
+	for i := range proof {
+		proof[i] = byte(i/32 + 1)
+	}
+	root := common.HexToHash("0xab1d9d1d54034bb8c10e1a0700f82d85121ffc0348e85e05e779ec2eeeae1420")
+	require.NoError(t, VRFVerify(root, 0x2AAAAAAB, proof))
+	require.Error(t, VRFVerify(root, 0x2AAAAAAA, proof))
 }
 
 func TestAggregateVerify(t *testing.T) {
