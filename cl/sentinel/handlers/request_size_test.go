@@ -105,3 +105,54 @@ func TestColumnRequestMaxSizesMatchTheLargestRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, columnsByRootRequestMaxSize(&cfg), uint64(len(byRoot)))
 }
+
+func TestRequestHandlersAnswerMalformedRequestWithInvalidRequest(t *testing.T) {
+	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
+	cfg := *mainnetCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.InitializeForkSchedule()
+	if clparams.GetBeaconConfig() == nil {
+		clparams.InitGlobalStaticConfig(&cfg)
+	}
+	c := &ConsensusHandlers{ctx: t.Context(), beaconConfig: &cfg, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, &cfg), now: time.Now}
+	// A valid snappy frame around 3 bytes of SSZ, which no request below decodes from.
+	var malformedSSZ bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&malformedSSZ, rawSSZ([]byte{1, 2, 3})))
+
+	var invalidRequest bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidRequest, &emptyString{}, InvalidRequestPrefix))
+
+	requests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "empty", payload: nil},
+		{name: "truncated varint", payload: []byte{0x80}},
+		{name: "bad snappy frame", payload: []byte{16, 0xde, 0xad, 0xbe, 0xef}},
+		{name: "malformed ssz", payload: malformedSSZ.Bytes()},
+	}
+	for _, handler := range []struct {
+		name string
+		fn   func(network.Stream) error
+	}{
+		{name: "beacon blocks by range", fn: c.beaconBlocksByRangeHandler},
+		{name: "beacon blocks by root", fn: c.beaconBlocksByRootHandler},
+		{name: "beacon blocks by head", fn: c.beaconBlocksByHeadHandler},
+		{name: "blob sidecars by range", fn: c.blobsSidecarsByRangeHandlerDeneb},
+		{name: "blob sidecars by root", fn: c.blobsSidecarsByIdsHandlerDeneb},
+		{name: "light client bootstrap", fn: c.lightClientBootstrapHandler},
+		{name: "light client updates by range", fn: c.lightClientUpdatesByRangeHandler},
+	} {
+		for _, request := range requests {
+			// Root.DecodeSSZ zero-pads a short root, so a bootstrap request of up to 32 bytes decodes.
+			if handler.name == "light client bootstrap" && request.name == "malformed ssz" {
+				continue
+			}
+			t.Run(handler.name+"/"+request.name, func(t *testing.T) {
+				stream := &requestStream{r: bytes.NewReader(request.payload)}
+				require.NoError(t, handler.fn(stream))
+				require.Equal(t, invalidRequest.Bytes(), stream.w.Bytes())
+			})
+		}
+	}
+}

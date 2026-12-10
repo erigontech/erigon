@@ -17,6 +17,8 @@
 package handlers
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -71,6 +73,9 @@ func (c *ConsensusHandlers) finalityLightClientUpdateHandler(s network.Stream) e
 func (c *ConsensusHandlers) lightClientBootstrapHandler(s network.Stream) error {
 	root := &cltypes.Root{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, root, clparams.Phase0Version); err != nil {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+		}
 		return err
 	}
 
@@ -93,6 +98,9 @@ func (c *ConsensusHandlers) lightClientBootstrapHandler(s network.Stream) error 
 func (c *ConsensusHandlers) lightClientUpdatesByRangeHandler(s network.Stream) error {
 	req := &cltypes.LightClientUpdatesByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+		}
 		return err
 	}
 	endPeriod := req.StartPeriod + req.Count

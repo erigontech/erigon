@@ -38,6 +38,9 @@ const (
 func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	req := &cltypes.BeaconBlocksByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+		}
 		return err
 	}
 
@@ -102,7 +105,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	}
 	var req solid.HashListSSZ = solid.NewHashList(int(maxRoots))
 	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, clparams.Phase0Version, maxRoots*length.Hash); err != nil {
-		if errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 		}
 		return err

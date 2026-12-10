@@ -31,6 +31,9 @@ import (
 func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	req := &cltypes.BeaconBlocksByHeadRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+		}
 		return err
 	}
 

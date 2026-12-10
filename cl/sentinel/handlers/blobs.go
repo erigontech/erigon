@@ -39,6 +39,9 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandlerDeneb(s network.Stream) e
 func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, version clparams.StateVersion) error {
 	req := &cltypes.BlobsByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, version); err != nil {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+		}
 		return err
 	}
 	if req.StartSlot+req.Count < req.StartSlot {
@@ -119,7 +122,7 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 	identifierSize := new(cltypes.BlobIdentifier).EncodingSizeSSZ()
 	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](maxIDs, identifierSize)
 	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, uint64(maxIDs)*uint64(identifierSize)); err != nil {
-		if errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) {
+		if errors.Is(err, ssz_snappy.ErrDecode) {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 		}
 		return err
