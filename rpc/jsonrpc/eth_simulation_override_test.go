@@ -217,6 +217,29 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	}
 }
 
+// A state override of an account whose storage is already removed replaces only the slots written since.
+func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	contract := types.CreateAddress(testAddr, 0)
+	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots*6/10)
+	for i := range maxSimReplacedSlots * 6 / 10 {
+		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
+	}
+	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
+	for _, v3 := range []bool{false, true} {
+		restore := statecfg.SetCommitmentV3(v3)
+		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		for _, base := range simulateBases {
+			_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{replaced, replaced}}, base.base)
+			require.NoError(t, err, "v3 %v, %s", v3, base.name)
+		}
+		restore()
+	}
+}
+
 // The legacy trie removes each stored slot of a removed storage, commitment v3 drops the storage subtree at once:
 // both give the same state roots and reads.
 func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
