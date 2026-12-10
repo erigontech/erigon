@@ -91,8 +91,6 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	var spans [listChunk][2]int
 	var msgs [listChunk][]byte
 	var hashes [listChunk][32]byte
-	var compactBuf [maxListIndexBytes + 2]byte
-	var prefix [9]byte
 	var h listHasher
 	buf, value := listBufPool.Get().(*bytes.Buffer), listBufPool.Get().(*bytes.Buffer)
 	defer putListBuf(buf)
@@ -114,11 +112,11 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		for n < maxN && buf.Len() < listChunkBytes {
 			value.Reset()
 			encodeIndex(listIndex(first+n, size), value)
-			compact := nibbles.HexToCompactInto(compactBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
+			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
 			start := buf.Len()
-			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+rlp.StringLen(value.Bytes()), buf, prefix[:])
-			_ = rlp.EncodeString(compact, buf, prefix[:])
-			_ = rlp.EncodeString(value.Bytes(), buf, prefix[:])
+			_ = rlp.EncodeListPrefix(rlp.StringLen(compact)+rlp.StringLen(value.Bytes()), buf, h.prefix[:])
+			_ = rlp.EncodeString(compact, buf, h.prefix[:])
+			_ = rlp.EncodeString(value.Bytes(), buf, h.prefix[:])
 			spans[n] = [2]int{start, buf.Len()}
 			n++
 		}
