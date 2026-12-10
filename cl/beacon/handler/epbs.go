@@ -89,9 +89,9 @@ func requestContentType(r *http.Request) (string, error) {
 
 // ptcDutyResponse represents a single PTC duty assignment.
 type ptcDutyResponse struct {
-	Pubkey         common.Bytes48 `json:"pubkey"`
-	ValidatorIndex uint64         `json:"validator_index,string"`
-	Slot           uint64         `json:"slot,string"`
+	Pubkey         validatorPubkey `json:"pubkey"`
+	ValidatorIndex uint64          `json:"validator_index,string"`
+	Slot           uint64          `json:"slot,string"`
 }
 
 // PostEthV1ValidatorDutiesPtc returns PTC duties for the given epoch.
@@ -169,7 +169,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         validatorPubkey(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})

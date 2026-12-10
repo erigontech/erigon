@@ -22,13 +22,16 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -40,13 +43,16 @@ func epochSlotOverflows(epoch, slotsPerEpoch uint64) bool {
 }
 
 type attesterDutyResponse struct {
-	Pubkey                  common.Bytes48 `json:"pubkey"`
-	ValidatorIndex          uint64         `json:"validator_index,string"`
-	CommitteeIndex          uint64         `json:"committee_index,string"`
-	CommitteeLength         uint64         `json:"committee_length,string"`
-	ValidatorCommitteeIndex uint64         `json:"validator_committee_index,string"`
-	CommitteesAtSlot        uint64         `json:"committees_at_slot,string"`
-	Slot                    uint64         `json:"slot,string"`
+	Pubkey                  validatorPubkey `json:"pubkey"`
+	ValidatorIndex          uint64          `json:"validator_index,string"`
+	CommitteeIndex          uint64          `json:"committee_index,string"`
+	CommitteeLength         uint64          `json:"committee_length,string"`
+	ValidatorCommitteeIndex uint64          `json:"validator_committee_index,string"`
+	CommitteesAtSlot        uint64          `json:"committees_at_slot,string"`
+	Slot                    uint64          `json:"slot,string"`
+	// From PQ: whether the validator is in the aggregation committee, and its position there.
+	IsAggregator       *bool  `json:"is_aggregator,omitempty"`
+	AggregatorPosition string `json:"aggregator_position,omitempty"`
 }
 
 func computeDependentRootSlot(epoch, slotsPerEpoch uint64, attester bool) uint64 {
@@ -119,6 +125,22 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 	return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("dependent root not found for epoch %d", epoch))
 }
 
+func setAggregatorDuties(s *state.CachingBeaconState, duties []attesterDutyResponse) error {
+	for i := range duties {
+		committee, err := state.GetAggregationCommittee(s, duties[i].Slot, duties[i].CommitteeIndex)
+		if err != nil {
+			return err
+		}
+		position := slices.Index(committee, duties[i].ValidatorIndex)
+		isAggregator := position >= 0
+		duties[i].IsAggregator = &isAggregator
+		if isAggregator {
+			duties[i].AggregatorPosition = strconv.Itoa(position)
+		}
+	}
+	return nil
+}
+
 func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
@@ -161,6 +183,8 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	lowestAvailableSlot := a.forkchoiceStore.LowestAvailableSlot()
 	var dependentRoot common.Hash
 	var optimistic, useHistory bool
+	var advanced *state.CachingBeaconState
+	var advancedToSlot uint64
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
@@ -196,7 +220,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 						return err
 					}
 					duty := attesterDutyResponse{
-						Pubkey:                  publicKey,
+						Pubkey:                  validatorPubkey(publicKey),
 						ValidatorIndex:          uint64(idx),
 						CommitteeIndex:          committeeIndex,
 						CommitteeLength:         uint64(len(idxs)),
@@ -208,9 +232,26 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 				}
 			}
 		}
-		return nil
+		if s.Version() < clparams.PQVersion {
+			return nil
+		}
+		if epoch <= headEpoch+s.BeaconConfig().MinSeedLookahead {
+			return setAggregatorDuties(s, resp)
+		}
+		// The aggregation committees of this epoch enter the window at the next epoch transition.
+		advanced, err = a.copyHeadStateForDuties(s)
+		advancedToSlot = (headEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
+		return err
 	}); err != nil {
 		return nil, err
+	}
+	if advanced != nil {
+		if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
+			return nil, err
+		}
+		if err := setAggregatorDuties(advanced, resp); err != nil {
+			return nil, err
+		}
 	}
 	if !useHistory {
 		return newBeaconResponse(resp).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
@@ -275,7 +316,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 					return nil, err
 				}
 				duty := attesterDutyResponse{
-					Pubkey:                  publicKey,
+					Pubkey:                  validatorPubkey(publicKey),
 					ValidatorIndex:          idx,
 					CommitteeIndex:          committeeIndex,
 					CommitteeLength:         uint64(len(idxs)),

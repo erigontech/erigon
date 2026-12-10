@@ -19,7 +19,6 @@ package handler
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -195,22 +194,6 @@ func parseStatuses(s []string) ([]validatorStatus, error) {
 	return statuses, nil
 }
 
-func checkValidValidatorId(s string) (bool, error) {
-	// If it starts with 0x, then it must a 48bytes 0x prefixed string
-	if len(s) == 98 && s[:2] == "0x" {
-		// check if it is a valid hex string
-		if _, err := hex.DecodeString(s[2:]); err != nil {
-			return false, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
-		return true, nil
-	}
-	// If it is not 0x prefixed, then it must be a number, check if it is a base-10 number
-	if _, err := strconv.ParseUint(s, 10, 64); err != nil {
-		return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("invalid validator id"))
-	}
-	return false, nil
-}
-
 func (a *ApiHandler) GetEthV1BeaconStatesValidators(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -384,16 +367,12 @@ func (a *ApiHandler) writeValidatorsResponse(
 }
 
 func parseQueryValidatorIndex(syncedData synced_data.SyncedData, id string) (uint64, error) {
-	isPublicKey, err := checkValidValidatorId(id)
-	if err != nil {
-		return 0, err
-	}
-	if isPublicKey {
-		var b48 common.Bytes48
-		if err := b48.UnmarshalText([]byte(id)); err != nil {
+	if strings.HasPrefix(id, "0x") {
+		var pubkey validatorPubkey
+		if err := pubkey.UnmarshalText([]byte(id)); err != nil {
 			return 0, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
-		idx, has, err := syncedData.ValidatorIndexByPublicKey(b48)
+		idx, has, err := syncedData.ValidatorIndexByPublicKey(common.Bytes48(pubkey))
 		if err != nil {
 			return 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("validator not found: %w", err))
 		}
@@ -404,7 +383,7 @@ func parseQueryValidatorIndex(syncedData synced_data.SyncedData, id string) (uin
 	}
 	idx, err := strconv.ParseUint(id, 10, 64)
 	if err != nil {
-		return 0, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		return 0, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("invalid validator id"))
 	}
 	return idx, nil
 }
@@ -996,11 +975,11 @@ func parseValidatorIdentityFilter(ids []string) (*validatorIdentityFilter, error
 			f.indices[idx] = struct{}{}
 			continue
 		}
-		var b48 common.Bytes48
-		if err := b48.UnmarshalText([]byte(id)); err != nil {
+		var pubkey validatorPubkey
+		if err := pubkey.UnmarshalText([]byte(id)); err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid validator id %q: %w", id, err))
 		}
-		f.pubkeys[b48] = struct{}{}
+		f.pubkeys[common.Bytes48(pubkey)] = struct{}{}
 	}
 	return f, nil
 }

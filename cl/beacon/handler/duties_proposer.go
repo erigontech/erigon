@@ -36,9 +36,9 @@ import (
 )
 
 type proposerDuties struct {
-	Pubkey         common.Bytes48 `json:"pubkey"`
-	ValidatorIndex uint64         `json:"validator_index,string"`
-	Slot           uint64         `json:"slot,string"`
+	Pubkey         validatorPubkey `json:"pubkey"`
+	ValidatorIndex uint64          `json:"validator_index,string"`
+	Slot           uint64          `json:"slot,string"`
 }
 
 func (a *ApiHandler) getDutiesProposer(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -214,7 +214,7 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 			return err
 		}
 		duties[i] = proposerDuties{
-			Pubkey:         pk,
+			Pubkey:         validatorPubkey(pk),
 			ValidatorIndex: proposerIndex,
 			Slot:           expectedSlot + uint64(i),
 		}
@@ -264,7 +264,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 			if err != nil {
 				return nil, err
 			}
-			duties[i] = proposerDuties{Pubkey: pubkey, ValidatorIndex: index, Slot: expectedSlot + uint64(i)}
+			duties[i] = proposerDuties{Pubkey: validatorPubkey(pubkey), ValidatorIndex: index, Slot: expectedSlot + uint64(i)}
 		}
 		return duties, nil
 	}
