@@ -1480,7 +1480,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			}
 			continue
 		}
-		if hezeOrLater && unscheduledKey != "" {
+		if unscheduledKey != "" {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
