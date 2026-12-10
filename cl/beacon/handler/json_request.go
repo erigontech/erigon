@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // maxValidatorListRequestSize is the body limit of the endpoints that take a list of validators. It fits about
@@ -62,9 +63,13 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 		list = make([]*T, 0)
 		for dec.More() {
 			if uint64(len(list)) >= maxItems {
-				// More can return true on a read error. Check for input without decoding another item.
-				if _, err := firstRemainingJSONByte(dec, body); err != nil {
+				// More can return true on a syntax or read error. Check where the next value starts without decoding it.
+				c, err := firstRemainingJSONByte(dec, body, len(list) > 0)
+				if err != nil {
 					return nil, err
+				}
+				if strings.IndexByte(`{["-0123456789tfn`, c) < 0 {
+					return nil, fmt.Errorf("invalid character %q looking for beginning of value", c)
 				}
 				return nil, fmt.Errorf("request allows at most %d items", maxItems)
 			}
@@ -84,7 +89,7 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	default:
 		return nil, errors.New("expected a JSON array")
 	}
-	c, err := firstRemainingJSONByte(dec, body)
+	c, err := firstRemainingJSONByte(dec, body, false)
 	if err == nil {
 		return nil, fmt.Errorf("invalid character %q after top-level value", c)
 	}
@@ -94,12 +99,21 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	return list, nil
 }
 
-func firstRemainingJSONByte(dec *json.Decoder, body io.Reader) (byte, error) {
+func firstRemainingJSONByte(dec *json.Decoder, body io.Reader, expectComma bool) (byte, error) {
+	const whitespace = " \t\r\n"
 	tail := io.MultiReader(dec.Buffered(), body)
 	var buf [4096]byte
 	for {
 		n, err := tail.Read(buf[:])
-		if extra := bytes.TrimLeft(buf[:n], " \t\r\n"); len(extra) != 0 {
+		extra := bytes.TrimLeft(buf[:n], whitespace)
+		if expectComma && len(extra) != 0 {
+			if extra[0] != ',' {
+				return 0, fmt.Errorf("invalid character %q after array element", extra[0])
+			}
+			expectComma = false
+			extra = bytes.TrimLeft(extra[1:], whitespace)
+		}
+		if len(extra) != 0 {
 			return extra[0], nil
 		}
 		if err != nil {

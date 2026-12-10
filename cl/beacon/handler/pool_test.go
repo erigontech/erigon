@@ -795,6 +795,9 @@ func TestDecodeJSONListFraming(t *testing.T) {
 func TestDecodeJSONListErrors(t *testing.T) {
 	for _, tc := range []struct{ name, body, want string }{
 		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
+		{"byte limit after separator", "[1,2," + strings.Repeat(" ", 16) + "3]", "request body too large"},
+		{"trailing comma at item cap", "[1,2, ]", "invalid character ']'"},
+		{"missing comma at item cap", "[1,2 3]", "invalid character '3'"},
 		{"extra item", `[1,2,"`, "request allows at most 2 items"},
 		{"trailing value", `[]"`, "after top-level value"},
 		{"null item", "[1,null]", "element at index 1 is null"},
