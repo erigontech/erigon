@@ -82,10 +82,52 @@ Two things that process must guarantee, and one it does not yet state:
   tell a remnant from a hole without re-deriving the policy. The formal model
   takes the frontier as given; nothing yet proves the pipeline maintains it.
 
+## Reclamation is node-local
+
+Everything above is about ranges the chain gives meaning to. Reclamation is the
+other thing a node does with its disk: give space back because it has run out.
+
+It is **node-local configuration**, not part of the archive manifest. The
+manifest describes what the population holds. What one node has decided to keep
+is its own business and no peer reads it — but it has an impact there all the
+same, because the node's offer is bounded by what it still holds.
+
+Today's erigon prune modes are one such policy. A node type that has never
+heard of them will still fill its disk, so the spec constrains the **effect** of
+reclaiming and says nothing about the choice. `Archival/Reclamation.lean` keeps
+the policy opaque for exactly that reason.
+
+**An advertisement follows the bytes and never leads them.** Reduce the offer,
+then delete. The other order leaves a window in which a peer is pointed at
+bytes that are gone — the publishing rule, *a visible file is a verified file*,
+read backwards.
+
+**Reclaiming interleaves.** It is not a protocol phase and nothing sequences it
+against a peer's read or against another reclamation. So the ordering above is
+the whole safety argument: the window is not theoretical, it is one a peer can
+land in, and it is as long as the gap between the two steps.
+
+**Reclaiming may not take what reading needs.** Read retention is the node's own
+floor, and a policy free to cross it starves the node of its own state, which no
+amount of population availability repairs. A sound policy only ever offers back
+spans already below the read frontier — which the read listing would have
+refused anyway, so reclaiming cannot change what the node can read.
+
+**A node may always reclaim.** The archive's guarantee is a property of the
+population, maintained by leases that lapse on their own, so no node has to
+decide another has failed before giving space back. Making reclamation
+conditional on what peers still hold would put the failure decision inside the
+node, which `AVAILABILITY.md` and `Residency` exist to avoid. That is why
+soundness mentions the node's own retention and nothing else.
+
 ## What is modelled and what is not
 
 `Archival/Retention.lean` has the class, the policy, the frontier derived from
-them, the two fetch doors, and the rule that holding is not reading. It does
-not have: how a class is chosen, when a node moves between classes, which spans
-a node is asked to serve, or any step of the pipeline above. Those are the next
+them, the two fetch doors, and the rule that holding is not reading.
+`Archival/Reclamation.lean` has the offer against the disk, the ordering that
+keeps them honest, and soundness against read retention.
+
+Neither has: how a class is chosen, when a node moves between classes, which
+spans a node is asked to serve, what drives a reclamation (capacity, age, a
+request), or any step of the retirement pipeline above. Those are the next
 increment, and the pipeline is the part with no formal home at all.

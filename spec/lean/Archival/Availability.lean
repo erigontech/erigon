@@ -40,6 +40,7 @@ abbrev Boundary := Nat
 structure Span where
   start : Boundary
   stop  : Boundary
+  deriving DecidableEq
 
 /-- A listing's members, lowest first. -/
 abbrev Listing := List Span

@@ -34,10 +34,17 @@ the documents rely on the distinctions.
 
 **The module names are not a layering.** `Archival.Quorum` is imported by
 `Residency`, which is imported by `Availability`, which is imported by
-`Retention` — but that is dependency order, not conceptual order. Quorum is
-about belief, Residency about who holds bytes, Availability about what one
-level may answer, Retention about what a node keeps. Those are four separate
-questions that happen to share vocabulary.
+`Retention`, which is imported by `Reclamation` — but that is dependency order,
+not conceptual order. Quorum is about belief, Residency about who holds bytes,
+Availability about what one level may answer, Retention about what a node keeps,
+Reclamation about giving disk back. Those are five separate questions that
+happen to share vocabulary.
+
+**Not everything here is protocol.** `Reclamation` models node-local
+configuration: the policy lives in the node's own config, no peer reads it, and
+it is in the spec only because its effect on what the node can advertise is
+observable. If you are looking for what crosses the wire, that is the manifest
+in `MAPPING.md`.
 
 **A rule in the formal spec is not necessarily implemented.** `TRACEABILITY.md`
 marks levels: **full** means the theorem holds of the code at the declaration

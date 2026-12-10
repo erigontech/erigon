@@ -192,7 +192,7 @@ under the proofs.
 | [`CACHING.md`](CACHING.md) | the local tier as a cache, transitions in both directions, the remote read tier, and why state is a value at a point rather than a record |
 | [`AVAILABILITY.md`](AVAILABILITY.md) | what the archive must guarantee as a population, coverage, and why availability is not canonicity |
 | [`ANCHORING.md`](ANCHORING.md) | how a decision becomes a permanent verifiable record: a postbox at the cost of a write |
-| [`RETENTION.md`](RETENTION.md) | what a node keeps: read retention against serve retention, and the retirement pipeline that moves the frontier |
+| [`RETENTION.md`](RETENTION.md) | what a node keeps: read retention against serve retention, the retirement pipeline that moves the frontier, and reclamation as node-local config |
 
 The contract the whole thing rests on is one rule, in `LOOKUP.md`: *a lookup
 must never convert `unreadable` into `absent`*. That rule is the whole of
