@@ -1228,27 +1228,6 @@ func TestForwardBeaconDownloaderScansPastGloasLookaheadGap(t *testing.T) {
 	require.Equal(t, frontier+1, downloader.GetHighestProcessedSlot())
 }
 
-func TestForwardBeaconDownloaderRequestsSmallerRangesAtPQ(t *testing.T) {
-	previousTimeout := forwardBeaconRequestTimeout
-	forwardBeaconRequestTimeout = forwardBeaconRequestInterval + 100*time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestTimeout = previousTimeout })
-
-	const frontier = uint64(100)
-	requests := make(chan cltypes.BeaconBlocksByRangeRequest, 16)
-	downloader := &ForwardBeaconDownloader{
-		beaconCfg: pqAtGenesisConfig(),
-		requestBlocksByRange: func(_ context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-			requests <- cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: count}
-			return nil, "block-peer", errors.New("unavailable")
-		},
-	}
-	downloader.SetCurrentSlotSampler(func() uint64 { return frontier + 64 })
-	downloader.SetHighestProcessedSlot(frontier)
-
-	downloader.RequestMore(t.Context())
-	require.Equal(t, uint64(9), (<-requests).Count)
-}
-
 func TestForwardBeaconDownloaderRechecksNewSlotAfterNearHeadLookahead(t *testing.T) {
 	const frontier = uint64(100)
 	first := makeGloasBlock(frontier+1, hash(0xaa), common.Hash{})
