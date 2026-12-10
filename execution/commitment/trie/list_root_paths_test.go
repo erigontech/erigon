@@ -19,6 +19,7 @@ package trie
 import (
 	"bytes"
 	"math/rand/v2"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -52,4 +53,21 @@ func TestDeriveListRootMatchesTrie(t *testing.T) {
 		encode := func(i int, w *bytes.Buffer) { w.Write(values[i]) }
 		require.Equal(t, tr.Hash(), DeriveListRoot(size, encode), "size %d", size)
 	}
+}
+
+// Large items must not make DeriveListRoot allocate several times their size: a chunk buffer
+// that doubles up to the chunk byte bound did.
+func TestDeriveListRootLargeItemsAllocation(t *testing.T) {
+	const n, itemLen = 7, 300_000
+	values := make([][]byte, n)
+	for i := range values {
+		values[i] = bytes.Repeat([]byte{byte(i + 1)}, itemLen)
+	}
+	encode := func(i int, w *bytes.Buffer) { w.Write(values[i]) }
+	DeriveListRoot(n, encode)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	DeriveListRoot(n, encode)
+	runtime.ReadMemStats(&after)
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen))
 }
