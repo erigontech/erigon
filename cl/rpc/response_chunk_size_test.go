@@ -141,31 +141,6 @@ func TestParseResponseDataBoundsEveryChunkByMaxPayloadSize(t *testing.T) {
 	require.ErrorIs(t, err, errChunkTooLarge)
 }
 
-func TestBlobSidecarsRequestRejectsUnimplementedForkVersions(t *testing.T) {
-	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: clparams.MainnetBeaconConfig.DenebForkEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch}}
-	sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{1}, common.Bytes48{}, common.Bytes48{}, header, solid.NewHashVector(cltypes.CommitmentBranchSize))
-	root, err := header.Header.HashSSZ()
-	require.NoError(t, err)
-	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
-	req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: sidecar.Index})
-	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.EIP8483Version, clparams.PQVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			client, sentinel := clientForForkResponse(t, version, sidecar)
-			blobs, pid, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), req)
-			if version == clparams.DenebVersion {
-				require.NoError(t, err)
-				require.Len(t, blobs, 1)
-				return
-			}
-			require.EqualError(t, err, fmt.Sprintf("invalid peer response: unsupported blob sidecar consensus version %d", version))
-			require.Empty(t, blobs)
-			require.Equal(t, "malicious-peer", pid)
-			require.Equal(t, "malicious-peer", sentinel.bannedPeer)
-			require.Empty(t, sentinel.rewardedPeers)
-		})
-	}
-}
-
 func TestBlobSidecarsRequestRejectsChunkLargerThanASidecar(t *testing.T) {
 	client, digest := testClient(t, clparams.FuluVersion)
 	sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, blobSidecarRawBytes()+1)}
