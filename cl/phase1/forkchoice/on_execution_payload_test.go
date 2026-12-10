@@ -4579,7 +4579,7 @@ func TestGloasBlobMismatchSchedulesPurge(t *testing.T) {
 			require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 			checkRejection(err)
 
-			err = f.OnExecutionPayload(t.Context(), envelope, false, false)
+			err = f.OnExecutionPayload(t.Context(), envelope, false, true)
 			require.ErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, !tc.wrongHash, f.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot))
 			checkRejection(err)
