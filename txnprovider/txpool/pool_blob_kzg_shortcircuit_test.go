@@ -837,6 +837,33 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 	}
 }
 
+// Only a sender above its slot limit can get a penalty. So the first preparation checks the proof of
+// a blob replacement from a sender below the limit, and admission needs a single pass.
+func TestBlobReplacementBelowSlotLimitNeedsOneAdmissionPass(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender, other := common.Address{2}, common.Address{1}
+	pooled := makeBlobSlot(1, false)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &pooled))
+
+	replacement := makeBlobSlot(2, false)
+	blobTx := replacement.Txn.(*types.BlobTx)
+	blobTx.TipCap.Mul(&blobTx.TipCap, uint256.NewInt(2))
+	blobTx.FeeCap.Mul(&blobTx.FeeCap, uint256.NewInt(2))
+	blobTx.MaxFeePerBlobGas.Mul(&blobTx.MaxFeePerBlobGas, uint256.NewInt(2))
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = cache
+	var batch TxnSlots
+	batch.Append(newTestSenderTxnSlot(t, other, 0), other[:], false)
+	batch.Append(&replacement, sender[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, 2, cache.views, "one view for the precheck and one for admission")
+}
+
 func TestBlobSlotsOverflowDoesNotPunishSender(t *testing.T) {
 	ctx := t.Context()
 	pool := seedBlobKZGTestPool(t, ctx)

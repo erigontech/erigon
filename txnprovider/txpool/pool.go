@@ -1927,10 +1927,12 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 				continue
 			}
 			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType {
-				if id, ok := p.senders.getID(a.sender); ok && p.all.get(id, a.txn.Nonce) != nil {
-					// An earlier penalty can evict the pooled transaction with this nonce, so the
-					// ordered pass must check the blob's slots before its proof. Leave the rest of the
-					// batch for that pass because a bad proof can skip later inputs from the same peer.
+				// Only a sender above its slot limit can get a penalty. For such a sender, an earlier
+				// penalty can evict the pooled transaction with this nonce, so the ordered pass must
+				// check the blob's slots before its proof. Leave the rest of the batch for that pass
+				// because a bad proof can skip later inputs from the same peer.
+				id, ok := p.senders.getID(a.sender)
+				if ok && uint64(p.all.count(id)) > p.cfg.AccountSlots && p.all.get(id, a.txn.Nonce) != nil {
 					initial = batch.txns[:i]
 					break
 				}
