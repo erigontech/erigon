@@ -186,3 +186,15 @@ func TestTheCheckedInTodoListIsCurrent(t *testing.T) {
 			"  go run ./spec/trace/cmd/spectrace -root . -todo spec/lean/TODO.md", path)
 	}
 }
+
+func TestEveryTagInTheTreeResolvesToADeclaration(t *testing.T) {
+	root := repoRoot(t)
+
+	rep, err := Audit(root, nil)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	for _, v := range rep.Violations() {
+		t.Errorf("%s", v)
+	}
+}
