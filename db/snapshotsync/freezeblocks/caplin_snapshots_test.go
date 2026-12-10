@@ -1506,3 +1506,67 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestGenesisBlockIsReadFromTheDBWithoutSnapshots(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	genesis.Block.StateRoot = common.Hash{1}
+	root, err := genesis.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true)
+	}))
+
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Zero(t, snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, header, "header by root")
+		require.Equal(t, genesis.Block.StateRoot, header.Header.Root)
+
+		bySlot, err := reader.ReadBlockBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, bySlot, "block by slot")
+
+		stored, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, stored, "stored block by slot")
+
+		byRoot, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, byRoot, "block by root")
+		return nil
+	}))
+}
+
+func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	genesis.Block.StateRoot = common.Hash{1}
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
+		if slot == 0 {
+			return blockSnapshotWord(t, genesis)
+		}
+		return nil
+	})
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		block, err := reader.ReadBlockBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, block, "the DB is empty, so the block must come from the segment")
+		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
+		return nil
+	}))
+}

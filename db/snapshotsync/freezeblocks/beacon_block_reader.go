@@ -100,6 +100,13 @@ func (r *beaconSnapshotReader) FrozenSlots() uint64 {
 	return r.sn.BlocksAvailable()
 }
 
+// BlocksAvailable is the last frozen slot, so 0 is also its value with no snapshots at all,
+// when the genesis block is in the DB.
+func (r *beaconSnapshotReader) frozen(slot uint64) bool {
+	available := r.sn.BlocksAvailable()
+	return available > 0 && slot <= available
+}
+
 func (r *beaconSnapshotReader) CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {
 	if r.eth1Getter != nil {
 		r.eth1Getter.CacheBody(blockNumber, blockHash, transactions, withdrawals)
@@ -114,7 +121,7 @@ func (r *beaconSnapshotReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, sl
 	defer view.Close()
 
 	var buf []byte
-	if slot > r.sn.BlocksAvailable() {
+	if !r.frozen(slot) {
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
 			return nil, err
@@ -182,7 +189,7 @@ func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64
 	defer view.Close()
 
 	var buf []byte
-	if slot > r.sn.BlocksAvailable() {
+	if !r.frozen(slot) {
 		if tx == nil {
 			return nil, fmt.Errorf("no mdbx transaction provided for slot %d", slot)
 		}
@@ -249,8 +256,7 @@ func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, ro
 	}
 
 	var buf []byte
-	// When no snapshots are available (BlocksAvailable==0) or slot exceeds snapshot range, read from DB.
-	if r.sn.BlocksAvailable() == 0 || *slot > r.sn.BlocksAvailable() {
+	if !r.frozen(*slot) {
 		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
 		if err != nil {
 			return nil, err
@@ -316,7 +322,7 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 		return nil, nil
 	}
 
-	if *slot > r.sn.BlocksAvailable() {
+	if !r.frozen(*slot) {
 		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 		return h, err
 	}
