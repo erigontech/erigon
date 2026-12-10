@@ -837,6 +837,10 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	if err := a.refuseOptimisticBlock(clversion, attestationData.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
+
 	// Cached data is shared across committees and keeps CommitteeIndex at zero.
 	// The API returns the requested index before Electra, leaves it zero in Electra
 	// and Fulu, and uses it to signal payload presence from Gloas.

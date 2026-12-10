@@ -18,10 +18,12 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
@@ -40,6 +42,19 @@ const syncToleranceEpochs = 1
 func (a *ApiHandler) refuseLaggingHead() error {
 	if err := a.headLag(); err != nil {
 		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
+	}
+	return nil
+}
+
+// refuseOptimisticBlock is the 503 that attestation data, aggregates and sync committee contributions get before Gloas
+// when the block they vote for is optimistic. From Gloas, optimism depends on the payload variant; gloasAttestationIndex
+// checks it for attestation data.
+func (a *ApiHandler) refuseOptimisticBlock(version clparams.StateVersion, root common.Hash) error {
+	if version.AfterOrEqual(clparams.GloasVersion) {
+		return nil
+	}
+	if a.forkchoiceStore.IsRootOptimistic(root) {
+		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("beacon block root %x is optimistic", root))
 	}
 	return nil
 }

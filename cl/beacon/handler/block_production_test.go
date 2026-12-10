@@ -7568,6 +7568,29 @@ func TestGetEthV1ValidatorAttestationDataPinsOnlyFromElectra(t *testing.T) {
 	}
 }
 
+// Attestation data for an optimistic block is a 503, and is not pinned for aggregation.
+func TestGetEthV1ValidatorAttestationDataRefusesOptimisticBlock(t *testing.T) {
+	const attestationSlot = uint64(10)
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = cfg.FarFutureEpoch, cfg.FarFutureEpoch
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().Return(attestationSlot).AnyTimes()
+	handler.ethClock = clock
+	handler.attestationProducer = cachedAttestationDataProducer{data: solid.AttestationData{Slot: attestationSlot}, cached: true}
+	handler.aggregatePool = aggregation_mock.NewMockAggregationPool(gomock.NewController(t))
+	fcu.IsRootOptimisticVal = true
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v1/validator/attestation_data?slot=%d", attestationSlot), http.NoBody))
+
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "optimistic")
+}
+
 // A requested slot far ahead must be rejected before the head state is advanced slot by slot to it.
 func TestGetEthV3ValidatorBlockRejectsFarFutureSlot(t *testing.T) {
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))

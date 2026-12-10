@@ -264,3 +264,16 @@ func TestBeaconCommitteeSubscriptionRejectsInvalidCommitteeCount(t *testing.T) {
 		})
 	}
 }
+
+// A sync committee contribution for an optimistic block is a 503.
+func TestGetSyncCommitteeContributionRefusesOptimisticBlock(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.IsRootOptimisticVal = true
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/eth/v1/validator/sync_committee_contribution?slot=32&subcommittee_index=0&beacon_block_root=0x0102030405060708000000000000000000000000000000000000000000000000", http.NoBody))
+
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "optimistic")
+}

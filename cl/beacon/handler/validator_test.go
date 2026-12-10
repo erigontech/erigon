@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
@@ -89,6 +90,7 @@ func (t *validatorTestSuite) SetupTest() {
 		nil,
 		nil,
 	)
+	t.apiHandler.forkchoiceStore = mock_services.NewForkChoiceStorageMock(t.T())
 	t.gomockCtrl = gomockCtrl
 }
 
@@ -269,6 +271,25 @@ func (t *validatorTestSuite) TestGetEthV2ValidatorAggregateAttestationUsesCommit
 	response, err := t.apiHandler.GetEthV2ValidatorAggregateAttestation(httptest.NewRecorder(), req)
 	t.Require().NoError(err)
 	t.Require().Same(attestation, response.Data)
+}
+
+func (t *validatorTestSuite) TestGetEthV2ValidatorAggregateAttestationRefusesOptimisticBlock() {
+	clock := eth_clock.NewMockEthereumClock(t.gomockCtrl)
+	t.apiHandler.ethClock = clock
+	t.apiHandler.beaconChainCfg = &clparams.BeaconChainConfig{SlotsPerEpoch: 8}
+	t.apiHandler.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).IsRootOptimisticVal = true
+
+	dataRoot := common.HexToHash("0x123")
+	attestation := &solid.Attestation{Data: &solid.AttestationData{Slot: 8, BeaconBlockRoot: common.HexToHash("0x456")}}
+	clock.EXPECT().StateVersionByEpoch(uint64(1)).Return(clparams.ElectraVersion)
+	t.mockAggrPool.EXPECT().GetAggregatationByRootAndCommittee(dataRoot, uint64(8), uint64(3)).Return(attestation)
+
+	req := httptest.NewRequestWithContext(t.T().Context(), http.MethodGet, "/eth/v2/validator/aggregate_attestation?attestation_data_root="+dataRoot.String()+"&slot=8&committee_index=3", nil)
+	_, err := t.apiHandler.GetEthV2ValidatorAggregateAttestation(httptest.NewRecorder(), req)
+	var endpointErr *beaconhttp.EndpointError
+	t.Require().ErrorAs(err, &endpointErr)
+	t.Require().Equal(http.StatusServiceUnavailable, endpointErr.Code)
+	t.Require().ErrorContains(err, "optimistic")
 }
 
 func TestValidator(t *testing.T) {
