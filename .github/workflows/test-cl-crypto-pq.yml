@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 30
     env:
       GOEXPERIMENT: jsonv2
+      CGO_ENABLED: '1'
 
     steps:
       - uses: actions/checkout@v7
@@ -35,6 +36,10 @@ jobs:
       - run: go test ./...
 
       - run: go test -tags leanvm ./...
+
+      - run: GOOS=darwin CGO_ENABLED=0 go vet ./...
+
+      - run: GOOS=windows CGO_ENABLED=0 go vet ./...
 
       - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci.yml --disable gocritic ./...
 
