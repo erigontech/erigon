@@ -610,7 +610,7 @@ func TestReadAllBody(t *testing.T) {
 func TestHTTPLargeBodyAllocations(t *testing.T) {
 	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
 	body := `{"jsonrpc":"2.0","id":1,"method":"test_echo","params":["` + param + `"]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
 	codec := newHTTPServerConn(req, io.Discard, req.Body)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
