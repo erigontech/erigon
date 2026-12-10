@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -56,10 +57,19 @@ type forwardSyncTipSentinel struct {
 	laterBlocks      []byte
 	envelopeResponse []byte
 	blockCalls       atomic.Int32
+	blockStartsMu    sync.Mutex
+	blockStarts      []uint64
 }
 
 func (s *forwardSyncTipSentinel) SendRequest(_ context.Context, request *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	if strings.Contains(request.Topic, communication.BeaconBlocksByRangeTopic) {
+		var rangeRequest cltypes.BeaconBlocksByRangeRequest
+		if err := ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(request.Data), &rangeRequest, clparams.Phase0Version); err != nil {
+			return nil, err
+		}
+		s.blockStartsMu.Lock()
+		s.blockStarts = append(s.blockStarts, rangeRequest.StartSlot)
+		s.blockStartsMu.Unlock()
 		call := s.blockCalls.Add(1)
 		response := s.laterBlocks
 		if call == 1 {
@@ -175,6 +185,31 @@ func TestForwardSyncEndsAtGloasTipWithoutSuccessor(t *testing.T) {
 			})
 		}
 	}
+}
+
+// ForwardSync asks from one epoch below the fork-choice head, not from the finalized checkpoint.
+func TestForwardSyncStartsAnEpochBelowHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2*32, true)
+		f.emptyChild.Block.Slot = f.tip.Block.Slot + 40
+		f.cfg.forkChoice.OnTick(f.currentSlot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+		require.NoError(t, f.cfg.forkChoice.OnBlock(t.Context(), f.emptyChild, false, false, false))
+		emptyChildRoot, err := f.emptyChild.Block.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, common.Hash(emptyChildRoot), f.head(t))
+		wantStart := f.emptyChild.Block.Slot - f.cfg.beaconCfg.SlotsPerEpoch
+		require.Greater(t, wantStart, f.cfg.forkChoice.AnchorSlot())
+		require.Greater(t, wantStart, f.cfg.forkChoice.FinalizedCheckpoint().Epoch*f.cfg.beaconCfg.SlotsPerEpoch)
+		f.sentinel.firstBlocks = f.encode(t, f.emptyChild)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		f.sentinel.blockStartsMu.Lock()
+		defer f.sentinel.blockStartsMu.Unlock()
+		require.NotEmpty(t, f.sentinel.blockStarts)
+		require.Equal(t, wantStart, f.sentinel.blockStarts[0])
+	})
 }
 
 // The tip has no child that built on its payload, so its envelope must pass the data availability check before it
