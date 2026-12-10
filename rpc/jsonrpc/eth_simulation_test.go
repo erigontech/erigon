@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -49,6 +50,12 @@ import (
 // newRemovalTestSimulator returns a simulator with the empty sets a storage removal reads and writes.
 func newRemovalTestSimulator() *simulator {
 	return &simulator{touchedKeys: keysByAccount{}, sweptStorage: map[accounts.Address]int{}}
+}
+
+// useLegacyCommitment makes sd collect the touches the way the legacy trie does, so a storage removal deletes each
+// stored slot.
+func useLegacyCommitment(sd *execctx.SharedDomains) {
+	sd.GetCommitmentContext().GetUpdates().SetMode(commitment.ModeDirect)
 }
 
 // putAccount stores an account at addr. Its nonce is txNum, so a later write changes it.
@@ -295,34 +302,50 @@ func TestHistoricalCountSkipsSlotsCreatedAfterTheBase(t *testing.T) {
 func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 	addr := common.HexToAddress("0xaa")
 	interned := accounts.InternAddress(addr)
-	for _, latest := range []bool{true, false} {
-		t.Run(fmt.Sprintf("latest=%t", latest), func(t *testing.T) {
-			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-			putSlots(t, sd.AsPutDel(rwTx), addr, 3)
-			require.NoError(t, sd.Flush(t.Context(), rwTx))
-			sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-			require.NoError(t, err)
-			t.Cleanup(sd.Close)
+	for _, legacy := range []bool{true, false} {
+		for _, latest := range []bool{true, false} {
+			t.Run(fmt.Sprintf("legacy=%t/latest=%t", legacy, latest), func(t *testing.T) {
+				rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+				putSlots(t, sd.AsPutDel(rwTx), addr, 3)
+				require.NoError(t, sd.Flush(t.Context(), rwTx))
+				sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+				require.NoError(t, err)
+				t.Cleanup(sd.Close)
+				if legacy {
+					useLegacyCommitment(sd)
+				}
 
-			steps := 0
-			tx := storageStepCountingTx{TemporalTx: rwTx, stepped: func() { steps++ }}
-			sim := newRemovalTestSimulator()
-			w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, tx, 2, latest), 10, sim.touchedKeys)
-			for removal := range 3 {
-				for _, slot := range []byte{9, 10} {
-					require.NoError(t, w.WriteAccountStorage(interned, 1, accounts.InternKey(common.Hash{31: slot}), uint256.Int{}, *uint256.NewInt(uint64(slot))))
+				steps := 0
+				tx := storageStepCountingTx{TemporalTx: rwTx, stepped: func() { steps++ }}
+				sim := newRemovalTestSimulator()
+				w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, tx, 2, latest), 10, sim.touchedKeys)
+				for removal := range 3 {
+					for _, slot := range []byte{9, 10} {
+						require.NoError(t, w.WriteAccountStorage(interned, 1, accounts.InternKey(common.Hash{31: slot}), uint256.Int{}, *uint256.NewInt(uint64(slot))))
+					}
+					require.NoError(t, w.DeleteAccount(interned, nil))
+					for _, slot := range []byte{1, 2, 3, 9, 10} {
+						k := dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot})
+						v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
+						if !legacy && slot <= 3 {
+							// Commitment v3 drops the storage subtree: a stored slot needs no tombstone, it reads as removed.
+							require.False(t, ok, "removal %d: slot %d", removal, slot)
+							v, ok = sim.sweptStorage.slot(sd, k)
+						}
+						require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
+					}
 				}
-				require.NoError(t, w.DeleteAccount(interned, nil))
-				for _, slot := range []byte{1, 2, 3, 9, 10} {
-					v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
-					require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
+				if !legacy {
+					require.Zero(t, steps)
+					require.Zero(t, sim.removedSlots)
+					return
 				}
-			}
-			// The first removal walks the stored slots once (count, then delete what it walked); later removals only
-			// visit the slots written since.
-			require.Equal(t, 3, steps)
-			require.Equal(t, 9, sim.removedSlots, "5 slots on the first removal, then the rewritten slots 9 and 10 on each later one")
-		})
+				// The first removal walks the stored slots once (count, then delete what it walked); later removals only
+				// visit the slots written since.
+				require.Equal(t, 3, steps)
+				require.Equal(t, 9, sim.removedSlots, "5 slots on the first removal, then the rewritten slots 9 and 10 on each later one")
+			})
+		}
 	}
 }
 
@@ -361,6 +384,7 @@ func TestStorageRemovalStopsOnCanceledContext(t *testing.T) {
 				sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 				require.NoError(t, err)
 				t.Cleanup(sd.Close)
+				useLegacyCommitment(sd)
 				ctx, cancel := context.WithCancel(t.Context())
 				steps := 0
 				tx := storageStepCountingTx{TemporalTx: rwTx, stepped: func() {
@@ -424,6 +448,7 @@ func TestSimulationPutDelCountsBeforeRemoving(t *testing.T) {
 			t.Parallel()
 			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 			putSlots(t, sd.AsPutDel(rwTx), addr, 2)
+			useLegacyCommitment(sd)
 			storedSlots := func() int {
 				n := 0
 				require.NoError(t, sd.IteratePrefix(kv.StorageDomain, addr[:], rwTx, func([]byte, []byte) (bool, error) {
@@ -2254,6 +2279,10 @@ func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
 // touched keys of the overridden account bounded by its base storage, and the state roots
 // follow a chain that clears the same storage.
 func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T) {
+	runCommitmentV3Tests(t, testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded)
+}
+
+func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T, v3 bool) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)
@@ -2336,7 +2365,11 @@ func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 		require.NoError(t, err)
 		require.Equal(t, wants[i].Root(), result.StateRoot, "block %d", wants[i].NumberU64())
 		touched := len(sim.touchedKeys[accounts.InternAddress(cleared)])
-		require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		if v3 {
+			require.Zero(t, touched, "touched keys after block %d: the commitment drops the storage subtree", wants[i].NumberU64())
+		} else {
+			require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		headers[i] = current.Header()
 		parent = current.Header()

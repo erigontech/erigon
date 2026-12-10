@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -198,37 +200,43 @@ func TestSimulateV1BoundsTheStorageItRemoves(t *testing.T) {
 		for i := range size.slots {
 			storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 		}
-		for _, cfg := range simulateOverrideConfigs {
-			// SimulateV1 does not write to the database, so the subtests share one chain.
-			m, bankAddr := contractGenesis(t, cfg.cfg, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
-			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-			for _, removal := range removals {
-				for _, base := range simulateBases {
-					t.Run(removal.name+"/"+size.name+"/"+cfg.name+"/"+base.name, func(t *testing.T) {
-						result, err := api.SimulateV1(context.Background(), SimulationRequest{
-							BlockStateCalls: []SimulatedBlock{
-								removal.block(bankAddr),
-								{
-									StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &readSlot1}},
-									Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &contract, Gas: &gas}},
+		for _, v3 := range []bool{false, true} {
+			for _, cfg := range simulateOverrideConfigs {
+				// SimulateV1 does not write to the database, so the subtests share one chain.
+				restore := statecfg.SetCommitmentV3(v3)
+				m, bankAddr := contractGenesis(t, cfg.cfg, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+				// Commitment v3 drops a removed storage subtree at once, so only the legacy trie bounds the slots.
+				fails := size.fails && !v3
+				for _, removal := range removals {
+					for _, base := range simulateBases {
+						t.Run(removal.name+"/"+size.name+"/"+cfg.name+"/"+base.name+fmt.Sprintf("/v3=%v", v3), func(t *testing.T) {
+							result, err := api.SimulateV1(context.Background(), SimulationRequest{
+								BlockStateCalls: []SimulatedBlock{
+									removal.block(bankAddr),
+									{
+										StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &readSlot1}},
+										Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &contract, Gas: &gas}},
+									},
 								},
-							},
-						}, base.base)
-						if !size.fails {
-							require.NoError(t, err)
-							require.Len(t, result, 2)
-							for _, c := range result[0].Calls {
-								require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "%v", c.Error)
+							}, base.base)
+							if !fails {
+								require.NoError(t, err)
+								require.Len(t, result, 2)
+								for _, c := range result[0].Calls {
+									require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "%v", c.Error)
+								}
+								require.Equal(t, hexutil.Encode(make([]byte, 32)), result[1].Calls[0].ReturnData, "slot 1 after the removal")
+								return
 							}
-							require.Equal(t, hexutil.Encode(make([]byte, 32)), result[1].Calls[0].ReturnData, "slot 1 after the removal")
-							return
-						}
-						require.EqualError(t, err, "the simulation removes more than 100000 storage slots")
-						var rpcErr rpc.Error
-						require.ErrorAs(t, err, &rpcErr)
-						require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
-					})
+							require.EqualError(t, err, "the simulation removes more than 100000 storage slots")
+							var rpcErr rpc.Error
+							require.ErrorAs(t, err, &rpcErr)
+							require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
+						})
+					}
 				}
+				restore()
 			}
 		}
 	}
@@ -306,5 +314,89 @@ func TestSimulateV1HistoricalDeployIgnoresLaterStorage(t *testing.T) {
 				require.Equal(t, want[i].Calls[0].ReturnData, got[i].Calls[0].ReturnData, "block %d", i)
 			}
 		})
+	}
+}
+
+// The legacy trie removes each stored slot of a removed storage, commitment v3 drops the storage subtree at once:
+// both give the same state roots and reads.
+func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
+	contract := types.CreateAddress(testAddr, 0)
+	zero := hexutil.Uint64(0)
+	empty := hexutil.Bytes{}
+	noBalance := hexutil.U256{}
+	noBalancePtr := &noBalance
+	gas := hexutil.Uint64(100_000)
+	code := func(code ...byte) *hexutil.Bytes { c := hexutil.Bytes(code); return &c }
+	sstore := func(slot, value byte) *hexutil.Bytes {
+		return code(byte(vm.PUSH1), value, byte(vm.PUSH1), slot, byte(vm.SSTORE), byte(vm.STOP))
+	}
+	read := func(slot byte) SimulatedBlock {
+		return SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {
+				Code: code(byte(vm.PUSH1), slot, byte(vm.SLOAD), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)),
+			}},
+			Calls: []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
+		}
+	}
+	run := func(c *hexutil.Bytes) SimulatedBlock {
+		return SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: c}},
+			Calls:          []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
+		}
+	}
+	deleted := SimulatedBlock{
+		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
+		Calls:          []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
+	}
+	createdOver := SimulatedBlock{
+		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(testAddr): {Nonce: &zero}},
+		Calls:          []ethapi.CallArgs{{From: &testAddr, Gas: &gas, Input: &empty}},
+	}
+	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
+	scenarios := []struct {
+		name   string
+		blocks []SimulatedBlock
+		want   byte // the slot value the last block reads
+	}{
+		{"deleted", []SimulatedBlock{deleted, read(1)}, 0},
+		{"created over", []SimulatedBlock{createdOver, read(1)}, 0},
+		{"state override", []SimulatedBlock{replaced, read(1)}, 0},
+		{"base value written again, then deleted", []SimulatedBlock{run(sstore(1, 1)), deleted, read(1)}, 0},
+		{"written after the removal", []SimulatedBlock{replaced, run(sstore(2, 7)), read(2)}, 7},
+		{"zero written after the removal", []SimulatedBlock{replaced, run(sstore(1, 0)), read(1)}, 0},
+		{"removed twice", []SimulatedBlock{replaced, run(sstore(2, 7)), deleted, read(2)}, 0},
+	}
+	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}}
+	results := map[bool]map[string]SimulationResult{}
+	for _, v3 := range []bool{false, true} {
+		restore := statecfg.SetCommitmentV3(v3)
+		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		results[v3] = map[string]SimulationResult{}
+		for _, sc := range scenarios {
+			for _, base := range simulateBases {
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+				require.NoError(t, err, "%s/%s v3=%v", sc.name, base.name)
+				results[v3][sc.name+"/"+base.name] = result
+			}
+		}
+		restore()
+	}
+	for _, sc := range scenarios {
+		for _, base := range simulateBases {
+			t.Run(sc.name+"/"+base.name, func(t *testing.T) {
+				legacy, v3 := results[false][sc.name+"/"+base.name], results[true][sc.name+"/"+base.name]
+				require.Len(t, v3, len(sc.blocks))
+				for i := range legacy {
+					require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
+					require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
+					for j, c := range v3[i].Calls {
+						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
+						require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
+					}
+				}
+				require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
+			})
+		}
 	}
 }
