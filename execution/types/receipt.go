@@ -543,42 +543,42 @@ func (r *ReceiptForStorage) encodeFrameStorage(w io.Writer) error {
 	return rlp.EncodeU64(r.GasUsed, w, b[:])
 }
 
-func (f *FrameReceipt) gasPayloadSize() int {
-	return rlp.U64Len(f.GasUsed.Execution) + rlp.U64Len(f.GasUsed.State)
+func (r *FrameReceipt) gasPayloadSize() int {
+	return rlp.U64Len(r.GasUsed.Execution) + rlp.U64Len(r.GasUsed.State)
 }
 
-func (f *FrameReceipt) logsPayloadSize() int {
+func (r *FrameReceipt) logsPayloadSize() int {
 	n := 0
-	for _, l := range f.Logs {
+	for _, l := range r.Logs {
 		n += l.encodingSize()
 	}
 	return n
 }
 
-func (f *FrameReceipt) payloadSize() int {
-	return rlp.U64Len(f.Status) + rlp.ListLen(f.gasPayloadSize()) + rlp.ListLen(f.logsPayloadSize())
+func (r *FrameReceipt) payloadSize() int {
+	return rlp.U64Len(r.Status) + rlp.ListLen(r.gasPayloadSize()) + rlp.ListLen(r.logsPayloadSize())
 }
 
-func (f *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
-	if err := rlp.EncodeListPrefix(f.payloadSize(), w, b); err != nil {
+func (r *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(r.payloadSize(), w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeU64(f.Status, w, b); err != nil {
+	if err := rlp.EncodeU64(r.Status, w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeListPrefix(f.gasPayloadSize(), w, b); err != nil {
+	if err := rlp.EncodeListPrefix(r.gasPayloadSize(), w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeU64(f.GasUsed.Execution, w, b); err != nil {
+	if err := rlp.EncodeU64(r.GasUsed.Execution, w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeU64(f.GasUsed.State, w, b); err != nil {
+	if err := rlp.EncodeU64(r.GasUsed.State, w, b); err != nil {
 		return err
 	}
-	if err := rlp.EncodeListPrefix(f.logsPayloadSize(), w, b); err != nil {
+	if err := rlp.EncodeListPrefix(r.logsPayloadSize(), w, b); err != nil {
 		return err
 	}
-	for _, l := range f.Logs {
+	for _, l := range r.Logs {
 		if err := l.encodeRLP(w, b); err != nil {
 			return err
 		}
