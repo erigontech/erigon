@@ -53,6 +53,8 @@ type TxResult struct {
 	Coinbase    accounts.Address
 	TxIn        state.ReadSet
 	TxOut       *state.WriteSet
+	DepAddr     accounts.Address // probe: the key behind Dep
+	DepKey      state.AccountKey
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
@@ -600,6 +602,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// mid-execution-changed value and must re-execute once that predecessor commits
 		// — a scheduler verdict, not an execution error.
 		result.Dep = ts.DepTxIndex()
+		result.DepAddr, result.DepKey = ts.DepKey()
 	}
 
 	return &result

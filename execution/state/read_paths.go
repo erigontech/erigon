@@ -234,7 +234,7 @@ func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutco
 	state, destructDep := s.blockState.AccountLifecycleWithDestructDep(addr, s.txIndex)
 	// A destruct back in flight is not counted by the lifecycle, so the verdict may be stale.
 	if destructDep != UnknownDep {
-		s.recordDep(destructDep)
+		s.recordDep(destructDep, addr, SelfDestructPath, accounts.NilKey)
 	}
 	if state == LifecycleRevived {
 		return outcomeReturnEmpty
@@ -284,7 +284,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	destructed, sdRes, ok := s.readSelfDestructMemo(addr)
 	// An in-flight self-destruct may burn a field whose own cell already reads as Done.
 	if ok && sdRes.Status() == MVReadResultDependency {
-		s.recordDep(sdRes.DepIdx())
+		s.recordDep(sdRes.DepIdx(), addr, SelfDestructPath, accounts.NilKey)
 	}
 	if ok && sdRes.resolved() && destructed {
 		destructTxIndex := sdRes.DepIdx()
@@ -310,7 +310,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			// The status of the balance tells a kept balance from a removed account, so the read
 			// waits for a run that is still writing it.
 			if path == BalancePath && pathRead.Status() == MVReadResultDependency {
-				s.recordDep(pathRead.DepIdx())
+				s.recordDep(pathRead.DepIdx(), addr, path, key)
 			}
 			if path == BalancePath && pathRead.ValStatus() != ValueDeleted {
 				// A balance-preserving SELFDESTRUCT keeps the balance (its write is not
@@ -405,7 +405,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			if res.Status() == MVReadResultDone {
 				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
 					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
-						s.recordDep(hdr.Version.TxIndex)
+						s.recordDep(hdr.Version.TxIndex, addr, path, key)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
 								s.blockNum, s.txIndex, s.version,
@@ -486,7 +486,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 		if path == StoragePath {
 			if storageClearedByCreate(r.life, true, hdr.Version.TxIndex) {
-				readClearedByCreate(s, hdr, r)
+				readClearedByCreate(s, addr, key, hdr, r)
 				return
 			}
 			// A value below this tx is older than a creation in it.
@@ -510,7 +510,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 		// The predecessor write is in flight (Estimate): record the dependency verdict
 		// and fall back to the in-flight value.
-		s.recordDep(res.DepIdx())
+		s.recordDep(res.DepIdx(), addr, path, key)
 		hdr.Source = MapRead
 		s.reads.SetHeader(addr, path, key, hdr)
 		r.outcome = outcomeMapDone
@@ -557,7 +557,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					// on the vanished writer to force re-execution rather than committing a
 					// torn result the version-only validator can't catch. Only a real (>=0)
 					// writer forces the re-exec.
-					s.recordDep(prHeader.Version.TxIndex)
+					s.recordDep(prHeader.Version.TxIndex, addr, path, key)
 					// Fall through to storage read.
 				}
 			}
@@ -607,7 +607,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			return
 		}
 		if path == StoragePath && storageClearedByCreate(r.life, false, UnknownDep) {
-			readClearedByCreate(s, hdr, r)
+			readClearedByCreate(s, addr, key, hdr, r)
 			return
 		}
 
@@ -1126,9 +1126,9 @@ func recordWipedSelfDestruct(s *TransactionState, addr accounts.Address, life li
 // readClearedByCreate reads as zero a slot that a contract creation below the read replaced,
 // anchored on the creation, as liveStorageValue validates it. While the creation is in flight, the
 // read depends on it.
-func readClearedByCreate(s *TransactionState, hdr ReadHeader, r *readPathResult) {
+func readClearedByCreate(s *TransactionState, addr accounts.Address, key accounts.StorageKey, hdr ReadHeader, r *readPathResult) {
 	if r.life.createInc < 0 {
-		s.recordDep(r.life.createdAt)
+		s.recordDep(r.life.createdAt, addr, StoragePath, key)
 	}
 	hdr.Source = MapRead
 	hdr.Version = Version{TxIndex: r.life.createdAt, Incarnation: r.life.createInc}
@@ -1609,8 +1609,10 @@ func (ts *TransactionState) ReadStamp() (ReadStamp, bool) {
 // recordDep records that this run read through tx dep's unfinished or vanished write: its result is void, so
 // its run is cancelled: a call made after that fails, and each frame stops at its next jump. Writes made before a
 // frame stops are thrown away with the run.
-func (ts *TransactionState) recordDep(dep int) {
-	ts.dep = max(ts.dep, dep)
+func (ts *TransactionState) recordDep(dep int, addr accounts.Address, path AccountPath, key accounts.StorageKey) {
+	if dep > ts.dep {
+		ts.dep, ts.depAddr, ts.depKey = dep, addr, AccountKey{path, key}
+	}
 	if ts.HadInvalidRead() && ts.cancel != nil {
 		ts.cancel()
 	}

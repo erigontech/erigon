@@ -1121,6 +1121,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
+				rkFlush(blockResult.BlockNum, blockExecutor.coinbase, len(blockExecutor.tasks))
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
 					wall := npWait + npProc
@@ -2929,6 +2930,9 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 	if pt.fin {
 		pt.mu.Unlock()
 		return
+	}
+	if rkFile != "" && (pt.parked || !pt.pending) {
+		rkInvalidEv(be, be.tasks[tx], be.blockIO.ReadSet(be.tasks[tx].TxIndex))
 	}
 	if pt.parked {
 		pt.parked = false

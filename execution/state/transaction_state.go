@@ -185,6 +185,8 @@ type TransactionState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	depAddr             accounts.Address // probe: the key of the highest recorded dependency
+	depKey              AccountKey
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
@@ -1310,12 +1312,12 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 		}
 		// An in-flight destruct below is not net-absent yet, but the committed record predates it.
 		if destructDep != UnknownDep {
-			ts.recordDep(destructDep)
+			ts.recordDep(destructDep, addr, SelfDestructPath, accounts.NilKey)
 		}
 		// Only the re-creation keeps the account present, so the read must fail validation once it is gone.
 		if recreation != nil {
 			if recreation.Status() == MVReadResultDependency {
-				ts.recordDep(recreation.DepIdx())
+				ts.recordDep(recreation.DepIdx(), addr, AddressPath, accounts.NilKey)
 			}
 			if _, ok := ts.reads.GetAddress(addr); !ok {
 				acc := *readAccount
@@ -2909,6 +2911,8 @@ func (ts *TransactionState) HadInvalidRead() bool {
 func (ts *TransactionState) DepTxIndex() int {
 	return ts.dep
 }
+
+func (ts *TransactionState) DepKey() (accounts.Address, AccountKey) { return ts.depAddr, ts.depKey }
 
 func (ts *TransactionState) StateReadError() error {
 	return ts.stateReadErr

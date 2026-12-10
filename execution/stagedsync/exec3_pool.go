@@ -234,6 +234,9 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
 				p.pe.reruns[rerunPoolInvalid].Add(1)
+				if rkFile != "" {
+					rkStaleEv(be, tv, rerunPoolInvalid, pt.result.TxIn)
+				}
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -295,11 +298,17 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
 		p.pe.reruns[rerunAbort].Add(1)
+		if rkFile != "" {
+			rkEv(be, tv, rerunAbort, result.DepAddr, int(result.DepKey.Path), result.DepKey.Key, result.Dep)
+		}
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		if rkFile != "" {
+			rkSenderEv(be, tv, rerunSender, rkSenderPath(tv, result))
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -308,6 +317,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
+		if rkFile != "" {
+			rkSenderEv(be, tv, rerunError, rkPathErr)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
@@ -316,6 +328,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
+		if rkFile != "" {
+			rkStaleEv(be, tv, rerunPoolInvalid, result.TxIn)
+		}
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)

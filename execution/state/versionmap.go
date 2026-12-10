@@ -2498,11 +2498,20 @@ func (vm *VersionMap) validateAccountAtSeed(addr accounts.Address, tr VersionedR
 // txIdx. Split out of ValidateVersion so a worker can validate its own freshly-produced
 // read-set in parallel, before the exec loop commits.
 func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string) (valid VersionValidity) {
+	return vm.ValidateReadSetKeyed(txIdx, rs, checkVersion, traceInvalid, tracePrefix, nil)
+}
+
+// ValidateReadSetKeyed is ValidateReadSet that also reports each non-valid key to onInvalid (probe only).
+func (vm *VersionMap) ValidateReadSetKeyed(txIdx int, rs ReadSet, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string,
+	onInvalid func(accounts.Address, AccountPath, accounts.StorageKey)) (valid VersionValidity) {
 	valid = VersionValid
 	// ok keeps the last non-valid result and stops the scan unless that result is only stale.
-	ok := func(v VersionValidity) bool {
+	ok := func(a accounts.Address, p AccountPath, k accounts.StorageKey, v VersionValidity) bool {
 		if v != VersionValid {
 			valid = v
+			if onInvalid != nil {
+				onInvalid(a, p, k)
+			}
 		}
 		return v == VersionValid || v == VersionStale
 	}
@@ -2519,33 +2528,33 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	}
 
 	for a, tr := range rs.address {
-		if !ok(validatePath(a, AddressPath, tr.ReadHeader)) {
+		if !ok(a, AddressPath, accounts.NilKey, validatePath(a, AddressPath, tr.ReadHeader)) {
 			return
 		}
-		if vm.HasBAL && !ok(vm.validateAccountAtSeed(a, tr, txIdx)) {
+		if vm.HasBAL && !ok(a, AddressPath, accounts.NilKey, vm.validateAccountAtSeed(a, tr, txIdx)) {
 			return
 		}
 	}
 	for a, tr := range rs.balance {
-		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
+		if vm.HasBAL && !ok(a, BalancePath, accounts.NilKey, vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
 			return
 		}
-		if !ok(validatePath(a, BalancePath, tr.ReadHeader)) {
+		if !ok(a, BalancePath, accounts.NilKey, validatePath(a, BalancePath, tr.ReadHeader)) {
 			return
 		}
 	}
 	for a, tr := range rs.nonce {
-		if !ok(validatePath(a, NoncePath, tr.ReadHeader)) {
+		if !ok(a, NoncePath, accounts.NilKey, validatePath(a, NoncePath, tr.ReadHeader)) {
 			return
 		}
 	}
 	for a, tr := range rs.incarnation {
-		if !ok(validatePath(a, IncarnationPath, tr.ReadHeader)) {
+		if !ok(a, IncarnationPath, accounts.NilKey, validatePath(a, IncarnationPath, tr.ReadHeader)) {
 			return
 		}
 	}
 	for a, tr := range rs.codeHash {
-		if !ok(validatePath(a, CodeHashPath, tr.ReadHeader)) {
+		if !ok(a, CodeHashPath, accounts.NilKey, validatePath(a, CodeHashPath, tr.ReadHeader)) {
 			return
 		}
 	}
@@ -2561,18 +2570,18 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
 				continue
 			}
-			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, false, rr, checkVersion, traceInvalid, tracePrefix, false)) {
+			if !ok(a, StoragePath, k, vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, false, rr, checkVersion, traceInvalid, tracePrefix, false)) {
 				return
 			}
 		}
 	}
 	for a, tr := range rs.selfDestruct {
-		if !ok(validatePath(a, SelfDestructPath, tr.ReadHeader)) {
+		if !ok(a, SelfDestructPath, accounts.NilKey, validatePath(a, SelfDestructPath, tr.ReadHeader)) {
 			return
 		}
 	}
 	for a, tr := range rs.createContract {
-		if !ok(validatePath(a, CreateContractPath, tr.ReadHeader)) {
+		if !ok(a, CreateContractPath, accounts.NilKey, validatePath(a, CreateContractPath, tr.ReadHeader)) {
 			return
 		}
 	}
@@ -2587,18 +2596,18 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		return VersionValid
 	}
 	for a, tr := range rs.code {
-		if !ok(validatePath(a, CodePath, tr.ReadHeader)) {
+		if !ok(a, CodePath, accounts.NilKey, validatePath(a, CodePath, tr.ReadHeader)) {
 			return
 		}
-		if (len(tr.Val.Bytes) != 0 || codeBytesDropped(tr.Val)) && !ok(wipedCommitted(a, tr.ReadHeader)) {
+		if (len(tr.Val.Bytes) != 0 || codeBytesDropped(tr.Val)) && !ok(a, CodePath, accounts.NilKey, wipedCommitted(a, tr.ReadHeader)) {
 			return
 		}
 	}
 	for a, tr := range rs.codeSize {
-		if !ok(validatePath(a, CodeSizePath, tr.ReadHeader)) {
+		if !ok(a, CodeSizePath, accounts.NilKey, validatePath(a, CodeSizePath, tr.ReadHeader)) {
 			return
 		}
-		if tr.Val != 0 && !ok(wipedCommitted(a, tr.ReadHeader)) {
+		if tr.Val != 0 && !ok(a, CodeSizePath, accounts.NilKey, wipedCommitted(a, tr.ReadHeader)) {
 			return
 		}
 	}
