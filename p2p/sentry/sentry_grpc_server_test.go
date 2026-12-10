@@ -930,7 +930,7 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		peer, id := newTestPeerInfoWithEth(t)
-		rw := NewRLPReadWriter()
+		rw := peer.rw.(*RLPReadWriter)
 		const requests = 40
 		rw.readCh = make(chan p2p.Msg, requests+1)
 		for i := range requests {
@@ -940,10 +940,8 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 
 		forwarded := make(chan byte, requests+1)
 		var headers bool
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan *p2p.PeerError, 1)
 		go func() {
-			done <- runPeer(ctx, id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, rw, peer,
+			_ = runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, rw, peer,
 				func(msgID sentryproto.MessageId, _ [64]byte, data []byte) {
 					switch msgID {
 					case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
@@ -952,11 +950,6 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 						headers = true
 					}
 				}, func(sentryproto.MessageId) bool { return true }, log.Root())
-		}()
-		defer func() {
-			cancel()
-			rw.Close()
-			<-done
 		}()
 
 		synctest.Wait()
@@ -1045,15 +1038,16 @@ func TestWritePeer_PacesPooledRepliesWhenWriterResumes(t *testing.T) {
 		peer.pooledReplyBytes.SetBurst(4)
 		peer.pooledReplyBytes.SetLimit(4)
 		resume := blockPeerWorker(t, peer, 0)
+		oversized := make([]byte, 5)
 		first, second, third := []byte{1, 1, 1, 1}, []byte{2, 2, 2, 2}, []byte{3}
-		for _, data := range [][]byte{first, second, third} {
+		for _, data := range [][]byte{oversized, first, second, third} {
 			ss.writePeer("", peer, eth.PooledTransactionsMsg, data, 0)
 		}
 		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
 		time.Sleep(3 * time.Second)
 		resume()
 		synctest.Wait()
-		require.Len(t, wire, 2)
+		require.Len(t, wire, 2, "the writer drops the oversized reply and sends the first valid reply and block headers")
 		require.Equal(t, first, (<-wire).Data)
 		require.EqualValues(t, eth.BlockHeadersMsg, (<-wire).Code)
 
@@ -1068,20 +1062,6 @@ func TestWritePeer_PacesPooledRepliesWhenWriterResumes(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, wire, 1)
 		require.Equal(t, third, (<-wire).Data)
-	})
-}
-
-func TestWritePeer_DropsPooledReplyAboveBurst(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ss := &GrpcServer{logger: log.New()}
-		peer, _ := newTestPeerInfoWithEth(t)
-		peer.pooledReplyBytes.SetBurst(1)
-		wire := peer.rw.(*RLPReadWriter).writeCh
-		ss.writePeer("", peer, eth.PooledTransactionsMsg, []byte{1, 2}, 0)
-		ss.writePeer("", peer, eth.PooledTransactionsMsg, []byte{3}, 0)
-		synctest.Wait()
-		require.Len(t, wire, 1)
-		require.Equal(t, []byte{3}, (<-wire).Data)
 	})
 }
 
