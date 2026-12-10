@@ -293,8 +293,9 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 func (f *ForkChoiceStore) headEpochCommitteeState(root common.Hash, headSlot uint64, justifiedState *checkpointState) *checkpointState {
 	headEpoch := f.computeEpochAtSlot(headSlot)
 	boundary := f.getAncestor(f.getNodeForRoot(root), f.computeStartSlotAtEpoch(headEpoch))
-	dependentSlot := computeShufflingDependentSlot(headEpoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
-	if shuffled, ok := caches.ShuffledIndiciesCacheGlobal.Get(headEpoch, f.getAncestor(boundary, dependentSlot).Root); ok {
+	if shuffled, ok := caches.GetShuffledIndicies(f.beaconCfg, headEpoch, func(slot uint64) (common.Hash, common.Hash, bool) {
+		return f.getAncestor(boundary, slot).Root, common.Hash{}, true
+	}); ok {
 		return &checkpointState{beaconConfig: f.beaconCfg, shuffledSet: shuffled}
 	}
 	if cached, ok := f.checkpointStates.Load(solid.Checkpoint{Epoch: headEpoch, Root: boundary.Root}); ok {

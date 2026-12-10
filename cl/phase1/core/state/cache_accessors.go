@@ -85,8 +85,10 @@ func (b *CachingBeaconState) shufflingDecisionRoots(epoch uint64) (common.Hash, 
 	if epoch < 2 {
 		return common.Hash{}, common.Hash{}, false
 	}
-	slotsPerEpoch := b.BeaconConfig().SlotsPerEpoch
-	decisionSlot := (epoch-1)*slotsPerEpoch - 1
+	return b.shufflingDecisionRootsAtSlot((epoch-1)*b.BeaconConfig().SlotsPerEpoch - 1)
+}
+
+func (b *CachingBeaconState) shufflingDecisionRootsAtSlot(decisionSlot uint64) (common.Hash, common.Hash, bool) {
 	if decisionSlot > b.Slot() {
 		return common.Hash{}, common.Hash{}, false
 	}
@@ -139,16 +141,12 @@ func (b *CachingBeaconState) ComputeCommittee(
 	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(seed); ok {
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
-		decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
-		if ok {
-			if cachedIndicies, hit := caches.ShuffledIndiciesCacheGlobal.Get(epoch, decisionRoot); hit {
-				shuffledIndicies = cachedIndicies
-			} else if lookaheadRoot != (common.Hash{}) {
-				if cachedIndicies, hit := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, lookaheadRoot); hit {
-					shuffledIndicies = cachedIndicies
-				}
-			}
-		}
+		var lookaheadRoot common.Hash
+		shuffledIndicies, _ = caches.GetShuffledIndicies(beaconConfig, epoch, func(decisionSlot uint64) (common.Hash, common.Hash, bool) {
+			decisionRoot, lookahead, ok := b.shufflingDecisionRootsAtSlot(decisionSlot)
+			lookaheadRoot = lookahead
+			return decisionRoot, lookahead, ok
+		})
 		if shuffledIndicies == nil {
 			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()
