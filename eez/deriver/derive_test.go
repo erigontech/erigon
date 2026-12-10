@@ -18,6 +18,7 @@ package deriver_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -71,6 +72,14 @@ func (f *follower) requireForkChoice(t *testing.T, head, safe, finalized common.
 	fc, err := f.m.ExecModule.GetForkChoice(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ForkChoiceState{HeadHash: head, SafeHash: safe, FinalizedHash: finalized}, fc)
+}
+
+// followerOf returns a follower deriving onto the chain c built.
+func followerOf(t *testing.T, c *derivertest.Composer) *follower {
+	t.Helper()
+	f := followerOn(t, c.Chain)
+	f.m = c.L2
+	return f
 }
 
 // followerOn returns a follower deriving onto chain, an L2 at any height.
@@ -295,8 +304,7 @@ func TestRivalReplacesTheLocalTail(t *testing.T) {
 
 	local := derivertest.NewComposer(t)
 	tail := compose(local, bob, 5)
-	f := followerOn(t, local.Chain)
-	f.m = local.L2
+	f := followerOf(t, local)
 	fc, err := f.m.ExecModule.GetForkChoice(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, tail.Blocks[4].Hash(), fc.HeadHash)
@@ -310,6 +318,34 @@ func TestRivalReplacesTheLocalTail(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, got != nil && got.Hash() == b.Hash(), "block %d still canonical", b.NumberU64())
 	}
+}
+
+// TestShorterWindowLandsFirst: a follower holding a longer window's blocks
+// settles a shorter window from the same block, which L1 applied first and
+// so reverted the longer one, then follows the next settlement off the
+// block left unsettled.
+func TestShorterWindowLandsFirst(t *testing.T) {
+	block := func(c *derivertest.Composer, value uint64) derivertest.Block {
+		return derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, value)}}
+	}
+	rival, local := derivertest.NewComposer(t), derivertest.NewComposer(t)
+	short := rival.Compose(nil, block(rival, 1), block(rival, 2))
+	rival.Post(derivertest.Posting{Batch: short})
+	long := local.Compose([]da.Action{inbound(alice, 7)}, block(local, 1), block(local, 2), block(local, 3))
+	require.Equal(t, short.Blocks[1].Hash(), long.Blocks[1].Hash())
+
+	f := followerOf(t, local)
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	require.Zero(t, f.chain.built, "the shorter window's blocks are local")
+	require.Equal(t, uint64(2), f.deriver.Safe())
+
+	// Block 3 again, without the delivery.
+	next := rival.Compose(nil, block(rival, 3))
+	rival.Post(derivertest.Posting{Batch: next})
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	derivertest.RequireChain(t, f.chain, slices.Concat(short.Blocks, next.Blocks)...)
+	require.Equal(t, 1, f.chain.built)
+	f.requireForkChoice(t, next.Blocks[0].Hash(), next.Blocks[0].Hash(), f.m.Genesis.Hash())
 }
 
 // TestOutboundGateOnLocalBlocks checks the outbound gate on a Sync block
