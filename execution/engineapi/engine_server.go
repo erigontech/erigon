@@ -104,6 +104,10 @@ type EngineServer struct {
 
 	witnessBuilder   *jsonrpc.DebugAPIImpl
 	payloadWitnesses *jsonrpc.WitnessResultCache
+
+	// Set by a SYNCING answer to newPayload or forkchoiceUpdated and cleared by a VALID one:
+	// staged sync can catch up while the block downloader is idle.
+	lastAnswerSyncing atomic.Bool
 }
 
 // Bounds for the witnesses kept for payloads resubmitted after their state was committed.
@@ -362,8 +366,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	expectedBlobHashes []common.Hash, parentBeaconBlockRoot *common.Hash,
 	executionRequests []hexutil.Bytes, version clparams.StateVersion, deriveBlobHashes bool,
 	onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult),
-) (*engine_types.PayloadStatus, error) {
+) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
+	defer func() { e.recordAnswer(answer) }()
 	if req == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing payload"}
 	}
@@ -900,8 +905,13 @@ func (e *EngineServer) getPayload(ctx context.Context, payloadId uint64, version
 
 // engineForkChoiceUpdated either states new block head or request the assembling of a new block
 func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *engine_types.ForkChoiceState, payloadAttributes *engine_types.PayloadAttributes, version clparams.StateVersion,
-) (*engine_types.ForkChoiceUpdatedResponse, error) {
+) (response *engine_types.ForkChoiceUpdatedResponse, _ error) {
 	defer engineForkchoiceUpdatedDuration.ObserveDuration(time.Now())
+	defer func() {
+		if response != nil {
+			e.recordAnswer(response.PayloadStatus)
+		}
+	}()
 	if forkchoiceState == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing forkchoiceState"}
 	}
@@ -1426,6 +1436,23 @@ func (e *EngineServer) HandleForkChoice(
 	return payloadStatus, nil
 }
 
+func (e *EngineServer) recordAnswer(answer *engine_types.PayloadStatus) {
+	if answer == nil {
+		return
+	}
+	switch answer.Status {
+	case engine_types.SyncingStatus:
+		e.lastAnswerSyncing.Store(true)
+	case engine_types.ValidStatus:
+		e.lastAnswerSyncing.Store(false)
+	}
+}
+
+func (e *EngineServer) syncing() bool {
+	return e.lastAnswerSyncing.Load() ||
+		(e.blockDownloader != nil && e.blockDownloader.Status() == engine_block_downloader.Syncing)
+}
+
 func (e *EngineServer) SetConsuming(consuming bool) {
 	e.consuming.Store(consuming)
 }
@@ -1446,6 +1473,10 @@ func (e *EngineServer) getBlobs(ctx context.Context, blobHashes []common.Hash, v
 	}
 	if version == clparams.GloasVersion && len(cellMask) != goethkzg.CellsPerExtBlob/8 {
 		return nil, &rpc.InvalidParamsError{Message: "indices_bitarray must be 16 bytes"}
+	}
+	// Since engine_getBlobsV2 the answer MUST be null if syncing or otherwise unable to serve blob pool data.
+	if version != clparams.DenebVersion && (e.blobGetter == nil || e.syncing()) {
+		return nil, nil
 	}
 	if e.blobGetter == nil {
 		return nil, txpool.ErrPoolDisabled

@@ -60,10 +60,9 @@ import (
 
 // A BlockTest checks handling of entire blocks.
 type BlockTest struct {
-	json            btJSON
-	br              dbservices.FullBlockReader
-	ExperimentalBAL bool
-	ExecWorkers     int
+	json        btJSON
+	br          dbservices.FullBlockReader
+	ExecWorkers int
 	// NodeDefaults makes RunCLI and RunCLIWith use the node's batch size, prune mode and state-cache budget.
 	NodeDefaults          bool
 	ExecutionPathReporter func(ethconfig.BlockExecutionPath)
@@ -316,9 +315,6 @@ func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletes
 			execmoduletester.WithPruneMode(pruneMode),
 			execmoduletester.WithDefaultStateCacheBudget(),
 		)
-	}
-	if bt.ExperimentalBAL {
-		mOpts = append(mOpts, execmoduletester.WithExperimentalBAL())
 	}
 	if bt.ExecWorkers > 0 {
 		mOpts = append(mOpts, execmoduletester.WithExecWorkerCount(bt.ExecWorkers))

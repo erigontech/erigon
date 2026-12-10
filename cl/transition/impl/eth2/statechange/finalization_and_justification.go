@@ -117,10 +117,20 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 			return err
 		}
 	} else {
-		var err error
-		previousTargetBalance, currentTargetBalance, err = computePreviousAndCurrentTargetBalancePostAltair(s, unslashedParticipatingIndicies)
-		if err != nil {
-			return err
+		useCache := unslashedParticipatingIndicies == nil
+		var cached bool
+		if useCache {
+			previousTargetBalance, currentTargetBalance, cached = s.CachedTargetBalances()
+		}
+		if !cached {
+			var err error
+			previousTargetBalance, currentTargetBalance, err = computePreviousAndCurrentTargetBalancePostAltair(s, unslashedParticipatingIndicies)
+			if err != nil {
+				return err
+			}
+			if useCache {
+				s.SetCachedTargetBalances(previousTargetBalance, currentTargetBalance)
+			}
 		}
 	}
 

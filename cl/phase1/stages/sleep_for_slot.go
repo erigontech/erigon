@@ -36,6 +36,7 @@ type sleepForSlotForkChoice interface {
 	FastConfirmationChanged() <-chan struct{}
 	GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error)
 	GetExecutionHead(forkchoice.ForkChoiceNode) (common.Hash, bool)
+	LastExecutionHead() common.Hash
 	RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx context.Context, minSlot uint64)
 	PendingEnvelopeRetryWake() <-chan struct{}
 	HasAttemptablePendingEnvelope(minSlot uint64) bool
@@ -72,7 +73,8 @@ func waitForNextSlotOrHeadChange(
 	syncedData sleepForSlotSyncedData,
 	clock sleepForSlotClock,
 	lastWake sleepForSlotWake,
-	lastExecutionHead common.Hash,
+	committedRoot common.Hash,
+	committedExecutionHead common.Hash,
 ) (sleepForSlotWake, bool, error) {
 	lastWake.safeChanged = false
 	nextSlotTime := clock.GetSlotTime(nextSlot)
@@ -153,7 +155,7 @@ func waitForNextSlotOrHeadChange(
 		if !time.Now().Before(nextSlotTime) {
 			return sleepForSlotWake{}, false, nil
 		}
-		changed := head.Root != syncedData.HeadRoot() || (ready && executionHead != lastExecutionHead)
+		changed := head.Root != syncedData.HeadRoot() || head.Root != committedRoot || (ready && (executionHead != forkChoice.LastExecutionHead() || executionHead != committedExecutionHead))
 		if changed && (head.Root != lastWake.root || (ready && executionHead != lastWake.executionHead) || time.Since(lastWake.at) >= sleepForSlotRewakeInterval) {
 			return sleepForSlotWake{root: head.Root, executionHead: executionHead, at: time.Now()}, true, nil
 		}
