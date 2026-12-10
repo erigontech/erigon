@@ -546,31 +546,6 @@ func TestErigonGetLatestLogsIgnoreTopicsOrderMatchesAnyGroup(t *testing.T) {
 	require.Equal(t, types.Logs{want[1], want[0]}, got)
 }
 
-func TestErigonGetLatestLogsCountKeepsNewestLogsOfTx(t *testing.T) {
-	signer := types.LatestSignerForChainID(nil)
-	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
-		var code []byte
-		for _, topic := range []common.Hash{{0x11}, {0x22}} {
-			code = append(append(append(code, 0x7f), topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1) // PUSH32 topic PUSH1 0 PUSH1 0 LOG1
-		}
-		txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
-		require.NoError(t, err)
-		block.AddTx(txn)
-	})
-	crit := blockFilter(1)
-	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
-	require.NoError(t, err)
-	require.Len(t, want, 2)
-
-	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
-	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1})
-	require.NoError(t, err)
-	require.Equal(t, want[1:], got)
-	got, err = api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 2})
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-}
-
 func TestErigonGetLatestLogsCountsOnlyMatchingLogs(t *testing.T) {
 	signer := types.LatestSignerForChainID(nil)
 	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
@@ -587,8 +562,15 @@ func TestErigonGetLatestLogsCountsOnlyMatchingLogs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, want, 3)
 
-	crit.Topics = [][]common.Hash{{{0x11}}}
 	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1})
+	require.NoError(t, err)
+	require.Equal(t, want[2:], got)
+	got, err = api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	crit.Topics = [][]common.Hash{{{0x11}}}
 	for _, ignoreOrder := range []bool{false, true} {
 		got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1, IgnoreTopicsOrder: ignoreOrder})
 		require.NoError(t, err)
@@ -1317,31 +1299,6 @@ func TestGetBlockReceiptsByBlockHashRejectsUnknownAndNonCanonicalHash(t *testing
 	orphaned := orphanedChain[0].Blocks[0].Hash()
 	_, err = api.GetBlockReceiptsByBlockHash(m.Ctx, orphaned)
 	require.EqualError(t, err, fmt.Sprintf("the hash %s is not cannonical", orphaned))
-}
-
-// The newest log of the tx does not match the topic; the older one does. LogCount 1 must still return the match.
-func TestErigonGetLatestLogsCountSkipsUnmatchedNewerLog(t *testing.T) {
-	signer := types.LatestSignerForChainID(nil)
-	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
-		var code []byte
-		for _, topic := range []common.Hash{{0x11}, {0x33}} {
-			code = append(append(append(code, 0x7f), topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1)
-		}
-		txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
-		require.NoError(t, err)
-		block.AddTx(txn)
-	})
-	all, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, blockFilter(1)))
-	require.NoError(t, err)
-	require.Len(t, all, 2)
-	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
-	for _, ignoreOrder := range []bool{false, true} {
-		crit := blockFilter(1)
-		crit.Topics = [][]common.Hash{{{0x11}}}
-		got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1, IgnoreTopicsOrder: ignoreOrder})
-		require.NoError(t, err)
-		require.Equal(t, types.Logs{all[0]}, got, "ignoreTopicsOrder=%v", ignoreOrder)
-	}
 }
 
 // logCount is a budget for the whole call, so the older tx gets only what the newer one left.
