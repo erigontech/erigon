@@ -21,6 +21,7 @@ import (
 	"io"
 	"runtime"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -144,15 +145,17 @@ func TestRequestHandlersAnswerMalformedRequestWithInvalidRequest(t *testing.T) {
 		{name: "light client updates by range", fn: c.lightClientUpdatesByRangeHandler},
 	} {
 		for _, request := range requests {
-			// Root.DecodeSSZ zero-pads a short root, so a bootstrap request of up to 32 bytes decodes.
-			if handler.name == "light client bootstrap" && request.name == "malformed ssz" {
-				continue
-			}
 			t.Run(handler.name+"/"+request.name, func(t *testing.T) {
 				stream := &requestStream{r: bytes.NewReader(request.payload)}
 				require.NoError(t, handler.fn(stream))
 				require.Equal(t, invalidRequest.Bytes(), stream.w.Bytes())
 			})
 		}
+		// A transport error is not a malformed request: it is returned so that the stream is reset, and nothing is written.
+		t.Run(handler.name+"/stream reset", func(t *testing.T) {
+			stream := &requestStream{r: iotest.ErrReader(network.ErrReset)}
+			require.ErrorIs(t, handler.fn(stream), network.ErrReset)
+			require.Empty(t, stream.w.Bytes())
+		})
 	}
 }
