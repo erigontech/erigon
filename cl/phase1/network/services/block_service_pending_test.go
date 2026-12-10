@@ -49,7 +49,6 @@ type blockDBError struct {
 	updates      int
 	beforeView   func()
 	beforeUpdate func()
-	afterUpdate  func() error
 }
 
 func (db *blockDBError) View(ctx context.Context, f func(kv.Tx) error) error {
@@ -71,12 +70,7 @@ func (db *blockDBError) Update(ctx context.Context, f func(kv.RwTx) error) error
 	if db.updateErr != nil && (db.failUpdateAt == 0 || db.updates == db.failUpdateAt) {
 		return db.updateErr
 	}
-	return db.RwDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := f(tx); err != nil || db.afterUpdate == nil {
-			return err
-		}
-		return db.afterUpdate()
-	})
+	return db.RwDB.Update(ctx, f)
 }
 
 func TestPendingGossipRetainsCanceledDatabaseAttempt(t *testing.T) {
@@ -208,47 +202,18 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 	}
 }
 
-func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
-	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
-	service := api.(*blockService)
-	processing := &onBlockErrorStore{ForkChoiceStorage: fcu}
-	service.forkchoiceStore = processing
-	db := &blockDBError{RwDB: service.db, failUpdateAt: 2, updateErr: errors.New("index unavailable")}
-	service.db = db
-	service.emitter = beaconevents.NewEventEmitter()
-	indicesChanged := service.emitter.BlockIndicesChanged()
-
-	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
-	select {
-	case <-indicesChanged:
-	default:
-		t.Fatal("the committed block indices must notify readers even if the finalized index write fails")
-	}
-	require.Equal(t, int32(1), processing.calls.Load())
-	require.Equal(t, 2, db.updates)
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	_, queued := service.blocksScheduledForLaterExecution.Load(root)
-	require.False(t, queued)
-}
-
 const blockServiceFinalizedWriteTestSlot = 32
 
-func newFinalizedWriteTestService(t *testing.T) (*blockService, *mock_services.ForkChoiceStorageMock, *blockDBError) {
+func newFinalizedWriteTestService(t *testing.T) (*blockService, *blockDBError) {
 	store := mock_services.NewForkChoiceStorageMock(t)
 	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot
 	db := &blockDBError{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
-	return &blockService{db: db, forkchoiceStore: store}, store, db
+	return &blockService{db: db, forkchoiceStore: store}, db
 }
 
-func persistedFinalizedWriteTestBlock(tb testing.TB, db kv.RwDB, slot uint64) *cltypes.SignedBeaconBlock {
+func newFinalizedWriteTestBlock(slot uint64) *cltypes.SignedBeaconBlock {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	block.Block.Slot = slot
-	root, err := block.Block.HashSSZ()
-	require.NoError(tb, err)
-	require.NoError(tb, db.Update(tb.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHeaderSlot(tx, common.Hash(root), slot)
-	}))
 	return block
 }
 
@@ -261,68 +226,35 @@ func storedHighestFinalized(t *testing.T, db *blockDBError) uint64 {
 	return stored
 }
 
-func TestProcessAndStoreBlockSkipsUnchangedFinalizedSlotWrite(t *testing.T) {
-	service, store, db := newFinalizedWriteTestService(t)
-	first := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
-	second := persistedFinalizedWriteTestBlock(t, db.RwDB, 2)
+func TestProcessAndStoreBlockWritesFinalizedSlotInBlockTx(t *testing.T) {
+	service, db := newFinalizedWriteTestService(t)
+	block := newFinalizedWriteTestBlock(1)
 
-	_, err := service.processAndStoreBlock(t.Context(), first, true)
-	require.NoError(t, err)
-	require.Equal(t, 1, db.updates)
-
-	_, err = service.processAndStoreBlock(t.Context(), second, true)
-	require.NoError(t, err)
-	require.Equal(t, 1, db.updates)
-
-	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot + 1
-	_, err = service.processAndStoreBlock(t.Context(), first, true)
-	require.NoError(t, err)
-	require.Equal(t, 2, db.updates)
-}
-
-func TestProcessAndStoreBlockWritesFinalizedSlotReadInWriteTx(t *testing.T) {
-	service, store, db := newFinalizedWriteTestService(t)
-	block := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
-
-	advanced := uint64(blockServiceFinalizedWriteTestSlot + 32)
-	db.beforeUpdate = func() { store.FinalizedSlotVal = advanced }
 	_, err := service.processAndStoreBlock(t.Context(), block, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, db.updates)
-	require.Equal(t, advanced, storedHighestFinalized(t, db))
+	require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
 
 	_, err = service.processAndStoreBlock(t.Context(), block, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, db.updates)
 }
 
-func TestProcessAndStoreBlockRetriesFailedFinalizedSlotWrite(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
-			service, _, db := newFinalizedWriteTestService(t)
-			block := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
+func TestProcessAndStoreBlockRestoresFinalizedSlotAfterExternalWrite(t *testing.T) {
+	service, db := newFinalizedWriteTestService(t)
 
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			db.afterUpdate = func() error {
-				if canceled {
-					cancel()
-					return ctx.Err()
-				}
-				return errors.New("commit failed")
-			}
-			_, err := service.processAndStoreBlock(ctx, block, true)
-			require.NoError(t, err)
-			require.Equal(t, 1, db.updates)
-			require.Zero(t, storedHighestFinalized(t, db))
+	_, err := service.processAndStoreBlock(t.Context(), newFinalizedWriteTestBlock(1), true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
 
-			db.afterUpdate = nil
-			_, err = service.processAndStoreBlock(t.Context(), block, true)
-			require.NoError(t, err)
-			require.Equal(t, 2, db.updates)
-			require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
-		})
-	}
+	require.NoError(t, db.RwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	}))
+	require.Zero(t, storedHighestFinalized(t, db))
+
+	_, err = service.processAndStoreBlock(t.Context(), newFinalizedWriteTestBlock(2), true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(blockServiceFinalizedWriteTestSlot), storedHighestFinalized(t, db))
 }
 
 func TestPendingGossipRetriesAcceptedScheduledBlockAfterExpiry(t *testing.T) {

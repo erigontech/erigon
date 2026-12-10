@@ -19,6 +19,7 @@ package services
 import (
 	"testing"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -27,35 +28,16 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 )
 
-func benchmarkFinalizedWriteService(b *testing.B) (*blockService, *mock_services.ForkChoiceStorageMock, *cltypes.SignedBeaconBlock) {
-	b.Helper()
+func BenchmarkProcessAndStoreNewBlock(b *testing.B) {
 	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(b.TempDir()).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
 	b.Cleanup(db.Close)
-	store := &mock_services.ForkChoiceStorageMock{FinalizedSlotVal: blockServiceFinalizedWriteTestSlot}
+	store := &mock_services.ForkChoiceStorageMock{FinalizedSlotVal: 32}
 	service := &blockService{db: db, forkchoiceStore: store}
-	block := persistedFinalizedWriteTestBlock(b, db, 1)
-	if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
-		b.Fatal(err)
-	}
-	return service, store, block
-}
-
-func BenchmarkFinalizedWriteUnchangedSlot(b *testing.B) {
-	service, _, block := benchmarkFinalizedWriteService(b)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkFinalizedWriteChangedSlot(b *testing.B) {
-	service, store, block := benchmarkFinalizedWriteService(b)
-	b.ReportAllocs()
-	for b.Loop() {
-		store.FinalizedSlotVal++
+		block.Block.Slot++
 		if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
 			b.Fatal(err)
 		}
