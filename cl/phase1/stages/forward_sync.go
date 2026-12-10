@@ -32,6 +32,9 @@ var ErrForwardSyncStale = errors.New("forward sync stale")
 // and a map of beacon block root -> envelope for GLOAS FULL blocks.
 // It returns the new highest block processed and an error if any.
 func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *Cfg, highestBlockProcessed uint64, shouldInsert bool, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestBlockProcessed uint64, err error) {
+	defer func() {
+		forkChoiceUpdateAfterBatch(ctx, logger, cfg, shouldInsert, highestBlockProcessed, newHighestBlockProcessed)
+	}()
 	// Pre-process the block batch to ensure that the blocks are sorted by slot in ascending order
 	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
 		return cmp.Compare(a.Block.Slot, b.Block.Slot)
@@ -178,6 +181,27 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 		}
 	}
 	return
+}
+
+// forkChoiceUpdateAfterBatch moves the head of an execution client that got the batch's payloads by newPayload: it
+// executes them as a side chain and drops their state after a bounded depth. A head the client already has as
+// canonical is skipped, because forward sync restarts from the finalized checkpoint and a forkchoice update to a
+// canonical ancestor rewinds the client.
+func forkChoiceUpdateAfterBatch(ctx context.Context, logger log.Logger, cfg *Cfg, shouldInsert bool, from, to uint64) {
+	if to <= from || ctx.Err() != nil || !shouldValidateForwardSyncPayload(cfg, shouldInsert) ||
+		cfg.beaconCfg.GetCurrentStateVersion(to/cfg.beaconCfg.SlotsPerEpoch) < clparams.GloasVersion {
+		return
+	}
+	head, headSlot, err := selectForkChoiceHead(cfg)
+	if err == nil {
+		var canonical bool
+		if canonical, err = cfg.executionClient.IsCanonicalHash(ctx, executionHeadOf(cfg, head)); err == nil && !canonical {
+			err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+		}
+	}
+	if err != nil {
+		logger.Warn("[Caplin] forward sync: forkchoice update failed", "err", err)
+	}
 }
 
 type gloasBlockCollector interface {

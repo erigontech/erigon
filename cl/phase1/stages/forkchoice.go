@@ -60,13 +60,17 @@ func selectForkChoiceHead(cfg *Cfg) (head forkchoice.ForkChoiceNode, headSlot ui
 	return head, headSlot, nil
 }
 
+func executionHeadOf(cfg *Cfg, head forkchoice.ForkChoiceNode) common.Hash {
+	if executionHead, ready := cfg.forkChoice.GetExecutionHead(head); ready {
+		return executionHead
+	}
+	return cfg.forkChoice.GetEth1Hash(head.Root)
+}
+
 func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
-	executionHead, ready := cfg.forkChoice.GetExecutionHead(head)
-	if !ready {
-		executionHead = cfg.forkChoice.GetEth1Hash(headRoot)
-	}
+	executionHead := executionHeadOf(cfg, head)
 	recordExecutionHead := true
 
 	// Perform fork choice update if the engine is available

@@ -98,6 +98,10 @@ func (s *chainTipBatchEnvelopeSentinel) SendRequest(context.Context, *sentinelpr
 	return &sentinelproto.ResponseData{Data: s.response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
 }
 
+func (*chainTipBatchEnvelopeSentinel) SetStatus(context.Context, *sentinelproto.Status, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
 func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
 	return &sentinelproto.PeersInfoResponse{}, nil
 }
@@ -445,6 +449,54 @@ func TestForwardSyncReplayMakesGloasPayloadAvailableForHeadSelection(t *testing.
 	require.Equal(t, common.Hash(fullChildRoot), selectedRoot)
 	require.Zero(t, engine.newPayloadCalls)
 	require.False(t, cfg.forkChoice.IsPayloadVerified(parentRoot))
+}
+
+func TestForwardSyncBatchSendsForkChoiceToRPCExecutionClient(t *testing.T) {
+	tests := []struct {
+		name         string
+		shouldInsert bool
+		canonical    bool
+		wantUpdate   bool
+	}{
+		{name: "rpc client behind", wantUpdate: true},
+		{name: "rpc client already has the head", canonical: true},
+		{name: "inserting client", shouldInsert: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, graph, parentRoot, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+			engine.canonical = tt.canonical
+			parent := graph.parents[parentRoot]
+			envelope := graph.envelopes[parentRoot]
+			delete(graph.parents, parentRoot)
+			delete(graph.envelopes, parentRoot)
+			graph.insertOnAdd = true
+			cfg.blockCollector = &gloasCollectorTest{}
+			cfg.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
+			cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, cfg.beaconCfg, cfg.ethClock)
+
+			frontier, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parent.Block.Slot-1, tt.shouldInsert,
+				[]*cltypes.SignedBeaconBlock{parent}, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{parentRoot: envelope})
+
+			require.NoError(t, err)
+			require.Equal(t, parent.Block.Slot, frontier)
+			if tt.wantUpdate {
+				require.Equal(t, []common.Hash{envelope.Message.Payload.BlockHash}, engine.forkChoiceHeads)
+			} else {
+				require.Empty(t, engine.forkChoiceHeads)
+			}
+		})
+	}
+}
+
+func TestForwardSyncBatchSendsNoForkChoiceBeforeGloas(t *testing.T) {
+	cfg, _, block, engine := newForwardSyncPersistenceFixture(t)
+
+	frontier, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, frontier)
+	require.Empty(t, engine.forkChoiceHeads)
 }
 
 func TestChainTipSyncDoesNotVerifyStoredGloasPayloadWhileExecutionEngineIsBusy(t *testing.T) {

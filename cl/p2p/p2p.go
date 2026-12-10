@@ -61,7 +61,7 @@ type P2PConfig struct {
 	TrustedCIDRs []string
 	// DisableIPBlockLimits restores go-libp2p's default connection limits, as released.
 	DisableIPBlockLimits bool
-	SubscribeAllTopics   bool // When true, advertise all attnets/syncnets in ENR
+	SubscribeAllTopics   bool // When true, advertise all attnets/syncnets of the current fork in ENR
 
 	DataDir string // persistent storage dir; used to save the node key so ENR is stable across restarts
 }
@@ -327,12 +327,15 @@ func (p *p2pManager) setupENR() error {
 	initialAttnets := bitfield.NewBitvector64()
 	initialSyncnets := bitfield.Bitvector4{byte(0x00)}
 	if p.cfg.SubscribeAllTopics {
-		// Advertise all 64 attestation subnets and all 4 sync committee subnets
+		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
-		for i := range 64 {
-			initialAttnets.SetBitAt(uint64(i), true)
+		epoch := p.ethClock.GetCurrentEpoch()
+		for i := range p.cfg.BeaconConfig.AttestationSubnetCountAtEpoch(epoch, p.cfg.NetworkConfig) {
+			initialAttnets.SetBitAt(i, true)
 		}
-		initialSyncnets = bitfield.Bitvector4{byte(0x0f)}
+		if p.ethClock.StateVersionByEpoch(epoch) < clparams.PQVersion {
+			initialSyncnets = bitfield.Bitvector4{byte(0x0f)}
+		}
 	}
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, initialAttnets.Bytes()))
