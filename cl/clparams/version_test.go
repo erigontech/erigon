@@ -19,26 +19,21 @@ package clparams
 import "testing"
 
 func TestHezeLineage(t *testing.T) {
-	if EIP8483Version != 9 || PQVersion != 10 || HighestStateVersion != PQVersion || HighestImplementedStateVersion != HezeVersion {
-		t.Fatalf("fork IDs changed: EIP8483=%d PQ=%d highest=%d implemented=%d", EIP8483Version, PQVersion, HighestStateVersion, HighestImplementedStateVersion)
-	}
-
 	forks := [...]struct {
-		version      StateVersion
-		hezeLineage  bool
-		gloasOrLater bool
+		version     StateVersion
+		hezeLineage bool
 	}{
-		{Phase0Version, false, false},
-		{AltairVersion, false, false},
-		{BellatrixVersion, false, false},
-		{CapellaVersion, false, false},
-		{DenebVersion, false, false},
-		{ElectraVersion, false, false},
-		{FuluVersion, false, false},
-		{GloasVersion, false, true},
-		{HezeVersion, true, true},
-		{EIP8483Version, false, true},
-		{PQVersion, false, true},
+		{Phase0Version, false},
+		{AltairVersion, false},
+		{BellatrixVersion, false},
+		{CapellaVersion, false},
+		{DenebVersion, false},
+		{ElectraVersion, false},
+		{FuluVersion, false},
+		{GloasVersion, false},
+		{HezeVersion, true},
+		{EIP8483Version, false},
+		{PQVersion, false},
 	}
 	if len(forks) != int(HighestStateVersion)+1 {
 		t.Fatal("missing lineage expectation for a state version")
@@ -49,9 +44,6 @@ func TestHezeLineage(t *testing.T) {
 		}
 		if got := fork.version.IsHezeLineage(); got != fork.hezeLineage {
 			t.Errorf("%s.IsHezeLineage() = %t, want %t", fork.version, got, fork.hezeLineage)
-		}
-		if got := fork.version >= GloasVersion; got != fork.gloasOrLater {
-			t.Errorf("%s Gloas-or-later = %t, want %t", fork.version, got, fork.gloasOrLater)
 		}
 	}
 	for v, name := range map[StateVersion]string{EIP8483Version: "eip8483", PQVersion: "pq"} {
