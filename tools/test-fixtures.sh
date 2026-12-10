@@ -92,7 +92,7 @@ ensure_tarball() {
 	fi
 	echo "$1: downloading from $2"
 	# Ride out transient upstream 5xx (release CDN) with exponential backoff over a 5-min window.
-	local curl_args=(-fsSL --retry 10 --retry-all-errors --retry-delay 0
+	local curl_args=(-fsSL --retry 10 --retry-delay 0
 		--retry-max-time 300 --connect-timeout 30 -o "$tar_path.tmp.$$" "$2")
 	if [[ "$2" == https://api.github.com/* ]]; then
 		(
@@ -105,7 +105,7 @@ ensure_tarball() {
 			printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | curl -q --config - "${curl_args[@]}"
 		)
 	else
-		curl "${curl_args[@]}"
+		curl --retry-all-errors "${curl_args[@]}"
 	fi
 	local got
 	got=$(sha256 "$tar_path.tmp.$$")
