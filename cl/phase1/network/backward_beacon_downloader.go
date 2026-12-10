@@ -551,7 +551,9 @@ func (b *BackwardBeaconDownloader) prefetchRange(ctx context.Context, bottom uin
 	if n := len(b.prefetched); n > 0 {
 		bottom = b.prefetched[n-1].lo
 	}
-	if bottom == 0 || len(b.prefetched) >= maxPrefetchedRanges || b.requestBlocksByRange == nil {
+	// No prefetch while ranges are scaled down: smaller ranges share the sentinel's small FIFO response budget, and
+	// prefetched history ranges would block the requests near the head.
+	if bottom == 0 || b.rangeSlots() < slotsPerRange || len(b.prefetched) >= maxPrefetchedRanges || b.requestBlocksByRange == nil {
 		return
 	}
 	hi := bottom - 1

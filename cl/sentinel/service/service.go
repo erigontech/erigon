@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"golang.org/x/sync/semaphore"
@@ -241,7 +242,12 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 	}
 	weight := responseBodyWeight(req.Topic, req.MaxResponseBytes)
 	budget := responseBudget(weight)
-	if err := budget.Acquire(ctx, weight); err != nil {
+	waitStart := time.Now()
+	err := budget.Acquire(ctx, weight)
+	if waited := time.Since(waitStart); waited > time.Second {
+		log.Debug("[Sentinel] waited for response budget", "topic", requestType, "bytes", weight, "waited", waited, "err", err)
+	}
+	if err != nil {
 		return nil, err
 	}
 	defer budget.Release(weight)
