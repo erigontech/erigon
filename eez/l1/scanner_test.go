@@ -368,13 +368,16 @@ func TestScanLiveContext(t *testing.T) {
 	}
 }
 
+// twoRollups lists rollups 1 and 2, each verified by proof system 0.
+var twoRollups = []protocol.RollupIDWithProofSystems{{RollupID: 1, ProofSystemIndexes: []uint64{0}}, {RollupID: 2, ProofSystemIndexes: []uint64{0}}}
+
 // TestScanLiveRollups is T-DRV-3 on a live post listing two rollups: each
 // binds the inclusion context. A mismatch there may come from the other
 // rollup's manager, which the scanner cannot verify.
 func TestScanLiveRollups(t *testing.T) {
 	b, input := window84(t, func(b *protocol.ProofSystemBatch) {
 		b.BlockNumber = protocol.LiveBlockNumber
-		b.RollupIDsWithProofSystems = []protocol.RollupIDWithProofSystems{{RollupID: 1, ProofSystemIndexes: []uint64{0}}, {RollupID: 2, ProofSystemIndexes: []uint64{0}}}
+		b.RollupIDsWithProofSystems = twoRollups
 	})
 	data := block11Context(t)
 	for name, c := range map[string]struct {
@@ -499,6 +502,61 @@ func TestScanPostRouting(t *testing.T) {
 	require.NoError(t, sc.Append(block))
 	_, _, err := l1.NewScanner(sc, testRegistry, 1).Scan(t.Context(), 11, 11)
 	requireClass(t, err, l1.ErrUndecodable)
+}
+
+// TestScanOursSkippedInSharedPost: a stale post whose entries for the rollup
+// are all skipped lands only because another rollup's entry applies; alone it
+// would revert and leave no logs. It settles nothing for the rollup, so is
+// never resumed. One whose last entry for the rollup applies past a skipped
+// one is resumed there. The other rollup reads its entry either way.
+func TestScanOursSkippedInSharedPost(t *testing.T) {
+	update := func(rollup uint64, from, to common.Hash) protocol.ExecutionEntry {
+		return protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: rollup, EtherDelta: new(big.Int), CurrentRoot: from, NewRoot: to}}}
+	}
+	theirs, ours := common.Hash{0x21}, common.Hash{0x12}
+	_, input := window84(t, func(b *protocol.ProofSystemBatch) {
+		b.Entries = []protocol.ExecutionEntry{update(2, common.Hash{0x20}, theirs), update(1, common.Hash{0x10}, common.Hash{0x11}), update(1, common.Hash{0x11}, ours)}
+		b.ImmediateEntryCount = big.NewInt(3)
+		b.RollupIDsWithProofSystems = twoRollups
+	})
+	applied := func(rollup uint64, root common.Hash) *types.Log {
+		l, err := protocol.L2ExecutionPerformedLog(testRegistry, rollup, root, new(big.Int))
+		require.NoError(t, err)
+		return l
+	}
+	skipped := func(i int64) *types.Log {
+		l, err := protocol.L2TxSkippedLog(testRegistry, big.NewInt(i), []byte{})
+		require.NoError(t, err)
+		return l
+	}
+	for name, c := range map[string]struct {
+		last *types.Log
+		want []protocol.AppliedEntry
+	}{
+		"all skipped":      {skipped(2), nil},
+		"the last applies": {applied(1, ours), []protocol.AppliedEntry{{Index: 2, Role: protocol.RoleAnchor}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sc := newScanChain(t)
+			block := block11()
+			block.Logs = []*types.Log{applied(2, theirs), skipped(1), c.last}
+			sc.postTx(t, block, unsigned(11, testRegistry, input), common.Hash{}, []uint64{1, 2}, false)
+			require.NoError(t, sc.Append(block))
+
+			batches, _ := scanAll(t, l1.NewScanner(sc, testRegistry, 1), 11, 11)
+			if c.want == nil {
+				require.Empty(t, batches)
+			} else {
+				require.Len(t, batches, 1)
+				require.Equal(t, c.want, batches[0].Settlement.Applied)
+				require.True(t, batches[0].Settlement.Resumed())
+			}
+			other, _ := scanAll(t, l1.NewScanner(sc, testRegistry, 2), 11, 11)
+			require.Len(t, other, 1)
+			require.Equal(t, []protocol.AppliedEntry{{Index: 0, Role: protocol.RoleAnchor}}, other[0].Settlement.Applied)
+			require.Equal(t, theirs, other[0].Settlement.FinalState)
+		})
+	}
 }
 
 // unserved is a source that does not serve the logs of blocks below logsFrom,
