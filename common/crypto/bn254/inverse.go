@@ -17,6 +17,7 @@
 package bn254
 
 import (
+	"encoding/binary"
 	"math/big"
 	"math/bits"
 
@@ -59,8 +60,10 @@ func init() {
 }
 
 func wordsOf(x *big.Int) (w fp.Element) {
-	for i, v := range x.Bits() {
-		w[i] = uint64(v)
+	var b [32]byte
+	x.FillBytes(b[:])
+	for i := range w {
+		w[i] = binary.BigEndian.Uint64(b[24-8*i:])
 	}
 	return w
 }
