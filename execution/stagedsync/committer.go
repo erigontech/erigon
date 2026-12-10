@@ -109,10 +109,9 @@ type commitmentCalculator struct {
 
 	branchPrefetch *branchPrefetcher
 
-	prefetch     *commitment.Warmuper
-	prefetchDone chan struct{}
-	balBlock     bool
-	hashAtFold   bool
+	prefetch   *commitment.Warmuper
+	balBlock   bool
+	hashAtFold bool
 
 	// txsSinceCheckpoint counts txResults folded since the last mid-block
 	// commitment checkpoint; drives commitmentIntraBlockTxs. Reset per block.
@@ -780,7 +779,6 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 // compute(). Used by BAL compute-ahead, which supplies its own BAL-folded updates
 // buffer rather than compute()'s shared one.
 func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) ([]byte, func() error, error) {
-	cc.releasePrefetch()
 	sdCtx := cc.doms.GetCommitmentContext()
 	if cc.branchPrefetch != nil {
 		sdCtx.SetFeed(&cc.feed.Feed)
@@ -801,7 +799,6 @@ func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t co
 // incremental root. BALShadowCompute only.
 func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockResult) {
 	balRoot := cc.balRoots[r.BlockNum]
-	cc.releasePrefetch()
 	// Recompute block r the raw-view way (emitTouched over the version map) to
 	// cross-check against the BAL-driven root.
 	cc.asOfReader.txNum = r.lastTxNum + 1
@@ -914,39 +911,15 @@ func (cc *commitmentCalculator) handOffUpdates() *commitment.Updates {
 
 func (cc *commitmentCalculator) prefetchKey(ctx context.Context, plainKey []byte) {
 	if cc.prefetch == nil {
-		if cc.prefetchDone != nil {
-			select {
-			case <-cc.prefetchDone:
-				cc.prefetchDone = nil
-			default:
-				return
-			}
-		}
 		cc.prefetch = exec.StartBranchPrefetch(ctx, cc.db, dbg.TrieBALWarmupers)
 	}
 	cc.prefetch.WarmKey(commitment.KeyToHexNibbleHash(plainKey), 0, 0)
-}
-
-func (cc *commitmentCalculator) releasePrefetch() {
-	p := cc.prefetch
-	if p == nil {
-		return
-	}
-	cc.prefetch = nil
-	done := make(chan struct{})
-	cc.prefetchDone = done
-	cc.wg.Go(func() {
-		defer close(done)
-		_ = p.WaitBufferFree(0)
-		p.CloseAndWait()
-	})
 }
 
 // compute is the shared prologue/compute/footer for every calculator commitment
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
-	cc.releasePrefetch()
 	if cc.computeErr != nil {
 		if m.midBlock {
 			cc.clearFoldedKeys()
