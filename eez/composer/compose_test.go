@@ -1311,18 +1311,6 @@ func TestComposeOutboundBoundsThePostingGas(t *testing.T) {
 	require.Zero(t, f.pool.Len())
 }
 
-// TestComposeAfterThePosting: a trigger the poster signed composes on the
-// nonce after its posting's, though no outbound call opened the posting.
-func TestComposeAfterThePosting(t *testing.T) {
-	f := newCrossFixture(t)
-	poster := *f
-	poster.key = f.c.poster.(*testPoster).key
-	trigger := poster.holdOn(t, 1, 1, f.call.Source, f.call.Data)
-	fx := f.compose(t)
-	require.NotNil(t, fx)
-	require.Equal(t, []*Held{trigger}, fx.held)
-}
-
 // TestComposeOutboundPastTheDeadlineWaits: an outbound transaction whose
 // load the deadline cuts short waits with its chain, not evicted.
 func TestComposeOutboundPastTheDeadlineWaits(t *testing.T) {
@@ -1426,8 +1414,8 @@ func TestComposeKeepsEachReturn(t *testing.T) {
 }
 
 // TestComposeOutboundSharesThePosting: a slot's outbound calls run on L1 as
-// the posting runs them, in one transaction from the poster at its price:
-// transient storage carries from one call to the next.
+// the posting runs them, in one transaction: transient storage carries from
+// one call to the next. Each is a fee-free call from the manager.
 func TestComposeOutboundSharesThePosting(t *testing.T) {
 	f := newCrossFixture(t)
 	f.holdOut(t, 0, tcounterProxy, 0, nil)
@@ -1439,9 +1427,7 @@ func TestComposeOutboundSharesThePosting(t *testing.T) {
 	for i := range 2 {
 		require.Equal(t, num(uint64(i)), fx.outbound[i].ReturnData, "count %d", i)
 	}
-	poster := f.c.poster.(*testPoster)
-	// The anchor's child has a base fee of 1.
-	require.Equal(t, slices.Concat(word(poster.From()), num(3)), fx.outbound[2].ReturnData)
+	require.Equal(t, slices.Concat(word(protocol.EEZL2Address), num(0)), fx.outbound[2].ReturnData)
 }
 
 // TestComposeUndoesARefusedTransactionOnL1: what a refused outbound

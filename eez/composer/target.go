@@ -55,62 +55,26 @@ const (
 	frameGas = 30_000_000
 )
 
-// PostedBy opens the posting, sent by from with tip and gasLimit, before
-// any outbound call or trigger runs or reads its sender: outbound calls run
-// with from as their origin, the block's base fee plus tip as their gas
-// price, and within gasLimit, which the posting buys from from's balance.
-func (s *Source) PostedBy(from common.Address, tip *uint256.Int, gasLimit uint64) error {
-	s.origin = accounts.InternAddress(from)
-	s.gasPrice.Add(s.header.BaseFee, tip)
+// Posting opens the posting before any outbound call or trigger runs: its
+// outbound calls run within gasLimit, each a fee-free call from its caller,
+// as the protocol runs a frame on a sender's behalf. Its sender and fees are
+// the settlement's, which composition does not know.
+func (s *Source) Posting(gasLimit uint64) {
 	s.gasLimit = gasLimit
-	s.ibs.Prepare(s.rules, s.origin, accounts.InternAddress(s.header.Coinbase), s.manager, vm.ActivePrecompiles(s.rules), nil)
-	if err := s.startPosting(); err != nil {
-		return err
-	}
+	s.ibs.Prepare(s.rules, accounts.ZeroAddress, accounts.InternAddress(s.header.Coinbase), s.manager, vm.ActivePrecompiles(s.rules), nil)
 	s.open = true
-	return nil
 }
 
 // Atomic runs f as the next entry of the posting, the one L1 transaction
 // that runs a batch's outbound calls in order: transient storage and warm
 // accounts carry from one entry to the next. The writes f makes through
-// Execute stay when it returns nil. Before PostedBy, or once Run ran, it
+// Execute stay when it returns nil. Before Posting, or once Run ran, it
 // refuses with errPostingClosed.
 func (s *Source) Atomic(f func() error) error {
 	if !s.open {
 		return errPostingClosed
 	}
 	return s.entry(f)
-}
-
-// startPosting applies to the posting's sender what L1 does before the
-// posting runs: its nonce moves on, and its gas limit at its price leaves
-// its balance. The refund of the gas it leaves is not modelled: the
-// posting's gas is known only once its batch is.
-func (s *Source) startPosting() error {
-	if s.gasLimit == 0 {
-		return nil
-	}
-	nonce, err := s.ibs.GetNonce(s.origin)
-	var balance uint256.Int
-	if err == nil {
-		balance, err = s.ibs.GetBalance(s.origin)
-	}
-	if failed := s.reads.failed(); failed != nil {
-		return failed
-	}
-	if err != nil {
-		return err
-	}
-	var fee uint256.Int
-	fee.Mul(uint256.NewInt(s.gasLimit), &s.gasPrice)
-	if balance.Lt(&fee) {
-		return fmt.Errorf("the poster's balance %s does not buy the posting's gas, %s", &balance, &fee)
-	}
-	if err := s.ibs.SetNonce(s.origin, nonce+1, tracing.NonceChangeEoACall); err != nil {
-		return err
-	}
-	return s.ibs.SubBalance(s.origin, fee, tracing.BalanceDecreaseGasBuy)
 }
 
 // closePosting ends the posting, which precedes the triggers.
@@ -252,11 +216,11 @@ func (s *Source) view(data []byte) ([]byte, error) {
 }
 
 // frame calls `to` from `from` with value inside the posting, as a
-// contract would: no intrinsic gas, nonce or fee.
+// contract would: no intrinsic gas, nonce or fee, `from` the origin.
 func (s *Source) frame(from, to common.Address, data []byte, value uint256.Int, override vm.CallOverride, tracer *tracing.Hooks) ([]byte, uint64, error) {
 	gas := s.frameGas(s.spent)
 	evm := core.CreateEVM(s.config, s.blockHash, nil, accounts.InternAddress(s.header.Coinbase), s.ibs, s.header, vm.Config{NoBaseFee: true, CallOverride: override, Tracer: tracer})
-	evm.Reset(evmtypes.TxContext{Origin: s.origin, GasPrice: s.gasPrice}, s.ibs)
+	evm.Reset(evmtypes.TxContext{Origin: accounts.InternAddress(from)}, s.ibs)
 	ret, left, _, err := evm.Call(accounts.InternAddress(from), accounts.InternAddress(to), data, mdgas.MdGas{Execution: gas}, value, false)
 	// A top frame's output lives in the state's buffer, which the next one
 	// overwrites.

@@ -92,10 +92,8 @@ type Source struct {
 	manager   accounts.Address
 	rollup    uint64
 	rules     *chain.Rules
-	// origin, gasPrice and gasLimit are the posting's sender, price and gas
-	// limit, zero for none; spent is the target gas of its entries so far.
-	origin          accounts.Address
-	gasPrice        uint256.Int
+	// gasLimit is the posting's gas limit, zero for none; spent is the
+	// target gas of its entries so far.
 	gasLimit, spent uint64
 	// open marks the posting open: outbound calls join it until a trigger
 	// runs.
@@ -111,7 +109,7 @@ func NewSource(config *chain.Config, header *types.Header, reader state.StateRea
 	rules := blockCtx.Rules(config)
 	ibs := state.New(r)
 	ibs.SetTxContext(header.Number.Uint64(), 0)
-	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules, origin: accounts.ZeroAddress}
+	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules}
 }
 
 // proxyAt returns the manager's record of addr, ok when addr is a
