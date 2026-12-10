@@ -859,7 +859,7 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 		log.Debug("attestation slot does not match", "attestation_data_root", attDataRoot, "slot_inquire", slot)
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation slot mismatch"))
 	}
-	if err := a.refuseOptimisticBlock(version, att.Data.BeaconBlockRoot); err != nil {
+	if err := a.refuseOptimisticBlock(att.Data.BeaconBlockRoot); err != nil {
 		return nil, err
 	}
 

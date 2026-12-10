@@ -273,23 +273,45 @@ func (t *validatorTestSuite) TestGetEthV2ValidatorAggregateAttestationUsesCommit
 	t.Require().Same(attestation, response.Data)
 }
 
+// An aggregate for an optimistic block is a 503 at every fork.
 func (t *validatorTestSuite) TestGetEthV2ValidatorAggregateAttestationRefusesOptimisticBlock() {
-	clock := eth_clock.NewMockEthereumClock(t.gomockCtrl)
-	t.apiHandler.ethClock = clock
-	t.apiHandler.beaconChainCfg = &clparams.BeaconChainConfig{SlotsPerEpoch: 8}
-	t.apiHandler.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).IsRootOptimisticVal = true
+	optimisticRoot, validRoot := common.HexToHash("0x456"), common.HexToHash("0x789")
+	t.apiHandler.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).IsRootOptimisticFn = func(root common.Hash) bool {
+		return root == optimisticRoot
+	}
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+		root    common.Hash
+		code    int
+	}{
+		{name: "optimistic", version: clparams.ElectraVersion, root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic", version: clparams.ElectraVersion, root: validRoot, code: http.StatusOK},
+		{name: "optimistic in Gloas", version: clparams.GloasVersion, root: optimisticRoot, code: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func() {
+			clock := eth_clock.NewMockEthereumClock(t.gomockCtrl)
+			t.apiHandler.ethClock = clock
+			t.apiHandler.beaconChainCfg = &clparams.BeaconChainConfig{SlotsPerEpoch: 8}
 
-	dataRoot := common.HexToHash("0x123")
-	attestation := &solid.Attestation{Data: &solid.AttestationData{Slot: 8, BeaconBlockRoot: common.HexToHash("0x456")}}
-	clock.EXPECT().StateVersionByEpoch(uint64(1)).Return(clparams.ElectraVersion)
-	t.mockAggrPool.EXPECT().GetAggregatationByRootAndCommittee(dataRoot, uint64(8), uint64(3)).Return(attestation)
+			dataRoot := common.HexToHash("0x123")
+			attestation := &solid.Attestation{Data: &solid.AttestationData{Slot: 8, BeaconBlockRoot: tc.root}}
+			clock.EXPECT().StateVersionByEpoch(uint64(1)).Return(tc.version)
+			t.mockAggrPool.EXPECT().GetAggregatationByRootAndCommittee(dataRoot, uint64(8), uint64(3)).Return(attestation)
 
-	req := httptest.NewRequestWithContext(t.T().Context(), http.MethodGet, "/eth/v2/validator/aggregate_attestation?attestation_data_root="+dataRoot.String()+"&slot=8&committee_index=3", nil)
-	_, err := t.apiHandler.GetEthV2ValidatorAggregateAttestation(httptest.NewRecorder(), req)
-	var endpointErr *beaconhttp.EndpointError
-	t.Require().ErrorAs(err, &endpointErr)
-	t.Require().Equal(http.StatusServiceUnavailable, endpointErr.Code)
-	t.Require().ErrorContains(err, "optimistic")
+			req := httptest.NewRequestWithContext(t.T().Context(), http.MethodGet, "/eth/v2/validator/aggregate_attestation?attestation_data_root="+dataRoot.String()+"&slot=8&committee_index=3", nil)
+			response, err := t.apiHandler.GetEthV2ValidatorAggregateAttestation(httptest.NewRecorder(), req)
+			if tc.code == http.StatusOK {
+				t.Require().NoError(err)
+				t.Require().Same(attestation, response.Data)
+				return
+			}
+			var endpointErr *beaconhttp.EndpointError
+			t.Require().ErrorAs(err, &endpointErr)
+			t.Require().Equal(tc.code, endpointErr.Code)
+			t.Require().ErrorContains(err, "optimistic")
+		})
+	}
 }
 
 func TestValidator(t *testing.T) {

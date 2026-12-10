@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/gossip"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/validator/committee_subscription/mock_services"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -265,15 +267,36 @@ func TestBeaconCommitteeSubscriptionRejectsInvalidCommitteeCount(t *testing.T) {
 	}
 }
 
-// A sync committee contribution for an optimistic block is a 503.
+// A sync committee contribution for an optimistic block is a 503 at every fork.
 func TestGetSyncCommitteeContributionRefusesOptimisticBlock(t *testing.T) {
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	fcu.IsRootOptimisticVal = true
+	optimisticRoot, validRoot := common.Hash{1}, common.Hash{2}
+	for _, tc := range []struct {
+		name  string
+		gloas bool
+		root  common.Hash
+		code  int
+	}{
+		{name: "optimistic", root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic", root: validRoot, code: http.StatusOK},
+		{name: "optimistic at a Gloas slot", gloas: true, root: optimisticRoot, code: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			if tc.gloas {
+				cfg := handler.beaconChainCfg
+				cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 1, 1, 1, 1, 1
+				cfg.InitializeForkSchedule()
+			}
+			fcu.IsRootOptimisticFn = func(root common.Hash) bool { return root == optimisticRoot }
 
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
-		"/eth/v1/validator/sync_committee_contribution?slot=32&subcommittee_index=0&beacon_block_root=0x0102030405060708000000000000000000000000000000000000000000000000", http.NoBody))
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/validator/sync_committee_contribution?slot=32&subcommittee_index=0&beacon_block_root=%s", tc.root), http.NoBody))
 
-	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "optimistic")
+			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+			if tc.code != http.StatusOK {
+				require.Contains(t, recorder.Body.String(), "optimistic")
+			}
+		})
+	}
 }

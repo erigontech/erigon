@@ -837,7 +837,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
-	if err := a.refuseOptimisticBlock(clversion, attestationData.BeaconBlockRoot); err != nil {
+	if err := a.refuseOptimisticBlock(attestationData.BeaconBlockRoot); err != nil {
 		return nil, err
 	}
 

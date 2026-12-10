@@ -86,6 +86,7 @@ type ForkChoiceStorageMock struct {
 	ParticipationVal map[uint64]*solid.ParticipationBitList
 
 	IsRootOptimisticVal bool
+	IsRootOptimisticFn  func(common.Hash) bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
 	StateAtSlotVal                                     map[uint64]*state.CachingBeaconState
@@ -996,6 +997,9 @@ func (f *ForkChoiceStorageMock) ProcessAttestingIndicies(
 }
 
 func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
+	if f.IsRootOptimisticFn != nil {
+		return f.IsRootOptimisticFn(root)
+	}
 	return f.IsRootOptimisticVal
 }
 

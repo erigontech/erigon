@@ -7568,27 +7568,52 @@ func TestGetEthV1ValidatorAttestationDataPinsOnlyFromElectra(t *testing.T) {
 	}
 }
 
-// Attestation data for an optimistic block is a 503, and is not pinned for aggregation.
+// Attestation data for an optimistic block is a 503 at every fork, and is not pinned for aggregation.
 func TestGetEthV1ValidatorAttestationDataRefusesOptimisticBlock(t *testing.T) {
 	const attestationSlot = uint64(10)
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	cfg := handler.beaconChainCfg
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
-	cfg.FuluForkEpoch, cfg.GloasForkEpoch = cfg.FarFutureEpoch, cfg.FarFutureEpoch
-	cfg.InitializeForkSchedule()
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentSlot().Return(attestationSlot).AnyTimes()
-	handler.ethClock = clock
-	handler.attestationProducer = cachedAttestationDataProducer{data: solid.AttestationData{Slot: attestationSlot}, cached: true}
-	handler.aggregatePool = aggregation_mock.NewMockAggregationPool(gomock.NewController(t))
-	fcu.IsRootOptimisticVal = true
+	optimisticRoot, validRoot := common.Hash{1}, common.Hash{2}
+	for _, tc := range []struct {
+		name  string
+		gloas bool
+		root  common.Hash
+		code  int
+	}{
+		{name: "optimistic", root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic", root: validRoot, code: http.StatusOK},
+		{name: "optimistic at a Gloas slot", gloas: true, root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic at a Gloas slot", gloas: true, root: validRoot, code: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+			cfg := handler.beaconChainCfg
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+			cfg.FuluForkEpoch, cfg.GloasForkEpoch = cfg.FarFutureEpoch, cfg.FarFutureEpoch
+			if tc.gloas {
+				cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
+			}
+			cfg.InitializeForkSchedule()
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(attestationSlot).AnyTimes()
+			handler.ethClock = clock
+			data := solid.AttestationData{Slot: attestationSlot, BeaconBlockRoot: tc.root}
+			handler.attestationProducer = cachedAttestationDataProducer{data: data, cached: true}
+			aggregatePool := aggregation_mock.NewMockAggregationPool(gomock.NewController(t))
+			if tc.code == http.StatusOK {
+				aggregatePool.EXPECT().PinAttestationData(&data).Return(nil).Times(1)
+			}
+			handler.aggregatePool = aggregatePool
+			fcu.IsRootOptimisticFn = func(root common.Hash) bool { return root == optimisticRoot }
 
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
-		fmt.Sprintf("/eth/v1/validator/attestation_data?slot=%d", attestationSlot), http.NoBody))
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/validator/attestation_data?slot=%d", attestationSlot), http.NoBody))
 
-	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "optimistic")
+			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+			if tc.code != http.StatusOK {
+				require.Contains(t, recorder.Body.String(), "optimistic")
+			}
+		})
+	}
 }
 
 // A requested slot far ahead must be rejected before the head state is advanced slot by slot to it.

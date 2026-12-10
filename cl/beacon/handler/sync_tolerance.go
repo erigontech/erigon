@@ -23,7 +23,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
@@ -46,13 +45,8 @@ func (a *ApiHandler) refuseLaggingHead() error {
 	return nil
 }
 
-// refuseOptimisticBlock is the 503 that attestation data, aggregates and sync committee contributions get before Gloas
-// when the block they vote for is optimistic. From Gloas, optimism depends on the payload variant; gloasAttestationIndex
-// checks it for attestation data.
-func (a *ApiHandler) refuseOptimisticBlock(version clparams.StateVersion, root common.Hash) error {
-	if version.AfterOrEqual(clparams.GloasVersion) {
-		return nil
-	}
+// refuseOptimisticBlock returns a 503 when the block at root is optimistic, checking a Gloas block as PENDING.
+func (a *ApiHandler) refuseOptimisticBlock(root common.Hash) error {
 	if a.forkchoiceStore.IsRootOptimistic(root) {
 		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("beacon block root %x is optimistic", root))
 	}
