@@ -385,6 +385,8 @@ func (txw *BlobTxWrapper) RawSignatureValues() (*uint256.Int, *uint256.Int, *uin
 
 func (txw *BlobTxWrapper) cachedSender() (accounts.Address, bool) { return txw.Tx.cachedSender() }
 
+func (txw *BlobTxWrapper) setCachedHash(h *common.Hash) { txw.Tx.setCachedHash(h) }
+
 func (txw *BlobTxWrapper) Sender(s Signer) (accounts.Address, error) { return txw.Tx.Sender(s) }
 
 func (txw *BlobTxWrapper) GetSender() (accounts.Address, bool) { return txw.Tx.GetSender() }

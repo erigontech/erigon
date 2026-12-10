@@ -817,7 +817,7 @@ func newStateAheadOfTxNums(t *testing.T, invalidExecutionProgress, keepChangeset
 	return m, chainPack, truncateTxNumsBelowCommitment(t, m, invalidExecutionProgress, keepChangesets)
 }
 
-func newExecutedTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func newExecutedTransferChain(t *testing.T, opts ...execmoduletester.Option) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	privKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -828,7 +828,7 @@ func newExecutedTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester,
 			senderAddr: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 		},
 	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey))
+	m := execmoduletester.New(t, append(opts, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey))...)
 	chainPack, err := m.GenerateChain(10, func(i int, b *blockgen.BlockGen) {
 		tx, err := types.SignTx(
 			types.NewTransaction(uint64(i), senderAddr, uint256.NewInt(1_000), 50000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil),
@@ -2087,7 +2087,6 @@ func TestAssembleBlockAmsterdamForkTransition(t *testing.T) {
 		t,
 		execmoduletester.WithTxPool(),
 		execmoduletester.WithChainConfig(cfg),
-		execmoduletester.WithExperimentalBAL(),
 	)
 	txpool := m.TxPoolGrpcServer
 
@@ -3599,7 +3598,6 @@ func TestBALDrivenComputeAheadRemovesTouchedEmptyAccount(t *testing.T) {
 						empty:      tc.account,
 					},
 				}),
-				execmoduletester.WithExperimentalBAL(),
 				execmoduletester.WithAlwaysGenerateChangesets(false),
 				// Blocks 1 and 2 are compute-ahead candidates; block 2 touches the empty account.
 				execmoduletester.WithMaxReorgDepth(1),
@@ -3658,7 +3656,6 @@ func TestBALDrivenComputeAheadWipesStorageOfCreatedAccount(t *testing.T) {
 				target:     {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x09")}},
 			},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		// Blocks 1 and 2 are compute-ahead candidates; block 2 creates the target.
 		execmoduletester.WithMaxReorgDepth(1),
@@ -3726,7 +3723,6 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 			Config: chain.AllProtocolChanges, // Amsterdam-at-0 → every block carries a BAL
 			Alloc:  types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1 * common.Ether)}},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		execmoduletester.WithMaxReorgDepth(maxReorgDepth),
 	)
@@ -3829,7 +3825,12 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 // corrupted number) must be rejected, not treated as a genesis reset.
 func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	ctx := t.Context()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges}))
+	m, blocks := execmoduletester.NewWithExecLag(t, 1, 0)
+	executed, pending := blocks.Blocks[0], blocks.TopBlock
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, pending.Hash())
+		return nil
+	}))
 	fakeHeader := m.Genesis.Header()
 	fakeHeader.Extra = []byte("not the genesis")
 	fakeBlock := types.NewBlockWithHeader(fakeHeader, nil)
@@ -3840,6 +3841,7 @@ func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	fcu, err := m.UpdateForkChoice(ctx, fakeBlock.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
+	require.Equal(t, executed.Hash(), fcu.LatestValidHash)
 }
 
 // TestPreCancunMetamorphicSelfDestructSequence guards the pre-EIP-6780

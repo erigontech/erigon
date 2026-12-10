@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -281,7 +283,7 @@ type SharedDomains struct {
 	// branchCache is the aggregator-scoped commitment cache consulted after local
 	// and parent memory. It is nil when the shared branch cache is disabled or
 	// unavailable.
-	branchCache *commitment.BranchCache
+	branchCache *branchcache.BranchCache
 
 	// collector is the process-level KV-read metrics collector (aggregator
 	// scope). Finished per-worker metrics are sent here (ownership transfer)
@@ -302,7 +304,7 @@ type SharedDomains struct {
 	// miss pressure. nil when branchCache is nil or the adaptive layer is disabled.
 	// Its miss callback is wired via Bind in EnableParaTrieDB; OnBlockComplete fires
 	// from Commit using the in-flight (pre-Commit) tx.
-	adaptivePinController *commitment.AdaptivePinController
+	adaptivePinController *branchcache.AdaptivePinController
 }
 
 // cacheUnwindState records the lowest boundary that the next durable cache
@@ -371,8 +373,8 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 	// aggregator). The duck-typed BranchCacheProvider lookup avoids
 	// importing db/state directly — db/state already imports execctx, so
 	// the reverse import would create a cycle.
-	var branchCache *commitment.BranchCache
-	if p, ok := tx.AggTx().(commitment.BranchCacheProvider); ok && o.useSharedBranchCache {
+	var branchCache *branchcache.BranchCache
+	if p, ok := tx.AggTx().(branchcache.BranchCacheProvider); ok && o.useSharedBranchCache {
 		branchCache = p.BranchCache()
 	}
 	sd.branchCache = branchCache
@@ -383,7 +385,7 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 
 	// The pin controller is aggregator-scoped (co-located with branchCache) so pin
 	// residency ages by block-access recency across all SharedDomains, not per-SD.
-	if p, ok := tx.AggTx().(commitment.AdaptivePinControllerProvider); ok && o.useSharedBranchCache {
+	if p, ok := tx.AggTx().(branchcache.AdaptivePinControllerProvider); ok && o.useSharedBranchCache {
 		sd.adaptivePinController = p.AdaptivePinController()
 	}
 
@@ -764,6 +766,10 @@ func (sd *SharedDomains) AsPutDelWithDiff(tx kv.TemporalTx, diff *kv.DomainDiff)
 	return &commitmentDiffPutDel{temporalPutDel{sd, tx}, diff}
 }
 
+type LatestInDBWalker interface {
+	WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error
+}
+
 // commitmentDiffSwapper must be implemented by every mem batch behind
 // SharedDomains: the only alternative is redirecting all domain writers,
 // which is unsafe now that DomainPut takes no lock.
@@ -828,6 +834,23 @@ func (sd *SharedDomains) GetDiffset(tx kv.RwTx, blockHash common.Hash, blockNumb
 		return sd.parent.GetDiffset(tx, blockHash, blockNumber)
 	}
 	return d, ok, err
+}
+
+// DiffsetHashes returns the hashes of the blocks at blockNumber that have a diffset,
+// from the same places GetDiffset reads.
+func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.Hash, error) {
+	hashes, err := changeset.ReadDiffSetHashes(tx, blockNumber)
+	if err != nil {
+		return nil, err
+	}
+	for s := sd; s != nil; s = s.parent {
+		for _, h := range s.mem.DiffsetHashes(blockNumber) {
+			if !slices.Contains(hashes, h) {
+				hashes = append(hashes, h)
+			}
+		}
+	}
+	return hashes, nil
 }
 
 // Unwind drops [txNumUnwindTo, ∞)
@@ -1020,9 +1043,9 @@ func InitStateCacheVersion(ctx context.Context, db kv.RoDB, sc *cache.StateCache
 // PrintCacheStats logs the state cache hit/miss counters and resets them.
 // No-op when the cache is disabled. The cache is an SD-internal detail, so
 // callers observe it through SD rather than reaching for the cache directly.
-func (sd *SharedDomains) PrintCacheStats() {
+func (sd *SharedDomains) PrintCacheStats(lvl log.Lvl) {
 	if sd.stateCache != nil {
-		sd.stateCache.PrintStatsAndReset()
+		sd.stateCache.PrintStatsAndReset(lvl)
 	}
 }
 
@@ -1274,12 +1297,11 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		if ttx, ok := tx.(kv.TemporalTx); ok {
 			provider := func(contractHash []byte, budget int) map[string][]byte {
 				m := map[string][]byte{}
-				c, cerr := ttx.CursorDupSort(kv.TblCommitmentVals)
-				if cerr != nil {
+				walker, ok := ttx.AggTx().(LatestInDBWalker)
+				if !ok {
 					return m
 				}
-				defer c.Close()
-				evenFrom, evenTo, oddFrom, oddTo := commitment.ContractTrunkKeyRanges(commitment.ContractNibbles(contractHash))
+				evenFrom, evenTo, oddFrom, oddTo := branchcache.ContractTrunkKeyRanges(branchcache.ContractNibbles(contractHash))
 				// Bound the scan by what this step can pin — gathering further is
 				// pure waste on the Commit path, and a key left out of the hint
 				// still resolves authoritatively through pinBranchResolver. A nil
@@ -1287,21 +1309,12 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 				// stop immediately.
 				scanned := 0
 				scan := func(from, to []byte) {
-					for k, v, err := c.Seek(from); k != nil; k, v, err = c.NextNoDup() {
-						if err != nil {
-							return // best-effort residency hint: keep what was gathered
-						}
-						if to != nil && bytes.Compare(k, to) >= 0 {
-							return
-						}
-						if len(v) < 8 {
-							continue
-						}
-						m[string(k)] = bytes.Clone(v[8:])
-						if scanned += len(k) + len(v); scanned >= budget {
-							return
-						}
-					}
+					// best-effort residency hint: on error keep what was gathered
+					_ = walker.WalkLatestInDB(kv.CommitmentDomain, from, to, tx, func(k, v []byte) bool {
+						m[string(k)] = v
+						scanned += len(k) + len(v)
+						return scanned < budget
+					})
 				}
 				scan(evenFrom, evenTo)
 				scan(oddFrom, oddTo)
@@ -1886,10 +1899,15 @@ func (sd *SharedDomains) HistorySeek(domain kv.Domain, key []byte, ts uint64) (v
 //   - user can append k2 into k1, then underlying methods will not preform append
 //   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte) error {
-	return sd.domainPut(domain, roTx, k, v, txNum, prevVal)
+	return sd.domainPut(domain, roTx, k, v, txNum, prevVal, sd.mem.DomainPut)
 }
 
-func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte) error {
+// DomainPutOwned is DomainPut that keeps v instead of a copy; see kv.TemporalMemBatch.DomainPutOwned.
+func (sd *SharedDomains) DomainPutOwned(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainPut(domain, roTx, k, v, txNum, prevVal, sd.mem.DomainPutOwned)
+}
+
+func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, put func(kv.Domain, string, []byte, uint64, []byte) error) error {
 	if v == nil {
 		return fmt.Errorf("DomainPut: %s, trying to put nil value. not allowed", domain)
 	}
@@ -1906,7 +1924,7 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 	// sd.mem and is published to the cache only after a successful Commit;
 	// publishing it earlier could expose uncommitted, fork-specific state.
 
-	return sd.mem.DomainPut(domain, ks, v, txNum, prevVal)
+	return put(domain, ks, v, txNum, prevVal)
 }
 
 // resolvePrevVal runs DomainPut's shared prologue: touches ks for the
@@ -1932,6 +1950,15 @@ func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k 
 //   - user can append k2 into k1, then underlying methods will not preform append
 //   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainDel(domain, tx, k, txNum, prevVal, true)
+}
+
+// DeleteAccountNoCascade deletes an account without removing its storage and code: the caller removes them.
+func (sd *SharedDomains) DeleteAccountNoCascade(tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainDel(kv.AccountsDomain, tx, k, txNum, prevVal, false)
+}
+
+func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte, cascade bool) error {
 	ks := string(k)
 	if !sd.disableInlineTouchKey {
 		sd.sdCtx.TouchKey(domain, ks, nil)
@@ -1948,7 +1975,7 @@ func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	// Deleting an account cascades to its storage and code — run before the
 	// absent-key skip so leftover storage/code is still wiped even if the
 	// account itself is already gone.
-	if domain == kv.AccountsDomain {
+	if cascade && domain == kv.AccountsDomain {
 		if err := sd.DomainDelPrefix(kv.StorageDomain, tx, k, txNum); err != nil {
 			return err
 		}

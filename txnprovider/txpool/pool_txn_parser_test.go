@@ -652,6 +652,41 @@ func TestParseTransactionRejectsEmptyBlobHashes(t *testing.T) {
 	}
 }
 
+func TestParseTransactionRejectsInvalidFrameNonceKeysBeforePoolPolicy(t *testing.T) {
+	chainID := uint256.NewInt(1)
+	for _, tc := range []struct {
+		name    string
+		wrapped bool
+	}{
+		{"unwrapped", false},
+		{"wrapped", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := &types.FrameTransaction{
+				ChainID:   *chainID,
+				NonceKeys: []uint256.Int{{2}, {1}},
+				Frames:    []types.Frame{{Mode: types.FrameSender}},
+			}
+			var encoded bytes.Buffer
+			if tc.wrapped {
+				frame.BlobVersionedHashes = []common.Hash{{1}}
+				wrapper := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
+				require.NoError(t, wrapper.MarshalBinaryWrapped(&encoded))
+			} else {
+				require.NoError(t, frame.MarshalBinary(&encoded))
+			}
+			ctx := NewTxnParseContext(*chainID).WithPoolRules()
+			ctx.WithSender(false)
+			var slot TxnSlot
+			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, true /* wrappedWithBlobs */, nil)
+			require.ErrorIs(t, err, ErrParseTxn)
+			require.NotErrorIs(t, err, ErrRejected)
+			require.ErrorContains(t, err, "nonce keys not strictly increasing")
+			require.Empty(t, slot.BlobBundles)
+		})
+	}
+}
+
 func TestParseTransactionsRejectsTrailingBlobWrapperBytes(t *testing.T) {
 	chainID := uint256.NewInt(5)
 	wrapper := types.MakeV1WrappedBlobTxn(chainID)
@@ -1006,4 +1041,29 @@ func TestKnownWrappedBlobTxnRejectedBeforeBlobs(t *testing.T) {
 	_, err := ctx.ParseTransaction(wrapperBuf.Bytes(), 0, &slot, nil, false, true, func([]byte) error { return ErrRejected })
 	require.ErrorIs(t, err, ErrRejected)
 	require.Empty(t, slot.BlobBundles)
+}
+
+func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(strconv.FormatBool(wrapped), func(t *testing.T) {
+			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame.Frames[0].Data = []byte{1, 2, 3}
+			var encoded bytes.Buffer
+			if wrapped {
+				frame.BlobVersionedHashes = []common.Hash{{1}}
+				w := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
+				require.NoError(t, w.MarshalBinaryWrapped(&encoded))
+			} else {
+				require.NoError(t, frame.MarshalBinary(&encoded))
+			}
+			ctx := NewTxnParseContext(*uint256.NewInt(1))
+			var slot TxnSlot
+			sender := make([]byte, 20)
+			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, sender, false, wrapped, nil)
+			require.NoError(t, err)
+			private, err := warmupCopy(slot.Txn, encoded.Bytes(), new(bytes.Buffer))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash(slot.IDHash), private.Hash())
+		})
+	}
 }

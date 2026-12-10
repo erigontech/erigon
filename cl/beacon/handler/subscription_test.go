@@ -20,16 +20,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
-	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
@@ -68,7 +69,8 @@ func postBeaconCommitteeSubscription(t *testing.T, handler *ApiHandler) int {
 // state must not report the condition as an internal error.
 func TestBeaconCommitteeSubscriptionIsUnavailableWhileSyncing(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.syncedData.UnsetHeadState()
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
 	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
@@ -80,12 +82,12 @@ func TestBeaconCommitteeSubscriptionIsUnavailableWhileSyncing(t *testing.T) {
 
 func TestBeaconCommitteeSubscriptionRecordsAttachedValidatorsBeforeSubscribing(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
-	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).Return(synced_data.ErrNotSynced)
+	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).Return(errors.New("subscription failed"))
 	handler.committeeSub = committeeSub
-	body, err := json.Marshal([]*cltypes.BeaconCommitteeSubscription{{ValidatorIndex: 7}, {ValidatorIndex: 8}})
+	body, err := json.Marshal([]*cltypes.BeaconCommitteeSubscription{{ValidatorIndex: 7, CommitteesAtSlot: 1}, {ValidatorIndex: 8, CommitteesAtSlot: 1}})
 	require.NoError(t, err)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
@@ -93,27 +95,15 @@ func TestBeaconCommitteeSubscriptionRecordsAttachedValidatorsBeforeSubscribing(t
 
 	handler.mux.ServeHTTP(recorder, request)
 
-	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, http.StatusInternalServerError, recorder.Code)
 	require.ElementsMatch(t, []uint64{7, 8}, validatorParams.GetValidators())
 	_, found := validatorParams.GetFeeRecipient(7)
 	require.False(t, found)
 }
 
-func TestBeaconCommitteeSubscriptionReportsOtherFailuresAsInternalError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-
-	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
-	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
-		Return(errors.New("subnet computation blew up")).AnyTimes()
-	handler.committeeSub = committeeSub
-
-	require.Equal(t, http.StatusInternalServerError, postBeaconCommitteeSubscription(t, handler))
-}
-
 func TestBeaconCommitteeSubscriptionSucceedsWhenSynced(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
 	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
@@ -125,8 +115,8 @@ func TestBeaconCommitteeSubscriptionSucceedsWhenSynced(t *testing.T) {
 
 // The subnets come from the request, so a syncing node subscribes too, and the endpoint has no 503 response.
 func TestSyncCommitteeSubscriptionSucceedsWhileSyncing(t *testing.T) {
-	_, _, _, _, _, handler, _, syncedDataMgr, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	syncedDataMgr.(*sync_mock_services.MockSyncedData).EXPECT().Syncing().Return(true).AnyTimes()
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.syncedData.UnsetHeadState()
 	ctrl := gomock.NewController(t)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameSyncCommittee(0), gomock.Any()).Return(nil).Times(1)
@@ -141,7 +131,7 @@ func TestSyncCommitteeSubscriptionSucceedsWhileSyncing(t *testing.T) {
 }
 
 func TestSyncCommitteeSubscriptionRecordsAttachedValidatorWhenExpired(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	require.Equal(t, http.StatusOK, postSyncCommitteeSubscriptions(t, handler, []ValidatorSyncCommitteeSubscriptionsRequest{{
 		ValidatorIndex:        7,
@@ -220,6 +210,57 @@ func TestSyncCommitteeSubscriptionRejectsInvalidIndices(t *testing.T) {
 				{ValidatorIndex: 2, SyncCommitteeIndicies: []string{index}, UntilEpoch: 1_000_000},
 			}))
 			require.Empty(t, validatorParams.GetValidators())
+		})
+	}
+}
+
+func TestBeaconCommitteeSubscriptionRejectsMissingFields(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{name: "empty element", body: `[{}]`},
+		{name: "missing is_aggregator", body: `[{"validator_index":"1","committee_index":"0","committees_at_slot":"1","slot":"1"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+			handler.committeeSub = mock_services.NewMockCommitteeSubscribe(gomock.NewController(t))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+				"/eth/v1/validator/beacon_committee_subscriptions", strings.NewReader(tc.body))
+
+			handler.mux.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "missing a required field")
+			require.Empty(t, validatorParams.GetValidators())
+		})
+	}
+}
+
+func TestBeaconCommitteeSubscriptionRejectsInvalidCommitteeCount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sub  cltypes.BeaconCommitteeSubscription
+	}{
+		{"zero committees", cltypes.BeaconCommitteeSubscription{ValidatorIndex: 1, CommitteeIndex: 0, CommitteesAtSlot: 0, Slot: 1, IsAggregator: true}},
+		{"index at count", cltypes.BeaconCommitteeSubscription{ValidatorIndex: 1, CommitteeIndex: 4, CommitteesAtSlot: 4, Slot: 1, IsAggregator: true}},
+		{"index above count", cltypes.BeaconCommitteeSubscription{ValidatorIndex: 1, CommitteeIndex: 5, CommitteesAtSlot: 4, Slot: 1, IsAggregator: true}},
+		{"count above max", cltypes.BeaconCommitteeSubscription{ValidatorIndex: 1, CommitteeIndex: 0, CommitteesAtSlot: math.MaxUint64, Slot: 1, IsAggregator: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+			committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
+			committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).Times(0)
+			handler.committeeSub = committeeSub
+
+			valid := cltypes.BeaconCommitteeSubscription{ValidatorIndex: 2, CommitteeIndex: 0, CommitteesAtSlot: 1, Slot: 1, IsAggregator: true}
+			body, err := json.Marshal([]*cltypes.BeaconCommitteeSubscription{&tc.sub, &valid})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+				"/eth/v1/validator/beacon_committee_subscriptions", bytes.NewReader(body))
+			handler.mux.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
 		})
 	}
 }

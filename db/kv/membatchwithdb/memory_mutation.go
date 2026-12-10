@@ -96,6 +96,22 @@ func (d *tableDeletions) isDupDeleted(key, value []byte) bool {
 	return ok
 }
 
+func (d *tableDeletions) deletedDups() []entry {
+	dups := d.dups.Load()
+	if dups == nil {
+		return nil
+	}
+	var pairs []entry
+	dups.Range(func(k, values any) bool {
+		values.(*sync.Map).Range(func(v, _ any) bool {
+			pairs = append(pairs, entry{k: []byte(k.(string)), v: []byte(v.(string))})
+			return true
+		})
+		return true
+	})
+	return pairs
+}
+
 func (d *tableDeletions) isTableCleared() bool {
 	return d != nil && d.cleared.Load()
 }
@@ -648,7 +664,11 @@ func (m *MemoryMutation) Delete(table string, k []byte) error {
 	return m.memTx.Delete(table, k)
 }
 
-func (m *MemoryMutation) deleteDup(table string, k, v []byte) {
+func (m *MemoryMutation) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
+	return deleteRange(m, table, from, to, limit)
+}
+
+func (m *MemoryMutation) deleteDup(table string, k, v []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := m.tableDeletionsLocked(table)
@@ -663,6 +683,12 @@ func (m *MemoryMutation) deleteDup(table string, k, v []byte) {
 		dups.Store(string(k), values)
 	}
 	values.(*sync.Map).Store(string(v), struct{}{})
+	c, err := m.memTx.RwCursorDupSort(table)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.DeleteExact(k, v)
 }
 
 func (m *MemoryMutation) Commit() error {
@@ -760,6 +786,9 @@ func (m *MemoryMutation) Flush(ctx context.Context, tx kv.RwTx) error {
 			})
 		}
 		if err != nil {
+			return err
+		}
+		if err := deleteExactPairs(tx, bucket, d.deletedDups()); err != nil {
 			return err
 		}
 	}
@@ -894,6 +923,7 @@ func (m *MemoryMutation) Diff() (*MemoryDiff, error) {
 	memDiff := &MemoryDiff{
 		diff:           make(map[table][]entry),
 		deletedEntries: make(map[string][]string),
+		deletedDups:    make(map[string][]entry),
 	}
 	// Obtain buckets touched.
 	buckets, err := m.memTx.ListTables()
@@ -909,6 +939,9 @@ func (m *MemoryMutation) Diff() (*MemoryDiff, error) {
 				memDiff.deletedEntries[bucket] = append(memDiff.deletedEntries[bucket], key.(string))
 				return true
 			})
+		}
+		if pairs := d.deletedDups(); len(pairs) > 0 {
+			memDiff.deletedDups[bucket] = pairs
 		}
 	}
 	// Iterate over each bucket and apply changes accordingly.
@@ -1468,11 +1501,11 @@ func (td temporaldb) MaxPrunableStepsBacklog() uint64 {
 	return 0
 }
 
-func (td temporaldb) BuildFiles2(context.Context, kv.Step, kv.Step, kv.FinalityContext, bool) error {
+func (td temporaldb) BuildFiles2(context.Context, kv.Step, kv.Step, uint64, bool) error {
 	return errors.New("memory temporal db does not support state file maintenance")
 }
 
-func (td temporaldb) BuildFilesInBackground(kv.FinalityContext) chan struct{} {
+func (td temporaldb) BuildFilesInBackground(uint64) chan struct{} {
 	finished := make(chan struct{})
 	close(finished)
 	return finished
@@ -1482,7 +1515,7 @@ func (td temporaldb) BuildMissedAccessors(context.Context, int, ...kv.BuildAcces
 	return errors.New("memory temporal db does not support state file maintenance")
 }
 
-func (td temporaldb) CollateAndPrune(context.Context, func(kv.TemporalRwTx) (kv.FinalityContext, error)) (bool, <-chan struct{}, error) {
+func (td temporaldb) CollateAndPrune(context.Context, func(kv.TemporalRwTx) (uint64, error)) (bool, <-chan struct{}, error) {
 	finished := make(chan struct{})
 	close(finished)
 	return false, finished, nil

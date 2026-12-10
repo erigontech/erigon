@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -49,12 +50,11 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
-var unboundedFinalityCtx = execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)
+const collateAll = uint64(math.MaxUint64)
 
 func NewTest(dirs datadir.Dirs) state.AggOpts { //nolint:gocritic
 	return state.NewTest(dirs)
@@ -933,12 +933,9 @@ func requireNoCommitmentStepAbove(t *testing.T, rwTx kv.TemporalRwTx, maxStep ui
 
 	offending := 0
 	var exampleStep uint64
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
-			continue
-		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			if offending == 0 {
 				exampleStep = step
@@ -957,9 +954,9 @@ func requireNoCommitmentStepAbove(t *testing.T, rwTx kv.TemporalRwTx, maxStep ui
 // drives in production. It splits the unwind of a step-boundary-crossing range
 // between two SharedDomains: sd1 carries the step-0 slice and sd2 carries the
 // step-1 slice. Merging sd2 into sd1 must preserve every (key, step) entry so
-// the subsequent Flush deletes orphan values-table rows on both sides of the
-// boundary. Under the pre-fix Merge, the collapsed (one-entry-per-real-key)
-// map would have dropped one step per key, leaving step-1 orphans.
+// the subsequent Flush puts back the step-0 value at the unwind target. Under
+// the pre-fix Merge, the collapsed (one-entry-per-real-key) map kept only the
+// step-1 entry per key, so Flush put back a value newer than the target.
 func TestSharedDomain_MergeUnwindAcrossStepBoundary(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -1088,12 +1085,9 @@ func TestSharedDomain_MergeUnwindAcrossStepBoundary(t *testing.T) {
 		defer c.Close()
 		offending := 0
 		var exampleStep uint64
-		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+		for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 			require.NoError(err)
-			if len(v) < 8 {
-				continue
-			}
-			step := ^binary.BigEndian.Uint64(v[:8])
+			step := ^binary.BigEndian.Uint64(k)
 			if step > maxStep {
 				if offending == 0 {
 					exampleStep = step
@@ -1216,12 +1210,9 @@ func TestSharedDomain_UnwindAcrossStepBoundary(t *testing.T) {
 	require.NoError(err)
 	defer c.Close()
 	offending := 0
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
-			continue
-		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			offending++
 		}
@@ -1235,14 +1226,11 @@ func TestSharedDomain_UnwindAcrossStepBoundary(t *testing.T) {
 // analogue of TestSharedDomain_RepeatedUnwindAcrossStepBoundary — PR review
 // correctly raised that deletes go through a slightly different on-disk
 // shape than live writes and deserve their own coverage. The forward flush
-// emits a tombstone dup (`^step || nil`, 8 bytes) rather than `^step || v`,
-// and getLatestFromDb treats a first-dup whose value is 8 bytes long as
-// "key absent". If the SharedDomains Flush path drops the delete-diff when
-// collapsing `unwindChangeset`, the step-1 tombstone survives in MDBX —
-// and because ^1 sorts before ^0 in DupSort, the orphan tombstone becomes
-// the new "latest" even though the older step-0 entry was restored. The
-// account then appears deleted rather than being returned to its
-// pre-unwind value.
+// emits a tombstone: a `^step + addr` row with an empty value, which
+// getLatestFromDb treats as "key absent". If the SharedDomains Flush path
+// keeps only the step-1 diff when collapsing `unwindChangeset`, the unwind
+// removes the tombstone but keeps the step-0 row, so the account gets its
+// block-5 value back instead of its block-0 value.
 //
 // The test must go through doms.Unwind()+doms.Flush() (not rwTx.Unwind
 // directly) because the buggy code paths live in TemporalMemBatch.Unwind
@@ -1291,9 +1279,9 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	//   block 0 (step 0): write addr = {nonce=1, balance=100}
 	//   block 5 (step 0): overwrite addr = {nonce=2, balance=200}
 	//   block 15 (step 1): delete addr
-	// After Flush, MDBX has two dups for addr:
-	//   (^0, acc2)       — current step-0 value (acc1 was replaced by acc2)
-	//   (^1, tombstone)  — the delete tombstone at step 1 (just 8 bytes)
+	// After Flush, MDBX has two rows for addr:
+	//   ^0 + addr -> acc2   — current step-0 value (acc1 was replaced by acc2)
+	//   ^1 + addr -> empty  — the delete tombstone at step 1
 	acc1 := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)}
 	acc2 := accounts.Account{Nonce: 2, Balance: *uint256.NewInt(200)}
 	acc1Bytes := accounts.SerialiseV3(&acc1)
@@ -1345,40 +1333,29 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	require.NoError(doms.Flush(ctx, rwTx))
 
 	// Assertion 1: addr must be restored to acc1 (the block-0 value).
-	// Pre-fix failure mode: TemporalMemBatch.Unwind collapses both diff
-	// entries into the same "addr" map key; only one survives (the
-	// sorted-last one, which is the step-0 entry). Flush replays only
-	// that one, leaving the step-1 tombstone in MDBX. DupSort orders
-	// dups by their raw bytes, so (^1, tombstone) sorts before (^0, acc1);
-	// SeekExact returns the tombstone, getLatestFromDb sees an 8-byte
-	// value, and the caller reads "addr is absent" instead of acc1.
 	v, _, err = rwTx.GetLatest(kv.AccountsDomain, addr, kv.GetLatestOptions{})
 	require.NoError(err)
-	require.NotEmptyf(v,
-		"post-unwind: addr must be restored (got empty slice — step-1 tombstone "+
-			"was not cleaned up; getLatestFromDb reads it as 'deleted')")
+	require.NotEmpty(v, "post-unwind: addr must be restored")
 	var post accounts.Account
 	require.NoError(accounts.DeserialiseV3(&post, v))
 	require.Equal(uint64(1), post.Nonce,
-		"post-unwind: nonce must be block-0 value (1); got %d — restore wrote "+
-			"wrong step entry or was shadowed by a stale higher-step tombstone",
-		post.Nonce)
+		"post-unwind: nonce must be the block-0 value; 2 means that the step-0 diff was lost")
 	require.Equal(uint64(100), post.Balance.Uint64())
 
 	// Assertion 2: no addr rows with step > unwindTarget/stepSize. This
 	// is the direct orphan-tombstone check — the ^1 tombstone must be gone.
 	maxStep := unwindTarget / stepSize
-	c, err := rwTx.CursorDupSort(kv.TblAccountVals)
+	c, err := rwTx.Cursor(kv.TblAccountVals)
 	require.NoError(err)
 	defer c.Close()
 	offending := 0
 	var exampleStep uint64
-	for k, v, err := c.SeekExact(addr); k != nil; k, v, err = c.NextDup() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		require.NoError(err)
-		if len(v) < 8 {
+		if !bytes.Equal(k[8:], addr) {
 			continue
 		}
-		step := ^binary.BigEndian.Uint64(v[:8])
+		step := ^binary.BigEndian.Uint64(k)
 		if step > maxStep {
 			if offending == 0 {
 				exampleStep = step
@@ -1387,7 +1364,7 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 		}
 	}
 	require.Zerof(offending,
-		"post-unwind: addr has %d dups at step > %d (example step %d); "+
+		"post-unwind: addr has %d rows at step > %d (example step %d); "+
 			"step-1 tombstone for the deleted account was not cleaned up",
 		offending, maxStep, exampleStep)
 }
@@ -1472,7 +1449,7 @@ func TestSharedDomain_StorageIter(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	err = db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, maxTx-stepSize, unboundedFinalityCtx)
+	err = db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, maxTx-stepSize, collateAll)
 	require.NoError(t, err)
 
 	{ // prune
@@ -1648,7 +1625,7 @@ func TestSharedDomain_IteratePrefix(t *testing.T) {
 		domains.Close()
 		err = rwTx.Commit() // otherwise agg.BuildFiles will not see data
 		require.NoError(err)
-		require.NoError(db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, stepSize*2, unboundedFinalityCtx))
+		require.NoError(db.(state.HasAgg).Agg().(*state.Aggregator).BuildFiles(db, stepSize*2, collateAll))
 
 		rwTx, err = db.BeginTemporalRw(ctx)
 		require.NoError(err)
@@ -1987,30 +1964,25 @@ func TestSharedDomain_TouchChangedKeysFromHistory(t *testing.T) {
 		db1RoTx, err := db1.BeginRo(ctx)
 		require.NoError(t, err)
 		t.Cleanup(db1RoTx.Rollback)
-		c1, err := db1RoTx.CursorDupSort(kv.TblAccountVals)
+		c1, err := db1RoTx.Cursor(kv.TblAccountVals)
 		require.NoError(t, err)
 		t.Cleanup(c1.Close)
 		k, v, err := c1.Next()
 		require.NoError(t, err)
-		require.Equal(t, acc1Addr[:], k)
-		wantValueBytes := make([]byte, 8)                       // 8 bytes for uint64 step num
-		binary.BigEndian.PutUint64(wantValueBytes, ^uint64(1))  // step num
-		wantValueBytes = append(wantValueBytes, acc1Encoded...) //nolint:makezero // value we wrote to the account
-		require.Equal(t, wantValueBytes, v)
+		step1 := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+		require.Equal(t, append(bytes.Clone(step1), acc1Addr[:]...), k)
+		require.Equal(t, acc1Encoded, v)
 		k, v, err = c1.Next()
 		require.NoError(t, err)
 		require.Nil(t, k)
 		require.Nil(t, v)
-		c2, err := db1RoTx.CursorDupSort(kv.TblStorageVals)
+		c2, err := db1RoTx.Cursor(kv.TblStorageVals)
 		require.NoError(t, err)
 		t.Cleanup(c2.Close)
 		k, v, err = c2.Next()
 		require.NoError(t, err)
-		require.Equal(t, append(append([]byte{}, acc1Addr[:]...), acc1Slot[:]...), k)
-		wantValueBytes = make([]byte, 8)                       // 8 bytes for uint64 step num
-		binary.BigEndian.PutUint64(wantValueBytes, ^uint64(1)) // step num
-		wantValueBytes = append(wantValueBytes, storageV1...)  //nolint:makezero // value we wrote to the storage slot
-		require.Equal(t, wantValueBytes, v)
+		require.Equal(t, append(append(step1, acc1Addr[:]...), acc1Slot[:]...), k)
+		require.Equal(t, storageV1, v)
 		k, v, err = c2.Next()
 		require.NoError(t, err)
 		require.Nil(t, k)
@@ -2438,8 +2410,8 @@ func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 		openV3  bool
 		wantErr string
 	}{
-		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "legacy commitment"},
-		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "commitment v3 records"},
+		{"v3 rejects legacy state", commitmentdb.KeyCommitmentState, true, "the datadir holds legacy commitment state, but the commitment v3 trie is selected: select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"},
+		{"legacy rejects v3 state", commitment.KeyCommitmentV3State, false, "the datadir holds commitment v3 state, but the legacy commitment trie is selected: select the commitment v3 trie with --experimental.commitment-v3 (erigon seg and the other tools: ERIGON_COMMITMENT_V3=true, or COMMITMENT_V3=true where it is set)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
@@ -2708,4 +2680,75 @@ func TestSharedDomain_MergeUnwindKeepsDeeperTarget(t *testing.T) {
 
 	mergeAndCheck(deepTarget, shallowTarget)
 	mergeAndCheck(shallowTarget, deepTarget)
+}
+
+func TestSharedDomain_DomainPutOwnedKeepsTheValue(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDb(t, 100)
+	ctx := t.Context()
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+
+	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+
+	ownedAddr, copiedAddr := common.HexToAddress("0x01"), common.HexToAddress("0x02")
+	owned, copied := []byte{0x60, 0x00}, []byte{0x60, 0x01}
+	require.NoError(t, domains.DomainPutOwned(kv.CodeDomain, rwTx, ownedAddr[:], owned, 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, copiedAddr[:], copied, 1, nil))
+
+	got, _, err := domains.GetLatest(kv.CodeDomain, rwTx, ownedAddr[:])
+	require.NoError(t, err)
+	require.Same(t, &owned[0], &got[0])
+	got, _, err = domains.GetLatest(kv.CodeDomain, rwTx, copiedAddr[:])
+	require.NoError(t, err)
+	require.Equal(t, copied, got)
+	require.NotSame(t, &copied[0], &got[0])
+}
+
+// DomainDel of an account removes its storage and code; DeleteAccountNoCascade removes only the account.
+func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000004")
+	slot := common.Hash{31: 1}
+	storageKey := composite(addr[:], slot[:])
+	acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1000)}
+	for _, tc := range []struct {
+		name string
+		del  func(sd *execctx.SharedDomains, tx kv.TemporalTx) error
+		kept bool
+	}{
+		{"DomainDel", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
+			return sd.DomainDel(kv.AccountsDomain, tx, addr[:], 2, nil)
+		}, false},
+		{"DeleteAccountNoCascade", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
+			return sd.DeleteAccountNoCascade(tx, addr[:], 2, nil)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDb(t, 100)
+			rwTx, err := db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer rwTx.Rollback()
+			domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+			require.NoError(t, err)
+			defer domains.Close()
+
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
+			require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, storageKey, []byte{1}, 1, nil))
+			require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, addr[:], []byte{0x60, 0x00}, 1, nil))
+			require.NoError(t, tc.del(domains, rwTx))
+
+			for _, d := range []struct {
+				domain kv.Domain
+				key    []byte
+			}{{kv.AccountsDomain, addr[:]}, {kv.StorageDomain, storageKey}, {kv.CodeDomain, addr[:]}} {
+				v, _, err := domains.GetLatest(d.domain, rwTx, d.key)
+				require.NoError(t, err)
+				require.Equal(t, tc.kept && d.domain != kv.AccountsDomain, len(v) > 0, "%s", d.domain)
+			}
+		})
+	}
 }

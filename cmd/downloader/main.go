@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/version"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/debug"
@@ -119,6 +120,7 @@ var cobraFlagValues struct {
 }
 
 func init() {
+	cobra.OnFinalize(debug.Exit)
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 
 	withDataDir(rootCmd)
@@ -208,16 +210,21 @@ var logger log.Logger
 var rootCmd = &cobra.Command{
 	Use:          "",
 	Short:        "snapshot downloader",
-	Example:      "go run ./cmd/downloader --datadir <your_datadir> --downloader.api.addr 127.0.0.1:9093",
+	Example:      "go run ./cmd/downloader --datadir <your_datadir> --chain <chain> --downloader.api.addr 127.0.0.1:9093",
 	SilenceUsage: true,
-	PersistentPostRun: func(cmd *cobra.Command, args []string) {
-		debug.Exit()
-	},
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		if cmd.Name() != "torrent_cat" {
 			logger = debug.SetupCobra(cmd, "downloader")
 			logger.Info("Build info", "git_branch", version.GitBranch, "git_tag", version.GitTag, "git_commit", version.GitCommit)
 		}
+		if !cmd.HasParent() {
+			_, _, _, err := utils.SetCommitmentV3FromFiles(datadir.Open(cobraFlagValues.datadir))
+			return err
+		}
+		return nil
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return Downloader(cmd, logger)
@@ -230,7 +237,7 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if err := backup.ApplyMigrations(ctx, dirs, logger); err != nil {
 		return err
 	}
-	if err := checkChainName(ctx, dirs, chain); err != nil {
+	if err := checkChainName(ctx, dirs, chain, true); err != nil {
 		return err
 	}
 	torrentLogLevel, err := downloadercfg.Int2LogLevel(torrentVerbosity)
@@ -385,10 +392,10 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 
 var createTorrent = &cobra.Command{
 	Use:     "torrent_create",
-	Example: "go run ./cmd/downloader torrent_create --datadir=<your_datadir> --file=<relative_file_path> ",
+	Example: "go run ./cmd/downloader torrent_create --datadir=<your_datadir> --chain=<chain> --file=<relative_file_path> ",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dirs := datadir.New(cobraFlagValues.datadir)
-		if err := checkChainName(cmd.Context(), dirs, chain); err != nil {
+		if err := checkChainName(cmd.Context(), dirs, chain, false); err != nil {
 			return err
 		}
 		createdAmount, err := downloader.BuildTorrentFilesIfNeed(cmd.Context(), dirs, downloader.NewAtomicTorrentFS(dirs.Snap), chain, nil, all)
@@ -402,22 +409,17 @@ var createTorrent = &cobra.Command{
 
 var printTorrentHashes = &cobra.Command{
 	Use:     "torrent_hashes",
-	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir>",
+	Example: "go run ./cmd/downloader torrent_hashes --datadir <your_datadir> --chain <chain>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
 		return doPrintTorrentHashes(cmd.Context(), logger)
 	},
 }
 
 var manifestCmd = &cobra.Command{
 	Use:     "manifest",
-	Example: "go run ./cmd/downloader manifest --datadir <your_datadir>",
+	Example: "go run ./cmd/downloader manifest --datadir <your_datadir> --chain <chain>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		debug.SetupCobra(cmd, "downloader")
-		if err := manifest(); err != nil {
-			log.Error(err.Error())
-		}
-		return nil
+		return manifest()
 	},
 }
 
@@ -426,12 +428,7 @@ var manifestVerifyCmd = &cobra.Command{
 	Aliases: []string{"manifest-verify"},
 	Example: "go run ./cmd/downloader manifest_verify --chain <chain> [--webseed 'a','b','c']",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := debug.SetupCobra(cmd, "downloader")
-		if err := manifestVerify(cmd.Context(), logger); err != nil {
-			log.Error(err.Error())
-			os.Exit(1) // to mark CI as failed
-		}
-		return nil
+		return manifestVerify(cmd.Context(), logger)
 	},
 }
 
@@ -480,40 +477,45 @@ var torrentCat = &cobra.Command{
 
 var torrentClean = &cobra.Command{
 	Use:     "torrent_clean",
-	Short:   "RemoveFile all .torrent files from datadir directory",
+	Short:   "Remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped",
 	Example: "go run ./cmd/downloader torrent_clean --datadir=<datadir>",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		dirs := datadir.New(cobraFlagValues.datadir)
+		return cleanTorrentFiles(datadir.Open(cobraFlagValues.datadir), logger)
+	},
+}
 
-		logger.Info("[snapshots.webseed] processing local file etags")
-		removedTorrents := 0
-		walker := func(path string, de fs.DirEntry, err error) error {
-			if err != nil || de.IsDir() {
-				if err != nil {
-					logger.Warn("[snapshots.torrent] walk and cleanup", "err", err, "path", path)
-				}
-				return nil //nolint
-			}
-
-			if !strings.HasSuffix(de.Name(), ".torrent") || strings.HasPrefix(de.Name(), ".") {
-				return nil
-			}
-			err = dir.RemoveFile(filepath.Join(dirs.Snap, path))
-			if err != nil {
-				logger.Warn("[snapshots.torrent] remove", "err", err, "path", path)
-				return err
-			}
-			removedTorrents++
-			return nil
-		}
-
-		sfs := os.DirFS(dirs.Snap)
-		if err := fs.WalkDir(sfs, ".", walker); err != nil {
+func cleanTorrentFiles(dirs datadir.Dirs, logger log.Logger) error {
+	snapInfo, err := os.Stat(dirs.Snap)
+	if err != nil {
+		return err
+	}
+	if !snapInfo.IsDir() {
+		return fmt.Errorf("%s is not a directory", dirs.Snap)
+	}
+	logger.Info("[snapshots.webseed] processing local file etags")
+	removedTorrents := 0
+	walker := func(path string, de fs.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
 			return err
 		}
-		logger.Info("[snapshots.torrent] cleanup finished", "count", removedTorrents)
+		if !strings.HasSuffix(de.Name(), ".torrent") || strings.HasPrefix(de.Name(), ".") {
+			return nil
+		}
+		err = dir.RemoveFile(filepath.Join(dirs.Snap, path))
+		if err != nil {
+			logger.Warn("[snapshots.torrent] remove", "err", err, "path", path)
+			return err
+		}
+		removedTorrents++
 		return nil
-	},
+	}
+
+	sfs := os.DirFS(dirs.Snap)
+	if err := fs.WalkDir(sfs, ".", walker); err != nil {
+		return fmt.Errorf("walk %s: %w", dirs.Snap, err)
+	}
+	logger.Info("[snapshots.torrent] cleanup finished", "count", removedTorrents)
+	return nil
 }
 
 var torrentMagnet = &cobra.Command{
@@ -589,7 +591,7 @@ func manifestVerify(ctx context.Context, logger log.Logger) error {
 }
 
 func manifest() error {
-	dirs := datadir.New(cobraFlagValues.datadir)
+	dirs := datadir.Open(cobraFlagValues.datadir)
 
 	files, err := downloader.SeedableFiles(dirs, chain, true)
 	if err != nil {
@@ -604,30 +606,33 @@ func manifest() error {
 		//".ef", ".efi", //e3 idx
 		".txt", // salt-state.txt, salt-blocks.txt, manifest.txt
 	}
-	l, _ := dir.ListFiles(dirs.Snap, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapDomain, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "domain/"+fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapHistory, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "history/"+fName)
-	}
-	l, _ = dir.ListFiles(dirs.SnapIdx, extList...)
-	for _, fPath := range l {
-		_, fName := filepath.Split(fPath)
-		files = append(files, "idx/"+fName)
+	torrentsOnly := []string{".torrent"} // SeedableFiles already lists the caplin .txt files
+	for _, sub := range []struct {
+		path, prefix string
+		exts         []string
+	}{
+		{dirs.Snap, "", extList},
+		{dirs.SnapDomain, "domain/", extList},
+		{dirs.SnapHistory, "history/", extList},
+		{dirs.SnapIdx, "idx/", extList},
+		{dirs.SnapAccessors, "accessor/", torrentsOnly},
+		{dirs.SnapCaplin, "caplin/", torrentsOnly},
+	} {
+		l, err := dir.ListFiles(sub.path, sub.exts...)
+		if errors.Is(err, fs.ErrNotExist) && sub.path == dirs.SnapCaplin {
+			continue // optional, as in SeedableFiles
+		}
+		if err != nil {
+			return err
+		}
+		for _, fPath := range l {
+			files = append(files, sub.prefix+filepath.Base(fPath))
+		}
 	}
 
 	slices.Sort(files)
 	for _, f := range files {
-		fmt.Printf("%s\n", f)
+		fmt.Println(f)
 	}
 	return nil
 }
@@ -665,7 +670,14 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	}
 
 	for _, t := range torrents {
-		res[t.DisplayName] = t.InfoHash.String()
+		key, err := snapshotTorrentKey(t.InfoBytes)
+		if err != nil {
+			return fmt.Errorf("torrent %s: %w", t.InfoHash, err)
+		}
+		if prev, dup := res[key]; dup {
+			panic(fmt.Sprintf("duplicate torrent key %q: %s and %s", key, prev, t.InfoHash))
+		}
+		res[key] = t.InfoHash.String()
 	}
 	if diffMode {
 		return doDiffTorrentHashes(ctx, res)
@@ -697,6 +709,20 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// snapshotTorrentKey returns the slash-separated path of the only file in the torrent, relative to
+// the snapshots dir. It is the same for v1, hybrid and v2-only torrents of that file.
+func snapshotTorrentKey(infoBytes []byte) (string, error) {
+	info, err := (&metainfo.MetaInfo{InfoBytes: infoBytes}).UnmarshalInfo()
+	if err != nil {
+		return "", err
+	}
+	files := info.UpvertedFiles()
+	if len(files) != 1 {
+		return "", fmt.Errorf("expected exactly one file, got %d", len(files))
+	}
+	return strings.Join(files[0].PathComponents(&info), "/"), nil
 }
 
 type hashChange struct{ name, released, local string }
@@ -765,7 +791,7 @@ func StartGrpc(ctx context.Context, snServer *downloader.GrpcServer, addr string
 	return grpcServer, nil
 }
 
-func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string) error {
+func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string, checkTrie bool) error {
 	exists, err := dir.FileExist(filepath.Join(dirs.Chaindata, "mdbx.dat"))
 	if err != nil {
 		return err
@@ -791,6 +817,9 @@ func checkChainName(ctx context.Context, dirs datadir.Dirs, chainName string) er
 			advice := fmt.Sprintf("\nTo change to '%s', remove %s %s\nAnd then start over with --chain=%s", chainName, dirs.Chaindata, filepath.Join(dirs.Snap, "preverified.toml"), chainName)
 			return fmt.Errorf("datadir already was configured with --chain=%s"+advice, cc.ChainName)
 		}
+	}
+	if checkTrie {
+		return dbstate.CheckChaindataTrie(ctx, db, dirs)
 	}
 	return nil
 }

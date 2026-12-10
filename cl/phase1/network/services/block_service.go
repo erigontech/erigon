@@ -55,7 +55,10 @@ var (
 
 var publishedBlockJobSequence atomic.Uint64
 
-const maxConcurrentBlockValidationContexts = 4
+const (
+	maxConcurrentBlockValidationContexts = 4
+	maxConcurrentParentEnvelopeFetches   = 4
+)
 
 // AcceptedBlockWriteError carries the exact signed copy accepted by fork choice
 // so a failed database write can be retried even after its header is pruned.
@@ -213,6 +216,10 @@ type elColumnsPublisher interface {
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
 }
 
+// ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
+// first response that validate accepts.
+type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error)
+
 type blockService struct {
 	forkchoiceStore      forkchoice.ForkChoiceStorage
 	engine               execution_client.ExecutionEngine
@@ -241,8 +248,14 @@ type blockService struct {
 	blockJobsLifecycleMu             sync.RWMutex
 	blockJobsStopped                 bool
 	publishedBlockScheduled          chan common.Hash
+	timelines                        *blockTimelines
 	// store the block in db
 	db kv.RwDB
+
+	fetchParentEnvelope ParentEnvelopeFetcher
+	fetchCtx            context.Context
+	envelopeFetchMu     sync.Mutex
+	envelopeFetches     map[common.Hash]struct{}
 }
 
 // NewBlockService creates a new block service
@@ -256,12 +269,16 @@ func NewBlockService(
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	emitter *beaconevents.EventEmitter,
+	fetchParentEnvelope ParentEnvelopeFetcher,
 ) BlockService {
 	b := newBlockService(db, forkchoiceStore, syncedData, ethClock, beaconCfg, emitter)
 	b.engine = engine
+	b.fetchParentEnvelope = fetchParentEnvelope
+	b.fetchCtx = ctx
 	b.dataColumns = dataColumns
 	go b.stopPublishedBlockJobsOnContext(ctx)
 	go b.loop(ctx)
+	go b.timelines.run(ctx)
 	return b
 }
 
@@ -303,13 +320,55 @@ func newBlockService(
 		elBlobRetryRoots: elBlobRetryRoots,
 		emitter:          emitter,
 		db:               db,
+		envelopeFetches:  make(map[common.Hash]struct{}),
 
 		publishedBlockScheduled: make(chan common.Hash, publishedBlockWakeBuffer),
+		timelines:               newBlockTimelines(ethClock, log.Root()),
 	}
 	b.startELColumnsImport = func(ctx context.Context, block *cltypes.SignedBeaconBlock) {
 		go b.importColumnsFromELBlobs(context.WithoutCancel(ctx), block)
 	}
 	return b
+}
+
+func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
+	if b.fetchParentEnvelope == nil {
+		return
+	}
+	b.envelopeFetchMu.Lock()
+	if _, ok := b.envelopeFetches[root]; ok || len(b.envelopeFetches) >= maxConcurrentParentEnvelopeFetches {
+		b.envelopeFetchMu.Unlock()
+		return
+	}
+	b.envelopeFetches[root] = struct{}{}
+	b.envelopeFetchMu.Unlock()
+	go func() {
+		defer func() {
+			b.envelopeFetchMu.Lock()
+			delete(b.envelopeFetches, root)
+			b.envelopeFetchMu.Unlock()
+		}()
+		envelope, err := b.fetchParentEnvelope(b.fetchCtx, root, b.validateFetchedEnvelope)
+		if err != nil || envelope == nil {
+			log.Debug("Failed to fetch parent envelope by root", "root", root, "err", err)
+			return
+		}
+		b.emitter.NotifyEnvelopeArrived(root)
+		ctx, cancel := context.WithTimeout(b.fetchCtx, executionPayloadImportTimeout)
+		defer cancel()
+		if err := b.forkchoiceStore.OnExecutionPayload(ctx, envelope, true, b.engine != nil); err != nil {
+			log.Debug("Failed to apply fetched parent envelope", "root", root, "err", err)
+		}
+	}()
+}
+
+// validateFetchedEnvelope accepts an envelope whose block state is unavailable, so OnExecutionPayload can queue it
+// as pending as it does for gossip.
+func (b *blockService) validateFetchedEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	if err := b.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(envelope); !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) {
+		return err
+	}
+	return nil
 }
 
 func (b *blockService) Names() []string {
@@ -333,12 +392,17 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 	if msg == nil || msg.Block == nil || msg.Block.Body == nil {
 		return errors.New("missing beacon block")
 	}
+	arrived := time.Now()
 	log.Trace("Received block via gossip", "slot", msg.Block.Slot)
 
 	// [IGNORE] The block is the first block with valid signature received for the proposer for the slot, signed_beacon_block.message.slot.
-	if err := b.validateFirstGossip(ctx, msg, func() { b.scheduleBlockForLaterProcessing(msg, nil, false, false) }, true); err != nil {
+	if err := b.validateFirstGossip(ctx, msg, func() {
+		b.timelines.seen(msg, arrived)
+		b.scheduleBlockForLaterProcessing(msg, nil, false, false)
+	}, true); err != nil {
 		return err
 	}
+	b.timelines.seen(msg, arrived)
 	b.publishBlockGossipEvent(msg)
 	afterAdmission := startsELColumnsImportAfterAdmission(msg)
 	if !afterAdmission {
@@ -807,8 +871,9 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		var parentBidBlockHash common.Hash
 		var hasParentBid bool
 		parentBlock, ok := b.forkchoiceStore.GetBlock(msg.Block.ParentRoot)
+		parentBlockKnown := ok && parentBlock != nil && parentBlock.Block != nil && parentBlock.Block.Body != nil
 		switch {
-		case ok && parentBlock != nil && parentBlock.Block != nil && parentBlock.Block.Body != nil:
+		case parentBlockKnown:
 			parentBid := parentBlock.Block.Body.GetSignedExecutionPayloadBid()
 			if parentBid != nil && parentBid.Message != nil {
 				parentBidBlockHash = parentBid.Message.BlockHash
@@ -826,6 +891,11 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 			if !seen || (status != execution_client.PayloadStatusValidated && status != execution_client.PayloadStatusNotValidated) {
 				if schedule != nil {
 					schedule()
+				}
+				if parentBlockKnown && msg.Block.ProposerIndex == validationContext.expectedProposer &&
+					!(seen && status == execution_client.PayloadStatusInvalidated) &&
+					!b.forkchoiceStore.IsEnvelopeRejected(msg.Block.ParentRoot) {
+					b.fetchParentEnvelopeAsync(msg.Block.ParentRoot)
 				}
 				return fmt.Errorf("%w: parent payload is not verified", ErrIgnore)
 			}
@@ -955,13 +1025,14 @@ func (b *blockService) computeBlockValidationContext(parentRoot common.Hash, slo
 		}
 	}
 
-	parentState, err := b.forkchoiceStore.GetStateAtBlockRoot(parentRoot)
+	parentState, release, err := b.forkchoiceStore.GetPooledStateAtBlockRoot(parentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: get parent block state: %w", ErrIgnore, err)
 	}
 	if parentState == nil {
 		return nil, fmt.Errorf("%w: parent block state not found", ErrIgnore)
 	}
+	defer release()
 	// The latest bid is read before advancing, as the fork upgrade may rewrite it.
 	bid := parentState.GetLatestExecutionPayloadBid()
 	if err := transition.DefaultMachine.ProcessSlots(parentState, slot); err != nil {
@@ -1206,7 +1277,9 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 	}
 
 	if !accepted {
-		_, accepted = b.forkchoiceStore.GetHeader(blockRoot)
+		if _, accepted = b.forkchoiceStore.GetHeader(blockRoot); accepted {
+			b.timelines.importedElsewhere(block, common.Hash(blockRoot))
+		}
 	}
 
 	// Fork choice may already contain a block whose database write failed.
@@ -1223,10 +1296,18 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		return accepted, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
 	}
 	if !accepted {
-		if err := b.forkchoiceStore.OnBlock(ctx, block, true, true, true); err != nil {
+		start := time.Now()
+		b.timelines.importStarted(block, start)
+		err := b.forkchoiceStore.OnBlock(ctx, block, true, true, true)
+		end := time.Now()
+		if err == nil {
+			_, accepted = b.forkchoiceStore.GetHeader(blockRoot)
+		}
+		b.timelines.importEnded(block, common.Hash(blockRoot), start, end, accepted, err)
+		if err != nil {
 			return false, err
 		}
-		if _, accepted = b.forkchoiceStore.GetHeader(blockRoot); !accepted {
+		if !accepted {
 			return false, nil
 		}
 		go b.importBlockOperations(block)
@@ -1262,7 +1343,7 @@ func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
 	}()
 	start := time.Now()
 	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if err := b.forkchoiceStore.OnAttesterSlashing(a, false, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 			log.Debug("bad attester slashing received", "err", err)
 		}
 		return true

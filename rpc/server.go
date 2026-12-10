@@ -37,19 +37,6 @@ const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
 
-// CodecOption specifies which type of messages a codec supports.
-//
-// Deprecated: this option is no longer honored by Server.
-type CodecOption int
-
-const (
-	// OptionMethodInvocation is an indication that the codec supports RPC method calls
-	OptionMethodInvocation CodecOption = 1 << iota
-
-	// OptionSubscriptions is an indication that the codec supports RPC notifications
-	OptionSubscriptions = 1 << iota // support pub sub
-)
-
 // Server is an RPC server.
 type Server struct {
 	services        serviceRegistry
@@ -123,16 +110,14 @@ func (s *Server) RegisterAPI(api API) error {
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
-//
-// Note that codec options are no longer supported.
-func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
-	s.ServeCodecWithContext(context.Background(), codec, options)
+func (s *Server) ServeCodec(codec ServerCodec) {
+	s.ServeCodecWithContext(context.Background(), codec)
 }
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
 // kv.WithNonBlockingAcquire) propagate to every method call on the connection.
-func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec, options CodecOption) {
+func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
 	// Check run only after Add: a Stop that misses the codec in its close pass
