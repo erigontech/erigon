@@ -142,8 +142,8 @@ func (rs Receipts) MergedBloom() Bloom {
 	return bin
 }
 
-// CreateBloom hashes the address and topics of every log in batches, so a four-lane keccak
-// kernel takes four inputs per permutation. An input equal to the same field of the previous
+// CreateBloom hashes the address and topics of every log that the keccak cache misses in batches,
+// so a four-lane keccak kernel takes four inputs per permutation. An input equal to the same field of the previous
 // log sets the same bits and is skipped, as when one contract emits one event repeatedly.
 func CreateBloom(receipts Receipts) Bloom {
 	var bb bloomBatch
@@ -174,6 +174,10 @@ type bloomBatch struct {
 }
 
 func (bb *bloomBatch) add(d []byte) {
+	if h, ok := crypto.Keccak256Cached(d); ok {
+		bb.bloom.setHashBits((*[32]byte)(&h))
+		return
+	}
 	bb.msgs[bb.n] = d
 	if bb.n++; bb.n == len(bb.msgs) {
 		bb.flush()
@@ -184,6 +188,7 @@ func (bb *bloomBatch) flush() {
 	keccak.SumMany256(bb.msgs[:bb.n], bb.hashes[:bb.n])
 	for i := range bb.n {
 		bb.bloom.setHashBits(&bb.hashes[i])
+		crypto.Keccak256CachePut(bb.msgs[i], bb.hashes[i])
 	}
 	clear(bb.msgs[:bb.n])
 	bb.n = 0
