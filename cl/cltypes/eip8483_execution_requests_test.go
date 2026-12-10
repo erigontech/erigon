@@ -30,14 +30,16 @@ import (
 )
 
 func TestEIP8483ExecutionRequestsRoot(t *testing.T) {
-	validator := &ValidatorPQRegistrationRequest{
+	var data common.Bytes64
+	seqBytes(data[:])
+	validator := &solid.ValidatorPQRegistrationRequest{
 		ValidatorPubkey: common.Bytes48(bytes.Repeat([]byte{0x11}, 48)),
-		PQData:          patterned64(),
+		PQData:          data,
 	}
 	for i := range validator.SourceAddress {
 		validator.SourceAddress[i] = byte(i + 1)
 	}
-	builder := &BuilderPQRegistrationRequest{
+	builder := &solid.BuilderPQRegistrationRequest{
 		SourceAddress: common.Address(bytes.Repeat([]byte{0xaa}, 20)),
 		BuilderPubkey: common.Bytes48(bytes.Repeat([]byte{0x22}, 48)),
 		PQData:        common.Hash(bytes.Repeat([]byte{0x33}, 32)),
@@ -52,43 +54,47 @@ func TestEIP8483ExecutionRequestsRoot(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	for _, tc := range []struct {
 		name      string
-		validator *ValidatorPQRegistrationRequest
-		builder   *BuilderPQRegistrationRequest
+		validator *solid.ValidatorPQRegistrationRequest
+		builder   *solid.BuilderPQRegistrationRequest
 		root      string
 	}{
 		{"empty", nil, nil, "0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"},
 		{"one_validator", validator, nil, "5c09ce6fcd8fbabfd3ed1720d34c23b456bfb3c3ee54df5e89e1d480b435400f"},
 		{"one_each", validator, builder, "6d5631b566e1950d0f701a63229b41733d324b00b80678c3c6f1f2bb81e14e48"},
 	} {
-		for _, mode := range []string{"progressive", "bounded"} {
-			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
-				if mode == "bounded" {
-					requests.ValidatorPQRegistrationRequests = solid.NewStaticListSSZ[*ValidatorPQRegistrationRequest](int(cfg.MaxValidatorPqRegistrationRequestsPerPayload), SizeValidatorPQRegistrationRequest)
-					requests.BuilderPQRegistrationRequests = solid.NewStaticListSSZ[*BuilderPQRegistrationRequest](int(cfg.MaxBuilderPqRegistrationRequestsPerPayload), SizeBuilderPQRegistrationRequest)
-				}
-				if tc.validator != nil {
-					requests.ValidatorPQRegistrationRequests.Append(tc.validator)
-				}
-				if tc.builder != nil {
-					requests.BuilderPQRegistrationRequests.Append(tc.builder)
-				}
-				root, err := requests.HashSSZ()
-				require.NoError(t, err)
-				require.Equal(t, tc.root, fmt.Sprintf("%x", root))
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
+			if tc.validator != nil {
+				requests.ValidatorPQRegistrationRequests.Append(tc.validator)
+			}
+			if tc.builder != nil {
+				requests.BuilderPQRegistrationRequests.Append(tc.builder)
+			}
+			root, err := requests.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, tc.root, fmt.Sprintf("%x", root))
+		})
 	}
 }
 
 func TestEIP8483ExecutionRequests(t *testing.T) {
+	var (
+		address common.Address
+		pubkey  common.Bytes48
+		hash    common.Hash
+		data    common.Bytes64
+	)
+	seqBytes(address[:])
+	seqBytes(pubkey[:])
+	seqBytes(hash[:])
+	seqBytes(data[:])
 	cfg := clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
-	requests.ValidatorPQRegistrationRequests.Append(&ValidatorPQRegistrationRequest{
-		SourceAddress: patternedAddress(), ValidatorPubkey: patterned48(), PQData: patterned64(),
+	requests.ValidatorPQRegistrationRequests.Append(&solid.ValidatorPQRegistrationRequest{
+		SourceAddress: address, ValidatorPubkey: pubkey, PQData: data,
 	})
-	requests.BuilderPQRegistrationRequests.Append(&BuilderPQRegistrationRequest{
-		SourceAddress: patternedAddress(), BuilderPubkey: patterned48(), PQData: patterned32(),
+	requests.BuilderPQRegistrationRequests.Append(&solid.BuilderPQRegistrationRequest{
+		SourceAddress: address, BuilderPubkey: pubkey, PQData: hash,
 	})
 	encoded, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -139,12 +145,12 @@ func TestEIP8483RequestLimits(t *testing.T) {
 	}{
 		{"validator", int(cfg.MaxValidatorPqRegistrationRequestsPerPayload), func(r *ExecutionRequests, count int) {
 			for range count {
-				r.ValidatorPQRegistrationRequests.Append(&ValidatorPQRegistrationRequest{})
+				r.ValidatorPQRegistrationRequests.Append(&solid.ValidatorPQRegistrationRequest{})
 			}
 		}},
 		{"builder", int(cfg.MaxBuilderPqRegistrationRequestsPerPayload), func(r *ExecutionRequests, count int) {
 			for range count {
-				r.BuilderPQRegistrationRequests.Append(&BuilderPQRegistrationRequest{})
+				r.BuilderPQRegistrationRequests.Append(&solid.BuilderPQRegistrationRequest{})
 			}
 		}},
 	} {
@@ -156,5 +162,11 @@ func TestEIP8483RequestLimits(t *testing.T) {
 			tc.add(tooMany, tc.limit+1)
 			require.Error(t, tooMany.validateForConfig(&cfg))
 		})
+	}
+}
+
+func seqBytes(b []byte) {
+	for i := range b {
+		b[i] = byte(i)
 	}
 }

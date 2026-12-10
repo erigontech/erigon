@@ -14,29 +14,25 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package cltypes
+package solid
 
 import (
-	"fmt"
-
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/common/ssz"
 )
 
 var (
-	_ ssz.HashableSSZ     = (*ValidatorPQRegistrationRequest)(nil)
-	_ ssz.HashableSSZ     = (*ValidatorPQRegistration)(nil)
-	_ ssz.HashableSSZ     = (*BuilderPQRegistrationRequest)(nil)
-	_ ssz.HashableSSZ     = (*BuilderPQRegistration)(nil)
-	_ ssz2.SizedObjectSSZ = (*ValidatorPQRegistrationRequest)(nil)
-	_ ssz2.SizedObjectSSZ = (*ValidatorPQRegistration)(nil)
-	_ ssz2.SizedObjectSSZ = (*BuilderPQRegistrationRequest)(nil)
-	_ ssz2.SizedObjectSSZ = (*BuilderPQRegistration)(nil)
+	_ EncodableHashableSSZ = (*ValidatorPQRegistrationRequest)(nil)
+	_ EncodableHashableSSZ = (*ValidatorPQRegistration)(nil)
+	_ EncodableHashableSSZ = (*BuilderPQRegistrationRequest)(nil)
+	_ EncodableHashableSSZ = (*BuilderPQRegistration)(nil)
+	_ ssz2.SizedObjectSSZ  = (*ValidatorPQRegistrationRequest)(nil)
+	_ ssz2.SizedObjectSSZ  = (*ValidatorPQRegistration)(nil)
+	_ ssz2.SizedObjectSSZ  = (*BuilderPQRegistrationRequest)(nil)
+	_ ssz2.SizedObjectSSZ  = (*BuilderPQRegistration)(nil)
 )
 
 const (
@@ -45,21 +41,6 @@ const (
 	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Hash
 	SizeBuilderPQRegistration          = length.Bytes48 + length.Hash
 )
-
-type (
-	ValidatorPQRegistrationRequests = solid.ListSSZ[*ValidatorPQRegistrationRequest]
-	ValidatorPQRegistrations        = solid.ListSSZ[*ValidatorPQRegistration]
-	BuilderPQRegistrationRequests   = solid.ListSSZ[*BuilderPQRegistrationRequest]
-	BuilderPQRegistrations          = solid.ListSSZ[*BuilderPQRegistration]
-)
-
-func NewValidatorPQRegistrationRequests(decodeLimit int) *ValidatorPQRegistrationRequests {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistrationRequest](decodeLimit, SizeValidatorPQRegistrationRequest)
-}
-
-func NewBuilderPQRegistrationRequests(decodeLimit int) *BuilderPQRegistrationRequests {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistrationRequest](decodeLimit, SizeBuilderPQRegistrationRequest)
-}
 
 type ValidatorPQRegistrationRequest struct {
 	SourceAddress   common.Address `json:"source_address"`
@@ -80,10 +61,7 @@ func (r *ValidatorPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (r *ValidatorPQRegistrationRequest) DecodeSSZ(buf []byte, version int) error {
-	if len(buf) != r.EncodingSizeSSZ() {
-		return fmt.Errorf("invalid ValidatorPQRegistrationRequest size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
-	}
-	return ssz2.UnmarshalSSZ(buf, version, r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, r.SourceAddress[:], r.ValidatorPubkey[:], r.PQData[:])
 }
 
 func (r *ValidatorPQRegistrationRequest) HashSSZ() ([32]byte, error) {
@@ -103,10 +81,7 @@ func (r *ValidatorPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (r *ValidatorPQRegistration) DecodeSSZ(buf []byte, version int) error {
-	if len(buf) != r.EncodingSizeSSZ() {
-		return fmt.Errorf("invalid ValidatorPQRegistration size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
-	}
-	return ssz2.UnmarshalSSZ(buf, version, &r.ValidatorIndex, r.PQData[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, &r.ValidatorIndex, r.PQData[:])
 }
 
 func (r *ValidatorPQRegistration) HashSSZ() ([32]byte, error) {
@@ -130,10 +105,7 @@ func (r *BuilderPQRegistrationRequest) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (r *BuilderPQRegistrationRequest) DecodeSSZ(buf []byte, version int) error {
-	if len(buf) != r.EncodingSizeSSZ() {
-		return fmt.Errorf("invalid BuilderPQRegistrationRequest size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
-	}
-	return ssz2.UnmarshalSSZ(buf, version, r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, r.SourceAddress[:], r.BuilderPubkey[:], r.PQData[:])
 }
 
 func (r *BuilderPQRegistrationRequest) HashSSZ() ([32]byte, error) {
@@ -153,10 +125,7 @@ func (r *BuilderPQRegistration) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (r *BuilderPQRegistration) DecodeSSZ(buf []byte, version int) error {
-	if len(buf) != r.EncodingSizeSSZ() {
-		return fmt.Errorf("invalid BuilderPQRegistration size: got %d, want %d", len(buf), r.EncodingSizeSSZ())
-	}
-	return ssz2.UnmarshalSSZ(buf, version, r.BuilderPubkey[:], r.PQData[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, r.BuilderPubkey[:], r.PQData[:])
 }
 
 func (r *BuilderPQRegistration) HashSSZ() ([32]byte, error) {

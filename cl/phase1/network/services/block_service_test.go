@@ -2510,10 +2510,10 @@ func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
 			ethClock.EXPECT().GetCurrentSlot().Return(uint64(0))
 			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.EIP8483Version)
 			for range tc.validatorCount {
-				block.Block.Body.ParentExecutionRequests.ValidatorPQRegistrationRequests.Append(&cltypes.ValidatorPQRegistrationRequest{})
+				block.Block.Body.ParentExecutionRequests.ValidatorPQRegistrationRequests.Append(&solid.ValidatorPQRegistrationRequest{})
 			}
 			for range tc.builderCount {
-				block.Block.Body.ParentExecutionRequests.BuilderPQRegistrationRequests.Append(&cltypes.BuilderPQRegistrationRequest{})
+				block.Block.Body.ParentExecutionRequests.BuilderPQRegistrationRequests.Append(&solid.BuilderPQRegistrationRequest{})
 			}
 			encoded, err := block.EncodeSSZ(nil)
 			require.NoError(t, err)
