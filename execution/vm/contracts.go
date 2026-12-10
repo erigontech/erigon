@@ -21,10 +21,10 @@ package vm
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	sha256 "github.com/minio/sha256-simd"
 	"maps"
 	"math/big"
 	"math/bits"
