@@ -865,7 +865,7 @@ func TestPrevalidateFillsTheSession(t *testing.T) {
 	cl.Logger.SetHandler(log.StreamHandler(&lines, log.TerminalFormatNoColor()))
 	require.Equal(t, []bool{true, true, true, true, true, true}, f.prevalidate(t, cl, 397, 402))
 	proveOK(t, cl, f, f.window())
-	require.Contains(t, lines.String(), "event=eez.prover_client.attested from=397 to=402 sent=0 ")
+	require.Contains(t, lines.String(), "attester="+f.Attester.Hex()+" event=eez.prover_client.attested from=397 to=402 sent=0 ")
 	require.Equal(t, 1, p.count())
 	require.Equal(t, []string{"begin", "block 7", "block 8", "block 9", "block 0", "block 1", "block 2", "finalize"}, kinds(p.stream(0)))
 }

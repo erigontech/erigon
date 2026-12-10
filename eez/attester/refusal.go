@@ -53,8 +53,8 @@ func expect(code codes.Code, format string, args ...any) error {
 	return &refusal{code: code, err: fmt.Errorf(format, args...), expected: true}
 }
 
-// unsupported refuses a session control a baseline prover lacks, which
-// composers fall back from.
+// unsupported refuses an operation this build lacks, which composers fall
+// back from.
 func unsupported(what string) error { return expect(codes.Unimplemented, "%s", what) }
 
 // malformed refuses a request no composer sends, with INVALID_ARGUMENT.

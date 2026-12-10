@@ -47,8 +47,8 @@ type EndpointConfig struct {
 	// beyond loopback.
 	//
 	// Every certificate under CACert, and on loopback every local process,
-	// is trusted with the attester's availability: a client can hold its
-	// one session.
+	// is trusted with the attester's availability: a client can bind every
+	// session the attester holds, or evict the retained ones.
 	CACert, Cert, Key string
 	Admission         Admission
 }

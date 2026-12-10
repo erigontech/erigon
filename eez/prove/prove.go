@@ -111,8 +111,8 @@ type Client struct {
 	prover   provepb.ProverClient
 	attester common.Address
 	vkey     common.Hash
-	// Logger takes the session's events; nil leaves them to the root
-	// logger.
+	// Logger takes the session's events, which name the attester; nil
+	// leaves them to the root logger.
 	Logger log.Logger
 
 	// life is the streams' parent context, which Close ends.
@@ -227,10 +227,11 @@ func (c *Client) acquire(ctx context.Context) error {
 func (c *Client) release() { <-c.lock }
 
 func (c *Client) log() log.Logger {
-	if c.Logger != nil {
-		return c.Logger
+	l := c.Logger
+	if l == nil {
+		l = log.Root()
 	}
-	return log.Root()
+	return l.New("attester", c.attester)
 }
 
 // Prove returns the attester's 65-byte signature over the public inputs hash

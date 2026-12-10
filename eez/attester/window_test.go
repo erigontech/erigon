@@ -173,6 +173,11 @@ func (w *window) begin(t *testing.T) *provepb.ClientFrame {
 	}}}
 }
 
+// block is the Block of w's block i in session id at epoch.
+func (w *window) block(id []byte, epoch, request uint64, i int) *provepb.ClientFrame {
+	return &provepb.ClientFrame{SessionId: id, Epoch: epoch, RequestId: request, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
+}
+
 // finalize is the Finalize of live window w in session id, its posting
 // context at time.
 func (w *window) finalize(id []byte, request, time uint64) *provepb.ClientFrame {
@@ -192,7 +197,7 @@ func (w *window) settle(t *testing.T, s provepb.Prover_ProveStreamClient, time u
 	require.NoError(t, err)
 	require.NotNil(t, ready.GetReady(), "%v", ready)
 	for i := range w.blocks {
-		require.NoError(t, s.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}))
+		require.NoError(t, s.Send(w.block(ready.SessionId, 1, uint64(2+i), i)))
 		f, err := s.Recv()
 		require.NoError(t, err)
 		require.NotNil(t, f.GetValidated(), "%v", f)
