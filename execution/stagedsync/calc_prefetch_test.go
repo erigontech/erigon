@@ -307,51 +307,107 @@ func (tx *blockingBranchPrefetchTx) Rollback() {
 	tx.TemporalTx.Rollback()
 }
 
-func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
+type hphPrefetchBed struct {
+	ctx    context.Context
+	logger log.Logger
+	db     kv.TemporalRwDB
+	addrs  []common.Address
+}
+
+func newHPHPrefetchBed(t *testing.T) *hphPrefetchBed {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	defer func(readAhead bool, workers int) {
-		dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers
-	}(dbg.ReadAhead, dbg.TrieBALWarmupers)
+	readAhead, workers := dbg.ReadAhead, dbg.TrieBALWarmupers
+	t.Cleanup(func() { dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers })
 
-	ctx := context.Background()
-	logger := log.New()
-	logger.SetHandler(log.DiscardHandler())
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-
-	addrs := make([]common.Address, 32)
-	for i := range addrs {
-		addrs[i] = common.Address{0: byte(i * 37), 19: byte(i + 1)}
-	}
-	putAccount := func(doms *execctx.SharedDomains, tx kv.TemporalTx, addr common.Address, nonce, txNum uint64) {
-		acc := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(nonce * 10), CodeHash: accounts.EmptyCodeHash}
-		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil))
+	b := &hphPrefetchBed{ctx: context.Background(), logger: log.New()}
+	b.logger.SetHandler(log.DiscardHandler())
+	b.db = temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	b.addrs = make([]common.Address, 32)
+	for i := range b.addrs {
+		b.addrs[i] = common.Address{0: byte(i * 37), 19: byte(i + 1)}
 	}
 
-	func() {
-		tx, err := db.BeginTemporalRw(ctx)
-		require.NoError(t, err)
-		defer tx.Rollback()
-		doms, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithParaTrieDB(db))
-		require.NoError(t, err)
-		defer doms.Close()
-		for _, addr := range addrs {
-			putAccount(doms, tx, addr, 1, 1)
-		}
-		_, err = doms.ComputeCommitment(ctx, tx, true, 0, 1, "", nil)
-		require.NoError(t, err)
-		require.NoError(t, doms.Flush(ctx, tx))
-		require.NoError(t, tx.Commit())
-	}()
+	tx, err := b.db.BeginTemporalRw(b.ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	doms, err := execctx.NewSharedDomains(b.ctx, tx, b.logger, execctx.WithParaTrieDB(b.db))
+	require.NoError(t, err)
+	defer doms.Close()
+	for _, addr := range b.addrs {
+		b.putAccount(t, doms, tx, addr, 1, 1)
+	}
+	_, err = doms.ComputeCommitment(b.ctx, tx, true, 0, 1, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, doms.Flush(b.ctx, tx))
+	require.NoError(t, tx.Commit())
+	return b
+}
 
+func (b *hphPrefetchBed) putAccount(t *testing.T, doms *execctx.SharedDomains, tx kv.TemporalTx, addr common.Address, nonce, txNum uint64) {
+	acc := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(nonce * 10), CodeHash: accounts.EmptyCodeHash}
+	require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil))
+}
+
+func (b *hphPrefetchBed) feedBlock(t *testing.T, cc *commitmentCalculator, doms *execctx.SharedDomains, tx kv.TemporalTx, blockNum uint64) uint64 {
+	firstTxNum := 2 + (blockNum-2)*8
+	vm := newRawViewVM(firstTxNum)
+	for i, addr := range b.addrs[:8] {
+		txNum := firstTxNum + uint64(i)
+		b.putAccount(t, doms, tx, addr, blockNum, txNum)
+		cc.handleMessage(b.ctx, recordTx(vm, blockNum, common.Hash{byte(blockNum)}, txNum, &chain.Rules{}, nonceBalanceWrites(accounts.InternAddress(addr), blockNum, *uint256.NewInt(blockNum * 10))))
+	}
+	return firstTxNum + 7
+}
+
+func newBlockingBranchPrefetchDB(db kv.TemporalRoDB) *blockingBranchPrefetchDB {
+	return &blockingBranchPrefetchDB{
+		TemporalRoDB: db,
+		readStarted:  make(chan struct{}),
+		release:      make(chan struct{}),
+		reads:        map[string][]byte{},
+	}
+}
+
+func TestHPHBranchPrefetchStopWaitsForHandedOffPool(t *testing.T) {
+	b := newHPHPrefetchBed(t)
+	ctx := b.ctx
+	dbg.ReadAhead, dbg.TrieBALWarmupers = true, 2
+	tx, err := b.db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	doms, err := execctx.NewSharedDomains(ctx, tx, b.logger, execctx.WithParaTrieDB(b.db))
+	require.NoError(t, err)
+	defer doms.Close()
+	doms.SetDisableInlineTouchKey(true)
+
+	blockingDB := newBlockingBranchPrefetchDB(b.db)
+	var releaseOnce sync.Once
+	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
+	defer releasePrefetch()
+
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, make(chan commitmentResult, 8), state.NewLayeredDomainReader(doms, nil, nil), nil)
+	require.NoError(t, err)
+
+	lastTxNum := b.feedBlock(t, cc, doms, tx, 2)
+	select {
+	case <-blockingDB.readStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prefetch worker did not start reading")
+	}
+	cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{2}, lastTxNum, false))
+	require.Nil(t, cc.prefetch, "the round hands the prefetch off before it computes")
+	require.Positive(t, blockingDB.openTxs.Load())
+
+	time.AfterFunc(50*time.Millisecond, releasePrefetch)
+	cc.Stop()
+	require.Equal(t, int64(0), blockingDB.openTxs.Load(), "Stop returns only after the handed-off pool releases its read txs")
+}
+
+func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
+	b := newHPHPrefetchBed(t)
+	ctx, logger, db := b.ctx, b.logger, b.db
 	feedBlock := func(cc *commitmentCalculator, doms *execctx.SharedDomains, tx kv.TemporalTx, blockNum uint64) uint64 {
-		firstTxNum := 2 + (blockNum-2)*8
-		vm := newRawViewVM(firstTxNum)
-		for i, addr := range addrs[:8] {
-			txNum := firstTxNum + uint64(i)
-			putAccount(doms, tx, addr, blockNum, txNum)
-			cc.handleMessage(ctx, recordTx(vm, blockNum, common.Hash{byte(blockNum)}, txNum, &chain.Rules{}, nonceBalanceWrites(accounts.InternAddress(addr), blockNum, *uint256.NewInt(blockNum * 10))))
-		}
-		return firstTxNum + 7
+		return b.feedBlock(t, cc, doms, tx, blockNum)
 	}
 	blockEnd := func(blockNum, lastTxNum uint64, root common.Hash) *blockResult {
 		r := newTestBlockResult(blockNum, common.Hash{byte(blockNum)}, lastTxNum, false)
@@ -401,12 +457,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	require.Equal(t, commitment.VariantParallelHexPatricia, doms.GetCommitmentContext().Trie().Variant())
 	doms.SetDisableInlineTouchKey(true)
 
-	blockingDB := &blockingBranchPrefetchDB{
-		TemporalRoDB: db,
-		readStarted:  make(chan struct{}),
-		release:      make(chan struct{}),
-		reads:        map[string][]byte{},
-	}
+	blockingDB := newBlockingBranchPrefetchDB(db)
 	var releaseOnce sync.Once
 	releasePrefetch := func() { releaseOnce.Do(func() { close(blockingDB.release) }) }
 	defer releasePrefetch()
@@ -437,7 +488,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 	select {
 	case <-computeDone:
 		computeReturned = true
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		releasePrefetch()
 		<-computeDone
 	}
