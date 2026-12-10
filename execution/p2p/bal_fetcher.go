@@ -275,7 +275,7 @@ func decodeBlockAccessListsResponse(payload []byte, requested int) ([]rlp.RawVal
 		offset := len(payload) - int(stream.Remaining())
 		entry, err := stream.Raw()
 		if err != nil {
-			// Raw rejects a truncated or non-canonical header; keep the rest as the last entry and let its commitment decide.
+			// Raw rejects an item that is truncated or has a non-canonical size; keep the rest as the last entry and let its commitment decide.
 			return append(entries, payload[offset:]), nil
 		}
 		entries = append(entries, entry)
