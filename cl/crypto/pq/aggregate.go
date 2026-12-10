@@ -24,14 +24,14 @@ import (
 	leanpq "leanvm.org/go"
 )
 
-func AggregateVerify(statements []Claim, proof []byte) error {
+func AggregateVerify(claims []Claim, proof []byte) error {
 	if len(proof) > MaxSTARKProofSize {
 		return fmt.Errorf("pq: aggregate proof length is %d, max %d", len(proof), MaxSTARKProofSize)
 	}
 
-	xmssClaims := make([]leanpq.Claim, len(statements))
-	for i, statement := range statements {
-		xmssClaims[i] = leanpq.Claim{PublicKey: statement.PublicKey, Message: statement.Message}
+	xmssClaims := make([]leanpq.Claim, len(claims))
+	for i, claim := range claims {
+		xmssClaims[i] = leanpq.Claim{PublicKey: claim.PublicKey, Message: claim.Message}
 	}
 	aggregate, err := leanpq.AggregateFromBytes(proof, xmssClaims, nil)
 	if err != nil {

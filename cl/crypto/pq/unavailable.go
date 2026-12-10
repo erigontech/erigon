@@ -26,6 +26,6 @@ func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
 	return ErrUnavailable
 }
 
-func AggregateVerify(statements []Claim, proof []byte) error {
+func AggregateVerify(claims []Claim, proof []byte) error {
 	return ErrUnavailable
 }
