@@ -499,7 +499,7 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 // The validation policy rejects the attempt even if the opcode itself would fail.
 func TestFrameValidationRejectsSetSelfDelegateAttempt(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	code := program.New().Push0().Op(vm.SETSELFDELEGATE, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	code := program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)

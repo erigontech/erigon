@@ -217,7 +217,6 @@ const (
 	SetCodeMagicPrefix  = byte(0x05)
 	PerEmptyAccountCost = 25000
 	PerAuthBaseCost     = 12500
-	SetSelfDelegateGas  = 9500
 
 	// EIP-7934: RLP Execution Block Size Limit
 	MaxBlockSize             = 10_485_760 // 10 MiB

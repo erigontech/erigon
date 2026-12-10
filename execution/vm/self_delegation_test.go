@@ -50,22 +50,52 @@ func TestSetSelfDelegateUsesLowAddressBits(t *testing.T) {
 	for _, low := range []byte{0, 0x31} {
 		ts, evm := selfDelegationEVM(t)
 		word := common.Hash{0: 0xff, 31: low}
-		code := program.New().Push(word).Op(vm.SETSELFDELEGATE).Push0().Op(vm.MSTORE).Return(0, 32)
+		code := program.New().Push(word).Op(vm.SETSELFDELEGATE)
 		require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
 		wantCode := types.AddressToDelegation(wallet)
 		require.NoError(t, ts.SetCode(authority, wantCode, tracing.CodeChangeAuthorization))
-		output, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
-		require.NoError(t, err)
-		var success common.Hash
-		if low != 0 {
-			success[31] = 1
+		output, left, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		if low == 0 {
+			require.ErrorIs(t, err, vm.ErrSelfDelegateToZeroAddress)
+			require.Zero(t, left)
+		} else {
+			require.NoError(t, err)
 			wantCode = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: low}))
 		}
-		require.Equal(t, success[:], output)
+		require.Empty(t, output)
 		got, err := ts.GetCode(authority)
 		require.NoError(t, err)
 		require.Equal(t, wantCode, got)
 	}
+}
+
+func TestSetSelfDelegatePendingWriteGas(t *testing.T) {
+	ts, evm := selfDelegationEVM(t)
+	authority := accounts.InternAddress(common.HexToAddress("0x20"))
+	wallet := accounts.InternAddress(common.HexToAddress("0x21"))
+	next := accounts.InternAddress(common.HexToAddress("0x22"))
+	rotate := common.HexToAddress("0x30")
+	restore := common.HexToAddress("0x31")
+	for helper, target := range map[common.Address]accounts.Address{rotate: next, restore: wallet} {
+		code := program.New().Push(target.Value()).Op(vm.SETSELFDELEGATE)
+		require.NoError(t, ts.SetCode(accounts.InternAddress(helper), code.Bytes(), tracing.CodeChangeContractCreation))
+	}
+	// Each helper spends 3 gas on PUSH1 before it sets the authority's delegate.
+	code := program.New().
+		DelegateCall(uint256.NewInt(9103), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(103), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(9102), restore, 0, 0, 0, 0).AssertEq(0).
+		DelegateCall(uint256.NewInt(103), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(9103), restore, 0, 0, 0, 0).AssertEq(1)
+	require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
+	indicator := types.AddressToDisabledDelegation(wallet)
+	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeUnspecified))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.False(t, ts.AddressInAccessList(next))
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, indicator, got)
 }
 
 func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
@@ -76,20 +106,19 @@ func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
 	next := accounts.InternAddress(common.HexToAddress("0x31"))
 	oldCode := types.AddressToDelegation(wallet)
 	require.NoError(t, ts.SetCode(authority, oldCode, tracing.CodeChangeAuthorization))
-	walletCode := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).ReturnData([]byte{42})
+	walletCode := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE)
 	require.NoError(t, ts.SetCode(wallet, walletCode.Bytes(), tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(next, []byte{byte(vm.INVALID)}, tracing.CodeChangeContractCreation))
 
 	// Observe the account after both a successful nested call and a successful nested creation.
 	code := program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
 		Push0().Push0().Push0().Op(vm.CREATE, vm.ISZERO).AssertEq(0).
-		Call(nil, authority.Value(), 0, 0, 0, 32, 1).AssertEq(1).
-		Push(authority.Value()).Op(vm.EXTCODEHASH).Push0().Op(vm.MSTORE).Return(0, 33)
+		Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
+		Push(authority.Value()).Op(vm.EXTCODEHASH).Push0().Op(vm.MSTORE).Return(0, 32)
 	require.NoError(t, ts.SetCode(caller, code.Bytes(), tracing.CodeChangeContractCreation))
 	output, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 500_000, State: 500_000}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Len(t, output, 33)
-	require.Equal(t, crypto.Keccak256(oldCode), output[:32])
-	require.Equal(t, byte(42), output[32], "the second call still runs the original delegate")
+	require.Equal(t, crypto.Keccak256(oldCode), output)
 	got, err := ts.GetCode(authority)
 	require.NoError(t, err)
 	require.Equal(t, types.AddressToDisabledDelegation(next), got)
@@ -111,7 +140,10 @@ func TestFailedCallDropsItsPendingDelegation(t *testing.T) {
 			authority := accounts.InternAddress(common.HexToAddress("0x20"))
 			wallet := accounts.InternAddress(common.HexToAddress("0x21"))
 			next := accounts.InternAddress(common.HexToAddress("0x31"))
-			code := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).Append(tc.ending.Bytes())
+			helper := accounts.InternAddress(common.HexToAddress("0x30"))
+			rotate := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE)
+			require.NoError(t, ts.SetCode(helper, rotate.Bytes(), tracing.CodeChangeContractCreation))
+			code := program.New().DelegateCall(nil, helper.Value(), 0, 0, 0, 0).AssertEq(1).Append(tc.ending.Bytes())
 			require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
 			want := types.AddressToDelegation(wallet)
 			require.NoError(t, ts.SetCode(authority, want, tracing.CodeChangeAuthorization))
@@ -173,7 +205,7 @@ func TestCreationCommitsPendingDelegations(t *testing.T) {
 			ts, evm := selfDelegationEVM(t)
 			wallet := accounts.InternAddress(common.HexToAddress("0x21"))
 			next := accounts.InternAddress(common.HexToAddress("0x31"))
-			require.NoError(t, ts.SetCode(wallet, program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).Bytes(), tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(wallet, program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
 			authorities := []accounts.Address{accounts.InternAddress(common.HexToAddress("0x20")), accounts.InternAddress(common.HexToAddress("0x22"))}
 			oldCode := types.AddressToDelegation(wallet)
 			initcode := program.New()

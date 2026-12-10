@@ -193,7 +193,9 @@ func TestSelfdestructPreservesSelfDelegatedAuthority(t *testing.T) {
 	delegate := common.HexToAddress("0xd0d0")
 	nextDelegate := common.HexToAddress("0x2020")
 	beneficiary := common.HexToAddress("0xb0b0")
-	delegateCode := program.New().Sstore(0, 1).Push(nextDelegate).Op(vm.SETSELFDELEGATE, vm.POP).
+	helper := common.HexToAddress("0xa0a0")
+	rotate := program.New().Push(nextDelegate).Op(vm.SETSELFDELEGATE).Bytes()
+	delegateCode := program.New().Sstore(0, 1).DelegateCall(nil, helper, 0, 0, 0, 0).AssertEq(1).
 		Push(beneficiary).Op(vm.SELFDESTRUCT).Bytes()
 
 	for _, tc := range []struct {
@@ -211,6 +213,7 @@ func TestSelfdestructPreservesSelfDelegatedAuthority(t *testing.T) {
 			alloc := types.GenesisAlloc{
 				sender:       {Balance: big.NewInt(1_000_000_000_000_000_000)},
 				delegate:     {Code: delegateCode},
+				helper:       {Code: rotate},
 				nextDelegate: {Code: []byte{byte(vm.STOP)}},
 				beneficiary:  {Code: []byte{byte(vm.STOP)}},
 			}

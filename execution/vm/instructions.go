@@ -1451,25 +1451,16 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 }
 
 func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	if evm.readOnly {
-		return pc, nil, ErrWriteProtection
-	}
-	ts := evm.TransactionState()
-	_, delegated, err := ts.GetDelegatedDesignation(scope.Address(), true)
-	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-	}
-	if !delegated {
+	if !scope.hasDelegation {
 		return pc, nil, ErrSelfDelegateWithoutDelegation
 	}
 	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
 	if delegate == accounts.ZeroAddress {
-		scope.Stack.peek().Clear()
-	} else {
-		ts.SetPendingDelegation(scope.Address(), delegate)
-		scope.Stack.peek().SetOne()
+		return pc, nil, ErrSelfDelegateToZeroAddress
 	}
-	return pc, nil, nil
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
