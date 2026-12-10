@@ -450,9 +450,9 @@ func ParseECDSAEnabledDelegation(code []byte) (accounts.Address, bool) {
 }
 
 // ParseDelegationForExecution recognizes both indicators once EIP-7851 is active.
-func ParseDelegationForExecution(code []byte, eip7851 bool) (accounts.Address, bool) {
+func ParseDelegationForExecution(code []byte, allowECDSADisabled bool) (accounts.Address, bool) {
 	if len(code) != DelegateDesignationCodeSize || !(bytes.HasPrefix(code, params.DelegatedDesignationPrefix) ||
-		eip7851 && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix)) {
+		allowECDSADisabled && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix)) {
 		return accounts.NilAddress, false
 	}
 	var addr common.Address

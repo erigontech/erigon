@@ -273,7 +273,7 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas mdgas.MdGas) (
 	if precompile {
 		return accounts.Code{}, mdgas.MdGas{}, ErrExecutionReverted
 	}
-	code, err := evm.intraBlockState.ResolveCode(target, nil)
+	code, err := evm.intraBlockState.ResolveCode(target, false)
 	if err != nil {
 		return accounts.Code{}, mdgas.MdGas{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}

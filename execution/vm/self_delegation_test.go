@@ -76,16 +76,20 @@ func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
 	next := accounts.InternAddress(common.HexToAddress("0x31"))
 	oldCode := types.AddressToDelegation(wallet)
 	require.NoError(t, ts.SetCode(authority, oldCode, tracing.CodeChangeAuthorization))
-	require.NoError(t, ts.SetCode(wallet, program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).Bytes(), tracing.CodeChangeContractCreation))
+	walletCode := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).ReturnData([]byte{42})
+	require.NoError(t, ts.SetCode(wallet, walletCode.Bytes(), tracing.CodeChangeContractCreation))
 
 	// Observe the account after both a successful nested call and a successful nested creation.
 	code := program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
 		Push0().Push0().Push0().Op(vm.CREATE, vm.ISZERO).AssertEq(0).
-		Push(authority.Value()).Op(vm.EXTCODEHASH).Push0().Op(vm.MSTORE).Return(0, 32)
+		Call(nil, authority.Value(), 0, 0, 0, 32, 1).AssertEq(1).
+		Push(authority.Value()).Op(vm.EXTCODEHASH).Push0().Op(vm.MSTORE).Return(0, 33)
 	require.NoError(t, ts.SetCode(caller, code.Bytes(), tracing.CodeChangeContractCreation))
 	output, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 500_000, State: 500_000}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Equal(t, crypto.Keccak256(oldCode), output)
+	require.Len(t, output, 33)
+	require.Equal(t, crypto.Keccak256(oldCode), output[:32])
+	require.Equal(t, byte(42), output[32], "the second call still runs the original delegate")
 	got, err := ts.GetCode(authority)
 	require.NoError(t, err)
 	require.Equal(t, types.AddressToDisabledDelegation(next), got)

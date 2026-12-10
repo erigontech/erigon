@@ -273,21 +273,18 @@ func TestCodeResolve(t *testing.T) {
 	code, err := state1.GetCode(stateobjaddr0)
 	require.NoError(t, err)
 	require.Equal(t, del, code)
-	resolved, err := state1.ResolveCode(stateobjaddr0, &chain.Rules{IsPrague: true})
+	raw, err := state1.ResolveCode(stateobjaddr0, false)
+	require.NoError(t, err)
+	require.Equal(t, del, raw.Bytes)
+	resolved, err := state1.ResolveCode(stateobjaddr0, true)
 	require.NoError(t, err)
 	require.Equal(t, target, resolved.Bytes)
 
 	disabled := types.AddressToDisabledDelegation(stateobjaddr1)
 	require.NoError(t, state1.SetCode(stateobjaddr0, disabled, tracing.CodeChangeSelfDelegation))
-	raw, err := state1.ResolveCode(stateobjaddr0, nil)
-	require.NoError(t, err)
-	require.Equal(t, disabled, raw.Bytes)
-	resolved, err = state1.ResolveCode(stateobjaddr0, &chain.Rules{IsPrague: true})
+	resolved, err = state1.ResolveCode(stateobjaddr0, true)
 	require.NoError(t, err)
 	require.Equal(t, disabled, resolved.Bytes)
-	resolved, err = state1.ResolveCode(stateobjaddr0, &chain.Rules{IsPrague: true, IsBogota: true})
-	require.NoError(t, err)
-	require.Equal(t, target, resolved.Bytes)
 }
 
 func NewTestRwTx(tb testing.TB) (kv.TemporalRwDB, kv.TemporalRwTx, *execctx.SharedDomains) {

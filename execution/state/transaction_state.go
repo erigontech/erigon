@@ -945,17 +945,15 @@ func (ts *TransactionState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call executes, following at most one delegation
-// recognized by the active fork. A nil rules argument requests the raw code.
-func (ts *TransactionState) ResolveCode(addr accounts.Address, rules *chain.Rules) (accounts.Code, error) {
-	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
-	// visible rather than stale delegation code from the version map.
+// ResolveCode returns the account's code, following one EIP-7702 delegation if requested.
+func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
+	// An EIP-7702 authorization in this transaction may already have changed the delegation.
 	code, err := ts.getCode(addr)
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	if rules != nil && rules.IsPrague {
-		if delegation, ok := types.ParseDelegationForExecution(code.Bytes, rules.IsBogota); ok {
+	if followDelegation {
+		if delegation, ok := types.ParseECDSAEnabledDelegation(code.Bytes); ok {
 			return ts.getCode(delegation)
 		}
 	}
@@ -964,7 +962,7 @@ func (ts *TransactionState) ResolveCode(addr accounts.Address, rules *chain.Rule
 
 // GetDelegatedDesignation returns the target stored in the account's raw code.
 // EIP-7851 execution accepts both indicators. ECDSA authorization accepts only EIP-7702.
-func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowDisabled bool) (accounts.Address, bool, error) {
+func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowECDSADisabled bool) (accounts.Address, bool, error) {
 	// eip-7702 - for account read recording we don't count this as
 	// it may not result in an actual gas recorded access - if it
 	// is it will be marked via a direct call
@@ -973,7 +971,7 @@ func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allow
 		return accounts.ZeroAddress, false, err
 	}
 	ts.callCodeAccessHook(addr, code.Bytes)
-	if delegation, ok := types.ParseDelegationForExecution(code.Bytes, allowDisabled); ok {
+	if delegation, ok := types.ParseDelegationForExecution(code.Bytes, allowECDSADisabled); ok {
 		return delegation, true, nil
 	}
 	return accounts.ZeroAddress, false, nil

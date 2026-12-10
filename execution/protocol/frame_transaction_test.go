@@ -497,6 +497,55 @@ func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
 	require.Equal(t, uint64(42), stored.Uint64())
 }
 
+func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
+	authority := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	finish := common.HexToAddress("0x5000")
+	budget := mdgas.MdGas{Execution: 50_000}
+	verify := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}
+	call := types.Frame{Mode: types.FrameSender, Target: &authority, Limits: budget}
+	batchCall := call
+	batchCall.Flags = types.FrameAtomicBatch
+	last := types.Frame{Mode: types.FrameSender, Target: &finish, Limits: budget}
+	revert := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
+
+	for _, tc := range []struct {
+		name         string
+		walletEnding []byte
+		frames       []types.Frame
+		wantStatus   []uint64
+	}{
+		{"reverted frame", revert, []types.Frame{verify, call, last}, []uint64{1, 0, 1}},
+		{"reverted atomic batch", nil, []types.Frame{verify, batchCall, call, last}, []uint64{1, 1, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			original := types.AddressToDelegation(wallet)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(authority), original, tracing.CodeChangeAuthorization))
+			rotate := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).Append(tc.walletEnding)
+			require.NoError(t, ts.SetCode(wallet, rotate.Bytes(), tracing.CodeChangeContractCreation))
+			// The second call in the atomic batch runs the new delegate and reverts the batch.
+			require.NoError(t, ts.SetCode(next, revert, tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(finish), []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+
+			tx.Frames = tc.frames
+			result, err := applyFrameTest(t, evm, tx)
+			require.NoError(t, err)
+			require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+			require.Len(t, result.FrameReceipts, len(tc.wantStatus))
+			for i, status := range tc.wantStatus {
+				require.Equal(t, status, result.FrameReceipts[i].Status, "frame %d", i)
+			}
+			code, err := ts.GetCode(accounts.InternAddress(authority))
+			require.NoError(t, err)
+			require.Equal(t, original, code, "the last successful frame must not commit the reverted change")
+		})
+	}
+}
+
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}

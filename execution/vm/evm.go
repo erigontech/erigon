@@ -65,12 +65,12 @@ func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, e
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !evm.chainRules.IsBogota {
-		return evm.intraBlockState.ResolveCode(addr, evm.chainRules)
+		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 	}
 	if evm.IsProtocolVerifier(addr) {
 		return accounts.EmptyCode, nil
 	}
-	code, err := evm.intraBlockState.ResolveCode(addr, nil)
+	code, err := evm.intraBlockState.ResolveCode(addr, false)
 	if err != nil {
 		return accounts.Code{}, err
 	}
@@ -83,7 +83,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
-	return evm.intraBlockState.ResolveCode(target, nil)
+	return evm.intraBlockState.ResolveCode(target, false)
 }
 
 // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.

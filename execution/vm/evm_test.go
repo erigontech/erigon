@@ -426,6 +426,40 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
 }
 
+func TestSelfDelegationBeforeActivation(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = nil
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	wallet := accounts.InternAddress(common.Address{19: 0x21})
+	require.NoError(t, ts.SetCode(wallet, []byte{byte(PUSH1), 0x42, 0xa7}, tracing.CodeChangeContractCreation))
+
+	for _, tc := range []struct {
+		name      string
+		indicator []byte
+		delegated bool
+		undefined OpCode
+	}{
+		{"EIP-7702", types.AddressToDelegation(wallet), true, SETSELFDELEGATE},
+		{"EIP-7851", types.AddressToDisabledDelegation(wallet), false, 0xef},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, ts.SetCode(authority, tc.indicator, tracing.CodeChangeUnspecified))
+			_, delegated, err := evm.CallDelegation(authority)
+			require.NoError(t, err)
+			require.Equal(t, tc.delegated, delegated)
+
+			_, _, _, err = evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+			var invalid *ErrInvalidOpCode
+			require.ErrorAs(t, err, &invalid)
+			require.True(t, invalid.Undefined())
+			require.Equal(t, tc.undefined, invalid.opcode)
+		})
+	}
+}
+
 func TestSetSelfDelegateRules(t *testing.T) {
 	const gas = 9503 // PUSH1 and SETSELFDELEGATE
 	for _, tc := range []struct {
