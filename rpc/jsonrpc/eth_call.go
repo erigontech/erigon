@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -100,63 +101,75 @@ const (
 )
 
 // Call implements eth_call. Executes a new message call immediately without creating a transaction on the block chain.
-func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (hexutil.Bytes, error) {
+func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, stream *jsonstream.Stream) error {
+	return api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex)
+}
+
+// CallBytes is eth_call for Go callers: it returns a copy of the return data.
+func CallBytes(api *APIImpl, ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash) (ret []byte, err error) {
+	err = api.call(ctx, args, blockNrOrHash, nil, nil, func(b []byte) { ret = bytes.Clone(b) })
+	return ret, err
+}
+
+// call passes the return data to use before the pooled call state is released.
+func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(requestedBlock)
 	if err := rejectPendingState(blockNrOrHash); err != nil {
-		return nil, err
+		return err
 	}
 
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
 
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := ethapi2.CheckChainID(args.ChainID, chainConfig.ChainID); err != nil {
-		return nil, err
+		return err
 	}
 	engine := api.engine()
 
-	if args.Gas == nil || uint64(*args.Gas) == 0 {
-		args.Gas = (*hexutil.Uint64)(&api.GasCap)
-	}
-
 	header, isLatest, err := api.canonicalHeaderByNumberOrHash(ctx, tx, blockNrOrHash)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if header == nil {
-		return nil, fmt.Errorf("header not found")
+		return fmt.Errorf("header not found")
 	}
 
 	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64())
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	result, err := transactions.DoCall(ctx, engine, args, tx, blockNrOrHash, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, engine, args, tx, blockNrOrHash, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	defer release()
 
 	if len(result.ReturnData) > api.ReturnDataLimit {
-		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.ReturnDataLimit)
+		return fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.ReturnDataLimit)
 	}
 
 	if errors.Is(result.Err, vm.ErrExecutionReverted) {
-		return nil, ethapi2.NewRevertError(result)
+		return ethapi2.NewRevertError(result)
 	}
 
-	return result.Return(), result.Err
+	if result.Err != nil {
+		return result.Err
+	}
+	use(result.ReturnData)
+	return nil
 }
 
 // EstimateGas implements eth_estimateGas. Returns an estimate of how much gas is necessary to allow the transaction to complete. The transaction will not be added to the blockchain.
@@ -260,7 +273,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	msg := caller.Message()
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
-	var initialState *state.IntraBlockState
+	var initialState *state.TransactionState
 	if feeCap.Sign() != 0 || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {
@@ -431,8 +444,9 @@ func (s StorageKeysInfo) EncodeKey() string {
 	return u.Hex()
 }
 
-// StorageKeys are the storage keys of an eth_getProof request. The spec allows up to 64 hex
-// digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted and read as 0x01.
+// StorageKeys are the storage keys of an eth_getProof or eth_getStorageValues request. The spec
+// allows up to 64 hex digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted
+// and read as 0x01, and a key of more than 32 bytes is rejected.
 type StorageKeys []hexutil.Bytes
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -450,6 +464,11 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 		if err := keys[i].UnmarshalJSON(key); err != nil {
 			return err
 		}
+		// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
+		// be read as a different slot.
+		if len(keys[i]) > length.Hash {
+			return fmt.Errorf("storage key too long (max %d bytes, got %d)", length.Hash, len(keys[i]))
+		}
 	}
 	*k = keys
 	return nil
@@ -462,16 +481,6 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 		return nil, &rpc.CustomError{
 			Message: fmt.Sprintf("too many storage keys requested (max %d, got %d)", maxGetProofKeys, len(storageKeys)),
 			Code:    rpc.ErrCodeInvalidParams,
-		}
-	}
-	// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
-	// be answered with a valid proof for a different slot.
-	for _, storageKey := range storageKeys {
-		if len(storageKey) > length.Hash {
-			return nil, &rpc.CustomError{
-				Message: fmt.Sprintf("storage key too long (max %d bytes, got %d)", length.Hash, len(storageKey)),
-				Code:    rpc.ErrCodeInvalidParams,
-			}
 		}
 	}
 	if err := rejectPendingState(blockNrOrHash); err != nil {
@@ -1065,26 +1074,30 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
+	reader := stateReader
+	var activePrecompiles vm.PrecompiledContracts
+	if stateOverrides != nil {
+		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		if activePrecompiles, err = stateOverrides.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
+	}
+
 	// Convergence re-runs the whole message, so the state is reset per iteration
 	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
-	ibs := state.NewPooled(stateReader)
-	defer state.ReleasePooled(ibs)
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ibs.Reset()
-		transactions.VersionedCallState(ibs)
-
-		// Override the fields of specified contracts before execution. Override
-		// edits the precompile set it is given, so each iteration starts fresh.
-		var activePrecompiles vm.PrecompiledContracts
-		if stateOverrides != nil {
-			activePrecompiles = vm.ActivePrecompiledContracts(rules)
-			if err := stateOverrides.Override(ibs, activePrecompiles, rules); err != nil {
-				return nil, nil, err
-			}
-		}
+		ts.Reset()
+		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()
@@ -1105,15 +1118,14 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 
 		// Apply the transaction with the access list tracer
-		tracer := prevTracer.SeedNew(ibs)
+		tracer := prevTracer.SeedNew(ts)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
 		txCtx := protocol.NewEVMTxContext(msg)
 
-		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ibs, chainConfig, config)
+		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ts, chainConfig, config)
 		evm.SetPrecompiles(activePrecompiles)
 		storeEVM(evm)
-		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		res, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+		res, err := transactions.ApplyCallMessage(evm, msg, engine)
 		if err != nil {
 			return nil, nil, err
 		}

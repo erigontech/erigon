@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/metrics"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -77,9 +78,18 @@ const (
 	maxPendingELPayloads               = 1024
 )
 
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + maxTargetCheckpointBlockAge
+}
+
 type randaoDelta struct {
 	epoch uint64
 	delta common.Hash
+}
+
+type stallObservation struct {
+	clockSlot   uint64
+	highestSeen uint64
 }
 
 type finalityCheckpoints struct {
@@ -103,12 +113,16 @@ type pendingEnvelopeRetryBooking struct {
 }
 
 type ForkChoiceStore struct {
+	fastConfirmation       *fastConfirmationTracker
 	timeMs                 atomic.Uint64
 	highestSeen            atomic.Uint64
 	highestSeenRoot        atomic.Value // common.Hash
+	stallObservation       atomic.Pointer[stallObservation]
 	blocksProcessing       atomic.Int64
 	blockImportPrepareHook func()
 	blockImportsInFlight   map[common.Hash]chan struct{}
+	executionHeadLock      *semaphore.Weighted
+	lastExecutionHead      atomic.Value // common.Hash
 	// all of *solid.Checkpoint type
 	justifiedCheckpoint           atomic.Value
 	finalizedCheckpoint           atomic.Value
@@ -117,6 +131,8 @@ type ForkChoiceStore struct {
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
+	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
+	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
 	headPayloadStatus              cltypes.PayloadStatus
@@ -171,8 +187,12 @@ type ForkChoiceStore struct {
 	localValidators    *validator_params.ValidatorParams
 
 	checkpointStateBuilds singleflight.Group
-	targetStateBuildsMu   sync.Mutex
-	targetStateBuilds     map[solid.Checkpoint]*targetStateBuild
+	// copyDestinations holds copy destinations of current states, so CopyInto reuses their
+	// buffers and trees. The states stay resident: it is a fixed reservation, not a cache the GC
+	// can free.
+	copyDestinations    chan *state.CachingBeaconState
+	targetStateBuildsMu sync.Mutex
+	targetStateBuilds   map[solid.Checkpoint]*targetStateBuild
 
 	latestMessages    *latestMessagesStore
 	voteTally         voteTally
@@ -201,6 +221,7 @@ type ForkChoiceStore struct {
 	proposerLookahead *lru.Cache[uint64, solid.Uint64VectorSSZ]
 
 	mu                             sync.RWMutex
+	attesterSlashingMu             sync.Mutex // one slashing at a time copies keys and verifies outside mu
 	payloadPreparation             PayloadPreparationImports
 	executionPayloadValidationOnce sync.Once
 	executionPayloadValidation     chan struct{}
@@ -481,6 +502,7 @@ func NewForkChoiceStore(
 	headSet := make(map[common.Hash]struct{})
 	headSet[anchorRoot] = struct{}{}
 	f := &ForkChoiceStore{
+		executionHeadLock:              semaphore.NewWeighted(1),
 		forkGraph:                      forkGraph,
 		equivocatingIndicies:           make([]byte, anchorState.ValidatorLength(), anchorState.ValidatorLength()*2),
 		latestMessages:                 newLatestMessagesStore(anchorState.ValidatorLength()),
@@ -488,6 +510,7 @@ func NewForkChoiceStore(
 		engine:                         engine,
 		operationsPool:                 operationsPool,
 		beaconCfg:                      anchorState.BeaconConfig(),
+		copyDestinations:               make(chan *state.CachingBeaconState, copyDestinationsSize),
 		preverifiedSizes:               preverifiedSizes,
 		finalityCheckpoints:            finalityCheckpoints,
 		totalActiveBalances:            totalActiveBalances,
@@ -544,6 +567,7 @@ func NewForkChoiceStore(
 	f.highestSeen.Store(anchorState.Slot())
 	f.highestSeenRoot.Store(common.Hash(anchorRoot))
 	f.timeMs.Store(utils.SecondsToMilliseconds(anchorState.GenesisTime() + anchorState.BeaconConfig().SecondsPerSlot*anchorState.Slot()))
+	f.slotStartsRunThrough = f.Slot()
 
 	var anchorTimelinessVotes [clparams.PtcSize]int8
 	var anchorDataAvailabilityVotes [clparams.PtcSize]int8
@@ -662,6 +686,24 @@ func (f *ForkChoiceStore) IsBlobDataAvailable(slot uint64, blockRoot common.Hash
 // Highest seen returns highest seen slot
 func (f *ForkChoiceStore) HighestSeen() uint64 {
 	return f.highestSeen.Load()
+}
+
+func HeadSlotReady(highestSeen, currentSlot uint64) bool {
+	return highestSeen+8 >= currentSlot
+}
+
+func (f *ForkChoiceStore) StallObserved(currentSlot uint64) bool {
+	observation := f.stallObservation.Load()
+	return observation != nil && f.highestSeen.Load() <= observation.highestSeen &&
+		currentSlot < observation.clockSlot+f.beaconCfg.SlotsPerEpoch
+}
+
+func (f *ForkChoiceStore) MarkStallObserved(clockSlot, highestSeen uint64) {
+	f.stallObservation.Store(&stallObservation{clockSlot: clockSlot, highestSeen: highestSeen})
+}
+
+func (f *ForkChoiceStore) ClearStallObserved() {
+	f.stallObservation.Store(nil)
 }
 
 // HasImportedDescendantAfter reports whether a block imported on top of root, on a branch that
@@ -816,7 +858,7 @@ func (f *ForkChoiceStore) Engine() execution_client.ExecutionEngine {
 	return f.engine
 }
 
-// FinalizedCheckpoint returns justified checkpoint
+// GetEth1Hash returns the cached execution hash of a beacon root, zero on a miss.
 func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -829,6 +871,10 @@ func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 func (f *ForkChoiceStore) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.finalizedExecutionHashLocked(eth2Root)
+}
+
+func (f *ForkChoiceStore) finalizedExecutionHashLocked(eth2Root common.Hash) common.Hash {
 	if bid := f.executionPayloadBid(eth2Root); bid != nil {
 		return bid.ParentBlockHash
 	}
@@ -867,7 +913,10 @@ func (f *ForkChoiceStore) copyCurrentStateLocked(blockRoot common.Hash, reuse *s
 	start := time.Now()
 	defer currentStateCopy.ObserveDuration(start)
 	copied := reuse
-	if copied == nil || copied.BeaconConfig() != current.BeaconConfig() {
+	if copied == nil || copied.BeaconConfig() != current.BeaconConfig() || copied.Version() != current.Version() {
+		// A recycled destination from a different fork keeps that fork's gated fields
+		// (and, for Phase0, cached hashes CopyInto skips), so CopyInto would not
+		// reproduce a fresh copy. Allocate one at the current fork version instead.
 		copied = state.New(current.BeaconConfig())
 	}
 	var err error
@@ -943,6 +992,24 @@ func (f *ForkChoiceStore) GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse 
 		return replayed, nil
 	}
 	return replayed.Copy()
+}
+
+// GetPooledStateAtBlockRoot is GetStateAtBlockRoot, but it copies a current state into a
+// destination from copyDestinations. The caller must not keep the state, and calls release once
+// done. A state of a non-current root is replayed as in GetStateAtBlockRoot, and its release does
+// nothing.
+func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (st *state.CachingBeaconState, release func(), err error) {
+	f.mu.RLock()
+	copied, current, err := f.copyCurrentStatePooledLocked(blockRoot)
+	f.mu.RUnlock()
+	if !current {
+		st, err = f.forkGraph.ReplayState(blockRoot)
+		return st, func() {}, err
+	}
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return copied, func() { f.putCopyDestination(copied) }, nil
 }
 
 func (f *ForkChoiceStore) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {
@@ -1213,6 +1280,10 @@ func (f *ForkChoiceStore) IsPayloadVerified(blockRoot common.Hash) bool {
 		return false
 	}
 	return f.forkGraph.HasEnvelope(blockRoot) && !f.payloadExecutionHashInvalidated(blockRoot)
+}
+
+func (f *ForkChoiceStore) fullPayloadInvalid(root common.Hash) bool {
+	return f.IsEnvelopeRejected(root) || f.forkGraph.IsBlockInvalid(root) || f.payloadExecutionHashInvalidated(root)
 }
 
 func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash) bool {

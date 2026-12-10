@@ -30,7 +30,14 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-var errCompressedPayloadLimit = errors.New("compressed payload exceeds maximum size")
+var (
+	errCompressedPayloadLimit = errors.New("compressed payload exceeds maximum size")
+	errVarintOverflow         = errors.New("varint overflows a 64-bit integer")
+)
+
+// ErrDecode marks errors caused by malformed, truncated, or invalid peer payload data
+// (as opposed to underlying stream transport or context cancellation errors).
+var ErrDecode = errors.New("invalid snappy/ssz payload")
 
 // ErrPayloadExceedsLimit is returned when the length prefix of a payload is above the caller's limit.
 var ErrPayloadExceedsLimit = errors.New("payload size exceeds limit")
@@ -42,6 +49,7 @@ type compressedPayloadReader struct {
 	r         io.Reader
 	remaining uint64
 	read      uint64
+	readErr   error
 }
 
 func (r *compressedPayloadReader) Read(p []byte) (int, error) {
@@ -54,6 +62,9 @@ func (r *compressedPayloadReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.remaining -= uint64(n)
 	r.read += uint64(n)
+	if err != nil && err != io.EOF { //nolint:errorlint // Only bare EOF is clean stream termination; wrapped EOF is a transport error.
+		r.readErr = err
+	}
 	return n, err
 }
 
@@ -137,13 +148,16 @@ func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clpara
 	// Read varint for length of message.
 	encodedLn, err := ReadUvarint(r)
 	if err != nil {
+		if err == io.EOF || errors.Is(err, errVarintOverflow) { //nolint:errorlint // Only bare EOF signals an early peer EOF; wrapped EOF is a transport error.
+			return fmt.Errorf("%w: unable to read varint from message prefix: %w", ErrDecode, err)
+		}
 		return fmt.Errorf("unable to read varint from message prefix: %w", err)
 	}
 	if expectedSize != nil && encodedLn != *expectedSize {
-		return fmt.Errorf("unexpected payload size: got %d, want %d", encodedLn, *expectedSize)
+		return fmt.Errorf("%w: unexpected payload size: got %d, want %d", ErrDecode, encodedLn, *expectedSize)
 	}
 	if encodedLn > maxSize {
-		return fmt.Errorf("%w: payload too big: got %d, max %d", ErrPayloadExceedsLimit, encodedLn, maxSize)
+		return fmt.Errorf("%w: %w: payload too big: got %d, max %d", ErrDecode, ErrPayloadExceedsLimit, encodedLn, maxSize)
 	}
 
 	maxCompressedSize := uint64(snappy.MaxEncodedLen(int(encodedLn)))
@@ -151,18 +165,21 @@ func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clpara
 	sr := snappypool.Reader(compressedReader)
 	defer snappypool.PutReader(sr)
 	raw, err := io.ReadAll(io.LimitReader(sr, int64(encodedLn)))
+	if compressedReader.readErr != nil {
+		return fmt.Errorf("unable to readPacket: %w", compressedReader.readErr)
+	}
 	if err == nil && uint64(len(raw)) != encodedLn {
 		err = io.ErrUnexpectedEOF
 	}
 	if err != nil {
-		return fmt.Errorf("unable to readPacket: %w", err)
+		return fmt.Errorf("%w: unable to readPacket: %w", ErrDecode, err)
 	}
 	if trailing == rejectTrailingInFrames {
 		// With no compressed bytes left, the snappy reader can only return output it has already decoded.
 		compressedReader.remaining = 0
 		var extra [1]byte
 		if _, err := io.ReadFull(sr, extra[:]); err == nil {
-			return ErrTrailingData
+			return fmt.Errorf("%w: %w", ErrDecode, ErrTrailingData)
 		}
 	}
 	if trailing == rejectTrailingToEOF {
@@ -171,24 +188,29 @@ func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clpara
 		_, err := io.ReadFull(sr, extra[:])
 		// Any byte consumed past the payload frames is trailing data, even if it is not valid snappy.
 		if err == nil || compressedReader.read != compressedBytes {
-			return ErrTrailingData
+			return fmt.Errorf("%w: %w", ErrDecode, ErrTrailingData)
 		}
 		if errors.Is(err, errCompressedPayloadLimit) {
 			// The payload used all max_compressed_len(n) bytes. Read one byte past
 			// the bound only to tell a clean end of stream from trailing data.
 			_, err = io.ReadFull(compressedReader.r, extra[:])
 			if err == nil {
-				return ErrTrailingData
+				return fmt.Errorf("%w: %w", ErrDecode, ErrTrailingData)
 			}
-		}
-		if err != io.EOF { //nolint:errorlint // Only bare EOF proves clean stream termination.
+			if err != io.EOF { //nolint:errorlint // Only bare EOF proves clean stream termination.
+				return fmt.Errorf("unable to verify payload end: %w", err)
+			}
+		} else if err != io.EOF { //nolint:errorlint // Only bare EOF proves clean stream termination.
+			if compressedReader.readErr == nil {
+				return fmt.Errorf("%w: unable to verify payload end: %w", ErrDecode, err)
+			}
 			return fmt.Errorf("unable to verify payload end: %w", err)
 		}
 	}
 
 	err = val.DecodeSSZ(raw, int(version))
 	if err != nil {
-		return fmt.Errorf("unable to unmarshal message: %w", err)
+		return fmt.Errorf("%w: unable to unmarshal message: %w", ErrDecode, err)
 	}
 	return nil
 }
@@ -205,12 +227,12 @@ func ReadUvarint(r io.Reader) (x uint64, err error) {
 		if (b & 0x80) == 0 {
 			// Check for overflow on the last byte
 			if shift == 63 && b > 1 {
-				return 0, errors.New("varint overflows a 64-bit integer")
+				return 0, errVarintOverflow
 			}
 			return x, nil
 		}
 	}
 
 	// The number is too large to represent in a 64-bit value.
-	return 0, errors.New("varint overflows a 64-bit integer")
+	return 0, errVarintOverflow
 }

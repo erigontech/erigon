@@ -132,10 +132,14 @@ func SetupLoggerCmd(filePrefix string, cmd *cobra.Command) log.Logger {
 		dirJson = false
 	}
 
-	consoleLevel, lErr := GetLogLevel(cmd.Flags().Lookup(LogConsoleVerbosityFlag.Name).Value.String())
+	flags := cmd.Flags()
+	preferredFlag, fallbackFlag := LogConsoleVerbosityFlag.Name, LogVerbosityFlag.Name
+	if !flags.Changed(preferredFlag) && flags.Changed(fallbackFlag) {
+		preferredFlag, fallbackFlag = fallbackFlag, preferredFlag
+	}
+	consoleLevel, lErr := GetLogLevel(flags.Lookup(preferredFlag).Value.String())
 	if lErr != nil {
-		// try verbosity flag
-		consoleLevel, lErr = GetLogLevel(cmd.Flags().Lookup(LogVerbosityFlag.Name).Value.String())
+		consoleLevel, lErr = GetLogLevel(flags.Lookup(fallbackFlag).Value.String())
 		if lErr != nil {
 			consoleLevel = log.LvlInfo
 		}

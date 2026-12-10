@@ -43,6 +43,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
@@ -1053,6 +1055,7 @@ func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
 
 func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
 	delete(graph.parents, anchorRoot)
@@ -1301,6 +1304,16 @@ func TestAnchorPayloadDecodeFailureIsTerminal(t *testing.T) {
 
 func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+	m := execmoduletester.New(t)
+	engine, err := execution_client.NewExecutionClientEngineLocal(nil, chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, time.Second), nil, cfg)
+	require.NoError(t, err)
+	payload := envelope.Message.Payload
+	payload.ParentHash = m.Genesis.Hash()
+	payload.BlockNumber = 1
+	payload.BlobGasUsed = misc.GetBlobGasUsed(1)
+	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
+	payload.BlockHash = anchorPayloadHeaderHash(t, payload, bid.ParentBlockRoot, requestsHash)
+	bid.ParentBlockHash, bid.BlockHash = payload.ParentHash, payload.BlockHash
 	bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
 	anchor.SetLatestExecutionPayloadBid(bid)
 	anchor.SetLatestBlockHash(bid.ParentBlockHash)
@@ -1311,7 +1324,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	require.NoError(t, err)
 	signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
 	store := newAnchorForkChoiceStore(t, cfg, anchor, nil)
-	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store}
+	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine}
+	header, err := payload.RlpHeader(&bid.ParentBlockRoot, requestsHash, nil)
+	require.NoError(t, err)
+	require.NoError(t, engine.InsertBlock(t.Context(), types.NewBlockWithHeader(header, nil)))
 
 	t.Run("wrong signing key", func(t *testing.T) {
 		wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("11234567890123456789012345678901"))
@@ -1324,6 +1340,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 		require.False(t, terminal)
 		require.False(t, store.IsEnvelopeRejected(root))
 		require.False(t, store.IsBlockInvalid(root))
+		m.ExecModule.Drain()
+		bodies, err := engine.GetBodiesByHashes(t.Context(), []common.Hash{payload.BlockHash})
+		require.NoError(t, err)
+		require.NotNil(t, bodies[0], "a bad signature must preserve the stored body")
 	})
 
 	terminal, err := validateAndRecordAnchorEnvelope(stageCfg, anchor, root, bid, envelope)
@@ -1331,6 +1351,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	require.True(t, terminal)
 	require.True(t, store.IsEnvelopeRejected(root))
 	require.False(t, store.IsBlockInvalid(root))
+	m.ExecModule.Drain()
+	bodies, err := engine.GetBodiesByHashes(t.Context(), []common.Hash{payload.BlockHash})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil}, bodies)
 }
 
 func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
@@ -2082,7 +2106,7 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 	pubkey := common.Bytes48(bls.CompressPublicKey(privKey.PublicKey()))
 
 	require.NoError(t, st.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, 73)
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ())
 	if builderIndex != clparams.BuilderIndexSelfBuild {
 		for i := uint64(0); i <= builderIndex; i++ {
 			builders.Append(&cltypes.Builder{Pubkey: pubkey})

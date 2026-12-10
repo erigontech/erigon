@@ -165,6 +165,10 @@ jobs:
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
             ERIGON_REFERENCE_DIR="/opt/erigon-versions/reference-version-${VERSION}"
+            if [ ! -d "$ERIGON_REFERENCE_DIR" ]; then
+              echo "Warning: $ERIGON_REFERENCE_DIR not found; using default reference dir."
+              ERIGON_REFERENCE_DIR="/opt/erigon-versions/reference-version"
+            fi
           else
             ERIGON_REFERENCE_DIR="/opt/erigon-versions/reference-version"
           fi

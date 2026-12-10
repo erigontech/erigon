@@ -41,12 +41,25 @@ type publishedHead struct {
 
 var errHeadWouldWait = errors.New("head read would wait")
 
-func (f *ForkChoiceStore) lockStore(try bool) bool {
-	if try {
-		return f.mu.TryLock()
+// lockStoreForHead takes f.mu for head selection, runs the slot starts up to the current slot and returns the latest
+// slot whose slot start has run. A tick stores the time before it runs or defers the slot start, so the proposer
+// boost, the checkpoints and the cached head can still belong to an earlier slot. Head selection must use the returned
+// slot, not read the time again. A try call leaves the slot starts to the tick and reports false, because an
+// epoch-start promotion can wait for checkpointStatesMu.
+func (f *ForkChoiceStore) lockStoreForHead(try bool) (uint64, bool) {
+	if !try {
+		f.mu.Lock()
+	} else if !f.mu.TryLock() {
+		return 0, false
 	}
-	f.mu.Lock()
-	return true
+	if f.Slot() > f.slotStartsRunThrough {
+		if try {
+			f.mu.Unlock()
+			return 0, false
+		}
+		f.runSlotStartsToStoreSlotLocked()
+	}
+	return f.slotStartsRunThrough, true
 }
 
 func (f *ForkChoiceStore) rlockStore(try bool) bool {
@@ -83,9 +96,8 @@ const (
 
 func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, justificationState *checkpointState, auxilliaryState *state.CachingBeaconState) map[common.Hash]uint64 {
 	votes := make(map[common.Hash]uint64)
-	// make an rng generator
-	gen := rand.New(rand.NewSource(time.Now().UnixNano()))
 	if auxilliaryState != nil {
+		gen := rand.New(rand.NewSource(time.Now().UnixNano()))
 		count := f.latestMessages.latestMessagesCount()
 		if validatorCount := auxilliaryState.ValidatorSet().Length(); validatorCount < count {
 			count = validatorCount
@@ -153,8 +165,19 @@ func (f *ForkChoiceStore) GetHeadWithSyncedHeadState() (ForkChoiceNode, uint64, 
 }
 
 func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try bool) (ForkChoiceNode, uint64, error) {
-	if !f.rlockStore(try) {
-		return ForkChoiceNode{}, 0, errHeadWouldWait
+	// The cached head is read under the read lock, so the slot starts run here as in lockStoreForHead.
+	for {
+		if !f.rlockStore(try) {
+			return ForkChoiceNode{}, 0, errHeadWouldWait
+		}
+		if f.Slot() <= f.slotStartsRunThrough {
+			break
+		}
+		f.mu.RUnlock()
+		if _, ok := f.lockStoreForHead(try); !ok {
+			return ForkChoiceNode{}, 0, errHeadWouldWait
+		}
+		f.mu.Unlock()
 	}
 	if f.headHash != (common.Hash{}) {
 		head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
@@ -174,29 +197,45 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if _, hasJustified := f.forkGraph.GetHeader(justifiedCheckpoint.Root); !hasJustified {
 		log.Debug("GetHead: justified root not in fork graph, using anchor as head",
 			"justifiedRoot", justifiedCheckpoint.Root)
-		if !f.lockStore(try) {
-			return ForkChoiceNode{}, 0, errHeadWouldWait
+		head, headSlot, ok, err := f.anchorHead(try)
+		if ok || err != nil {
+			return head, headSlot, err
 		}
-		defer f.mu.Unlock()
-		if f.headHash != (common.Hash{}) {
-			head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
-			f.publishSelectedHead(head.Root, f.headSlot)
-			return head, f.headSlot, nil
-		}
-		headRoot, headSlot := f.forkGraph.AnchorRoot(), f.forkGraph.AnchorSlot()
-		f.headHash = headRoot
-		f.headSlot = headSlot
-		f.headPayloadStatus = cltypes.PayloadStatusPending
-		f.fallbackHead = nil
-		f.publishSelectedHead(f.headHash, f.headSlot)
-		return ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}, f.headSlot, nil
 	}
 
 	currentEpoch := f.computeEpochAtSlot(f.Slot())
 	if f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.GloasVersion {
 		return f.getHeadGloas(try)
 	}
+	if f.fastConfirmation != nil {
+		// The shared head cache must use exact checkpoint weights for fast confirmation.
+		viewAuxiliaryState = nil
+	}
 	return f.getHead(viewAuxiliaryState, try)
+}
+
+// anchorHead returns the anchor as the head while the justified root is not in the fork graph. It reports false when
+// the justified root is in the fork graph once it holds f.mu: a slot start run under the lock can promote it there.
+func (f *ForkChoiceStore) anchorHead(try bool) (ForkChoiceNode, uint64, bool, error) {
+	if _, ok := f.lockStoreForHead(try); !ok {
+		return ForkChoiceNode{}, 0, false, errHeadWouldWait
+	}
+	defer f.mu.Unlock()
+	if _, hasJustified := f.forkGraph.GetHeader(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root); hasJustified {
+		return ForkChoiceNode{}, 0, false, nil
+	}
+	if f.headHash != (common.Hash{}) {
+		head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
+		f.publishSelectedHead(head.Root, f.headSlot)
+		return head, f.headSlot, true, nil
+	}
+	headRoot, headSlot := f.forkGraph.AnchorRoot(), f.forkGraph.AnchorSlot()
+	f.headHash = headRoot
+	f.headSlot = headSlot
+	f.headPayloadStatus = cltypes.PayloadStatusPending
+	f.fallbackHead = nil
+	f.publishSelectedHead(f.headHash, f.headSlot)
+	return ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}, f.headSlot, true, nil
 }
 
 // GetHeadNode returns the root, payload status, and slot from one head snapshot.
@@ -206,7 +245,8 @@ func (f *ForkChoiceStore) GetHeadNode() (ForkChoiceNode, uint64, error) {
 	return f.getHeadNode(nil, false)
 }
 
-// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock or loading a checkpoint state.
+// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock, loading a checkpoint state,
+// or running a deferred slot start.
 func (f *ForkChoiceStore) TryGetHeadNode() (ForkChoiceNode, bool) {
 	head, _, err := f.getHeadNode(nil, true)
 	return head, err == nil
@@ -227,7 +267,8 @@ func (f *ForkChoiceStore) getHeadGloas(try bool) (ForkChoiceNode, uint64, error)
 		}
 
 		head, headSlot, ok, err := func() (ForkChoiceNode, uint64, bool, error) {
-			if !f.lockStore(try) {
+			currentSlot, ok := f.lockStoreForHead(try)
+			if !ok {
 				return ForkChoiceNode{}, 0, false, errHeadWouldWait
 			}
 			defer f.mu.Unlock()
@@ -241,7 +282,7 @@ func (f *ForkChoiceStore) getHeadGloas(try bool) (ForkChoiceNode, uint64, error)
 			if f.justifiedCheckpoint.Load().(solid.Checkpoint) != justifiedCheckpoint {
 				return ForkChoiceNode{}, 0, false, nil
 			}
-			head, slot, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs)
+			head, slot, err := f.computeHeadGloasWithAnchorFallback(justifiedCheckpoint, cs, currentSlot)
 			if err != nil {
 				return ForkChoiceNode{}, 0, false, err
 			}
@@ -281,7 +322,7 @@ func (f *ForkChoiceStore) gloasHeadCheckpointState(justifiedCheckpoint solid.Che
 	return cs, err
 }
 
-func (f *ForkChoiceStore) computeHeadGloasWithAnchorFallback(justifiedCheckpoint solid.Checkpoint, cs *checkpointState) (ForkChoiceNode, uint64, error) {
+func (f *ForkChoiceStore) computeHeadGloasWithAnchorFallback(justifiedCheckpoint solid.Checkpoint, cs *checkpointState, currentSlot uint64) (ForkChoiceNode, uint64, error) {
 	if _, hasJustified := f.forkGraph.GetHeader(justifiedCheckpoint.Root); !hasJustified {
 		f.fallbackHead = nil
 		log.Debug("GetHead: justified root not in fork graph, using anchor as head",
@@ -291,13 +332,12 @@ func (f *ForkChoiceStore) computeHeadGloasWithAnchorFallback(justifiedCheckpoint
 			PayloadStatus: cltypes.PayloadStatusPending,
 		}, f.forkGraph.AnchorSlot(), nil
 	}
-	return f.computeHeadGloas(justifiedCheckpoint, cs)
+	return f.computeHeadGloas(justifiedCheckpoint, cs, currentSlot)
 }
 
-func (f *ForkChoiceStore) computeHeadGloas(justifiedCheckpoint solid.Checkpoint, cs *checkpointState) (ForkChoiceNode, uint64, error) {
-	// OnTick updates time before taking f.mu. Keep viability checks, weights, and
-	// payload tiebreakers on the same slot even when the clock advances during this walk.
-	currentSlot := f.Slot()
+// computeHeadGloas keeps viability checks, weights and payload tiebreakers on currentSlot, the slot head selection
+// evaluates, even when the clock advances during this walk.
+func (f *ForkChoiceStore) computeHeadGloas(justifiedCheckpoint solid.Checkpoint, cs *checkpointState, currentSlot uint64) (ForkChoiceNode, uint64, error) {
 	nodes, nodeChildren, optimisticFallback := f.getFilteredNodeTree(justifiedCheckpoint, currentSlot)
 	f.fallbackHead = nil
 	ws := f.gloasWeightTree.prepare(justifiedCheckpoint, cs)
@@ -504,10 +544,10 @@ func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, jus
 	} else if _, cached := f.checkpointStates.Load(justifiedCheckpoint); !cached {
 		_, _ = f.getCheckpointState(justifiedCheckpoint)
 	}
-	if !f.lockStore(try) {
+	currentSlot, ok := f.lockStoreForHead(try)
+	if !ok {
 		return ForkChoiceNode{}, 0, false, errHeadWouldWait
 	}
-	currentSlot := f.Slot()
 	// Checkpoint I/O can cross the fork boundary. Do not replace a Gloas head
 	// with a result from the pre-fork algorithm.
 	if f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(currentSlot)) >= clparams.GloasVersion {
@@ -632,10 +672,11 @@ func (f *ForkChoiceStore) preGloasHeadStandInLocked(justifiedCheckpoint solid.Ch
 }
 
 // headCheckpointToWarmLocked returns the justified checkpoint whose state headBeforeBlockPreGloasLocked would
-// build under f.mu for a pre-Gloas block of slot, so that the import can build it while f.mu is released.
-func (f *ForkChoiceStore) headCheckpointToWarmLocked(slot uint64) (solid.Checkpoint, bool) {
-	// A block already past the attestation deadline is late when it is applied too, so it gets no head.
-	if !f.beforeAttestationDeadline(slot, f.timeMs.Load()) || f.proposerBoostRoot.Load().(common.Hash) != (common.Hash{}) {
+// build under f.mu for a pre-Gloas block of slot called at storeTimeMs, so that the import can build it while
+// f.mu is released. It uses the same conditions as applyBlockImportLocked for taking that head.
+func (f *ForkChoiceStore) headCheckpointToWarmLocked(slot, storeTimeMs uint64) (solid.Checkpoint, bool) {
+	if !f.beforeAttestationDeadline(slot, storeTimeMs) || f.Slot() != slot ||
+		f.proposerBoostRoot.Load().(common.Hash) != (common.Hash{}) {
 		return solid.Checkpoint{}, false
 	}
 	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)

@@ -122,7 +122,7 @@ func TestEphemeralMultiBlockReplay(t *testing.T) {
 	}
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, nil)
 	cfg.discardCommitment = true
 
 	const seedTxNum = uint64(1) << 20
@@ -148,7 +148,7 @@ func TestEphemeralMultiBlockReplay(t *testing.T) {
 		src := &multiBlockSource{blocks: blocks, headers: headers}
 		out, execErr := ExecV3(ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "mb-replay", rng, src, logger)
 		if execErr == nil && out.verdict != nil {
-			execErr = out.verdict.err
+			execErr = out.verdict.Err
 		}
 		if execErr != nil {
 			doms.Close()
@@ -248,7 +248,7 @@ func TestEphemeralMultiBlockPerBlock(t *testing.T) {
 	}
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, nil)
 	cfg.discardCommitment = true
 
 	const seedTxNum = uint64(1) << 20
@@ -272,7 +272,7 @@ func TestEphemeralMultiBlockPerBlock(t *testing.T) {
 		src := &multiBlockSource{blocks: blocks[i : i+1], headers: headers}
 		out, execErr := ExecV3(ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "mb-perblock", rng, src, logger)
 		if execErr == nil && out.verdict != nil {
-			execErr = out.verdict.err
+			execErr = out.verdict.Err
 		}
 		require.NoErrorf(t, execErr, "block %d (idx %d): exec", num, i)
 		cursor = doms.TxNum()

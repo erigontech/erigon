@@ -674,6 +674,15 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 		store.OnHeadPayloadValidated(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
 	})
+	// A head imported without NewPayload is not optimistic, but the EL has not validated it either.
+	t.Run("head imported without NewPayload", func(t *testing.T) {
+		store, _ := newStore(t)
+		for i, block := range blocks[:len(roots)] {
+			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false), i)
+		}
+		require.False(t, store.IsRootOptimistic(roots[2]))
+		require.NotEqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[2]))
+	})
 	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.
 	t.Run("invalidated head", func(t *testing.T) {
 		store, _ := newStore(t, optimisticHead...)

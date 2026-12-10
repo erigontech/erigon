@@ -176,6 +176,9 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// configured fork epoch.
 	gossipCfg := *cfg
 	cfg.GloasForkEpoch = 0
+	if c.Version().IsHezeLineage() {
+		cfg.HezeForkEpoch = 0
+	}
 
 	now := &gossipFixtureNow{now: time.Unix(int64(anchorState.GenesisTime()), 0)}
 	clock := eth_clock.NewEthereumClockWithNow(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), &gossipCfg, now.Get)
@@ -232,7 +235,7 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	fixtureServices := gloasGossipServices{
 		store:       store,
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
-		envelope:    services.NewExecutionPayloadService(ctx, store, &gossipCfg, emitters, nil),
+		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
 		preferences: services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
 	}

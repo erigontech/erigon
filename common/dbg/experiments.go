@@ -67,6 +67,9 @@ var (
 
 	// force skipping of any non-Erigon2 .torrent files
 	DownloaderOnlyBlocks = EnvBool("DOWNLOADER_ONLY_BLOCKS", false)
+	// Build hybrid (BitTorrent v1 and v2) snapshot torrents. Erigon releases with
+	// older anacrolix/torrent versions lay a v2 single-file torrent out as a directory.
+	DownloaderHybridTorrents = EnvBool("DOWNLOADER_HYBRID_TORRENTS", false)
 
 	// allows to collect reading metrics for kv by file level. Read
 	// unsynchronised on every domain read, so it may only be written before any
@@ -98,7 +101,7 @@ var (
 	MergeThrottleMs = EnvInt("ERIGON_MERGE_THROTTLE_MS", 0)
 
 	// Trace is the umbrella switch: TRACE=true force-enables opcode + gas tracing
-	// for every tx (it makes IntraBlockState.Trace() true and turns on the
+	// for every tx (it makes TransactionState.Trace() true and turns on the
 	// instruction/gas sub-flags below), for debugging a single fixture end-to-end.
 	Trace                 = EnvBool("TRACE", false)
 	TraceAccounts         = EnvStrings("TRACE_ACCOUNTS", ",", nil)
@@ -139,7 +142,7 @@ var (
 	DisableAdaptivePin            = EnvBool("DISABLE_ADAPTIVE_PIN", true)
 	AssertStateCache              = EnvBool("ASSERT_STATE_CACHE", false)
 	ReadAhead                     = EnvBool("READ_AHEAD", true)
-	MempoolWarmup                 = EnvBool("MEMPOOL_WARMUP", false)
+	MempoolWarmup                 = EnvBool("MEMPOOL_WARMUP", true)
 	ReadAheadWorkers              = EnvInt("READ_AHEAD_WORKERS", estimate.AllCPUs())
 	ReadAheadWait                 = EnvBool("READ_AHEAD_WAIT", false)
 	ReadAheadBALCode              = EnvBool("READ_AHEAD_BAL_CODE", false)
