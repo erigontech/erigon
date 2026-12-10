@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/cl/p2p"
 	serviceintf "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
@@ -151,6 +152,7 @@ type GossipManager struct {
 	subscriptions  *TopicSubscriptions
 	subscribeAll   bool
 	localNodeID    atomic.Pointer[enode.ID]
+	telemetry      *telemetry.CL
 
 	publishQueue chan publishJob
 	peerBanQueue chan peerBan
@@ -220,6 +222,11 @@ func (g *GossipManager) SetPeerBanner(pb PeerBanner) {
 	g.peerBanner = pb
 }
 
+// SetTelemetry must be called before topics are registered.
+func (g *GossipManager) SetTelemetry(cl *telemetry.CL) {
+	g.telemetry = cl
+}
+
 func (g *GossipManager) SetLocalNodeID(nodeID enode.ID) {
 	g.localNodeID.Store(&nodeID)
 	g.subscribePersistentAttestationSubnets()
@@ -237,11 +244,13 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		selfID = h.ID()
 	}
 	return func(ctx context.Context, pid peer.ID, msg *pubsub.Message) (result pubsub.ValidationResult) {
+		var attempt *telemetry.Attempt
 		defer func() {
 			if r := recover(); r != nil {
 				log.Error("[GossipManager] panic in validator, rejecting message", "err", r, "topic", msg.GetTopic())
 				result = pubsub.ValidationReject
 			}
+			attempt.End(telemetryOutcome(result))
 		}()
 		// Skip validation for self-published messages: they were already validated
 		// by ProcessMessage before Publish was called.
@@ -258,6 +267,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		if name == "" {
 			return pubsub.ValidationReject
 		}
+		attempt = g.telemetry.Receive(name, topic, msg.ID)
 		digestBytes, err := hex.DecodeString(strings.Split(topic, "/")[2])
 		if err != nil || len(digestBytes) != len(common.Bytes4{}) {
 			g.stats.addIgnore(name)
@@ -286,13 +296,16 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			g.stats.addReject(name)
 			return pubsub.ValidationReject
 		}
+		attempt.DecodeStarted()
 		msgData, err = gossip.DecompressMessage(name, msgData, g.beaconConfig, g.networkConfig)
 		if err != nil {
+			attempt.DecodeFinished(err)
 			log.Debug("[GossipManager] reject decompress message", "topic", name, "err", err)
 			g.stats.addReject(name)
 			return pubsub.ValidationReject
 		}
 		msgObj, err := service.DecodeGossipMessage(pid, msgData, version)
+		attempt.DecodeFinished(err)
 		if err != nil {
 			log.Debug("[GossipManager] reject decode message", "topic", name, "err", err)
 			g.stats.addReject(name)
@@ -314,6 +327,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			subnetIdVal := uint64(subnet)
 			subnetId = &subnetIdVal
 		}
+		attempt.Validating(msgObj)
 		err = service.ProcessMessage(serviceintf.WithGossipPeer(ctx, pid), subnetId, msgObj)
 		if errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore")) {
 			// services.ErrIgnore is a big package. To avoid circular dependency, we use a simple string check.
@@ -333,6 +347,16 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		g.p2p.MarkPeerUseful(pid)
 		return pubsub.ValidationAccept
 	}
+}
+
+func telemetryOutcome(result pubsub.ValidationResult) telemetry.Outcome {
+	switch result {
+	case pubsub.ValidationAccept:
+		return telemetry.Accepted
+	case pubsub.ValidationReject:
+		return telemetry.Rejected
+	}
+	return telemetry.Ignored
 }
 
 // BanPeer does nothing without a peer banner.

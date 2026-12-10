@@ -310,9 +310,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
+	var emitter *telemetry.Emitter
 	if config.TelemetryEvents != "" {
-		emitter, err := telemetry.New(ctx, telemetry.Config{Events: config.TelemetryEvents})
-		if err != nil {
+		if emitter, err = telemetry.New(ctx, telemetry.Config{Events: config.TelemetryEvents}); err != nil {
 			return err
 		}
 		defer func() {
@@ -528,6 +528,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	// Create the gossip manager
 	gossipManager := gossip.NewGossipManager(ctx, p2p, beaconConfig, networkConfig, ethClock, config.SubscribeAllTopics, uint64(len(activeIndicies)), config.MaxInboundTrafficPerPeer, config.MaxOutboundTrafficPerPeer, config.AdptableTrafficRequirements)
+	gossipManager.SetTelemetry(telemetry.NewCL(emitter, telemetry.Chain{
+		GenesisValidatorsRoot: state.GenesisValidatorsRoot(),
+		GenesisTime:           time.Unix(int64(state.GenesisTime()), 0),
+		SlotDuration:          time.Duration(beaconConfig.SecondsPerSlot) * time.Second,
+	}))
 
 	peerDasState.SetLocalNodeID(localNode)
 	gossipManager.SetLocalNodeID(localNode.ID())

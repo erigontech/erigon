@@ -25,6 +25,8 @@ const (
 	dropExportFailed   = "export_failed"
 	// A collector reports how many records it rejected, not which, so a batch of several events has no event to name.
 	unknownEvent = "unknown"
+
+	lossCapacity = "capacity"
 )
 
 var dropReasons = []string{dropQueueFull, dropShutdown, dropExportRejected, dropExportFailed}
@@ -37,7 +39,9 @@ var (
 		"Measurement records this node gave up on, each counted once.")
 	eventsExported = metrics.GetOrCreateCounterVec("pq_measurement_export_unconfirmed_total", []string{"event"},
 		"Measurement records the collector acknowledged. Storage behind the collector is not confirmed.")
-	exportErrors = metrics.GetOrCreateCounter("pq_measurement_export_errors_total")
+	exportErrors      = metrics.GetOrCreateCounter("pq_measurement_export_errors_total")
+	observationLosses = metrics.GetOrCreateCounterVec("pq_measurement_observation_losses_total", []string{"event", "reason"},
+		"Observations lost before a record existed, for example a delivery whose receipt could not be tracked.")
 )
 
 // Series exist at zero from the start, so a zero loss can be told apart from a missing metric.

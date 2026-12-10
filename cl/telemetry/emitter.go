@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +76,9 @@ type Emitter struct {
 	proc      *processor
 	seq       atomic.Int64
 	processID string
+	nodeID    string
 	origin    time.Time
+	families  []string
 }
 
 // New checks the OTEL environment and builds the exporter. An unreachable collector does not fail it.
@@ -88,7 +91,7 @@ func New(ctx context.Context, cfg Config) (*Emitter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not read the OpenTelemetry resource attributes: %w", err)
 	}
-	e := &Emitter{processID: uuid.NewString(), origin: time.Now()}
+	e := &Emitter{processID: uuid.NewString(), origin: time.Now(), families: families}
 	nodeID, service := "", DefaultServiceName
 	for _, kv := range env.Attributes() {
 		switch string(kv.Key) {
@@ -105,6 +108,7 @@ func New(ctx context.Context, cfg Config) (*Emitter, error) {
 	if nodeID == "" {
 		return nil, fmt.Errorf("OTEL_RESOURCE_ATTRIBUTES must set %s when telemetry events are enabled", nodeIDAttribute)
 	}
+	e.nodeID = nodeID
 	res, err := resource.Merge(env, resource.NewSchemaless(
 		attribute.String(instanceIDAttribute, e.processID),
 		attribute.String(serviceAttribute, service),
@@ -167,6 +171,16 @@ func newExporter(ctx context.Context) (sdklog.Exporter, error) {
 		return nil, fmt.Errorf("could not create the OTLP gRPC log exporter: %w", err)
 	}
 	return exporter, nil
+}
+
+// Enabled is false for a nil emitter.
+func (e *Emitter) Enabled(family string) bool {
+	return e != nil && slices.Contains(e.families, family)
+}
+
+// Ref is a reference of the contract to a record of this process.
+func (e *Emitter) Ref(id string) attribute.Value {
+	return attribute.MapValue(attribute.String("process_id", e.processID), attribute.String("id", id))
 }
 
 // Point is a timing point of the contract; its monotonic part counts from the process origin.
