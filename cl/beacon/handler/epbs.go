@@ -1723,7 +1723,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	version := clparams.GloasVersion
 	if header != "" || canonical {
 		var err error
-		version, err = clparams.StringToClVersion(header)
+		version, err = clparams.StringToImplementedClVersion(header)
 		if err != nil || version < clparams.GloasVersion {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("an Eth-Consensus-Version header of Gloas or later is required")).WriteTo(w)
 			return

@@ -2918,7 +2918,7 @@ func (a *ApiHandler) parseEthConsensusVersion(
 		currentEpoch := a.ethClock.GetCurrentEpoch()
 		return a.beaconChainCfg.GetCurrentStateVersion(currentEpoch), nil
 	}
-	return clparams.StringToClVersion(str)
+	return clparams.StringToImplementedClVersion(str)
 }
 
 func (a *ApiHandler) parseBlockPublishingValidation(r *http.Request, apiVersion int) (BlockPublishingValidation, error) {

@@ -59,3 +59,17 @@ func TestHezeLineage(t *testing.T) {
 		t.Error("unknown version has Heze lineage")
 	}
 }
+
+func TestStringToImplementedClVersion(t *testing.T) {
+	for name, want := range map[string]StateVersion{"phase0": Phase0Version, "gloas": GloasVersion, "heze": HezeVersion} {
+		got, err := StringToImplementedClVersion(name)
+		if err != nil || got != want {
+			t.Errorf("StringToImplementedClVersion(%q) = %d, %v; want %d", name, got, err, want)
+		}
+	}
+	for _, name := range []string{"eip8483", "pq", "unknown", ""} {
+		if got, err := StringToImplementedClVersion(name); err == nil {
+			t.Errorf("StringToImplementedClVersion(%q) = %d, want an error", name, got)
+		}
+	}
+}

@@ -120,6 +120,17 @@ func StringToClVersion(s string) (StateVersion, error) {
 	}
 }
 
+func StringToImplementedClVersion(s string) (StateVersion, error) {
+	version, err := StringToClVersion(s)
+	if err != nil {
+		return 0, err
+	}
+	if version > HighestImplementedStateVersion {
+		return 0, fmt.Errorf("unsupported fork version %s", s)
+	}
+	return version, nil
+}
+
 func ClVersionToString(s StateVersion) string {
 	return s.String()
 }
