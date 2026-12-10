@@ -71,6 +71,7 @@ func main() {
 			fail(retestErr)
 		}
 		structural = append(structural, failures...)
+		cov = fresh
 		if claims, _, err = trace.TableClaims(*root, fresh); err != nil {
 			fail(err)
 		}
@@ -124,6 +125,9 @@ func main() {
 	}
 
 	if *record {
+		if err := trace.CanRecord(cov); err != nil {
+			fail(err)
+		}
 		body, marshalErr := trace.MarshalLedger(claims)
 		if marshalErr != nil {
 			fail(marshalErr)

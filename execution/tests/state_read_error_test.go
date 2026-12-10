@@ -28,8 +28,10 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -249,4 +251,25 @@ func TestStateReadErrorInCallIsNotInvalidBlock(t *testing.T) {
 	err = executeStoredBlocks(t, m, m.Engine, 2)
 	require.ErrorContains(t, err, "deserialse2")
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+}
+
+// A gap between the files and the DB means a read cannot reach where the DB was
+// pruned to, so a commitment computed from that view disagrees with the block's
+// own root. Execution must refuse rather than hand back an invalid-block
+// verdict: the fault is in the datadir, and calling the block bad sends the
+// operator after the chain instead.
+func TestAFilesDBGapIsNotInvalidBlock(t *testing.T) {
+	m := execmoduletester.New(t)
+	chainPack := transferInBlock2(t, m, common.HexToAddress("0x1234"))
+	storeUnexecutedBlocks(t, m, chainPack)
+
+	// The DB says it was pruned far past anything the files can show.
+	require.NoError(t, m.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return dbstate.SavePruneValProgress(tx, kv.TblAccountHistoryVals, &prune.Stat{TxTo: 1 << 40})
+	}))
+
+	err := executeStoredBlocks(t, m, m.Engine, 2)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "gap between snapshot files and DB")
+	require.NotContains(t, err.Error(), "wrong trie root")
 }

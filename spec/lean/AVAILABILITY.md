@@ -246,3 +246,47 @@ is bounded by roughly the recent window — the part a majority still serves. Th
 latch protects incumbents and does nothing for newcomers. An archive whose
 catalogue cannot be learned is an archive only for the nodes that were already
 there.
+
+## A level answers three things
+
+Every lookup level answers one of three things about a coordinate: the value,
+that it is **absent**, or that it **cannot be read**. The third is not a variety
+of the second. `absent` is a statement about the archive; `unreadable` is a
+statement about the level's own ability to speak. A level that reports the
+second when it means the third has not failed — it has invented a fact, and
+everything above it treats the invention as state.
+
+Soak cycle-006 leg M is the worked example, and each of the three ways the
+invention gets in showed up there.
+
+**Retirement makes a short listing correct.** Members below the retire frontier
+are gone on purpose, so a listing that begins at the frontier is complete. It is
+*behind*, not holed, and lowering the shared cap to it makes execution read
+values from before the frontier. The converse is the sharper rule: admitting one
+member back from below the frontier turns a correct listing into a holed one.
+One arriving accessor is enough, and it needs no new bytes — the data file can
+have been sitting there all along.
+
+**A transient is not a verdict.** A member being written or fetched is neither
+readable nor missing, and it is about to change. A level that counts it as
+either reports a conclusion about a state that no longer holds by the time
+anyone reads the report. The question a level answers has to be invariant across
+transients, or the answer is about timing rather than about the archive.
+
+**A consequence is not a cause.** Levels share one cap and it is folded to a
+fixpoint: the first level to stop the cap makes every other level stop there
+too. So a level whose own listing is whole will lower on a later pass, purely
+because the cap it is now measured against is one another level already cut.
+A report that names the last level to lower names a level with nothing wrong
+with it. In the soak that cost a day of reading `accounts`, whose files were
+complete, while the hole was in `code`. A diagnostic that can name a non-cause
+is a fault in what the level is allowed to conclude, not a logging nit.
+
+**An unreadable level faults; it never rejects.** This is what the three answers
+are for. A reader that carries on past `unreadable` computes from state the
+level could not show, disagrees with what it was given, and blames the input —
+reporting a fault in the archive as a fault in the chain. The soak ended with a
+valid block rejected for a wrong trie root, which was true: the root was wrong,
+because it was computed 18 steps behind the files. The block was never the
+problem. A level that cannot read must stop the reader, and say so as a fault in
+the datadir.

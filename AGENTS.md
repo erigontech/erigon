@@ -134,7 +134,9 @@ an unrelated change.
 
    The table is the structure; a `// spec:` comment beside the code is advisory.
    `-record` is an affirmation that the translations still hold, so read the
-   rule against the code before running it — never to clear a finding.
+   rule against the code before running it — never to clear a finding. It
+   refuses to run without a measurement (`-cover` or `-retest`), because the
+   evidence beside each hash is most of what the affirmation means.
 
 ### A defect becomes a rule before it becomes a fix
 

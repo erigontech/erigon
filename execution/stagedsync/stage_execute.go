@@ -447,6 +447,13 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	if to < s.BlockNumber {
 		return nil
 	}
+	if hasAgg, ok := cfg.db.(state.HasAgg); ok {
+		if agg, ok := hasAgg.Agg().(*state.Aggregator); ok {
+			if err := agg.CheckExecutable(rwTx); err != nil {
+				return err
+			}
+		}
+	}
 	// Stage coordination hoisted out of the exec core: resolve the start point
 	// and exec window from committed domains + the txNum index before handing a
 	// resolved execRange to ExecV3.

@@ -2513,6 +2513,7 @@ type aggregatorVisible struct {
 	minimaxTxNum uint64                          // min of domain file EndTxNum across kv.StateDomains
 	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
+	stoppedBy    string                          // the list that stopped the cap the view started from
 
 	refcnt  atomic.Int32       // live readers
 	retired retiredFiles       // mappings detached when the next generation was published
@@ -2639,13 +2640,16 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	dirtyEnd := a.dirtyFilesEndTxNumMinimax()
 	toTxNum := dirtyEnd
 	next, end, lowestBy := buildVisible(toTxNum)
+	// The cause is the list that stopped the cap the view started from. Every
+	// later pass runs under a cap that list already cut, so a list lowering
+	// there is a consequence of it and naming one sends the reader to whole
+	// files.
 	stoppedBy := lowestBy
 	// A list that stops early stops every list there; cutting there can drop a merged file that crosses it, so repeat.
 	for end < toTxNum {
 		toTxNum = end
 		next, end, lowestBy = buildVisible(toTxNum)
-		// The pass that settles the cap lowers nothing, so it names no cause.
-		if lowestBy != "" {
+		if stoppedBy == "" {
 			stoppedBy = lowestBy
 		}
 	}
@@ -2653,7 +2657,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd, "stoppedBy", stoppedBy)
 	}
 	next.minimaxTxNum = next.stateMinimaxTxNum()
-	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd
+	next.visibleEnd, next.filesEnd, next.stoppedBy = toTxNum, dirtyEnd, stoppedBy
 
 	if a.visibilityLoweringForbidden.Load() {
 		prev := a.visible.Load()
@@ -3961,4 +3965,41 @@ func lastIdInDB(db kv.RoDB, domain *Domain) (lstInDb kv.Step) {
 		log.Warn("[snapshots] lastIdInDB", "history", domain.HistoryDisabled, "err", err)
 	}
 	return lstInDb
+}
+
+// VisibleGap reports where the published view stops, where the files end, and
+// which list stopped the view. visibleEnd below filesEnd means the files hold
+// state no read can reach.
+func (a *Aggregator) VisibleGap() (visibleEnd, filesEnd uint64, stoppedBy string) {
+	v := a.visible.Load()
+	if v == nil {
+		return 0, 0, ""
+	}
+	return v.visibleEnd, v.filesEnd, v.stoppedBy
+}
+
+// CheckExecutable reports why execution must not run on this datadir. A gap
+// between the files and the DB means a read cannot reach where the DB was
+// pruned to, so a commitment computed from that view disagrees with the block's
+// own root and a valid block is rejected as invalid. The fault is in the
+// datadir, so it has to surface as one.
+//
+// Unlike the check on reopen, this one belongs to a phase that is never
+// mid-flight: an unwind reopening its files may legitimately see a gap, but
+// execution reading through one cannot.
+func (a *Aggregator) CheckExecutable(tx kv.Tx) error {
+	if a.skipFilesDBGapCheck {
+		return nil
+	}
+	at := a.BeginFilesRo()
+	defer at.Close()
+	err := at.CheckFilesDBGap(tx)
+	if err == nil {
+		return nil
+	}
+	if visibleEnd, filesEnd, stoppedBy := a.VisibleGap(); stoppedBy != "" {
+		return fmt.Errorf("%w; reads stop at txNum %d while files end at %d, held there by %s",
+			err, visibleEnd, filesEnd, stoppedBy)
+	}
+	return err
 }

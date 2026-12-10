@@ -18,6 +18,7 @@ package trace
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -141,6 +142,18 @@ func unique(in []string) []string {
 		}
 	}
 	return out
+}
+
+// CanRecord reports whether there is anything to affirm. Recording says the
+// translations still hold, and the evidence beside each hash is most of what
+// that means; writing the ledger with nothing measured replaces every recorded
+// verdict with silence, which afterwards cannot be told from a claim no test
+// has ever reached.
+func CanRecord(cov Coverage) error {
+	if len(cov) == 0 {
+		return errors.New("nothing was measured, so there is nothing to affirm: pass -cover with a profile, or -retest to run the tests")
+	}
+	return nil
 }
 
 func MarshalLedger(claims []Claim) ([]byte, error) {

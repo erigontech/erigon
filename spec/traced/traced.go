@@ -219,6 +219,42 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 	},
 }
 
+// StateAggregatorCheckExecutable is the recorded translation of one rule
+// into db/state/aggregator.go, Aggregator.CheckExecutable.
+//
+// Rules carried:
+//   - Availability.an_unreadable_level_faults_rather_than_rejects, in spec/lean/Archival/Availability.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.Aggregator.CheckExecutable].
+//
+// Code hash a2b4a2f64717dbc0; a test runs it.
+var StateAggregatorCheckExecutable = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.CheckExecutable",
+	Hash:     "a2b4a2f64717dbc0",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.an_unreadable_level_faults_rather_than_rejects",
+	},
+}
+
+// StateAggregatorRecalcVisibleFiles is the recorded translation of one rule
+// into db/state/aggregator.go, Aggregator.recalcVisibleFiles.
+//
+// Rules carried:
+//   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
+//
+// Code hash d1a327b3e38a934a; a test runs it.
+var StateAggregatorRecalcVisibleFiles = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.recalcVisibleFiles",
+	Hash:     "d1a327b3e38a934a",
+	Evidence: "exercised",
+	Rules: []string{
+		"Availability.the_cause_is_the_level_that_lowers_the_starting_cap",
+	},
+}
+
 // ManifestexchangeCanonicalValidator is the recorded translation of one
 // rule into node/components/manifest_exchange/consumer_gate.go,
 // CanonicalValidator.

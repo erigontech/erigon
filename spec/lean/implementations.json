@@ -109,6 +109,24 @@
     ]
   },
   {
+    "file": "db/state/aggregator.go",
+    "decl": "Aggregator.CheckExecutable",
+    "rules": [
+      "Availability.an_unreadable_level_faults_rather_than_rejects"
+    ],
+    "hash": "a2b4a2f64717dbc0",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "Aggregator.recalcVisibleFiles",
+    "rules": [
+      "Availability.the_cause_is_the_level_that_lowers_the_starting_cap"
+    ],
+    "hash": "d1a327b3e38a934a",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/manifest_exchange/consumer_gate.go",
     "decl": "CanonicalValidator",
     "rules": [

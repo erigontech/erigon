@@ -144,6 +144,30 @@ theorem a_hole_reads_unreadable_not_absent (st : Staged)
     verdict st = Answer.unreadable := by
   simp [verdict, hne, hh]
 
+/-- Where a read ends up. `faulted` blames the archive, `rejected` blames what
+    the caller was given; the two send whoever reads the report to different
+    places. -/
+inductive Outcome where
+  | answered
+  | faulted
+  | rejected
+  deriving DecidableEq
+
+/-- What a reader may conclude from a level's answer. -/
+def outcome : Answer → Outcome
+  | Answer.value => Outcome.answered
+  | Answer.absent => Outcome.answered
+  | Answer.unreadable => Outcome.faulted
+
+/-- **An unreadable level faults; it never rejects.** A reader that carries on
+    past `unreadable` computes from state the level could not show, and then
+    blames the input for the disagreement — a fault in the archive reported as
+    a fault in the chain. -/
+theorem an_unreadable_level_faults_rather_than_rejects (st : Staged)
+    (h : verdict st = Answer.unreadable) :
+    outcome (verdict st) = Outcome.faulted ∧ outcome (verdict st) ≠ Outcome.rejected := by
+  simp [h, outcome]
+
 /-- The cap every level shares, and what one level does to it. -/
 abbrev Cap := Boundary
 

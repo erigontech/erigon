@@ -262,6 +262,34 @@ Prose: `docs/plans/20261205-snapshot-distribution-and-manifest.md`.
 | Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | **full** |
 | Residency: highest seq wins per issuer | §12 | `db/downloader/residency_view.go` | **full** |
 
+## Archival.Availability
+
+The newest module, and the only one written from a production failure rather
+than from a design doc. Soak cycle-006 leg M stopped the readable view 18 steps
+below the files, named the wrong list as the cause, and then rejected a valid
+block because the commitment it computed from that view disagreed with the
+block's own root. Each of those is now a rule.
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
+| `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
+
+The blame rule is worth the row on its own. `recalcVisibleFiles` folds the cap
+to a fixpoint, and it used to report the list that lowered on the *last* pass.
+Every pass after the first runs under a cap some other list already cut, so
+that report named a list whose own files were whole — and it cost a day of
+reading the wrong files. A diagnostic that can name a non-cause is a spec
+fault, not a logging nit, which is why the rule is about what a report may
+conclude rather than about what the code must compute.
+
+The frontier rules in the module — `a_member_below_the_frontier_is_refused` and
+`a_member_below_the_frontier_holes_the_listing` — are **prospective**. They were
+written while the failure still looked like a retired coordinate coming back,
+and the measurement then showed the missing span was named by the node's own
+canonical view: a real hole, not a remnant. The rules hold and the case is
+worth barring, but no code claims them yet.
+
 ## Archival.Residency
 
 Modelled 2026-12-09 — this was the `unspecified` entry marked "model first".

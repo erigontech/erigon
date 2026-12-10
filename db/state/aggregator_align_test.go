@@ -921,3 +921,79 @@ func TestVisibleFilesAligned_ShapeUnderALoweredCap(t *testing.T) {
 		}
 	}
 }
+
+// The cap is a fixpoint: the first list to stop it makes every other list stop
+// there too, so a list whose own files are whole lowers on a later pass. The
+// report has to name the list that stopped the cap the view started from, or it
+// sends whoever reads it to files that are not the problem.
+func TestVisibleFilesAligned_TheReportNamesTheListThatStoppedTheStartingCap(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	// Whole on its own, but the file spanning steps 2-4 falls outside any cap
+	// below 4, so these lists lower only once something else has cut.
+	domains := []testFileRange{{0, 1}, {1, 2}, {2, 4}, {4, 5}}
+	generateStateFiles(t, agg.Dirs(), domains)
+	generateCommitmentFile(t, agg.Dirs(), domains)
+	// The standalone indexes hole at step 3 and stop the starting cap there.
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}, {2, 3}, {4, 5}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	visibleEnd, filesEnd, stoppedBy := agg.VisibleGap()
+	require.EqualValues(t, 2*alignStepSize, visibleEnd)
+	require.EqualValues(t, 5*alignStepSize, filesEnd)
+	require.Equal(t, "logaddrs:holed", stoppedBy,
+		"the holed index stopped the starting cap; the domains lowered only after it")
+}
+
+// Execution is the phase where an unreadable view becomes a persisted verdict
+// on a block, so it asks before it runs rather than after it disagrees. The
+// reopen check cannot stand in for it: an unwind reopening its own files may
+// see a gap and recover, which is why that one only warns.
+func TestCheckExecutable_RefusesWhileTheFilesAndDBDisagree(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		return agg.CheckExecutable(tx)
+	}), "a whole datadir executes")
+
+	// The DB claims a prune reached past anything the files can show.
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return SavePruneValProgress(tx, agg.d[kv.AccountsDomain].History.ValuesTable,
+			&prune.Stat{TxTo: 9 * alignStepSize})
+	}))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		err := agg.CheckExecutable(tx)
+		require.ErrorContains(t, err, "gap between snapshot files and DB")
+		return nil
+	}))
+}
+
+// A report that cannot name what held the view back leaves the operator with
+// the gap and no files to look at.
+func TestCheckExecutable_NamesTheListHoldingTheViewBack(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	// a holed standalone index stops the view at the first step
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return SavePruneValProgress(tx, agg.d[kv.AccountsDomain].History.ValuesTable,
+			&prune.Stat{TxTo: 9 * alignStepSize})
+	}))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		err := agg.CheckExecutable(tx)
+		require.ErrorContains(t, err, "held there by logaddrs:holed")
+		return nil
+	}))
+}

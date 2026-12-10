@@ -211,3 +211,15 @@ func TestTheCheckedInLedgerMatchesTheTree(t *testing.T) {
 		t.Logf("advisory: %s", a)
 	}
 }
+
+// The ledger's worth is the evidence recorded beside each hash. Recording
+// without a measurement replaces that evidence with silence, which reads as
+// "nobody has ever tested this" and is indistinguishable from the truth
+// afterwards - so a record with nothing to record is refused instead.
+func TestRecordingWithoutAMeasurementIsRefused(t *testing.T) {
+	measured := Coverage{"a/a.go": {{StartLine: 1, EndLine: 9, Hits: 1}}}
+
+	require.NoError(t, CanRecord(measured))
+	require.Error(t, CanRecord(nil))
+	require.ErrorContains(t, CanRecord(Coverage{}), "nothing was measured")
+}
