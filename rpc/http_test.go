@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -602,6 +603,34 @@ func TestReadAllBody(t *testing.T) {
 			require.Equal(t, want, got, "size %d hint %d", size, hint)
 		}
 	}
+}
+
+// TestHTTPLargeBodyAllocations checks that a body above smallBodyLimit with a true
+// Content-Length is read without growing the buffer in many small steps.
+func TestHTTPLargeBodyAllocations(t *testing.T) {
+	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
+	body := `{"jsonrpc":"2.0","id":1,"method":"test_echo","params":["` + param + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	codec := newHTTPServerConn(req, io.Discard, req.Body)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	msgs, _, err := codec.ReadBatch(0)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(3*len(body)), "bytes allocated for a %d-byte body", len(body))
+}
+
+// TestReadAllBodyLyingSize checks that a declared size larger than the body does not
+// drive an allocation before the bytes arrive.
+func TestReadAllBodyLyingSize(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := readAllBody(strings.NewReader("{}"), MaxRequestContentLength)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(got))
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*smallBodyLimit))
 }
 
 // TestReadAllBodyError checks that a read failure is reported rather than
