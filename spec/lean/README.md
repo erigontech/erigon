@@ -13,6 +13,12 @@ artefacts:
 
 The target is the **release-2** model. Today's code is a waypoint.
 
+That list is the model's **scope** — which questions are specified where. It is
+not the document **layering**, which runs informal spec → formal spec →
+traceability → notes and is described in [`READING.md`](READING.md) and in
+`AGENTS.md` § Spec-Driven Development. Start at `READING.md` if you have not
+read this set before.
+
 ## Status
 
 **Checked.** Builds clean under Lean 4.36.0 with no `sorry`: every theorem in
@@ -178,7 +184,7 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
-## The model, in four documents
+## The model, in five documents
 
 | Document | Covers |
 | --- | --- |
@@ -186,6 +192,7 @@ under the proofs.
 | [`CACHING.md`](CACHING.md) | the local tier as a cache, transitions in both directions, the remote read tier, and why state is a value at a point rather than a record |
 | [`AVAILABILITY.md`](AVAILABILITY.md) | what the archive must guarantee as a population, coverage, and why availability is not canonicity |
 | [`ANCHORING.md`](ANCHORING.md) | how a decision becomes a permanent verifiable record: a postbox at the cost of a write |
+| [`RETENTION.md`](RETENTION.md) | what a node keeps: read retention against serve retention, and the retirement pipeline that moves the frontier |
 
 The contract the whole thing rests on is one rule, in `LOOKUP.md`: *a lookup
 must never convert `unreadable` into `absent`*. That rule is the whole of

@@ -100,6 +100,27 @@ it and a record behind it.
 
 *This section is a draft and grows as the practice does.*
 
+### The four layers
+
+The target is one coordinated set, not four documents that happen to coexist —
+so that a release ships with its own specification.
+
+| Layer | Artefacts | Answers |
+| --- | --- | --- |
+| 1. Informal spec | `spec/lean/*.md` (`LOOKUP`, `AVAILABILITY`, `RETENTION`, …) | what the system must do, in prose |
+| 2. Formal spec | `spec/lean/Archival/*.lean` | the same rules as propositions, each citing a section of layer 1 |
+| 3. Traceability | `spec/lean/TRACEABILITY.md`, `implementations.json`, `spec/traced/`, `spec/trace/` | which declaration carries which rule, its hash, whether a test runs it |
+| 4. Notes | `spec/lean/READING.md` | how to read the set, and what is not what it looks like |
+
+A change in one obliges the others, in that order: a new rule needs the prose
+section it was written against, a row in the table, a ledger entry, and a line
+in the notes if it will mislead the next reader. Do not leave a layer behind to
+be caught up later — the catching up is what never happens.
+
+`spectrace` enforces what it can see (a row naming absent code, a drifted hash,
+an untested claim). It does **not** yet check that every rule cites prose that
+exists, so that one is manual.
+
 ### Where it applies
 
 Only to directories the spec covers. Today that is the archival and snapshot
