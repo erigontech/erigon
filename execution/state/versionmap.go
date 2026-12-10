@@ -194,7 +194,7 @@ type AccountEntry struct {
 	Code          cellStore[accounts.Code]
 	CodeHash      cellStore[accounts.CodeHash]
 	CodeSize      cellStore[int]
-	Storage       *xsync.Map[accounts.StorageKey, *cellStore[uint256.Int]]
+	Storage       atomic.Pointer[xsync.Map[accounts.StorageKey, *cellStore[uint256.Int]]]
 	// mu serialises writers (putCell / flushCell / Delete) and the locked mark fallback.
 	// Pure reads take no e.mu: each cellStore publishes its cells atomically (a btree path under
 	// its own lock), so a reader may observe a torn cross-path mid-flush view, which only costs an
@@ -692,7 +692,7 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	}
 	switch path {
 	case StoragePath:
-		return e.Storage.Size() == 0
+		return e.storageLen() == 0
 	case BalancePath:
 		return e.Balance.Len() == 0
 	case NoncePath:
@@ -728,11 +728,12 @@ func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 	if e == nil {
 		return nil
 	}
-	if e.Storage.Size() == 0 {
+	m := e.Storage.Load()
+	if m == nil || m.Size() == 0 {
 		return nil
 	}
-	keys := make([]accounts.StorageKey, 0, e.Storage.Size())
-	e.Storage.Range(func(k accounts.StorageKey, _ *cellStore[uint256.Int]) bool {
+	keys := make([]accounts.StorageKey, 0, m.Size())
+	m.Range(func(k accounts.StorageKey, _ *cellStore[uint256.Int]) bool {
 		keys = append(keys, k)
 		return true
 	})
@@ -774,7 +775,7 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 					)
 				}
 				vm.WriteStorage(addr, storageChanges.Slot, Version{TxIndex: int(change.Index) - 1}, change.Value, true)
-				slot, _ := e.Storage.Load(storageChanges.Slot)
+				slot := e.slot(storageChanges.Slot)
 				seed(slot, int(change.Index)-1)
 			}
 		}
@@ -1051,19 +1052,29 @@ func (vm *VersionMap) WriteStorage(addr accounts.Address, key accounts.StorageKe
 	putCell(vm, e.storageSlot(key), addr, StoragePath, v.TxIndex, v.Incarnation, flagFor(complete), value, ValueChanged)
 }
 
-// newAccountEntry builds an entry with its concurrent Storage map ready. Storage is an
-// xsync.Map so a lock-free reader may probe a slot while a writer adds another.
-func newAccountEntry() *AccountEntry {
-	return &AccountEntry{Storage: xsync.NewMap[accounts.StorageKey, *cellStore[uint256.Int]](xsync.WithGrowOnly())}
+// slot returns the cell store of addr's slot key, or nil when the slot has no cells.
+func (e *AccountEntry) slot(key accounts.StorageKey) *cellStore[uint256.Int] {
+	if m := e.Storage.Load(); m != nil {
+		cs, _ := m.Load(key)
+		return cs
+	}
+	return nil
+}
+
+func (e *AccountEntry) storageLen() int {
+	if m := e.Storage.Load(); m != nil {
+		return m.Size()
+	}
+	return 0
 }
 
 // storageSlot returns the cell store for addr's slot key, creating it on first write.
 // Caller holds e.mu.Lock().
 func (e *AccountEntry) storageSlot(key accounts.StorageKey) *cellStore[uint256.Int] {
-	if cs, ok := e.Storage.Load(key); ok {
+	if cs := e.slot(key); cs != nil {
 		return cs
 	}
-	cs, _ := e.Storage.LoadOrStore(key, &cellStore[uint256.Int]{})
+	cs, _ := lazyMap(&e.Storage).LoadOrStore(key, &cellStore[uint256.Int]{})
 	return cs
 }
 
@@ -1099,7 +1110,7 @@ func (vm *VersionMap) acquireEntry() *AccountEntry {
 		default:
 		}
 	}
-	return newAccountEntry()
+	return &AccountEntry{}
 }
 
 func (vm *VersionMap) releaseEntry(e *AccountEntry) {
@@ -1122,7 +1133,9 @@ func resetEntry(e *AccountEntry) {
 	e.Code.reset()
 	e.CodeHash.reset()
 	e.CodeSize.reset()
-	recycleMap(e.Storage, &storageSizePercentile)
+	if m := e.Storage.Load(); m != nil {
+		recycleMap(m, &storageSizePercentile)
+	}
 	e.destructed.Store(false)
 }
 
@@ -1407,7 +1420,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 // ReadStorageLife is ReadStorage folded with the lifecycle verdict (one lock-free pass).
 func (vm *VersionMap) ReadStorageLife(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, ReadResult, bool, lifecycleVerdict) {
 	val, res, ok, life := readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
-		cs, _ := e.Storage.Load(key)
+		cs := e.slot(key)
 		return cs
 	})
 	if ok {
@@ -1628,7 +1641,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 
 func (vm *VersionMap) ReadStorage(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, ReadResult, bool) {
 	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
-		cs, _ := e.Storage.Load(key)
+		cs := e.slot(key)
 		return cs
 	})
 	if ok {
@@ -1767,7 +1780,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 			})
 		}
 	case StoragePath:
-		if cells, ok := e.Storage.Load(key); ok {
+		if cells := e.slot(key); cells != nil {
 			cells.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
 				if v.deleted() {
 					return true
@@ -2166,7 +2179,7 @@ func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag
 	}
 	if inner, ok := writes.storage[addr]; ok {
 		for key, vw := range inner {
-			cells, _ := e.Storage.Load(key)
+			cells := e.slot(key)
 			if vw.valStatus == ValueUnchanged {
 				if cells != nil {
 					if c, ok := cells.Get(vw.Version.TxIndex); ok && c.loadFlag() != FlagDone {
@@ -2263,7 +2276,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 				// must read as the access list seeds it, so a cell an earlier run of the tx left
 				// goes back to the seed or away. Before the seal a Done cell holds the seed.
 				if vm.HasBAL && vw.valStatus == ValueUnchanged {
-					if cells, ok := e.Storage.Load(key); ok {
+					if cells := e.slot(key); cells != nil {
 						if c, ok := cells.Get(vw.Version.TxIndex); ok && c.loadFlag() != FlagDone {
 							if seed, seeded := vm.seededStorage(addr, key, vw.Version.TxIndex); seeded {
 								stamped := true // the flush is stamped already
@@ -2435,7 +2448,7 @@ func (vm *VersionMap) markAccountLocked(addr accounts.Address, writes *WriteSet,
 			if vm.HasBAL && vw.valStatus == ValueUnchanged {
 				continue
 			}
-			slot, _ := e.Storage.Load(key)
+			slot := e.slot(key)
 			markLocked(slot, addr, StoragePath, key, vw, flag)
 		}
 	}
@@ -2548,7 +2561,7 @@ func (vm *VersionMap) Delete(addr accounts.Address, path AccountPath, key accoun
 	case CreateContractPath:
 		hasField = vm.clearLifecycleCell(e, txIdx, func(av *accountValues) { av.createContract = false }, &stamped)
 	case StoragePath:
-		if cells, ok := e.Storage.Load(key); ok {
+		if cells := e.slot(key); cells != nil {
 			hasField = true
 			deleteCell(vm, cells, txIdx, &stamped)
 		}
@@ -2624,7 +2637,7 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 		if !ok {
 			return false
 		}
-		slot, _ := e.Storage.Load(key)
+		slot := e.slot(key)
 		resetCell(vm, slot, v, seed, eqUint256, &stamped)
 	default:
 		return false

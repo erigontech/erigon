@@ -1752,7 +1752,7 @@ func TestVersionMapLatchesWhenTheEntryAlreadyExists(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 
 	// The entry is published, as a creator does, but the latch is not yet set.
-	lazyMap(&m.s).LoadOrStore(addr, newAccountEntry())
+	lazyMap(&m.s).LoadOrStore(addr, &AccountEntry{})
 	require.Nil(t, m.load(addr), "the latch is what load keys on")
 
 	m.WriteNonce(addr, Version{TxIndex: 0}, 7, true)
@@ -2798,4 +2798,25 @@ func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
 			require.Equal(t, tc.absent, vm.netAbsentDestruct(addr, 3))
 		})
 	}
+}
+
+// Most accounts of a block never write a slot, so a new entry carries no storage map.
+func TestNewAccountEntryAllocatesNoStorageMap(t *testing.T) {
+	vm := NewVersionMap(nil)
+	addrs := make([]accounts.Address, 101)
+	for i := range addrs {
+		addrs[i] = accounts.InternAddress(common.BigToAddress(big.NewInt(int64(1_000_000 + i))))
+	}
+	i := 0
+	allocs := testing.AllocsPerRun(100, func() {
+		vm.entryOrCreate(addrs[i])
+		i++
+	})
+	require.LessOrEqual(t, allocs, 2.0)
+
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	vm.WriteStorage(addrs[0], key, Version{TxIndex: 0}, *uint256.NewInt(7), true)
+	got, _, ok := vm.ReadStorage(addrs[0], key, 1)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(7), got)
 }

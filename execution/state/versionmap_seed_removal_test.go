@@ -1394,8 +1394,8 @@ func mustLoadStorage(t *testing.T, vm *VersionMap, addr accounts.Address, slot a
 	t.Helper()
 	e := vm.load(addr)
 	require.NotNil(t, e)
-	cs, ok := e.Storage.Load(slot)
-	require.True(t, ok, "no storage cell store for slot")
+	cs := e.slot(slot)
+	require.NotNil(t, cs, "no storage cell store for slot")
 	return cs
 }
 
