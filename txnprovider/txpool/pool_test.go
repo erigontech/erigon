@@ -4160,83 +4160,72 @@ func TestRemoteTxnPunishesSenderOnlyForNewSlot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-			require.NoError(t, pool.start(ctx))
 			pool.cfg.AccountSlots = 16
 			change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
 			change.ChangeBatch[0].BlockHeight = 1
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-
-			var pooled TxnSlots
+			var pooled []*TxnSlot
 			for nonce := uint64(1); nonce <= 17; nonce++ {
-				pooled.Append(newTestSenderTxnSlot(t, sender, nonce), sender[:], false)
+				pooled = append(pooled, newTestSenderTxnSlot(t, sender, nonce))
 			}
-			pool.AddRemoteTxns(ctx, pooled, nil, nil)
-			_, err := pool.processRemoteBatch(ctx)
-			require.NoError(t, err)
-			senderID, _ := pool.senders.getID(sender)
-			require.Equal(t, 17, pool.all.count(senderID))
+			submitRemoteTxns(t, pool, sender, pooled...)
+			require.Len(t, pool.byHash, 17)
 
-			replay := newTestTxnSlot(tc.nonce, 0, tc.tip, tc.feeCap, 100_000)
-			replay.Txn.SetSender(accounts.InternAddress(sender))
-			var replays TxnSlots
-			replays.Append(encodeRemoteTxn(t, replay), sender[:], false)
-			pool.AddRemoteTxns(ctx, replays, nil, nil)
-			reasons, err := pool.processRemoteBatch(ctx)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, reasons)
-			require.Equal(t, tc.kept, pool.all.count(senderID))
+			replay := encodeRemoteTxn(t, newTestTxnSlot(tc.nonce, 0, tc.tip, tc.feeCap, 100_000))
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, sender, replay))
+			require.Len(t, pool.byHash, tc.kept)
 		})
 	}
 }
 
-// Blob limits and the blob fee cap are checked before the sender slot limit, so a blob transaction
-// that they reject does not count as spam.
+// A penalty applies when insertion reaches the transaction that caused it. A replacement earlier in
+// the batch is checked against the pooled transaction first, so it still needs the price bump.
+func TestRemoteReplacementBeforePenaltyNeedsPriceBump(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.cfg.AccountSlots = 16
+	seedRemoteNonceChain(t, pool, sender, 17)
+
+	// The pooled transaction with nonce 16 has tip 1 and fee cap 2.
+	cheaper := encodeRemoteTxn(t, newTestTxnSlot(16, 0, 1, 1, 100_000))
+	reasons := submitRemoteTxns(t, pool, sender, cheaper, newTestSenderTxnSlot(t, sender, 17))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NotReplaced, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(cheaper.IDHash[:]))
+	require.Len(t, pool.byHash, 9, "the penalty evicts 8 of the 17 pooled transactions")
+}
+
+// A blob transaction counts as spam only if it takes a new slot and passes the blob limits and the
+// blob fee cap, which are checked before the sender slot limit.
 func TestRemoteBlobTxnPunishesSenderOnlyForNewSlot(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		nonce      uint64 // nonces 0 to 16 are pooled
 		blobSlots  uint64 // 0 keeps the default
 		lowBlobFee bool
 		want       txpoolcfg.DiscardReason
 		kept       int // of the 17 pooled transactions; the penalty evicts 8
 	}{
-		{name: "over blob slots", blobSlots: 1, want: txpoolcfg.BlobSlotsOverflow, kept: 17},
-		{name: "below blob fee", lowBlobFee: true, want: txpoolcfg.FeeTooLow, kept: 17},
-		{name: "next nonce", want: txpoolcfg.Spammer, kept: 9},
+		{name: "over blob slots", nonce: 17, blobSlots: 1, want: txpoolcfg.BlobSlotsOverflow, kept: 17},
+		{name: "below blob fee", nonce: 17, lowBlobFee: true, want: txpoolcfg.FeeTooLow, kept: 17},
+		{name: "replacement", nonce: 16, want: txpoolcfg.Success, kept: 17},
+		{name: "next nonce", nonce: 17, want: txpoolcfg.Spammer, kept: 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			pool := seedBlobKZGTestPool(t, ctx)
-			require.NoError(t, pool.start(ctx))
+			pool := seedBlobKZGTestPool(t, t.Context())
 			pool.cfg.AccountSlots = 16
 			if tc.blobSlots > 0 {
 				pool.cfg.BlobSlots = tc.blobSlots
 			}
 			sender := common.Address{1}
+			seedRemoteNonceChain(t, pool, sender, 17)
 
-			var pooled TxnSlots
-			for nonce := range uint64(17) {
-				pooled.Append(newTestSenderTxnSlot(t, sender, nonce), sender[:], false)
-			}
-			pool.AddRemoteTxns(ctx, pooled, nil, nil)
-			_, err := pool.processRemoteBatch(ctx)
-			require.NoError(t, err)
-			senderID, _ := pool.senders.getID(sender)
-			require.Equal(t, 17, pool.all.count(senderID))
-
-			// Nonces 0 to 16 are pooled, so the blob transaction takes the next nonce.
 			blob := makeBlobSlot(0x80, false)
-			blob.Nonce = 17
-			blob.Txn.(*types.BlobTx).Nonce = 17
+			blob.Nonce = tc.nonce
+			blob.Txn.(*types.BlobTx).Nonce = tc.nonce
 			if tc.lowBlobFee {
 				blob.Txn.(*types.BlobTx).MaxFeePerBlobGas.SetUint64(pool.pendingBlobFee.Load() - 1)
 			}
-			var blobs TxnSlots
-			blobs.Append(&blob, sender[:], false)
-			pool.AddRemoteTxns(ctx, blobs, nil, nil)
-			reasons, err := pool.processRemoteBatch(ctx)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, reasons)
-			require.Equal(t, tc.kept, pool.all.count(senderID))
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, sender, &blob))
+			require.Len(t, pool.byHash, tc.kept)
 		})
 	}
 }
