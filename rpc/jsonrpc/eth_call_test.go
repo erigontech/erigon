@@ -1537,28 +1537,9 @@ func testGetProofGenesisPrunedCommitmentHistory(t *testing.T, v3 bool) {
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	m, bankAddr, _, _ := chainWithDeployedContract(t)
 	requireCommitmentVariant(t, m, v3)
+	pruneCommitmentHistoryBelow(t, m, 3)
 
 	ctx := context.Background()
-	tx, err := m.DB.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, true))
-	pruneTo, err := m.BlockReader.TxnumReader().Min(ctx, tx, 3)
-	require.NoError(t, err)
-	c, err := tx.RwCursorDupSort(kv.TblCommitmentHistoryKeys)
-	require.NoError(t, err)
-	defer c.Close()
-	for {
-		k, _, err := c.First()
-		require.NoError(t, err)
-		if k == nil || binary.BigEndian.Uint64(k) >= pruneTo {
-			break
-		}
-		require.NoError(t, c.DeleteCurrentDuplicates())
-	}
-	c.Close()
-	require.NoError(t, tx.Commit())
-
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(0)))
 	requirePrunedProofError(t, err)
@@ -1575,6 +1556,51 @@ func testGetProofGenesisPrunedCommitmentHistory(t *testing.T, v3 bool) {
 	require.NotNil(t, proof)
 	_, err = api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(oldest-1))))
 	requirePrunedProofError(t, err)
+}
+
+// pruneCommitmentHistoryBelow enables commitment history and drops it before block, as on a node
+// that keeps it only for recent blocks.
+func pruneCommitmentHistoryBelow(t *testing.T, m *execmoduletester.ExecModuleTester, block uint64) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, true))
+	pruneTo, err := m.BlockReader.TxnumReader().Min(ctx, tx, block)
+	require.NoError(t, err)
+	c, err := tx.RwCursorDupSort(kv.TblCommitmentHistoryKeys)
+	require.NoError(t, err)
+	defer c.Close()
+	for {
+		k, _, err := c.First()
+		require.NoError(t, err)
+		if k == nil || binary.BigEndian.Uint64(k) >= pruneTo {
+			break
+		}
+		require.NoError(t, c.DeleteCurrentDuplicates())
+	}
+	c.Close()
+	require.NoError(t, tx.Commit())
+}
+
+// chainWithoutStoredCommitmentHistory builds a chain that stores no commitment history while its
+// DB flag says commitment history is kept.
+func chainWithoutStoredCommitmentHistory(t *testing.T, v3 bool) (*execmoduletester.ExecModuleTester, common.Address) {
+	t.Helper()
+	previousSchema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	cfg := statecfg.Schema.CommitmentDomain
+	cfg.Hist.HistoryDisabled = true
+	cfg.Hist.SnapshotsDisabled = true
+	statecfg.Schema.CommitmentDomain = cfg
+
+	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	return m, bankAddr
 }
 
 func requirePrunedProofError(t *testing.T, err error) {
@@ -1619,19 +1645,8 @@ func TestGetProofCommitmentNotAtRequestedBlock(t *testing.T) {
 }
 
 func testGetProofCommitmentNotAtRequestedBlock(t *testing.T, v3 bool) {
-	previousSchema := statecfg.Schema
-	t.Cleanup(func() { statecfg.Schema = previousSchema })
-	cfg := statecfg.Schema.CommitmentDomain
-	cfg.Hist.HistoryDisabled = true
-	cfg.Hist.SnapshotsDisabled = true
-	statecfg.Schema.CommitmentDomain = cfg
-
-	m, bankAddr, _, _ := chainWithDeployedContract(t)
-	requireCommitmentVariant(t, m, v3)
+	m, bankAddr := chainWithoutStoredCommitmentHistory(t, v3)
 	ctx := context.Background()
-	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
-	}))
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(1)))
@@ -1669,8 +1684,8 @@ func TestGetProofStorageKeyEncoding(t *testing.T) {
 	}
 }
 
-// Odd-length keys are read as if left-padded with a zero digit; every other input decodes,
-// or fails, exactly as it does for []hexutil.Bytes.
+// Odd-length keys are read as if left-padded with a zero digit, and a key of more than 32 bytes
+// is rejected; every other input decodes, or fails, exactly as it does for []hexutil.Bytes.
 func TestStorageKeysUnmarshalJSON(t *testing.T) {
 	t.Parallel()
 
@@ -1695,6 +1710,15 @@ func TestStorageKeysUnmarshalJSON(t *testing.T) {
 			var got StorageKeys
 			require.NoError(t, json.Unmarshal([]byte(tt.input), &got))
 			require.Equal(t, tt.want, got)
+		})
+	}
+
+	// Not first: a check of the first key alone would accept these lists.
+	for _, input := range []string{`["0x04","0x` + strings.Repeat("0", 64) + `1"]`, `["0x04","0x` + strings.Repeat("00", 33) + `"]`} {
+		t.Run("error too long "+input, func(t *testing.T) {
+			t.Parallel()
+			var got StorageKeys
+			require.EqualError(t, json.Unmarshal([]byte(input), &got), "storage key too long (max 32 bytes, got 33)")
 		})
 	}
 
@@ -1833,15 +1857,6 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 
 	t.Run("too many keys", func(t *testing.T) {
 		proof, err := api.GetProof(ctx, contractAddr, make([]hexutil.Bytes, maxGetProofKeys+1), head)
-		require.Nil(t, proof)
-		var customErr *rpc.CustomError
-		require.ErrorAs(t, err, &customErr)
-		require.Equal(t, rpc.ErrCodeInvalidParams, customErr.ErrorCode())
-	})
-
-	t.Run("key longer than 32 bytes is rejected", func(t *testing.T) {
-		// Not first: a guard that only checked storageKeys[0] would pass this request.
-		proof, err := api.GetProof(ctx, contractAddr, []hexutil.Bytes{key(4), make(hexutil.Bytes, 33)}, head)
 		require.Nil(t, proof)
 		var customErr *rpc.CustomError
 		require.ErrorAs(t, err, &customErr)

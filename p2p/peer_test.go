@@ -47,7 +47,7 @@ var discard = Protocol{
 				return NewPeerError(PeerErrorTest, DiscProtocolError, err, "peer_test: 'discard' protocol ReadMsg error")
 			}
 			fmt.Printf("discarding %d\n", msg.Code)
-			msg.Discard()
+			msg.Release()
 		}
 	},
 }
