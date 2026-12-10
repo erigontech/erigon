@@ -1432,6 +1432,31 @@ func TestGloasInvalidationAfterParentBlockPruned(t *testing.T) {
 	}
 }
 
+func TestGloasHeadRejectionWithoutParentLinkInvalidatesOptimisticChild(t *testing.T) {
+	store := newGloasPayloadTestStore(t)
+	graph := newOptimisticTestGraph(store)
+	root := common.Hash{1}
+	child := &cltypes.Eth1Block{SlotNumber: 10, BlockHash: common.Hash{12}, ParentHash: common.Hash{11}}
+	graph.addBlock(root, child)
+	store.RecordGloasPayloadResult(root, child, execution_client.PayloadStatusNotValidated, nil)
+
+	require.True(t, store.ApplyGloasHeadVerdict(child.ParentHash, false, execution_client.ErrInvalidEnvelope))
+	status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, known)
+	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+	status, known = store.GetRecentExecutionPayloadStatus(child.ParentHash)
+	require.True(t, known)
+	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+
+	store.executionPayloadStatus.Purge()
+	store.queuePrune(child.SlotNumber)
+	store.drainQueuedWork()
+	require.True(t, store.executionHashMarkedInvalid(child.ParentHash))
+	store.queuePrune(child.SlotNumber + 1)
+	store.drainQueuedWork()
+	require.False(t, store.executionHashMarkedInvalid(child.ParentHash))
+}
+
 func TestGloasFullWeightIsExcludedFromAncestors(t *testing.T) {
 	root, child := common.Hash{1}, common.Hash{2}
 	for _, tc := range []struct {

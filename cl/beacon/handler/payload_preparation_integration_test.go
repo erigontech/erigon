@@ -1195,13 +1195,25 @@ func TestGloasProposalBuildRejectsUntrackedParent(t *testing.T) {
 	proposal, err := f.parentState.Copy()
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessSlots(proposal, slot))
-	for _, verdict := range []error{execution_client.ErrInvalidEnvelope, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{1}}} {
-		f.engine.forkChoiceErr = verdict
-		body, _, err := f.handler.produceBeaconBody(t.Context(), f.parentSlot, f.parentRoot, proposal, slot, common.Bytes96{0xc0}, common.Hash{})
-		require.ErrorIs(t, err, verdict)
+	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(slot, 0, 1)}
+	bid.Message.ParentBlockHash = f.seedHash
+	bid.Message.ParentBlockRoot = f.parentRoot
+	bid.Message.GasLimit = proposal.GetLatestExecutionPayloadBid().GasLimit
+	f.handler.epbsPool = pool.NewEpbsPool()
+	f.handler.epbsPool.StoreHighestBid(pool.HighestBidKey{Slot: slot, ParentBlockHash: f.seedHash, ParentBlockRoot: f.parentRoot}, bid)
+
+	before := len(f.engine.forkChoiceHeads)
+	for _, reply := range []error{execution_client.ErrInvalidEnvelope, execution_client.ErrForkChoiceUpdateNoPayloadID} {
+		f.engine.forkChoiceErr = reply
+		options := &gloasBlockProductionOptions{builderConfig: &cltypes.BuilderConfig{BuilderBoostFactor: 100}}
+		ctx := context.WithValue(t.Context(), gloasBlockProductionOptionsKey{}, options)
+		block, err := f.handler.produceBlock(ctx, 100, f.parentSlot, f.parentRoot, proposal, slot, common.Bytes96{0xc0}, common.Hash{})
 		require.ErrorIs(t, err, errForkChoiceHeadChanged)
-		require.Nil(t, body)
+		require.ErrorIs(t, err, reply)
+		require.Nil(t, block)
+		require.Nil(t, options.selectedBid)
 	}
+	require.Equal(t, []common.Hash{f.seedHash, f.seedHash}, f.engine.forkChoiceHeads[before:])
 }
 
 func TestPublicationAppliesGloasHeadVerdict(t *testing.T) {
