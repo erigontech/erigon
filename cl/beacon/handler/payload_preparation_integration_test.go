@@ -96,6 +96,9 @@ func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, final
 		return nil, c.buildHeadValidOnError, c.forkChoiceErr
 	}
 	id, valid, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
+	if c.afterForkChoice != nil {
+		c.afterForkChoice()
+	}
 	if attrs != nil {
 		c.productionID = bytes.Clone(id)
 	}
@@ -109,11 +112,7 @@ func (c *preparationExecutionClient) ForkChoiceUpdateHead(ctx context.Context, f
 	if c.forkChoiceErr != nil {
 		return false, c.forkChoiceErr
 	}
-	valid, err := c.ExecutionClientDirect.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
-	if c.afterForkChoice != nil {
-		c.afterForkChoice()
-	}
-	return valid, err
+	return c.ExecutionClientDirect.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
 }
 
 func (c *preparationExecutionClient) GetAssembledBlock(ctx context.Context, id []byte, version clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
