@@ -58,6 +58,22 @@ is generated, so do not edit it.
 is proved; the doc comment above it is prose and can be wrong. If the two
 disagree, the theorem wins and the comment is a bug.
 
+**This spec is deliberately partial, and bounded by components.** It covers the
+archive, not Erigon, and each module answers one component's question — see
+`TRACEABILITY.md` § Component alignment, which also names the two modules that
+do not yet. Where a rule needs a fact another component owns, it names the fact
+as an input — `Tip` is the whole of what `Retention` takes from execution — and
+does not model the owner. If you are looking for the chain, the stage loop or
+the datadir, they are not here and are not meant to be. Adding them is the
+failure mode: a spec that followed its inputs to their owners would specify the
+system and pin nothing.
+
+**A boundary is a line a span may straddle.** `admit` tests `f < s.stop`, not
+`f ≤ s.start`, and the difference is the whole of a file that crosses the
+frontier. The looser test is the one retirement uses — it removes a file only
+when all of it is below the cutoff — and a rule that tightened it would refuse
+what retirement keeps. Expect the same shape wherever a frontier meets a span.
+
 ## Working in Lean here
 
 The toolchain is pinned in `lean-toolchain` (4.36.0) and `lake build` must be

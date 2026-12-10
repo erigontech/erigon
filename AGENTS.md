@@ -100,6 +100,56 @@ it and a record behind it.
 
 *This section is a draft and grows as the practice does.*
 
+### TDD is the primary model; SDD arrives later
+
+TDD is always in place. SDD is not a replacement for it and not the default:
+it applies only where a formal spec already exists, and a formal spec is the
+*end* of a module's design, not its beginning.
+
+During the uncertain phase — when the shape of the thing is still being
+discovered — informal specs and requirements drive, and development is plain
+TDD. A module usually goes through several TDD phases before any rule is worth
+writing down formally; writing one too early fixes a design nobody has
+validated yet, and the rule then has to be unpicked rather than extended.
+
+So the sequence for new work is: requirements and prose, TDD until the
+behaviour settles, and only then the formal rules — after which the cycle below
+takes over for that directory. Judge whether a module has reached that point;
+do not force SDD onto one that has not.
+
+**Once a spec exists for a directory it is honoured without exception.** The
+judgement above is about when a spec is worth writing, never about whether to
+follow one that is already there. No change to covered code skips the cycle —
+not a one-line fix, not an urgent one, not one whose rule looks obvious. If the
+rule turns out to be wrong, change the rule; do not go around it.
+
+### What a spec is not allowed to become
+
+Two failure modes, and they pull in opposite directions.
+
+**Not monolithic.** One module answers one question. `Availability` says what a
+level may conclude; `Retention` says what a node keeps; `Reclamation` says how
+it gives space back. A rule that needs three modules' vocabulary to state is a
+sign the question has not been separated yet.
+
+**Not the whole system.** The spec covers the archive, not Erigon. Where a rule
+needs a fact another component owns — the chain's tip, a stage's progress, what
+is on disk — it names the fact and stops there, as a declared input with the
+invariant it relies on and nothing else. Following an input to its owner is how
+a spec grows until it specifies everything and pins nothing.
+
+**A spec module is bounded by a component.** That is the test for both failure
+modes at once, and it is checkable: the Go column of a module's
+`TRACEABILITY.md` rows should stay inside one component. Rows spread across
+several mean the module is answering more than one component's question; a
+module whose rules all land in one package but need three packages' vocabulary
+to state has the boundary in the wrong place.
+
+So when a rule needs something new, ask which component owns it. If that is not
+this module's component, name it at the boundary — `Retention.Tip` is two
+numbers and the invariant between them, and deliberately not a model of a chain.
+If no boundary small enough exists, the rule belongs in the owner's module.
+
 ### The four layers
 
 The target is one coordinated set, not four documents that happen to coexist —
@@ -133,7 +183,9 @@ distribution code, named by the Go column of `spec/lean/TRACEABILITY.md`:
 
 Everywhere else, plain TDD. Do not write a Lean rule for code no spec claims
 just to follow the cycle; and do not widen the covered set as a side effect of
-an unrelated change.
+an unrelated change. A directory joins the list when its behaviour has settled
+enough for a rule to be worth proving — that is a deliberate decision, not
+something an individual change makes on its way past.
 
 ### The cycle
 
