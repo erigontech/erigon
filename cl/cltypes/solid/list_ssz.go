@@ -354,6 +354,11 @@ func (l *ListSSZ[T]) Len() int {
 	return len(l.list)
 }
 
+// Limit returns the maximum number of elements the list may hold.
+func (l *ListSSZ[T]) Limit() int {
+	return l.limit
+}
+
 // ValidateBounds checks that the list does not exceed the configured limit.
 func (l *ListSSZ[T]) ValidateBounds(limit int) error {
 	if len(l.list) > limit {

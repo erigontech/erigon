@@ -34,6 +34,7 @@ import (
 	"github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -95,6 +96,23 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 	}
 }
 
+// PQRegistrationsRowRequired reports whether the PQRegistrations table must have a row at the slot: the Heze fork slot
+// and every dump slot from it, each as a full row. The fork row is the baseline for reads between the fork and the next dump slot.
+func PQRegistrationsRowRequired(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	if cfg == nil {
+		return false
+	}
+	hezeForkSlot := forkSlot(cfg, cfg.HezeForkEpoch)
+	return slot == hezeForkSlot || slot%clparams.SlotsPerDump == 0 && slot >= hezeForkSlot
+}
+
+func forkSlot(cfg *clparams.BeaconChainConfig, forkEpoch uint64) uint64 {
+	if hi, lo := bits.Mul64(forkEpoch, cfg.SlotsPerEpoch); hi == 0 {
+		return lo
+	}
+	return math.MaxUint64
+}
+
 func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
 		key, value, err := getter(slot)
@@ -108,15 +126,28 @@ func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueG
 	}
 }
 
+func requirePQRegistrationsRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
+	return func(slot uint64) ([]byte, []byte, error) {
+		key, value, err := getter(slot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if PQRegistrationsRowRequired(cfg, slot) {
+			if err := solid.CheckFullPQRegistrationsRow(value, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+				return nil, nil, fmt.Errorf("%w: %s slot %d needs a readable full row: %w", errIncompleteStateRange, kv.PQRegistrations, slot, err)
+			}
+		}
+		return key, value, nil
+	}
+}
+
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
 	ptcWindowEpochGetter := requirePtcWindowEpochRows(cfg, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
-	var gloasForkSlot uint64
+	pqRegistrationsGetter := requirePQRegistrationsRows(cfg, getKvGetterForStateTable(db, kv.PQRegistrations))
+	var gloasForkSlot, hezeForkSlot uint64
 	if cfg != nil {
-		if hi, lo := bits.Mul64(cfg.GloasForkEpoch, cfg.SlotsPerEpoch); hi != 0 {
-			gloasForkSlot = math.MaxUint64
-		} else {
-			gloasForkSlot = lo
-		}
+		gloasForkSlot = forkSlot(cfg, cfg.GloasForkEpoch)
+		hezeForkSlot = forkSlot(cfg, cfg.HezeForkEpoch)
 	}
 	return SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{
@@ -154,9 +185,11 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.BuilderPendingPaymentsTable:       getKvGetterForStateTable(db, kv.BuilderPendingPaymentsTable),
 			kv.LatestExecutionPayloadBidTable:    getKvGetterForStateTable(db, kv.LatestExecutionPayloadBidTable),
 			kv.PtcWindowEpochTable:               ptcWindowEpochGetter,
+			kv.PQRegistrations:                   pqRegistrationsGetter,
 		},
 		Compression:   map[string]bool{},
 		GloasForkSlot: gloasForkSlot,
+		HezeForkSlot:  hezeForkSlot,
 	}
 }
 
@@ -177,6 +210,7 @@ type SnapshotTypes struct {
 	KeyValueGetters map[string]KeyValueGetter
 	Compression     map[string]bool
 	GloasForkSlot   uint64
+	HezeForkSlot    uint64
 }
 
 // NewCaplinStateSnapshots - opens all snapshots. But to simplify everything:
@@ -223,6 +257,10 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 
 func (s *CaplinStateSnapshots) GloasForkSlot() uint64 {
 	return s.snapshotTypes.GloasForkSlot
+}
+
+func (s *CaplinStateSnapshots) HezeForkSlot() uint64 {
+	return s.snapshotTypes.HezeForkSlot
 }
 
 // SegFileNames walks dirty rather than visible segments: its caller announces freshly
@@ -294,8 +332,11 @@ func (s *CaplinStateSnapshots) IndicesMax() uint64 {
 		if len(segs) != 0 {
 			to = segs[len(segs)-1].to
 		}
-		if typ.Enum() == snaptype.PtcWindowEpoch.Enum() {
+		switch typ.Enum() {
+		case snaptype.PtcWindowEpoch.Enum():
 			to = max(to, s.snapshotTypes.GloasForkSlot)
+		case snaptype.PQRegistrations.Enum():
+			to = max(to, s.snapshotTypes.HezeForkSlot)
 		}
 		if to == 0 {
 			return 0
