@@ -40,11 +40,12 @@ type Tag struct {
 }
 
 var (
-	tagPattern  = regexp.MustCompile(`//\s*spec:(deprecated:)?([A-Z][A-Za-z0-9_]*)\.([A-Za-z0-9_']+)`)
-	declPattern = regexp.MustCompile(`(?m)^\s*(?:theorem|def|abbrev|structure|inductive)\s+([A-Za-z0-9_']+)`)
-	pathPattern = regexp.MustCompile("`([A-Za-z0-9_./-]+\\.(?:go|lean|md))`")
-	citePattern = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
-	headPattern = regexp.MustCompile(`(?m)^#+\s+(.+)$`)
+	tagPattern     = regexp.MustCompile(`//\s*spec:(deprecated:)?([A-Z][A-Za-z0-9_]*)\.([A-Za-z0-9_']+)`)
+	ruleRefPattern = regexp.MustCompile("`([A-Z][A-Za-z0-9_]*)\\.([a-zA-Z0-9_']+)`")
+	declPattern    = regexp.MustCompile(`(?m)^\s*(?:theorem|def|abbrev|structure|inductive)\s+([A-Za-z0-9_']+)`)
+	pathPattern    = regexp.MustCompile("`([A-Za-z0-9_./-]+\\.(?:go|lean|md))`")
+	citePattern    = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
+	headPattern    = regexp.MustCompile(`(?m)^#+\s+(.+)$`)
 )
 
 // Citation is a reference from the traceability table to a design document's
@@ -132,6 +133,27 @@ func ParseTags(path, contents string) []Tag {
 			Decl:       m[3],
 			Deprecated: m[1] != "",
 		})
+	}
+	return out
+}
+
+// RuleRefs finds every `Module.decl` rule reference in a prose document, such
+// as a row of the traceability table. The table's rule IDs are the Lean
+// declarations, so a reference that resolves to nothing is the same defect as
+// a dangling tag - and the one nothing checked until now, which let twelve
+// rows name a rule by its bare declaration where no mechanical reader could
+// resolve it.
+func RuleRefs(contents string) []Tag {
+	var out []Tag
+	for i, line := range strings.Split(contents, "\n") {
+		for _, m := range ruleRefPattern.FindAllStringSubmatch(line, -1) {
+			// `Residency.lean` is a filename, not a rule named lean.
+			switch m[2] {
+			case "lean", "md", "go", "yml", "toml":
+				continue
+			}
+			out = append(out, Tag{Line: i + 1, Module: m[1], Decl: m[2]})
+		}
 	}
 	return out
 }

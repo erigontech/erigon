@@ -17,6 +17,7 @@
 package trace
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,4 +190,57 @@ func TestTheTraceabilityTablesReferencesResolve(t *testing.T) {
 	}
 	require.Empty(t, missing, "the table names paths that do not exist")
 	t.Logf("%d citations and %d paths all resolve", len(cites), len(ReferencedPaths(table)))
+}
+
+func TestRuleRefsReadsAQualifiedReference(t *testing.T) {
+	refs := RuleRefs("| `Quorum.hasQuorum`, `Residency.leaseEnd` | x |")
+	require.Len(t, refs, 2)
+	require.Equal(t, "Quorum", refs[0].Module)
+	require.Equal(t, "hasQuorum", refs[0].Decl)
+	require.Equal(t, "Residency", refs[1].Module)
+	require.Equal(t, "leaseEnd", refs[1].Decl)
+}
+
+// The table's rule IDs are the Lean declarations, and nothing checked that
+// until this test: a row naming a renamed or misspelled rule read as
+// documentation while resolving to nothing. The generator this process is
+// heading for cannot consume a row it cannot resolve, so an unresolvable one
+// is a defect now rather than when the generator arrives.
+func TestEveryRuleTheTableNamesExists(t *testing.T) {
+	root := repoRoot(t)
+	specDir := filepath.Join(root, "spec", "lean")
+
+	table, err := os.ReadFile(filepath.Join(specDir, "TRACEABILITY.md"))
+	require.NoError(t, err)
+
+	decls := map[string]map[string]struct{}{}
+	modules, err := os.ReadDir(filepath.Join(specDir, "Archival"))
+	require.NoError(t, err)
+	for _, m := range modules {
+		if !strings.HasSuffix(m.Name(), ".lean") {
+			continue
+		}
+		body, readErr := os.ReadFile(filepath.Join(specDir, "Archival", m.Name()))
+		require.NoError(t, readErr)
+		decls[strings.TrimSuffix(m.Name(), ".lean")] = ParseDecls(string(body))
+	}
+	require.NotEmpty(t, decls)
+
+	refs := RuleRefs(string(table))
+	require.NotEmpty(t, refs, "the table names no rule: the parse is broken, not the table empty")
+
+	var dangling []string
+	for _, r := range refs {
+		known, ok := decls[r.Module]
+		if !ok {
+			// A capitalised dotted name that is not a Lean module is Go or
+			// prose - `State.AuthorityByFragment`, say - and not this test's
+			// business.
+			continue
+		}
+		if _, ok := known[r.Decl]; !ok {
+			dangling = append(dangling, fmt.Sprintf("TRACEABILITY.md:%d: %s declares no %q", r.Line, r.Module, r.Decl))
+		}
+	}
+	require.Empty(t, dangling, "the table names rules that do not exist")
 }

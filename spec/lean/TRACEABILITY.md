@@ -67,6 +67,23 @@ cannot yet catch code that drifted from a rule while keeping the tag, which
 needs the AST work. The useful property is that the claim is now falsifiable at
 all: before this, a tag naming nothing read exactly like a tag that was true.
 
+### What the check now covers
+
+Three things fail a test rather than rotting: a `// spec:` tag naming a rule no
+Lean module declares, a path or design-section citation that does not resolve,
+and - newly - **a rule this table names that does not exist**. The third was the
+hole: the header says rule IDs are the Lean declarations, and nothing enforced
+it here, so twelve rows named a rule by its bare declaration where no
+mechanical reader could resolve it. Those are qualified now, and
+`TestEveryRuleTheTableNamesExists` keeps them that way.
+
+Rule coverage as measured, not recalled: 33 of the 54 rules are named by this
+table with a qualified ID. `Admission` is complete at 19 of 19 because it was
+built under this process; the four modules that predate it are mostly untraced
+- `Quorum` 8 rules absent, `Ownership` 7, `Roster` all 4, `Residency` 2. That
+`Roster` has no rows is the sharpest of those, since `Roster.lean` names the
+defect the admission design resolves.
+
 ## The inner layer already had traceability, with two heads
 
 `Archival/Ownership.lean` is not the only model of the set lifecycle.
@@ -86,9 +103,9 @@ checks they correspond**:
 | `ReqAtomicEstablish` = `atomic-establish` | — |
 | `ReqAtomicDestroy` = `atomic-destroy` | — |
 | `ReqNoBirthDuringDeath` = `no-birth-during-death` | — |
-| `ReqNoRewriteUnderRead` = `no-rewrite-under-reader` | `rewrite_needs_no_reader` (R7) |
+| `ReqNoRewriteUnderRead` = `no-rewrite-under-reader` | `Ownership.rewrite_needs_no_reader` (R7) |
 | `ReqGenerationBinding` = `generation-binding` | — |
-| `ReqActorOwnsVerb` = `actor-owns-the-verb` | `owner`, `owner_unique` (R9) |
+| `ReqActorOwnsVerb` = `actor-owns-the-verb` | `owner`, `Ownership.owner_unique` (R9) |
 
 Only two rows are filled, and only because those two were unambiguous on
 reading. The rest are left blank rather than matched by the similarity of their
@@ -115,11 +132,11 @@ advertisement itself, so the offer does not *confer* quorum yet every vote *is*
 an offer. A rule can be locally satisfied and globally undone, and only the
 prose caught it.
 
-Unmapped in this increment: `Quorum.strictMajority`, `at_most_one_quorum_per_coord`,
-`split_vote_promotes_nothing`, `mayRetire`, `held_set_survives_a_transition`,
-`no_retirement_without_quorum`, `floorAtHighWater`,
-`high_water_blocks_shrink_promotion`, `below_minimum_promotes_nothing`,
-`only_a_reorg_clears_a_canonical_answer`, and all of `Ownership` and `Roster`.
+Unmapped in this increment: `Quorum.strictMajority`, `Quorum.at_most_one_quorum_per_coord`,
+`Quorum.split_vote_promotes_nothing`, `mayRetire`, `Quorum.held_set_survives_a_transition`,
+`Quorum.no_retirement_without_quorum`, `floorAtHighWater`,
+`Quorum.high_water_blocks_shrink_promotion`, `Quorum.below_minimum_promotes_nothing`,
+`Quorum.only_a_reorg_clears_a_canonical_answer`, and all of `Ownership` and `Roster`.
 Unmapped means nobody has checked, not that it is absent.
 
 ## The distribution format has no Lean home
@@ -147,8 +164,8 @@ wide, ended by a lapsing lease rather than by anyone's judgement.
 
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
-| `Residency.leaseEnd`, `same_period_same_lease`, `a_lease_outlasts_its_period` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | **full** |
-| `Residency.pieceResident`, `a_lapsed_lease_stops_counting` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency.go` `ResidencyDoc.holds`, `db/downloader/residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | **full** |
+| `Residency.leaseEnd`, `Residency.same_period_same_lease`, `Residency.a_lease_outlasts_its_period` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency_publish.go` `residencyLeaseEnd` | `Downloader.startResidencyLoop` ← publish round | **full** |
+| `Residency.pieceResident`, `Residency.a_lapsed_lease_stops_counting` | `AVAILABILITY.md` § Availability is a different axis | `db/downloader/residency.go` `ResidencyDoc.holds`, `db/downloader/residency_view.go` `Holders` | `manifest_exchange` `observeResidency` | **full** |
 | `Residency.Holding` | `AVAILABILITY.md` § The archive's defining property | `db/downloader/residency_build.go` `BuildResidency` | publish round | **full** |
 | `Residency.available` | `AVAILABILITY.md` § The archive's defining property | — | — | **absent** |
 | `Residency.quorum_does_not_imply_availability` | `AVAILABILITY.md` § Availability is a different axis | — | — | **absent** |
