@@ -100,11 +100,15 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 }
 
 func firstRemainingJSONByte(dec *json.Decoder, body io.Reader, expectComma bool) (byte, error) {
-	const whitespace = " \t\r\n"
+	const (
+		whitespace   = " \t\r\n"
+		bulkReadSize = 4 << 10
+	)
 	tail := io.MultiReader(dec.Buffered(), body)
-	var buf [4096]byte
+	// Most requests only need a short read to reach EOF after the JSON value.
+	buf := make([]byte, 64)
 	for {
-		n, err := tail.Read(buf[:])
+		n, err := tail.Read(buf)
 		extra := bytes.TrimLeft(buf[:n], whitespace)
 		if expectComma && len(extra) != 0 {
 			if extra[0] != ',' {
@@ -118,6 +122,9 @@ func firstRemainingJSONByte(dec *json.Decoder, body io.Reader, expectComma bool)
 		}
 		if err != nil {
 			return 0, err
+		}
+		if n == len(buf) && len(buf) < bulkReadSize {
+			buf = make([]byte, bulkReadSize)
 		}
 	}
 }
