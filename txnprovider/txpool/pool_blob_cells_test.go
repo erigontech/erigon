@@ -43,6 +43,16 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+func parseWrappedTestSlot(t testing.TB, chainID uint256.Int, raw []byte) *TxnSlot {
+	t.Helper()
+	parser := NewTxnParseContext(chainID)
+	parser.WithSender(false)
+	var slot TxnSlot
+	_, err := parser.ParseTransaction(raw, 0, &slot, nil, false, true, nil)
+	require.NoError(t, err)
+	return &slot
+}
+
 func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *TxnSlot, TxnSlots) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -70,11 +80,8 @@ func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *T
 		}},
 	}, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
-	parseCtx := NewTxnParseContext(*chainConfig.ChainID)
-	parseCtx.WithSender(false)
-	slot := &TxnSlot{}
-	_, err = parseCtx.ParseTransaction(makeWrappedBlobTxnRlpWithCellProofs(t, chainConfig.ChainID, 2), 0, slot, nil, false, true, nil)
-	require.NoError(t, err)
+	raw := makeWrappedBlobTxnRlpWithCellProofs(t, chainConfig.ChainID, 2)
+	slot := parseWrappedTestSlot(t, *chainConfig.ChainID, raw)
 	var txns TxnSlots
 	txns.Append(slot, sender[:], true)
 	return ctx, pool, slot, txns
@@ -148,8 +155,6 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 		require.Same(t, verified[i].Cells, bundle.Cells, "fee bump recomputed cells for blob %d", i)
 	}
 
-	parser := NewTxnParseContext(pool.chainID)
-	parser.WithSender(false)
 	for _, tc := range []struct {
 		name   string
 		change func(*PoolBlobBundle)
@@ -160,12 +165,10 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 		{"proof", func(b *PoolBlobBundle) { b.Proofs[0][0] ^= 1 }, txpoolcfg.UnmatchedBlobTxExt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var replay TxnSlot
-			_, parseErr := parser.ParseTransaction(replacement.TxnSlot.Rlp, 0, &replay, nil, false, true, nil)
-			require.NoError(t, parseErr)
+			replay := parseWrappedTestSlot(t, pool.chainID, replacement.TxnSlot.Rlp)
 			tc.change(&replay.BlobBundles[1])
 			var remote TxnSlots
-			remote.Append(&replay, sender[:], false)
+			remote.Append(replay, sender[:], false)
 			batch, prepareErr := pool.prepareTxns(ctx, remote, nil)
 			require.NoError(t, prepareErr)
 			require.Equal(t, tc.want, batch.txns[0].reason)

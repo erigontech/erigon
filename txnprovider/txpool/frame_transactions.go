@@ -208,14 +208,14 @@ func (p *TxPool) frameSidecarRulesStable() bool {
 // prepareFrames checks pool policy under the lock, then simulates against the
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
-func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission, cells blobCells) uint64 {
-	generation, stateBlockHash := p.precheckFrames(txns)
-	for i := range txns {
-		a := &txns[i]
+func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint64 {
+	generation, stateBlockHash := p.precheckFrames(batch.txns)
+	for i := range batch.txns {
+		a := &batch.txns[i]
 		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.Success {
 			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
 			if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
-				a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, cells)
+				a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
 			}
 			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break

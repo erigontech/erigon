@@ -247,9 +247,10 @@ func TestFramePoolPrecheckPanicReleasesLock(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	var txns TxnSlots
 	txns.Append(framePoolSlot(t, sender, 1, 2), sender[:], false)
+	batch := newAdmissionBatch(txns, nil)
 	// Force a panic during the locked policy checks.
 	pool.frameRejections = nil
-	require.Panics(t, func() { pool.prepareFrames(ctx, newAdmissionBatch(txns, nil).txns, nil) })
+	require.Panics(t, func() { pool.prepareFrames(ctx, &batch) })
 	unlocked := pool.lock.TryLock()
 	if unlocked {
 		pool.lock.Unlock()
@@ -1429,7 +1430,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			batch, err := pool.prepareTxns(ctx, slots, nil)
 			require.NoError(t, err)
 			pool.blockGasLimit.Store(setCode.GetGas())
-			generation := pool.prepareFrames(ctx, batch.txns, batch.cellsByHash)
+			generation := pool.prepareFrames(ctx, &batch)
 			validate := func() error {
 				return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
@@ -1447,7 +1448,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			if tc.newHead {
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 				require.ErrorIs(t, validate(), errFrameStateChanged)
-				generation = pool.prepareFrames(ctx, batch.txns, batch.cellsByHash)
+				generation = pool.prepareFrames(ctx, &batch)
 			}
 			pool.cfg.TotalBlobPoolLimit = tc.retryLimit
 			require.NoError(t, validate())
@@ -1734,12 +1735,7 @@ func framePoolSlotWithBlob(t *testing.T, frame *types.FrameTransaction) *TxnSlot
 	}
 	var encoded bytes.Buffer
 	require.NoError(t, wrapper.MarshalBinaryWrapped(&encoded))
-	slot := &TxnSlot{}
-	parser := NewTxnParseContext(frame.ChainID)
-	parser.WithSender(false)
-	_, err = parser.ParseTransaction(encoded.Bytes(), 0, slot, nil, false, true, nil)
-	require.NoError(t, err)
-	return slot
+	return parseWrappedTestSlot(t, frame.ChainID, encoded.Bytes())
 }
 
 func TestFramePoolBlobFeeFloor(t *testing.T) {
@@ -1773,17 +1769,12 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	originalCells := pool.GetBlobs(hashes)[0].Cells
 	require.NotNil(t, originalCells)
 
-	parser := NewTxnParseContext(frame.ChainID)
-	parser.WithSender(false)
 	pool.cfg.TotalBlobPoolLimit = 1
-
-	var replay TxnSlot
-	_, err = parser.ParseTransaction(slot.Rlp, 0, &replay, nil, false, true, nil)
-	require.NoError(t, err)
+	replay := parseWrappedTestSlot(t, frame.ChainID, slot.Rlp)
 	var txns TxnSlots
-	txns.Append(&replay, sender[:], false)
+	txns.Append(replay, sender[:], false)
 	batch := newAdmissionBatch(txns, nil)
-	pool.prepareFrames(ctx, batch.txns, batch.cellsByHash)
+	pool.prepareFrames(ctx, &batch)
 	require.True(t, batch.txns[0].canReuseSidecarCheck, "an exact copy must be checked before taking the admission lock")
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
@@ -1801,13 +1792,11 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	bumped.Fees.MaxFee.Mul(&bumped.Fees.MaxFee, uint256.NewInt(2))
 	var encoded bytes.Buffer
 	require.NoError(t, bumped.MarshalBinaryWrapped(&encoded))
-	var replacement TxnSlot
-	_, err = parser.ParseTransaction(encoded.Bytes(), 0, &replacement, nil, false, true, nil)
-	require.NoError(t, err)
+	replacement := parseWrappedTestSlot(t, frame.ChainID, encoded.Bytes())
 
 	// A remote fee bump has a new hash and must satisfy the sender's blob limit.
 	pool.cfg.BlobSlots = 1
-	txns.Txns[0] = &replacement
+	txns.Txns[0] = replacement
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)

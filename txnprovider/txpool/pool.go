@@ -2286,7 +2286,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if stale {
 				return nil, errStateViewStale
 			}
-			frameGeneration = p.prepareFrames(simulationCtx, batch.txns, batch.cellsByHash)
+			frameGeneration = p.prepareFrames(simulationCtx, &batch)
 			needFrameSimulation = false
 		}
 		var reasons []txpoolcfg.DiscardReason
