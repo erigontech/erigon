@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 
@@ -256,6 +258,8 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.AggregationBits == nil {
 		return errors.New("invalid aggregate and proof")
 	}
+	pqAttempt := telemetry.AggregateAttemptFrom(ctx)
+	pqAttempt.Decoded(aggregateAndProof.SignedAggregateAndProof)
 	selectionProof := aggregateAndProof.SignedAggregateAndProof.Message.SelectionProof
 	aggregateData := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data
 	aggregate := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate
@@ -308,6 +312,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if clversion >= clparams.PQVersion {
 		// Both checks ignore; the aggregator check goes first so that a resubmitted aggregate is reported as seen.
 		if _, _, err := a.checkSeenAggregator(aggregateAndProof); err != nil {
+			pqAttempt.Note(telemetry.ReasonDuplicate)
 			return err
 		}
 		// [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen
@@ -316,6 +321,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			return err
 		}
 		if covering != nil {
+			pqAttempt.Note(telemetry.ReasonAlreadyCovered)
 			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
 		}
 	}
@@ -351,10 +357,14 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
 		if !aggregateAndProof.ImmediateProcess {
-			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
+			pqAttempt.Deferred(a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) {
+				retry := pqAttempt.Retry()
+				retry.End(gossipOutcome(a.ProcessMessage(telemetry.WithAggregateAttempt(ctx, retry), nil, aggregateAndProof)))
+			}))
 		}
 		return fmt.Errorf("%w: block not seen: %v", ErrIgnore, aggregateData.BeaconBlockRoot)
 	}
+	pqAttempt.Validating()
 	committee, committeesPerSlot, err := beaconCommittee(
 		a.forkchoiceStore, a.syncedDataManager, target, aggregateData.BeaconBlockRoot, slot, committeeIndex,
 		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof) },
@@ -363,6 +373,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if err != nil {
 		return err
 	}
+	pqAttempt.Committee(len(committee))
 	// [REJECT] The committee index is within the expected range -- i.e. index < get_committee_count_per_slot(state, aggregate.data.target.epoch).
 	if committeeIndex >= committeesPerSlot {
 		return errors.New("invalid committee index in aggregate and proof")
@@ -395,6 +406,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
 	seenIndex, aggregateRoot, err = a.checkSeenAggregator(aggregateAndProof)
 	if err != nil {
+		pqAttempt.Note(telemetry.ReasonDuplicate)
 		return err
 	}
 
@@ -425,10 +437,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return nil
 	}
 	if clversion >= clparams.PQVersion {
-		if err := a.verifyPQAggregate(aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
+		if err := a.verifyPQAggregate(pqAttempt, aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
 			return err
 		}
 		added, err := a.opPool.PQAttestations.AddAggregate(aggregate, aggregateAndProof.SignedAggregateAndProof.Message.Proof.Bytes())
+		pqAttempt.Pooled(added, err)
 		if err != nil {
 			return err
 		}
@@ -483,6 +496,17 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	return a.batchSignatureVerifier.VerifyAggregateProof(ctx, aggregateVerificationData)
+}
+
+// gossipOutcome is the gossip validation result of a ProcessMessage error, by the rule of the gossip validator.
+func gossipOutcome(err error) telemetry.Outcome {
+	switch {
+	case err == nil:
+		return telemetry.Accepted
+	case errors.Is(err, synced_data.ErrNotSynced) || strings.Contains(err.Error(), "ignore"):
+		return telemetry.Ignored
+	}
+	return telemetry.Rejected
 }
 
 func GetSignaturesOnAggregate(

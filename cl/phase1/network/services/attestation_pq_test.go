@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
@@ -258,6 +259,46 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, flipped, aggregator, aggregatorLeaf))
 		require.ErrorIs(t, err, pqcrypto.ErrInvalidProof)
 		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("telemetry of a valid aggregate", func(t *testing.T) {
+		service := newService(t)
+		ctx, attempt, processed := receiveAggregate(t)
+		require.NoError(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)))
+		attempt.End(telemetry.Accepted)
+		record := processed()
+		require.Equal(t, "accepted", record["pq.outcome"].AsString())
+		require.Equal(t, "inserted", record["pq.pool_outcome"].AsString())
+		require.Equal(t, "validation", record["pq.decision_stage"].AsString())
+		require.Contains(t, record, "pq.proof_verify_ns")
+		require.Equal(t, int64(2), mapField(t, mapField(t, record["pq.vote"], "committee"), "members").AsInt64())
+	})
+	t.Run("telemetry of a covered aggregate", func(t *testing.T) {
+		service, pqPool := newServiceWithPool(t)
+		added, err := pqPool.AddAggregate(aggregate, []byte{1})
+		require.NoError(t, err)
+		require.True(t, added)
+		ctx, attempt, processed := receiveAggregate(t)
+		require.ErrorIs(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)), ErrIgnore)
+		attempt.End(telemetry.Ignored)
+		record := processed()
+		require.Equal(t, "ignored", record["pq.outcome"].AsString())
+		require.Equal(t, "already_covered", record["pq.reason"].AsString())
+		require.Equal(t, "precheck", record["pq.decision_stage"].AsString())
+	})
+	t.Run("telemetry of an aggregate for an unknown block", func(t *testing.T) {
+		service := newService(t)
+		msg := newAggregate(aggregator, proof, aggregator, aggregatorLeaf)
+		data := *f.data
+		data.BeaconBlockRoot = common.Hash{0xde, 0xad}
+		msg.SignedAggregateAndProof.Message.Aggregate = &solid.Attestation{Data: &data, CommitteeBits: committeeBits, AggregationBits: aggregate.AggregationBits}
+		msg.ImmediateProcess = false
+		ctx, attempt, processed := receiveAggregate(t)
+		require.ErrorIs(t, service.ProcessMessage(ctx, nil, msg), ErrIgnore)
+		attempt.End(telemetry.Ignored)
+		record := processed()
+		require.Equal(t, "deferred", record["pq.outcome"].AsString())
+		require.Equal(t, "missing_state", record["pq.reason"].AsString())
+		require.Equal(t, "accepted", mapField(t, record["pq.admission"], "outcome").AsString())
 	})
 	t.Run("aggregation committee from the target state", func(t *testing.T) {
 		f.fc.HeadLacksTargetShuffling = true

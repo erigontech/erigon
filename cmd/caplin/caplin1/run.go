@@ -423,11 +423,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		logger.Error("Could not create forkchoice", "err", err)
 		return err
 	}
-	clTelemetry := telemetry.NewCL(emitter, telemetry.Chain{
+	telemetryChain := telemetry.Chain{
 		GenesisValidatorsRoot: state.GenesisValidatorsRoot(),
 		GenesisTime:           time.Unix(int64(state.GenesisTime()), 0),
 		SlotDuration:          time.Duration(beaconConfig.SecondsPerSlot) * time.Second,
-	})
+	}
+	clTelemetry := telemetry.NewCL(emitter, telemetryChain)
 	forkChoice.SetTelemetry(clTelemetry)
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
@@ -535,6 +536,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// Create the gossip manager
 	gossipManager := gossip.NewGossipManager(ctx, p2p, beaconConfig, networkConfig, ethClock, config.SubscribeAllTopics, uint64(len(activeIndicies)), config.MaxInboundTrafficPerPeer, config.MaxOutboundTrafficPerPeer, config.AdptableTrafficRequirements)
 	gossipManager.SetTelemetry(clTelemetry)
+	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+		gossipManager.SetPQTelemetry(telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads}))
+	}
 
 	peerDasState.SetLocalNodeID(localNode)
 	gossipManager.SetLocalNodeID(localNode.ID())

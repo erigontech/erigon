@@ -43,7 +43,7 @@ func (c *CL) Built(slot uint64, root common.Hash) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for r, s := range c.built {
-		if s+clDedupSlots < slot {
+		if s+dedupSlots < slot {
 			delete(c.built, r)
 		}
 	}

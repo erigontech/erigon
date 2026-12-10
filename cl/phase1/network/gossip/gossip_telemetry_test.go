@@ -113,6 +113,79 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRecordsTelemetry() {
 	s.Equal([]string{"accepted", "rejected", "rejected", "decode_error"}, exporter.outcomes)
 }
 
+type aggregateExporter struct {
+	mu sync.Mutex
+	// outcome/metadata_status of each pq.aggregate_processed record
+	results []string
+}
+
+func (a *aggregateExporter) Export(_ context.Context, records []sdklog.Record) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "pq.aggregate_processed" {
+			continue
+		}
+		var outcome, status string
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			switch kv.Key {
+			case "pq.outcome":
+				outcome = kv.Value.AsString()
+			case "pq.metadata_status":
+				status = kv.Value.AsString()
+			}
+			return true
+		})
+		a.results = append(a.results, outcome+"/"+status)
+	}
+	return nil
+}
+
+func (*aggregateExporter) Shutdown(context.Context) error   { return nil }
+func (*aggregateExporter) ForceFlush(context.Context) error { return nil }
+
+func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRecordsAggregates() {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		s.T().Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		s.T().Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	s.T().Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
+	exporter := &aggregateExporter{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyPQ, Exporter: exporter})
+	s.Require().NoError(err)
+	defer func() { _ = em.Shutdown(context.Background()) }()
+	s.gm.SetPQTelemetry(telemetry.NewPQ(em, telemetry.PQContext{Chain: telemetry.Chain{SlotDuration: 12 * time.Second}}))
+
+	var withAttempt int
+	process := func(ctx context.Context, _ *uint64, msg any) error {
+		if telemetry.AggregateAttemptFrom(ctx) != nil {
+			withAttempt++
+		}
+		if msg == "invalid" {
+			return errors.New("invalid aggregate")
+		}
+		return errors.New("ignore: block not seen")
+	}
+	decode := func(_ peer.ID, data []byte, _ clparams.StateVersion) (any, error) {
+		if string(data) == "bad ssz" {
+			return nil, errors.New("bad ssz")
+		}
+		return string(data), nil
+	}
+	validator := s.gm.newPubsubValidator(&mockService{decodeFunc: decode, processFunc: process})
+	for _, payload := range []string{"unknown block", "invalid", "bad ssz"} {
+		msg := createMockMessage("/eth2/abcd1234/beacon_aggregate_and_proof/ssz_snappy", utils.CompressSnappy([]byte(payload)))
+		msg.ID = payload
+		validator(context.Background(), peer.ID("peer"), msg)
+	}
+	// Not an aggregate.
+	validator(context.Background(), peer.ID("peer"), createMockMessage("/eth2/abcd1234/beacon_block/ssz_snappy", utils.CompressSnappy([]byte("good"))))
+
+	s.Require().NoError(em.Flush(context.Background()))
+	s.Equal(2, withAttempt)
+	s.Equal([]string{"ignored/not_decoded", "rejected/not_decoded", "rejected/malformed"}, exporter.results)
+}
+
 type attemptExporter struct {
 	mu sync.Mutex
 	// The attempt of each processed record and the related attempt of each stage record, by event name.

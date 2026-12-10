@@ -55,23 +55,24 @@ func newBlockArrivalQueue(forkchoiceStore forkchoice.ForkChoiceStorageReader, ma
 	}
 }
 
-// add drops the replay when the queue is full.
-func (q *blockArrivalQueue) add(root common.Hash, replay func(context.Context)) {
+// add drops the replay and returns false when the queue is full.
+func (q *blockArrivalQueue) add(root common.Hash, replay func(context.Context)) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.replays >= q.maxReplays {
-		return
+		return false
 	}
 	pending, ok := q.byRoot[root]
 	if !ok {
 		if len(q.byRoot) >= maxBlockArrivalRoots {
-			return
+			return false
 		}
 		pending = &pendingReplays{queuedAt: time.Now()}
 		q.byRoot[root] = pending
 	}
 	pending.replays = append(pending.replays, replay)
 	q.replays++
+	return true
 }
 
 func (q *blockArrivalQueue) run(ctx context.Context) {

@@ -153,6 +153,7 @@ type GossipManager struct {
 	subscribeAll   bool
 	localNodeID    atomic.Pointer[enode.ID]
 	telemetry      *telemetry.CL
+	pqTelemetry    *telemetry.PQ
 
 	publishQueue chan publishJob
 	peerBanQueue chan peerBan
@@ -227,6 +228,11 @@ func (g *GossipManager) SetTelemetry(cl *telemetry.CL) {
 	g.telemetry = cl
 }
 
+// SetPQTelemetry must be called before topics are registered.
+func (g *GossipManager) SetPQTelemetry(pq *telemetry.PQ) {
+	g.pqTelemetry = pq
+}
+
 func (g *GossipManager) SetLocalNodeID(nodeID enode.ID) {
 	g.localNodeID.Store(&nodeID)
 	g.subscribePersistentAttestationSubnets()
@@ -245,12 +251,14 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 	}
 	return func(ctx context.Context, pid peer.ID, msg *pubsub.Message) (result pubsub.ValidationResult) {
 		var attempt *telemetry.Attempt
+		var aggregateAttempt *telemetry.AggregateAttempt
 		defer func() {
 			if r := recover(); r != nil {
 				log.Error("[GossipManager] panic in validator, rejecting message", "err", r, "topic", msg.GetTopic())
 				result = pubsub.ValidationReject
 			}
 			attempt.End(telemetryOutcome(result))
+			aggregateAttempt.End(telemetryOutcome(result))
 		}()
 		// Skip validation for self-published messages: they were already validated
 		// by ProcessMessage before Publish was called.
@@ -271,6 +279,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			return pubsub.ValidationReject
 		}
 		attempt = g.telemetry.Receive(name, topic, msg.ID)
+		aggregateAttempt = g.pqTelemetry.ReceiveAggregate(name, topic, msg.ID, len(msg.GetData()))
 		digestBytes, err := hex.DecodeString(strings.Split(topic, "/")[2])
 		if err != nil || len(digestBytes) != len(common.Bytes4{}) {
 			g.stats.addIgnore(name)
@@ -303,6 +312,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		msgData, err = gossip.DecompressMessage(name, msgData, g.beaconConfig, g.networkConfig)
 		if err != nil {
 			attempt.DecodeFinished(err)
+			aggregateAttempt.DecodeFailed()
 			log.Debug("[GossipManager] reject decompress message", "topic", name, "err", err)
 			g.stats.addReject(name)
 			return pubsub.ValidationReject
@@ -310,6 +320,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		msgObj, err := service.DecodeGossipMessage(pid, msgData, version)
 		attempt.DecodeFinished(err)
 		if err != nil {
+			aggregateAttempt.DecodeFailed()
 			log.Debug("[GossipManager] reject decode message", "topic", name, "err", err)
 			g.stats.addReject(name)
 			return pubsub.ValidationReject
@@ -331,7 +342,8 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			subnetId = &subnetIdVal
 		}
 		attempt.Validating(msgObj)
-		err = service.ProcessMessage(attempt.Linked(serviceintf.WithGossipPeer(ctx, pid)), subnetId, msgObj)
+		ctx = telemetry.WithAggregateAttempt(attempt.Linked(serviceintf.WithGossipPeer(ctx, pid)), aggregateAttempt)
+		err = service.ProcessMessage(ctx, subnetId, msgObj)
 		if errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore")) {
 			// services.ErrIgnore is a big package. To avoid circular dependency, we use a simple string check.
 			log.Trace("[GossipManager] ignore message", "topic", name, "err", err)

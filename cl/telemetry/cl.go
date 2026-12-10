@@ -37,8 +37,6 @@ const (
 
 	clContextID              = "cl-ctx-1"
 	clInstrumentationVersion = "erigon-cl-telemetry/1"
-	clDedupSlots             = 64
-	clMaxReceipts            = 4096
 	clSummaryTimeoutSlots    = 2
 	// Larger integers do not survive a JSON number; a peer can claim any value in an unvalidated object.
 	maxWireInteger = 1<<53 - 1
@@ -67,19 +65,11 @@ type CL struct {
 	chain Chain
 	ids   atomic.Uint64
 
+	receipts *receiptWindow
+
 	mu sync.Mutex
-	// Receipt of each gossip message by topic and message ID; an empty receipt marks a withheld one.
-	observations map[string]*observation
-	lastSlot     uint64
-	// After a delivery found the budget full, a copy seen before this slot may not be the first one.
-	withheldUntil uint64
 	// Slot of each block root this node produced.
 	built map[common.Hash]uint64
-}
-
-type observation struct {
-	receipt string
-	slot    uint64
 }
 
 // NewCL publishes the context record. It returns nil when the cl family is off.
@@ -87,8 +77,7 @@ func NewCL(em *Emitter, chain Chain) *CL {
 	if !em.Enabled(FamilyCL) {
 		return nil
 	}
-	observationLosses.WithLabelValues("eth.cl.object_received", lossCapacity)
-	c := &CL{em: em, chain: chain, observations: make(map[string]*observation), built: make(map[common.Hash]uint64)}
+	c := &CL{em: em, chain: chain, receipts: newReceiptWindow(chain, "eth.cl.object_received"), built: make(map[common.Hash]uint64)}
 	c.emitContext()
 	return c
 }
@@ -134,47 +123,6 @@ func kindOfTopic(name string) string {
 	return ""
 }
 
-// slotAt is the slot on this node's clock; it never goes back.
-func (c *CL) slotAt(now time.Time) uint64 {
-	var slot uint64
-	if since := now.Sub(c.chain.GenesisTime); since > 0 && c.chain.SlotDuration > 0 {
-		slot = uint64(since / c.chain.SlotDuration)
-	}
-	return max(slot, c.lastSlot)
-}
-
-// observe gives the receipt of a delivery and whether it is the first delivery of its message in the window.
-func (c *CL) observe(key string, now time.Time) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	slot := c.slotAt(now)
-	if slot > c.lastSlot {
-		c.lastSlot = slot
-		for k, o := range c.observations {
-			if slot >= o.slot+clDedupSlots {
-				delete(c.observations, k)
-			}
-		}
-	}
-	o := c.observations[key]
-	switch {
-	case o != nil && o.receipt != "":
-		return o.receipt, false
-	case o != nil:
-		o.slot = slot
-	case len(c.observations) >= clMaxReceipts:
-		c.withheldUntil = max(c.withheldUntil, slot+clDedupSlots)
-		observationLosses.WithLabelValues("eth.cl.object_received", lossCapacity).Inc()
-	case slot < c.withheldUntil:
-		c.observations[key] = &observation{slot: slot}
-	default:
-		receipt := c.nextID("recv")
-		c.observations[key] = &observation{receipt: receipt, slot: slot}
-		return receipt, true
-	}
-	return "", false
-}
-
 // Receive starts the attempt of a gossip delivery. It returns nil for topics other than blocks and envelopes.
 func (c *CL) Receive(topicName, topic, gossipID string) *Attempt {
 	kind := kindOfTopic(topicName)
@@ -184,7 +132,7 @@ func (c *CL) Receive(topicName, topic, gossipID string) *Attempt {
 	now := time.Now()
 	a := &Attempt{cl: c, kind: kind, topic: topic, gossipID: gossipID, id: c.nextID("attempt")}
 	var first bool
-	a.receipt, first = c.observe(topic+gossipID, now)
+	a.receipt, first = c.receipts.observe(topic+gossipID, now, func() string { return c.nextID("recv") })
 	if first {
 		c.emit("eth.cl.object_received", now, "",
 			attribute.KeyValue{Key: "eth.cl.receipt", Value: c.em.Ref(a.receipt)},
@@ -427,8 +375,8 @@ func (c *CL) emitContext() {
 		),
 		attribute.Slice("eth.cl.coverage", block, envelope),
 		attribute.Map("eth.cl.limits",
-			attribute.Int("dedup_slots", clDedupSlots),
-			attribute.Int("max_tracked_receipts", clMaxReceipts),
+			attribute.Int("dedup_slots", dedupSlots),
+			attribute.Int("max_tracked_receipts", maxReceipts),
 			attribute.Int("summary_timeout_slots", clSummaryTimeoutSlots),
 		),
 	)

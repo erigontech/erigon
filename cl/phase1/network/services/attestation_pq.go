@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -28,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
@@ -100,7 +102,7 @@ func verifyAggregatorXMSS(headState *state.CachingBeaconState, signedAggregate *
 
 // verifyPQAggregate runs the aggregator, signature and STARK checks of the PQ beacon_aggregate_and_proof gossip
 // rule. attestingIndices are in committee order, so they give the keys of the aggregate's single statement.
-func (a *aggregateAndProofServiceImpl) verifyPQAggregate(signedAggregate *cltypes.SignedAggregateAndProof, committeeIndex uint64, attestingIndices []uint64) error {
+func (a *aggregateAndProofServiceImpl) verifyPQAggregate(attempt *telemetry.AggregateAttempt, signedAggregate *cltypes.SignedAggregateAndProof, committeeIndex uint64, attestingIndices []uint64) error {
 	data := signedAggregate.Message.Aggregate.Data
 	aggregators, err := aggregationCommittee(a.forkchoiceStore, a.syncedDataManager, data.Target, data.Slot, committeeIndex)
 	if err != nil {
@@ -133,5 +135,8 @@ func (a *aggregateAndProofServiceImpl) verifyPQAggregate(signedAggregate *cltype
 	}); err != nil {
 		return err
 	}
-	return pqcrypto.VerifyAggregates([]pqcrypto.Statement{statement}, signedAggregate.Message.Proof.Bytes())
+	start := time.Now()
+	err = pqcrypto.VerifyAggregates([]pqcrypto.Statement{statement}, signedAggregate.Message.Proof.Bytes())
+	attempt.ProofVerified(time.Since(start))
+	return err
 }

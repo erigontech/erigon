@@ -67,9 +67,11 @@ func TestBlockArrivalQueueDropsReplaysBeyondCapacity(t *testing.T) {
 	q, forkChoice := newTestBlockArrivalQueue(2, time.Minute)
 	var replayed atomic.Int32
 	root := common.Hash{1}
+	var admitted []bool
 	for range 3 {
-		q.add(root, func(context.Context) { replayed.Add(1) })
+		admitted = append(admitted, q.add(root, func(context.Context) { replayed.Add(1) }))
 	}
+	require.Equal(t, []bool{true, true, false}, admitted)
 
 	forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{}
 	q.replayArrived(context.Background(), time.Now())
@@ -81,7 +83,7 @@ func TestBlockArrivalQueueDropsRootsBeyondCapacity(t *testing.T) {
 	var replayed atomic.Int32
 	for i := range maxBlockArrivalRoots + 1 {
 		root := common.Hash{byte(i), 1}
-		q.add(root, func(context.Context) { replayed.Add(1) })
+		require.Equal(t, i < maxBlockArrivalRoots, q.add(root, func(context.Context) { replayed.Add(1) }))
 		forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{}
 	}
 

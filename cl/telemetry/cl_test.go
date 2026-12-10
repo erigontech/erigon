@@ -68,11 +68,13 @@ func (r *recordingExporter) take(t *testing.T, e *Emitter) []record {
 		rec := record{event: r.records[i].EventName(), data: map[string]any{}}
 		r.records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			key := string(kv.Key)
-			switch {
-			case key == "error.type":
+			if key == "error.type" {
 				rec.errorType = kv.Value.AsString()
-			case strings.HasPrefix(key, "eth.cl."):
-				rec.data[strings.TrimPrefix(key, "eth.cl.")] = plain(kv.Value)
+			}
+			for _, family := range []string{"eth.cl.", "pq."} {
+				if field, ok := strings.CutPrefix(key, family); ok {
+					rec.data[field] = plain(kv.Value)
+				}
 			}
 			return true
 		})
@@ -94,6 +96,12 @@ func plain(v attribute.Value) any {
 		var s []any
 		for _, item := range v.AsSlice() {
 			s = append(s, plain(item))
+		}
+		return s
+	case attribute.STRINGSLICE:
+		var s []any
+		for _, item := range v.AsStringSlice() {
+			s = append(s, item)
 		}
 		return s
 	case attribute.INT64:
@@ -364,7 +372,7 @@ func TestCLCopiesShareTheFirstReceipt(t *testing.T) {
 
 func TestCLReceiptWindowEnds(t *testing.T) {
 	cl, e, exporter := newTestCL(t, time.Millisecond)
-	cl.chain.GenesisTime = time.Now()
+	cl.receipts.chain.GenesisTime = time.Now()
 	exporter.take(t, e)
 	cl.Receive(gossip.TopicNameBeaconBlock, blockTopic, "\x07").End(Ignored)
 	time.Sleep(80 * time.Millisecond) // more than the 64-slot window
@@ -382,7 +390,7 @@ func TestCLFullReceiptBudgetWithholdsReceipts(t *testing.T) {
 	cl, e, exporter := newTestCL(t, 12*time.Second)
 	exporter.take(t, e)
 	lossesBefore := observationLosses.WithLabelValues("eth.cl.object_received", lossCapacity).GetValue()
-	for i := range clMaxReceipts {
+	for i := range maxReceipts {
 		cl.Receive(gossip.TopicNameBeaconBlock, blockTopic, strconv.Itoa(i)).End(Ignored)
 	}
 	exporter.take(t, e)
