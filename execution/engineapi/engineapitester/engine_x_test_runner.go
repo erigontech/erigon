@@ -196,7 +196,7 @@ func testNameFromContext(ctx context.Context) string {
 }
 
 func (extr *EngineXTestRunner) Run(ctx context.Context, test EngineXTestDefinition) error {
-	tester, err := extr.getOrCreateTester(test)
+	tester, err := extr.getOrCreateTester(test.Fork, test.PreAllocHash)
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,7 @@ func (extr *EngineXTestRunner) Run(ctx context.Context, test EngineXTestDefiniti
 // EnsureTester starts the fixture's node on a cache miss. Call it before
 // benchmark timing to exclude setup costs.
 func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
-	_, err := extr.getOrCreateTester(test)
+	_, err := extr.getOrCreateTester(test.Fork, test.PreAllocHash)
 	return err
 }
 
@@ -338,8 +338,8 @@ func engineXStorageRoot(storage map[common.Hash]common.Hash) common.Hash {
 
 // Nodes start outside the cache lock so different fixture groups can start in
 // parallel. If two callers create the same tester, both use the first one cached.
-func (extr *EngineXTestRunner) getOrCreateTester(test EngineXTestDefinition) (EngineApiTester, error) {
-	key := testerGroupKey{test.Fork, test.PreAllocHash}
+func (extr *EngineXTestRunner) getOrCreateTester(fork Fork, preAllocHash PreAllocHash) (EngineApiTester, error) {
+	key := testerGroupKey{fork, preAllocHash}
 	extr.mu.Lock()
 	if entry, ok := extr.testers[key]; ok {
 		extr.mu.Unlock()
@@ -347,7 +347,7 @@ func (extr *EngineXTestRunner) getOrCreateTester(test EngineXTestDefinition) (En
 	}
 	extr.mu.Unlock()
 
-	entry, err := extr.createTester(test.Fork, test.PreAllocHash)
+	entry, err := extr.createTester(fork, preAllocHash)
 	if err != nil {
 		return EngineApiTester{}, err
 	}

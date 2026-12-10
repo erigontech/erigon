@@ -47,14 +47,13 @@ var engineXTestCommand = cli.Command{
 	Usage:     "Executes engine-x test fixtures using the existing EngineXTestRunner",
 	ArgsUsage: "<path>",
 	Description: "Tests share a short-lived Erigon node when the fork and pre-alloc hash match.\n" +
-		"Each node stores its data in the system temporary directory. On Unix, set TMPDIR\n" +
-		"to override the /tmp default. On Windows, set TMP.\n" +
+		"Its datadir lives under $TMPDIR (default /tmp).\n" +
 		"On a journaled filesystem like ext4, the per-tester create/unlink work\n" +
-		"serialises through the journal and dominates wall time. A RAM-backed filesystem\n" +
-		"can halve wall time on Linux. To use a RAM disk from Bash, run\n" +
+		"serialises through the journal and dominates wall time. Pointing $TMPDIR\n" +
+		"at a RAM-backed filesystem cuts wall time by ~2× on Linux. Easiest cross-platform setup:\n" +
 		"\n" +
 		"    RAMDISK=$(./tools/create-ramdisk)\n" +
-		"    TMPDIR=\"$RAMDISK\" TMP=\"$RAMDISK\" evm enginextest ...\n" +
+		"    TMPDIR=$RAMDISK evm enginextest ...\n" +
 		"\n" +
 		"On Linux you can also use /dev/shm directly (TMPDIR=/dev/shm), which is\n" +
 		"a tmpfs sized at half of RAM by default. ~5GB free is plenty for the\n" +

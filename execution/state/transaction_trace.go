@@ -65,8 +65,7 @@ type NonceChange struct {
 //
 // A slot's Before value comes from its first journaled write. Contract creation
 // can clear storage without journaling individual slots, so the clear alone adds
-// no entry to Slots. If a slot's first write follows the clear and its value is
-// nonzero at ASSERT, its entry has a Before value of zero.
+// no entry to Slots.
 func (ctx *FrameContext) TransactionTrace(ts *TransactionState) (*TransactionTrace, error) {
 	if ctx.trace != nil {
 		return ctx.trace, nil
