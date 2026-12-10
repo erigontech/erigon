@@ -341,16 +341,20 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 		parentValid bool
 		wantHash    *common.Hash
 		lookupErr   error
+		reason      string
 	}{
-		{"parent checkpoint", execmodule.ExecutionStatusBadBlock, parentHash, false, &parentHash, nil},
-		{"validated parent", execmodule.ExecutionStatusBadBlock, common.Hash{99}, true, &parentHash, nil},
-		{"unrelated checkpoint", execmodule.ExecutionStatusBadBlock, common.Hash{99}, false, nil, nil},
-		{"ancestor read failed after rejection", execmodule.ExecutionStatusBadBlock, parentHash, false, nil, context.DeadlineExceeded},
-		{"invalid forkchoice state", execmodule.ExecutionStatusInvalidForkchoice, parentHash, true, nil, nil},
+		{name: "parent checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash, wantHash: &parentHash},
+		{name: "validated parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash},
+		{name: "unrelated checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}},
+		{
+			name: "ancestor read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash,
+			lookupErr: context.DeadlineExceeded, reason: "invalid state root",
+		},
+		{name: "invalid forkchoice state", status: execmodule.ExecutionStatusInvalidForkchoice, checkpoint: parentHash, parentValid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &rejectedHeadModule{head: &types.Header{ParentHash: parentHash}, parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
-			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint}
+			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
 			require.NoError(t, err)
 			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, m.head.Hash(), clparams.GloasVersion)
@@ -358,6 +362,9 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 			require.Error(t, err)
 			if tc.lookupErr != nil {
 				require.ErrorIs(t, err, tc.lookupErr)
+			}
+			if tc.reason != "" {
+				require.ErrorContains(t, err, tc.reason)
 			}
 			var invalid *InvalidPayloadError
 			switch {
