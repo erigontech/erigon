@@ -18,7 +18,10 @@ package services
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -373,7 +376,7 @@ func TestExecutionPayloadServiceQueuePendingEnvelopeEnforcesSignerLimits(t *test
 		key, err := newPendingEnvelopeKey(signed.Message.BeaconBlockRoot, signed)
 		require.NoError(t, err)
 		signer := envelopeSigner{index: 1}
-		return impl.queuePendingEnvelopeWithKey(key, signed, time.Now(), false, &signer)
+		return impl.queuePendingEnvelopeWithKey(key, signed, time.Now(), &signer)
 	}
 	small := newTestSignedEnvelope(testEnvelopeSlot, common.Hash{}, 1).EncodingSizeSSZ()
 
@@ -402,6 +405,42 @@ func TestExecutionPayloadServiceQueuePendingEnvelopeEnforcesSignerLimits(t *test
 
 		require.ErrorIs(t, err, errSignerByteLimit)
 		require.False(t, queued)
+	})
+	t.Run("concurrent entry cap", func(t *testing.T) {
+		service, _ := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		const senders = 64
+		envelopes := make([]*cltypes.SignedExecutionPayloadEnvelope, senders)
+		keys := make([]pendingEnvelopeKey, senders)
+		for i := range senders {
+			envelopes[i] = newSignedBuilderEnvelopeOfSize(t, distinctRoot(i), 1, small)
+			var err error
+			keys[i], err = newPendingEnvelopeKey(envelopes[i].Message.BeaconBlockRoot, envelopes[i])
+			require.NoError(t, err)
+		}
+		start := make(chan struct{})
+		var queuedCount, capRejections atomic.Int32
+		var wg sync.WaitGroup
+		for i := range senders {
+			wg.Go(func() {
+				<-start
+				signer := envelopeSigner{index: 1}
+				queued, err := impl.queuePendingEnvelopeWithKey(keys[i], envelopes[i], time.Now(), &signer)
+				if queued {
+					queuedCount.Add(1)
+				}
+				if errors.Is(err, errSignerEntryCap) {
+					capRejections.Add(1)
+				}
+			})
+		}
+
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, int32(maxPendingEnvelopesPerSigner), queuedCount.Load())
+		require.Equal(t, int32(senders-maxPendingEnvelopesPerSigner), capRejections.Load())
+		require.Equal(t, int32(maxPendingEnvelopesPerSigner), impl.pending.count.Load())
 	})
 }
 

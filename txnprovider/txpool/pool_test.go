@@ -117,7 +117,7 @@ func newTestSetCodeTxnSlot(nonce uint64, senderID uint64, tip, feeCap uint64, ga
 
 var testDelegation = accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
 
-func newTestPool(t *testing.T, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
+func newTestPool(t testing.TB, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
 	t.Helper()
 
 	chainConfig := chain.AllProtocolChanges
@@ -1140,7 +1140,7 @@ func TestBestYieldsTxnBelowLegacyMinGasPostAmsterdam(t *testing.T) {
 	require.Equal(t, 1, count)
 }
 
-func writeTestSenderState(t *testing.T, ctx context.Context, coreDB kv.TemporalRwDB, logger log.Logger, addr [20]byte, value []byte, txNum uint64) {
+func writeTestSenderState(t testing.TB, ctx context.Context, coreDB kv.TemporalRwDB, logger log.Logger, addr [20]byte, value []byte, txNum uint64) {
 	tx, err := coreDB.BeginTemporalRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -2023,7 +2023,7 @@ func TestShanghaiValidateTxn(t *testing.T) {
 			view, err := cache.View(ctx, tx)
 			asrt.NoError(err)
 			pool.blockGasLimit.Store(30_000_000)
-			reason, err := pool.validateOrdinaryTxn(txn, false, view, false)
+			reason, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
 			asrt.NoError(err)
 
 			if reason != test.expected {
@@ -2163,7 +2163,7 @@ func TestSetCodeTxnValidationWithLargeAuthorizationValues(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	result, err := pool.validateOrdinaryTxn(txn, false, view, false)
+	result, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
 	require.NoError(t, err)
 	assert.Equal(t, txpoolcfg.Success, result)
 }
@@ -2199,7 +2199,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	reason, err := pool.validateOrdinaryTxn(txn, true, view, false)
+	reason, err := pool.validateOrdinaryTxn(txn, true, &admissionView{state: view}, false)
 	require.Error(t, err)
 	require.Equal(t, txpoolcfg.ErrGetSenderInfo, reason)
 	require.ErrorContains(t, err, "validateTx: sender info")
@@ -3966,6 +3966,112 @@ func submitRemoteTxns(t *testing.T, pool *TxPool, sender common.Address, txns ..
 	return reasons
 }
 
+// With SetCode or type-3 blob inputs, preparation opens the first state view.
+// Run f when admission opens the next view, before it takes the lock to validate.
+func onAdmissionView(pool *TxPool, f func()) {
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	cache.onView = func() { cache.onView = f }
+	pool._stateCache = cache
+}
+
+// Keep the transaction above the block gas limit during preparation and let it fit at admission.
+func raiseGasLimitAtAdmission(pool *TxPool, gas uint64) {
+	pool.blockGasLimit.Store(gas - 1)
+	onAdmissionView(pool, func() { pool.blockGasLimit.Store(gas) })
+}
+
+func newTestSetCodeWithAuthorization(t *testing.T, chainID uint256.Int, nonce uint64) (*TxnSlot, AuthAndNonce) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	auth, err := types.SignAuthorization(key, chainID, common.Address{2}, 0)
+	require.NoError(t, err)
+	slot := newTestSetCodeTxnSlot(nonce, 0, 1, 2, 100_000)
+	slot.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	return encodeRemoteTxn(t, slot), AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
+}
+
+func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) []*TxnSlot {
+	t.Helper()
+	txns := make([]*TxnSlot, count)
+	for nonce := range count {
+		txns[nonce] = newTestSenderTxnSlot(t, sender, nonce)
+	}
+	reasons := submitRemoteTxns(t, pool, sender, txns...)
+	require.Equal(t, slices.Repeat([]txpoolcfg.DiscardReason{txpoolcfg.Success}, len(txns)), reasons)
+	return txns
+}
+
+func TestRemoteSenderPenaltyFollowsBatchOrder(t *testing.T) {
+	for _, order := range []string{"ordinary then SetCode", "SetCode then ordinary", "SetCode then SetCode"} {
+		t.Run(order, func(t *testing.T) {
+			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			seedRemoteNonceChain(t, pool, sender, 3)
+
+			setCode, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 4)
+			first, second := newTestSenderTxnSlot(t, sender, 3), setCode
+			switch order {
+			case "SetCode then ordinary":
+				first, second = second, first
+			case "SetCode then SetCode":
+				first, _ = newTestSetCodeWithAuthorization(t, pool.chainID, 3)
+			}
+
+			// The first input's penalty frees a slot for the second. If the second
+			// is SetCode, its authorizations must be ready when that slot opens.
+			reasons := submitRemoteTxns(t, pool, sender, first, second)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
+			require.Equal(t, 3, pool.all.count(first.SenderID), "one penalty leaves two seeded transactions plus the admitted input")
+			require.Nil(t, first.AuthAndNonces, "a penalized input does not need authorization recovery")
+			if second == setCode {
+				require.Equal(t, []AuthAndNonce{auth}, setCode.AuthAndNonces)
+			}
+		})
+	}
+}
+
+func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.cfg.AccountSlots = 2
+
+	pooled, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 2)
+	resubmitted := *pooled
+	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), pooled)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0)))
+	require.Len(t, pool.byHash, 3, "a duplicate must not trigger the sender penalty")
+
+	// The first input evicts the highest nonce. The copy now needs its own admission and authorization recovery.
+	reasons = submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 3), &resubmitted)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
+	installed := pool.byHash[string(resubmitted.IDHash[:])]
+	require.NotNil(t, installed)
+	require.Same(t, &resubmitted, installed.TxnSlot)
+	require.Same(t, installed, pool.auths[auth])
+}
+
+func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	other := common.Address{2}
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender, other), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots, pool.cfg.MaxNonceGap = 2, 1
+	seedRemoteNonceChain(t, pool, sender, 3)
+
+	// The penalty makes SetCode eligible for admission. The other sender's
+	// nonce 2 survives only if promotion also sees its nonce 0 later in the batch.
+	setCode, _ := newTestSetCodeWithAuthorization(t, pool.chainID, 2)
+	var txns TxnSlots
+	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 2, 3, 100_000)), other[:], false)
+	txns.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
+	txns.Append(setCode, sender[:], false)
+	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 3, 100_000)), other[:], false)
+	pool.AddRemoteTxns(ctx, txns, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+}
+
 func TestRemoteSpammerKeepsLocalTransactions(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -4039,29 +4145,286 @@ func TestRemoteSpammerKeepsLocalTransactions(t *testing.T) {
 func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	pool.cfg.AccountSlots = 2
-	highest := newTestSenderTxnSlot(t, sender, 2)
-	reasons := submitRemoteTxns(t, pool, sender,
-		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	highest := seedRemoteNonceChain(t, pool, sender, 3)[2]
 
+	// A later penalty can evict the original without changing the result for an earlier copy.
 	resubmitted := *highest
-	reasons = submitRemoteTxns(t, pool, sender, &resubmitted, newTestSenderTxnSlot(t, sender, 3))
-	require.Contains(t, reasons, txpoolcfg.Spammer)
+	reasons := submitRemoteTxns(t, pool, sender, &resubmitted, newTestSenderTxnSlot(t, sender, 3))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the earlier copy must stay evicted")
 }
 
-func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
-	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	pool.cfg.AccountSlots = 2
-	reasons := submitRemoteTxns(t, pool, sender,
-		newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+func TestRemoteCopiesBetweenSenderPenalties(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	senderA, senderB := common.Address{1}, common.Address{2}
+	block := newBlockChangeForAccounts(common.Hash{1}, 0, senderA, senderB)
+	require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
 
-	setCode := remoteSetCodeTxn(t, 3, 1)
-	reasons = submitRemoteTxns(t, pool, sender, setCode)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
-	require.Len(t, pool.byHash, 2, "the penalty frees one slot")
-	require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
+	slot := func(sender common.Address, nonce uint64) *TxnSlot {
+		feeCap := uint64(sender[0]) + 1 // Unsigned transactions need distinct bodies to have distinct hashes.
+		return encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 1, feeCap, 100_000))
+	}
+	for _, sender := range []common.Address{senderA, senderB} {
+		reasons := submitRemoteTxns(t, pool, sender, slot(sender, 0), slot(sender, 1))
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	}
+
+	// Each copy sees only the penalties that came before it.
+	copyA, copyB := slot(senderA, 1), slot(senderB, 1)
+	var inputs TxnSlots
+	inputs.Append(slot(senderA, 2), senderA[:], false)
+	inputs.Append(copyA, senderA[:], false)
+	inputs.Append(copyB, senderB[:], false)
+	inputs.Append(slot(senderB, 2), senderB[:], false)
+	pool.AddRemoteTxns(ctx, inputs, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
+	require.Contains(t, pool.byHash, string(copyA.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(copyB.IDHash[:]))
+}
+
+func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	original := seedRemoteNonceChain(t, pool, sender, 2)[1]
+	replacement := encodeRemoteTxn(t, newTestTxnSlot(original.Nonce, 0, 2, 4, 100_000))
+	var slots TxnSlots
+	slots.Append(replacement, sender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+	batch := newAdmissionBatch(slots, nil)
+	batch.txns[1].reason = txpoolcfg.Spammer
+
+	err := pool.withLockedState(ctx, &slots, func(state kvcache.CacheView) error {
+		// The eviction names the original entry. Insertion installs its replacement first.
+		batch.txns[1].evictions = []*metaTxn{pool.byHash[string(original.IDHash[:])]}
+		_, err := pool.addTxns(state, batch.txns, batch.cellsByHash, false)
+		return err
+	})
+	require.NoError(t, err)
+	installed := pool.byHash[string(replacement.IDHash[:])]
+	require.NotNil(t, installed)
+	require.Same(t, installed, pool.all.get(replacement.SenderID, replacement.Nonce))
+}
+
+func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
+	for _, stage := range []string{"initial precheck", "admission recheck"} {
+		t.Run(stage, func(t *testing.T) {
+			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			highest := newTestSenderTxnSlot(t, sender, 2)
+			reasons := submitRemoteTxns(t, pool, sender,
+				newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+			setCode := remoteSetCodeTxn(t, 3, 1)
+			if stage == "admission recheck" {
+				// The gas limit rejects this input before the precheck reaches the sender limit.
+				raiseGasLimitAtAdmission(pool, setCode.GetGas())
+			}
+			reasons = submitRemoteTxns(t, pool, sender, setCode)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
+			require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the penalty must evict the highest pooled nonce")
+			require.Len(t, pool.byHash, 2, "the penalty frees one slot")
+			require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
+		})
+	}
+}
+
+func TestDeferredSetCodeRechecksSenderPenaltyInBatchOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nonce uint64
+		want  txpoolcfg.DiscardReason
+	}{
+		{"nonce still spent", 0, txpoolcfg.NonceTooLow},
+		{"nonce available after unwind", 2, txpoolcfg.Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			head := newBlockChangeForAccounts(common.Hash{2}, 3, sender)
+			head.ChangeBatch[0].BlockHeight = 1
+			require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			lower, higher := newTestSenderTxnSlot(t, sender, 3), newTestSenderTxnSlot(t, sender, 4)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success},
+				submitRemoteTxns(t, pool, sender, lower, higher))
+
+			// The precheck defers the spent SetCode nonce. Before admission, an unwind
+			// lowers the account nonce and restores a third transaction for this sender.
+			onAdmissionView(pool, func() {
+				unwind := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+				unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+				var restored TxnSlots
+				restored.Append(newTestSenderTxnSlot(t, sender, 1), sender[:], false)
+				require.NoError(t, pool.OnNewBlock(ctx, unwind, restored, TxnSlots{}, TxnSlots{}))
+			})
+
+			ordinary := newTestSenderTxnSlot(t, sender, 5)
+			reasons := submitRemoteTxns(t, pool, sender, ordinary, remoteSetCodeTxn(t, tc.nonce, 1))
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, tc.want}, reasons)
+			require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))
+			require.NotContains(t, pool.byHash, string(higher.IDHash[:]))
+			require.Contains(t, pool.byHash, string(lower.IDHash[:]), "a preparation retry must not charge the penalty twice")
+		})
+	}
+}
+
+func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
+	for _, interruption := range []string{"state read error", "state recovery"} {
+		t.Run(interruption, func(t *testing.T) {
+			ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			highest := seedRemoteNonceChain(t, pool, sender, 3)[2]
+
+			// The first input's penalty would free a slot for SetCode. The state
+			// view can change while signer recovery runs outside the lock.
+			ordinary := newTestSenderTxnSlot(t, sender, 3)
+			setCode := remoteSetCodeTxn(t, 4, 1)
+			raiseGasLimitAtAdmission(pool, setCode.GetGas())
+			readErr := errors.New("state read interrupted")
+			setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
+				if interruption == "state recovery" {
+					pool.MarkStateStale()
+				} else {
+					pool._chainDB = &failSecondTemporalReadDB{TemporalRoDB: coreDB, reads: 1, err: readErr}
+				}
+			}}
+			var slots TxnSlots
+			slots.Append(ordinary, sender[:], false)
+			slots.Append(setCode, sender[:], false)
+			pool.AddRemoteTxns(ctx, slots, nil, nil)
+
+			reasons, err := pool.processRemoteBatch(ctx)
+			require.Empty(t, reasons)
+			require.Len(t, pool.unprocessedRemoteTxns.Txns, 2)
+			assert.Contains(t, pool.byHash, string(highest.IDHash[:]), "queued inputs must not have evicted a transaction")
+			if interruption == "state recovery" {
+				require.NoError(t, err)
+				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			} else {
+				require.ErrorIs(t, err, readErr)
+			}
+			reasons, err = pool.processRemoteBatch(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
+			require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
+			require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))
+			require.Contains(t, pool.byHash, string(setCode.IDHash[:]))
+			require.Len(t, pool.byHash, 3, "one penalty leaves two original transactions and the new SetCode")
+		})
+	}
+}
+
+func TestDeferredSetCodeInputsSharePreparationRetry(t *testing.T) {
+	_, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	first, second := remoteSetCodeTxn(t, 0, 1), remoteSetCodeTxn(t, 1, 1)
+	gas := first.GetGas()
+	pool.blockGasLimit.Store(gas - 1)
+
+	// Both inputs become eligible in the same view. Allow one more read for
+	// admission to validate them after authorization recovery.
+	retries := &failSecondTemporalReadDB{TemporalRoDB: coreDB, err: errors.New("opened a second state view for preparation retries")}
+	onAdmissionView(pool, func() {
+		pool.blockGasLimit.Store(gas)
+		pool._chainDB = retries
+	})
+	reasons := submitRemoteTxns(t, pool, sender, first, second)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, 1, retries.reads, "both inputs should share one preparation retry")
+}
+
+func TestCancellationStopsPreparationBetweenInputs(t *testing.T) {
+	for _, phase := range []string{"initial preparation", "preparation retry"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			first, next := remoteSetCodeTxn(t, 0, 1), remoteSetCodeTxn(t, 1, 1)
+			if phase == "preparation retry" {
+				raiseGasLimitAtAdmission(pool, first.GetGas())
+			}
+			first.Txn = &authorizationReadProbe{Transaction: first.Txn, pool: pool, onUnlocked: cancel}
+
+			var txns TxnSlots
+			txns.Append(first, sender[:], true)
+			txns.Append(next, sender[:], true)
+			_, err := pool.AddLocalTxns(ctx, txns)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotNil(t, first.AuthAndNonces, "cancellation must happen during the first recovery")
+			require.Nil(t, next.AuthAndNonces, "the next recovery must not start after cancellation")
+		})
+	}
+}
+
+func TestDeferredSetCodeSharesRetryAcrossSenderPenalties(t *testing.T) {
+	checkSharedPreparationRetry(t, chain.AllProtocolChanges, func(id byte) *TxnSlot {
+		return encodeRemoteTxn(t, newTestSetCodeTxnSlot(3, 0, 1, uint64(id), 100_000))
+	})
+}
+
+func TestDeferredBlobsShareRetryAcrossSenderPenalties(t *testing.T) {
+	checkSharedPreparationRetry(t, testforks.Forks["Prague"], func(id byte) *TxnSlot {
+		// The penalty frees nonce 1, so the blob has a contiguous nonce chain.
+		blob := makeBlobSlot(id, false)
+		blob.Nonce = 1
+		blob.Txn.(*types.BlobTx).Nonce = blob.Nonce
+		return &blob
+	})
+}
+
+func checkSharedPreparationRetry(t *testing.T, config *chain.Config, deferred func(id byte) *TxnSlot) {
+	t.Helper()
+	ctx, pool, _, _ := newTestPool(t, config)
+	senders := []common.Address{{1}, {2}, {3}, {4}}
+	block := newBlockChangeForAccounts(common.Hash{1}, 0, senders...)
+	block.BlockGasLimit = 30_000_000
+	require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+
+	var pooled, inputs TxnSlots
+	var want []txpoolcfg.DiscardReason
+	for i, sender := range senders {
+		id := byte(i + 2)
+		feeCap := uint64(id) // Give each sender's transactions distinct hashes.
+		for nonce := range uint64(2) {
+			pooled.Append(encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 1, feeCap, 100_000)), sender[:], false)
+		}
+		inputs.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, feeCap, 100_000)), sender[:], false)
+		inputs.Append(deferred(id), sender[:], false)
+		want = append(want, txpoolcfg.Spammer, txpoolcfg.Success)
+	}
+	pool.AddRemoteTxns(ctx, pooled, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+	require.Len(t, pool.byHash, 2*len(senders))
+
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = cache
+	pool.AddRemoteTxns(ctx, inputs, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, reasons)
+	require.LessOrEqual(t, cache.views, 3, "one precheck, one pass to plan the penalties, and one to admit the batch")
+}
+
+func TestPreparationRetryRechecksEarlierGasLimitRejection(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	setCode := remoteSetCodeTxn(t, 1, 1)
+	gas := setCode.GetGas()
+	ordinary := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 1, 2, gas+1))
+
+	// The first admission pass rejects the ordinary input and schedules SetCode
+	// recovery. Both inputs fit when admission reopens the state view.
+	raiseGasLimitAtAdmission(pool, gas)
+	setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
+		pool.blockGasLimit.Store(gas + 1)
+	}}
+	var txns TxnSlots
+	txns.Append(ordinary, sender[:], true)
+	txns.Append(setCode, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 }
 
 func nonceRetryBlob(t testing.TB, fork string, nonce uint64) (*TxPool, *TxnSlot) {
@@ -4147,6 +4510,80 @@ func TestBlobNonceRetryAfterSenderPenalty(t *testing.T) {
 	reasons, err = pool.AddLocalTxns(t.Context(), txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Spammer}, reasons)
+}
+
+func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
+	pool, blob := nonceRetryBlob(t, "Prague", 6)
+	pool.cfg.MaxNonceGap, pool.cfg.AccountSlots = 1, 2
+	sender, other := common.Address{1}, common.Address{2}
+	var inputs TxnSlots
+	inputs.Append(blob, sender[:], true)
+	reasons, err := pool.AddLocalTxns(t.Context(), inputs)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+	highest := newTestSenderTxnSlot(t, sender, 2)
+	submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
+		newTestSenderTxnSlot(t, sender, 1), highest)
+	require.Len(t, pool.byHash, 3)
+
+	// The local SetCode input forces a preparation retry. The remote SetCode
+	// input's penalty removes a predecessor, so the blob must fail the nonce-gap
+	// check before its sidecar is read.
+	blob.BlobBundles = nil
+	setCode := remoteSetCodeTxn(t, 0, 1)
+	pool.blockGasLimit.Store(setCode.GetGas() - 1)
+	onAdmissionView(pool, func() { pool.blockGasLimit.Store(30_000_000) })
+	inputs.Append(setCode, other[:], true)
+	inputs.Append(remoteSetCodeTxn(t, 3, 1), sender[:], false)
+	reasons, err = pool.AddLocalTxns(t.Context(), inputs)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the sender penalty must evict nonce 2")
+}
+
+type publishOnAccountRead struct {
+	kvcache.CacheView
+	address common.Address
+	publish func()
+}
+
+func (v publishOnAccountRead) Get(key []byte) ([]byte, error) {
+	if bytes.Equal(key, v.address[:]) {
+		v.publish()
+	}
+	return v.CacheView.Get(key)
+}
+
+func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
+	ctx := t.Context()
+	pool, blob := nonceRetryBlob(t, "Prague", 100)
+	sender, other := common.Address{1}, common.Address{2}
+	// The pool's coherent cache can update an open view when both announcements
+	// use the same state version.
+	cache := pool._stateCache
+	cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{1}, blob.Nonce, sender, other))
+	pool.discardReasonsLRU.Add(string(blob.IDHash[:]), txpoolcfg.NonceTooDistant)
+
+	var slots TxnSlots
+	slots.Append(blob, sender[:], false)
+	slots.Append(remoteSetCodeTxn(t, 0, 1), other[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
+	batch := newAdmissionBatch(slots, nil)
+	err := pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
+		// Admission has already found the blob eligible when it reads the next
+		// sender. The updated nonce makes the blob ineligible in the final gap check.
+		publish := func() { cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{2}, 1, sender, other)) }
+		return pool.validateTxns(&batch, publishOnAccountRead{view, other, publish})
+	})
+	want := []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.NonceTooLow, txpoolcfg.NonceTooLow}
+	require.Equal(t, want, batch.reasons())
+	require.ErrorIs(t, err, errPreparationRequired, "a partial pass must retry even when the final nonce check leaves nothing to prepare")
+
+	require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
+	require.NoError(t, pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
+		return pool.validateTxns(&batch, view)
+	}))
+	require.Equal(t, want, batch.reasons())
 }
 
 func TestBlobNonceRetryEligibilityChanges(t *testing.T) {

@@ -150,8 +150,9 @@ func TestFrameTransactionNonceKeys(t *testing.T) {
 			require.Error(t, tx.Validate())
 			var data bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&data))
-			_, err := DecodeTransaction(data.Bytes())
-			require.Error(t, err)
+			decoded, err := DecodeTransaction(data.Bytes())
+			require.NoError(t, err)
+			require.Error(t, decoded.(*FrameTransaction).Validate())
 
 			tx.BlobVersionedHashes = []common.Hash{{1}}
 			wrapped := &FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
@@ -181,13 +182,12 @@ func TestFrameTransactionNonceDomains(t *testing.T) {
 			require.Equal(t, test.legacy, tx.UsesLegacyNonce())
 			var encoded bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&encoded))
-			_, err := DecodeTransaction(encoded.Bytes())
+			decoded, err := DecodeTransaction(encoded.Bytes())
+			require.NoError(t, err)
 			if test.valid {
-				require.NoError(t, tx.Validate())
-				require.NoError(t, err)
+				require.NoError(t, decoded.(*FrameTransaction).Validate())
 			} else {
-				require.Error(t, tx.Validate())
-				require.Error(t, err)
+				require.Error(t, decoded.(*FrameTransaction).Validate())
 			}
 		})
 	}

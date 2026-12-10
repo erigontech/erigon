@@ -248,6 +248,51 @@ func TestValidateChainWithLastTxNumOfBlockAtStepBoundary(t *testing.T) {
 	require.Equal(t, chainPack.Headers[0].Root, common.BytesToHash(root))
 }
 
+func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
+	ctx := t.Context()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	head := blocks.TopBlock
+	header := head.Header()
+	header.BlobGasUsed = common.NewUint64(params.GasPerBlob)
+	copied := head.WithSeal(header)
+	header.BlobGasUsed = common.NewUint64(2 * params.GasPerBlob)
+	diskOnly := head.WithSeal(header)
+
+	status, err := m.InsertBlocks(ctx, []*types.Block{head, copied})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, copied); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, diskOnly)
+	}))
+	requireValid(t, m, head)
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash())
+
+	m.ExecModule.ScheduleBadBlockPurge(diskOnly.Hash(), diskOnly.NumberU64())
+	m.ExecModule.Drain()
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash(), "a disk-only sibling cannot be restored by the overlay")
+
+	m.ExecModule.ScheduleBadBlockPurge(copied.Hash(), copied.NumberU64())
+	m.ExecModule.Drain()
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{copied.Hash(), diskOnly.Hash()})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil, nil}, bodies)
+
+	fcu, err := m.UpdateForkChoice(ctx, head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.Drain()
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		body, err := rawdb.ReadRawBody(tx, copied.Hash(), copied.NumberU64())
+		require.Nil(t, body, "adopting the validated head must keep its purged sibling off disk")
+		return err
+	}))
+}
+
 type headerErrorEngine struct {
 	rules.Engine
 	hash common.Hash
@@ -2146,7 +2191,6 @@ func TestAssembleBlockAmsterdamForkTransition(t *testing.T) {
 		t,
 		execmoduletester.WithTxPool(),
 		execmoduletester.WithChainConfig(cfg),
-		execmoduletester.WithExperimentalBAL(),
 	)
 	txpool := m.TxPoolGrpcServer
 
@@ -3658,7 +3702,6 @@ func TestBALDrivenComputeAheadRemovesTouchedEmptyAccount(t *testing.T) {
 						empty:      tc.account,
 					},
 				}),
-				execmoduletester.WithExperimentalBAL(),
 				execmoduletester.WithAlwaysGenerateChangesets(false),
 				// Blocks 1 and 2 are compute-ahead candidates; block 2 touches the empty account.
 				execmoduletester.WithMaxReorgDepth(1),
@@ -3717,7 +3760,6 @@ func TestBALDrivenComputeAheadWipesStorageOfCreatedAccount(t *testing.T) {
 				target:     {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x09")}},
 			},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		// Blocks 1 and 2 are compute-ahead candidates; block 2 creates the target.
 		execmoduletester.WithMaxReorgDepth(1),
@@ -3785,7 +3827,6 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 			Config: chain.AllProtocolChanges, // Amsterdam-at-0 → every block carries a BAL
 			Alloc:  types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1 * common.Ether)}},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		execmoduletester.WithMaxReorgDepth(maxReorgDepth),
 	)

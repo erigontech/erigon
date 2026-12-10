@@ -58,15 +58,15 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 	lastValid := common.HexToHash("0xbeef")
 	const errStr = "max initcode size exceeded"
 
-	bad, _, _ := e.IsBadHeader(badHash)
+	_, bad := e.BadHeader(badHash)
 	require.False(t, bad)
 
 	e.ReportBadHeader(badHash, &lastValid, errStr)
 
-	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
+	entry, bad := e.BadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, &lastValid, gotLastValid)
-	require.Equal(t, errStr, gotErr)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Equal(t, errStr, entry.ValidationErr)
 }
 
 func TestBadHeader_MissDoesNotAllocate(t *testing.T) {
@@ -84,10 +84,10 @@ func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 
 	e.ReportBadHeader(badHash, &lastValid, "")
 
-	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
+	entry, bad := e.BadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, &lastValid, gotLastValid)
-	require.Empty(t, gotErr)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Empty(t, entry.ValidationErr)
 }
 
 func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
@@ -99,9 +99,13 @@ func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
 	e.ReportBadHeader(badHash, &lastValid, "first reason")
 	e.ReportBadHeader(badHash, nil, "second reason")
 
-	_, gotLastValid, gotErr := e.IsBadHeader(badHash)
-	require.Equal(t, &lastValid, gotLastValid)
-	require.Equal(t, "second reason", gotErr)
+	entry, bad := e.BadHeader(badHash)
+	require.True(t, bad)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Equal(t, "second reason", entry.ValidationErr)
+
+	unencoded := ValidAncestor{hash: common.HexToHash("0xcafe")}
+	require.Equal(t, &lastValid, e.ReportBadHeaderWithParent(badHash, common.Hash{}, unencoded, "second reason"))
 }
 
 func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {
@@ -215,6 +219,9 @@ func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	}
 }
 
+// The requested block descends from the rejected batch tip, so both have the
+// same last valid ancestor. A checkpoint older than the tip's parent cannot
+// identify that ancestor on its own because the parent may also have been valid.
 func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 	older := &types.Header{Number: *uint256.NewInt(4998)}
 	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}
@@ -382,13 +389,13 @@ func TestDownloadOversizedBlockMarksBadChain(t *testing.T) {
 			err := e.processReq(t.Context(), req)
 			require.ErrorIs(t, err, types.ErrBlockExceedsMaxRlpSize)
 			for _, block := range badBlocks {
-				bad, lastValid, validationErr := e.IsBadHeader(block.Hash())
+				entry, bad := e.BadHeader(block.Hash())
 				require.True(t, bad, "block %d", block.NumberU64())
-				require.Nil(t, lastValid)
-				require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
+				require.Nil(t, entry.ancestor.latestValidHash())
+				require.Contains(t, entry.ValidationErr, types.ErrBlockExceedsMaxRlpSize.Error())
 			}
 			for _, block := range blocks[:2] {
-				bad, _, _ := e.IsBadHeader(block.Hash())
+				_, bad := e.BadHeader(block.Hash())
 				require.False(t, bad, "block %d", block.NumberU64())
 			}
 		})
@@ -404,11 +411,11 @@ func TestDownloadOversizedChainTipMarksOnlyTipBad(t *testing.T) {
 		MissingHash: parent.Hash(), Trigger: NewPayloadTrigger, ValidateChainTip: tip,
 	})
 	require.ErrorIs(t, err, types.ErrBlockExceedsMaxRlpSize)
-	bad, lastValid, validationErr := e.IsBadHeader(tip.Hash())
+	entry, bad := e.BadHeader(tip.Hash())
 	require.True(t, bad)
-	require.Nil(t, lastValid)
-	require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
-	bad, _, _ = e.IsBadHeader(parent.Hash())
+	require.Nil(t, entry.ancestor.latestValidHash())
+	require.Contains(t, entry.ValidationErr, types.ErrBlockExceedsMaxRlpSize.Error())
+	_, bad = e.BadHeader(parent.Hash())
 	require.False(t, bad)
 }
 

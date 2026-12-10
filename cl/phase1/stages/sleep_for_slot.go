@@ -33,8 +33,10 @@ import (
 const sleepForSlotHeadPollInterval = 200 * time.Millisecond
 
 type sleepForSlotForkChoice interface {
+	FastConfirmationChanged() <-chan struct{}
 	GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error)
 	GetExecutionHead(forkchoice.ForkChoiceNode) (common.Hash, bool)
+	LastExecutionHead() common.Hash
 	RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx context.Context, minSlot uint64)
 	PendingEnvelopeRetryWake() <-chan struct{}
 	HasAttemptablePendingEnvelope(minSlot uint64) bool
@@ -56,6 +58,7 @@ type sleepForSlotWake struct {
 	root          common.Hash
 	executionHead common.Hash
 	at            time.Time
+	safeChanged   bool
 }
 
 // A head that the ForkChoice stage did not materialize (it failed, or the head moved away and back) may wake the
@@ -70,8 +73,10 @@ func waitForNextSlotOrHeadChange(
 	syncedData sleepForSlotSyncedData,
 	clock sleepForSlotClock,
 	lastWake sleepForSlotWake,
-	lastExecutionHead common.Hash,
+	committedRoot common.Hash,
+	committedExecutionHead common.Hash,
 ) (sleepForSlotWake, bool, error) {
+	lastWake.safeChanged = false
 	nextSlotTime := clock.GetSlotTime(nextSlot)
 	timer := time.NewTimer(time.Until(nextSlotTime))
 	defer timer.Stop()
@@ -97,6 +102,9 @@ func waitForNextSlotOrHeadChange(
 		select {
 		case <-ctx.Done():
 			return sleepForSlotWake{}, false, ctx.Err()
+		case <-forkChoice.FastConfirmationChanged():
+			lastWake.safeChanged = true
+			return lastWake, true, nil
 		case <-timer.C:
 			return sleepForSlotWake{}, false, nil
 		case <-tick:
@@ -147,7 +155,7 @@ func waitForNextSlotOrHeadChange(
 		if !time.Now().Before(nextSlotTime) {
 			return sleepForSlotWake{}, false, nil
 		}
-		changed := head.Root != syncedData.HeadRoot() || (ready && executionHead != lastExecutionHead)
+		changed := head.Root != syncedData.HeadRoot() || head.Root != committedRoot || (ready && (executionHead != forkChoice.LastExecutionHead() || executionHead != committedExecutionHead))
 		if changed && (head.Root != lastWake.root || (ready && executionHead != lastWake.executionHead) || time.Since(lastWake.at) >= sleepForSlotRewakeInterval) {
 			return sleepForSlotWake{root: head.Root, executionHead: executionHead, at: time.Now()}, true, nil
 		}

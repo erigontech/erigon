@@ -56,6 +56,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/app/workerpool"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -225,6 +226,12 @@ type ExecModule struct {
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
 
+	badBlockPurges struct {
+		mu      sync.Mutex
+		pending map[common.Hash]struct{}
+		pool    *workerpool.WorkerPool
+	}
+
 	logger log.Logger
 	// Block building
 	nextPayloadId       uint64
@@ -356,6 +363,14 @@ func (e *ExecModule) WaitIdle(ctx context.Context) {
 // Callers must stop producers first because backing resources are unsafe to
 // close while execution still holds a transaction.
 func (e *ExecModule) Drain() {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	pool := q.pool
+	q.pool = nil
+	q.mu.Unlock()
+	if pool != nil {
+		pool.StopWait()
+	}
 	e.WaitIdle(context.Background())
 	e.resetMempoolWarmup()
 }
@@ -375,9 +390,10 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 	return cache.NewDefaultStateCache()
 }
 
-// Close releases the domain state cache's reservation in the shared memory
-// envelope.
+// Close closes and clears the module's execution context and releases the
+// domain state cache's reservation in the shared memory envelope.
 func (e *ExecModule) Close() {
+	e.closeModuleContext()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}
@@ -950,13 +966,42 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 	}, nil
 }
 
-func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
-	// An insertion can hold the semaphore before its header is visible to readers.
-	if err := e.semaphore.Acquire(ctx, 1); err != nil {
-		return err
-	}
-	defer e.semaphore.Release(1)
+const maxPendingBadBlockPurges = 128
 
+func (e *ExecModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ctx := e.backgroundCtx
+	if _, pending := q.pending[hash]; pending || ctx.Err() != nil {
+		return
+	}
+	if len(q.pending) == maxPendingBadBlockPurges {
+		e.logger.Debug("Bad block purge queue full", "hash", hash, "number", number)
+		return
+	}
+	if q.pool == nil {
+		q.pool = workerpool.New(1)
+		q.pending = make(map[common.Hash]struct{})
+	}
+	q.pending[hash] = struct{}{}
+	q.pool.Submit(func() {
+		if err := e.semaphore.Acquire(ctx, 1); err == nil {
+			defer e.semaphore.Release(1)
+			if err := e.purgeBadBlock(ctx, hash, number); err != nil && ctx.Err() == nil {
+				e.logger.Warn("Failed to purge bad block", "hash", hash, "number", number, "err", err)
+			}
+		}
+		// Forget the hash before the next insertion can acquire the semaphore and store it again.
+		q.mu.Lock()
+		delete(q.pending, hash)
+		q.mu.Unlock()
+	})
+}
+
+// Check for the header under the execution semaphore. An insertion can hold it
+// before the header is visible to readers.
+func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
 	header, err := e.GetHeader(ctx, &hash, &number)
 	if err != nil || header == nil {
 		return err
@@ -966,6 +1011,9 @@ func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number
 		// Keep its data while the canonical index still points to it.
 		canonical, err := e.canonicalHash(ctx, tx, number)
 		if err != nil || canonical == hash {
+			return err
+		}
+		if err := e.forkValidator.discardForkContainingBlock(hash); err != nil {
 			return err
 		}
 		return e.purgeNoncanonicalBlocks(ctx, tx, number, []common.Hash{hash})
@@ -991,7 +1039,7 @@ func (e *ExecModule) purgeNoncanonicalBlocks(ctx context.Context, baseTx kv.Temp
 
 // Callers hold the execution semaphore to keep the insertion overlay in place through both purges.
 func (e *ExecModule) purgeBlockData(ctx context.Context, baseTx kv.TemporalTx, purge func(kv.RwTx) error) error {
-	// Commit the disk purge first so a failed commit leaves the block visible for a retry.
+	// Commit the disk purge before changing the insertion overlay so a failed disk write can be retried.
 	if err := e.db.UpdateNosync(ctx, purge); err != nil {
 		return err
 	}
@@ -1000,7 +1048,8 @@ func (e *ExecModule) purgeBlockData(ctx context.Context, baseTx kv.TemporalTx, p
 		// Use the pre-purge snapshot for those reads, then restore the overlay's backing transaction
 		// before the caller closes baseTx.
 		overlay := e.currentContext.BlockOverlay()
-		defer overlay.UpdateTxn(overlay.UnderlyingTx())
+		originalTx := overlay.UnderlyingTx()
+		defer overlay.UpdateTxn(originalTx)
 		overlay.UpdateTxn(baseTx)
 		return purge(overlay)
 	}

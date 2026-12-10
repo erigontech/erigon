@@ -93,9 +93,7 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 			})
 			t.Run("stored bodies", func(t *testing.T) {
 				fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
-				v1, v2 := bodiesServedByHash(t, fresh, parent.Hash(), rejected.Hash(), child.Hash(), head.Hash())
-				require.Equal(t, []bool{true, false, false, false}, v1)
-				require.Equal(t, v1, v2)
+				requireBodiesServedByHash(t, fresh, []bool{true, false, false, false}, parent.Hash(), rejected.Hash(), child.Hash(), head.Hash())
 				require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
 					body, err := rawdb.ReadRawBody(tx, rejected.Hash(), rejected.NumberU64())
 					require.Nil(t, body)
@@ -231,6 +229,38 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 	require.Equal(t, &parentHash, status.LatestValidHash)
 }
 
+func TestForkchoiceBadBlockRetriesAncestorLookup(t *testing.T) {
+	t.Parallel()
+
+	parent := makeParentHeader(999)
+	parentHash := parent.Hash()
+	srv, _, _, head := newForkchoiceResultServer(t, parent, execmodule.ForkChoiceResult{
+		Status:          execmodule.ExecutionStatusBadBlock,
+		LatestValidHash: parentHash,
+		ValidationError: "invalid state root",
+	})
+	stub := srv.executionService.(*stubExecutionModule)
+	getHeader := stub.getHeaderFunc
+	readErr := errors.New("parent header read failed")
+	stub.getHeaderFunc = func(ctx context.Context, hash *common.Hash, number *uint64) (*types.Header, error) {
+		if common.Deref(hash) == parentHash {
+			return nil, readErr
+		}
+		return getHeader(ctx, hash, number)
+	}
+	state := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
+
+	_, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, readErr)
+	require.True(t, srv.isKnownBadBlock(state.HeadHash))
+
+	stub.getHeaderFunc = getHeader
+	resp, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+	require.Equal(t, &parentHash, resp.PayloadStatus.LatestValidHash)
+}
+
 func TestForkchoiceKnownBadHeadRefreshesLatestValidHash(t *testing.T) {
 	t.Parallel()
 
@@ -280,25 +310,25 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	powParent.Difficulty.SetUint64(1)
 	for name, tc := range map[string]struct {
 		parent              *types.Header
-		executorHead        common.Hash
+		checkpointHash      common.Hash
 		parentValidated     bool
 		wantLatestValidHash *common.Hash
 	}{
-		"parent":                           {parent: posParent, executorHead: posHash, wantLatestValidHash: &posHash},
-		"proof_of_work_parent":             {parent: powParent, executorHead: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
-		"older_head":                       {parent: posParent, executorHead: common.Hash{0x42}},
-		"older_head_with_validated_parent": {parent: posParent, executorHead: common.Hash{0x42}, parentValidated: true, wantLatestValidHash: &posHash},
-		"unknown_head":                     {parent: posParent},
+		"checkpoint_matches_proof_of_stake_parent":   {parent: posParent, checkpointHash: posHash, wantLatestValidHash: &posHash},
+		"checkpoint_matches_proof_of_work_parent":    {parent: powParent, checkpointHash: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
+		"different_checkpoint":                       {parent: posParent, checkpointHash: common.Hash{0x42}},
+		"different_checkpoint_with_validated_parent": {parent: posParent, checkpointHash: common.Hash{0x42}, parentValidated: true, wantLatestValidHash: &posHash},
+		"unknown_checkpoint":                         {parent: posParent},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, downloader, _, head := newForkchoiceResultServer(t, tc.parent, execmodule.ForkChoiceResult{
 				Status:          execmodule.ExecutionStatusBadBlock,
-				LatestValidHash: tc.executorHead,
+				LatestValidHash: tc.checkpointHash,
 				ValidationError: "invalid state root",
 			})
 
+			stub := srv.executionService.(*stubExecutionModule)
 			if tc.parentValidated {
-				stub := srv.executionService.(*stubExecutionModule)
 				stub.isValidatedFunc = func(hash common.Hash) bool { return hash == head.ParentHash }
 			}
 			for range 2 {
@@ -308,12 +338,13 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 				require.Equal(t, engine_types.InvalidStatus, status.Status)
 				require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 				require.EqualError(t, status.ValidationError.Error(), "invalid state root")
+				// With the headers gone, the retry must use the cached ancestor.
+				stub.getHeaderFunc = nil
 			}
 
-			bad, lastValid, validationErr := downloader.IsBadHeader(head.Hash())
+			entry, bad := downloader.BadHeader(head.Hash())
 			require.True(t, bad)
-			require.Equal(t, tc.wantLatestValidHash, lastValid)
-			require.Equal(t, "invalid state root", validationErr)
+			require.Equal(t, "invalid state root", entry.ValidationErr)
 		})
 	}
 }

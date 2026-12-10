@@ -17,6 +17,7 @@
 package engine_block_downloader
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -64,8 +65,8 @@ type ValidAncestor struct {
 	hash    common.Hash
 	encoded bool
 
-	// BadAncestorHash is the cache key of a rejected block on the same branch.
-	// Forkchoice can establish this link across stored blocks that have no cache entry.
+	// BadAncestorHash links this block to a known rejected ancestor. The link
+	// can span several blocks that have no entry in the bad-block cache.
 	BadAncestorHash common.Hash
 }
 
@@ -141,12 +142,8 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 func (e *EngineBlockDownloader) reportBadHeaderLocked(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) ValidAncestor {
 	entry, _ := e.badHeaders.Peek(badHeader)
 	entry.ValidationErr = validationErr
-	if parent != (common.Hash{}) {
-		entry.parentHash = parent
-	}
-	if ancestor.BadAncestorHash != (common.Hash{}) {
-		entry.ancestor.BadAncestorHash = ancestor.BadAncestorHash
-	}
+	entry.parentHash = cmp.Or(parent, entry.parentHash)
+	entry.ancestor.BadAncestorHash = cmp.Or(ancestor.BadAncestorHash, entry.ancestor.BadAncestorHash)
 	if ancestor.encoded || (!entry.ancestor.encoded && ancestor.hash != (common.Hash{})) {
 		entry.ancestor.hash = ancestor.hash
 		entry.ancestor.encoded = ancestor.encoded
@@ -155,22 +152,15 @@ func (e *EngineBlockDownloader) reportBadHeaderLocked(badHeader, parent common.H
 	return entry.ancestor
 }
 
-func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
-	entry, ok := e.BadHeader(h)
-	return ok, entry.ancestor.latestValidHash(), entry.ValidationErr
-}
-
 func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, bool) {
 	return e.badHeaders.Get(hash)
 }
 
 // ValidAncestorForBadPayload looks for an encoded hash in the bad-block cache
 // before asking execution to encode a confirmed hash or check a parent.
-func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
-	if entry.parentHash == (common.Hash{}) {
-		entry.parentHash = parent
-	}
-	pending := []BadHeaderEntry{entry}
+func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, start BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
+	start.parentHash = cmp.Or(start.parentHash, parent)
+	pending := []BadHeaderEntry{start}
 	seen := make(map[common.Hash]bool)
 	var confirmed common.Hash
 	parentsToCheck := make([]common.Hash, 0, 1)
@@ -178,7 +168,7 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	// requests replace entries while it runs.
 	for checked := 0; len(pending) > 0 && checked <= badHeaderCacheSize; checked++ {
 		last := len(pending) - 1
-		entry = pending[last]
+		entry := pending[last]
 		pending = pending[:last]
 		if entry.ancestor.encoded {
 			return entry.ancestor, nil
@@ -215,6 +205,9 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	return ValidAncestor{}, nil
 }
 
+// ResolveValidAncestor encodes a confirmed ancestor hash for the Engine API.
+// If the header is unavailable, the result keeps the unencoded hash for a retry.
+// Callers can cache that result even when the header read returns an error.
 func (e *EngineBlockDownloader) ResolveValidAncestor(ctx context.Context, hash common.Hash) (ValidAncestor, error) {
 	latest, err := e.chainRW.LatestValidHash(ctx, hash)
 	if latest == nil {
@@ -232,7 +225,8 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 }
 
 // ReportForkChoiceRejection keeps parent links after execution removes rejected headers.
-// A recovery checkpoint confirms the parent only when their hashes match.
+// A matching recovery checkpoint confirms the oldest rejected header's parent.
+// Otherwise, forkchoice checks the cached ancestry or asks execution whether that parent is valid.
 func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
 	hashes := []common.Hash{head}
 	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {

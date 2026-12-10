@@ -30,11 +30,11 @@ import (
 func TestResetIO_ClearsStateReadError(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	ibs.RecordStateReadError(errors.New("transient read failure"))
-	require.Error(t, ibs.StateReadError(), "precondition: error recorded")
+	ts := New(NewNoopReader())
+	ts.RecordStateReadError(errors.New("transient read failure"))
+	require.Error(t, ts.StateReadError(), "precondition: error recorded")
 
-	ibs.ResetIO()
+	ts.ResetIO()
 
-	require.NoError(t, ibs.StateReadError(), "ResetIO must clear the per-tx state-read error")
+	require.NoError(t, ts.StateReadError(), "ResetIO must clear the per-tx state-read error")
 }

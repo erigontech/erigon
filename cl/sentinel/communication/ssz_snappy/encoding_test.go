@@ -18,11 +18,13 @@ package ssz_snappy
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -56,6 +58,32 @@ func (r *terminalErrorReader) Read(p []byte) (int, error) {
 		return 0, r.err
 	}
 	return n, err
+}
+
+// finalFrameErrorReader delivers the varint prefix cleanly, then returns the
+// remaining compressed frame bytes together with err on the final Read before
+// returning bare io.EOF on subsequent reads.
+type finalFrameErrorReader struct {
+	prefix  []byte
+	payload []byte
+	err     error
+}
+
+func (r *finalFrameErrorReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	if len(r.payload) > 0 {
+		n := copy(p, r.payload)
+		r.payload = r.payload[n:]
+		if len(r.payload) == 0 {
+			return n, r.err
+		}
+		return n, nil
+	}
+	return 0, io.EOF
 }
 
 func (r *countingReader) Read(p []byte) (int, error) {
@@ -349,6 +377,74 @@ func TestDecodeAndReadNoForkDigestExactPayloadRejectsSurplusOutputOfTheLastFrame
 
 	err := DecodeAndReadNoForkDigestExactPayload(bytes.NewReader(frame), &cltypes.Ping{}, clparams.Phase0Version, 8)
 	require.ErrorIs(t, err, ErrTrailingData)
+	require.ErrorIs(t, err, ErrDecode)
+}
+
+func TestDecodeErrorClassification(t *testing.T) {
+	var validRange bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&validRange, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: 1, Count: 2}))
+
+	var badSSZ bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&badSSZ, rawBytes([]byte{1, 2, 3})))
+
+	decodeErrCases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty_eof", data: nil},
+		{name: "truncated_varint", data: []byte{0x80}},
+		{name: "varint_overflow", data: []byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02}},
+		{name: "oversized_prefix", data: binary.AppendUvarint(nil, 1024)},
+		{name: "bad_snappy", data: append(binary.AppendUvarint(nil, 16), 0xde, 0xad, 0xbe, 0xef)},
+		{name: "truncated_snappy", data: validRange.Bytes()[:len(validRange.Bytes())-3]},
+		{name: "trailing_bytes", data: append(append([]byte{}, validRange.Bytes()...), 0x00)},
+		{name: "malformed_ssz", data: badSSZ.Bytes()},
+	}
+	for _, tc := range decodeErrCases {
+		t.Run("decode/"+tc.name, func(t *testing.T) {
+			err := DecodeAndReadFixedSizeNoForkDigest(bytes.NewReader(tc.data), &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}, clparams.Phase0Version)
+			require.ErrorIs(t, err, ErrDecode)
+		})
+	}
+
+	transportErr := errors.New("stream reset")
+	wrappedEOF := fmt.Errorf("transport failed: %w", io.EOF)
+	transportCases := []struct {
+		name   string
+		prefix []byte
+		err    error
+	}{
+		{name: "cancel_on_varint", err: context.Canceled},
+		{name: "deadline_on_varint", err: os.ErrDeadlineExceeded},
+		{name: "wrapped_eof_on_varint", err: wrappedEOF},
+		{name: "transport_mid_snappy", prefix: binary.AppendUvarint(nil, 16), err: transportErr},
+		{name: "deadline_after_payload", prefix: validRange.Bytes(), err: os.ErrDeadlineExceeded},
+		{name: "wrapped_eof_after_payload", prefix: validRange.Bytes(), err: wrappedEOF},
+	}
+	for _, tc := range transportCases {
+		t.Run("transport/"+tc.name, func(t *testing.T) {
+			r := &terminalErrorReader{r: bytes.NewReader(tc.prefix), err: tc.err}
+			err := DecodeAndReadFixedSizeNoForkDigest(r, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}, clparams.Phase0Version)
+			require.ErrorIs(t, err, tc.err)
+			require.NotErrorIs(t, err, ErrDecode)
+		})
+	}
+
+	t.Run("transport/error_with_final_frame_bytes_valid_ssz", func(t *testing.T) {
+		wire := validRange.Bytes()
+		r := &finalFrameErrorReader{prefix: wire[:1], payload: wire[1:], err: transportErr}
+		err := DecodeAndReadFixedSizeNoForkDigest(r, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}, clparams.Phase0Version)
+		require.ErrorIs(t, err, transportErr)
+		require.NotErrorIs(t, err, ErrDecode)
+	})
+
+	t.Run("transport/error_with_final_frame_bytes_malformed_ssz", func(t *testing.T) {
+		wire := badSSZ.Bytes()
+		r := &finalFrameErrorReader{prefix: wire[:1], payload: wire[1:], err: transportErr}
+		err := DecodeAndReadNoForkDigestMax(r, solid.NewHashList(16), clparams.Phase0Version, 16*length.Hash)
+		require.ErrorIs(t, err, transportErr)
+		require.NotErrorIs(t, err, ErrDecode)
+	})
 }
 
 // The decoder reads only the snappy chunks that hold the payload, so it does not wait for more of the stream. Surplus

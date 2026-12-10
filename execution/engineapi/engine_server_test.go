@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"runtime"
 	"slices"
@@ -49,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
+	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
@@ -162,63 +162,47 @@ func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmod
 }
 
 func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
-	// A 32 KiB hash list makes a full copy visible above normal allocation noise.
-	const hashCount = 1024
+	const hashCount = 2048
 	cfg := prePragueChainConfig()
-	blobConfig := params.DefaultCancunBlobConfig
-	blobConfig.Max = hashCount
-	cfg.BlobSchedule = map[string]*params.BlobConfig{"cancun": &blobConfig}
+	cfg.BlobSchedule = map[string]*params.BlobConfig{"cancun": {Max: hashCount}}
+	hashes := slices.Repeat([]common.Hash{{kzg.BlobCommitmentVersionKZG}}, hashCount)
+	// Spread the hashes across small transactions so a copy of the full list stands out.
+	const hashesPerTx = 32
+	tx := &types.BlobTx{BlobVersionedHashes: hashes[:hashesPerTx]}
+	tx.To = &common.Address{1}
+	tx.GasLimit = 21_000
+	txs := slices.Repeat(types.Transactions{tx}, hashCount/hashesPerTx)
+
+	// A parent at the same height skips sender recovery and ends the request after blob validation.
+	parent := makeParentHeader(0)
 	header := makeParentHeader(1)
-	hashes := make([]common.Hash, hashCount)
-	for i := range hashes {
-		hashes[i][0] = kzg.BlobCommitmentVersionKZG
-	}
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	tx, err := types.SignTx(&types.BlobTx{
-		DynamicFeeTransaction: *types.NewEIP1559Transaction(
-			*cfg.ChainID, 0, common.Address{1}, new(uint256.Int), 21_000, uint256.NewInt(1), header.BaseFee, nil,
-		),
-		MaxFeePerBlobGas:    *uint256.NewInt(1),
-		BlobVersionedHashes: hashes,
-	}, *types.LatestSignerForChainID(cfg.ChainID), key)
-	require.NoError(t, err)
+	header.ParentHash = parent.Hash()
 	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(hashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = new(common.Hash)
-	block := types.NewBlock(header, types.Transactions{tx}, nil, nil, types.Withdrawals{}, nil)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	ctx := t.Context()
-	module := &stubExecutionModule{
-		getHeaderFunc:   getHeaderReturning(block.Hash(), block.HeaderNoCopy()),
-		isValidatedFunc: func(hash common.Hash) bool { return hash == payload.BlockHash },
-		// Each measurement must include the sender recovery it starts.
-		addSendersRecoveryFunc: func(_ common.Hash, recovery *exec.SendersRecovery) {
-			_, err := recovery.Wait(ctx)
-			require.NoError(t, err)
-		},
-	}
-	srv := newBlobValidationTestServer(t, cfg, module)
-	// Pool misses add allocations to individual requests. A second hash list
-	// would add its full size even to the smallest sample.
-	minRequestBytes := func(expectedHashes []common.Hash) uint64 {
-		minBytes := uint64(math.MaxUint64)
+	srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{
+		getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
+		isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
+	})
+	requestBytes := func(expected []common.Hash) uint64 {
 		var before, after runtime.MemStats
-		for range 32 {
-			runtime.ReadMemStats(&before)
-			status, err := srv.newPayload(ctx, payload, expectedHashes, header.ParentBeaconBlockRoot, nil, clparams.DenebVersion, expectedHashes == nil, nil)
-			runtime.ReadMemStats(&after)
-			require.NoError(t, err)
-			require.Equal(t, engine_types.ValidStatus, status.Status)
-			minBytes = min(minBytes, after.TotalAlloc-before.TotalAlloc)
-		}
-		return minBytes
+		runtime.ReadMemStats(&before)
+		status, err := srv.newPayload(t.Context(), payload, expected, header.ParentBeaconBlockRoot, nil, clparams.DenebVersion, expected == nil, nil)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		require.NotNil(t, status.ValidationError)
+		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+		return after.TotalAlloc - before.TotalAlloc
 	}
-	jsonBytes, sszBytes := minRequestBytes(hashes), minRequestBytes(nil)
-	hashListBytes := uint64(len(hashes) * len(common.Hash{}))
-	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ validation must not allocate an extra list of blob hashes")
+	// A pool miss can add allocations to either request. Use the smaller reading for each format.
+	jsonBytes := min(requestBytes(hashes), requestBytes(hashes))
+	sszBytes := min(requestBytes(nil), requestBytes(nil))
+	const hashListBytes = uint64(hashCount * len(common.Hash{}))
+	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ must not copy the hash list")
 }
 
 func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
@@ -487,56 +471,66 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 			getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
 			isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
 		}
-		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		srv := newBlobValidationTestServer(t, cfg, stub)
 		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Equal(t, &header.ParentHash, status.LatestValidHash)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
 		require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+
+		wrongLastHash := slices.Clone(blobHashes)
+		wrongLastHash[len(wrongLastHash)-1][1] ^= 1
+		for _, tc := range []struct {
+			name   string
+			hashes []common.Hash
+		}{
+			{"missing last hash", blobHashes[:len(blobHashes)-1]},
+			{"wrong last hash", wrongLastHash},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newBlobValidationTestServer(t, cfg, stub)
+				status, err := srv.NewPayloadV3(t.Context(), payload, tc.hashes, header.ParentBeaconBlockRoot)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Nil(t, status.LatestValidHash)
+				require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+				entry, bad := srv.blockDownloader.BadHeader(block.Hash())
+				require.True(t, bad)
+				require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
+			})
+		}
+	})
+	t.Run("stored parent awaiting validation", func(t *testing.T) {
+		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(header.ParentHash, parent)}
+		srv := newBlobValidationTestServer(t, cfg, stub)
+		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Nil(t, status.LatestValidHash)
+
+		stub.isValidatedFunc = func(hash common.Hash) bool { return hash == header.ParentHash }
+		fcu, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+		require.Equal(t, &header.ParentHash, fcu.PayloadStatus.LatestValidHash)
 	})
 
-	wrongLastHash := slices.Clone(blobHashes)
-	wrongLastHash[len(wrongLastHash)-1][1] ^= 1
-	for _, tc := range []struct {
-		name                string
-		expectedHashes      []common.Hash
-		badParent           bool
-		wantError           error
-		wantLatestValidHash *common.Hash
-	}{
-		{name: "matching hashes", expectedHashes: blobHashes, wantError: misc.ErrMaxBlobGasUsed, wantLatestValidHash: &header.ParentHash},
-		{name: "matching hashes with unknown valid ancestor", expectedHashes: blobHashes, badParent: true, wantError: misc.ErrMaxBlobGasUsed},
-		{name: "missing last hash", expectedHashes: blobHashes[:len(blobHashes)-1], wantError: misc.ErrMismatchBlobHashes},
-		{name: "wrong last hash", expectedHashes: wrongLastHash, wantError: misc.ErrMismatchBlobHashes},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stub := &stubExecutionModule{
-				getHeaderFunc: getHeaderReturning(header.ParentHash, parent),
-				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-					return !tc.badParent && hash == header.ParentHash, nil
-				},
-			}
-			srv := newBlobValidationTestServer(t, cfg, stub)
-			srv.test = true
-			if tc.badParent {
-				srv.blockDownloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
-			}
+	srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{})
+	srv.blockDownloader.ReportBadHeader(header.ParentHash, nil, "invalid block")
+	srv.test = true
 
-			status, err := srv.NewPayloadV3(t.Context(), payload, tc.expectedHashes, header.ParentBeaconBlockRoot)
-			require.NoError(t, err)
-			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
-			require.EqualError(t, status.ValidationError.Error(), tc.wantError.Error())
-			entry, bad := srv.blockDownloader.BadHeader(block.Hash())
-			require.True(t, bad)
-			require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
-		})
-	}
+	status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Nil(t, status.LatestValidHash)
+	require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
+	entry, bad := srv.blockDownloader.BadHeader(block.Hash())
+	require.True(t, bad)
+	require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
 }
 
-func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
+func TestNewPayloadBlobGasRejectionCachesBeforeCleanup(t *testing.T) {
 	t.Parallel()
 
 	header := makeParentHeader(1001)
@@ -548,41 +542,54 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
 
-	lookupErr := errors.New("parent lookup failed")
-	stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-		require.Equal(t, header.ParentHash, hash)
-		return false, lookupErr
-	}}
-	t.Run("a hash mismatch needs no ancestor lookup", func(t *testing.T) {
+	t.Run("hash mismatch caches the block before scheduling cleanup", func(t *testing.T) {
+		stub := &stubExecutionModule{
+			isCanonicalHashFunc: func(context.Context, common.Hash) (bool, error) {
+				t.Error("unexpected ancestor lookup for a hash mismatch")
+				return false, nil
+			},
+		}
 		srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
+		var scheduled []common.Hash
+		stub.scheduleBadBlockPurge = func(hash common.Hash, number uint64) {
+			scheduled = append(scheduled, hash)
+			require.Equal(t, header.Number.Uint64(), number)
+			entry, bad := srv.blockDownloader.BadHeader(hash)
+			require.True(t, bad)
+			require.Contains(t, entry.ValidationErr, "blobGasUsed")
+		}
 		status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{{0x01}}, header.ParentBeaconBlockRoot)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
 		require.Nil(t, status.LatestValidHash)
-		entry, bad := srv.blockDownloader.BadHeader(payload.BlockHash)
-		require.True(t, bad)
-		require.Contains(t, entry.ValidationErr, "blobGasUsed")
+		require.Equal(t, []common.Hash{payload.BlockHash}, scheduled)
 	})
 
+	lookupErr := errors.New("parent lookup failed")
+	stub := &stubExecutionModule{isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, header.ParentHash, hash)
+		return false, lookupErr
+	}}
 	srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 
+	var scheduled []common.Hash
+	stub.scheduleBadBlockPurge = func(hash common.Hash, _ uint64) {
+		require.True(t, srv.isKnownBadBlock(hash))
+		scheduled = append(scheduled, hash)
+	}
 	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.ErrorIs(t, err, lookupErr)
 	require.Nil(t, status)
 
-	require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+	require.Equal(t, []common.Hash{payload.BlockHash}, scheduled)
 	srv.blockDownloader.ReportBadHeader(payload.BlockHash, new(common.Hash), "invalid blob gas")
-	stub.purgeBadBlockErr = errors.New("bad block cleanup failed")
-	status, err = srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
-	require.ErrorIs(t, err, stub.purgeBadBlockErr)
-	require.Nil(t, status)
-
-	stub.purgeBadBlockErr = nil
 	status, err = srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Equal(t, new(common.Hash), status.LatestValidHash)
+	require.ErrorContains(t, status.ValidationError.Error(), "blobGasUsed")
+	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash}, scheduled)
 }
 
 func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
@@ -766,14 +773,37 @@ func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	require.EqualError(t, status.ValidationError.Error(), "invalid block number")
 	require.Nil(t, status.LatestValidHash)
 
-	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, parent).Status)
+	status = newPayloadV2(t, srv, parent)
+	require.Equal(t, engine_types.ValidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+	status = forkchoiceV2AndWait(t, srv, child.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 	status = newPayloadV2(t, srv, child)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 }
 
+type failingPurgeDB struct {
+	*temporal.DB
+	failNextWrite atomic.Bool
+}
+
+func (db *failingPurgeDB) UpdateNosync(ctx context.Context, f func(kv.RwTx) error) error {
+	if db.failNextWrite.Swap(false) {
+		return errors.New("bad block cleanup failed")
+	}
+	return db.DB.UpdateNosync(ctx, f)
+}
+
 func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}))
+	var db failingPurgeDB
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}),
+		execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
+			db.DB = store.(*temporal.DB)
+			return &db
+		}))
 	blocks, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
 	valid := blocks.Blocks[0]
@@ -798,9 +828,8 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, valid, []common.Hash{{0x01}})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
-		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
-		require.Equal(t, []bool{true}, v1, "V1")
-		require.Equal(t, []bool{true}, v2, "V2")
+		m.ExecModule.Drain()
+		requireBodiesServedByHash(t, srv, []bool{true}, valid.Hash())
 	})
 
 	t.Run("invalid versioned hash and incorrect blob gas remove the stored body", func(t *testing.T) {
@@ -816,24 +845,41 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, block, hashes)
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrInvalidVersionedHash.Error())
-		require.Nil(t, status.LatestValidHash)
+		require.Equal(t, new(common.Hash), status.LatestValidHash)
 
+		m.ExecModule.Drain()
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 := bodiesServedByHash(t, fresh, block.Hash())
-		require.Equal(t, []bool{false}, v1, "V1 with a fresh bad-block cache")
-		require.Equal(t, []bool{false}, v2, "V2 with a fresh bad-block cache")
+		requireBodiesServedByHash(t, fresh, []bool{false}, block.Hash())
 
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: block.Hash()}, nil)
 		require.NoError(t, err)
 		require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
 		require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
-		require.Nil(t, submit(t, block, hashes).LatestValidHash, "a cached ancestor cannot override the hash error")
+		require.Equal(t, resp.PayloadStatus.LatestValidHash, submit(t, block, hashes).LatestValidHash)
+
+		kzgHash := types.KZGCommitment{0xc0}.ComputeVersionedHash()
+		status = submit(t, block, []common.Hash{kzgHash})
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+		require.Nil(t, status.LatestValidHash, "a list mismatch requires null even with a known ancestor")
+		m.ExecModule.Drain()
 	})
 
-	t.Run("blob-gas mismatch removes the stored block", func(t *testing.T) {
+	t.Run("blob-gas mismatch hides the body even if cleanup needs a retry", func(t *testing.T) {
+		db.failNextWrite.Store(true)
 		status := submit(t, invalid, []common.Hash{})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Equal(t, new(common.Hash), status.LatestValidHash)
+		m.ExecModule.Drain()
+		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+			body, err := rawdb.ReadRawBody(tx, invalid.Hash(), invalid.NumberU64())
+			require.NotNil(t, body, "the failed cleanup leaves the body on disk")
+			return err
+		}))
+		requireBodiesServedByHash(t, srv, []bool{false}, invalid.Hash())
+
+		require.Equal(t, engine_types.InvalidStatus, submit(t, invalid, []common.Hash{}).Status)
+		m.ExecModule.Drain()
 		requireNotStored(t, m, invalid)
 		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
 			body, err := rawdb.ReadRawBody(tx, invalid.Hash(), invalid.NumberU64())
@@ -848,9 +894,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 
 		// A fresh server reads the same storage with no cached rejection to hide the body.
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 := bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
-		require.Equal(t, []bool{true, false}, v1, "V1 with a fresh bad-block cache")
-		require.Equal(t, []bool{true, false}, v2, "V2 with a fresh bad-block cache")
+		requireBodiesServedByHash(t, fresh, []bool{true, false}, valid.Hash(), invalid.Hash())
 	})
 
 	t.Run("forkchoice finds the parent after the rejected header is removed", func(t *testing.T) {
@@ -859,10 +903,9 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		status := submit(t, child, []common.Hash{})
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
+		m.ExecModule.Drain()
 		requireNotStored(t, m, child)
-		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
-		require.Equal(t, []bool{true}, v1, "parent body in V1")
-		require.Equal(t, []bool{true}, v2, "parent body in V2")
+		requireBodiesServedByHash(t, srv, []bool{true}, valid.Hash())
 
 		require.Equal(t, engine_types.ValidStatus, submit(t, valid, []common.Hash{}).Status)
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: child.Hash()}, nil)
@@ -1015,9 +1058,7 @@ func TestNewPayloadRemovesABlockWithTooManyTransactionsStoredDuringTheRequest(t 
 	require.ErrorContains(t, status.ValidationError.Error(), "invalid block: invalid gas limit")
 	require.Equal(t, block1.Hash(), *status.LatestValidHash)
 	requireNotStored(t, m, block2)
-	v1, v2 := bodiesServedByHash(t, srv, block2.Hash())
-	require.Equal(t, []bool{false}, v1)
-	require.Equal(t, []bool{false}, v2)
+	requireBodiesServedByHash(t, srv, []bool{false}, block2.Hash())
 }
 
 // sideChainWithTooManyTransactions builds a canonical chain of four blocks and a side chain of two
@@ -1368,6 +1409,98 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 	}
 }
 
+// engine_getBlobsV2, V3 and V4 return null while syncing or when the blob pool is disabled.
+func TestGetBlobsReturnNullWhileSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	// The download waits in the current header lookup until cleanup, so the
+	// downloader stays in the Syncing state during the test.
+	release := make(chan struct{})
+	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
+		<-release
+		return &types.Header{}, nil
+	}}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
+	srv := &EngineServer{logger: log.New(), blockDownloader: downloader}
+
+	requireNull := func(t *testing.T, hashes []common.Hash) {
+		t.Helper()
+		v2, err := srv.GetBlobsV2(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v2)
+		v3, err := srv.GetBlobsV3(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v3)
+		v4, err := srv.GetBlobsV4(t.Context(), hashes, make(hexutil.Bytes, 16))
+		require.NoError(t, err)
+		require.Nil(t, v4)
+	}
+
+	// Not syncing, with the blob pool disabled.
+	requireNull(t, []common.Hash{hash})
+
+	// The chain tip is far from the current head, so after the release the
+	// gap check ends the download and the downloader returns to Idle.
+	chainTip := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	require.True(t, downloader.StartDownloading(common.Hash{0x1}, chainTip, engine_block_downloader.NewPayloadTrigger))
+	t.Cleanup(func() {
+		close(release)
+		require.Eventually(t, func() bool { return downloader.Status() == engine_block_downloader.Idle }, 10*time.Second, time.Millisecond)
+	})
+	require.Equal(t, engine_block_downloader.Syncing, downloader.Status())
+	for _, blobGetter := range []txpool.BlobGetter{blobGetterMap{hash: bundle}, nil} {
+		srv.blobGetter = blobGetter
+		for _, hashes := range [][]common.Hash{{hash}, {}} {
+			requireNull(t, hashes)
+		}
+	}
+}
+
+// A forkchoice update answered SYNCING, quickly or by the execution module, while the block
+// downloader is idle, makes engine_getBlobsV2 return null until an update is answered VALID.
+func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	head := makeParentHeader(1000)
+	headHash := head.Hash()
+	ready := false
+	fcuStatus := execmodule.ExecutionStatusSuccess
+	module := &stubExecutionModule{
+		getHeaderFunc:    getHeaderReturning(headHash, head),
+		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) { return common.NewUint64(1), nil },
+		readyFunc:        func(context.Context) (bool, error) { return ready, nil },
+		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+			return execmodule.ForkChoiceResult{Status: fcuStatus, LatestValidHash: headHash}, nil
+		},
+	}
+	cfg := allForksChainConfig()
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, blobGetterMap{hash: bundle}, 0, 0)
+
+	forkchoiceUpdated := func(t *testing.T, want engine_types.EngineStatus, blobs int) {
+		t.Helper()
+		resp, err := srv.ForkchoiceUpdatedV1(t.Context(), &engine_types.ForkChoiceState{HeadHash: headHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, resp.PayloadStatus.Status)
+		require.NotEqual(t, engine_block_downloader.Syncing, downloader.Status())
+		got, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+		require.NoError(t, err)
+		if blobs == 0 {
+			require.Nil(t, got)
+		} else {
+			require.Len(t, got, blobs)
+		}
+	}
+
+	// Quick SYNCING answer: the execution module is not ready.
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
+	ready = true
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
+	// SYNCING answer of the execution module.
+	fcuStatus = execmodule.ExecutionStatusTooFarAway
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
+	fcuStatus = execmodule.ExecutionStatusSuccess
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
+}
+
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
 
 func (f blobGetterFunc) GetBlobs(hashes []common.Hash) []txpool.PoolBlobBundle {
@@ -1548,8 +1681,8 @@ func TestGetBlobsV4RequestLimit(t *testing.T) {
 func TestGetBlobsV4PoolDisabled(t *testing.T) {
 	client := newGetBlobsV4Client(t, nil)
 	var result json.RawMessage
-	err := client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16))
-	require.EqualError(t, err, txpool.ErrPoolDisabled.Error())
+	require.NoError(t, client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16)))
+	require.JSONEq(t, "null", string(result))
 }
 
 func TestGetBlobsV4Unavailable(t *testing.T) {
@@ -1802,7 +1935,8 @@ func TestQuickStatusCanonicalLookup(t *testing.T) {
 
 func TestValidatedPayloadStatusAnswersSyncingWhenTooFarAway(t *testing.T) {
 	var e EngineServer
-	resp, err := e.validatedPayloadStatus(t.Context(), types.NewBlockWithHeader(&types.Header{}, nil), execmodule.ExecutionStatusTooFarAway, nil, common.Hash{})
+	result := execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusTooFarAway}
+	resp, err := e.validatedPayloadStatus(t.Context(), types.NewBlockWithHeader(&types.Header{}, nil), result)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.SyncingStatus, resp.Status)
 	require.Nil(t, resp.LatestValidHash)
@@ -1845,17 +1979,19 @@ func payloadStatusJSON(t *testing.T, status *engine_types.PayloadStatus) string 
 	return string(encoded)
 }
 
-func bodiesServedByHash(t *testing.T, srv *EngineServer, hashes ...common.Hash) (v1, v2 []bool) {
+func requireBodiesServedByHash(t *testing.T, srv *EngineServer, wantPresent []bool, hashes ...common.Hash) {
 	t.Helper()
+	require.Len(t, wantPresent, len(hashes), "each requested hash needs an expectation")
 	bodiesV1, err := srv.GetPayloadBodiesByHashV1(t.Context(), hashes)
-	require.NoError(t, err)
+	require.NoError(t, err, "GetPayloadBodiesByHashV1")
+	require.Len(t, bodiesV1, len(hashes), "V1")
 	bodiesV2, err := srv.GetPayloadBodiesByHashV2(t.Context(), hashes)
-	require.NoError(t, err)
-	for i := range hashes {
-		v1 = append(v1, bodiesV1[i] != nil)
-		v2 = append(v2, bodiesV2[i] != nil)
+	require.NoError(t, err, "GetPayloadBodiesByHashV2")
+	require.Len(t, bodiesV2, len(hashes), "V2")
+	for i, hash := range hashes {
+		require.Equal(t, wantPresent[i], bodiesV1[i] != nil, "V1 body for %s", hash)
+		require.Equal(t, wantPresent[i], bodiesV2[i] != nil, "V2 body for %s", hash)
 	}
-	return v1, v2
 }
 
 // storingAfterValidation stores the block again right after the first validation of its hash, as
@@ -1906,12 +2042,11 @@ func TestGetPayloadBodiesByHashOmitsAnInvalidBlockStoredAfterItsValidation(t *te
 	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, block1).Status)
 	require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, block1.Hash()).Status)
 	for _, request := range []string{"first", "repeated"} {
-		require.Equal(t, engine_types.InvalidStatus, newPayloadV2(t, srv, block2).Status, request)
+		t.Logf("%s newPayload request", request)
+		require.Equal(t, engine_types.InvalidStatus, newPayloadV2(t, srv, block2).Status)
 		require.NotNil(t, srv.chainRW.GetHeader(t.Context(), block2.Hash(), block2.NumberU64()), "the test needs the invalid block stored")
 
-		v1, v2 := bodiesServedByHash(t, srv, block1.Hash(), block2.Hash())
-		require.Equal(t, []bool{true, false}, v1, "%s request: V1", request)
-		require.Equal(t, []bool{true, false}, v2, "%s request: V2", request)
+		requireBodiesServedByHash(t, srv, []bool{true, false}, block1.Hash(), block2.Hash())
 	}
 }
 
@@ -2146,9 +2281,7 @@ func TestGetPayloadBodiesByHashOmitsABlockRejectedByAForkchoiceUpdate(t *testing
 	require.Equal(t, engine_types.InvalidStatus, forkchoiceV2AndWait(t, srv, block.Hash()).Status)
 	require.NotNil(t, srv.chainRW.GetHeader(t.Context(), block.Hash(), block.NumberU64()), "the test needs the rejected block stored")
 
-	v1, v2 := bodiesServedByHash(t, srv, m.Genesis.Hash(), block.Hash())
-	require.Equal(t, []bool{true, false}, v1, "V1")
-	require.Equal(t, []bool{true, false}, v2, "V2")
+	requireBodiesServedByHash(t, srv, []bool{true, false}, m.Genesis.Hash(), block.Hash())
 }
 
 func TestGetPayloadBodiesByHashOmitsABlockRejectedForABadAncestor(t *testing.T) {
@@ -2175,9 +2308,7 @@ func TestGetPayloadBodiesByHashOmitsABlockRejectedForABadAncestor(t *testing.T) 
 	require.Equal(t, block1.Hash(), *rejected.LatestValidHash)
 	require.EqualError(t, rejected.ValidationError.Error(), fmt.Sprintf("ancestor %s rejected: %s", bad.Hash(), badStatus.ValidationError.Error()))
 	require.NotNil(t, srv.chainRW.GetHeader(t.Context(), head.Hash(), head.NumberU64()), "the test needs the rejected block stored")
-	v1, v2 := bodiesServedByHash(t, srv, block1.Hash(), head.Hash())
-	require.Equal(t, []bool{true, false}, v1, "V1")
-	require.Equal(t, []bool{true, false}, v2, "V2")
+	requireBodiesServedByHash(t, srv, []bool{true, false}, block1.Hash(), head.Hash())
 
 	require.JSONEq(t, payloadStatusJSON(t, rejected), payloadStatusJSON(t, forkchoiceV2AndWait(t, srv, head.Hash())), "a repeated forkchoice update")
 	require.JSONEq(t, payloadStatusJSON(t, rejected), payloadStatusJSON(t, newPayloadV2(t, srv, head)), "a later newPayload")

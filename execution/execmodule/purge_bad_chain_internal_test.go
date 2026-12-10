@@ -17,8 +17,10 @@
 package execmodule
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -35,27 +37,66 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func TestPurgeBadBlockWaitsForInsertion(t *testing.T) {
+func TestScheduledBadBlockPurgesWaitForInsertion(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
+	first := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
+	second := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(2)}, nil)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
-		e := &ExecModule{db: db, blockReader: freezeblocks.NewBlockReader(nil), semaphore: semaphore.NewWeighted(1)}
+		e := &ExecModule{
+			backgroundCtx: ctx,
+			db:            db,
+			blockReader:   freezeblocks.NewBlockReader(nil),
+			forkValidator: &ForkValidator{},
+			semaphore:     semaphore.NewWeighted(1),
+			logger:        log.New(),
+		}
+		require.True(t, e.semaphore.TryAcquire(1))
 
-		// Hold the semaphore for the writer, as InsertBlocks does.
-		require.NoError(t, e.semaphore.Acquire(ctx, 1))
-		purged := make(chan error, 1)
-		go func() { purged <- e.PurgeBadBlock(ctx, block.Hash(), block.NumberU64()) }()
+		start := time.Now()
+		e.ScheduleBadBlockPurge(first.Hash(), first.NumberU64())
+		e.ScheduleBadBlockPurge(second.Hash(), second.NumberU64())
+		e.ScheduleBadBlockPurge(first.Hash(), first.NumberU64())
 		synctest.Wait()
+		require.Zero(t, time.Since(start), "scheduling must not wait for execution")
+		require.Len(t, e.badBlockPurges.pending, 2)
+		require.Equal(t, 1, e.badBlockPurges.pool.WaitingQueueSize(), "only the second block should be waiting")
 
-		err := db.Update(ctx, func(tx kv.RwTx) error { return rawdb.WriteBlock(tx, block) })
+		// An insertion can hold the semaphore before its block is visible to readers.
+		time.Sleep(time.Minute)
+		err := db.Update(ctx, func(tx kv.RwTx) error {
+			if err := rawdb.WriteBlock(tx, first); err != nil {
+				return err
+			}
+			return rawdb.WriteBlock(tx, second)
+		})
 		e.semaphore.Release(1)
 		require.NoError(t, err)
-		require.NoError(t, <-purged)
+		e.Drain()
 
-		bodies, err := e.GetBodiesByHashes(ctx, []common.Hash{block.Hash()})
+		bodies, err := e.GetBodiesByHashes(ctx, []common.Hash{first.Hash(), second.Hash()})
 		require.NoError(t, err)
-		require.Equal(t, []*types.RawBody{nil}, bodies)
+		require.Equal(t, []*types.RawBody{nil, nil}, bodies)
+	})
+}
+
+func TestScheduledBadBlockPurgesStopWithModule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		e := &ExecModule{backgroundCtx: ctx, semaphore: semaphore.NewWeighted(1), logger: log.New()}
+		require.True(t, e.semaphore.TryAcquire(1))
+
+		for n := range maxPendingBadBlockPurges + 1 {
+			e.ScheduleBadBlockPurge(common.Hash{byte(n)}, uint64(n))
+		}
+		synctest.Wait()
+		require.Len(t, e.badBlockPurges.pending, maxPendingBadBlockPurges)
+		cancel()
+		synctest.Wait()
+		e.ScheduleBadBlockPurge(common.Hash{}, 0)
+		require.Empty(t, e.badBlockPurges.pending)
+		e.semaphore.Release(1)
+		e.Drain()
 	})
 }
 

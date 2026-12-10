@@ -110,7 +110,7 @@ func TestKvServer_renew(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	require, ctx, db := require.New(t), t.Context(), temporaltest.NewTestDB(t, dirs)
 	require.NoError(db.Update(ctx, func(tx kv.RwTx) error {
-		wc, err := tx.RwCursorDupSort(kv.TblAccountVals)
+		wc, err := tx.RwCursorDupSort(kv.TblAccountHistoryVals)
 		require.NoError(err)
 		defer wc.Close()
 		require.NoError(wc.Append([]byte{1}, []byte{1}))
@@ -129,7 +129,7 @@ func TestKvServer_renew(t *testing.T) {
 		}
 		var c, c2 kv.Cursor
 		if err := s.with(id, func(tx kv.TemporalTx) error {
-			c, err = tx.Cursor(kv.TblAccountVals)
+			c, err = tx.Cursor(kv.TblAccountHistoryVals)
 			return err
 		}); err != nil {
 			return err
@@ -144,11 +144,11 @@ func TestKvServer_renew(t *testing.T) {
 		}
 
 		if err := s.with(id, func(tx kv.TemporalTx) error {
-			c, err = tx.Cursor(kv.TblAccountVals) //nolint:gocritic
+			c, err = tx.Cursor(kv.TblAccountHistoryVals) //nolint:gocritic
 			if err != nil {
 				return err
 			}
-			c2, err = tx.Cursor(kv.TblAccountVals)
+			c2, err = tx.Cursor(kv.TblAccountHistoryVals)
 			return err
 		}); err != nil {
 			return err

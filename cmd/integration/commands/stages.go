@@ -779,7 +779,7 @@ func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error
 	cfg := stagedsync.StageExecuteBlocksCfg(db, pm, batchSize, chainConfig, engine, vmConfig, notifications,
 		/*stateStream=*/ false,
 		/*badBlockHalt=*/ true,
-		dirs, br, genesis, syncCfg, false /*experimentalBAL*/, exec.NewBlockReadAheader())
+		dirs, br, genesis, syncCfg, exec.NewBlockReadAheader())
 
 	if unwind > 0 {
 		if unwind > s.BlockNumber {
@@ -1059,7 +1059,7 @@ func stageExecReplay(db kv.TemporalRwDB, ctx context.Context, logger log.Logger)
 			if result.Err != nil {
 				return result.Err
 			}
-			txTask := result.Task.(*exec.TxTask)
+			txTask := result.TxTask
 			lastBlockNum = txTask.BlockNumber()
 			return nil
 		},
@@ -1468,6 +1468,5 @@ func readGenesis(chain string) *types.Genesis {
 	if err != nil || spec.Genesis == nil {
 		panic(fmt.Errorf("genesis is nil. probably you passed wrong --chain: %w", err))
 	}
-	_ = spec.Genesis.Alloc // nil check
-	return spec.Genesis
+	return spec.Genesis()
 }
