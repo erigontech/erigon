@@ -18,6 +18,8 @@ package handler
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -26,11 +28,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/gossip"
+	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	mock_services "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -112,4 +119,93 @@ func TestParseRequestBeaconBlockSSZPQ(t *testing.T) {
 	got, err := parsed.SignedBlock.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// At PQ a payload attestation message carries an XMSS signature, in JSON and SSZ, and needs the `pq` version.
+func TestPostPayloadAttestationsPQ(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg = pqConfig()
+	ctrl := gomock.NewController(t)
+	attestationService := mock_services.NewMockPayloadAttestationService(ctrl)
+	handler.payloadAttestationService = attestationService
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	handler.gossipManager = gossipManager
+
+	data := &cltypes.PayloadAttestationData{BeaconBlockRoot: common.Hash{1}, Slot: 12, PayloadPresent: true, BlobDataAvailable: true}
+	encodedData, err := data.EncodeSSZ(nil)
+	require.NoError(t, err)
+	wantSSZ := append(append(binary.LittleEndian.AppendUint64(nil, 5), encodedData...), pqXMSSSignature()...)
+	jsonBody := fmt.Sprintf(`[{"validator_index":"5","data":{"beacon_block_root":"%s","slot":"12","payload_present":true,`+
+		`"blob_data_available":true},"signature":"%s"}]`, common.Hash{1}.Hex(), hexutil.Encode(pqXMSSSignature()))
+
+	var received []*cltypes.PayloadAttestationMessage
+	attestationService.EXPECT().ProcessRESTMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, msg *cltypes.PayloadAttestationMessage, publish func() error) error {
+			received = append(received, msg)
+			return publish()
+		},
+	).Times(2)
+	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNamePayloadAttestation, wantSSZ).Return(nil).Times(2)
+
+	post := func(version clparams.StateVersion, contentType string, body []byte) *httptest.ResponseRecorder {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", bytes.NewReader(body))
+		request.Header.Set("Content-Type", contentType)
+		request.Header.Set("Eth-Consensus-Version", version.String())
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolPayloadAttestations(recorder, request)
+		return recorder
+	}
+	recorder := post(clparams.GloasVersion, "application/json", []byte(jsonBody))
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	unsigned := fmt.Sprintf(`[{"validator_index":"5","data":{"beacon_block_root":%q,"slot":"12"}}]`, common.Hash{1}.Hex())
+	recorder = post(clparams.PQVersion, "application/json", []byte(unsigned))
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	require.Empty(t, received)
+
+	recorder = post(clparams.PQVersion, "application/json", []byte(jsonBody))
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	recorder = post(clparams.PQVersion, "application/octet-stream", wantSSZ)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Len(t, received, 2)
+	for _, msg := range received {
+		require.Equal(t, uint64(5), msg.ValidatorIndex)
+		require.Equal(t, data, msg.Data)
+		require.Equal(t, pqXMSSSignature(), msg.XMSSSignature)
+	}
+}
+
+// At PQ signed proposer preferences carry an XMSS signature and need the `pq` version.
+func TestPostValidatorProposerPreferencesPQ(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg = pqConfig()
+	service := mock_services.NewMockProposerPreferencesService(gomock.NewController(t))
+	handler.proposerPreferencesService = service
+
+	message := &cltypes.ProposerPreferences{
+		DependentRoot: common.Hash{2}, ProposalSlot: 40, ValidatorIndex: 1, FeeRecipient: common.Address{3}, TargetGasLimit: 30_000_000,
+	}
+	jsonBody := fmt.Sprintf(`[{"message":{"dependent_root":"%s","proposal_slot":"40","validator_index":"1","fee_recipient":"%s",`+
+		`"target_gas_limit":"30000000"},"signature":"%s"}]`, common.Hash{2}.Hex(), common.Address{3}.Hex(), hexutil.Encode(pqXMSSSignature()))
+
+	var received []*cltypes.SignedProposerPreferences
+	service.EXPECT().ProcessMessage(gomock.Any(), gomock.Nil(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ *uint64, msg *cltypes.SignedProposerPreferences) error {
+			received = append(received, msg)
+			return nil
+		},
+	)
+
+	const path = "/eth/v1/validator/proposer_preferences"
+	recorder := postVersioned(t, handler.PostEthV1ValidatorProposerPreferences, path, clparams.GloasVersion, jsonBody)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	require.Empty(t, received)
+
+	recorder = postVersioned(t, handler.PostEthV1ValidatorProposerPreferences, path, clparams.PQVersion, jsonBody)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Len(t, received, 1)
+	require.Equal(t, message, received[0].Message)
+	require.Equal(t, pqXMSSSignature(), received[0].XMSSSignature)
+	encoded, err := received[0].EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Len(t, encoded, message.EncodingSizeSSZ()+clparams.XMSSSignatureSize)
 }

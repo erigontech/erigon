@@ -107,6 +107,28 @@ func (s *SignedProposerPreferences) MarshalJSON() ([]byte, error) {
 	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
 }
 
+func (s *SignedProposerPreferences) SetVersion(version clparams.StateVersion) {
+	s.pq = version >= clparams.PQVersion
+}
+
+// UnmarshalJSON decodes the signature of the version set by SetVersion.
+func (s *SignedProposerPreferences) UnmarshalJSON(data []byte) error {
+	type plain SignedProposerPreferences
+	decoded := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(s)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	return solid.UnmarshalSignatureJSON(signatureVersion(s.pq), decoded.Signature, &s.Signature, &s.XMSSSignature)
+}
+
+func (s *SignedProposerPreferences) Equal(other *SignedProposerPreferences) bool {
+	return s != nil && other != nil && s.Message != nil && other.Message != nil && *s.Message == *other.Message &&
+		s.Signature == other.Signature && bytes.Equal(s.XMSSSignature, other.XMSSSignature)
+}
+
 func (s *SignedProposerPreferences) EncodingSizeSSZ() int {
 	messageSize := 0
 	if s.Message != nil {

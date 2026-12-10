@@ -3935,6 +3935,7 @@ func TestPostProposerPreferencesAcknowledgesOnlyIdenticalRetries(t *testing.T) {
 		{name: "different gas limit", change: func(p *cltypes.SignedProposerPreferences) { p.Message.TargetGasLimit++ }, wantStatus: http.StatusBadRequest},
 		{name: "different validator", change: func(p *cltypes.SignedProposerPreferences) { p.Message.ValidatorIndex++ }, wantStatus: http.StatusBadRequest},
 		{name: "different signature", change: func(p *cltypes.SignedProposerPreferences) { p.Signature[0]++ }, wantStatus: http.StatusBadRequest},
+		{name: "different XMSS signature", change: func(p *cltypes.SignedProposerPreferences) { p.XMSSSignature[0]++ }, wantStatus: http.StatusBadRequest},
 	} {
 		for _, withService := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/service=%t", test.name, withService), func(t *testing.T) {
@@ -3948,7 +3949,8 @@ func TestPostProposerPreferencesAcknowledgesOnlyIdenticalRetries(t *testing.T) {
 						ProposalSlot: 96, ValidatorIndex: 42, DependentRoot: common.Hash{0x11},
 						FeeRecipient: common.Address{0x22}, TargetGasLimit: 30_000_000,
 					},
-					Signature: common.Bytes96{0x33},
+					Signature:     common.Bytes96{0x33},
+					XMSSSignature: pqXMSSSignature(),
 				}
 				epbsPool := pool.NewEpbsPool()
 				epbsPool.ProposerPreferences.Add(pool.ProposerPreferencesKey{

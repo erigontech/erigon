@@ -219,7 +219,7 @@ func (p *EpbsPool) InsertProposerPreference(preference *cltypes.SignedProposerPr
 	defer preferences.mu.Unlock()
 	key := ProposerPreferencesKey{Slot: preference.Message.ProposalSlot, DependentRoot: preference.Message.DependentRoot}
 	if stored, ok := preferences.values[key]; ok {
-		if stored != nil && stored.Message != nil && *stored.Message == *preference.Message && stored.Signature == preference.Signature {
+		if stored.Equal(preference) {
 			return false, nil
 		}
 		return false, errors.New("different proposer preferences already stored for this slot and dependent root")

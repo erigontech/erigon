@@ -65,11 +65,6 @@ func maxSignedExecutionPayloadBidSSZSize() int64 {
 	return int64(emptyBidSize + cltypes.MaxBlobsCommittmentsPerBlock*length.Bytes48)
 }
 
-func maxPayloadAttestationMessagesSSZSize(cfg *clparams.BeaconChainConfig) int64 {
-	msgSize := (&cltypes.PayloadAttestationMessage{Data: new(cltypes.PayloadAttestationData)}).EncodingSizeSSZ()
-	return int64(cfg.PtcSize) * int64(msgSize)
-}
-
 func requestContentType(r *http.Request) (string, error) {
 	contentTypeHeader := r.Header.Get("Content-Type")
 	if contentTypeHeader == "" {
@@ -534,8 +529,8 @@ func payloadAttestationPTCPositions(ptc []uint64) map[uint64][]int {
 // Accepts application/json or application/octet-stream (SSZ).
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	version := a.epbsVersion()
+	if !requireConsensusVersion(w, r, version) {
 		return
 	}
 	var req []*cltypes.PayloadAttestationMessage
@@ -546,18 +541,19 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 		return
 	}
 
+	empty := &cltypes.PayloadAttestationMessage{Data: new(cltypes.PayloadAttestationData)}
+	empty.SetVersion(version)
+	msgSize := empty.EncodingSizeSSZ()
+	maxSSZSize := int64(a.beaconChainCfg.PtcSize) * int64(msgSize)
 	switch contentType {
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSSZSize))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 		// Each PayloadAttestationMessage is fixed-size SSZ.
 		// Lighthouse flat-maps messages into a single byte slice.
-		msgSize := (&cltypes.PayloadAttestationMessage{
-			Data: new(cltypes.PayloadAttestationData),
-		}).EncodingSizeSSZ()
 		if len(octets)%msgSize != 0 {
 			beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("SSZ body length %d is not a multiple of PayloadAttestationMessage size %d", len(octets), msgSize)).WriteTo(w)
@@ -567,7 +563,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 		req = make([]*cltypes.PayloadAttestationMessage, 0, count)
 		for i := range count {
 			msg := &cltypes.PayloadAttestationMessage{}
-			if err := msg.DecodeSSZStrict(octets[i*msgSize:(i+1)*msgSize], int(clparams.GloasVersion)); err != nil {
+			if err := msg.DecodeSSZStrict(octets[i*msgSize:(i+1)*msgSize], int(version)); err != nil {
 				beaconhttp.NewEndpointError(http.StatusBadRequest,
 					fmt.Errorf("failed to decode SSZ PayloadAttestationMessage at index %d: %w", i, err)).WriteTo(w)
 				return
@@ -575,8 +571,10 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			req = append(req, msg)
 		}
 	case "application/json":
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEpbsJSONSize))
-		if err := decoder.Decode(&req); err != nil {
+		// Hex doubles the signature bytes; the PQ list of a full PTC is larger than maxEpbsJSONSize.
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, max(maxEpbsJSONSize, 4*maxSSZSize)))
+		var raws []json.RawMessage
+		if err := decoder.Decode(&raws); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -584,7 +582,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
 			return
 		}
-		if err := checkNoNullElements(req); err != nil {
+		req, err = decodeVersionedJSONElements[cltypes.PayloadAttestationMessage](raws, version)
+		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -684,7 +683,7 @@ func (a *ApiHandler) GetEthV1BeaconPoolProposerPreferences(w http.ResponseWriter
 // Accepts application/json or application/octet-stream (SSZ).
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1BeaconPoolProposerPreferences(w http.ResponseWriter, r *http.Request) {
-	reqs, ok := decodeProposerPreferencesRequest(w, r, false)
+	reqs, ok := decodeProposerPreferencesRequest(w, r, false, a.epbsVersion())
 	if !ok {
 		return
 	}
@@ -695,11 +694,11 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerPreferences(w http.ResponseWrite
 // POST /eth/v1/validator/proposer_preferences
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1ValidatorProposerPreferences(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	version := a.epbsVersion()
+	if !requireConsensusVersion(w, r, version) {
 		return
 	}
-	reqs, ok := decodeProposerPreferencesRequest(w, r, true)
+	reqs, ok := decodeProposerPreferencesRequest(w, r, true, version)
 	if !ok {
 		return
 	}
@@ -707,13 +706,15 @@ func (a *ApiHandler) PostEthV1ValidatorProposerPreferences(w http.ResponseWriter
 	a.postProposerPreferences(w, r, reqs)
 }
 
-func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, canonical bool) ([]*cltypes.SignedProposerPreferences, bool) {
+func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, canonical bool, version clparams.StateVersion) ([]*cltypes.SignedProposerPreferences, bool) {
 	contentType, err := requestContentType(r)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return nil, false
 	}
-	msgSize := (&cltypes.SignedProposerPreferences{Message: new(cltypes.ProposerPreferences)}).EncodingSizeSSZ()
+	empty := &cltypes.SignedProposerPreferences{Message: new(cltypes.ProposerPreferences)}
+	empty.SetVersion(version)
+	msgSize := empty.EncodingSizeSSZ()
 	maxBodySize := int64(maxProposerPreferencesRequestItems * msgSize * 4)
 
 	switch contentType {
@@ -731,7 +732,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 		reqs := make([]*cltypes.SignedProposerPreferences, 0, len(octets)/msgSize)
 		for i := 0; i < len(octets)/msgSize; i++ {
 			req := &cltypes.SignedProposerPreferences{}
-			if err := req.DecodeSSZ(octets[i*msgSize:(i+1)*msgSize], int(clparams.GloasVersion)); err != nil {
+			if err := req.DecodeSSZ(octets[i*msgSize:(i+1)*msgSize], int(version)); err != nil {
 				beaconhttp.NewEndpointError(http.StatusBadRequest,
 					fmt.Errorf("failed to decode SSZ SignedProposerPreferences at index %d: %w", i, err)).WriteTo(w)
 				return nil, false
@@ -745,9 +746,10 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
 		}
-		var reqs []*cltypes.SignedProposerPreferences
-		if err := json.Unmarshal(body, &reqs); err == nil {
-			if err := checkNoNullElements(reqs); err != nil {
+		var raws []json.RawMessage
+		if err := json.Unmarshal(body, &raws); err == nil {
+			reqs, err := decodeVersionedJSONElements[cltypes.SignedProposerPreferences](raws, version)
+			if err != nil {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return nil, false
 			}
@@ -763,6 +765,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			return nil, false
 		}
 		req := &cltypes.SignedProposerPreferences{}
+		req.SetVersion(version)
 		if err := json.Unmarshal(body, req); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
@@ -818,8 +821,7 @@ func (a *ApiHandler) postProposerPreferences(w http.ResponseWriter, r *http.Requ
 				identicalRetry := false
 				if errors.Is(err, clservices.ErrProposerPreferenceAlreadySeen) && a.epbsPool != nil {
 					stored, ok := a.epbsPool.GetPreference(req.Message.ProposalSlot, req.Message.DependentRoot)
-					identicalRetry = ok && stored != nil && stored.Message != nil &&
-						*stored.Message == *req.Message && stored.Signature == req.Signature
+					identicalRetry = ok && stored.Equal(req)
 				}
 				if !identicalRetry {
 					failures = append(failures, poolingFailure{Index: i, Message: err.Error()})
@@ -1013,10 +1015,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	blobDataIncluded := false
 	validation := BlockPublishingValidationGossip
-	version := a.executionPayloadEnvelopeVersion()
+	version := a.epbsVersion()
 	if canonical {
-		if r.Header.Get("Eth-Consensus-Version") != version.String() {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("the %s Eth-Consensus-Version header is required", version)).WriteTo(w)
+		if !requireConsensusVersion(w, r, version) {
 			return
 		}
 		value := r.Header.Get("Eth-Blob-Data-Included")
@@ -1492,13 +1493,21 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	})
 }
 
-// executionPayloadEnvelopeVersion is the envelope schema of the network. There is no upgrade to PQ, so a network
+// epbsVersion is the schema of the ePBS messages of the network. There is no upgrade to PQ, so a network
 // with a PQ fork is PQ from genesis.
-func (a *ApiHandler) executionPayloadEnvelopeVersion() clparams.StateVersion {
+func (a *ApiHandler) epbsVersion() clparams.StateVersion {
 	if a.beaconChainCfg.PQForkEpoch != a.beaconChainCfg.FarFutureEpoch {
 		return clparams.PQVersion
 	}
 	return clparams.GloasVersion
+}
+
+func requireConsensusVersion(w http.ResponseWriter, r *http.Request, version clparams.StateVersion) bool {
+	if r.Header.Get("Eth-Consensus-Version") != version.String() {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("the %s Eth-Consensus-Version header is required", version)).WriteTo(w)
+		return false
+	}
+	return true
 }
 
 func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter, r *http.Request, contentType string, blobDataIncluded bool, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {

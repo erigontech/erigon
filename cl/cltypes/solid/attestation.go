@@ -387,14 +387,20 @@ func SignatureJSON(bls common.Bytes96, xmss []byte) hexutil.Bytes {
 	return bls[:]
 }
 
-// UnmarshalSignatureJSON is DecodeSignatureField for JSON.
+// UnmarshalSignatureJSON is DecodeSignatureField for JSON. A missing (nil) raw signature leaves a zero BLS
+// signature, but is an error from PQ: a container without its XMSS signature cannot be encoded.
 func UnmarshalSignatureJSON(version clparams.StateVersion, raw json.RawMessage, bls *common.Bytes96, xmss *[]byte) error {
 	if version < clparams.PQVersion {
+		if raw == nil {
+			return nil
+		}
 		return json.Unmarshal(raw, bls)
 	}
 	var sig hexutil.Bytes
-	if err := json.Unmarshal(raw, &sig); err != nil {
-		return err
+	if raw != nil {
+		if err := json.Unmarshal(raw, &sig); err != nil {
+			return err
+		}
 	}
 	if len(sig) != clparams.XMSSSignatureSize {
 		return errXMSSSignatureSize

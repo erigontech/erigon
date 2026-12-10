@@ -47,6 +47,13 @@ func decodeVersionedJSONList[T any, PT interface {
 	if err := json.NewDecoder(body).Decode(&raws); err != nil {
 		return nil, err
 	}
+	return decodeVersionedJSONElements[T, PT](raws, version)
+}
+
+func decodeVersionedJSONElements[T any, PT interface {
+	*T
+	SetVersion(clparams.StateVersion)
+}](raws []json.RawMessage, version clparams.StateVersion) ([]*T, error) {
 	list := make([]*T, len(raws))
 	for i, raw := range raws {
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {

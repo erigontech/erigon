@@ -212,6 +212,23 @@ func (p *PayloadAttestationMessage) MarshalJSON() ([]byte, error) {
 	}{(*plain)(p), solid.SignatureJSON(p.Signature, p.XMSSSignature)})
 }
 
+func (p *PayloadAttestationMessage) SetVersion(version clparams.StateVersion) {
+	p.version = version
+}
+
+// UnmarshalJSON decodes the signature of the version set by SetVersion.
+func (p *PayloadAttestationMessage) UnmarshalJSON(data []byte) error {
+	type plain PayloadAttestationMessage
+	decoded := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(p)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	return solid.UnmarshalSignatureJSON(p.version, decoded.Signature, &p.Signature, &p.XMSSSignature)
+}
+
 func (p *PayloadAttestationMessage) EncodingSizeSSZ() int {
 	return 8 + p.Data.EncodingSizeSSZ() + solid.SignatureSize(p.version)
 }
