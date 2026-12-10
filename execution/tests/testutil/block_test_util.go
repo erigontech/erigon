@@ -305,6 +305,9 @@ func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletes
 		execmoduletester.WithGenesisSpec(bt.genesis(config)),
 		execmoduletester.WithEngine(engine),
 		execmoduletester.WithoutSystemContracts(),
+		// insertBlocks imports many blocks per forkchoice update; changesets for all of
+		// them keep every block's state root checked and every block unwindable.
+		execmoduletester.WithAlwaysGenerateChangesets(true),
 	}
 	if nodeDefaults {
 		pruneMode, err := prune.FromCli(cli.PruneModeFlag.Value, 0, 0, 0, 0)
@@ -464,7 +467,7 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	reject := func(err error) error {
 		hash := cb.Hash()
 		bt.Reject(i, &hash, err.Error())
-		return fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
+		return fmt.Errorf("block #%v insertion into chain failed: %w", cb.NumberU64(), err)
 	}
 	// InsertChain runs this check for the other blocks.
 	if err := cb.HashCheck(false); err != nil {
@@ -621,67 +624,91 @@ See https://github.com/ethereum/tests/wiki/Blockchain-Tests-II
 */
 func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks []btBlock) ([]btBlock, error) {
 	validBlocks := make([]btBlock, 0)
-	// insert the test blocks, which will execute all transaction
+	// Valid blocks that extend each other go in with one forkchoice update: a
+	// forkchoice update per block costs more than executing an empty block.
+	var run []*types.Block
+	var runHeaders []*types.Header
+	var runIndexes []int
+	insertRun := func() error {
+		if len(run) == 0 {
+			return nil
+		}
+		top := run[len(run)-1]
+		if err := m.InsertChain(&blockgen.ChainPack{Blocks: run, Headers: runHeaders, TopBlock: top}); err != nil {
+			// Insert the blocks one by one to find the block that fails.
+			for i, cb := range run {
+				if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+					hash := cb.Hash()
+					bt.Reject(runIndexes[i], &hash, err.Error())
+					return fmt.Errorf("block #%v insertion into chain failed: %w", cb.NumberU64(), err)
+				}
+			}
+			return fmt.Errorf("blocks #%v-#%v insertion into chain failed: %w", run[0].NumberU64(), top.NumberU64(), err)
+		}
+		run, runHeaders, runIndexes = run[:0], runHeaders[:0], runIndexes[:0]
+		return nil
+	}
 	for bi, b := range blocks {
 		cb, err := bt.prepareBlock(bi, b)
 		if err != nil {
 			if b.BlockHeader == nil {
 				continue // OK - block is supposed to be invalid, continue with next block
 			}
-			return nil, err
+			return nil, errors.Join(insertRun(), err)
 		}
-		chain := &blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}
-		var previousHead *types.Header
-		if b.BlockHeader == nil {
-			previousHead, err = m.ExecModule.CurrentHeader(m.Ctx)
-			if err != nil {
-				return nil, err
+		if b.BlockHeader != nil {
+			// validate RLP decoding by checking all values against test file JSON
+			if err = validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
+				return nil, fmt.Errorf("deserialised block header validation failed: %w", err)
 			}
-		}
-		err1 := m.InsertChain(chain)
-		if err1 != nil {
-			hash := cb.Hash()
-			bt.Reject(bi, &hash, err1.Error())
-			if b.BlockHeader == nil {
-				continue // OK - block is supposed to be invalid, continue with next block
-			} else {
-				return nil, fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err1)
-			}
-		}
-		if b.BlockHeader == nil {
-			isCanonical, err := bt.isCanonical(m, cb)
-			if err != nil {
-				return nil, err
-			}
-			if isCanonical && !m.ChainConfig.IsByzantium(cb.NumberU64()) {
-				// Staged execution does not retain the per-transaction post-state roots needed
-				// for legacy receipt tries, so use the slower receipt generator to reconstruct them.
-				receiptHash, err := bt.preByzantiumReceiptHash(m, cb)
-				if err != nil {
+			if len(run) > 0 && cb.ParentHash() != run[len(run)-1].Hash() {
+				if err := insertRun(); err != nil {
 					return nil, err
 				}
-				if receiptHash != cb.ReceiptHash() {
-					hash := cb.Hash()
-					bt.Reject(bi, &hash, fmt.Sprintf("receiptHash mismatch: %x != %x, headerNum=%d, %x",
-						receiptHash, cb.ReceiptHash(), cb.NumberU64(), hash))
-					if err := restoreForkChoice(m, previousHead.Hash()); err != nil {
-						return nil, err
-					}
-					continue
-				}
 			}
-			if isCanonical {
-				return nil, fmt.Errorf("block (index %d) insertion should have failed due to: %v", bi, b.ExpectException)
-			}
+			run, runHeaders, runIndexes = append(run, cb), append(runHeaders, cb.Header()), append(runIndexes, bi)
+			validBlocks = append(validBlocks, b)
 			continue
 		}
-		// validate RLP decoding by checking all values against test file JSON
-		if err = validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
-			return nil, fmt.Errorf("deserialised block header validation failed: %w", err)
+		// The block is expected to be invalid: insert it alone, so its rejection is its own.
+		if err := insertRun(); err != nil {
+			return nil, err
 		}
-		validBlocks = append(validBlocks, b)
+		previousHead, err := m.ExecModule.CurrentHeader(m.Ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+			hash := cb.Hash()
+			bt.Reject(bi, &hash, err.Error())
+			continue // OK - block is supposed to be invalid, continue with next block
+		}
+		isCanonical, err := bt.isCanonical(m, cb)
+		if err != nil {
+			return nil, err
+		}
+		if isCanonical && !m.ChainConfig.IsByzantium(cb.NumberU64()) {
+			// Staged execution does not retain the per-transaction post-state roots needed
+			// for legacy receipt tries, so use the slower receipt generator to reconstruct them.
+			receiptHash, err := bt.preByzantiumReceiptHash(m, cb)
+			if err != nil {
+				return nil, err
+			}
+			if receiptHash != cb.ReceiptHash() {
+				hash := cb.Hash()
+				bt.Reject(bi, &hash, fmt.Sprintf("receiptHash mismatch: %x != %x, headerNum=%d, %x",
+					receiptHash, cb.ReceiptHash(), cb.NumberU64(), hash))
+				if err := restoreForkChoice(m, previousHead.Hash()); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		if isCanonical {
+			return nil, fmt.Errorf("block (index %d) insertion should have failed due to: %v", bi, b.ExpectException)
+		}
 	}
-	return validBlocks, nil
+	return validBlocks, insertRun()
 }
 
 // prepareBlock decodes block i with its access list and checks its hash against the fixture.
