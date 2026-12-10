@@ -706,6 +706,50 @@ func (tr *TRand) randReceiptWithLogs(logs Logs) *Receipt {
 	}
 }
 
+// TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
+// encoding of storedReceiptRLP, the stored layout DecodeRLP reads.
+func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
+	tr := NewTRand()
+
+	failed := tr.RandReceipt()
+	failed.PostState, failed.Status = nil, ReceiptStatusFailed
+	success := tr.RandReceipt()
+	success.PostState, success.Status = nil, ReceiptStatusSuccessful
+	noLogs := tr.RandReceipt()
+	noLogs.Logs = nil
+	emptyLog := tr.RandReceipt()
+	emptyLog.Logs = Logs{{Address: tr.RandAddress()}}
+	manyLogs := tr.RandReceipt()
+	for range 300 {
+		manyLogs.Logs = append(manyLogs.Logs, &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash()}, Data: tr.RandBytes(70)})
+	}
+	zeros := &Receipt{Type: DynamicFeeTxType}
+
+	for i, r := range []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog, manyLogs, zeros} {
+		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
+			var got bytes.Buffer
+			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got))
+
+			logs := make([]rlpStorageLog, len(r.Logs))
+			for j, l := range r.Logs {
+				logs[j] = rlpStorageLog{Address: l.Address, Topics: l.Topics, Data: l.Data}
+			}
+			want, err := rlp.EncodeToBytes(&storedReceiptRLP{
+				Type:              r.Type,
+				PostStateOrStatus: r.statusEncoding(),
+				CumulativeGasUsed: r.CumulativeGasUsed,
+				FirstLogIndex:     r.FirstLogIndexWithinBlock,
+				Logs:              logs,
+				TransactionIndex:  r.TransactionIndex,
+				ContractAddress:   r.ContractAddress,
+				GasUsed:           r.GasUsed,
+			})
+			require.NoError(t, err)
+			require.Equal(t, want, got.Bytes())
+		})
+	}
+}
+
 func TestReceiptForStorageRoundTrip(t *testing.T) {
 	tr := NewTRand()
 
