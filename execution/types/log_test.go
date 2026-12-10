@@ -513,8 +513,10 @@ func TestAppendFilteredLogsMatchesFilter(t *testing.T) {
 	}
 }
 
-// maxLogs limits the matching logs: a log that does not match spends no budget.
-func TestFilterWithMaxLogsCountsOnlyMatching(t *testing.T) {
+// Pins the maxLogs accounting matchFilter's two return values exist to preserve: the
+// budget is spent on every log the filter considers, matching or not, and never on one
+// it skips outright.
+func TestFilterWithMaxLogsCountsNonMatching(t *testing.T) {
 	t.Parallel()
 
 	addr := common.HexToAddress("0xaa")
@@ -526,11 +528,12 @@ func TestFilterWithMaxLogsCountsOnlyMatching(t *testing.T) {
 	}
 	f := NewLogFilter([]common.Address{addr}, [][]common.Hash{{topicX}})
 
-	require.Equal(t, logs[1:], logs.FilterWith(f, 1))
-	require.Equal(t, logs[1:], logs.FilterWith(f, 2))
+	require.Empty(t, logs.FilterWith(f, 1))
+	require.Len(t, logs.FilterWith(f, 2), 1)
 
+	// A skipped log does not spend the budget.
 	other := Logs{{Address: common.HexToAddress("0xbb"), Topics: []common.Hash{topicX}}, logs[1]}
-	require.Equal(t, logs[1:], other.FilterWith(f, 1))
+	require.Len(t, other.FilterWith(f, 1), 1)
 }
 
 // MarshalFastJSONTo replaces json.Marshal for these results, so it must match it byte for byte,

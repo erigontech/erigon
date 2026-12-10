@@ -352,18 +352,16 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if err != nil {
 			return nil, err
 		}
-		blockLogs := slices.Clone(receipt.Logs)
-		slices.Reverse(blockLogs)
+		blockLogs := receipt.Logs
 		var filtered types.Logs
-		var maxLogCount uint64
-		maxLogCount = 0
-		if logOptions.LogCount != 0 {
-			maxLogCount = logOptions.LogCount - logCount
-		}
 		if logOptions.IgnoreTopicsOrder {
-			filtered = blockLogs.ContainingTopics(addrMap, topicsMap, maxLogCount)
+			filtered = blockLogs.ContainingTopics(addrMap, topicsMap, 0)
 		} else {
-			filtered = blockLogs.FilterWith(filter, maxLogCount)
+			filtered = blockLogs.FilterWith(filter, 0)
+		}
+		slices.Reverse(filtered)
+		if logOptions.LogCount != 0 {
+			filtered = filtered[:min(uint64(len(filtered)), logOptions.LogCount-logCount)]
 		}
 		if len(filtered) == 0 {
 			continue
