@@ -121,7 +121,15 @@ func emptySlotFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentID) (*emptySlot, 
 	return &emptySlot{slot: *slot, parentRoot: next.Header.ParentRoot, parentSlot: parent.Header.Slot}, nil
 }
 
-func (a *ApiHandler) advanceToEmptySlot(ctx context.Context, tx kv.Tx, empty *emptySlot) (*state.CachingBeaconState, error) {
+// emptySlotState returns the state at an empty slot. Other requests read the
+// same state, so the caller must not change it.
+func (a *ApiHandler) emptySlotState(ctx context.Context, tx kv.Tx, empty *emptySlot) (*state.CachingBeaconState, error) {
+	return a.emptySlotStates.get(ctx, *empty, func() (*state.CachingBeaconState, error) {
+		return a.buildEmptySlotState(ctx, tx, empty)
+	})
+}
+
+func (a *ApiHandler) buildEmptySlotState(ctx context.Context, tx kv.Tx, empty *emptySlot) (*state.CachingBeaconState, error) {
 	st, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(empty.parentRoot, nil)
 	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
 		return nil, err
@@ -153,7 +161,7 @@ func (a *ApiHandler) stateAtEmptySlot(ctx context.Context, tx kv.Tx, stateId *be
 	if err != nil || empty == nil {
 		return nil, nil, err
 	}
-	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	st, err := a.emptySlotState(ctx, tx, empty)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -305,7 +313,12 @@ func (a *ApiHandler) stateRootAtEmptySlot(ctx context.Context, tx kv.Tx, empty *
 	if len(recorded) == length.Hash {
 		return common.BytesToHash(recorded), nil
 	}
-	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	shared, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	// Hashing updates the hash caches of a state.
+	st, err := shared.Copy()
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -542,7 +555,7 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if err != nil {
 		return nil, err
 	}
-	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	st, err := a.emptySlotState(ctx, tx, empty)
 	if err != nil {
 		return nil, err
 	}
@@ -692,7 +705,7 @@ func (a *ApiHandler) randaoAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Re
 	if !randaoMixAvailable(stateEpoch, epoch, a.beaconChainCfg.EpochsPerHistoricalVector) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is out of range for the randao_mixes of the state"))
 	}
-	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	st, err := a.emptySlotState(ctx, tx, empty)
 	if err != nil {
 		return nil, err
 	}
@@ -926,7 +939,7 @@ func (a *ApiHandler) electraQueueAtEmptySlot(ctx context.Context, tx kv.Tx, stat
 	if version < clparams.ElectraVersion {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("%s are not available before Electra: slot %d", name, empty.slot))
 	}
-	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	st, err := a.emptySlotState(ctx, tx, empty)
 	if err != nil {
 		return nil, err
 	}
@@ -972,7 +985,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		if version < clparams.FuluVersion {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer lookahead is not available before Fulu: slot %d", empty.slot))
 		}
-		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			return nil, err
 		}

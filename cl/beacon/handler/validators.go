@@ -324,7 +324,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 		return
 	}
 	if empty != nil {
-		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			beaconhttp.WrapEndpointError(err).WriteTo(w)
 			return
@@ -476,7 +476,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return resp, err
 	}
 	if empty != nil {
-		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			return nil, err
 		}
@@ -587,7 +587,7 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 		return response, nil
 	}
 	if empty != nil {
-		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			return nil, err
 		}

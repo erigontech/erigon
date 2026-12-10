@@ -132,7 +132,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		if stateEpoch := empty.slot / a.beaconChainCfg.SlotsPerEpoch; !committeeSeedAvailable(a.beaconChainCfg, stateEpoch, epoch) {
 			return nil, committeeSeedUnavailable(stateEpoch, epoch)
 		}
-		st, err := a.advanceToEmptySlot(ctx, tx, empty)
+		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			return nil, err
 		}

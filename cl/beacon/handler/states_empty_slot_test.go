@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -513,6 +514,37 @@ func TestStateBuildersAtEmptySlot(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, status, string(out))
 		require.Zero(t, built.Load())
 	})
+}
+
+func TestEmptySlotStateIsBuiltOnce(t *testing.T) {
+	const slot = 8320
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	built := f.countStateBuilds()
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.StateRoot, base_encoding.Encode64ToBytes4(slot))
+	}))
+
+	var requests errgroup.Group
+	for range 4 {
+		requests.Go(func() error {
+			for _, endpoint := range []string{"/root", "/finality_checkpoints", "/randao", "/committees", "/validators/0", "/validator_balances?id=0"} {
+				if status, out := f.do(t, http.MethodGet, f.path(endpoint), nil, ""); status != http.StatusOK {
+					return fmt.Errorf("%s: %d %s", endpoint, status, out)
+				}
+			}
+			if status, _ := f.do(t, http.MethodGet, fmt.Sprintf("/eth/v2/debug/beacon/states/%d", slot), nil, "application/octet-stream"); status != http.StatusOK {
+				return fmt.Errorf("debug state: %d", status)
+			}
+			return nil
+		})
+	}
+	require.NoError(t, requests.Wait())
+
+	testEmptySlotCommonEndpoints(t, f)
+	testEmptySlotValidatorEndpoints(t, f, f.balanceChangedAtEpochStart(t))
+	testEmptySlotFullState(t, f)
+	testEmptySlotFullState(t, f)
+	require.EqualValues(t, 1, built.Load())
 }
 
 func TestStateAtEmptySlotFromForkChoice(t *testing.T) {
