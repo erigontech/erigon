@@ -282,12 +282,6 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if known, ok := snapcfg.Webseeds(ctx, chain); ok {
 		webseedsList = append(webseedsList, known...)
 	}
-	if seedbox {
-		err = downloadercfg.LoadSnapshotsHashes(ctx, dirs, chain, strings.TrimSpace(cobraFlagValues.chainTomlURL))
-		if err != nil {
-			return err
-		}
-	}
 	cfg, err := downloadercfg.New(
 		ctx,
 		dirs,
@@ -317,6 +311,12 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 		return fmt.Errorf("invalid nat option %s: %w", natSetting, err)
 	}
 	cfg.WaitPublicIp = downloadernat.DoNat(natif, cfg.ClientConfig, logger)
+	if seedbox {
+		err = downloadercfg.LoadSnapshotsHashes(ctx, dirs, chain, strings.TrimSpace(cobraFlagValues.chainTomlURL))
+		if err != nil {
+			return err
+		}
+	}
 
 	manualDataVerification := verify || verifyFailfast || len(verifyFiles) > 0
 	cfg.ManualDataVerification = manualDataVerification

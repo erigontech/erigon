@@ -19,6 +19,7 @@ package downloadernat
 import (
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anacrolix/torrent"
@@ -39,18 +40,12 @@ func (r slowRouter) ExternalIP() (net.IP, error) {
 }
 
 func TestDoNatDoesNotBlockOnSlowRouter(t *testing.T) {
-	router := slowRouter{release: make(chan struct{})}
-	cfg := &torrent.ClientConfig{}
-	waits := make(chan func(), 1)
-	go func() { waits <- DoNat(router, cfg, log.New()) }()
-	var wait func()
-	select {
-	case wait = <-waits:
-	case <-time.After(5 * time.Second):
+	synctest.Test(t, func(t *testing.T) {
+		router := slowRouter{release: make(chan struct{})}
+		cfg := &torrent.ClientConfig{}
+		wait := DoNat(router, cfg, log.New())
 		close(router.release)
-		t.Fatal("DoNat blocked on the router lookup")
-	}
-	close(router.release)
-	wait()
-	require.True(t, cfg.PublicIp4.Equal(net.IPv4(1, 2, 3, 4)), "PublicIp4=%v", cfg.PublicIp4)
+		wait()
+		require.True(t, cfg.PublicIp4.Equal(net.IPv4(1, 2, 3, 4)), "PublicIp4=%v", cfg.PublicIp4)
+	})
 }

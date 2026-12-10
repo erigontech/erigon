@@ -17,6 +17,8 @@
 package downloadernat
 
 import (
+	"sync"
+
 	"github.com/anacrolix/torrent"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -26,12 +28,11 @@ import (
 // DoNat sets the public IP of `cfg`. The router lookup runs in the background:
 // call the returned wait before `cfg` is passed to torrent.NewClient.
 func DoNat(natif nat.Interface, cfg *torrent.ClientConfig, logger log.Logger) (wait func()) {
-	switch natif.(type) {
-	case nil:
-		// No NAT interface, do nothing.
-	case nat.ExtIP:
-		// ExtIP doesn't block, set the IP right away.
-		ip, _ := natif.ExternalIP()
+	lookup := func() {
+		ip, err := natif.ExternalIP()
+		if err != nil {
+			return
+		}
 		if ip != nil {
 			if ip.To4() != nil {
 				cfg.PublicIp4 = ip
@@ -40,25 +41,19 @@ func DoNat(natif nat.Interface, cfg *torrent.ClientConfig, logger log.Logger) (w
 			}
 		}
 		logger.Info("[torrent] Public IP", "ip", ip)
-
+	}
+	switch natif.(type) {
+	case nil:
+		// No NAT interface, do nothing.
+	case nat.ExtIP:
+		// ExtIP doesn't block, set the IP right away.
+		lookup()
 	default:
 		// Ask the router about the IP. This takes a while and blocks startup,
 		// do it in the background.
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if ip, err := natif.ExternalIP(); err == nil {
-				if ip != nil {
-					if ip.To4() != nil {
-						cfg.PublicIp4 = ip
-					} else {
-						cfg.PublicIp6 = ip
-					}
-				}
-				logger.Info("[torrent] Public IP", "ip", ip)
-			}
-		}()
-		return func() { <-done }
+		var wg sync.WaitGroup
+		wg.Go(lookup)
+		return wg.Wait
 	}
 	return func() {}
 }
