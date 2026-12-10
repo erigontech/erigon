@@ -18,7 +18,7 @@
 
 ### Changed
 
-- execution: under EIP-8151, an account with restricted code can approve an exact `ECRECOVER` input in its own transient storage. The approval is scoped to the transaction or, for a frame transaction, the current frame (#27616).
+- execution: under EIP-8151, an account with restricted code can vouch for an exact `ECRECOVER` input by setting a nonzero value in its own transient storage. The vouch lasts at most one transaction or, in a frame transaction, one frame (#27616).
 - execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
 - execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
 
