@@ -1775,7 +1775,7 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	txns.Append(replay, sender[:], false)
 	batch := newAdmissionBatch(txns, nil)
 	pool.prepareFrames(ctx, &batch)
-	require.True(t, batch.txns[0].canReuseSidecarCheck, "an exact copy must be checked before taking the admission lock")
+	require.True(t, batch.txns[0].canReuseSidecarCheck, "frame preparation must recognize the matching pooled sidecar")
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)

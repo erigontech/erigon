@@ -1608,8 +1608,9 @@ func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpool
 	return txpoolcfg.Success
 }
 
-// A pooled sidecar has already passed KZG. Reuse that result only when every
-// blob, commitment and proof matches, including the proof format for this fork.
+// reusePooledSidecar looks up KZG-verified data by blob hash. Every blob,
+// commitment and proof must match byte for byte. A sidecar can stay in the
+// pool across a fork, so the proof count per blob must also match the active fork.
 func (p *TxPool) reusePooledSidecar(txn *TxnSlot, cells blobCells) bool {
 	hashes := txn.GetBlobHashes()
 	if len(hashes) == 0 || len(hashes) != len(txn.BlobBundles) {
@@ -1630,7 +1631,8 @@ func (p *TxPool) reusePooledSidecar(txn *TxnSlot, cells blobCells) bool {
 		}
 	}
 	if cells != nil && p.isAmsterdam() {
-		// Cells are optional. GetBlobsV4 can derive them if the bounded cache evicted them.
+		// Collect cells only after the entire sidecar matches. GetBlobsV4 can
+		// derive any cells missing from the bounded cache.
 		for i, hash := range hashes {
 			if pooled[i].Cells != nil {
 				cells.add(hash, pooled[i].Cells)
@@ -2127,8 +2129,9 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
-			// Frame simulation receives only the body. Even a verified sidecar must
-			// pass the blob limits on every admission pass because pool usage can change.
+			// Frame simulation receives only the body. Pool usage can change between
+			// passes, so recheck blob limits even for a verified sidecar. If the
+			// sidecar still needs KZG verification, do it here under the pool lock.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
