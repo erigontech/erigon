@@ -100,7 +100,7 @@ var Defaults = Config{
 	NetworkID:   1,
 	Prune:       prune.DefaultMode,
 	TxPool:      txpoolcfg.DefaultConfig,
-	RPCGasCap:   50000000,
+	RPCGasCap:   200000000,
 	GPO:         FullNodeGPO,
 	RPCTxFeeCap: 1, // 1 ether
 	Snapshot: BlocksFreezing{
