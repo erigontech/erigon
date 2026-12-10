@@ -237,7 +237,7 @@ func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing
 				assert.NoError(t, ctx.Err())
 				deadline, hasDeadline := ctx.Deadline()
 				assert.True(t, hasDeadline)
-				assert.LessOrEqual(t, time.Until(deadline), p2pcfg.DefaultBlockDownload.BALsRequestTimeout)
+				assert.Equal(t, p2pcfg.DefaultBlockDownload.BALsRequestTimeout, time.Until(deadline))
 				mu.Lock()
 				defer mu.Unlock()
 				peerId := *PeerIdFromH512(req.PeerId)
