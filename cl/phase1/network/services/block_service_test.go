@@ -2523,7 +2523,7 @@ func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
 				forkchoiceStore.FinalizedCheckpointVal = solid.Checkpoint{}
 				err = service.ProcessMessage(context.Background(), nil, decoded)
 				require.ErrorContains(t, err, "not after finalized slot")
-				require.NotContains(t, err.Error(), "request count")
+				require.NotContains(t, err.Error(), "PQ registrations")
 			} else {
 				err = service.ProcessMessage(context.Background(), nil, decoded)
 				require.ErrorContains(t, err, tc.wantError)

@@ -157,10 +157,10 @@ func TestEIP8483RequestLimits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			atLimit := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 			tc.add(atLimit, tc.limit)
-			require.NoError(t, atLimit.validateForConfig(&cfg))
+			require.NoError(t, atLimit.ValidateForConfig(&cfg))
 			tooMany := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 			tc.add(tooMany, tc.limit+1)
-			require.Error(t, tooMany.validateForConfig(&cfg))
+			require.Error(t, tooMany.ValidateForConfig(&cfg))
 		})
 	}
 }

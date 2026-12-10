@@ -1122,37 +1122,7 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 	if cfg == nil || requests == nil {
 		return errors.New("missing execution requests")
 	}
-	if requests.Deposits == nil || requests.Withdrawals == nil || requests.Consolidations == nil ||
-		requests.BuilderDeposits == nil || requests.BuilderExits == nil {
-		return errors.New("missing execution request list")
-	}
-	if requests.Version() == clparams.EIP8483Version &&
-		(requests.ValidatorPQRegistrations == nil || requests.BuilderPQRegistrations == nil) {
-		return errors.New("missing EIP-8483 execution request list")
-	}
-	type limitCheck struct {
-		name  string
-		count int
-		limit uint64
-	}
-	checks := []limitCheck{
-		{"withdrawal requests", requests.Withdrawals.Len(), cfg.MaxWithdrawalRequestsPerPayload},
-		{"consolidation requests", requests.Consolidations.Len(), cfg.MaxConsolidationRequestsPerPayload},
-		{"builder deposit requests", requests.BuilderDeposits.Len(), cfg.MaxBuilderDepositRequestsPerPayload},
-		{"builder exit requests", requests.BuilderExits.Len(), cfg.MaxBuilderExitRequestsPerPayload},
-	}
-	if requests.Version() == clparams.EIP8483Version {
-		checks = append(checks,
-			limitCheck{"validator PQ registrations", requests.ValidatorPQRegistrations.Len(), cfg.MaxValidatorPqRegistrationRequestsPerPayload},
-			limitCheck{"builder PQ registrations", requests.BuilderPQRegistrations.Len(), cfg.MaxBuilderPqRegistrationRequestsPerPayload},
-		)
-	}
-	for _, check := range checks {
-		if uint64(check.count) > check.limit {
-			return fmt.Errorf("%s count %d exceeds limit %d", check.name, check.count, check.limit)
-		}
-	}
-	return nil
+	return requests.ValidateForConfig(cfg)
 }
 
 // publishBlockGossipEvent publishes a block event which has not been processed yet

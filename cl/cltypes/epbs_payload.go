@@ -795,7 +795,7 @@ type SignedExecutionPayloadEnvelope struct {
 
 // ValidateForConfig checks structural and protocol constraints before hashing an envelope.
 func (s *SignedExecutionPayloadEnvelope) ValidateForConfig(cfg *clparams.BeaconChainConfig) error {
-	return s.validateForConfig(cfg, (*ExecutionRequests).validateForConfig)
+	return s.validateForConfig(cfg, (*ExecutionRequests).ValidateForConfig)
 }
 
 func (s *SignedExecutionPayloadEnvelope) validateForConfig(

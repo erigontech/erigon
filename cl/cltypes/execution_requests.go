@@ -273,7 +273,7 @@ func (e *ExecutionRequests) Static() bool {
 	return false
 }
 
-func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) error {
+func (e *ExecutionRequests) ValidateForConfig(cfg *clparams.BeaconChainConfig) error {
 	if err := e.validateListsPresent(); err != nil {
 		return err
 	}
