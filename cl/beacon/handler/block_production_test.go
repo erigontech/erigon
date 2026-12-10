@@ -411,6 +411,10 @@ func (g *failFirstSidecarGossip) Publish(_ context.Context, topic string, _ []by
 	return nil
 }
 
+func (g *failFirstSidecarGossip) PublishToForkDigest(ctx context.Context, _ common.Bytes4, topic string, data []byte) error {
+	return g.Publish(ctx, topic, data)
+}
+
 type acceptingExecutionPayloadBidService struct{}
 
 func (acceptingExecutionPayloadBidService) Names() []string { return nil }
@@ -2984,11 +2988,13 @@ func TestBroadcastBlockSchedulesFullRecoveryAfterBlobStorageFailure(t *testing.T
 	}).Times(1)
 	handler.blobStoage = blobStorage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
 	handler.gossipManager = gossipManager
 
-	err := handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
+	err = handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
 	require.ErrorContains(t, err, "sidecar unavailable")
 	select {
 	case store := <-scheduledStore:
@@ -3023,8 +3029,10 @@ func TestBroadcastBlockSchedulesRecoveryAfterSidecarsAndForkchoiceSucceed(t *tes
 	})
 	handler.blockService = blockService
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip))
@@ -3098,6 +3106,45 @@ func TestStoreBlockAndBlobsToleratesDeferredForkchoice(t *testing.T) {
 			t.Fatal("the committed block indices must notify readers even if fork choice is deferred")
 		}
 	}
+}
+
+type installCountingSyncedData struct {
+	synced_data.SyncedData
+	copiedInstalls, ownedInstalls int
+}
+
+func (s *installCountingSyncedData) OnHeadStateWithBlockRoot(headState *state.CachingBeaconState, root common.Hash) error {
+	s.copiedInstalls++
+	return s.SyncedData.OnHeadStateWithBlockRoot(headState, root)
+}
+
+func (s *installCountingSyncedData) OnOwnedHeadStateWithBlockRoot(headState *state.CachingBeaconState, root common.Hash) error {
+	s.ownedInstalls++
+	return s.SyncedData.OnOwnedHeadStateWithBlockRoot(headState, root)
+}
+
+func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	block := blocks[1]
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.Blocks[root] = block
+	fcu.StateAtBlockRootVal[root] = postState
+	fcu.HeadVal = root
+	fcu.HeadSlotVal = block.Block.Slot
+	fcu.OnTickFn = func(uint64) {}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, nil)
+	handler.engine = engine
+	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
+	recorder := &installCountingSyncedData{SyncedData: handler.syncedData}
+	handler.syncedData = recorder
+
+	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
+
+	require.Equal(t, 1, recorder.ownedInstalls, "selectedHeadState returns an owned state, so it is installed without another copy")
+	require.Zero(t, recorder.copiedInstalls)
 }
 
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {
@@ -3565,6 +3612,7 @@ func TestBroadcastBlockExactReplayCompletesMissingDataSidecars(t *testing.T) {
 			gossipManager := &failFirstSidecarGossip{MockGossip: gossip_mock.NewMockGossip(ctrl)}
 			handler := &ApiHandler{
 				beaconChainCfg: &cfg,
+				ethClock:       eth_clock.NewEthereumClock(0, common.Hash{}, &cfg),
 				blockService:   blockService,
 				blobBundles:    blobBundles,
 				gossipManager:  gossipManager,

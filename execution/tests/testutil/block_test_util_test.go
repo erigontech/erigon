@@ -19,8 +19,11 @@ package testutil
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"math/big"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/shards"
 )
 
 // runEditedBlockTest runs the single-block Osaka fixture through RunCLI after
@@ -46,13 +51,19 @@ func runEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) 
 
 func loadEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) *BlockTest {
 	t.Helper()
-	data, err := os.ReadFile("../testdata/coinbase_selfdestruct.json")
+	return loadEditedFixture(t, "../testdata/coinbase_selfdestruct.json", func(fixture map[string]any, blocks []any) {
+		edit(fixture, blocks[len(blocks)-1].(map[string]any))
+	})
+}
+
+func loadEditedFixture(t *testing.T, path string, edit func(fixture map[string]any, blocks []any)) *BlockTest {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var fixtures map[string]map[string]any
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	for _, fixture := range fixtures {
-		blocks := fixture["blocks"].([]any)
-		edit(fixture, blocks[len(blocks)-1].(map[string]any))
+		edit(fixture, fixture["blocks"].([]any))
 	}
 	data, err = json.Marshal(fixtures)
 	require.NoError(t, err)
@@ -142,6 +153,99 @@ func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
 		delete(fixture, "postState")
 	})
 	require.ErrorContains(t, err, "insertion into chain failed")
+}
+
+// A block below the reorg window, imported in one forkchoice update with its
+// descendants, still has its own state root checked, and the failure names it.
+func TestBlockTestRejectsWrongStateRootBelowTheTip(t *testing.T) {
+	depth := ethconfig.Defaults.Sync.MaxReorgDepth
+	t.Cleanup(func() { ethconfig.Defaults.Sync.MaxReorgDepth = depth })
+	ethconfig.Defaults.Sync.MaxReorgDepth = 1
+	for bad := range 5 {
+		bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(fixture map[string]any, blocks []any) {
+			require.Len(t, blocks, 5)
+			setHeaderField(t, fixture, blocks[bad].(map[string]any), "stateRoot", func(h *types.Header) common.Hash {
+				h.Root = common.HexToHash("0x33")
+				return h.Root
+			})
+			for i := bad + 1; i < len(blocks); i++ {
+				parent := blocks[i-1].(map[string]any)["blockHeader"].(map[string]any)["hash"].(string)
+				setHeaderField(t, fixture, blocks[i].(map[string]any), "parentHash", func(h *types.Header) common.Hash {
+					h.ParentHash = common.HexToHash(parent)
+					return h.ParentHash
+				})
+			}
+		})
+		require.ErrorContains(t, bt.Run(t), fmt.Sprintf("insertion failed for block %d,", bad+1))
+		require.Len(t, bt.Rejections, 1)
+		require.Equal(t, bad, bt.Rejections[0].Index)
+	}
+}
+
+func TestBlockTestKeepsRejectionsInFixtureOrderAcrossAnUndecodableBlock(t *testing.T) {
+	bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(fixture map[string]any, blocks []any) {
+		setHeaderField(t, fixture, blocks[1].(map[string]any), "stateRoot", func(h *types.Header) common.Hash {
+			h.Root = common.HexToHash("0x33")
+			return h.Root
+		})
+		blocks[2] = map[string]any{"rlp": "0xdead", "expectException": "BlockException.RLP_STRUCTURES_ENCODING"}
+	})
+	require.ErrorContains(t, bt.Run(t), "insertion failed for block 2,")
+	require.Len(t, bt.Rejections, 1)
+	require.Equal(t, 1, bt.Rejections[0].Index)
+}
+
+func TestBlockTestKeepsTheAccessListOfAPendingBlockThatACopyRepeats(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		copy func(valid map[string]any) map[string]any
+	}{
+		{"expected-invalid copy", func(valid map[string]any) map[string]any {
+			return map[string]any{"rlp": valid["rlp"], "blockAccessList": 1, "expectException": "BlockException.INVALID_BLOCK_ACCESS_LIST"}
+		}},
+		{"expected-valid copy", func(valid map[string]any) map[string]any {
+			repeated := maps.Clone(valid)
+			repeated["blockAccessList"] = 1
+			return repeated
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bt := loadEditedFixture(t, "../testdata/delivered_access_list/valid.json", func(fixture map[string]any, blocks []any) {
+				fixture["blocks"] = append(blocks, tc.copy(blocks[0].(map[string]any)))
+			})
+			var reasons []string
+			bt.ExecutionPathReporter = func(p ethconfig.BlockExecutionPath) { reasons = append(reasons, p.Reason) }
+			_ = bt.Run(t)
+			require.NotEmpty(t, reasons)
+			require.Empty(t, reasons[0], "the valid block was delivered with its own list")
+		})
+	}
+}
+
+func TestBlockTestImportsConsecutiveValidBlocksWithOneForkchoiceUpdate(t *testing.T) {
+	bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(_ map[string]any, blocks []any) {
+		require.Len(t, blocks, 5)
+	})
+	var commits atomic.Int32
+	bt.wrapStateChangeConsumer = func(c shards.StateChangeConsumer) shards.StateChangeConsumer {
+		return countingStateChangeConsumer{StateChangeConsumer: c, sent: &commits}
+	}
+	require.NoError(t, bt.Run(t))
+	require.Equal(t, int32(1), commits.Load())
+}
+
+// countingStateChangeConsumer counts the state change batches above genesis: one per forkchoice update that moves
+// the head.
+type countingStateChangeConsumer struct {
+	shards.StateChangeConsumer
+	sent *atomic.Int32
+}
+
+func (c countingStateChangeConsumer) SendStateChanges(ctx context.Context, sc *remoteproto.StateChangeBatch) {
+	if n := len(sc.ChangeBatch); n > 0 && sc.ChangeBatch[n-1].BlockHeight > 0 {
+		c.sent.Add(1)
+	}
+	c.StateChangeConsumer.SendStateChanges(ctx, sc)
 }
 
 type tipGasLimitReader struct {
