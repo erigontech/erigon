@@ -629,6 +629,9 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 	var run []*types.Block
 	var runHeaders []*types.Header
 	var runIndexes []int
+	insertOne := func(cb *types.Block) error {
+		return m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb})
+	}
 	insertRun := func() error {
 		if len(run) == 0 {
 			return nil
@@ -637,7 +640,7 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		if err := m.InsertChain(&blockgen.ChainPack{Blocks: run, Headers: runHeaders, TopBlock: top}); err != nil {
 			// Insert the blocks one by one to find the block that fails.
 			for i, cb := range run {
-				if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+				if err := insertOne(cb); err != nil {
 					hash := cb.Hash()
 					bt.Reject(runIndexes[i], &hash, err.Error())
 					return fmt.Errorf("block #%v insertion into chain failed: %w", cb.NumberU64(), err)
@@ -659,7 +662,7 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		if b.BlockHeader != nil {
 			// validate RLP decoding by checking all values against test file JSON
 			if err = validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
-				return nil, fmt.Errorf("deserialised block header validation failed: %w", err)
+				return nil, errors.Join(insertRun(), fmt.Errorf("deserialised block header validation failed: %w", err))
 			}
 			if len(run) > 0 && cb.ParentHash() != run[len(run)-1].Hash() {
 				if err := insertRun(); err != nil {
@@ -678,7 +681,7 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		if err != nil {
 			return nil, err
 		}
-		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+		if err := insertOne(cb); err != nil {
 			hash := cb.Hash()
 			bt.Reject(bi, &hash, err.Error())
 			continue // OK - block is supposed to be invalid, continue with next block

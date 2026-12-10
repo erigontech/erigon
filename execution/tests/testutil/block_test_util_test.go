@@ -19,6 +19,7 @@ package testutil
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"testing"
@@ -151,27 +152,30 @@ func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
 }
 
 // A block below the reorg window, imported in one forkchoice update with its
-// descendants, still has its own state root checked.
+// descendants, still has its own state root checked, and the failure names it.
 func TestBlockTestRejectsWrongStateRootBelowTheTip(t *testing.T) {
 	depth := ethconfig.Defaults.Sync.MaxReorgDepth
 	t.Cleanup(func() { ethconfig.Defaults.Sync.MaxReorgDepth = depth })
 	ethconfig.Defaults.Sync.MaxReorgDepth = 1
-	bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(fixture map[string]any, blocks []any) {
-		require.Len(t, blocks, 5)
-		setHeaderField(t, fixture, blocks[0].(map[string]any), "stateRoot", func(h *types.Header) common.Hash {
-			h.Root = common.HexToHash("0x33")
-			return h.Root
-		})
-		for i := 1; i < len(blocks); i++ {
-			parent := blocks[i-1].(map[string]any)["blockHeader"].(map[string]any)["hash"].(string)
-			setHeaderField(t, fixture, blocks[i].(map[string]any), "parentHash", func(h *types.Header) common.Hash {
-				h.ParentHash = common.HexToHash(parent)
-				return h.ParentHash
+	for bad := range 5 {
+		bt := loadEditedFixture(t, "../testdata/blobhash_invalid_blob_index.json", func(fixture map[string]any, blocks []any) {
+			require.Len(t, blocks, 5)
+			setHeaderField(t, fixture, blocks[bad].(map[string]any), "stateRoot", func(h *types.Header) common.Hash {
+				h.Root = common.HexToHash("0x33")
+				return h.Root
 			})
-		}
-	})
-	require.ErrorContains(t, bt.Run(t), "insertion failed for block 1,")
-	require.Equal(t, 0, bt.Rejections[0].Index)
+			for i := bad + 1; i < len(blocks); i++ {
+				parent := blocks[i-1].(map[string]any)["blockHeader"].(map[string]any)["hash"].(string)
+				setHeaderField(t, fixture, blocks[i].(map[string]any), "parentHash", func(h *types.Header) common.Hash {
+					h.ParentHash = common.HexToHash(parent)
+					return h.ParentHash
+				})
+			}
+		})
+		require.ErrorContains(t, bt.Run(t), fmt.Sprintf("insertion failed for block %d,", bad+1))
+		require.Len(t, bt.Rejections, 1)
+		require.Equal(t, bad, bt.Rejections[0].Index)
+	}
 }
 
 type tipGasLimitReader struct {
