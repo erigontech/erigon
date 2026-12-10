@@ -19,7 +19,7 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 			require.NotPanics(t, func() {
 				t.Parallel()
 				if value.ForkPhaseName == "pq" {
-					// https://github.com/erigontech/erigon/issues/27571
+					// https://github.com/erigontech/erigon/issues/27191
 					t.Skip("pq handler not implemented")
 				}
 				runner, ok := app[value.RunnerName]
