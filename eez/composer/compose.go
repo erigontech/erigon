@@ -249,20 +249,19 @@ func (c *Composer) postEffects(ctx context.Context, e emission, sync *types.Head
 	}
 }
 
-// nodeFailure is a failure to post a composition that lies with the node,
-// which the same composition may not meet again.
-type nodeFailure struct{ err error }
+// proverFailure is the provers' failure of a composition that its
+// transactions answer for, as compose.v1 charges a prover's failure.
+type proverFailure struct{ err error }
 
-func (e *nodeFailure) Error() string { return e.err.Error() }
-func (e *nodeFailure) Unwrap() error { return e.err }
+func (e *proverFailure) Error() string { return e.err.Error() }
+func (e *proverFailure) Unwrap() error { return e.err }
 
-func nodeFault(err error) error { return &nodeFailure{err} }
-
-// owed reports a failure to post a composition that lies with what it
-// composed, any but the node's: the same composition meets it again.
+// owed reports a failure to post a composition that charges its
+// transactions: the provers' only. A batch that cannot be built or proven
+// in time is not posted, uncharged, as compose.v1's NotPosted.
 func owed(err error) bool {
-	_, ok := errors.AsType[*nodeFailure](err)
-	return !ok
+	_, ok := errors.AsType[*proverFailure](err)
+	return ok
 }
 
 // refusal is the provers' refusal of a composition for culprit, one of its
@@ -335,29 +334,25 @@ func (c *Composer) refused(err error, r prove.Refused, e emission, terminal *typ
 func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
 	block, err := c.block(ctx, e.sync)
 	if err != nil {
-		return nodeFault(err)
+		return err
 	}
 	if block.Hash() != sync.Hash() || !sameTxs(block, e.fx.txs) {
-		return nodeFault(fmt.Errorf("committed block %d is not the composed one", e.sync))
+		return fmt.Errorf("committed block %d is not the composed one", e.sync)
 	}
 	_, w, err := c.windowBlock(ctx, e.sync)
 	if err != nil {
-		return nodeFault(err)
+		return err
 	}
 	candidates, err := Candidates(c.x.L2Config, c.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
-	if errors.Is(err, stateless.ErrWitnessHeaders) || errors.Is(err, stateless.ErrIncompleteWitness) {
-		// The witness the node captured for the block falls short.
-		err = nodeFault(err)
-	}
 	if err != nil {
 		return err
 	}
 	blocks, err := c.blocks(ctx, e.cursor, e.sync)
 	if err != nil {
-		return nodeFault(err)
+		return err
 	}
 	if last := blocks[len(blocks)-1]; last.Hash() != sync.Hash() {
-		return nodeFault(fmt.Errorf("block %d is %x, no longer the committed %x", e.sync, last.Hash(), sync.Hash()))
+		return fmt.Errorf("block %d is %x, no longer the committed %x", e.sync, last.Hash(), sync.Hash())
 	}
 	fx := Effects{Outbound: e.fx.outbound}
 	for _, d := range e.fx.deliveries {
@@ -376,7 +371,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	}
 	anchor, err := c.anchor(ctx, blocks[0])
 	if err != nil {
-		return nodeFault(err)
+		return err
 	}
 	start := time.Unix(int64(e.target.Time), 0).Add(-c.cfg.Slack - c.cfg.Proof)
 	w2 := &prove.Window{
@@ -385,10 +380,11 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	}
 	atts, err := c.prover.ProveBy(ctx, w2, start, c.cfg.Proof)
 	if err != nil {
-		if !prove.Charged(err) {
-			err = nodeFault(err)
-		} else if r, ok := prove.Refusal(err); ok {
-			err = c.refused(err, r, e, block, batch)
+		if prove.Charged(err) {
+			if r, ok := prove.Refusal(err); ok {
+				err = c.refused(err, r, e, block, batch)
+			}
+			err = &proverFailure{err}
 		}
 		return fmt.Errorf("prove %d..%d: %w", e.cursor+1, e.sync, err)
 	}
@@ -401,7 +397,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	tx, err := c.poster.Sign(sctx, input, c.cfg.MaxGas)
 	cancel()
 	if err != nil {
-		return nodeFault(err)
+		return err
 	}
 	bundle := []types.Transaction{tx}
 	for _, h := range bundled(e.fx.held) {

@@ -886,8 +886,9 @@ func TestComposedSyncBlockWithoutAWitness(t *testing.T) {
 }
 
 // TestComposedSyncBlockFailureCharges: a composition the prover refuses,
-// or cannot prove within its retries, fails charged; one whose proof the
-// node stops or whose attestation the node cannot check fails uncharged.
+// or cannot prove within its retries, fails charged; one whose batch cannot
+// be built, whose proof the node stops or whose attestation the node cannot
+// check fails uncharged.
 func TestComposedSyncBlockFailureCharges(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -903,8 +904,8 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		skipped bool
 	}{
 		{name: "a refused proof", err: status.Error(codes.InvalidArgument, "window refused")},
-		{name: "a batch the batcher refuses", rollup: 2},
-		{name: "a posting over its gas", maxGas: 900_000},
+		{name: "a batch the batcher refuses", rollup: 2, skipped: true},
+		{name: "a posting over its gas", maxGas: 900_000, skipped: true},
 		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down")},
 		{name: "a proof past its deadline", err: status.Error(codes.DeadlineExceeded, "too late")},
 		{name: "a proof too late to start", err: prove.ErrTooLate, skipped: true},
@@ -1468,7 +1469,7 @@ func TestComposeEvictsAnUndecodableTransaction(t *testing.T) {
 }
 
 // TestComposedWindowCountsTargetGas: a posting whose outbound calls take it
-// over its gas limit on L1 fails, charged.
+// over its gas limit on L1 is not posted, uncharged.
 func TestComposedWindowCountsTargetGas(t *testing.T) {
 	mined := *loadSyncWindow(t).batch
 	mined.BlockNumber = protocol.LiveBlockNumber
@@ -1493,7 +1494,7 @@ func TestComposedWindowCountsTargetGas(t *testing.T) {
 		require.Equal(t, over, failed)
 		require.Equal(t, over, len(prover.proven) == 0)
 		if over {
-			require.False(t, p.SlotSkipped)
+			require.True(t, p.SlotSkipped)
 		}
 	}
 }
@@ -1828,7 +1829,7 @@ func TestComposeOutlivesAHungL1(t *testing.T) {
 }
 
 // TestComposedSyncBlockWithAFailedDelivery: a Sync block whose delivery
-// failed is not posted.
+// failed is not posted, uncharged.
 func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	f := newCrossFixture(t)
 	f.hold(t, 0, f.call.Source, f.call.Data)
@@ -1850,7 +1851,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.Empty(t, prover.proven)
 	p, ok := c.ledger.TakeFailed(0)
 	require.True(t, ok)
-	require.False(t, p.SlotSkipped, "owed to the effect")
+	require.True(t, p.SlotSkipped)
 }
 
 func mustDraft(t *testing.T, f *crossFixture) *Draft {
