@@ -418,12 +418,12 @@ func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
 		f.OnTick(slotStartTimeMs(f, slot) + 2)
 	}()
 	awaitSignal(t, tickDone, "the tick to return while f.mu is held")
-	require.Less(t, f.proposerBoostResetSlot, slot)
+	require.Less(t, f.slotStartsRunThrough, slot)
 	f.mu.Unlock()
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
+		return f.slotStartsRunThrough == slot && f.ProposerBoostRoot() == (common.Hash{})
 	}, lockScopeTimeout, time.Millisecond)
 }
 
@@ -442,7 +442,7 @@ func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
+		return f.slotStartsRunThrough == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
 	}, lockScopeTimeout, time.Millisecond)
 	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
@@ -718,7 +718,7 @@ func TestDeferredSlotStartsRunNoSlotAfterTheSpecTestTimeMovedBack(t *testing.T) 
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Equal(t, slot, f.proposerBoostResetSlot)
+	require.Equal(t, slot, f.slotStartsRunThrough)
 	require.Equal(t, f.computeEpochAtSlot(slot), f.checkpointPromotionEpoch)
 }
 
@@ -791,7 +791,7 @@ func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
 	resetSlot := func() uint64 {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot
+		return f.slotStartsRunThrough
 	}
 	awaitSignal(t, sending, "the worker to send the stuck event")
 
@@ -1229,4 +1229,40 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 	f.mu.Lock()
 	f.runSlotStartsLocked(currentSlot)
+}
+
+// on_tick runs before on_block, but a tick stores the time before it runs or hands over its slot start. A block
+// admitted in between must come after that slot start, so the votes it releases count in the head before the block.
+func TestBlockAdmittedBeforeTheDeferredSlotStartRunsItFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	d := startSlotBeforeItsWork(t, f, block.Block.Slot, true)
+
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+
+	require.False(t, slotStartsDeferred(d))
+	requireSlotStartsRunThrough(t, f, block.Block.Slot)
+}
+
+// A tick can move the time into the next slot of the same epoch during the admission checks. The checks then run
+// again after that slot start.
+func TestSlotTickDuringAdmissionRunsThatSlotStartFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	require.Equal(t, f.computeEpochAtSlot(slot), f.computeEpochAtSlot(slot+1))
+	f.OnTick(slotStartTimeMs(f, slot) + 100)
+	f.forkGraph = &equivocationCheckHookForkGraph{
+		productionTestForkGraph: f.forkGraph.(productionTestForkGraph),
+		hook:                    func() { f.timeMs.Store(slotStartTimeMs(f, slot+1) + 2) }, // the tick's slot start waits for f.mu
+	}
+
+	require.NoError(t, f.OnBlockWithEquivocationCheck(t.Context(), block, false, true, false))
+
+	requireSlotStartsRunThrough(t, f, slot+1)
+}
+
+func requireSlotStartsRunThrough(t *testing.T, f *ForkChoiceStore, slot uint64) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, slot, f.slotStartsRunThrough)
 }

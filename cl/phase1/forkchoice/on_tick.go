@@ -136,6 +136,15 @@ func (f *ForkChoiceStore) runSlotStartsLocked(through uint64) {
 	f.runQueuedWork(work)
 }
 
+// runSlotStartsToStoreSlotLocked takes over the deferred slot starts, runs the slot starts up to the store slot and
+// returns that slot. The slot is read after the drop, so it covers every dropped slot start.
+func (f *ForkChoiceStore) runSlotStartsToStoreSlotLocked() uint64 {
+	f.deferredSlotStarts.drop()
+	slot := f.Slot()
+	f.runSlotStartsThroughLocked(slot)
+	return slot
+}
+
 // runSlotStartsThroughLocked runs the slot-start work of every slot after slotStartsRunThrough up to through, in slot
 // order. Each slot start runs once: ticks can hand over their slots in any order, and head selection runs them too.
 func (f *ForkChoiceStore) runSlotStartsThroughLocked(through uint64) {
@@ -147,7 +156,7 @@ func (f *ForkChoiceStore) runSlotStartsThroughLocked(through uint64) {
 func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
-	f.resetProposerBoost(currentSlot)
+	f.proposerBoostRoot.Store(common.Hash{})
 	if f.computeSlotsSinceEpochStart(currentSlot) == 0 {
 		f.promoteUnrealizedCheckpoints(f.computeEpochAtSlot(currentSlot))
 	}
@@ -172,17 +181,6 @@ func (f *ForkChoiceStore) promoteUnrealizedCheckpoints(epoch uint64) {
 	}
 }
 
-// resetProposerBoost runs the proposer boost reset of a slot start once. A tick advances the time
-// before it takes f.mu, so its reset can come after the reset of a later slot, or after a block
-// import admitted at the new time, which resets the boost for the store slot first.
-func (f *ForkChoiceStore) resetProposerBoost(slot uint64) {
-	if slot <= f.proposerBoostResetSlot {
-		return
-	}
-	f.proposerBoostRoot.Store(common.Hash{})
-	f.proposerBoostResetSlot = slot
-}
-
 func (f *ForkChoiceStore) nearChainTip(slot uint64) bool {
 	return f.highestSeen.Load()+2*f.beaconCfg.SlotsPerEpoch >= slot
 }
@@ -196,7 +194,6 @@ func (f *ForkChoiceStore) SetTimeForSpecTest(timeMs uint64) {
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.proposerBoostRoot.Store(common.Hash{})
-	f.proposerBoostResetSlot = f.slotAtTimeMs(timeMs)
 	f.slotStartsRunThrough = f.slotAtTimeMs(timeMs)
 	f.checkpointPromotionEpoch = f.computeEpochAtSlot(f.slotAtTimeMs(timeMs))
 }

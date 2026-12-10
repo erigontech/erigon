@@ -57,9 +57,7 @@ func (f *ForkChoiceStore) lockStoreForHead(try bool) (uint64, bool) {
 			f.mu.Unlock()
 			return 0, false
 		}
-		// The slot is read after the drop, so it covers every dropped slot start.
-		f.deferredSlotStarts.drop()
-		f.runSlotStartsThroughLocked(f.Slot())
+		f.runSlotStartsToStoreSlotLocked()
 	}
 	return f.slotStartsRunThrough, true
 }
