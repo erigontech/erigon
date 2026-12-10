@@ -692,6 +692,73 @@ func TestGasChangeV2CreateCollision(t *testing.T) {
 	}, recorder.changes)
 }
 
+func TestGasChangeV2ProtocolVerifierCall(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
+	gas := mdgas.MdGas{Execution: 10_000, State: 50}
+	for _, op := range []OpCode{CALL, CALLCODE, DELEGATECALL, STATICCALL} {
+		t.Run(op.String(), func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			recorder := &gasTraceRecorder{t: t}
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+			var left mdgas.MdGas
+			var err error
+			switch op {
+			case CALL:
+				_, left, _, err = evm.Call(accounts.ZeroAddress, verifier, nil, gas, uint256.Int{}, false)
+			case CALLCODE:
+				_, left, _, err = evm.CallCode(accounts.ZeroAddress, verifier, nil, gas, uint256.Int{})
+			case DELEGATECALL:
+				_, left, _, err = evm.DelegateCall(accounts.ZeroAddress, accounts.ZeroAddress, verifier, nil, uint256.Int{}, gas)
+			case STATICCALL:
+				_, left, _, err = evm.StaticCall(accounts.ZeroAddress, verifier, nil, gas)
+			}
+			require.ErrorIs(t, err, ErrProtocolVerifierCall)
+			require.Equal(t, mdgas.MdGas{State: gas.State}, left)
+			require.Equal(t, []gasChange{
+				{new: gas, reason: tracing.GasChangeCallInitialBalance},
+				{old: gas, new: left, reason: tracing.GasChangeCallFailedExecution},
+				{old: left, reason: tracing.GasChangeCallLeftOverReturned},
+			}, recorder.changes)
+		})
+	}
+}
+
+func TestGasChangeV2ContractProof(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	target := common.HexToAddress("0x1000")
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		err     error
+		unspent uint64
+		reason  tracing.GasChangeReason
+	}{
+		{"success", []byte{byte(PUSH0), byte(STOP)}, nil, 6_998, tracing.GasChangeCallProof},
+		{"exceptional halt", []byte{byte(PUSH0), byte(INVALID)}, &ErrInvalidOpCode{}, 6_998, tracing.GasChangeCallFailedExecution},
+		{"empty verifier", nil, ErrExecutionReverted, 7_000, tracing.GasChangeCallFailedExecution},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(accounts.InternAddress(target), tc.code, tracing.CodeChangeUnspecified))
+			recorder := &gasTraceRecorder{t: t}
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+			frame := (types.FrameClaim{Verifier: target, Key: common.Hash{1}}).ProofFrame(nil, 10_000)
+			evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{frame}}, uint256.Int{})
+			_, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.err)
+			require.Zero(t, left)
+			require.Equal(t, gasChange{old: frame.Limits, new: mdgas.MdGas{Execution: 7_000}, reason: tracing.GasChangeCallFrameEntry}, recorder.changes[1])
+			last := recorder.changes[len(recorder.changes)-1]
+			require.Equal(t, gasChange{old: mdgas.MdGas{Execution: tc.unspent}, reason: tc.reason}, last)
+		})
+	}
+}
+
 func TestGasChangeV2ChildRefill(t *testing.T) {
 	for _, revert := range []bool{false, true} {
 		t.Run(map[bool]string{false: "success", true: "revert"}[revert], func(t *testing.T) {

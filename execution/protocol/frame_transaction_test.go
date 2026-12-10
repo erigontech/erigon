@@ -1258,8 +1258,6 @@ func prependSenderProof(t *testing.T, tx *types.FrameTransaction, key *ecdsa.Pri
 	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 }
 
-// A tracer with only a gas-change hook sees the frame gas of default verification and of a frame that fails
-// before its EVM call.
 func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	t.Parallel()
 	key, err := crypto.GenerateKey()
@@ -1287,6 +1285,10 @@ func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
 	_, err = applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
+	require.Contains(t, changes, change{3_100, 3_000, tracing.GasChangeCallFrameEntry})
+	require.Contains(t, changes, change{3_000, 0, tracing.GasChangeCallProof})
 	require.Contains(t, changes, change{0, 100, tracing.GasChangeCallInitialBalance})
+	require.Contains(t, changes, change{100, 0, tracing.GasChangeCallFrameEntry})
 	require.Contains(t, changes, change{0, 1, tracing.GasChangeCallInitialBalance})
+	require.Contains(t, changes, change{1, 0, tracing.GasChangeCallFailedExecution})
 }
