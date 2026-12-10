@@ -65,10 +65,10 @@ func TestEIP8483ExecutionRequestsRoot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 			if tc.validator != nil {
-				requests.ValidatorPQRegistrationRequests.Append(tc.validator)
+				requests.ValidatorPQRegistrations.Append(tc.validator)
 			}
 			if tc.builder != nil {
-				requests.BuilderPQRegistrationRequests.Append(tc.builder)
+				requests.BuilderPQRegistrations.Append(tc.builder)
 			}
 			root, err := requests.HashSSZ()
 			require.NoError(t, err)
@@ -90,18 +90,18 @@ func TestEIP8483ExecutionRequests(t *testing.T) {
 	seqBytes(data[:])
 	cfg := clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
-	requests.ValidatorPQRegistrationRequests.Append(&solid.ValidatorPQRegistrationRequest{
+	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{
 		SourceAddress: address, ValidatorPubkey: pubkey, PQData: data,
 	})
-	requests.BuilderPQRegistrationRequests.Append(&solid.BuilderPQRegistrationRequest{
+	requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{
 		SourceAddress: address, BuilderPubkey: pubkey, PQData: hash,
 	})
 	encoded, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
 	decoded := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 	require.NoError(t, decoded.DecodeSSZStrict(encoded, int(clparams.EIP8483Version)))
-	require.Equal(t, requests.ValidatorPQRegistrationRequests.Get(0), decoded.ValidatorPQRegistrationRequests.Get(0))
-	require.Equal(t, requests.BuilderPQRegistrationRequests.Get(0), decoded.BuilderPQRegistrationRequests.Get(0))
+	require.Equal(t, requests.ValidatorPQRegistrations.Get(0), decoded.ValidatorPQRegistrations.Get(0))
+	require.Equal(t, requests.BuilderPQRegistrations.Get(0), decoded.BuilderPQRegistrations.Get(0))
 
 	root, err := requests.HashSSZ()
 	require.NoError(t, err)
@@ -113,8 +113,8 @@ func TestEIP8483ExecutionRequests(t *testing.T) {
 	require.Equal(t, byte(0x06), requestList[1][0])
 	decodedList, err := DecodeExecutionRequestsList(&cfg, requestList, clparams.EIP8483Version)
 	require.NoError(t, err)
-	require.Equal(t, requests.ValidatorPQRegistrationRequests.Get(0), decodedList.ValidatorPQRegistrationRequests.Get(0))
-	require.Equal(t, requests.BuilderPQRegistrationRequests.Get(0), decodedList.BuilderPQRegistrationRequests.Get(0))
+	require.Equal(t, requests.ValidatorPQRegistrations.Get(0), decodedList.ValidatorPQRegistrations.Get(0))
+	require.Equal(t, requests.BuilderPQRegistrations.Get(0), decodedList.BuilderPQRegistrations.Get(0))
 
 	jsonData, err := json.Marshal(requests)
 	require.NoError(t, err)
@@ -124,12 +124,12 @@ func TestEIP8483ExecutionRequests(t *testing.T) {
 	require.NotContains(t, string(jsonData), `"builder_pq_registration_requests"`)
 	jsonDecoded := NewExecutionRequestsWithVersion(&cfg, clparams.EIP8483Version)
 	require.NoError(t, json.Unmarshal(jsonData, jsonDecoded))
-	require.Equal(t, 1, jsonDecoded.ValidatorPQRegistrationRequests.Len())
-	require.Equal(t, 1, jsonDecoded.BuilderPQRegistrationRequests.Len())
+	require.Equal(t, 1, jsonDecoded.ValidatorPQRegistrations.Len())
+	require.Equal(t, 1, jsonDecoded.BuilderPQRegistrations.Len())
 
 	pq := NewExecutionRequestsWithVersion(&cfg, clparams.PQVersion)
-	require.Nil(t, pq.ValidatorPQRegistrationRequests)
-	require.Nil(t, pq.BuilderPQRegistrationRequests)
+	require.Nil(t, pq.ValidatorPQRegistrations)
+	require.Nil(t, pq.BuilderPQRegistrations)
 	_, err = DecodeExecutionRequestsList(&cfg, []hexutil.Bytes{requestList[0]}, clparams.PQVersion)
 	require.ErrorContains(t, err, "outside eip8483")
 }
@@ -145,12 +145,12 @@ func TestEIP8483RequestLimits(t *testing.T) {
 	}{
 		{"validator", int(cfg.MaxValidatorPqRegistrationRequestsPerPayload), func(r *ExecutionRequests, count int) {
 			for range count {
-				r.ValidatorPQRegistrationRequests.Append(&solid.ValidatorPQRegistrationRequest{})
+				r.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
 			}
 		}},
 		{"builder", int(cfg.MaxBuilderPqRegistrationRequestsPerPayload), func(r *ExecutionRequests, count int) {
 			for range count {
-				r.BuilderPQRegistrationRequests.Append(&solid.BuilderPQRegistrationRequest{})
+				r.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{})
 			}
 		}},
 	} {

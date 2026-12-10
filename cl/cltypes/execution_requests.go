@@ -24,13 +24,13 @@ var (
 // Electra defines deposits, withdrawals, and consolidations. Gloas adds builder
 // deposits and exits. EIP-8483 adds validator and builder PQ registrations.
 type ExecutionRequests struct {
-	Deposits                        *solid.ListSSZ[*solid.DepositRequest]                 `json:"deposits"`
-	Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]              `json:"withdrawals"`
-	Consolidations                  *solid.ListSSZ[*solid.ConsolidationRequest]           `json:"consolidations"`
-	BuilderDeposits                 *solid.ListSSZ[*solid.BuilderDepositRequest]          `json:"builder_deposits"`
-	BuilderExits                    *solid.ListSSZ[*solid.BuilderExitRequest]             `json:"builder_exits"`
-	ValidatorPQRegistrationRequests *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] `json:"validator_pq_registrations"`
-	BuilderPQRegistrationRequests   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations"`
+	Deposits                 *solid.ListSSZ[*solid.DepositRequest]                 `json:"deposits"`
+	Withdrawals              *solid.ListSSZ[*solid.WithdrawalRequest]              `json:"withdrawals"`
+	Consolidations           *solid.ListSSZ[*solid.ConsolidationRequest]           `json:"consolidations"`
+	BuilderDeposits          *solid.ListSSZ[*solid.BuilderDepositRequest]          `json:"builder_deposits"`
+	BuilderExits             *solid.ListSSZ[*solid.BuilderExitRequest]             `json:"builder_exits"`
+	ValidatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] `json:"validator_pq_registrations"`
+	BuilderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations"`
 
 	cfg     *clparams.BeaconChainConfig
 	version clparams.StateVersion
@@ -92,11 +92,11 @@ func (e *ExecutionRequests) ensureLists() {
 		e.BuilderExits = solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if e.ValidatorPQRegistrationRequests == nil {
-			e.ValidatorPQRegistrationRequests = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest), solid.SizeValidatorPQRegistrationRequest)
+		if e.ValidatorPQRegistrations == nil {
+			e.ValidatorPQRegistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest), solid.SizeValidatorPQRegistrationRequest)
 		}
-		if e.BuilderPQRegistrationRequests == nil {
-			e.BuilderPQRegistrationRequests = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest), solid.SizeBuilderPQRegistrationRequest)
+		if e.BuilderPQRegistrations == nil {
+			e.BuilderPQRegistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest), solid.SizeBuilderPQRegistrationRequest)
 		}
 	}
 }
@@ -117,7 +117,7 @@ func (e *ExecutionRequests) EncodingSizeSSZ() int {
 		size += 2*dynamicOffsetSize + e.BuilderDeposits.EncodingSizeSSZ() + e.BuilderExits.EncodingSizeSSZ()
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		size += 2*dynamicOffsetSize + e.ValidatorPQRegistrationRequests.EncodingSizeSSZ() + e.BuilderPQRegistrationRequests.EncodingSizeSSZ()
+		size += 2*dynamicOffsetSize + e.ValidatorPQRegistrations.EncodingSizeSSZ() + e.BuilderPQRegistrations.EncodingSizeSSZ()
 	}
 	return size
 }
@@ -128,7 +128,7 @@ func (e *ExecutionRequests) getSchema() []any {
 		fields = append(fields, e.BuilderDeposits, e.BuilderExits)
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		fields = append(fields, e.ValidatorPQRegistrationRequests, e.BuilderPQRegistrationRequests)
+		fields = append(fields, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
 	}
 	return fields
 }
@@ -159,8 +159,8 @@ func (e *ExecutionRequests) initializeDecodeLists(version int) {
 		e.BuilderExits = nil
 	}
 	if (e.effectiveVersion() == clparams.EIP8483Version) != (decodedVersion == clparams.EIP8483Version) {
-		e.ValidatorPQRegistrationRequests = nil
-		e.BuilderPQRegistrationRequests = nil
+		e.ValidatorPQRegistrations = nil
+		e.BuilderPQRegistrations = nil
 	}
 	e.version = decodedVersion
 	e.ensureLists()
@@ -210,17 +210,17 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 		return true
 	})
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		e.ValidatorPQRegistrationRequests.Range(func(_ int, request *solid.ValidatorPQRegistrationRequest, _ int) bool {
+		e.ValidatorPQRegistrations.Range(func(_ int, request *solid.ValidatorPQRegistrationRequest, _ int) bool {
 			if request != nil {
 				copied := *request
-				out.ValidatorPQRegistrationRequests.Append(&copied)
+				out.ValidatorPQRegistrations.Append(&copied)
 			}
 			return true
 		})
-		e.BuilderPQRegistrationRequests.Range(func(_ int, request *solid.BuilderPQRegistrationRequest, _ int) bool {
+		e.BuilderPQRegistrations.Range(func(_ int, request *solid.BuilderPQRegistrationRequest, _ int) bool {
 			if request != nil {
 				copied := *request
-				out.BuilderPQRegistrationRequests.Append(&copied)
+				out.BuilderPQRegistrations.Append(&copied)
 			}
 			return true
 		})
@@ -256,11 +256,11 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	if e.effectiveVersion() != clparams.EIP8483Version {
 		return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
 	}
-	validatorPQRegistrations, err := e.ValidatorPQRegistrationRequests.HashSSZProgressive(nil)
+	validatorPQRegistrations, err := e.ValidatorPQRegistrations.HashSSZProgressive(nil)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	builderPQRegistrations, err := e.BuilderPQRegistrationRequests.HashSSZProgressive(nil)
+	builderPQRegistrations, err := e.BuilderPQRegistrations.HashSSZProgressive(nil)
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -288,10 +288,10 @@ func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) e
 		return fmt.Errorf("builder exits: %w", err)
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if err := e.ValidatorPQRegistrationRequests.ValidateBounds(int(cfg.MaxValidatorPqRegistrationRequestsPerPayload)); err != nil {
+		if err := e.ValidatorPQRegistrations.ValidateBounds(int(cfg.MaxValidatorPqRegistrationRequestsPerPayload)); err != nil {
 			return fmt.Errorf("validator PQ registrations: %w", err)
 		}
-		if err := e.BuilderPQRegistrationRequests.ValidateBounds(int(cfg.MaxBuilderPqRegistrationRequestsPerPayload)); err != nil {
+		if err := e.BuilderPQRegistrations.ValidateBounds(int(cfg.MaxBuilderPqRegistrationRequestsPerPayload)); err != nil {
 			return fmt.Errorf("builder PQ registrations: %w", err)
 		}
 	}
@@ -315,10 +315,10 @@ func (e *ExecutionRequests) validateListsPresent() error {
 		return errors.New("nil builder exit requests")
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if e.ValidatorPQRegistrationRequests == nil {
+		if e.ValidatorPQRegistrations == nil {
 			return errors.New("nil validator PQ registration requests")
 		}
-		if e.BuilderPQRegistrationRequests == nil {
+		if e.BuilderPQRegistrations == nil {
 			return errors.New("nil builder PQ registration requests")
 		}
 	}
@@ -342,10 +342,10 @@ func (e *ExecutionRequests) validateListElements() error {
 		return err
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if err := solid.RangeErr(e.ValidatorPQRegistrationRequests, rejectNilRequest("validator PQ registration", func(request *solid.ValidatorPQRegistrationRequest) bool { return request == nil })); err != nil {
+		if err := solid.RangeErr(e.ValidatorPQRegistrations, rejectNilRequest("validator PQ registration", func(request *solid.ValidatorPQRegistrationRequest) bool { return request == nil })); err != nil {
 			return err
 		}
-		return solid.RangeErr(e.BuilderPQRegistrationRequests, rejectNilRequest("builder PQ registration", func(request *solid.BuilderPQRegistrationRequest) bool { return request == nil }))
+		return solid.RangeErr(e.BuilderPQRegistrations, rejectNilRequest("builder PQ registration", func(request *solid.BuilderPQRegistrationRequest) bool { return request == nil }))
 	}
 	return nil
 }
@@ -370,10 +370,10 @@ func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		if err := e.ValidatorPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest)); err != nil {
+		if err := e.ValidatorPQRegistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest)); err != nil {
 			return fmt.Errorf("validator PQ registrations exceed decoder resource limit: %w", err)
 		}
-		if err := e.BuilderPQRegistrationRequests.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest)); err != nil {
+		if err := e.BuilderPQRegistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest)); err != nil {
 			return fmt.Errorf("builder PQ registrations exceed decoder resource limit: %w", err)
 		}
 	}
@@ -390,13 +390,13 @@ func rejectNilRequest[T solid.EncodableHashableSSZ](name string, isNil func(T) b
 }
 
 type executionRequestsJSON struct {
-	Deposits                        *solid.ListSSZ[*solid.DepositRequest]                 `json:"deposits"`
-	Withdrawals                     *solid.ListSSZ[*solid.WithdrawalRequest]              `json:"withdrawals"`
-	Consolidations                  *solid.ListSSZ[*solid.ConsolidationRequest]           `json:"consolidations"`
-	BuilderDeposits                 *solid.ListSSZ[*solid.BuilderDepositRequest]          `json:"builder_deposits,omitempty"`
-	BuilderExits                    *solid.ListSSZ[*solid.BuilderExitRequest]             `json:"builder_exits,omitempty"`
-	ValidatorPQRegistrationRequests *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] `json:"validator_pq_registrations,omitempty"`
-	BuilderPQRegistrationRequests   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations,omitempty"`
+	Deposits                 *solid.ListSSZ[*solid.DepositRequest]                 `json:"deposits"`
+	Withdrawals              *solid.ListSSZ[*solid.WithdrawalRequest]              `json:"withdrawals"`
+	Consolidations           *solid.ListSSZ[*solid.ConsolidationRequest]           `json:"consolidations"`
+	BuilderDeposits          *solid.ListSSZ[*solid.BuilderDepositRequest]          `json:"builder_deposits,omitempty"`
+	BuilderExits             *solid.ListSSZ[*solid.BuilderExitRequest]             `json:"builder_exits,omitempty"`
+	ValidatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] `json:"validator_pq_registrations,omitempty"`
+	BuilderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations,omitempty"`
 }
 
 func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
@@ -414,26 +414,26 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 		newBuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
 	}
 	c := executionRequestsJSON{
-		Deposits:                        newDeposits,
-		Withdrawals:                     newWithdrawals,
-		Consolidations:                  newConsolidations,
-		BuilderDeposits:                 newBuilderDeposits,
-		BuilderExits:                    newBuilderExits,
-		ValidatorPQRegistrationRequests: solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest), solid.SizeValidatorPQRegistrationRequest),
-		BuilderPQRegistrationRequests:   solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest), solid.SizeBuilderPQRegistrationRequest),
+		Deposits:                 newDeposits,
+		Withdrawals:              newWithdrawals,
+		Consolidations:           newConsolidations,
+		BuilderDeposits:          newBuilderDeposits,
+		BuilderExits:             newBuilderExits,
+		ValidatorPQRegistrations: solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest), solid.SizeValidatorPQRegistrationRequest),
+		BuilderPQRegistrations:   solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest), solid.SizeBuilderPQRegistrationRequest),
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return err
 	}
 	if e.effectiveVersion() != clparams.EIP8483Version {
-		if c.ValidatorPQRegistrationRequests != nil && c.ValidatorPQRegistrationRequests.Len() > 0 {
+		if c.ValidatorPQRegistrations != nil && c.ValidatorPQRegistrations.Len() > 0 {
 			return errors.New("validator_pq_registrations must be empty outside EIP-8483")
 		}
-		if c.BuilderPQRegistrationRequests != nil && c.BuilderPQRegistrationRequests.Len() > 0 {
+		if c.BuilderPQRegistrations != nil && c.BuilderPQRegistrations.Len() > 0 {
 			return errors.New("builder_pq_registrations must be empty outside EIP-8483")
 		}
-		c.ValidatorPQRegistrationRequests = nil
-		c.BuilderPQRegistrationRequests = nil
+		c.ValidatorPQRegistrations = nil
+		c.BuilderPQRegistrations = nil
 	}
 	c.Deposits = coalesceExecutionRequestList(c.Deposits, newDeposits)
 	c.Withdrawals = coalesceExecutionRequestList(c.Withdrawals, newWithdrawals)
@@ -486,8 +486,8 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	e.Consolidations = c.Consolidations
 	e.BuilderDeposits = c.BuilderDeposits
 	e.BuilderExits = c.BuilderExits
-	e.ValidatorPQRegistrationRequests = c.ValidatorPQRegistrationRequests
-	e.BuilderPQRegistrationRequests = c.BuilderPQRegistrationRequests
+	e.ValidatorPQRegistrations = c.ValidatorPQRegistrations
+	e.BuilderPQRegistrations = c.BuilderPQRegistrations
 	e.ensureLists()
 	if e.effectiveVersion() < clparams.GloasVersion && (e.BuilderDeposits.Len() > 0 || e.BuilderExits.Len() > 0) {
 		return errors.New("builder execution requests before gloas")
@@ -514,8 +514,8 @@ func (e *ExecutionRequests) MarshalJSON() ([]byte, error) {
 		fields.BuilderExits = e.BuilderExits
 	}
 	if e.effectiveVersion() == clparams.EIP8483Version {
-		fields.ValidatorPQRegistrationRequests = e.ValidatorPQRegistrationRequests
-		fields.BuilderPQRegistrationRequests = e.BuilderPQRegistrationRequests
+		fields.ValidatorPQRegistrations = e.ValidatorPQRegistrations
+		fields.BuilderPQRegistrations = e.BuilderPQRegistrations
 	}
 	return json.Marshal(fields)
 }
@@ -564,14 +564,14 @@ func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hex
 			if version != clparams.EIP8483Version {
 				return nil, errors.New("validator PQ registration request outside eip8483")
 			}
-			if err := out.ValidatorPQRegistrationRequests.DecodeSSZ(data, int(version)); err != nil {
+			if err := out.ValidatorPQRegistrations.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
 		case byte(cfg.BuilderPqRegistrationRequestType):
 			if version != clparams.EIP8483Version {
 				return nil, errors.New("builder PQ registration request outside eip8483")
 			}
-			if err := out.BuilderPQRegistrationRequests.DecodeSSZ(data, int(version)); err != nil {
+			if err := out.BuilderPQRegistrations.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
 		default:

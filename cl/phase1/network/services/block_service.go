@@ -1127,7 +1127,7 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 		return errors.New("missing execution request list")
 	}
 	if requests.Version() == clparams.EIP8483Version &&
-		(requests.ValidatorPQRegistrationRequests == nil || requests.BuilderPQRegistrationRequests == nil) {
+		(requests.ValidatorPQRegistrations == nil || requests.BuilderPQRegistrations == nil) {
 		return errors.New("missing EIP-8483 execution request list")
 	}
 	type limitCheck struct {
@@ -1143,8 +1143,8 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 	}
 	if requests.Version() == clparams.EIP8483Version {
 		checks = append(checks,
-			limitCheck{"validator PQ registrations", requests.ValidatorPQRegistrationRequests.Len(), cfg.MaxValidatorPqRegistrationRequestsPerPayload},
-			limitCheck{"builder PQ registrations", requests.BuilderPQRegistrationRequests.Len(), cfg.MaxBuilderPqRegistrationRequestsPerPayload},
+			limitCheck{"validator PQ registrations", requests.ValidatorPQRegistrations.Len(), cfg.MaxValidatorPqRegistrationRequestsPerPayload},
+			limitCheck{"builder PQ registrations", requests.BuilderPQRegistrations.Len(), cfg.MaxBuilderPqRegistrationRequestsPerPayload},
 		)
 	}
 	for _, check := range checks {

@@ -1114,10 +1114,10 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 		}
 	}
 	if r.effectiveVersion() == clparams.EIP8483Version {
-		if r.ValidatorPQRegistrationRequests != nil && !appendRequests(byte(beaconCfg.ValidatorPqRegistrationRequestType), r.ValidatorPQRegistrationRequests) {
+		if r.ValidatorPQRegistrations != nil && !appendRequests(byte(beaconCfg.ValidatorPqRegistrationRequestType), r.ValidatorPQRegistrations) {
 			return nil
 		}
-		if r.BuilderPQRegistrationRequests != nil && !appendRequests(byte(beaconCfg.BuilderPqRegistrationRequestType), r.BuilderPQRegistrationRequests) {
+		if r.BuilderPQRegistrations != nil && !appendRequests(byte(beaconCfg.BuilderPqRegistrationRequestType), r.BuilderPQRegistrations) {
 			return nil
 		}
 	}
