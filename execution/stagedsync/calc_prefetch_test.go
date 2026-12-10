@@ -283,10 +283,7 @@ func (db *blockingBranchPrefetchDB) waitRead(t *testing.T) {
 }
 
 func (db *blockingBranchPrefetchDB) BeginRo(ctx context.Context) (kv.Tx, error) {
-	return db.wrap(db.TemporalRoDB.BeginTemporalRo(ctx))
-}
-
-func (db *blockingBranchPrefetchDB) wrap(tx kv.TemporalTx, err error) (kv.Tx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // The caller owns the returned transaction.
 	if err != nil {
 		return nil, err
 	}
