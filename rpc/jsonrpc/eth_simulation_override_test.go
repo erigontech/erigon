@@ -247,6 +247,8 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		Calls:          []ethapi.CallArgs{{From: &testAddr, Gas: &gas, Input: &empty}},
 	}
 	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
+	zeroed := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{{31: 1}: {}, {31: 2}: {31: 9}}}}}
+	kept := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {StateDiff: &map[common.Hash]common.Hash{{31: 1}: {31: 1}}}}}
 	scenarios := []struct {
 		name   string
 		blocks []SimulatedBlock
@@ -259,6 +261,8 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		{"base value written after the removal", []SimulatedBlock{replaced, run(sstore(1, 1)), read(1)}, 1},
 		{"zero written after the removal", []SimulatedBlock{replaced, run(sstore(1, 0)), read(1)}, 0},
 		{"removed twice", []SimulatedBlock{replaced, run(sstore(2, 7)), deleted, read(2)}, 0},
+		{"state override zeroes a base slot", []SimulatedBlock{zeroed, read(1)}, 0},
+		{"base value kept, then removed", []SimulatedBlock{kept, deleted, read(1)}, 0},
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}}
 	results := map[bool]map[string]SimulationResult{}
