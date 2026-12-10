@@ -1216,6 +1216,9 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	slot := (cfg.FuluForkEpoch + 1) * cfg.SlotsPerEpoch
 	fuluBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
 	fuluBlock.Block.Slot = slot
+	var encoded bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&encoded, fuluBlock, fuluDigest[:]...))
+	fuluChunk := encoded.Bytes()
 	gloasBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
 	gloasBlock.Block.Slot = slot
 	newClient := func(response []byte) (*BeaconRpcP2P, *blockResponseSentinel) {
@@ -1224,9 +1227,7 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	}
 
 	t.Run("asks the given peer for the range", func(t *testing.T) {
-		var response bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		client, sentinel := newClient(response.Bytes())
+		client, sentinel := newClient(fuluChunk)
 
 		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot, 5)
 
@@ -1255,9 +1256,7 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	})
 
 	t.Run("uses the peer-count grace for an out-of-range block", func(t *testing.T) {
-		var response bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		client, sentinel := newClient(response.Bytes())
+		client, sentinel := newClient(fuluChunk)
 
 		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot+1, 1)
 
@@ -1269,11 +1268,8 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 	})
 
 	t.Run("rejects more chunks than requested", func(t *testing.T) {
-		var response bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		require.NoError(t, response.WriteByte(0))
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
-		client, sentinel := newClient(response.Bytes())
+		twoChunks := bytes.Join([][]byte{fuluChunk, fuluChunk}, []byte{0})
+		client, sentinel := newClient(twoChunks)
 
 		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot, 1)
 

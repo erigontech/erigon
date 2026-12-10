@@ -105,9 +105,8 @@ const (
 	maxAncestorLookupRequests = 4
 )
 
-// fetchBlocksFromReqResp retrieves blocks starting from a specified block number and continues for a given count.
-// It sends a request to fetch the blocks, verifies the associated blobs, and inserts them into the blob store.
-// It returns a PeeredObject containing the blocks and the peer ID, or an error if something goes wrong.
+// fetchBlocksFromReqResp requests blocks for a slot range, retrying on error while the context is active.
+// It returns the blocks with the responding peer's ID, or nil for an empty reply.
 func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count uint64) (*peers.PeeredObject[[]*cltypes.SignedBeaconBlock], error) {
 	blocks, pid, err := cfg.rpc.SendBeaconBlocksByRangeReq(ctx, from, count)
 	for err != nil {

@@ -104,7 +104,6 @@ func processDownloadedBlockBatches(
 		}
 
 		// Overlapping batches can revisit a checkpoint slot with a different root.
-		// Skip the restart checkpoint if this root was canonical at that slot before import.
 		if !wasCanonicalBeforeImport && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			st, err := cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
 			if err != nil {
