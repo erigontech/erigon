@@ -45,6 +45,10 @@ func TestBuildConstraints(t *testing.T) {
 		{"freebsd", "amd64", true, []string{"leanvm"}, false},
 		{"windows", "arm64", true, []string{"leanvm"}, false},
 		{"windows", "386", true, []string{"leanvm"}, false},
+		{"android", "arm64", true, []string{"leanvm"}, false},
+		{"android", "amd64", true, []string{"leanvm"}, false},
+		{"ios", "arm64", true, []string{"leanvm"}, false},
+		{"ios", "amd64", true, []string{"leanvm"}, false},
 		{"linux", "amd64", true, nil, false},
 		{"linux", "amd64", false, []string{"leanvm"}, false},
 	} {
