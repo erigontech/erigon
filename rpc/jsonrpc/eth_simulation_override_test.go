@@ -157,7 +157,8 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 	}
 }
 
-// With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size.
+// With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
+// override still is: the wipe holds every storage branch record, and the override costs the caller no gas.
 func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
@@ -178,18 +179,19 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	for _, removal := range []struct {
-		name  string
-		block SimulatedBlock
+		name    string
+		block   SimulatedBlock
+		limited bool
 	}{
 		{"deleted", SimulatedBlock{
 			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
 			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}},
+		}, false},
 		{"created over", SimulatedBlock{
 			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
 			Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
-		}},
-		{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}},
+		}, false},
+		{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}, true},
 	} {
 		for _, base := range simulateBases {
 			t.Run(removal.name+"/"+base.name, func(t *testing.T) {
@@ -200,6 +202,10 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 						Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
 					},
 				}}, base.base)
+				if removal.limited {
+					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
+					return
+				}
 				require.NoError(t, err)
 				require.Len(t, result, 2)
 				for _, c := range result[0].Calls {
