@@ -39,7 +39,7 @@ require (
 	github.com/elastic/go-freelru v0.16.0
 	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.1.1
-	github.com/erigontech/mdbx-go v0.44.2-0.20261209122810-bb1814ead72c
+	github.com/erigontech/mdbx-go v0.44.2-0.20261210084428-8f6178b8c395
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
