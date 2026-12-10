@@ -44,55 +44,34 @@ func TestGetShuffledIndicies(t *testing.T) {
 	mainShuffle := []uint32{1, 2, 3}
 	lookaheadShuffle := []uint32{3, 2, 1}
 
-	t.Run("skips when MinSeedLookahead or MaxSeedLookahead is zero", func(t *testing.T) {
+	t.Run("rejects invalid config and epoch below two", func(t *testing.T) {
+		minZeroCfg := clparams.MainnetBeaconConfig
+		minZeroCfg.MinSeedLookahead = 0
+		maxZeroCfg := clparams.MainnetBeaconConfig
+		maxZeroCfg.MaxSeedLookahead = 0
+		validCfg := clparams.MainnetBeaconConfig
+
 		cases := []struct {
-			name string
-			min  uint64
-			max  uint64
+			name   string
+			config *clparams.BeaconChainConfig
+			epoch  uint64
 		}{
-			{name: "MinSeedLookahead zero", min: 0, max: clparams.MainnetBeaconConfig.MaxSeedLookahead},
-			{name: "MaxSeedLookahead zero", min: 1, max: 0},
+			{name: "nil config", config: nil, epoch: 2},
+			{name: "MinSeedLookahead zero", config: &minZeroCfg, epoch: 2},
+			{name: "MaxSeedLookahead zero", config: &maxZeroCfg, epoch: 2},
+			{name: "epoch zero", config: &validCfg, epoch: 0},
+			{name: "epoch one", config: &validCfg, epoch: 1},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				useFreshCaches(t)
-				cfg := clparams.MainnetBeaconConfig
-				cfg.MinSeedLookahead = tc.min
-				cfg.MaxSeedLookahead = tc.max
-				caches.ShuffledIndiciesCacheGlobal.Put(2, blockRoot, mainShuffle)
-				caches.LookaheadShuffledIndiciesCacheGlobal.Put(2, stateRoot, lookaheadShuffle)
-
-				called := false
-				got, ok := caches.GetShuffledIndicies(&cfg, 2, func(uint64) (common.Hash, common.Hash, bool) {
-					called = true
-					return blockRoot, stateRoot, true
+				got, ok := caches.GetShuffledIndicies(tc.config, tc.epoch, func(uint64) (common.Hash, common.Hash, bool) {
+					t.Fatal("callback must not run")
+					return common.Hash{}, common.Hash{}, false
 				})
 				require.False(t, ok)
 				require.Nil(t, got)
-				require.False(t, called)
 			})
 		}
-	})
-
-	t.Run("rejects epoch below two and nil config", func(t *testing.T) {
-		useFreshCaches(t)
-		cfg := clparams.MainnetBeaconConfig
-		for _, epoch := range []uint64{0, 1} {
-			caches.ShuffledIndiciesCacheGlobal.Put(epoch, blockRoot, mainShuffle)
-			got, ok := caches.GetShuffledIndicies(&cfg, epoch, func(uint64) (common.Hash, common.Hash, bool) {
-				t.Fatal("callback must not run")
-				return common.Hash{}, common.Hash{}, false
-			})
-			require.False(t, ok)
-			require.Nil(t, got)
-		}
-
-		got, ok := caches.GetShuffledIndicies(nil, 2, func(uint64) (common.Hash, common.Hash, bool) {
-			t.Fatal("callback must not run")
-			return common.Hash{}, common.Hash{}, false
-		})
-		require.False(t, ok)
-		require.Nil(t, got)
 	})
 
 	t.Run("uses expected key slot and prefers main over lookahead", func(t *testing.T) {

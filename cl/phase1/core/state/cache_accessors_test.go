@@ -190,14 +190,6 @@ func newComputeCommitteeTestState(t *testing.T, minSeedLookahead uint64, atDecis
 	const validatorCount = 64
 	indicies := make([]uint32, validatorCount)
 	for i := range validatorCount {
-		var pk [48]byte
-		binary.BigEndian.PutUint64(pk[:], uint64(i))
-		v := solid.NewValidator()
-		v.SetPublicKey(pk)
-		v.SetEffectiveBalance(32_000_000_000)
-		v.SetActivationEpoch(0)
-		v.SetExitEpoch(^uint64(0))
-		require.NoError(t, s.AddValidator(v, 32_000_000_000))
 		indicies[i] = uint32(i)
 	}
 
@@ -231,66 +223,40 @@ func newComputeCommitteeTestState(t *testing.T, minSeedLookahead uint64, atDecis
 	return s, epoch, targetSlot, indicies, mix, decisionRoot, lookaheadRoot
 }
 
-func TestComputeCommitteeSkipsSharedShuffleCacheWhenMinSeedLookaheadIsZero(t *testing.T) {
-	t.Run("main cache", func(t *testing.T) {
-		useFreshShuffledCaches(t)
-		s, epoch, targetSlot, indicies, mix, decisionRoot, _ := newComputeCommitteeTestState(t, 0, false)
-		want := shuffling.ComputeShuffledIndicies(s.BeaconConfig(), mix, make([]uint32, len(indicies)), indicies, targetSlot)
-		planted := make([]uint32, len(indicies))
-		for i := range planted {
-			planted[i] = uint32(len(planted) - 1 - i)
-		}
-		require.NotEqual(t, want, planted)
-		caches.ShuffledIndiciesCacheGlobal.Put(epoch, decisionRoot, planted)
+func TestComputeCommitteeSharedShuffleCacheGate(t *testing.T) {
+	cases := []struct {
+		name             string
+		minSeedLookahead uint64
+		lookaheadCache   bool
+	}{
+		{name: "MinSeedLookahead 0 main cache", minSeedLookahead: 0, lookaheadCache: false},
+		{name: "MinSeedLookahead 0 lookahead cache", minSeedLookahead: 0, lookaheadCache: true},
+		{name: "MinSeedLookahead 1 main cache", minSeedLookahead: 1, lookaheadCache: false},
+		{name: "MinSeedLookahead 1 lookahead cache", minSeedLookahead: 1, lookaheadCache: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFreshShuffledCaches(t)
+			s, epoch, targetSlot, indicies, mix, decisionRoot, lookaheadRoot := newComputeCommitteeTestState(t, tc.minSeedLookahead, tc.lookaheadCache)
+			planted := make([]uint32, len(indicies))
+			for i := range planted {
+				planted[i] = uint32(len(planted) - 1 - i)
+			}
+			if tc.lookaheadCache {
+				caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, planted)
+			} else {
+				caches.ShuffledIndiciesCacheGlobal.Put(epoch, decisionRoot, planted)
+			}
 
-		got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
+			want := planted
+			if tc.minSeedLookahead == 0 {
+				want = shuffling.ComputeShuffledIndicies(s.BeaconConfig(), mix, make([]uint32, len(indicies)), indicies, targetSlot)
+				require.NotEqual(t, want, planted)
+			}
 
-	t.Run("lookahead cache", func(t *testing.T) {
-		useFreshShuffledCaches(t)
-		s, epoch, targetSlot, indicies, mix, _, lookaheadRoot := newComputeCommitteeTestState(t, 0, true)
-		want := shuffling.ComputeShuffledIndicies(s.BeaconConfig(), mix, make([]uint32, len(indicies)), indicies, targetSlot)
-		planted := make([]uint32, len(indicies))
-		for i := range planted {
-			planted[i] = uint32(len(planted) - 1 - i)
-		}
-		require.NotEqual(t, want, planted)
-		caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, planted)
-
-		got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
-}
-
-func TestComputeCommitteeUsesSharedShuffleCacheWhenMinSeedLookaheadIsOne(t *testing.T) {
-	t.Run("main cache", func(t *testing.T) {
-		useFreshShuffledCaches(t)
-		s, epoch, targetSlot, indicies, _, decisionRoot, _ := newComputeCommitteeTestState(t, 1, false)
-		planted := make([]uint32, len(indicies))
-		for i := range planted {
-			planted[i] = uint32(len(planted) - 1 - i)
-		}
-		caches.ShuffledIndiciesCacheGlobal.Put(epoch, decisionRoot, planted)
-
-		got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
-		require.NoError(t, err)
-		require.Equal(t, planted, got)
-	})
-
-	t.Run("lookahead cache", func(t *testing.T) {
-		useFreshShuffledCaches(t)
-		s, epoch, targetSlot, indicies, _, _, lookaheadRoot := newComputeCommitteeTestState(t, 1, true)
-		planted := make([]uint32, len(indicies))
-		for i := range planted {
-			planted[i] = uint32(len(planted) - 1 - i)
-		}
-		caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, planted)
-
-		got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
-		require.NoError(t, err)
-		require.Equal(t, planted, got)
-	})
+			got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
 }
