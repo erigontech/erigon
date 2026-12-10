@@ -99,6 +99,8 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	return list, nil
 }
 
+// firstRemainingJSONByte scans the decoder's buffered bytes, then the body, skipping JSON whitespace
+// and any required comma. Use it only for a final check because it can read past the byte it returns.
 func firstRemainingJSONByte(dec *json.Decoder, body io.Reader, expectComma bool) (byte, error) {
 	const (
 		whitespace   = " \t\r\n"

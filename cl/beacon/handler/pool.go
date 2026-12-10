@@ -45,8 +45,9 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-// Above the largest request the spec allows, about 17 MB: MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE
-// aggregates, each with a full Electra aggregation bitlist.
+// This limit applies to SSZ aggregate batches. With full Electra aggregation bitlists,
+// MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregates take about 17 MB
+// on mainnet. JSON batches use a separate byte budget.
 const maxAggregateAndProofsRequestSize = 32 << 20
 
 const (
@@ -67,16 +68,16 @@ const (
 	aggregateAndProofJSONBytes    = 2 << 10
 	syncCommitteeMessageJSONBytes = 1 << 10
 	contributionAndProofJSONBytes = 2 << 10
-	// The protocol does not bound a batch of BLS-to-execution changes, and the handler validates and gossips
-	// every item whatever the pool holds, so this is a DoS bound well above realistic batches.
+	// The Beacon API leaves the batch size open for BLS-to-execution changes.
+	// This cap bounds the number of changes one request can submit for validation.
 	maxBLSToExecutionChangesPerRequest = 16384
 )
 
 var errJSONBodyLimitExceedsRange = errors.New("request body limit exceeds supported range")
 
-// jsonBodyLimit returns the byte limit of a JSON body that holds at most maxElements elements of elementBytes
-// bytes each. A limit past math.MaxInt64 is rejected because http.MaxBytesReader reads a non-positive limit as
-// zero, which would reject every body.
+// jsonBodyLimit computes a byte budget from the item count, estimated bytes per item, and fixed overhead.
+// The result must fit in an int64 for http.MaxBytesReader. Callers enforce the item count separately
+// because more items can fit within the same byte budget when their encodings are smaller.
 func jsonBodyLimit(overhead, maxElements, elementBytes uint64) (int64, error) {
 	if elementBytes == 0 || maxElements > (math.MaxInt64-overhead)/elementBytes {
 		return 0, errJSONBodyLimitExceedsRange

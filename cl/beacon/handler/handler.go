@@ -528,7 +528,8 @@ func withDefaultBodyLimit(next http.Handler) http.Handler {
 	})
 }
 
-// An endpoint with its own limit can replace the router default. Limits set by an outer server still apply.
+// bodyForExplicitLimit unwraps only the router's default body reader, preserving any limit set by an outer server.
+// Wrapping r.Body directly keeps the router limit in force even when an endpoint allows a larger body.
 func bodyForExplicitLimit(r *http.Request) io.ReadCloser {
 	if body, ok := r.Body.(defaultLimitedBody); ok {
 		return body.original

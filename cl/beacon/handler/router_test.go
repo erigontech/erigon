@@ -99,6 +99,7 @@ func TestBeaconRouterHonorsLargerEndpointLimits(t *testing.T) {
 		block, err := json.Marshal(cltypes.NewDenebSignedBeaconBlock(handler.beaconChainCfg, clparams.FuluVersion))
 		require.NoError(t, err)
 		resp := post("/eth/v2/beacon/blocks", clparams.FuluVersion, block)
+		// The handler reports the missing integration service only after the full body passes the size and decoding checks.
 		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
 		require.Contains(t, resp.Body.String(), "block integration service unavailable")
 	})
