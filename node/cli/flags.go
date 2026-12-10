@@ -96,12 +96,6 @@ var (
 		Name:  "state.stream.disable",
 		Usage: "Disable streaming of state changes from core to RPC daemon",
 	}
-	ExperimentalBALFlag = cli.BoolFlag{
-		Name:  "experimental.bal",
-		Usage: "generate block access list",
-		Value: false,
-	}
-
 	// Throttling Flags
 	SyncLoopThrottleFlag = cli.StringFlag{
 		Name:  "sync.loop.throttle",
@@ -274,7 +268,6 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 	}
 
 	cfg.StateStream = !ctx.Bool(StateStreamDisableFlag.Name)
-	cfg.ExperimentalBAL = ctx.Bool(ExperimentalBALFlag.Name)
 	if bodyCacheLim := ctx.String(BodyCacheLimitFlag.Name); bodyCacheLim != "" {
 		if err := cfg.Sync.BodyCacheLimit.UnmarshalText([]byte(bodyCacheLim)); err != nil {
 			utils.Fatalf("Invalid bodyCacheLimit provided: %v", err)
@@ -359,7 +352,6 @@ func ApplyFlagsForEthConfigCobra(f *pflag.FlagSet, cfg *ethconfig.Config) {
 	}
 
 	cfg.StateStream = !cobraBoolValueOrDefault(f, StateStreamDisableFlag.Name, StateStreamDisableFlag.Value)
-	cfg.ExperimentalBAL = cobraBoolValueOrDefault(f, ExperimentalBALFlag.Name, ExperimentalBALFlag.Value)
 
 	if cobraBoolValueOrDefault(f, utils.ChaosMonkeyFlag.Name, utils.ChaosMonkeyFlag.Value) {
 		cfg.ChaosMonkey = true

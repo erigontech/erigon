@@ -597,7 +597,7 @@ sudo apt install build-essential cmake -y
 
 **1.3 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -705,7 +705,7 @@ Git is a tool that helps download and manage the Erigon source code. To install 
 
 **1.4 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -2375,9 +2375,6 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 
 - `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   - Default: the client version string
-
-- `--experimental.bal`: Generates block access lists.
-  - Default: `false`
 
 - `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   - Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
@@ -8880,7 +8877,7 @@ The Erigon node software is developed in the [erigontech/erigon](https://github.
    cd erigon
    ```
 
-2. Build the project (requires Go 1.27+ and a C++ compiler):
+2. Build the project (requires Go 1.27.4+ and a C++ compiler):
 
    ```bash
    make erigon
