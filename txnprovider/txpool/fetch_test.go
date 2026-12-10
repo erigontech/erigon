@@ -419,6 +419,63 @@ func TestFetchUnwindMissRecoversSender(t *testing.T) {
 	require.Equal(t, sender, restoredSender)
 }
 
+func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
+	ctx, pool, _, _, caller := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	signer := *types.LatestSignerForChainID(&pool.chainID)
+
+	hitKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	missKey1, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	missKey2, err := crypto.GenerateKey()
+	require.NoError(t, err)
+
+	hitTxn := types.MustSignNewTx(hitKey, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	hitSlot := encodeRemoteTxn(t, &TxnSlot{Txn: hitTxn})
+	var pooled TxnSlots
+	pooled.Append(hitSlot, caller[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, pooled)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	miss1Txn := types.MustSignNewTx(missKey1, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	miss1Slot := encodeRemoteTxn(t, &TxnSlot{Txn: miss1Txn})
+
+	badTxn := types.MustSignNewTx(missKey1, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+	badTxn.R.Clear()
+	badSlot := encodeRemoteTxn(t, &TxnSlot{Txn: badTxn})
+
+	miss2Txn := types.MustSignNewTx(missKey2, signer, types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	miss2Slot := encodeRemoteTxn(t, &TxnSlot{Txn: miss2Txn})
+
+	fetch := pool.p2pFetcher
+	_, err = fetch.stateChangesParseCtx.ParseTransaction(badSlot.Rlp, 0, &TxnSlot{}, nil, false, false, nil)
+	require.NoError(t, err)
+
+	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
+	batch.ChangeBatch[0].Direction = remoteproto.Direction_FORWARD
+	batch.ChangeBatch[0].Txs = [][]byte{hitSlot.Rlp, miss1Slot.Rlp, badSlot.Rlp, miss2Slot.Rlp}
+	fetch.collectStateChangeTxns(batch)
+
+	expected := []struct {
+		hash   [32]byte
+		sender common.Address
+	}{
+		{hitSlot.IDHash, caller},
+		{miss1Slot.IDHash, crypto.PubkeyToAddress(missKey1.PublicKey)},
+		{miss2Slot.IDHash, crypto.PubkeyToAddress(missKey2.PublicKey)},
+	}
+	require.Len(t, fetch.pendingTxnChanges, len(expected))
+	for i, want := range expected {
+		change := fetch.pendingTxnChanges[i]
+		require.Equal(t, want.hash, change.txn.IDHash)
+		require.Equal(t, want.sender, common.Address(change.sender))
+		gotSender, ok := change.txn.Txn.GetSender()
+		require.True(t, ok)
+		require.Equal(t, want.sender, gotSender.Value())
+	}
+}
+
 func TestFetchDisconnectParksFrames(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
