@@ -4,14 +4,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/erigontech/erigon/execution/chain"
-
-	"github.com/erigontech/erigon/execution/tracing"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -359,7 +356,7 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	hash := accounts.InternCodeHash([32]byte{0x12, 0x34})
 	r := &codeReader{addr: addr, account: &accounts.Account{CodeHash: hash, Incarnation: 1}, code: code}
 	ts := NewWithVersionMap(r, NewVersionMap(nil))
-	got, err := ts.ResolveCode(addr, &chain.Rules{IsPrague: true})
+	got, err := ts.ResolveCode(addr, true)
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)

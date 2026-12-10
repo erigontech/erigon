@@ -75,11 +75,11 @@ func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameC
 func FrameVerifierGas(verifier common.Address) uint64 {
 	switch verifier {
 	case FrameSecp256k1Verifier:
-		return params.EcrecoverGas
+		return params.Secp256k1VerifyGasEIP8141
 	case FrameP256Verifier:
-		return params.P256VerifyGasEIP7951
+		return params.P256VerifyGasEIP8141
 	case FrameLeanSphincsVerifier:
-		return 13_200
+		return params.LeanSphincsVerifyGas
 	}
 	return 0
 }

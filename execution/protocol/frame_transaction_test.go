@@ -497,6 +497,55 @@ func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
 	require.Equal(t, uint64(42), stored.Uint64())
 }
 
+func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
+	authority := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	finish := common.HexToAddress("0x5000")
+	budget := mdgas.MdGas{Execution: 50_000}
+	verify := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}
+	call := types.Frame{Mode: types.FrameSender, Target: &authority, Limits: budget}
+	batchCall := call
+	batchCall.Flags = types.FrameAtomicBatch
+	last := types.Frame{Mode: types.FrameSender, Target: &finish, Limits: budget}
+	revert := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
+
+	for _, tc := range []struct {
+		name         string
+		walletEnding []byte
+		frames       []types.Frame
+		wantStatus   []uint64
+	}{
+		{"reverted frame", revert, []types.Frame{verify, call, last}, []uint64{1, 0, 1}},
+		{"reverted atomic batch", nil, []types.Frame{verify, batchCall, call, last}, []uint64{1, 1, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			original := types.AddressToDelegation(wallet)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(authority), original, tracing.CodeChangeAuthorization))
+			rotate := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).AssertEq(1).Append(tc.walletEnding)
+			require.NoError(t, ts.SetCode(wallet, rotate.Bytes(), tracing.CodeChangeContractCreation))
+			// The second call in the atomic batch runs the new delegate and reverts the batch.
+			require.NoError(t, ts.SetCode(next, revert, tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(finish), []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+
+			tx.Frames = tc.frames
+			result, err := applyFrameTest(t, evm, tx)
+			require.NoError(t, err)
+			require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+			require.Len(t, result.FrameReceipts, len(tc.wantStatus))
+			for i, status := range tc.wantStatus {
+				require.Equal(t, status, result.FrameReceipts[i].Status, "frame %d", i)
+			}
+			code, err := ts.GetCode(accounts.InternAddress(authority))
+			require.NoError(t, err)
+			require.Equal(t, original, code, "the last successful frame must not commit the reverted change")
+		})
+	}
+}
+
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
@@ -998,6 +1047,46 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 	require.True(t, stored.IsZero())
 }
 
+func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	var input [128]byte
+	signature, err := crypto.Sign(input[:32], key)
+	require.NoError(t, err)
+	input[63] = signature[64] + 27
+	copy(input[64:], signature[:64])
+	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input[:])
+
+	// Both frames use the same contract to call ECRECOVER and log its exact output.
+	reader := common.HexToAddress("0x2000")
+	recoverAndLog := program.New().Mstore(input[:], 0).
+		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
+		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
+	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reader), recoverAndLog.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(signer), vouchAndCall.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
+
+	budget := mdgas.MdGas{Execution: 50_000}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+		{Mode: types.FrameSender, Target: &signer, Limits: budget},
+		{Mode: types.FrameSender, Target: &reader, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.Len(t, result.FrameReceipts[1].Logs, 1)
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[1].Logs[0].Data, "the vouch must apply in the frame that wrote it")
+	require.Len(t, result.FrameReceipts[2].Logs, 1)
+	require.Empty(t, result.FrameReceipts[2].Logs[0].Data, "the same input must return empty output in the next frame")
+}
+
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
@@ -1271,8 +1360,6 @@ func prependSenderProof(t *testing.T, tx *types.FrameTransaction, key *ecdsa.Pri
 	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 }
 
-// A tracer with only a gas-change hook sees the frame gas of default verification and of a frame that fails
-// before its EVM call.
 func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	t.Parallel()
 	key, err := crypto.GenerateKey()
@@ -1300,6 +1387,10 @@ func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
 	_, err = applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
+	require.Contains(t, changes, change{3_100, 3_000, tracing.GasChangeCallFrameEntry})
+	require.Contains(t, changes, change{3_000, 0, tracing.GasChangeCallProof})
 	require.Contains(t, changes, change{0, 100, tracing.GasChangeCallInitialBalance})
+	require.Contains(t, changes, change{100, 0, tracing.GasChangeCallFrameEntry})
 	require.Contains(t, changes, change{0, 1, tracing.GasChangeCallInitialBalance})
+	require.Contains(t, changes, change{1, 0, tracing.GasChangeCallFailedExecution})
 }

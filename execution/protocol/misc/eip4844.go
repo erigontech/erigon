@@ -20,9 +20,9 @@
 package misc
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -163,25 +163,51 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
-func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
+// ValidateBlobs checks the version and count of transaction blob hashes and compares them with
+// the expected hashes in commitment order. Pass a non-nil empty slice when there are no commitments.
+func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
 	}
-	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
-	for _, txn := range *transactions {
+	hashErr, blockErr := validateBlobs(maxBlobsPerBlock, nil, expectedBlobHashes, transactions)
+	return cmp.Or(hashErr, blockErr)
+}
+
+// ValidatePayloadBlobs checks blob versions, the count limit and declared blob gas.
+// It compares expected hashes in transaction order. A nil list skips the comparison.
+// An empty, non-nil list requires zero blobs.
+//
+// hashErr means the lists differ and requires a null latestValidHash. blockErr
+// means the block itself is invalid and can be marked bad regardless of hashErr.
+func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
+	return validateBlobs(config.GetMaxBlobsPerBlock(headerTime), &blobGasUsed, expectedBlobHashes, transactions)
+}
+
+func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
+	var count int
+	for _, txn := range transactions {
 		for _, h := range txn.GetBlobHashes() {
 			if h[0] != kzg.BlobCommitmentVersionKZG {
-				return ErrInvalidVersionedHash
+				blockErr = ErrInvalidVersionedHash
 			}
-			actualBlobHashes = append(actualBlobHashes, h)
+			if count < len(expectedBlobHashes) && h != expectedBlobHashes[count] {
+				hashErr = ErrMismatchBlobHashes
+			}
+			count++
 		}
 	}
-	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
-		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
-		return ErrMaxBlobGasUsed
+	if expectedBlobHashes != nil && count != len(expectedBlobHashes) {
+		hashErr = ErrMismatchBlobHashes
 	}
-	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
-		return ErrMismatchBlobHashes
+	if blockErr != nil {
+		return hashErr, blockErr
 	}
-	return nil
+	if uint64(count) > maxBlobsPerBlock {
+		log.Debug("Block exceeds blob count limit", "blobs", count, "maxBlobsPerBlock", maxBlobsPerBlock)
+		return hashErr, ErrMaxBlobGasUsed
+	}
+	if want := GetBlobGasUsed(count); blobGasUsed != nil && *blobGasUsed != want {
+		return hashErr, fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, *blobGasUsed)
+	}
+	return hashErr, nil
 }
