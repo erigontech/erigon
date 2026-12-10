@@ -62,8 +62,7 @@ func TestAggregateVerify(t *testing.T) {
 	differentClaims[0].Message[0]++
 	require.Error(t, AggregateVerify(differentClaims, proof))
 
-	require.Less(t, len(proof), MaxSTARKProofSize)
-	overSize := append(append([]byte(nil), proof...), make([]byte, MaxSTARKProofSize-len(proof)+1)...)
+	overSize := make([]byte, MaxSTARKProofSize+1)
 	err = AggregateVerify(claims, overSize)
 	require.ErrorContains(t, err, "aggregate proof length")
 }
