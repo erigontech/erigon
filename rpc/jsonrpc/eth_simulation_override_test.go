@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -306,8 +307,6 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		for _, history := range []bool{false, true} {
 			func() {
 				defer statecfg.SetCommitmentV3(v3)()
-				schema := statecfg.Schema
-				defer func() { statecfg.Schema = schema }()
 				if history {
 					statecfg.EnableHistoricalCommitment()
 				}
@@ -345,4 +344,27 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 			}
 		}
 	}
+}
+
+type codeSegmentStub struct {
+	state.StateReader
+	reads int
+}
+
+func (s *codeSegmentStub) ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error) {
+	s.reads++
+	return true, nil
+}
+
+func TestSweptStorageReaderReadsCodeSegments(t *testing.T) {
+	base := &codeSegmentStub{}
+	var r state.StateReader = sweptStorageReader{StateReader: base}
+	segmentReader, ok := r.(interface {
+		ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error)
+	})
+	require.True(t, ok)
+	copied, err := segmentReader.ReadAccountCodeSegmentTo(accounts.InternAddress(common.HexToAddress("0x01")), 0, make([]byte, 32))
+	require.NoError(t, err)
+	require.True(t, copied)
+	require.Equal(t, 1, base.reads)
 }

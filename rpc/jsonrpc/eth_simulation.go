@@ -639,6 +639,15 @@ func (r sweptStorageReader) ReadAccountStorage(address accounts.Address, key acc
 	return v, len(enc) > 0, nil
 }
 
+func (r sweptStorageReader) ReadAccountCodeSegmentTo(address accounts.Address, from uint64, dst []byte) (bool, error) {
+	if segmentReader, ok := r.StateReader.(interface {
+		ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error)
+	}); ok {
+		return segmentReader.ReadAccountCodeSegmentTo(address, from, dst)
+	}
+	return false, nil
+}
+
 var _ state.StateWriter = (*diffTrackingWriter)(nil)
 
 func newDiffTrackingWriter(tx kv.TemporalPutDel, txNum uint64, touchedKeys keysByAccount) *diffTrackingWriter {
@@ -723,8 +732,8 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 		if swept && dropsStorageSubtrees(sd) {
 			// The head slots are already hidden; the removal deletes only the slots written since that hold a value.
 			for _, loc := range s.touchedKeys[addr] {
-				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 {
-					add(k)
+				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 && !add(k) {
+					break
 				}
 			}
 		} else {
@@ -1359,7 +1368,8 @@ func clientLimitExceededError(message string) error {
 // Read routing:
 //   - sd.GetMemBatch() hit (any domain): post-simulation value from previous or current block.
 //   - CommitmentDomain miss: GetAsOf at commitmentAsOfTxNum = base-parent commitment.
-//   - Other domains miss: GetAsOf at plainStateAsOfTxNum = base-parent account state.
+//   - Storage miss of a swept account: removed.
+//   - Other misses: GetAsOf at plainStateAsOfTxNum = base-parent account state.
 type simulationStateReader struct {
 	sd                  *execctx.SharedDomains
 	roTx                kv.TemporalTx
@@ -1504,7 +1514,11 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 		wipeStorageInCommitment(p.view.sd, address)
 		addr := address.Value()
 		for _, loc := range p.touched[address] {
-			if err := p.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, loc.Value()), txNum, nil); err != nil {
+			k := dbutils.GenerateStoragePlainKey(addr, loc.Value())
+			if len(writtenSlot(p.view.sd, k)) == 0 {
+				continue
+			}
+			if err := p.DomainDel(kv.StorageDomain, k, txNum, nil); err != nil {
 				return err
 			}
 		}
