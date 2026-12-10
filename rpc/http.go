@@ -296,8 +296,9 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 
 // readAllBody reads r to the end. size is the declared body size, 0 when unknown.
 // A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
-// up to the uncharged smallBodyLimit; past that the buffer grows by at most the bytes already
-// read, and the declared size caps the last step so an honest body ends in an exact buffer.
+// up to the uncharged smallBodyLimit. Past that each step asks for the bytes already read,
+// which append's growth rounds up to at most 2.5x of them; the declared size caps the request,
+// so an honest body ends in a buffer at most 30% above its size.
 func readAllBody(r io.Reader, size int) ([]byte, error) {
 	// A byte past the size, so a body of exactly size bytes sees EOF without one more grow.
 	buf := make([]byte, 0, max(min(size, int(smallBodyLimit))+1, 512))
