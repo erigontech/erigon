@@ -3556,15 +3556,12 @@ func (a *ApiHandler) storeBlockAndBlobs(
 		executionHead = a.forkchoiceStore.GetEth1Hash(headRoot)
 	}
 	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
+	_, valid, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
 	if isGloas {
-		var valid bool
-		valid, err = a.engine.ForkChoiceUpdateHead(ctx, finalizedHash, safeHash, executionHead, headVersion)
 		if a.forkchoiceStore.ApplyGloasHeadVerdict(executionHead, valid, err) {
 			return err
 		}
 		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
-	} else {
-		_, _, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
 	}
 	if err != nil {
 		// Storing the block does not depend on the execution layer acknowledging the head in time,
