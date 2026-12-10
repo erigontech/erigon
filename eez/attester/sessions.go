@@ -377,6 +377,11 @@ func (a *attachment) parent(n uint64, h held) (*held, common.Hash, common.Hash, 
 	tip, hash, root := sess.tip()
 	switch {
 	case n > sess.anchorNumber && n <= tip:
+		// A duplicate is answered from the session alone, past no later
+		// fence check.
+		if err := a.fence(); err != nil {
+			return nil, common.Hash{}, common.Hash{}, err
+		}
 		p := *sess.at(n)
 		return &p, common.Hash{}, common.Hash{}, nil
 	// No block follows 2^64-1.

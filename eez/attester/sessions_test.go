@@ -404,6 +404,29 @@ func TestFencedBlockOnARetiredSession(t *testing.T) {
 	}
 }
 
+// TestFencedDuplicateIsAborted: a block the session holds, sent before
+// another stream resumed the session, is refused ABORTED; the resuming
+// stream's duplicate is validated.
+func TestFencedDuplicateIsAborted(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	svc := newService(t, w, DefaultLimits)
+	a := streamOf(t, svc, "")
+	ready, _ := a.handle(t.Context(), w.begin(t))
+	id := ready.SessionId
+	r, _ := a.handle(t.Context(), w.block(id, a.epoch, 2, 0))
+	require.NotNil(t, r.GetValidated(), "%v", r)
+	b := streamOf(t, svc, "")
+	r, _ = b.handle(t.Context(), resume(id, 3))
+	require.NotNil(t, r.GetReady(), "%v", r)
+	r, _ = b.handle(t.Context(), w.block(id, b.epoch, 4, 0))
+	require.NotNil(t, r.GetValidated(), "%v", r)
+	// What handle runs once current() passed, before the Resume.
+	f := w.block(id, a.epoch, 5, 0)
+	r = a.block(t.Context(), f, f.GetBlock())
+	require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+	require.Empty(t, r.GetSessionId())
+}
+
 // TestSupersededRejectionHasNoDetails: a refusal naming an effect the
 // composer can drop loses its ProveFailure when answered ABORTED: the
 // superseded operation must not change the composer's candidate.
