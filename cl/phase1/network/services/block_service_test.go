@@ -2501,6 +2501,10 @@ func TestBlockGossipEIP8483RequestLimits(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			serviceInterface, syncedData, ethClock, forkchoiceStore := setupBlockService(t, ctrl)
 			service := serviceInterface.(*blockService)
+			service.beaconCfg.CapellaForkEpoch = 0
+			service.beaconCfg.DenebForkEpoch = 0
+			service.beaconCfg.ElectraForkEpoch = 0
+			service.beaconCfg.FuluForkEpoch = 0
 			service.beaconCfg.GloasForkEpoch = 0
 			service.beaconCfg.EIP8483ForkEpoch = 0
 			service.beaconCfg.PQForkEpoch = service.beaconCfg.FarFutureEpoch
