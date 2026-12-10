@@ -633,6 +633,80 @@ func TestReadAllBodyLyingSize(t *testing.T) {
 	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*smallBodyLimit))
 }
 
+// chunkReader returns at most chunk bytes per Read, and EOF with the last bytes when eofWithData.
+type chunkReader struct {
+	data        []byte
+	chunk       int
+	eofWithData bool
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), r.chunk)], r.data)
+	r.data = r.data[n:]
+	if r.eofWithData && len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// TestReadAllBodyLarge checks bodies around and above smallBodyLimit with true, missing and
+// lying sizes, and the final buffer bound for a true size.
+func TestReadAllBodyLarge(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 1 << 25} {
+		want := make([]byte, n)
+		for i := range want {
+			want[i] = byte(i * 7)
+		}
+		for _, size := range []int{n, 0, n / 2, n * 2, lim} {
+			for _, chunk := range []int{1 << 15, 4093, 1 << 20} {
+				for _, eof := range []bool{false, true} {
+					got, err := readAllBody(&chunkReader{data: want, chunk: chunk, eofWithData: eof}, size)
+					require.NoError(t, err)
+					require.True(t, bytes.Equal(want, got), "n %d size %d chunk %d: content differs", n, size, chunk)
+					if size == n {
+						require.LessOrEqual(t, cap(got), n+n*3/10+8192, "n %d true size", n)
+					}
+				}
+			}
+		}
+	}
+}
+
+// capReader sees each buffer readAllBody offers: its capacity is the bytes read so far plus len(p).
+type capReader struct {
+	data     []byte
+	read     int
+	maxRatio float64
+}
+
+func (r *capReader) Read(p []byte) (int, error) {
+	if r.read >= int(smallBodyLimit) {
+		r.maxRatio = max(r.maxRatio, float64(r.read+len(p))/float64(r.read))
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), 1<<15)], r.data)
+	r.data, r.read = r.data[n:], r.read+n
+	return n, nil
+}
+
+// TestReadAllBodyGrowthBound checks that past smallBodyLimit the buffer stays within 2.5x of
+// the bytes read, with and without a declared size.
+func TestReadAllBodyGrowthBound(t *testing.T) {
+	n := 5*int(smallBodyLimit) + 300_000
+	for _, size := range []int{n, 0, 1 << 25} {
+		r := &capReader{data: make([]byte, n)}
+		_, err := readAllBody(r, size)
+		require.NoError(t, err)
+		require.LessOrEqual(t, r.maxRatio, 2.5, "size %d", size)
+	}
+}
+
 // TestReadAllBodyError checks that a read failure is reported rather than
 // treated as the end of the body.
 func TestReadAllBodyError(t *testing.T) {
