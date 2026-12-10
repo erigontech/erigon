@@ -161,7 +161,7 @@ func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrH
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -186,7 +186,7 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		vals := make([]hexutil.Bytes, len(keys))
 		address := accounts.InternAddress(addr)
 		for i, key := range keys {
-			location := accounts.InternKey(key)
+			location := accounts.InternKey(common.BytesToHash(key))
 			res, _, err := reader.ReadAccountStorage(address, location)
 			if err != nil {
 				return nil, err
