@@ -18,7 +18,6 @@ package ripemd160
 
 import (
 	"encoding/hex"
-	"fmt"
 	"math/rand/v2"
 	"testing"
 
@@ -49,23 +48,5 @@ func TestSumKnownVectors(t *testing.T) {
 	} {
 		got := Sum([]byte(in))
 		require.Equal(t, want, hex.EncodeToString(got[:]), in)
-	}
-}
-
-func BenchmarkSum(b *testing.B) {
-	for _, n := range []int{0, 64, 1024} {
-		data := make([]byte, n)
-		b.Run(fmt.Sprintf("xcrypto/%d", n), func(b *testing.B) {
-			for b.Loop() {
-				h := ripemd160.New()
-				h.Write(data)
-				_ = h.Sum(make([]byte, 12, 32))
-			}
-		})
-		b.Run(fmt.Sprintf("unrolled/%d", n), func(b *testing.B) {
-			for b.Loop() {
-				_ = Sum(data)
-			}
-		})
 	}
 }
