@@ -238,6 +238,8 @@ type SharedDomains struct {
 	// Used when the commitment calculator goroutine owns the Updates buffer
 	// and feeds touches via TouchPlainKeyDirect from the fan-out channel.
 	disableInlineTouchKey bool
+	// marksStorageRemovals makes DomainDelPrefix mark a removed storage instead of deleting each stored slot.
+	marksStorageRemovals bool
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -1998,9 +2000,27 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.mem.DomainDel(domain, ks, txNum, prevVal)
 }
 
+// MarkStorageRemovals makes a storage removal cost the slots written in memory, not all stored slots: the removal
+// marks the account in memory and commitment drops its storage subtree. Such SharedDomains cannot be flushed, so this
+// is only for state that is thrown away, and it needs commitment that collects updates.
+func (sd *SharedDomains) MarkStorageRemovals() error {
+	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
+		return errors.New("MarkStorageRemovals: commitment does not drop storage subtrees")
+	}
+	sd.marksStorageRemovals = true
+	return nil
+}
+
 func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
 		return errors.New("DomainDelPrefix: not supported")
+	}
+	if sd.marksStorageRemovals {
+		if len(prefix) != length.Addr {
+			return fmt.Errorf("DomainDelPrefix: storage removal mark needs an address, got %d bytes", len(prefix))
+		}
+		sd.mem.MarkStorageRemoved(prefix, txNum)
+		sd.sdCtx.GetUpdates().TouchPlainKey(string(prefix), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 	}
 
 	type tuple struct {
