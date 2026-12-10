@@ -226,38 +226,27 @@ func NewLogFilter(addrs []common.Address, topics [][]common.Hash) *LogFilter {
 	return f
 }
 
-// matchFilter reports whether the log is worth considering (right address, enough
-// topics) and, separately, whether its topics match. A maxLogs budget is spent on
-// every considered log, so the two cannot be collapsed into one bool.
-func (l *Log) matchFilter(f *LogFilter) (considered, matched bool) {
-	if !f.addrs.matches(l.Address) {
-		return false, false
-	}
-	if len(f.topics) > len(l.Topics) {
-		return false, false
+func (l *Log) matchFilter(f *LogFilter) bool {
+	if !f.addrs.matches(l.Address) || len(f.topics) > len(l.Topics) {
+		return false
 	}
 	for idx := range f.topics {
 		if !f.topics[idx].matches(l.Topics[idx]) {
-			return true, false
+			return false
 		}
 	}
-	return true, true
+	return true
 }
 
 // FilterWith filters logs with a filter built once, for callers that filter in a loop.
 func (logs Logs) FilterWith(f *LogFilter, maxLogs uint64) Logs {
 	o := make(Logs, 0, len(logs))
-	var logCount uint64
 	for _, v := range logs {
-		considered, matched := v.matchFilter(f)
-		if !considered {
+		if !v.matchFilter(f) {
 			continue
 		}
-		if matched {
-			o = append(o, v)
-		}
-		logCount++
-		if maxLogs != 0 && logCount >= maxLogs {
+		o = append(o, v)
+		if maxLogs != 0 && uint64(len(o)) >= maxLogs {
 			break
 		}
 	}
@@ -273,7 +262,7 @@ func (logs Logs) AppendFilteredLogs(dst Logs, f *LogFilter, timestamp uint64, li
 		if limit != 0 && len(dst) >= limit {
 			break
 		}
-		if _, matched := l.matchFilter(f); matched {
+		if l.matchFilter(f) {
 			dst = append(dst, l)
 		}
 	}
@@ -330,7 +319,6 @@ func (logs Logs) Filter(addrs []common.Address, topics [][]common.Hash, maxLogs 
 
 func (logs Logs) ContainingTopics(addrMap map[common.Address]struct{}, topicsMap map[common.Hash]struct{}, maxLogs uint64) Logs {
 	o := make(Logs, 0, len(logs))
-	var logCount uint64
 
 	for _, v := range logs {
 		found := false
@@ -341,7 +329,7 @@ func (logs Logs) ContainingTopics(addrMap map[common.Address]struct{}, topicsMap
 		}
 		// topicsMap len zero match any topics
 		if len(topicsMap) == 0 {
-			o = append(o, v)
+			found = true
 		} else {
 			for i := range v.Topics {
 				// Contain any topics that matched
@@ -349,12 +337,12 @@ func (logs Logs) ContainingTopics(addrMap map[common.Address]struct{}, topicsMap
 					found = true
 				}
 			}
-			if found {
-				o = append(o, v)
-			}
 		}
-		logCount += 1
-		if maxLogs != 0 && logCount >= maxLogs {
+		if !found {
+			continue
+		}
+		o = append(o, v)
+		if maxLogs != 0 && uint64(len(o)) >= maxLogs {
 			break
 		}
 	}
