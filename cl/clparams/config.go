@@ -968,7 +968,13 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 	stateVersion := Phase0Version
 	latestEpoch := uint64(0)
 	for _, fork := range forks {
-		if fork.epoch == math.MaxUint64 || fork.epoch > epoch {
+		if fork.epoch == math.MaxUint64 {
+			if fork.version <= GloasVersion {
+				break
+			}
+			continue
+		}
+		if fork.epoch > epoch {
 			continue
 		}
 		if fork.epoch >= latestEpoch {
@@ -984,7 +990,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 // so the two are independent inputs; Gloas and Heze changed which fields BeaconBody
 // and DataColumnSidecar carry, so a disagreement reaches a field left unset.
 func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion StateVersion) bool {
-	if decodedVersion > HighestImplementedStateVersion || b.SlotsPerEpoch == 0 {
+	if decodedVersion > HighestImplementedStateVersion {
 		return false
 	}
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
@@ -995,7 +1001,7 @@ func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():
 		return HezeVersion
-	case v >= GloasVersion && v < EIP8483Version:
+	case v == GloasVersion:
 		return GloasVersion
 	case v < GloasVersion:
 		return Phase0Version
@@ -1475,14 +1481,15 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
+		hezeOrLater := fork.epoch == &beaconCfg.HezeForkEpoch || fork.epoch == &beaconCfg.EIP8483ForkEpoch || fork.epoch == &beaconCfg.PQForkEpoch
 		if *fork.epoch == math.MaxUint64 {
-			if unscheduledKey == "" {
+			if unscheduledKey == "" && !hezeOrLater {
 				unscheduledKey = fork.key
 			}
 			continue
 		}
-		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
+		if hezeOrLater && unscheduledKey != "" {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
@@ -1824,7 +1831,7 @@ func (b *BeaconChainConfig) GetMinSlashingPenaltyQuotient(version StateVersion) 
 		return b.MinSlashingPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.MinSlashingPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MinSlashingPenaltyQuotientElectra
 	default:
 		panic("not implemented")
@@ -1844,7 +1851,7 @@ func (b *BeaconChainConfig) GetProportionalSlashingMultiplier(version StateVersi
 		return b.ProportionalSlashingMultiplier
 	case AltairVersion:
 		return b.ProportionalSlashingMultiplierAltair
-	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.ProportionalSlashingMultiplierBellatrix
 	default:
 		panic("not implemented")
@@ -1863,7 +1870,7 @@ func (b *BeaconChainConfig) GetPenaltyQuotient(version StateVersion) uint64 {
 		return b.InactivityPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.InactivityPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.InactivityPenaltyQuotientBellatrix
 	default:
 		panic("not implemented")
@@ -1904,7 +1911,7 @@ func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) 
 	switch version {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxEffectiveBalance
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MaxEffectiveBalanceElectra
 	default:
 		panic("invalid version")
@@ -1915,7 +1922,7 @@ func (b *BeaconChainConfig) MaxBlobsPerBlockByVersion(v StateVersion) uint64 {
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxBlobsPerBlock
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MaxBlobsPerBlockElectra
 	}
 	panic("invalid version")
@@ -1945,7 +1952,7 @@ func (b *BeaconChainConfig) BlobSidecarSubnetCountByVersion(v StateVersion) uint
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.BlobSidecarSubnetCount
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, EIP8483Version, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.BlobSidecarSubnetCountElectra
 	}
 	panic("invalid version")

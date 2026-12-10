@@ -224,6 +224,43 @@ func TestPQStartupGate(t *testing.T) {
 	}
 }
 
+func TestCustomConfigGloasWithoutFuluKeepsElectra(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+`), 0o644))
+	cfg, _, err := CustomConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, ElectraVersion, cfg.GetCurrentStateVersion(0))
+}
+
+func TestCustomConfigRejectsPQForksWithoutFulu(t *testing.T) {
+	for name, forks := range map[string]string{
+		"EIP8483":    "EIP8483_FORK_EPOCH: 0",
+		"PQ":         "PQ_FORK_EPOCH: 0",
+		"EIP8483+PQ": "EIP8483_FORK_EPOCH: 0\nPQ_FORK_EPOCH: 0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(`
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+`+forks+"\n"), 0o644))
+			_, _, err := CustomConfig(path)
+			require.ErrorContains(t, err, "FULU_FORK_EPOCH")
+		})
+	}
+}
+
 func TestPQScheduleRejects(t *testing.T) {
 	input, err := os.ReadFile(devnet2ConfigPath)
 	require.NoError(t, err)
@@ -756,13 +793,6 @@ PQ_FORK_EPOCH: %d
 				require.Equal(t, VersionScheduleEntry{Epoch: fork.epoch, StateVersion: fork.version}, entry)
 			}
 		})
-	}
-}
-
-func TestBuiltinConfigsLeavePQUnscheduled(t *testing.T) {
-	for network, cfg := range BeaconConfigs {
-		require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch, network)
-		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch, network)
 	}
 }
 

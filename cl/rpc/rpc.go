@@ -148,10 +148,6 @@ func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqDa
 
 	responsePacket := make([]*cltypes.BlobSidecar, len(responses))
 	for i, data := range responses {
-		if data.version > clparams.HighestImplementedStateVersion {
-			b.BanPeerForInvalidData(ctx, pid)
-			return nil, pid, fmt.Errorf("%w: unsupported blob sidecar consensus version %d", ErrInvalidResponse, data.version)
-		}
 		responseChunk := &cltypes.BlobSidecar{}
 		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
 			b.BanPeerForInvalidData(ctx, pid)

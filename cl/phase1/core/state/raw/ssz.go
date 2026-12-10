@@ -98,9 +98,11 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	size += 40 // finalized_checkpoint
 
 	if b.version >= clparams.AltairVersion {
-		size += 4                                     // inactivity_scores offset (List, variable)
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		size += 4 // inactivity_scores offset (List, variable)
+		if b.version.HasSyncCommittee() {
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -170,7 +172,10 @@ func (b *BeaconState) getSchema() []any {
 			&b.finalizedCheckpoint)
 	}
 	s = append(s, b.previousEpochParticipation, b.currentEpochParticipation, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
-		&b.finalizedCheckpoint, b.inactivityScores, b.currentSyncCommittee, b.nextSyncCommittee)
+		&b.finalizedCheckpoint, b.inactivityScores)
+	if b.version.HasSyncCommittee() {
+		s = append(s, b.currentSyncCommittee, b.nextSyncCommittee)
+	}
 	if b.version >= clparams.BellatrixVersion {
 		// Position 24: pre-Gloas holds latestExecutionPayloadHeader; Gloas replaces it with latestBlockHash (consensus-specs #5113)
 		if b.version >= clparams.GloasVersion {

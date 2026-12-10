@@ -254,7 +254,7 @@ test-short: test-filtered
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
-## test-fixtures:                      download & verify the default test fixture tarballs
+## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
 test-fixtures: test-fixtures-cl
 	tools/test-fixtures.sh
@@ -272,9 +272,10 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
 
+## test-fixtures-cl-pq:                download & extract only the cl_pq_mainnet tarball (needs GITHUB_TOKEN)
 .PHONY: test-fixtures-cl-pq
 test-fixtures-cl-pq:
-	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache cl_pq_mainnet
+	tools/test-fixtures.sh test-fixtures-pq.json test-fixtures-cache cl_pq_mainnet
 
 ## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
 .PHONY: test-fixtures-ssz
@@ -369,6 +370,10 @@ check-large-files:
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
 
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
+
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))
 test-group: test-filtered
@@ -400,7 +405,7 @@ test-hive:
 EEST_DEVNET_URL = $(shell jq -r '."eest_devnet".url' test-fixtures.json)
 EEST_DEVNET_REF = $(shell jq -r '."eest_devnet".ref' test-fixtures.json)
 EEST_STABLE_ERIGON_FLAGS = --fcu.background.prune=false --fcu.timeout=0
-EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS) --experimental.bal
+EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS)
 EEST_HIVE_REPOSITORY = $(shell jq -r '.hive_repository' .github/workflows/hive-versions.json)
 EEST_HIVE_REF = $(shell jq -r '.hive_ref' .github/workflows/hive-versions.json)
 HIVE_SIM_PARALLELISM ?= 8

@@ -162,7 +162,7 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 	}
 
 	// 7. process_sync_aggregate
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		if err := impl.ProcessSyncAggregate(s, body.GetSyncAggregate()); err != nil {
 			return fmt.Errorf("processBlock: failed to process sync aggregate: %w", err)
 		}

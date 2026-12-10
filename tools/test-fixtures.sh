@@ -16,7 +16,7 @@
 #   --download-only   download & sha256-verify the tarballs, skip extraction
 #   MANIFEST defaults to test-fixtures.json
 #   CACHE_DIR defaults to test-fixtures-cache
-#   KEY...    optional manifest keys; default excludes opt-in entries
+#   KEY...    optional manifest keys; default = all keys
 set -euo pipefail
 
 download_only=false
@@ -57,15 +57,14 @@ fi
 if ! manifest_entries=$(jq -r --argjson keys "$keys_json" '
 	to_entries
 	| sort_by(.key)
+	| map(select(($keys | length) == 0 or (.key as $k | $keys | index($k))))
 	| .[]
-	| select(if ($keys | length) == 0 then .value.opt_in != true else .key as $k | $keys | index($k) end)
 	| "\(.key)\t\(.value.url)\t\(.value.sha256)"
 ' "$manifest" | tr -d '\r'); then
 	echo "test-fixtures: failed to parse manifest $manifest" >&2
 	exit 1
 fi
-if [[ -z "$manifest_entries" ]]; then
-	(( ${#keys[@]} > 0 )) || exit 0
+if [[ -z "$manifest_entries" ]] && (( ${#keys[@]} > 0 )); then
 	echo "test-fixtures: no manifest entries matched keys: ${keys[*]}" >&2
 	exit 1
 fi
@@ -92,7 +91,7 @@ ensure_tarball() {
 	fi
 	echo "$1: downloading from $2"
 	# Ride out transient upstream 5xx (release CDN) with exponential backoff over a 5-min window.
-	local curl_args=(-fsSL --retry 10 --retry-all-errors --retry-delay 0
+	local curl_args=(-fsSL --retry 10 --retry-delay 0
 		--retry-max-time 300 --connect-timeout 30 -o "$tar_path.tmp.$$" "$2")
 	if [[ "$2" == https://api.github.com/* ]]; then
 		(
@@ -105,7 +104,7 @@ ensure_tarball() {
 			printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | curl -q --config - "${curl_args[@]}"
 		)
 	else
-		curl "${curl_args[@]}"
+		curl --retry-all-errors "${curl_args[@]}"
 	fi
 	local got
 	got=$(sha256 "$tar_path.tmp.$$")

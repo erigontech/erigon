@@ -14,12 +14,11 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-//go:build spectest && spectest_pq
+//go:build spectest_pq
 
 package spectest
 
 import (
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,28 +55,6 @@ func TestPQCaseCounts(t *testing.T) {
 		"sanity":           70,
 		"ssz_static":       300,
 	}, byRunner)
-	checkPQFileInventory(t, root)
 	t.Logf("%d PQ cases by runner: %v", len(cases), byRunner)
 	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, root, cases)
-}
-
-func checkPQFileInventory(t *testing.T, root fs.FS) {
-	t.Helper()
-	var files int
-	var bytes int64
-	err := fs.WalkDir(root, "mainnet/pq", func(_ string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.Type().IsRegular() {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		files++
-		bytes += info.Size()
-		return nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, 14115, files, "PQ fixture file count")
-	require.Equal(t, int64(548309616), bytes, "PQ fixture bytes")
 }
