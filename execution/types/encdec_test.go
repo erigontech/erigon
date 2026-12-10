@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"reflect"
@@ -706,6 +707,20 @@ func (tr *TRand) randReceiptWithLogs(logs Logs) *Receipt {
 	}
 }
 
+// storedReceiptRLP is the storage encoding of a receipt.
+type storedReceiptRLP struct {
+	Type              uint8
+	PostStateOrStatus []byte
+	CumulativeGasUsed uint64
+	FirstLogIndex     uint32 // Logs have their own incremental Index within block. To allow calc it without re-executing whole block - can store it in Receipt
+
+	Logs []rlpStorageLog
+
+	TransactionIndex uint
+	ContractAddress  common.Address
+	GasUsed          uint64
+}
+
 // TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
 // encoding of storedReceiptRLP, the stored layout DecodeRLP reads.
 func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
@@ -724,8 +739,21 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 		manyLogs.Logs = append(manyLogs.Logs, &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash()}, Data: tr.RandBytes(70)})
 	}
 	zeros := &Receipt{Type: DynamicFeeTxType}
+	emptyLogs := tr.RandReceipt()
+	emptyLogs.Logs = Logs{}
+	// RLP prefix edges: short/long strings and lists, integer byte-length boundaries.
+	prefixEdges := &Receipt{Type: BlobTxType, Logs: Logs{
+		{Address: tr.RandAddress(), Data: tr.RandBytes(55)},
+		{Address: tr.RandAddress(), Data: tr.RandBytes(56)},
+		{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash(), tr.RandHash(), tr.RandHash(), tr.RandHash()}, Data: tr.RandBytes(65536)},
+	}}
+	cases := []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog, manyLogs, zeros, emptyLogs, prefixEdges}
+	for _, v := range []uint64{127, 128, math.MaxUint32, math.MaxUint64} {
+		cases = append(cases, &Receipt{Type: LegacyTxType, CumulativeGasUsed: v, FirstLogIndexWithinBlock: uint32(min(v, math.MaxUint32)),
+			TransactionIndex: uint(v), GasUsed: v, ContractAddress: tr.RandAddress()})
+	}
 
-	for i, r := range []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog, manyLogs, zeros} {
+	for i, r := range cases {
 		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
 			var got bytes.Buffer
 			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got))

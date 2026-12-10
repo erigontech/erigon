@@ -125,20 +125,6 @@ type receiptRLP69 struct {
 	Logs              []*Log
 }
 
-// storedReceiptRLP is the storage encoding of a receipt.
-type storedReceiptRLP struct {
-	Type              uint8
-	PostStateOrStatus []byte
-	CumulativeGasUsed uint64
-	FirstLogIndex     uint32 // Logs have their own incremental Index within block. To allow calc it without re-executing whole block - can store it in Receipt
-
-	Logs []rlpStorageLog
-
-	TransactionIndex uint
-	ContractAddress  common.Address
-	GasUsed          uint64
-}
-
 // SetLogs preserves frame boundaries and shares log objects between the combined
 // log list and frame receipts, so metadata updates apply to both.
 // The input must keep the existing per-frame log counts and order.
@@ -485,7 +471,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	}
 	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
 		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
-		1 + length.Addr + rlp.U64Len(r.GasUsed)
+		rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
 	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
 		return err
 	}
