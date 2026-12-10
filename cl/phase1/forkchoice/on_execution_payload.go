@@ -881,30 +881,30 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	unreferenced := make(map[common.Hash]*optimisticPayload)
-	uncachedInvalid := make(map[common.Hash]struct{})
-	collect := func(hash, entry any) bool {
-		h := hash.(common.Hash)
-		if p, ok := entry.(*optimisticPayload); ok {
-			unreferenced[h] = p
-		} else if entry == nil && len(f.executionPayloadRoots[h]) == 0 {
-			uncachedInvalid[h] = struct{}{}
+	linksToPrune := make(map[common.Hash]*optimisticPayload)
+	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
+	collect := func(key, entry any) bool {
+		hash := key.(common.Hash)
+		if link, ok := entry.(*optimisticPayload); ok {
+			linksToPrune[hash] = link
+		} else if entry == nil && len(f.executionPayloadRoots[hash]) == 0 {
+			hashOnlyVerdictsToPrune[hash] = struct{}{}
 		}
 		return true
 	}
 	f.optimisticPayloads.Range(collect)
 	f.invalidatedExecutionPayloads.Range(collect)
-	if len(unreferenced) == 0 && len(uncachedInvalid) == 0 {
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
-			p, ok := unreferenced[hash]
+			link, ok := linksToPrune[hash]
 			if !ok {
 				return
 			}
-			delete(unreferenced, hash)
-			hash = p.parentHash
+			delete(linksToPrune, hash)
+			hash = link.parentHash
 		}
 	}
 	if bid := f.anchorExecutionPayloadBid; bid != nil {
@@ -917,14 +917,14 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
 		} else if payload := block.Body.ExecutionPayload; payload != nil {
-			delete(uncachedInvalid, payload.BlockHash)
+			delete(hashOnlyVerdictsToPrune, payload.BlockHash)
 			keepChain(payload.BlockHash)
 			keepChain(payload.ParentHash)
 		}
 	})
 	if len(f.blockImportsInFlight) != 0 {
-		for hash, p := range unreferenced {
-			for root := range p.roots {
+		for hash, link := range linksToPrune {
+			for root := range link.roots {
 				if _, importing := f.blockImportsInFlight[root]; importing {
 					keepChain(hash)
 					break
@@ -932,12 +932,12 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			}
 		}
 	}
-	for hash := range uncachedInvalid {
+	for hash := range hashOnlyVerdictsToPrune {
 		f.invalidatedExecutionPayloads.Delete(hash)
 	}
-	for hash, p := range unreferenced {
+	for hash, link := range linksToPrune {
 		switch {
-		case p.roots != nil:
+		case link.roots != nil:
 			f.optimisticPayloads.Delete(hash)
 		case len(f.executionPayloadRoots[hash]) != 0:
 			// Drop the unreachable parent link. An in-flight import of a cached beacon
