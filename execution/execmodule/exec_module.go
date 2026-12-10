@@ -1021,7 +1021,11 @@ func isInitialSyncPublicationError(err error) bool {
 // processFrozenBlocks binds the state cache after the startup sync: its commit
 // advances the state version without publishing to the cache.
 func (e *ExecModule) processFrozenBlocks(ctx context.Context, hook *stageloop.Hook) error {
+	fsrT := time.Now()
 	err := e.pipelineExecutor.ProcessFrozenBlocks(ctx, hook, e.onlySnapDownloadOnStart)
+	e.logger.Info("[fsr] ProcessFrozenBlocks", "took", time.Since(fsrT), "err", err)
+	fsrT = time.Now()
+	defer func() { e.logger.Info("[fsr] InitStateCacheVersion", "took", time.Since(fsrT)) }()
 	if e.stateCache != nil {
 		initErr := execctx.InitStateCacheVersion(ctx, e.db, e.stateCache)
 		if initErr != nil && !commonerrors.IsOnlyCanceled(initErr) {
@@ -1032,6 +1036,9 @@ func (e *ExecModule) processFrozenBlocks(ctx context.Context, hook *stageloop.Ho
 }
 
 func (e *ExecModule) Start(ctx context.Context, hook *stageloop.Hook) {
+	fsrStart := time.Now()
+	e.logger.Info("[fsr] Start enter", "unixms", fsrStart.UnixMilli())
+	defer func() { e.logger.Info("[fsr] Start released", "unixms", time.Now().UnixMilli(), "took", time.Since(fsrStart)) }()
 	if err := e.semaphore.Acquire(ctx, 1); err != nil {
 		if !commonerrors.IsOnlyCanceled(err) {
 			e.logger.Error("Could not start execution service", "err", err)

@@ -165,13 +165,21 @@ type RunLoopConfig struct {
 func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, cfg RunLoopConfig) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 	for hasMore := true; hasMore; {
 		var err error
+		fsrT := time.Now()
 		hasMore, err = pe.sync.Run(sd, tx, cfg.InitialCycle, cfg.FirstCycle)
+		if cfg.InitialCycle {
+			pe.logger.Info("[fsr] sync.Run", "took", time.Since(fsrT), "hasMore", hasMore, "timings", fmt.Sprint(pe.sync.PrintTimings()))
+		}
 		if err != nil {
 			return tx, sd, err
 		}
 
+		fsrT = time.Now()
 		if err := cfg.PruneFn(ctx, cfg.InitialCycle, tx, sd); err != nil {
 			return tx, sd, err
+		}
+		if cfg.InitialCycle {
+			pe.logger.Info("[fsr] prune", "took", time.Since(fsrT))
 		}
 
 		if cfg.ShouldBreak != nil {
@@ -182,7 +190,11 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 			hasMore = hasMore && !stop
 		}
 
+		fsrT = time.Now()
 		newTx, newSD, err := cfg.CommitCycle(ctx, hasMore, sd)
+		if cfg.InitialCycle {
+			pe.logger.Info("[fsr] commitCycle", "took", time.Since(fsrT), "hasMore", hasMore)
+		}
 		if err != nil {
 			return tx, sd, err
 		}
@@ -261,9 +273,11 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	}()
 
 	// Run snapshots stage — downloads block files.
+	fsrT := time.Now()
 	if err := pe.sync.RunSnapshots(nil, tx); err != nil {
 		return err
 	}
+	pe.logger.Info("[fsr] RunSnapshots", "took", time.Since(fsrT), "frozen", pe.blockReader.FrozenBlocks())
 	if onlySnapDownload {
 		return nil
 	}
@@ -277,10 +291,12 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		return nil
 	}
 
+	pe.logger.Info("[fsr] IsDomainAheadOfBlocks", "took", time.Since(fsrT))
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
+	pe.logger.Info("[fsr] NewSharedDomains", "took", time.Since(fsrT))
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
 
 	var finishStageBeforeSync uint64
@@ -366,6 +382,8 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		}
 	}
 
+	pe.logger.Info("[fsr] RunLoop done", "since snapshots", time.Since(fsrT))
+	defer func(t time.Time) { pe.logger.Info("[fsr] publication", "took", time.Since(t)) }(time.Now())
 	if hook != nil {
 		if err := pe.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 			headersProgress, err := stages.GetStageProgress(tx, stages.Headers)
