@@ -180,6 +180,7 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -416,6 +417,9 @@ func New(
 		config.CaplinConfig.NetworkId = clparams.CustomNetwork
 	}
 	config.InternalCL = config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
+	if config.InternalCL {
+		backend.caplinErr = make(chan error, 1)
+	}
 	if downloaderCfg != nil && publicName != "" && downloaderCfg.WebSeedUrls == nil {
 		webseeds, _ := snapcfg.Webseeds(ctx, publicName)
 		if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
@@ -1001,6 +1005,7 @@ func New(
 			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
+					backend.caplinErr <- err
 				}
 			}
 			ctxCancel()
@@ -1666,6 +1671,10 @@ func (s *Ethereum) ChainConfig() *chain.Config {
 
 func (s *Ethereum) GenesisBlock() *types.Block {
 	return s.genesisBlock
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

@@ -61,7 +61,15 @@ func (eri *ErigonNode) Serve() error {
 	stop := context.AfterFunc(eri.ctx, eri.Close)
 	defer stop()
 
-	eri.stack.Wait()
+	var caplinErr <-chan error
+	if eri.backend != nil {
+		caplinErr = eri.backend.CaplinError()
+	}
+	select {
+	case err := <-caplinErr:
+		return err
+	case <-eri.stack.Done():
+	}
 
 	return nil
 }

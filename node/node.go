@@ -277,6 +277,10 @@ func (n *Node) Wait() {
 	<-n.stop
 }
 
+func (n *Node) Done() <-chan struct{} {
+	return n.stop
+}
+
 // RegisterLifecycle registers the given Lifecycle on the node.
 func (n *Node) RegisterLifecycle(lifecycle Lifecycle) {
 	n.lock.Lock()

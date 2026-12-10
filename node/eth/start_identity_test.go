@@ -44,6 +44,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	erigond "github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common"
@@ -1121,6 +1122,123 @@ func TestOverrideWithSharedHashUsesStoredNameForPublicSources(t *testing.T) {
 				keep: keep, hash: tc.stored.GenesisHash, stored: tc.stored.Name, public: tc.stored.Name,
 			}.run(t, fmt.Sprintf("%s_keep_%t", tc.name, keep))
 		}
+	}
+}
+
+func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string, cfg *ethconfig.Config) <-chan error {
+	t.Helper()
+	spec, err := chainspec.ChainSpecByName(chainName)
+	require.NoError(t, err)
+	seedIdentity(t, cfg.Dirs, spec.Genesis(), 0)
+	cfg.Snapshot.ChainName = chainName
+	cfg.InternalCL = true
+	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
+	cfg.CaplinConfig.StaticPeers = []string{}
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	nc := &nodecfg.Config{
+		Dirs: cfg.Dirs, MdbxDBSizeLimit: datasize.GB, DisableSentry: true,
+		P2P: p2p.Config{PrivateKey: key, ListenAddr: "127.0.0.1:0", NoDiscovery: true, NoDial: true, MaxPeers: 1, ProtocolVersion: []uint{direct.ETH68}},
+	}
+	nc.Http.JWTSecretPath = filepath.Join(cfg.Dirs.DataDir, "jwt.hex")
+	nc.Http.AuthRpcHTTPListenAddress = "127.0.0.1"
+	stopped := make(chan error, 1)
+	go func() {
+		n, err := erigond.New(ctx, nc, cfg, nil, log.New(), nil)
+		if err == nil {
+			err = n.Serve()
+		}
+		stopped <- err
+	}()
+	return stopped
+}
+
+func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
+	for _, tc := range []struct {
+		chain  string
+		status int
+	}{{"sepolia", http.StatusTeapot}, {"mainnet", http.StatusBadGateway}, {"chiado", 0}} {
+		isolatedStart(t, tc.chain, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg := diskConfig(datadir.New(t.TempDir()))
+			want := fmt.Sprint(tc.status)
+			request := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status == 0 || r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
+					t.Errorf("unexpected checkpoint request %s", r.URL)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				http.Error(w, http.StatusText(tc.status), tc.status)
+				select {
+				case request <- struct{}{}:
+				default:
+				}
+			}))
+			defer server.Close()
+			clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+			if tc.status == 0 {
+				want = "missing-beacon-config.yaml"
+				cfg.CaplinConfig.CustomConfigPath = filepath.Join(cfg.Dirs.DataDir, want)
+				cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(cfg.Dirs.DataDir, "genesis.ssz")
+			}
+			stopped := serveWithEmbeddedCaplin(t, ctx, tc.chain, cfg)
+			if tc.status != 0 {
+				select {
+				case <-request:
+				case <-time.After(20 * time.Second):
+					t.Fatal("embedded Caplin did not request its checkpoint")
+				}
+			}
+			select {
+			case err := <-stopped:
+				require.ErrorContains(t, err, want, "embedded Caplin failure must reach the erigon caller")
+			case <-time.After(10 * time.Second):
+				cancel()
+				select {
+				case err := <-stopped:
+					t.Fatalf("node remained live after Caplin failure %q; returned %v only after caller cancellation", want, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("node still running after caller cancellation")
+				}
+			}
+		})
+	}
+}
+
+func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
+	for _, chain := range []string{"sepolia", "mainnet"} {
+		isolatedStart(t, chain, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			request := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
+					t.Errorf("unexpected checkpoint request %s", r.URL)
+				}
+				request <- struct{}{}
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			defer server.CloseClientConnections()
+			clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+			stopped := serveWithEmbeddedCaplin(t, ctx, chain, diskConfig(datadir.New(t.TempDir())))
+			select {
+			case <-request:
+			case err := <-stopped:
+				t.Fatalf("Serve returned before caller cancellation: %v", err)
+			case <-time.After(20 * time.Second):
+				t.Fatal("embedded Caplin did not request its checkpoint")
+			}
+			cancel()
+			select {
+			case err := <-stopped:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("Serve did not return after caller cancellation")
+			}
+		})
 	}
 }
 

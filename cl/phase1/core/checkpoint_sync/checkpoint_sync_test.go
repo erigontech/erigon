@@ -2,12 +2,14 @@ package checkpoint_sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,10 +19,12 @@ import (
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
@@ -119,7 +123,7 @@ func TestRemoteCheckpointSync(t *testing.T) {
 
 	// Only 1 OK HTTP server, so we must get the expected state
 	setCheckpointURLs(t, mockServer.URL)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
 	actualState, err := syncer.GetLatestBeaconState(context.Background())
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -142,7 +146,7 @@ func TestRemoteCheckpointSyncTimeout(t *testing.T) {
 
 	// Only slow HTTP servers, so we must get a timeout
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond, nil}
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 	require.Nil(t, currentState)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -153,7 +157,7 @@ func TestRemoteCheckpointSyncCancel(t *testing.T) {
 	cancel()
 
 	setCheckpointURLs(t, "http://127.0.0.1:1")
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 
 	require.Nil(t, currentState)
@@ -179,7 +183,7 @@ func TestRemoteCheckpointSyncPossiblyAfterTimeout(t *testing.T) {
 
 	// 3 slow + 1 OK HTTP servers, so we may get some timeout(s) with probability 0.75 but will eventually succeed
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL, mockServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second, nil}
 	actualState, err := syncer.GetLatestBeaconState(ctx)
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -251,7 +255,7 @@ func TestRemoteCheckpointSyncRejectsPreGloasEnvelopeVersion(t *testing.T) {
 		_, _ = w.Write(encoded)
 	}))
 	defer server.Close()
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second, nil}
 
 	_, err = syncer.fetchEnvelope(context.Background(), server.URL+beaconStatePath)
 	require.ErrorContains(t, err, "consensus version")
@@ -265,7 +269,7 @@ func TestRemoteCheckpointSyncRejectsHTML(t *testing.T) {
 	defer mockHTMLServer.Close()
 
 	setCheckpointURLs(t, mockHTMLServer.URL+beaconStatePath)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
 	st, err := syncer.GetLatestBeaconState(context.Background())
 	require.Nil(t, st)
 	require.Error(t, err)
@@ -450,17 +454,12 @@ func TestForeignFinalizedStateFetchesRemote(t *testing.T) {
 	writeFinalizedStateForTest(t, dirs, finalized)
 
 	remoteState := distinctRemoteState(t, finalized)
-	sent := false
-	mockServer := newMockHttpServer(remoteState, &sent)
-	defer mockServer.Close()
-	setCheckpointURLs(t, mockServer.URL)
+	requests := checkpointStateEndpoint(t, remoteState)
 
 	caplinConfig := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
 	got, err := ReadOrFetchLatestBeaconState(context.Background(), dirs, &clparams.MainnetBeaconConfig, caplinConfig, db)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.True(t, sent, "a finalized state from a different network (GVR mismatch) must fall through to remote")
-	assertSameRoot(t, remoteState, got)
+	assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs for foreign finalized file")
+	requireCheckpointMismatch(t, got, err)
 }
 
 func TestAbsentFinalizedStateFetchesRemote(t *testing.T) {
@@ -575,14 +574,7 @@ func TestLocalCheckpointSyncRejectsForeignNetworkFile(t *testing.T) {
 	genesisState.SetGenesisValidatorsRoot(common.Hash{0xbb})
 
 	got, err := NewLocalCheckpointSyncer(genesisState, f).GetLatestBeaconState(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, got)
-
-	wantRoot, err := genesisState.HashSSZ()
-	require.NoError(t, err)
-	gotRoot, err := got.HashSSZ()
-	require.NoError(t, err)
-	assert.Equal(t, wantRoot, gotRoot, "a foreign-network file must not anchor the node")
+	requireCheckpointMismatch(t, got, err)
 }
 
 func TestLocalCheckpointSyncFallsBackToGenesisWhenAbsent(t *testing.T) {
@@ -609,4 +601,312 @@ func TestCycleDetectVersion(t *testing.T) {
 
 	_, ok = cycleDetectVersion("unknown-fork")
 	require.False(t, ok)
+}
+
+func checkpointStateEndpoint(t *testing.T, st *state.CachingBeaconState) *atomic.Int32 {
+	t.Helper()
+	body, err := st.EncodeSSZ(nil)
+	require.NoError(t, err)
+	var count atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != beaconStatePath || r.Header.Get("Accept") != "application/octet-stream" {
+			t.Errorf("unexpected checkpoint request %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Eth-Consensus-Version", st.Version().String())
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(server.Close)
+	setCheckpointURLs(t, server.URL)
+	return &count
+}
+
+func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err error) {
+	t.Helper()
+	if got != nil {
+		t.Errorf("accepted beacon state at slot %d with genesis validators root %s", got.Slot(), got.GenesisValidatorsRoot())
+	}
+	require.Errorf(t, err, "checkpoint mismatch error = %v", err)
+	require.Regexp(t, "(?i)(mismatch|differ|wrong|foreign|incompatible|does not match|doesn't match|expected|want)", err.Error())
+	require.Regexp(t, "(?i)(network|genesis|validators.?root)", err.Error())
+	require.Regexp(t, `(?i)((remove|delete)\b[^;\n]*\bcaplin\b|\bcaplin\b[^;\n]*(must|should|needs to) be (removed|deleted))`, err.Error())
+	require.Regexp(t, "(?i)re[- ]?sync", err.Error())
+}
+
+func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, fresh := range []bool{false, true} {
+			t.Run(fmt.Sprintf("local_%t_fresh_%t", local, fresh), func(t *testing.T) {
+				dirs, finalized, db := setupResumeScaffold(t)
+				remote := distinctRemoteState(t, finalized)
+				if fresh {
+					makeFresh(finalized)
+				} else {
+					finalized.SetGenesisTime(1)
+				}
+				root := finalized.GenesisValidatorsRoot()
+				root[31] ^= 1
+				finalized.SetGenesisValidatorsRoot(root)
+				writeFinalizedStateForTest(t, dirs, finalized)
+				requests := checkpointStateEndpoint(t, remote)
+				cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: local}
+				got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, finalized.BeaconConfig(), cfg, db)
+				assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs before checking finalized file")
+				requireCheckpointMismatch(t, got, err)
+			})
+		}
+	}
+}
+
+func TestCheckpointChecksRootOfDownloadedState(t *testing.T) {
+	for i, name := range []string{"first_byte", "last_byte"} {
+		for _, foreign := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_changed_%t", name, foreign), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				_, base, _ := tests.GetPhase0Random()
+				root := base.GenesisValidatorsRoot()
+				root[8] ^= byte(i + 1)
+				base.SetGenesisValidatorsRoot(root)
+				db := genesisdb.NewGenesisDB(base.BeaconConfig(), dirs.CaplinGenesis)
+				require.NoError(t, db.Initialize(base))
+				remote := distinctRemoteState(t, base)
+				if foreign {
+					root := remote.GenesisValidatorsRoot()
+					root[31*i] ^= 1
+					remote.SetGenesisValidatorsRoot(root)
+				}
+				requests := checkpointStateEndpoint(t, remote)
+				got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}, db)
+				require.EqualValues(t, 1, requests.Load(), "downloaded checkpoint GETs")
+				if foreign {
+					requireCheckpointMismatch(t, got, err)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assertSameRoot(t, remote, got)
+			})
+		}
+	}
+}
+
+func legacyGloasCheckpoint(t *testing.T, local, foreign bool, slot uint64) {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	fixture := tests.GetGloasFixture("attestation", false, 0)
+	genesis := fixture.PreState
+	require.NoError(t, genesis.SetSlot(0))
+	root := genesis.GenesisValidatorsRoot()
+	root[14] ^= byte(slot)
+	genesis.SetGenesisValidatorsRoot(root)
+	db := genesisdb.NewGenesisDB(fixture.Config, dirs.CaplinGenesis)
+	require.NoError(t, db.Initialize(genesis))
+	finalized, err := genesis.Copy()
+	require.NoError(t, err)
+	require.NoError(t, finalized.SetSlot(slot))
+	finalized.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot})
+	if foreign {
+		root[31] ^= 1
+		finalized.SetGenesisValidatorsRoot(root)
+	}
+	writeFinalizedStateForTest(t, dirs, finalized)
+	encoded, err := os.ReadFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName))
+	require.NoError(t, err)
+	require.NoFileExists(t, filepath.Join(dirs.CaplinLatest, FinalizedStateRootFileName(encoded)))
+	require.Equal(t, clparams.GloasVersion, fixture.Config.GetCurrentStateVersion(slot/fixture.Config.SlotsPerEpoch))
+	remote, err := genesis.Copy()
+	require.NoError(t, err)
+	require.NoError(t, remote.SetSlot(slot+1))
+	requests := checkpointStateEndpoint(t, remote)
+	cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: local}
+	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, fixture.Config, cfg, db)
+	if foreign {
+		assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs for foreign legacy Gloas file")
+		requireCheckpointMismatch(t, got, err)
+		return
+	}
+	if local {
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, genesis.Slot(), got.Slot(), "recovery slot for same-network legacy Gloas file")
+		assertSameRoot(t, genesis, got)
+		return
+	}
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.EqualValues(t, 1, requests.Load(), "checkpoint GETs for same-network legacy Gloas file")
+	assertSameRoot(t, remote, got)
+}
+
+func TestCheckpointRejectsForeignLegacyGloasFile(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, slot := range []uint64{7, 35} {
+			t.Run(fmt.Sprintf("local_%t_slot_%d", local, slot), func(t *testing.T) { legacyGloasCheckpoint(t, local, true, slot) })
+		}
+	}
+}
+
+func TestCheckpointRecoversOwnLegacyGloasFileFromGenesis(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, slot := range []uint64{7, 35} {
+			t.Run(fmt.Sprintf("local_%t_slot_%d", local, slot), func(t *testing.T) { legacyGloasCheckpoint(t, local, false, slot) })
+		}
+	}
+}
+
+func TestForeignFinalizedStateWithDifferentForkLayout(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint(local), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
+			require.NoError(t, err)
+			db := genesisdb.NewGenesisDB(genesis.BeaconConfig(), dirs.CaplinGenesis)
+			require.NoError(t, db.Initialize(genesis))
+			foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+			require.NoError(t, err)
+			require.NotEqual(t, genesis.GenesisValidatorsRoot(), foreign.GenesisValidatorsRoot())
+			writeFinalizedStateForTest(t, dirs, foreign)
+			requests := checkpointStateEndpoint(t, genesis)
+			cfg := clparams.CaplinConfig{NetworkId: chainspec.BloatnetNetworkID, DisabledCheckpointSync: local}
+			got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, db)
+			assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs with foreign finalized state")
+			requireCheckpointMismatch(t, got, err)
+		})
+	}
+}
+
+func TestForeignFinalizedFileAppearsDuringCheckpointFetch(t *testing.T) {
+	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
+	require.NoError(t, err)
+	sameLayout, err := genesis.Copy()
+	require.NoError(t, err)
+	root := genesis.GenesisValidatorsRoot()
+	root[7] ^= 1
+	sameLayout.SetGenesisValidatorsRoot(root)
+	sepolia, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+	require.NoError(t, err)
+	for name, foreign := range map[string]*state.CachingBeaconState{"electra": sameLayout, "phase0": sepolia} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			db := genesisdb.NewGenesisDB(genesis.BeaconConfig(), dirs.CaplinGenesis)
+			require.NoError(t, db.Initialize(genesis))
+			stateBytes, err := foreign.EncodeSSZ(nil)
+			require.NoError(t, err)
+			file := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
+			require.NoFileExists(t, file)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := os.WriteFile(file, utils.CompressSnappy(stateBytes), 0o600); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			setCheckpointURLs(t, server.URL)
+			got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.BloatnetNetworkID}, db)
+			if got != nil {
+				t.Fatalf("accepted fallback slot %d, root %s", got.Slot(), got.GenesisValidatorsRoot())
+			}
+			require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign finalized root after checkpoint failure")
+			require.ErrorContains(t, err, "remove the caplin folder and resync")
+		})
+	}
+}
+
+func TestForeignCheckpointWithoutVersionHeaderReportsBothRoots(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
+	require.NoError(t, err)
+	db := genesisdb.NewGenesisDB(genesis.BeaconConfig(), dirs.CaplinGenesis)
+	require.NoError(t, db.Initialize(genesis))
+	foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+	require.NoError(t, err)
+	body, err := foreign.EncodeSSZ(nil)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	setCheckpointURLs(t, server.URL)
+	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.BloatnetNetworkID}, db)
+	require.Nil(t, got)
+	require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign downloaded root")
+	require.ErrorContains(t, err, genesis.GenesisValidatorsRoot().String())
+	require.ErrorContains(t, err, "remove the caplin folder and resync")
+}
+
+func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
+	dirs, local, db := setupResumeScaffold(t)
+	local.SetGenesisTime(1)
+	writeFinalizedStateForTest(t, dirs, local)
+	foreign := local.GenesisValidatorsRoot()
+	foreign[2] ^= 1
+	local.SetGenesisValidatorsRoot(foreign)
+	body, err := local.EncodeSSZ(nil)
+	require.NoError(t, err)
+	var calls atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(body)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	first := httptest.NewServer(handler)
+	defer first.Close()
+	second := httptest.NewServer(handler)
+	defer second.Close()
+	setCheckpointURLs(t, first.URL, second.URL)
+	cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
+	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, local.BeaconConfig(), cfg, db)
+	if got != nil {
+		t.Fatalf("accepted local slot %d after foreign checkpoint, requests=%d, error=%v", got.Slot(), calls.Load(), err)
+	}
+	require.ErrorContains(t, err, foreign.String())
+	require.ErrorContains(t, err, "remove the caplin folder and resync")
+}
+
+func TestIntactForeignFinalizedStateDiagnosis(t *testing.T) {
+	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
+	require.NoError(t, err)
+	foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+	require.NoError(t, err)
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local_%t", local), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			db := genesisdb.NewGenesisDB(genesis.BeaconConfig(), dirs.CaplinGenesis)
+			require.NoError(t, db.Initialize(genesis))
+			writeFinalizedStateForTest(t, dirs, foreign)
+			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: local}
+			_, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, db)
+			mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err)
+			require.True(t, ok, "expected a typed network mismatch, got %v", err)
+			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
+			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
+			require.ErrorContains(t, err, "remove the caplin folder and resync")
+			require.NotContains(t, err.Error(), "corrupt", "diagnosis for an intact foreign finalized file")
+		})
+	}
+}
+
+func TestTruncatedFinalizedPrefixRetainsFileDiagnosis(t *testing.T) {
+	dirs, local, db := setupResumeScaffold(t)
+	path := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
+	require.NoError(t, os.WriteFile(path, utils.CompressSnappy(make([]byte, 39)), 0o600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	setCheckpointURLs(t, server.URL)
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disabled_%t", disabled), func(t *testing.T) {
+			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: disabled}
+			st, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, local.BeaconConfig(), cfg, db)
+			require.Nil(t, st)
+			require.ErrorContains(t, err, "too short: 39")
+			require.ErrorContains(t, err, "corrupt")
+		})
+	}
 }
