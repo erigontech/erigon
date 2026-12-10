@@ -55,11 +55,11 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 }
 
 // ApplyGloasHeadVerdict uses the execution hash sent to the EL because an EMPTY or PENDING head
-// names its parent's payload. It reports whether head selection must run again.
+// names its parent's payload. It reports whether fork choice has rejected that execution head.
 func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, valid bool, err error) bool {
 	invalid, hasHash := errors.AsType[*execution_client.InvalidPayloadError](err)
 	if !valid && !hasHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
-		return false
+		return f.executionHashMarkedInvalid(hash)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
