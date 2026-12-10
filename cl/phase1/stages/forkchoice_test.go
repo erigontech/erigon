@@ -712,6 +712,25 @@ func TestComputeForkChoiceSendsGloasEmptyExecutionHead(t *testing.T) {
 	require.Equal(t, bid.ParentBlockHash, cfg.forkChoice.LastExecutionHead())
 }
 
+func TestGloasForkChoiceKeepsRejectedUntrackedParent(t *testing.T) {
+	cfg, _, _, block, _, engine := newGloasCanonicalForkChoiceFixture(t, false)
+	parent := block.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
+	run := ConsensusClStages().Stages[ForkChoice].ActionFunc
+	synctest.Test(t, func(t *testing.T) {
+		engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}
+		err := run(t.Context(), log.New(), cfg, Args{})
+		require.ErrorIs(t, err, engine.forkChoiceErr)
+
+		engine.forkChoiceErr = nil // SYNCING on a head-only update.
+		require.Error(t, run(t.Context(), log.New(), cfg, Args{}))
+	})
+	require.Equal(t, []common.Hash{parent, parent}, engine.forkChoiceHeads)
+	require.NotEqual(t, parent, cfg.forkChoice.LastExecutionHead())
+	head, _, err := cfg.forkChoice.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, cfg.forkChoice.JustifiedCheckpoint().Root, head.Root)
+}
+
 func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name                        string

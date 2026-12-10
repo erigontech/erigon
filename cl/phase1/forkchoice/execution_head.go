@@ -71,12 +71,12 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, valid bool, er
 		f.validateOptimisticAncestorsLocked(hash)
 		return false
 	}
-	payload := f.trackedPayloadLocked(hash)
-	if payload == nil {
-		return false
+	var parentHash common.Hash
+	if payload := f.trackedPayloadLocked(hash); payload != nil {
+		parentHash = payload.parentHash
 	}
 	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
-	f.invalidateGloasPayloadLocked(hash, payload.parentHash, invalid)
+	f.invalidateGloasPayloadLocked(hash, parentHash, invalid)
 	return true
 }
 

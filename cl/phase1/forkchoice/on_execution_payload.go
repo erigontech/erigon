@@ -805,7 +805,7 @@ func (f *ForkChoiceStore) trackedPayloadLocked(hash common.Hash) *optimisticPayl
 }
 
 func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError) {
-	// Retain the parent link even when INVALID is the first verdict for this payload.
+	// A head update can reject a payload before its parent hash is known.
 	f.invalidatedExecutionPayloads.Store(hash, &optimisticPayload{parentHash: parentHash})
 
 	// Include the ancestors back to the child of latestValidHash only if the
@@ -816,7 +816,7 @@ func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.H
 		visited := make(map[common.Hash]bool)
 		for parent := parentHash; parent != invalid.LatestValidHash; {
 			next := f.trackedPayloadLocked(parent)
-			if next == nil || visited[parent] {
+			if parent == (common.Hash{}) || next == nil || visited[parent] {
 				invalidHashes = invalidHashes[:1]
 				break
 			}
@@ -840,9 +840,15 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 		hash := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
 		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
+		if f.executionPayloadStatus != nil {
+			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
+		}
 		pending = append(pending, childrenByParent[hash]...)
 		delete(childrenByParent, hash)
 	}
+	// A head can still use a rejected execution parent with no tracked beacon roots.
+	f.invalidateCachedHead()
+	f.selectedHead.Store(nil)
 }
 
 func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) {
@@ -868,9 +874,6 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	if status == execution_client.PayloadStatusInvalidated {
 		payload.roots = nil
 		f.invalidatedExecutionPayloads.Store(hash, payload)
-		// A retained head can still use this payload after all its beacon roots are pruned.
-		f.invalidateCachedHead()
-		f.selectedHead.Store(nil)
 	} else if f.executionPayloadStatus != nil && !f.executionHashMarkedInvalid(hash) {
 		f.executionPayloadStatus.Add(hash, status)
 	}

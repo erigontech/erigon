@@ -2000,12 +2000,9 @@ func (a *ApiHandler) produceBeaconBody(
 			attrs,
 			stateVersion,
 		)
-		if stateVersion >= clparams.GloasVersion {
-			_, invalid := errors.AsType[*execution_client.InvalidPayloadError](err)
-			if a.forkchoiceStore.ApplyGloasHeadVerdict(head, headValid, err) || invalid || errors.Is(err, execution_client.ErrInvalidEnvelope) {
-				executionErr = errors.Join(errForkChoiceHeadChanged, err)
-				return
-			}
+		if stateVersion >= clparams.GloasVersion && a.forkchoiceStore.ApplyGloasHeadVerdict(head, headValid, err) {
+			executionErr = errors.Join(errForkChoiceHeadChanged, err)
+			return
 		}
 		if err != nil {
 			executionErr = fmt.Errorf("produceBeaconBody: forkchoice update: %w",
