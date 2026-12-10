@@ -5,10 +5,9 @@ import (
 	"path"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/transition/machine"
+
+	"github.com/stretchr/testify/require"
 )
 
 func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs.FS, cases []TestCase) {
@@ -19,10 +18,8 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 		t.Run(value.CaseName, func(t *testing.T) {
 			require.NotPanics(t, func() {
 				t.Parallel()
-				parts := value.path()
-				subfs, err := fs.Sub(root, path.Join(parts[:]...))
-				require.NoError(t, err)
-				if value.Version() == clparams.PQVersion {
+				if value.ForkPhaseName == "pq" {
+					// https://github.com/erigontech/erigon/issues/27571
 					t.Skip("pq handler not implemented")
 				}
 				runner, ok := app[value.RunnerName]
@@ -33,7 +30,10 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				if err != nil {
 					t.Fatalf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
 				}
+				parts := value.path()
+				subfs, err := fs.Sub(root, path.Join(parts[:]...))
 				value.Machine = machineImpl
+				require.NoError(t, err)
 				err = handler.Run(t, subfs, value)
 				require.NoError(t, err)
 			})
