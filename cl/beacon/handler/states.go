@@ -472,17 +472,10 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	if st, empty, err := a.stateAtEmptySlot(ctx, tx, blockId); err != nil {
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
 		return nil, err
-	} else if st != nil {
-		if st.Version() < clparams.AltairVersion {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", empty.parentRoot, empty.slot))
-		}
-		response, err := a.listSyncCommittee(r, empty.slot, st.CurrentSyncCommittee(), st.NextSyncCommittee())
-		if err != nil {
-			return nil, err
-		}
-		return a.emptySlotResponse(response, empty), nil
+	} else if empty != nil {
+		return a.syncCommitteesAtEmptySlot(ctx, tx, r, empty)
 	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
@@ -520,7 +513,14 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", blockRoot, *slot))
 		}
 	}
-	response, err := a.listSyncCommittee(r, *slot, currentSyncCommittee, nextSyncCommittee)
+	next, err := a.nextSyncCommitteeRequested(r, *slot)
+	if err != nil {
+		return nil, err
+	}
+	if next {
+		currentSyncCommittee = nextSyncCommittee
+	}
+	response, err := a.listSyncCommittee(currentSyncCommittee)
 	if err != nil {
 		return nil, err
 	}
@@ -534,24 +534,48 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
 }
 
-// listSyncCommittee lists the committee that a state at stateSlot holds for the
-// epoch the request asks for.
-func (a *ApiHandler) listSyncCommittee(r *http.Request, stateSlot uint64, currentSyncCommittee, nextSyncCommittee *solid.SyncCommittee) (*syncCommitteesResponse, error) {
-	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
-	queryEpoch, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
+func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Request, empty *emptySlot) (*beaconhttp.BeaconResponse, error) {
+	if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.AltairVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", empty.parentRoot, empty.slot))
+	}
+	next, err := a.nextSyncCommitteeRequested(r, empty.slot)
 	if err != nil {
 		return nil, err
 	}
-
-	committee := currentSyncCommittee.GetCommittee()
-	if queryEpoch != nil {
-		requestPeriod := a.beaconChainCfg.SyncCommitteePeriod(*queryEpoch * a.beaconChainCfg.SlotsPerEpoch)
-		if requestPeriod == statePeriod+1 {
-			committee = nextSyncCommittee.GetCommittee()
-		} else if requestPeriod != statePeriod {
-			return nil, errors.New("epoch is outside the sync committee period of the state")
-		}
+	st, err := a.advanceToEmptySlot(ctx, tx, empty)
+	if err != nil {
+		return nil, err
 	}
+	committee := st.CurrentSyncCommittee()
+	if next {
+		committee = st.NextSyncCommittee()
+	}
+	response, err := a.listSyncCommittee(committee)
+	if err != nil {
+		return nil, err
+	}
+	return a.emptySlotResponse(response, empty), nil
+}
+
+// nextSyncCommitteeRequested reports whether the epoch of the request is in the
+// sync committee period after the one of a state at stateSlot.
+func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint64) (bool, error) {
+	queryEpoch, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
+	if err != nil || queryEpoch == nil {
+		return false, err
+	}
+	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
+	switch a.beaconChainCfg.SyncCommitteePeriod(*queryEpoch * a.beaconChainCfg.SlotsPerEpoch) {
+	case statePeriod:
+		return false, nil
+	case statePeriod + 1:
+		return true, nil
+	}
+	return false, errors.New("epoch is outside the sync committee period of the state")
+}
+
+func (a *ApiHandler) listSyncCommittee(syncCommittee *solid.SyncCommittee) (*syncCommitteesResponse, error) {
+	committee := syncCommittee.GetCommittee()
 	// Lastly construct the response
 	validatorsPerSubcommittee := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
 	response := syncCommitteesResponse{

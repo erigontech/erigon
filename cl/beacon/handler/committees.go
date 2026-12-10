@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -66,8 +67,8 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	}
 
 	buildResponse := func(s *state.CachingBeaconState, epoch uint64) ([]*committeeResponse, error) {
-		if !committeeSeedAvailable(s, epoch) {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committees for epoch %d require a RANDAO mix unavailable in state epoch %d", epoch, state.Epoch(s)))
+		if !committeeSeedAvailable(s.BeaconConfig(), state.Epoch(s), epoch) {
+			return nil, committeeSeedUnavailable(state.Epoch(s), epoch)
 		}
 		resp := make([]*committeeResponse, 0, a.beaconChainCfg.SlotsPerEpoch*a.beaconChainCfg.MaxCommitteesPerSlot)
 		committeeCount := s.CommitteeCount(epoch)
@@ -127,6 +128,9 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 		}
 		if slotFilter != nil && !(epoch*a.beaconChainCfg.SlotsPerEpoch <= *slotFilter && *slotFilter < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch) {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("slot %d is not in epoch %d", *slotFilter, epoch))
+		}
+		if stateEpoch := empty.slot / a.beaconChainCfg.SlotsPerEpoch; !committeeSeedAvailable(a.beaconChainCfg, stateEpoch, epoch) {
+			return nil, committeeSeedUnavailable(stateEpoch, epoch)
 		}
 		st, err := a.advanceToEmptySlot(ctx, tx, empty)
 		if err != nil {
@@ -256,14 +260,17 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 }
 
 func headSharesAncestorCommittees(s *state.CachingBeaconState, blockRoot common.Hash, blockSlot, epoch uint64) bool {
-	if epoch > blockSlot/s.BeaconConfig().SlotsPerEpoch+1 || !committeeSeedAvailable(s, epoch) {
+	if epoch > blockSlot/s.BeaconConfig().SlotsPerEpoch+1 || !committeeSeedAvailable(s.BeaconConfig(), state.Epoch(s), epoch) {
 		return false
 	}
 	root, err := s.GetBlockRootAtSlot(blockSlot)
 	return err == nil && root == blockRoot
 }
 
-func committeeSeedAvailable(s *state.CachingBeaconState, epoch uint64) bool {
-	cfg := s.BeaconConfig()
-	return randaoMixAvailable(state.Epoch(s)+cfg.MinSeedLookahead+1, epoch, cfg.EpochsPerHistoricalVector)
+func committeeSeedAvailable(cfg *clparams.BeaconChainConfig, stateEpoch, epoch uint64) bool {
+	return randaoMixAvailable(stateEpoch+cfg.MinSeedLookahead+1, epoch, cfg.EpochsPerHistoricalVector)
+}
+
+func committeeSeedUnavailable(stateEpoch, epoch uint64) error {
+	return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("committees for epoch %d require a RANDAO mix unavailable in state epoch %d", epoch, stateEpoch))
 }

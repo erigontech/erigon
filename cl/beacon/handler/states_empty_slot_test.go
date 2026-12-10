@@ -24,13 +24,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -122,13 +122,23 @@ func (f *emptySlotFixture) get(t *testing.T, endpoint string) emptySlotResponse 
 
 func (f *emptySlotFixture) decode(t *testing.T, method, endpoint string, body []byte) emptySlotResponse {
 	t.Helper()
-	status, out := f.do(t, method, "/eth/v1/beacon/states/"+strconv.FormatUint(f.slot, 10)+endpoint, body, "")
-	require.Equal(t, http.StatusOK, status, string(out))
-	var resp emptySlotResponse
-	require.NoError(t, json.Unmarshal(out, &resp))
+	resp := f.request(t, method, endpoint, body)
 	require.True(t, resp.Finalized)
 	require.False(t, resp.ExecutionOptimistic)
 	return resp
+}
+
+func (f *emptySlotFixture) request(t *testing.T, method, endpoint string, body []byte) emptySlotResponse {
+	t.Helper()
+	status, out := f.do(t, method, f.path(endpoint), body, "")
+	require.Equal(t, http.StatusOK, status, string(out))
+	var resp emptySlotResponse
+	require.NoError(t, json.Unmarshal(out, &resp))
+	return resp
+}
+
+func (f *emptySlotFixture) path(endpoint string) string {
+	return "/eth/v1/beacon/states/" + strconv.FormatUint(f.slot, 10) + endpoint
 }
 
 func requireJSONData(t *testing.T, want any, got json.RawMessage) {
@@ -345,26 +355,80 @@ func TestStateAtEmptySlotElectraQueues(t *testing.T) {
 }
 
 func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
-	const slot = 8270
+	const slot = 8288
 	f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
+	// The fixture is an Electra chain on the shared mainnet config. The parent
+	// state is rebuilt on the handler's config, where Fulu starts at the epoch of
+	// the empty slot, so advancing to that slot upgrades the state.
 	cfg := f.handler.beaconChainCfg
-	// The fixture has no Fulu state: schedule the fork for the handler and give
-	// the parent state the lookahead a Fulu state carries. A copy of a pre-Fulu
-	// state drops the lookahead, so the fork choice hands out the state itself.
-	cfg.FuluForkEpoch = slot/cfg.SlotsPerEpoch - 1
-	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
-	want := make([]string, lookahead.Length())
-	for i := range want {
-		lookahead.Set(i, uint64(i+1))
-		want[i] = strconv.Itoa(i + 1)
-	}
-	f.parent.SetProposerLookahead(lookahead)
-	f.fcu.GetStateAtBlockRootFn = func(root common.Hash) (*state.CachingBeaconState, error) {
-		require.Equal(t, f.parentRoot, root)
-		return f.parent, nil
-	}
+	cfg.FuluForkEpoch = slot / cfg.SlotsPerEpoch
+	encoded, err := f.parent.EncodeSSZ(nil)
+	require.NoError(t, err)
+	f.parent = state.New(cfg)
+	require.NoError(t, f.parent.DecodeSSZ(encoded, int(clparams.ElectraVersion)))
+	f.state, err = f.parent.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(f.state, slot))
+	require.Equal(t, clparams.FuluVersion, f.state.Version())
+	f.fcu.StateAtBlockRootVal[f.parentRoot] = f.parent
 
-	requireJSONData(t, want, f.get(t, "/proposer_lookahead").Data)
+	requireJSONData(t, proposerLookaheadIndices(f.state.GetProposerLookahead()), f.get(t, "/proposer_lookahead").Data)
+	testEmptySlotFullState(t, f)
+}
+
+func TestEmptySlotResponseFlags(t *testing.T) {
+	const slot = 8300
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	endpoints := []string{"/root", "/fork", "/finality_checkpoints", "/committees", "/validators/0", "/validators?id=0", "/validator_balances?id=0"}
+
+	for _, tc := range []struct {
+		name          string
+		finalizedSlot uint64
+		optimistic    bool
+		finalized     bool
+	}{
+		{name: "finalized up to the parent block, optimistic parent", finalizedSlot: f.parent.Slot(), optimistic: true, finalized: false},
+		{name: "finalized at the empty slot", finalizedSlot: slot, optimistic: false, finalized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.fcu.FinalizedSlotVal = tc.finalizedSlot
+			f.fcu.IsRootOptimisticVal = tc.optimistic
+			for _, endpoint := range endpoints {
+				resp := f.request(t, http.MethodGet, endpoint, nil)
+				require.Equal(t, tc.finalized, resp.Finalized, endpoint)
+				require.Equal(t, tc.optimistic, resp.ExecutionOptimistic, endpoint)
+			}
+		})
+	}
+}
+
+func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		version  clparams.StateVersion
+		slot     uint64
+		endpoint string
+		status   int
+	}{
+		{name: "committees of an epoch without a seed", version: clparams.Phase0Version, slot: 8300, endpoint: "/committees?epoch=99999999", status: http.StatusBadRequest},
+		{name: "sync committees before Altair", version: clparams.Phase0Version, slot: 8300, endpoint: "/sync_committees", status: http.StatusNotFound},
+		{name: "sync committees of another period", version: clparams.CapellaVersion, slot: 8352, endpoint: "/sync_committees?epoch=99999999"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEmptySlotFixture(t, tc.version, tc.slot)
+			var built atomic.Int32
+			f.fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+				built.Add(1)
+				return f.parent.Copy()
+			}
+			status, out := f.do(t, http.MethodGet, f.path(tc.endpoint), nil, "")
+			if tc.status != 0 {
+				require.Equal(t, tc.status, status, string(out))
+			}
+			require.NotEqual(t, http.StatusOK, status, string(out))
+			require.Zero(t, built.Load())
+		})
+	}
 }
 
 func TestStateAtEmptySlotFromForkChoice(t *testing.T) {
