@@ -88,12 +88,13 @@ func (c *MockExecutionEngineCurrentHeaderCall) DoAndReturn(f func(context.Contex
 }
 
 // ForkChoiceUpdate mocks base method.
-func (m *MockExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (m *MockExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ForkChoiceUpdate", ctx, finalized, safe, head, attributes, version)
 	ret0, _ := ret[0].([]byte)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(bool)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // ForkChoiceUpdate indicates an expected call of ForkChoiceUpdate.
@@ -109,19 +110,19 @@ type MockExecutionEngineForkChoiceUpdateCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockExecutionEngineForkChoiceUpdateCall) Return(arg0 []byte, arg1 error) *MockExecutionEngineForkChoiceUpdateCall {
-	c.Call = c.Call.Return(arg0, arg1)
+func (c *MockExecutionEngineForkChoiceUpdateCall) Return(payloadID []byte, headValid bool, err error) *MockExecutionEngineForkChoiceUpdateCall {
+	c.Call = c.Call.Return(payloadID, headValid, err)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockExecutionEngineForkChoiceUpdateCall) Do(f func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error)) *MockExecutionEngineForkChoiceUpdateCall {
+func (c *MockExecutionEngineForkChoiceUpdateCall) Do(f func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error)) *MockExecutionEngineForkChoiceUpdateCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockExecutionEngineForkChoiceUpdateCall) DoAndReturn(f func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error)) *MockExecutionEngineForkChoiceUpdateCall {
+func (c *MockExecutionEngineForkChoiceUpdateCall) DoAndReturn(f func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error)) *MockExecutionEngineForkChoiceUpdateCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -161,23 +161,25 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	if attr == nil {
-		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
-		return nil, err
+		valid, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		return nil, valid, err
 	}
-	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
-		return nil, err
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
+	if err != nil {
+		return nil, false, err
 	}
+	valid := result.Status == execmodule.ExecutionStatusSuccess
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
 	// build that follows it is usually busy for tens of milliseconds.
 	id, err := retryAssembleBlock(ctx, 30, 10*time.Millisecond, 200*time.Millisecond, func(ctx context.Context) (uint64, error) {
 		return cc.chainRW.AssembleBlock(ctx, head, attr)
 	})
 	if err != nil {
-		return nil, err
+		return nil, valid, err
 	}
-	return encodeDirectPayloadID(id), nil
+	return encodeDirectPayloadID(id), valid, nil
 }
 
 // ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing

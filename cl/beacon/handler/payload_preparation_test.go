@@ -1237,9 +1237,9 @@ func TestFirstGloasProductionRejectsChangedBeaconHead(t *testing.T) {
 	engineCalled := false
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 			engineCalled = true
-			return nil, errors.New("unexpected execution work on a stale parent")
+			return nil, false, errors.New("unexpected execution work on a stale parent")
 		}).AnyTimes()
 	handler.engine = engine
 
@@ -1275,9 +1275,9 @@ func TestFirstGloasProductionUsesTransitionWithdrawals(t *testing.T) {
 		_, _, _ common.Hash,
 		attrs *engine_types.PayloadAttributes,
 		_ clparams.StateVersion,
-	) ([]byte, error) {
+	) ([]byte, bool, error) {
 		requireExecutionWithdrawals(t, expectedWithdrawals, attrs.Withdrawals)
-		return nil, stopErr
+		return nil, false, stopErr
 	})
 	handler.engine = engine
 
@@ -2942,9 +2942,9 @@ func TestProductionUsesTargetSlotRandao(t *testing.T) {
 
 	engine := newPayloadBuildEngine(t, ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 			require.Equal(t, targetMix, common.Hash(attrs.PrevRandao))
-			return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
+			return []byte{1, 2, 3, 4, 5, 6, 7, 8}, true, nil
 		})
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, nil, nil, nil, errors.New("collection stops here")).AnyTimes()
@@ -2996,7 +2996,7 @@ func requireProductionUsesPreparedWarmup(t *testing.T, postState *state.CachingB
 	collectionStarted := false
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), version).
-		Return(payloadID, nil)
+		Return(payloadID, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, version).
 		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 			collectionStarted = true
@@ -3034,7 +3034,7 @@ func TestProductionLogsPreparedPayloadIDMismatch(t *testing.T) {
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(productionID, nil)
+		Return(productionID, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), productionID, clparams.ElectraVersion).
 		Return(nil, nil, nil, nil, errors.New("collection stops here"))
 	handler.engine = engine

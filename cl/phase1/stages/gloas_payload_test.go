@@ -2216,7 +2216,7 @@ type testExecutionEngine struct {
 	forkChoiceHeads  []common.Hash
 	forkChoiceValid  bool
 	forkChoiceErr    error
-	forkChoiceFn     func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error)
+	forkChoiceFn     func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error)
 }
 
 func (t *testExecutionEngine) NewPayload(ctx context.Context, payload *cltypes.Eth1Block, _ *common.Hash, _ []common.Hash, _ []hexutil.Bytes) (execution_client.PayloadStatus, error) {
@@ -2242,17 +2242,17 @@ func admitted(ctx context.Context) func(execution_client.PayloadStatus, error) (
 	}
 }
 
-func (t *testExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (t *testExecutionEngine) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	t.forkChoiceHeads = append(t.forkChoiceHeads, head)
 	if t.forkChoiceFn != nil {
 		return t.forkChoiceFn(ctx, finalized, safe, head, attr, version)
 	}
-	return nil, t.forkChoiceErr
+	return nil, t.forkChoiceValid && t.forkChoiceErr == nil, t.forkChoiceErr
 }
 
 func (t *testExecutionEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	_, err := t.ForkChoiceUpdate(ctx, finalized, safe, head, nil, version)
-	return t.forkChoiceValid && err == nil, err
+	_, valid, err := t.ForkChoiceUpdate(ctx, finalized, safe, head, nil, version)
+	return valid, err
 }
 
 func (t *testExecutionEngine) SupportInsertion() bool { return t.supportInsertion }

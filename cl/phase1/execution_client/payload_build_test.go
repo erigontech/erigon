@@ -42,6 +42,7 @@ type payloadBuildModuleStub struct {
 	forkChoice       execmodule.ForkChoiceState
 	forkChoiceResult execmodule.ForkChoiceResult
 	assembled        execmodule.AssembleBlockResult
+	assembleErr      error
 	assembleCalls    int
 	forkChoiceCalls  int
 }
@@ -57,7 +58,7 @@ func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, 
 
 func (s *payloadBuildModuleStub) AssembleBlock(context.Context, *builder.Parameters) (execmodule.AssembleBlockResult, error) {
 	s.assembleCalls++
-	return s.assembled, nil
+	return s.assembled, s.assembleErr
 }
 
 func TestDirectStartPayloadBuildDoesNotUpdateForkChoice(t *testing.T) {
@@ -101,7 +102,7 @@ func TestDirectForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 			require.NoError(t, err)
 			client.EnableFastConfirmation = true
 
-			id, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
+			id, _, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
 
 			require.ErrorIs(t, err, tc.want)
 			require.Nil(t, id)
@@ -124,7 +125,7 @@ func TestDirectForkChoiceUpdateRejectsFailedStatuses(t *testing.T) {
 			)
 			require.NoError(t, err)
 			client.EnableFastConfirmation = true
-			_, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
+			_, _, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
 			require.Error(t, err)
 			require.Zero(t, module.assembleCalls)
 		})
@@ -151,16 +152,31 @@ func TestDirectForkChoiceUpdateKeepsBuildingWithAttributes(t *testing.T) {
 				require.NoError(t, err)
 				client.EnableFastConfirmation = enabled
 
-				id, err := client.ForkChoiceUpdate(
+				id, valid, err := client.ForkChoiceUpdate(
 					t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.ElectraVersion,
 				)
 
 				require.NoError(t, err)
+				require.Equal(t, result.Status == execmodule.ExecutionStatusSuccess, valid)
 				require.Equal(t, encodeDirectPayloadID(42), id)
 				require.Equal(t, 1, module.assembleCalls)
 			}
 		})
 	}
+}
+
+func TestDirectPayloadBuildKeepsValidVerdictOnAssemblyError(t *testing.T) {
+	module := &payloadBuildModuleStub{
+		forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess},
+		assembleErr:      context.Canceled,
+	}
+	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+	require.NoError(t, err)
+	id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, &engine_types.PayloadAttributes{}, clparams.GloasVersion)
+
+	require.True(t, valid)
+	require.Empty(t, id)
+	require.ErrorIs(t, err, module.assembleErr)
 }
 
 func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
@@ -174,7 +190,7 @@ func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		id, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, attr, clparams.ElectraVersion)
+		id, _, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, attr, clparams.ElectraVersion)
 
 		require.EqualError(t, err, "forkchoice reorg is too deep")
 		require.Nil(t, id)
@@ -216,7 +232,7 @@ func TestDirectPreparationAndForkChoiceReuseTheSameExecutionBuild(t *testing.T) 
 	// Parallel state flushing can outlive a successful fork-choice response. Wait for the setup work
 	// so this test isolates build reuse from expected execution-module contention.
 	module.ExecModule.WaitIdle(t.Context())
-	_, err = client.ForkChoiceUpdate(t.Context(), head, head, head, nil, clparams.ElectraVersion)
+	_, _, err = client.ForkChoiceUpdate(t.Context(), head, head, head, nil, clparams.ElectraVersion)
 	require.NoError(t, err)
 	module.ExecModule.WaitIdle(t.Context())
 
@@ -231,7 +247,7 @@ func TestDirectPreparationAndForkChoiceReuseTheSameExecutionBuild(t *testing.T) 
 	}
 	preparedID, err := client.StartPayloadBuild(t.Context(), head, attributes)
 	require.NoError(t, err)
-	productionID, err := client.ForkChoiceUpdate(
+	productionID, _, err := client.ForkChoiceUpdate(
 		t.Context(), head, head, head, attributes, clparams.ElectraVersion,
 	)
 	require.NoError(t, err)
@@ -302,7 +318,7 @@ func TestDirectForkChoiceUpdateAllowsBusyUpdateInProgress(t *testing.T) {
 	module := &payloadBuildModuleStub{forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}}
 	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 	require.NoError(t, err)
-	_, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
+	_, _, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
 	require.NoError(t, err)
 }
 

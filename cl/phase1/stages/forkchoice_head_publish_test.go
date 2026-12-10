@@ -51,14 +51,14 @@ func withForkchoiceRoutineDeps(t *testing.T, cfg *Cfg, syncedData synced_data.Sy
 	return published
 }
 
-func blockingForkChoice(entered chan<- struct{}, release <-chan struct{}) func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
-	return func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+func blockingForkChoice(entered chan<- struct{}, release <-chan struct{}) func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
+	return func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 		close(entered)
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
-		return nil, nil
+		return nil, false, nil
 	}
 }
 

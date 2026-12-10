@@ -73,6 +73,7 @@ type preparationExecutionClient struct {
 	forkChoiceFinalized   []common.Hash
 	forkChoiceSafe        []common.Hash
 	forkChoiceErr         error
+	buildHeadValidOnError bool
 	afterForkChoice       func()
 	productionID          []byte
 	collectedID           []byte
@@ -87,18 +88,18 @@ func (c *preparationExecutionClient) NewPayload(ctx context.Context, payload *cl
 	return c.ExecutionClientDirect.NewPayload(ctx, payload, parentRoot, hashes, requests)
 }
 
-func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attrs *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attrs *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	c.forkChoiceHeads = append(c.forkChoiceHeads, head)
 	c.forkChoiceFinalized = append(c.forkChoiceFinalized, finalized)
 	c.forkChoiceSafe = append(c.forkChoiceSafe, safe)
 	if c.forkChoiceErr != nil {
-		return nil, c.forkChoiceErr
+		return nil, c.buildHeadValidOnError, c.forkChoiceErr
 	}
-	id, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
+	id, valid, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
 	if attrs != nil {
 		c.productionID = bytes.Clone(id)
 	}
-	return id, err
+	return id, valid, err
 }
 
 func (c *preparationExecutionClient) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
@@ -699,10 +700,10 @@ func (c *preparationCollectionClient) StartPayloadBuild(ctx context.Context, hea
 	return c.ExecutionClientDirect.StartPayloadBuild(ctx, head, attrs)
 }
 
-func (c *preparationCollectionClient) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attrs *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
-	id, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
+func (c *preparationCollectionClient) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attrs *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
+	id, valid, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
 	c.productionID = bytes.Clone(id)
-	return id, err
+	return id, valid, err
 }
 
 func (c *preparationCollectionClient) GetAssembledBlock(ctx context.Context, id []byte, version clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
@@ -796,7 +797,7 @@ func newPreparationCollectionFixture(t *testing.T, path preparationCollectionPat
 		canonical = full.Hash()
 	}
 	module.ExecModule.WaitIdle(t.Context())
-	_, err = client.ForkChoiceUpdate(t.Context(), parent.Hash(), parent.Hash(), canonical, nil, version)
+	_, _, err = client.ForkChoiceUpdate(t.Context(), parent.Hash(), parent.Hash(), canonical, nil, version)
 	require.NoError(t, err)
 	module.ExecModule.WaitIdle(t.Context())
 	forkChoice, err := module.ExecModule.GetForkChoice(t.Context())
@@ -1127,27 +1128,95 @@ func TestStoreBlockAndBlobsSendsBidBlockHashForUnverifiedFullHead(t *testing.T) 
 	})
 }
 
+func newGloasFixtureWithOptimisticParent(t *testing.T) *gloasPreparationIntegrationFixture {
+	t.Helper()
+	f := newGloasPreparationIntegrationFixtureWithParentEnvelope(t, false)
+	f.engine.newPayloadHook = func(ctx context.Context, payload *cltypes.Eth1Block, parent *common.Hash, hashes []common.Hash, requests []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+		_, err := f.engine.ExecutionClientDirect.NewPayload(ctx, payload, parent, hashes, requests)
+		return execution_client.PayloadStatusNotValidated, err
+	}
+	acceptGossipIntegrationEnvelope(t, f.store, f.parentBlock, f.parentEnvelope)
+	f.module.ExecModule.WaitIdle(t.Context())
+	head, _, err := f.store.GetHeadNode()
+	require.NoError(t, err)
+	require.True(t, f.store.IsNodeOptimistic(head))
+	return f
+}
+
+func TestGloasProposalBuildAppliesParentVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status execution_client.PayloadStatus
+		err    error
+	}{
+		{"valid", execution_client.PayloadStatusValidated, nil},
+		{"valid without a build ID", execution_client.PayloadStatusValidated, execution_client.ErrForkChoiceUpdateNoPayloadID},
+		{"invalid", execution_client.PayloadStatusInvalidated, nil},
+		{"busy", execution_client.PayloadStatusNotValidated, execution_client.ErrForkChoiceUpdateBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasFixtureWithOptimisticParent(t)
+			f.engine.forkChoiceErr = tc.err
+			f.engine.buildHeadValidOnError = tc.status == execution_client.PayloadStatusValidated
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				f.engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: f.seedHash}
+			}
+			slot := f.parentSlot + 2
+			f.handler.ethClock = slotStartClock{EthereumClock: f.handler.ethClock, slot: slot, start: time.Now()}
+			proposal, err := f.parentState.Copy()
+			require.NoError(t, err)
+			require.NoError(t, transition.DefaultMachine.ProcessSlots(proposal, slot))
+			before := len(f.engine.forkChoiceHeads)
+
+			body, _, err := f.handler.produceBeaconBody(t.Context(), f.parentSlot, f.parentRoot, proposal, slot, common.Bytes96{0xc0}, common.Hash{})
+
+			require.ErrorIs(t, err, f.engine.forkChoiceErr)
+			require.Equal(t, []common.Hash{f.parentPayload.Payload.BlockHash}, f.engine.forkChoiceHeads[before:])
+			got, found := f.store.GetRecentExecutionPayloadStatusByRoot(f.parentRoot)
+			require.True(t, found)
+			require.Equal(t, tc.status, got)
+			if tc.status == execution_client.PayloadStatusInvalidated {
+				require.ErrorIs(t, err, errForkChoiceHeadChanged)
+				require.Nil(t, body, "external bids also depend on the rejected parent")
+			} else {
+				require.NotNil(t, body)
+			}
+		})
+	}
+}
+
+func TestGloasProposalBuildRejectsUntrackedParent(t *testing.T) {
+	f := newGloasPreparationIntegrationFixtureWithParentEnvelope(t, false)
+	head, _, err := f.store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, cltypes.PayloadStatusEmpty, head.PayloadStatus)
+	require.Equal(t, f.seedHash, f.store.GetHeadExecutionHash(head))
+	require.False(t, f.store.IsNodeOptimistic(head))
+	slot := f.parentSlot + 1
+	proposal, err := f.parentState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(proposal, slot))
+	for _, verdict := range []error{execution_client.ErrInvalidEnvelope, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{1}}} {
+		f.engine.forkChoiceErr = verdict
+		body, _, err := f.handler.produceBeaconBody(t.Context(), f.parentSlot, f.parentRoot, proposal, slot, common.Bytes96{0xc0}, common.Hash{})
+		require.ErrorIs(t, err, verdict)
+		require.ErrorIs(t, err, errForkChoiceHeadChanged)
+		require.Nil(t, body)
+	}
+}
+
 func TestPublicationAppliesGloasHeadVerdict(t *testing.T) {
 	for name, status := range map[string]execution_client.PayloadStatus{
 		"valid":   execution_client.PayloadStatusValidated,
 		"invalid": execution_client.PayloadStatusInvalidated,
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newGloasPreparationIntegrationFixtureWithParentEnvelope(t, false)
-			f.engine.newPayloadHook = func(ctx context.Context, payload *cltypes.Eth1Block, parent *common.Hash, hashes []common.Hash, requests []hexutil.Bytes) (execution_client.PayloadStatus, error) {
-				_, err := f.engine.ExecutionClientDirect.NewPayload(ctx, payload, parent, hashes, requests)
-				return execution_client.PayloadStatusNotValidated, err
-			}
-			acceptGossipIntegrationEnvelope(t, f.store, f.parentBlock, f.parentEnvelope)
-			f.module.ExecModule.WaitIdle(t.Context())
-			head, _, err := f.store.GetHeadNode()
-			require.NoError(t, err)
-			require.True(t, f.store.IsNodeOptimistic(head))
+			f := newGloasFixtureWithOptimisticParent(t)
 			if status == execution_client.PayloadStatusInvalidated {
 				f.engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: f.seedHash}
 			}
 
-			err = publishGloasIntegrationBlock(t, f, f.parentBlock, f.parentSlot)
+			err := publishGloasIntegrationBlock(t, f, f.parentBlock, f.parentSlot)
 			require.ErrorIs(t, err, f.engine.forkChoiceErr)
 			got, found := f.store.GetRecentExecutionPayloadStatusByRoot(f.parentRoot)
 			require.True(t, found)

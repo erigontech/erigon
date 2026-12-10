@@ -758,9 +758,9 @@ func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 				engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: parentPayload.ParentHash}
 			}
 			if tc.invalidateChildDuringUpdate {
-				engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+				engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 					store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
-					return nil, engine.forkChoiceErr
+					return nil, false, engine.forkChoiceErr
 				}
 			}
 			err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
@@ -2738,9 +2738,9 @@ func TestPendingSafeUpdatePacesFatalErrors(t *testing.T) {
 	cfg, _, _, _, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 	want := errors.New("execution unavailable")
 	var calls []time.Time
-	engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+	engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 		calls = append(calls, time.Now())
-		return nil, want
+		return nil, false, want
 	}
 	cfg.safeUpdatePending = true
 	synctest.Test(t, func(t *testing.T) {
