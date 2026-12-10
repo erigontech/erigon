@@ -1140,7 +1140,7 @@ func TestBestYieldsTxnBelowLegacyMinGasPostAmsterdam(t *testing.T) {
 	require.Equal(t, 1, count)
 }
 
-func writeTestSenderState(t *testing.T, ctx context.Context, coreDB kv.TemporalRwDB, logger log.Logger, addr [20]byte, value []byte, txNum uint64) {
+func writeTestSenderState(t testing.TB, ctx context.Context, coreDB kv.TemporalRwDB, logger log.Logger, addr [20]byte, value []byte, txNum uint64) {
 	tx, err := coreDB.BeginTemporalRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
