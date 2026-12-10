@@ -199,12 +199,12 @@ stage() {
 # and the driver ends up talking to the leftover erigon, producing
 # results attributed to the wrong code/state.
 stage "Phase 0: stop any running erigon owning $DATADIR + free required ports"
-existing_pids=$(pgrep -af "build/bin/erigon.*$(basename "$DATADIR")" | awk '{print $1}' || true)
+existing_pids=$(pgrep -af "build/bin[^/]*/erigon.*$(basename "$DATADIR")" | awk '{print $1}' || true)
 if [[ -n "$existing_pids" ]]; then
     echo "  killing datadir-owning pids: $existing_pids"
     echo "$existing_pids" | xargs -r kill 2>/dev/null || true
     sleep 5
-    still=$(pgrep -af "build/bin/erigon.*$(basename "$DATADIR")" | awk '{print $1}' || true)
+    still=$(pgrep -af "build/bin[^/]*/erigon.*$(basename "$DATADIR")" | awk '{print $1}' || true)
     if [[ -n "$still" ]]; then
         echo "  SIGKILL stragglers: $still"
         echo "$still" | xargs -r kill -9 2>/dev/null || true

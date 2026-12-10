@@ -467,7 +467,7 @@ capture_diag() {
         echo "=== abort:${kind} at $(date -Iseconds) iter=$iter phase=$phase ==="
         echo "reason: $reason"
         echo "--- pgrep erigon ---"
-        pgrep -af "build/bin/erigon" 2>&1 || true
+        pgrep -af "build/bin[^/]*/erigon" 2>&1 || true
         echo "--- last 200 lines of erigon log ($LOG) ---"
         tail -n 200 "$LOG" 2>&1 || true
         echo "--- panic markers in full log ---"
