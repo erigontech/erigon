@@ -310,3 +310,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	mvdan.cc/gofumpt
 )
+
+replace github.com/anacrolix/torrent => github.com/AskAlexSharov/torrent v1.46.1-0.20261210021606-34a7debeb755
