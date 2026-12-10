@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -310,16 +311,24 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		p.pe.reruns[rerunError].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
+	postStart := time.Now()
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
+	if postX2 {
+		for d, s := time.Since(postStart), time.Now(); time.Since(s) < d; {
+		}
+	}
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
 }
+
+// postX2 is a bound stub: the worker spins as long again as its flush and validation took.
+var postX2 = dbg.EnvBool("POST_X2", false)
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
