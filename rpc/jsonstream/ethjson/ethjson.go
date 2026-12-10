@@ -45,8 +45,8 @@ func SignedQuantity[T ~int64](s *jsonstream.Stream, name string, v T) {
 	s.WriteQuotedText(hexutil.Int64(v))
 }
 
-// String writes v exactly as encoding/json does, which escapes <, > and & and replaces invalid
-// UTF-8. A plain ASCII string, the common case, needs none of that and is written directly.
+// String writes v exactly as encoding/json writes a string type without its own MarshalJSON or
+// MarshalText, which escapes <, > and & and replaces invalid UTF-8. A plain ASCII string, the common case, needs none of that and is written directly.
 func String[T ~string](s *jsonstream.Stream, name string, v T) {
 	s.Field(name)
 	for i := 0; i < len(v); i++ {
