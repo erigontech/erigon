@@ -191,6 +191,19 @@ func TestBlockTestKeepsRejectionsInFixtureOrderAcrossAnUndecodableBlock(t *testi
 	require.Equal(t, 1, bt.Rejections[0].Index)
 }
 
+func TestBlockTestKeepsTheAccessListOfAPendingBlockThatAnInvalidCopyRepeats(t *testing.T) {
+	bt := loadEditedFixture(t, "../testdata/delivered_access_list/valid.json", func(fixture map[string]any, blocks []any) {
+		valid := blocks[0].(map[string]any)
+		blocks = append(blocks, map[string]any{"rlp": valid["rlp"], "blockAccessList": 1, "expectException": "BlockException.INVALID_BLOCK_ACCESS_LIST"})
+		fixture["blocks"] = blocks
+	})
+	var reasons []string
+	bt.ExecutionPathReporter = func(p ethconfig.BlockExecutionPath) { reasons = append(reasons, p.Reason) }
+	_ = bt.Run(t)
+	require.NotEmpty(t, reasons)
+	require.Empty(t, reasons[0], "the valid block was delivered with its own list")
+}
+
 type tipGasLimitReader struct {
 	dbservices.FullBlockReader
 	tip common.Hash

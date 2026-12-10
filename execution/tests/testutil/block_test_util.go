@@ -655,6 +655,13 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		return nil
 	}
 	for bi, b := range blocks {
+		// An expected-invalid block goes in alone, after the pending blocks: its rejection is its own, and its
+		// access list, which may differ for the same block hash, does not replace theirs.
+		if b.BlockHeader == nil {
+			if err := insertRun(); err != nil {
+				return nil, err
+			}
+		}
 		cb, decodeErr, err := bt.prepareBlock(b)
 		if err != nil {
 			// The pending blocks come first in the fixture: their rejections go first.
@@ -682,10 +689,6 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 			run, runHeaders, runIndexes = append(run, cb), append(runHeaders, cb.Header()), append(runIndexes, bi)
 			validBlocks = append(validBlocks, b)
 			continue
-		}
-		// The block is expected to be invalid: insert it alone, so its rejection is its own.
-		if err := insertRun(); err != nil {
-			return nil, err
 		}
 		previousHead, err := m.ExecModule.CurrentHeader(m.Ctx)
 		if err != nil {
