@@ -926,6 +926,8 @@ func (b *BeaconChainConfig) ValidateExecutionRequestTypeConstants() error {
 		{name: "CONSOLIDATION_REQUEST_TYPE", got: b.ConsolidationRequestType, want: executiontypes.ConsolidationRequestType, fork: b.ElectraForkEpoch},
 		{name: "BUILDER_DEPOSIT_REQUEST_TYPE", got: b.BuilderDepositRequestType, want: executiontypes.BuilderDepositRequestType, fork: b.GloasForkEpoch},
 		{name: "BUILDER_EXIT_REQUEST_TYPE", got: b.BuilderExitRequestType, want: executiontypes.BuilderExitRequestType, fork: b.GloasForkEpoch},
+		{name: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE", got: b.ValidatorPqRegistrationRequestType, want: 0x05, fork: b.EIP8483ForkEpoch},
+		{name: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE", got: b.BuilderPqRegistrationRequestType, want: 0x06, fork: b.EIP8483ForkEpoch},
 	}
 	for _, item := range expected {
 		active := item.fork != b.FarFutureEpoch
