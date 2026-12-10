@@ -1836,7 +1836,12 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 		}
 		return false, -1, blocker, scanned
 	}
-	target = -1
+	return true, be.readTarget(tv, result), -1, true
+}
+
+// readTarget is the highest lower task that tv's run read from the versionMap, or -1.
+func (be *blockExecutor) readTarget(tv *exec.TxTask, result *exec.TxResult) int {
+	target := -1
 	result.TxIn.EachHeader(func(hdr state.ReadHeader) bool {
 		if hdr.Source != state.MapRead {
 			return true
@@ -1846,7 +1851,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 		}
 		return true
 	})
-	return true, target, -1, true
+	return target
 }
 
 // blockRequest is the commitment calculator's per-block heads-up, sent on its own

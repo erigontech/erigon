@@ -80,6 +80,8 @@ type taskPool struct {
 	closed bool
 }
 
+var postHalf = dbg.EnvBool("POST_HALF", false)
+
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
@@ -313,6 +315,22 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
+	if postHalf && !be.blockState.HasBAL {
+		// The recheck after the read target commits validates the read set, so scan it once:
+		// there when the target is still open, here when it was committed before the scan.
+		committed := be.frontier()
+		if target := be.readTarget(tv, result); target > committed {
+			pt.result = result
+			return pt.waitThen(target, psRecheck)
+		}
+		valid, _, blocker, scanned := be.selfLoopEvaluate(tv, result)
+		if !valid {
+			p.pe.reruns[rerunPoolInvalid].Add(1)
+			return pt.rerunStale(blocker, scanned)
+		}
+		pt.result = result
+		return pt.publish(p)
+	}
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)

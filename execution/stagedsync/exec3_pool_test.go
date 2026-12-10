@@ -457,6 +457,41 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 	require.Equal(t, unseeded.Hash(), seeded.Hash(), "executing against a seeded versionMap changed the derived BAL")
 }
 
+func TestPoolPostHalfScansReadSetOnce(t *testing.T) {
+	defer func(v bool) { postHalf = v }(postHalf)
+	postHalf = true
+	for _, frontier := range []int64{-1, 0} {
+		pe, be := newPoolUnit(t, 3)
+		be.committedFrontier.Store(frontier)
+		addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+		key := accounts.InternKey(common.HexToHash("0x01"))
+		writer := state.Version{TxIndex: 0, Incarnation: 1}
+		writes := newWS().stor(addr, key, writer, *uint256.NewInt(7)).build()
+		be.blockState.FlushWrites(writes, false)
+		be.blockState.MarkWritesValidated(writes, nil)
+		pt := newPoolUnitTask(be, 2)
+		pt.tv.Incarnation = 1
+		res := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+		read := writer
+		if frontier == -1 {
+			read.Incarnation = 0
+		}
+		res.TxIn.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: read})
+
+		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
+
+		if frontier == -1 {
+			require.Zero(t, pe.reruns[rerunPoolInvalid].Load(), "an open read target is validated only at the recheck")
+			require.Equal(t, psRecheck, pt.next)
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[0])
+			require.Empty(t, pe.results)
+		} else {
+			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Empty(t, be.wakeAt)
+		}
+	}
+}
+
 func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	for _, hasBAL := range []bool{false, true} {
 		pe, be := newPoolUnit(t, 3)
