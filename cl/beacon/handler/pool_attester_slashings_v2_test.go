@@ -56,6 +56,8 @@ func TestPostPoolAttesterSlashingsV2Version(t *testing.T) {
 		{name: "fulu", header: "fulu", count: 4, status: http.StatusOK, limit: 4},
 		{name: "gloas", header: "gloas", count: 4, status: http.StatusOK, limit: 4},
 		{name: "heze", header: "heze", count: 4, status: http.StatusOK, limit: 4},
+		{name: "eip8483", header: "eip8483", count: 4, status: http.StatusBadRequest},
+		{name: "pq", header: "pq", count: 4, status: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handler, store := newV2AttesterSlashingHandler(t, tc.electraNode)
