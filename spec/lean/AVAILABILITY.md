@@ -283,6 +283,16 @@ whose lowest member begins **above** the frontier has a gap between the two that
 the node does answer from — the refusal below the frontier is not a licence to
 start reading wherever the next member happens to begin.
 
+**The remnant is the evidence.** That second shape is a hole only where a member
+sits below the frontier, because a remnant is the one sign a listing carries that
+a retire pass ever reached down there. Without one the range between was never
+held rather than lost: a bounded node starts with its newest member and fills
+forward, so its window names a range its listing has not reached yet, and holing
+that leaves such a node unreadable for as long as the window is wider than its
+data. From the listing alone the two are otherwise indistinguishable — the
+frontier comes from the policy and the tip, so it cannot be asked how far
+retirement got.
+
 **A transient is not a verdict.** A member being written or fetched is neither
 readable nor missing, and it is about to change. A level that counts it as
 either reports a conclusion about a state that no longer holds by the time

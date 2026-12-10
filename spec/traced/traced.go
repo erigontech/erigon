@@ -294,22 +294,36 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 	},
 }
 
-// StateAggregatorCheckExecutable is the recorded translation of one rule
+// StateAggregatorCheckExecutable is the recorded translation of 8 rules
 // into db/state/aggregator.go, Aggregator.CheckExecutable.
 //
 // Rules carried:
+//   - Availability.a_gap_above_the_frontier_still_holes, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
+//   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_that_never_reached_the_frontier_is_behind, in spec/lean/Archival/Availability.lean
 //   - Availability.an_unreadable_level_faults_rather_than_rejects, in spec/lean/Archival/Availability.lean
+//   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
+//   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //
 // The code is [github.com/erigontech/erigon/db/state.Aggregator.CheckExecutable].
 //
-// Code hash a2b4a2f64717dbc0; a test runs it.
+// Code hash 78e8dee495a70b2d; a test runs it.
 var StateAggregatorCheckExecutable = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.CheckExecutable",
-	Hash:     "a2b4a2f64717dbc0",
+	Hash:     "78e8dee495a70b2d",
 	Evidence: "exercised",
 	Rules: []string{
+		"Availability.a_gap_above_the_frontier_still_holes",
+		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
+		"Availability.a_gap_spanning_the_frontier_is_a_hole",
+		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
+		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
 		"Availability.an_unreadable_level_faults_rather_than_rejects",
+		"Availability.coverageFrom",
+		"Availability.remnants",
 	},
 }
 
@@ -371,7 +385,7 @@ var StateAggregatorLoadReadFrontiers = Translation{
 	},
 }
 
-// StateAggregatorRecalcVisibleFiles is the recorded translation of 6 rules
+// StateAggregatorRecalcVisibleFiles is the recorded translation of 8 rules
 // into db/state/aggregator.go, Aggregator.recalcVisibleFiles.
 //
 // Rules carried:
@@ -379,26 +393,30 @@ var StateAggregatorLoadReadFrontiers = Translation{
 //   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
 //   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
 //   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_that_never_reached_the_frontier_is_behind, in spec/lean/Archival/Availability.lean
 //   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
+//   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
 //
-// Code hash 152eb1e16ddbcb38; a test runs it.
+// Code hash bb06d5b28f1f785b; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
-	Hash:     "152eb1e16ddbcb38",
+	Hash:     "bb06d5b28f1f785b",
 	Evidence: "exercised",
 	Rules: []string{
 		"Availability.a_gap_above_the_frontier_still_holes",
 		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
 		"Availability.a_gap_spanning_the_frontier_is_a_hole",
 		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
+		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
 		"Availability.coverageFrom",
+		"Availability.remnants",
 		"Availability.the_cause_is_the_level_that_lowers_the_starting_cap",
 	},
 }
 
-// StateCoverageEndFrom is the recorded translation of 5 rules into
+// StateCoverageEndFrom is the recorded translation of 7 rules into
 // db/state/history.go, coverageEndFrom.
 //
 // Rules carried:
@@ -406,20 +424,24 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 //   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
 //   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
 //   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
+//   - Availability.a_listing_that_never_reached_the_frontier_is_behind, in spec/lean/Archival/Availability.lean
 //   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
+//   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //
-// Code hash f95ed8dc90f315e9; a test runs it.
+// Code hash 7faa6dd76af8386d; a test runs it.
 var StateCoverageEndFrom = Translation{
 	File:     "db/state/history.go",
 	Decl:     "coverageEndFrom",
-	Hash:     "f95ed8dc90f315e9",
+	Hash:     "7faa6dd76af8386d",
 	Evidence: "exercised",
 	Rules: []string{
 		"Availability.a_gap_above_the_frontier_still_holes",
 		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
 		"Availability.a_gap_spanning_the_frontier_is_a_hole",
 		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
+		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
 		"Availability.coverageFrom",
+		"Availability.remnants",
 	},
 }
 

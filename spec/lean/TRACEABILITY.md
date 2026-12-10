@@ -305,7 +305,7 @@ block's own root. Each of those is now a rule.
 | `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
 | `Availability.readable`, `Availability.a_member_below_the_frontier_is_refused` | `AVAILABILITY.md` § A level answers three things | `db/state/inverted_index.go` `admittedAbove` | every file-change notification | **full** |
-| `Availability.coverageFrom`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup | **full** |
+| `Availability.coverageFrom`, `Availability.remnants`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_listing_that_never_reached_the_frontier_is_behind`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles`, `Aggregator.CheckExecutable` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup, `SpawnExecuteBlocksStage` ← stage loop | **full** |
 
 The blame rule is worth the row on its own. `recalcVisibleFiles` folds the cap
 to a fixpoint, and it used to report the list that lowered on the *last* pass.
@@ -342,6 +342,23 @@ read as contiguous, which reads straight through a gap the node answers from.
 Neither is visible from `coverage`, which is told nothing about retirement. A
 zero frontier is **no policy** rather than a frontier at zero: there the list is
 read as before, because nothing says how far retirement got.
+
+**The remnant is what tells a lost range from one never held.** Correcting the
+second shape overshot: the Go holed every listing beginning above the frontier,
+while `a_gap_spanning_the_frontier_is_a_hole` had carried a member below it as a
+hypothesis from the start. A bounded node bootstraps with values for every step
+and history for only the newest, so its window names a range its history has
+never reached, and nothing below that beginning says a retire pass ever ran
+there. `remnants` makes the hypothesis a definition and
+`a_listing_that_never_reached_the_frontier_is_behind` states the case the
+over-strong reading denied. From the files alone the two shapes are otherwise
+indistinguishable, which is the frontier's own point: it comes from the policy
+and the tip, so a listing cannot be asked how far retirement got.
+
+`CheckExecutable` joins this row because the clamp it is meant to catch reached
+production without it: the check compared the files against the DB only, and a
+view stopping below whole files on its own passed. `AssertFilesGap` already
+asked that question and had no caller outside the offline integrity command.
 
 ## Archival.Retention
 

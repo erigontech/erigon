@@ -109,17 +109,24 @@ theorem members_that_meet_are_not_holed (s t : Span) (hmeet : t.start = s.stop) 
 def readable (f : Frontier) (l : Listing) : Listing :=
   l.filter (fun s => decide (f < s.stop))
 
+/-- What retirement left behind: the members entirely below the frontier. Their
+    presence is the only evidence a listing carries that a retire pass ever ran
+    on it, which is what tells a lost range from one never held. -/
+def remnants (f : Frontier) (l : Listing) : Listing :=
+  l.filter (fun s => decide (s.stop ≤ f))
+
 /-- Where a listing read from a frontier reaches, and whether it stops at a
     hole. Two cases `coverage` cannot see on its own, because it is told nothing
     about retirement: a listing with nothing above the frontier reaches the
     frontier rather than zero — everything below is gone on purpose, so there is
-    nothing left for it to be short of — and a listing whose lowest member
-    begins *above* the frontier has a gap the reader would otherwise read
-    straight through. -/
+    nothing left for it to be short of — and a listing whose lowest member begins
+    *above* the frontier has a gap the reader would otherwise read straight
+    through, but only where a remnant shows the listing once reached down there. -/
 def coverageFrom (f : Frontier) (l : Listing) : Boundary × Bool :=
   match readable f l with
   | [] => (f, false)
-  | s :: rest => if f < s.start then (f, true) else reaches s.stop rest
+  | s :: rest =>
+      if f < s.start && !(remnants f l).isEmpty then (f, true) else reaches s.stop rest
 
 /-- **A gap between two members below the frontier does not stop the reader.**
     This is the shape retirement leaves behind and the shape the cap fold kept
@@ -149,7 +156,22 @@ theorem a_gap_spanning_the_frontier_is_a_hole
     (f : Frontier) (s t : Span) (hs : s.stop ≤ f) (ht : f < t.stop)
     (hgap : f < t.start) :
     coverageFrom f [s, t] = (f, true) := by
-  simp [coverageFrom, readable, Nat.not_lt.mpr hs, ht, hgap]
+  simp [coverageFrom, readable, remnants, Nat.not_lt.mpr hs, hs, ht, hgap]
+
+/-- **A listing that never reached the frontier is behind it, not holed.** With
+    no member below the frontier nothing on the disk says a retire pass ever ran,
+    so the range between the frontier and the lowest member is one the node has
+    never held rather than one it lost. A bounded node starts at its newest
+    member and fills forward, never backward, so its window reaches below its
+    members from the first block it executes; reading that as a hole makes every
+    such node unreadable for as long as the window is wider than its data. -/
+theorem a_listing_that_never_reached_the_frontier_is_behind
+    (f : Frontier) (s t : Span)
+    (hs : f < s.start) (hsstop : f < s.stop) (ht : f < t.stop)
+    (hmeet : t.start = s.stop) :
+    coverageFrom f [s, t] = (t.stop, false) := by
+  simp [coverageFrom, readable, remnants, reaches, hs, hsstop, ht, hmeet,
+    Nat.not_le.mpr hsstop, Nat.not_le.mpr ht]
 
 /-- **A gap above the frontier still holes it.** The refusal is not a licence to
     stop looking: a member the node reads from, missing, is unreadable however

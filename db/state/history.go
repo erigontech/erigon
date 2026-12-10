@@ -1211,14 +1211,18 @@ func contiguousEnd(files visibleFiles) uint64 {
 
 // coverageEndFrom is coverageEnd for a list read from a frontier. Retirement leaves a file
 // that straddles the frontier, so a list may begin at or below it; one that begins above it
-// has a gap the node reads through, which coverageEnd on its own cannot see. A zero frontier
-// is no policy rather than a frontier at zero: there the list is read as before, because
-// nothing says how far retirement got.
-func coverageEndFrom(read visibleFiles, frontier uint64) (end uint64, holed bool) {
+// has a gap coverageEnd on its own cannot see, but only where a file entirely below the
+// frontier shows the list once reached down there. With no such remnant the range between
+// was never held rather than lost: a bounded node bootstraps with its newest file and fills
+// forward, so its window reaches below its files until execution has caught up. A zero
+// frontier is no policy rather than a frontier at zero: there the list is read as before,
+// because nothing says how far retirement got.
+func coverageEndFrom(files visibleFiles, frontier uint64) (end uint64, holed bool) {
+	read := admittedAbove(files, frontier)
 	if len(read) == 0 {
 		return frontier, false
 	}
-	if frontier > 0 && read[0].startTxNum > frontier {
+	if frontier > 0 && read[0].startTxNum > frontier && len(read) < len(files) {
 		return frontier, true
 	}
 	return coverageEnd(read)
@@ -1246,8 +1250,8 @@ func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {
 		return err
 	}
 	frontier := ht.h.readFrontier.Load()
-	historyEnd, _ := coverageEndFrom(admittedAbove(ht.files, frontier), frontier)
-	idxEnd, _ := coverageEndFrom(admittedAbove(ht.iit.files, frontier), frontier)
+	historyEnd, _ := coverageEndFrom(ht.files, frontier)
+	idxEnd, _ := coverageEndFrom(ht.iit.files, frontier)
 	if end := min(historyEnd, idxEnd); prg.TxTo > end {
 		return fmt.Errorf("gap between snapshot files and DB for history %s: readable files end at txNum %d but the DB was pruned up to %d; if only accessor files are missing, run `erigon snapshots index --datadir <datadir>` to rebuild them, otherwise run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", ht.h.FilenameBase, end, prg.TxTo)
 	}

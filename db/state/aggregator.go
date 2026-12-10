@@ -2594,7 +2594,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			// Otherwise only a hole cuts. These lists end early whenever their next file spans
 			// the cap, which a mid-step unwind target guarantees, and cutting state to that
 			// makes execution read values from before the target.
-			if end, holed := coverageEndFrom(read, frontier); holed {
+			if end, holed := coverageEndFrom(visible, frontier); holed {
 				lowerTo(end, label+":holed")
 			}
 		}
