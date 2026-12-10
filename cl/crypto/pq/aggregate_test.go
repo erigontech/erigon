@@ -62,6 +62,14 @@ func TestAggregateVerify(t *testing.T) {
 	differentClaims[0].Message[0]++
 	require.Error(t, AggregateVerify(differentClaims, proof))
 
+	t.Run("repeated claim counts once", func(t *testing.T) {
+		repeatedClaims := append(append([]Claim(nil), claims...), claims[0])
+		require.NoError(t, AggregateVerify(repeatedClaims, proof))
+	})
+	t.Run("missing claim", func(t *testing.T) {
+		require.Error(t, AggregateVerify(claims[:len(claims)-1], proof))
+	})
+
 	overSize := make([]byte, MaxSTARKProofSize+1)
 	err = AggregateVerify(claims, overSize)
 	require.ErrorContains(t, err, "aggregate proof length")
