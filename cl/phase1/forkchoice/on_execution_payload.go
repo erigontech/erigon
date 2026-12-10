@@ -304,11 +304,11 @@ func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvel
 	}
 
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])
+	if fault := eth2.EnvelopeSignatureFault(valid, err); fault != nil {
+		return fmt.Errorf("invalid signature: %w", fault)
+	}
 	if err != nil {
 		return fmt.Errorf("signature verification error: %w", err)
-	}
-	if !valid {
-		return errors.New("invalid signature")
 	}
 
 	return nil

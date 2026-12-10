@@ -933,6 +933,10 @@ func (s *SignedExecutionPayloadEnvelope) Clone() clonable.Clonable {
 	}
 }
 
+// ErrEnvelopeBidMismatch reports an envelope that does not match its block's committed bid.
+// The block root commits to the bid, so the serving peer is at fault.
+var ErrEnvelopeBidMismatch = errors.New("envelope does not match the committed bid")
+
 func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, blockRoot common.Hash, bid *ExecutionPayloadBid, env *SignedExecutionPayloadEnvelope) error {
 	if beaconCfg == nil {
 		return errors.New("nil beacon chain config")
@@ -943,7 +947,13 @@ func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, bloc
 	if env == nil || env.Message == nil || env.Message.Payload == nil {
 		return errors.New("nil execution payload envelope")
 	}
-	envelope := env.Message
+	if err := checkEnvelopeAgainstBid(beaconCfg, blockRoot, bid, env.Message); err != nil {
+		return fmt.Errorf("%w: %w", ErrEnvelopeBidMismatch, err)
+	}
+	return nil
+}
+
+func checkEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, blockRoot common.Hash, bid *ExecutionPayloadBid, envelope *ExecutionPayloadEnvelope) error {
 	payload := envelope.Payload
 	if envelope.BeaconBlockRoot != blockRoot {
 		return fmt.Errorf("beacon block root mismatch: envelope=%v block=%v", envelope.BeaconBlockRoot, blockRoot)

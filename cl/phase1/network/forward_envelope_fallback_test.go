@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -43,6 +45,21 @@ type invalidEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
 	response []byte
 	calls    atomic.Int32
+	mu       sync.Mutex
+	banned   []string
+}
+
+func (s *invalidEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.banned = append(s.banned, peer.Pid)
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *invalidEnvelopeSentinel) bannedPeers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Compact(slices.Clone(s.banned))
 }
 
 func (s *invalidEnvelopeSentinel) SendRequest(context.Context, *sentinelproto.RequestData, ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
@@ -85,6 +102,47 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 			require.Empty(t, retainBlocksBeforeMissingGloasEnvelope(blocks, roots, envelopes))
 		})
 	}
+}
+
+func TestForwardFetchGloasEnvelopesBansBidMismatchPeer(t *testing.T) {
+	previousExpiration := requestEnvelopeBatchExpiration
+	previousRetryInterval := requestEnvelopeRetryInterval
+	requestEnvelopeBatchExpiration = 50 * time.Millisecond
+	requestEnvelopeRetryInterval = time.Millisecond
+	t.Cleanup(func() {
+		requestEnvelopeBatchExpiration = previousExpiration
+		requestEnvelopeRetryInterval = previousRetryInterval
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		cfg := gloasFromGenesisConfig()
+		cfg.InitializeForkSchedule()
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+		digest, err := clock.ComputeForkDigest(0)
+		require.NoError(t, err)
+		block, good, root := makeFullGloasTipAndEnvelope(t, cfg, 10)
+		goodBytes, err := good.EncodeSSZ(nil)
+		require.NoError(t, err)
+		bad := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+		require.NoError(t, bad.DecodeSSZ(goodBytes, int(clparams.GloasVersion)))
+		bad.Message.Payload.BlockHash = hash(0xff)
+		var wire bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&wire, bad, digest[:]...))
+		sentinel := &invalidEnvelopeSentinel{response: wire.Bytes()}
+		previousClient := beaconAPIClient
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			header := http.Header{"Eth-Consensus-Version": []string{"gloas"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(goodBytes)), Request: r}, nil
+		})}
+		t.Cleanup(func() { beaconAPIClient = previousClient })
+		downloader := NewForwardBeaconDownloader(t.Context(), rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock), cfg)
+		downloader.SetHTTPFallbackURL("http://beacon.invalid")
+
+		envelopes := downloader.fetchGloasEnvelopes(t.Context(), t.Context(), "block-peer", []*cltypes.SignedBeaconBlock{block}, [][32]byte{root})
+
+		require.Contains(t, envelopes, root)
+		require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+	})
 }
 
 func TestForwardInvalidEnvelopeUsesAvailableFallback(t *testing.T) {

@@ -789,11 +789,11 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 	// Verify signature
 	if imp.FullValidation {
 		valid, err := verifyExecutionPayloadEnvelopeSignature(s, signedEnvelope)
+		if fault := EnvelopeSignatureFault(valid, err); fault != nil {
+			return fmt.Errorf("ProcessExecutionPayloadEnvelope: %w", fault)
+		}
 		if err != nil {
 			return fmt.Errorf("ProcessExecutionPayloadEnvelope: failed to verify signature: %w", err)
-		}
-		if !valid {
-			return errors.New("ProcessExecutionPayloadEnvelope: invalid envelope signature")
 		}
 	}
 
