@@ -900,16 +900,14 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 
 func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for i, tc := range []struct {
+		for _, tc := range []struct {
 			requests, forwarded int
-			elapsed             time.Duration
 		}{
-			{9, 9, 250 * time.Millisecond},
-			{1, 1, 0},
-			{9, 0, 0},
+			{16, 16},
+			{16, 16},
+			{17, 0},
 		} {
 			peer, id := newTestPeerInfoWithEth(t)
-			id[0] = byte(i + 1)
 			rw := NewMockMsgReadWriter()
 			for range tc.requests {
 				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: eth.GetPooledTransactionsMsg}))
@@ -924,8 +922,79 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 				}, func(sentryproto.MessageId) bool { return tc.forwarded > 0 }, log.Root())
 			require.ErrorIs(t, peerErr.Err, io.EOF)
 			require.Equal(t, tc.forwarded, forwarded)
-			require.Equal(t, tc.elapsed, time.Since(start))
+			require.Equal(t, start, time.Now())
 		}
+	})
+}
+
+func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer, id := newTestPeerInfoWithEth(t)
+		rw := NewRLPReadWriter()
+		const requests = 40
+		rw.readCh = make(chan p2p.Msg, requests+1)
+		for i := range requests {
+			rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{byte(i)}}
+		}
+		rw.readCh <- p2p.Msg{Code: eth.BlockHeadersMsg}
+
+		forwarded := make(chan byte, requests+1)
+		var headers bool
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan *p2p.PeerError, 1)
+		go func() {
+			done <- runPeer(ctx, id, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69}, rw, peer,
+				func(msgID sentryproto.MessageId, _ [64]byte, data []byte) {
+					switch msgID {
+					case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
+						forwarded <- data[0]
+					case sentryproto.MessageId_BLOCK_HEADERS_66:
+						headers = true
+					}
+				}, func(sentryproto.MessageId) bool { return true }, log.Root())
+		}()
+		defer func() {
+			cancel()
+			rw.Close()
+			<-done
+		}()
+
+		synctest.Wait()
+		require.True(t, headers, "a block reply can pass a full burst of transaction requests")
+		require.Len(t, forwarded, 16)
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, forwarded, 17)
+		time.Sleep(23 * 250 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, forwarded, requests)
+		for i := range requests {
+			require.Equal(t, byte(i), <-forwarded)
+		}
+
+		rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{requests}}
+		synctest.Wait()
+		peer.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, forwarded, "removing the peer cancels a deferred request")
+	})
+}
+
+func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := pooledTxRequests{pending: make(chan []byte, 2)}
+		q.bytes.Store(eth.ProtocolMaxMsgSize - 3)
+		data := []byte{1, 2}
+		q.forward(t.Context(), data)
+		clear(data)
+		q.forward(t.Context(), []byte{3, 4})
+		q.forward(t.Context(), []byte{5})
+		q.forward(t.Context(), nil)
+		require.Len(t, q.pending, 2)
+		require.Equal(t, int64(eth.ProtocolMaxMsgSize), q.bytes.Load())
+		require.Equal(t, []byte{1, 2}, <-q.pending)
+		require.Equal(t, []byte{5}, <-q.pending)
 	})
 }
 
@@ -955,10 +1024,13 @@ func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
 
 		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
 		ss.writePeer("", peer, eth.BlockHeadersMsg, next, 0)
+		drained := make(chan struct{})
+		peer.Async(func() { close(drained) }, 0, ss.logger)
 		synctest.Wait()
+		closedAt := time.Now()
 		peer.Close()
-		time.Sleep(250 * time.Millisecond)
-		synctest.Wait()
+		<-drained
+		require.Equal(t, closedAt, time.Now(), "closing the connection interrupts the bandwidth wait")
 		require.Equal(t, 3, writes.count(), "closing the connection cancels pending writes")
 	})
 }
@@ -1773,7 +1845,13 @@ func TestPeerInfo_AsyncCountEvictionReleasesBytes(t *testing.T) {
 
 func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
+	cancel := pi.ctxCancel
+	pi.ctxCancel = func() {
+		assert.Nil(t, pi.RemoveReason(), "removal is published after the writer is canceled")
+		cancel()
+	}
 	pi.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
+	pi.ctxCancel = cancel
 
 	for range peerTasksQueueSize {
 		pi.Async(func() {}, 1024, log.New())

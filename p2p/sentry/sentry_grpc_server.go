@@ -295,8 +295,8 @@ func (pi *PeerInfo) LatestDeadline() time.Time {
 func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 	pi.removeOnce.Do(func() {
 		pi.removeReason = reason
-		close(pi.removed)
 		pi.ctxCancel()
+		close(pi.removed)
 		pi.peer.Disconnect(reason)
 	})
 }
@@ -401,9 +401,10 @@ const (
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
 
-	// Each request can return a full blob transaction. Allow a short burst for pool sync.
-	pooledTxRequestsBurst            = 8
-	pooledTxRequestsRate  rate.Limit = 4
+	// One announcement of 4,096 hashes can produce 16 requests of 256 hashes.
+	pooledTxRequestsBurst                = 16
+	pooledTxRequestsRate      rate.Limit = 4
+	pooledTxRequestsQueueSize            = 512
 )
 
 // newBlockHashesExceedsCap reports whether the RLP NewBlockHashes payload holds more than maxBlockHashesPerMsg entries; malformed RLP returns false and is left to the decoding subscriber.
@@ -427,6 +428,46 @@ func newBlockHashesExceedsCap(payload []byte) bool {
 		}
 	}
 	return false
+}
+
+type pooledTxRequests struct {
+	limiter *rate.Limiter
+	send    func([]byte)
+	pending chan []byte
+	bytes   atomic.Int64 // includes the request waiting for its allowance
+	worker  sync.WaitGroup
+}
+
+func (q *pooledTxRequests) forward(ctx context.Context, data []byte) {
+	if q.pending == nil {
+		if q.limiter.Allow() {
+			q.send(bytes.Clone(data))
+			return
+		}
+		q.pending = make(chan []byte, pooledTxRequestsQueueSize)
+		q.worker.Go(func() { q.drain(ctx) })
+	}
+	// Only the peer reader enqueues, so an available slot stays free until the send.
+	if len(q.pending) == cap(q.pending) || q.bytes.Load()+int64(len(data)) > eth.ProtocolMaxMsgSize {
+		return
+	}
+	q.bytes.Add(int64(len(data)))
+	q.pending <- bytes.Clone(data)
+}
+
+func (q *pooledTxRequests) drain(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data := <-q.pending:
+			if err := q.limiter.Wait(ctx); err != nil {
+				return
+			}
+			q.send(data)
+			q.bytes.Add(-int64(len(data)))
+		}
+	}
 }
 
 func runPeer(
@@ -457,7 +498,17 @@ func runPeer(
 	newBlockLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
-	pooledTxRequestsLimiter := rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst)
+	pooled := pooledTxRequests{
+		limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+		send:    func(data []byte) { send(sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, peerID, data) },
+	}
+	pooledCtx, cancelPooled := context.WithCancel(peerInfo.ctx)
+	stopOnShutdown := context.AfterFunc(ctx, cancelPooled)
+	defer func() {
+		stopOnShutdown()
+		cancelPooled()
+		pooled.worker.Wait()
+	}()
 
 	// prev is the previous iteration's message. Its bytes are cloned into
 	// whatever was forwarded, so it is released once the next iteration starts
@@ -515,15 +566,15 @@ func runPeer(
 			}
 			givePermit = true
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
-		case eth.GetBlockBodiesMsg, eth.GetBlockAccessListsMsg, eth.GetReceiptsMsg, eth.ReceiptsMsg,
-			eth.NewPooledTransactionHashesMsg, eth.GetPooledTransactionsMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
+		case eth.GetPooledTransactionsMsg:
+			if !hasSubscribers(sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66) {
 				continue
 			}
-			if msg.Code == eth.GetPooledTransactionsMsg {
-				if err := pooledTxRequestsLimiter.Wait(ctx); err != nil {
-					return p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, err, "sentry.runPeer: waiting for pooled transaction request allowance")
-				}
+			pooled.forward(pooledCtx, msg.Data)
+		case eth.GetBlockBodiesMsg, eth.GetBlockAccessListsMsg, eth.GetReceiptsMsg, eth.ReceiptsMsg,
+			eth.NewPooledTransactionHashesMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
+			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
+				continue
 			}
 			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.NewBlockHashesMsg:
