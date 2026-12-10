@@ -27,12 +27,6 @@
     "sha256": "b11803f2fbbf5a01910c06d37e7001f32e8ce9c16d52ee78d2cb60ddfe52d775",
     "size": 982016782
   },
-  "cl_pq_mainnet": {
-    "url": "https://api.github.com/repos/ethereum/consensus-specs/actions/artifacts/15568347977/zip",
-    "sha256": "e53d8f36f45ccefec19c53e31fe342a84ded727c541877f9321ded941fe62bbf",
-    "size": 209404163,
-    "opt_in": true
-  },
   "ssz_specs": {
     "url": "https://github.com/ethereum/ssz-specs/releases/download/v0.2.0/ssz-test-vectors-v0.2.0.tar.gz",
     "sha256": "a4431f19f99b6f153517cc53c96a0aba6e0713255e7283f795452b13ca91a776",
