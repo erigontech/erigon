@@ -93,15 +93,9 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 				return highestBlockProcessed, nil
 			}
 			if errors.Is(err, forkchoice.ErrNotFinalizedDescendant) {
-				// Block is on a different fork than our finalized chain.
-				// Common on devnets with stalled finality where the beacon API
-				// may return blocks from different forks at different slots.
-				// Skip this block but still advance progress so the downloader
-				// doesn't retry the same slot range indefinitely.
+				// The parent may be missing or on another fork. Skip this block without advancing
+				// the cursor. A later block in the batch may still connect to the finalized chain.
 				logger.Debug("[Caplin] forward sync: block not on finalized chain, skipping", "blockSlot", block.Block.Slot)
-				if newHighestBlockProcessed < block.Block.Slot {
-					newHighestBlockProcessed = block.Block.Slot
-				}
 				err = nil
 				continue
 			}
@@ -110,9 +104,10 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 			return
 		}
 
-		// Update the highest block processed if the current block's slot is higher
-		if newHighestBlockProcessed < block.Block.Slot {
-			newHighestBlockProcessed = block.Block.Slot
+		// Fork choice can ignore a block at or below the finalized checkpoint or sync anchor
+		// without returning an error. Count the slot only if fork choice has the header for this root.
+		if _, accepted := cfg.forkChoice.GetHeader(blockRoot); accepted {
+			newHighestBlockProcessed = max(newHighestBlockProcessed, block.Block.Slot)
 		}
 
 		// [New in Gloas:EIP7732] GLOAS blocks carry no execution payload in the body;
@@ -127,7 +122,10 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 			if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 				var st *state.CachingBeaconState
 				st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
-				if err == nil && st != nil {
+				if err != nil {
+					logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", blockRoot, "err", err)
+					err = nil
+				} else if st != nil {
 					if err = cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
 						err = fmt.Errorf("failed to dump state: %w", err)
 						return
@@ -145,7 +143,10 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			var st *state.CachingBeaconState
 			st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
-			if err == nil && st != nil {
+			if err != nil {
+				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", blockRoot, "err", err)
+				err = nil
+			} else if st != nil {
 				if err = cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
 					err = fmt.Errorf("failed to dump state: %w", err)
 					return

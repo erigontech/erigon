@@ -110,19 +110,19 @@ func (b *BeaconRpcP2P) MaxRequestPayloads() uint64 {
 	return b.beaconConfig.MaxRequestPayloadsLimit()
 }
 
-func (b *BeaconRpcP2P) sendBlocksRequest(ctx context.Context, topic string, reqData []byte, maxChunks uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-	responses, pid, err := b.sendRequest(ctx, topic, reqData, maxChunkBytes, maxChunks)
+func (b *BeaconRpcP2P) sendBlocksRequest(ctx context.Context, topic string, reqData []byte, rangeStart *uint64, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+	responses, pid, err := b.sendRequest(ctx, topic, reqData, maxChunkBytes, count)
 	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, pid, err
 	}
-	blocks, err := b.decodeBlocks(ctx, responses, pid)
+	blocks, err := b.decodeBlocks(ctx, responses, pid, rangeStart, count)
 	return blocks, pid, err
 }
 
-func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseData, pid string) ([]*cltypes.SignedBeaconBlock, error) {
+func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseData, pid string, rangeStart *uint64, count uint64) ([]*cltypes.SignedBeaconBlock, error) {
 	responsePacket := []*cltypes.SignedBeaconBlock{}
-	for _, data := range responses {
+	for i, data := range responses {
 		responseChunk := cltypes.NewSignedBeaconBlock(b.beaconConfig, data.version)
 		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
 			return nil, err
@@ -130,6 +130,21 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 		if !b.beaconConfig.ForkSchemaMatchesSlot(responseChunk.Block.Slot, responseChunk.Version()) {
 			b.BanPeer(pid)
 			return nil, fmt.Errorf("%w: slot %d, decoded version %s", errBlockForkSchemaSlotMismatch, responseChunk.Block.Slot, responseChunk.Version())
+		}
+		// By-root requests can list roots in any slot order.
+		if rangeStart != nil {
+			slot := responseChunk.Block.Slot
+			// Compare offsets because start + count can overflow uint64.
+			if slot < *rangeStart || slot-*rangeStart >= count {
+				// Some peers fill empty slots with later blocks. Let Sentinel keep
+				// them connected when few peers are available.
+				b.banPeer(ctx, pid)
+				return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
+			}
+			if i > 0 && slot <= responsePacket[i-1].Block.Slot {
+				b.banPeer(ctx, pid)
+				return nil, fmt.Errorf("%w: block slots not strictly increasing (%d then %d)", ErrInvalidResponse, responsePacket[i-1].Block.Slot, slot)
+			}
 		}
 		responsePacket = append(responsePacket, responseChunk)
 	}
@@ -333,13 +348,15 @@ func (b *BeaconRpcP2P) SendBlobsSidecarByRangerReq(ctx context.Context, start, c
 	return b.sendBlobsSidecar(ctx, communication.BlobSidecarByRangeProtocolV1, data, count*b.beaconConfig.MaxBlobsPerBlockUpperBound())
 }
 
-// SendBeaconBlocksByRangeReq retrieves blocks range from beacon chain.
+// SendBeaconBlocksByRangeReq requests blocks for count slots beginning at start.
+// Slots must be in range and strictly increasing, with gaps for empty slots.
+// A violation invalidates the whole reply.
 func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 	data, err := encodeBlocksByRangeRequest(start, count)
 	if err != nil {
 		return nil, "", err
 	}
-	return b.sendBlocksRequest(ctx, blocksByRangeTopic, data, count)
+	return b.sendBlocksRequest(ctx, blocksByRangeTopic, data, &start, count)
 }
 
 // SendBeaconBlocksByRangeReqToPeer retrieves a blocks range from the given peer only.
@@ -353,7 +370,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReqToPeer(ctx context.Context, pid
 	if err != nil {
 		return nil, err
 	}
-	return b.decodeBlocks(ctx, responses, pid)
+	return b.decodeBlocks(ctx, responses, pid, &start, count)
 }
 
 func encodeBlocksByRangeRequest(start, count uint64) ([]byte, error) {
@@ -382,7 +399,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRootReq(ctx context.Context, roots [][3
 	data := buffer.Bytes()
 	// Prefer v2 but accept v1 for peers that haven't upgraded yet.
 	blocksByRootTopic := communication.BeaconBlocksByRootProtocolV2 + "," + communication.BeaconBlocksByRootProtocolV1
-	return b.sendBlocksRequest(ctx, blocksByRootTopic, data, uint64(len(roots)))
+	return b.sendBlocksRequest(ctx, blocksByRootTopic, data, nil, uint64(len(roots)))
 }
 
 // Peers retrieves peer count.
