@@ -1,0 +1,41 @@
+name: cl/crypto/pq
+on:
+  workflow_dispatch:
+  workflow_call:
+
+defaults:
+  run:
+    shell: bash
+    working-directory: cl/crypto/pq
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOEXPERIMENT: jsonv2
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: cl/crypto/pq/go.mod
+          cache-dependency-path: |
+            cl/crypto/pq/go.sum
+            golangci-lint.sum
+
+      - run: go mod tidy -diff
+
+      - run: go test ./...
+
+      - run: go test -tags leanvm ./...
+
+      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci.yml --disable gocritic ./...
+
+      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci.yml --disable gocritic --build-tags leanvm ./...

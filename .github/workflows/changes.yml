@@ -6,7 +6,7 @@ name: Changes
 # for jobs that only matter when docs/site/** is touched.
 #
 # For every event other than pull_request (push, merge_group, schedule,
-# workflow_dispatch, and any workflow_call reached from those) both outputs are
+# workflow_dispatch, and any workflow_call reached from those) all outputs are
 # true, so non-PR runs keep their full coverage.
 
 on:
@@ -18,6 +18,9 @@ on:
       docs_site:
         description: "true when the PR touches docs/site/**"
         value: ${{ jobs.check.outputs.docs_site }}
+      pq:
+        description: "true when the PR touches cl/crypto/pq/**, its workflow or the lint config"
+        value: ${{ jobs.check.outputs.pq }}
 
 permissions:
   contents: read
@@ -31,6 +34,7 @@ jobs:
     outputs:
       code: ${{ steps.check.outputs.code }}
       docs_site: ${{ steps.check.outputs.docs_site }}
+      pq: ${{ steps.check.outputs.pq }}
     steps:
       - id: check
         env:
@@ -39,6 +43,7 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "docs_site=true" >> "$GITHUB_OUTPUT"
+            echo "pq=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
@@ -55,4 +60,9 @@ jobs:
             echo "docs_site=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs_site=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$files" | grep -qE '^(cl/crypto/pq/|\.github/workflows/test-cl-crypto-pq\.yml$|\.golangci\.yml$|golangci-lint\.(mod|sum)$)'; then
+            echo "pq=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pq=false" >> "$GITHUB_OUTPUT"
           fi
