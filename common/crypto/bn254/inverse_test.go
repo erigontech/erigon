@@ -31,13 +31,29 @@ func TestInverseMatchesGnark(t *testing.T) {
 	top.SetBigInt(new(big.Int).Lsh(big.NewInt(1), 253))
 	edge := []fp.Element{{}, fp.One(), pMinus1, half, top, {1, 0, 0, 0}, {0, 0, 0, 1}}
 	check := func(x fp.Element) {
-		var got, want fp.Element
+		var got, want, one fp.Element
 		inverse(&got, &x)
 		want.Inverse(&x)
 		require.Equal(t, want, got, "x=%s", x.String())
+		if !x.IsZero() {
+			require.True(t, one.Mul(&x, &got).IsOne(), "x=%s", x.String())
+		}
+		aliased := x
+		inverse(&aliased, &aliased)
+		require.Equal(t, want, aliased, "aliased x=%s", x.String())
 	}
 	for _, x := range edge {
 		check(x)
+	}
+	// Raw Montgomery words around the 62-bit limb edges and powers of two.
+	p := fp.Modulus()
+	for _, bit := range []uint{1, 61, 62, 63, 64, 123, 124, 125, 185, 186, 187, 247, 248, 249, 253} {
+		pow := new(big.Int).Lsh(big.NewInt(1), bit)
+		for _, v := range []*big.Int{pow, new(big.Int).Sub(pow, big.NewInt(1)), new(big.Int).Sub(p, pow)} {
+			if v.Sign() > 0 && v.Cmp(p) < 0 {
+				check(wordsOf(v))
+			}
+		}
 	}
 	for range 100_000 {
 		var x fp.Element

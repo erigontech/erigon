@@ -78,19 +78,12 @@ func toLimbs(w *fp.Element) invLimbsT {
 	}
 }
 
-// fromLimbs returns the value of the first size limbs of a modulo 2^256.
-func fromLimbs(a *invLimbsT, size int) (w fp.Element) {
-	var full invLimbsT
-	copy(full[:], a[:size])
-	// The top limb in use is signed: carry it into the limbs above.
-	for i := size - 1; i < invLimbs-1; i++ {
-		full[i+1] += full[i] >> invBatch
-		full[i] &= invMask
-	}
-	w[0] = uint64(full[0]) | uint64(full[1])<<62
-	w[1] = uint64(full[1])>>2 | uint64(full[2])<<60
-	w[2] = uint64(full[2])>>4 | uint64(full[3])<<58
-	w[3] = uint64(full[3])>>6 | uint64(full[4])<<56
+// fromLimbs returns the value of a modulo 2^256.
+func fromLimbs(a *invLimbsT) (w fp.Element) {
+	w[0] = uint64(a[0]) | uint64(a[1])<<62
+	w[1] = uint64(a[1])>>2 | uint64(a[2])<<60
+	w[2] = uint64(a[2])>>4 | uint64(a[3])<<58
+	w[3] = uint64(a[3])>>6 | uint64(a[4])<<56
 	return w
 }
 
@@ -205,6 +198,10 @@ func updateVR(vn, rn *invLimbsT, u, v, q, r int64) {
 
 // inverse sets z = 1/x in Montgomery form, or 0 for x = 0. It runs in variable time.
 func inverse(z, x *fp.Element) {
+	if x.IsZero() {
+		*z = fp.Element{}
+		return
+	}
 	// Inverting xR and scaling by R^2 gives x^-1 R. vn*x = R^2*f and rn*x = R^2*g mod p.
 	delta := 1
 	f, g := modLimbs, toLimbs(x)
@@ -232,22 +229,15 @@ func inverse(z, x *fp.Element) {
 		}
 	}
 
-	// Now f = +-gcd(x, p), which is 1 unless x = 0, and vn = +-x^-1 R in (-2p, p).
-	fw := fromLimbs(&f, size)
-	negF := fw == fp.Element{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
-	if !negF && fw != (fp.Element{1}) {
-		*z = fp.Element{}
-		return
+	// Now f = +-1, as gcd(x, p) = 1, and vn = +-x^-1 R in (-2p, p).
+	w := fromLimbs(&vn)
+	for range 2 {
+		if int64(w[3]) < 0 {
+			w = add256(w, modWords)
+		}
 	}
-	w := fromLimbs(&vn, invLimbs)
-	if int64(w[3]) < 0 {
-		w = add256(w, modWords)
-	}
-	if negF {
-		w = sub256(fp.Element{}, w)
-	}
-	if int64(w[3]) < 0 {
-		w = add256(w, modWords)
+	if f[size-1] < 0 {
+		w.Neg(&w)
 	}
 	*z = w
 }
@@ -259,13 +249,4 @@ func add256(a, b fp.Element) (s fp.Element) {
 	s[2], c = bits.Add64(a[2], b[2], c)
 	s[3], _ = bits.Add64(a[3], b[3], c)
 	return s
-}
-
-func sub256(a, b fp.Element) (d fp.Element) {
-	var c uint64
-	d[0], c = bits.Sub64(a[0], b[0], 0)
-	d[1], c = bits.Sub64(a[1], b[1], c)
-	d[2], c = bits.Sub64(a[2], b[2], c)
-	d[3], _ = bits.Sub64(a[3], b[3], c)
-	return d
 }
