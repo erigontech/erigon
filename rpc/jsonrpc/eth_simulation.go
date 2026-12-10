@@ -1428,7 +1428,7 @@ type simulationPutDel struct {
 }
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if domain == kv.StorageDomain {
+	if domain == kv.StorageDomain && len(p.sweptStorage) > 0 {
 		if _, swept := p.sweptStorage[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]; swept {
 			return writtenSlot(p.view.sd, k), nil
 		}
