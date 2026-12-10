@@ -176,6 +176,9 @@ type tsReadCounters struct {
 	readCount, accountCount, storageCount, codeCount             int64
 }
 
+// LastReadNanos is the state-read time of the last run (KV_READ_METRICS=true), for the critical-path probe.
+func (rw *WorkerContext) LastReadNanos() int64 { return int64(rw.tsRead.readDuration) }
+
 func readCountersOf(ts *state.TransactionState) tsReadCounters {
 	return tsReadCounters{
 		readDuration:    ts.ReadDuration(),
