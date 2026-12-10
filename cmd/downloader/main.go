@@ -316,7 +316,7 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("invalid nat option %s: %w", natSetting, err)
 	}
-	downloadernat.DoNat(natif, cfg.ClientConfig, logger)
+	cfg.WaitPublicIp = downloadernat.DoNat(natif, cfg.ClientConfig, logger)
 
 	manualDataVerification := verify || verifyFailfast || len(verifyFiles) > 0
 	cfg.ManualDataVerification = manualDataVerification
