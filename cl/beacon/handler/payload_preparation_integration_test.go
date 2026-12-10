@@ -93,7 +93,7 @@ func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, final
 	c.forkChoiceFinalized = append(c.forkChoiceFinalized, finalized)
 	c.forkChoiceSafe = append(c.forkChoiceSafe, safe)
 	if c.forkChoiceErr != nil {
-		return nil, c.buildHeadValidOnError, c.forkChoiceErr
+		return nil, attrs != nil && c.buildHeadValidOnError, c.forkChoiceErr
 	}
 	id, valid, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
 	if c.afterForkChoice != nil {
@@ -103,16 +103,6 @@ func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, final
 		c.productionID = bytes.Clone(id)
 	}
 	return id, valid, err
-}
-
-func (c *preparationExecutionClient) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	c.forkChoiceHeads = append(c.forkChoiceHeads, head)
-	c.forkChoiceFinalized = append(c.forkChoiceFinalized, finalized)
-	c.forkChoiceSafe = append(c.forkChoiceSafe, safe)
-	if c.forkChoiceErr != nil {
-		return false, c.forkChoiceErr
-	}
-	return c.ExecutionClientDirect.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
 }
 
 func (c *preparationExecutionClient) GetAssembledBlock(ctx context.Context, id []byte, version clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
@@ -701,7 +691,9 @@ func (c *preparationCollectionClient) StartPayloadBuild(ctx context.Context, hea
 
 func (c *preparationCollectionClient) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attrs *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	id, valid, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
-	c.productionID = bytes.Clone(id)
+	if attrs != nil {
+		c.productionID = bytes.Clone(id)
+	}
 	return id, valid, err
 }
 
@@ -1562,7 +1554,7 @@ func TestStoreBlockAndBlobsDoesNotRollBackSameRootFullHead(t *testing.T) {
 			},
 		}
 
-		fixture.engine.afterForkChoice = func() { fixture.module.ExecModule.WaitIdle(t.Context()) }
+		fixture.engine.afterForkChoice = sync.OnceFunc(func() { fixture.module.ExecModule.WaitIdle(t.Context()) })
 		callsBefore := len(fixture.engine.forkChoiceHeads)
 
 		require.NoError(t, publishGloasIntegrationBlock(t, fixture, block, slot))
