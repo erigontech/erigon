@@ -130,3 +130,45 @@ func TestAddAttestationSubscriptionRegistersAggregatorDuties(t *testing.T) {
 		require.ErrorIs(t, err, synced_data.ErrNotSynced)
 	}
 }
+
+type pqDuty struct{ slot, committeeIndex, validatorIndex uint64 }
+
+type fakePQAggregator struct{ duties []pqDuty }
+
+func (f *fakePQAggregator) AddDuty(slot, committeeIndex, validatorIndex uint64) error {
+	f.duties = append(f.duties, pqDuty{slot, committeeIndex, validatorIndex})
+	return nil
+}
+
+// At PQ an aggregator subscription schedules the proof of the aggregate; the BLS pool keeps nothing for it.
+func TestAddAttestationSubscriptionAddsPQAggregatorDuty(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64}
+	ctrl := gomock.NewController(t)
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(&cfg), common.Hash{1}))
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().SubscribeWithExpiry(gomock.Any(), gomock.Any()).Times(1)
+	pqAggregator := &fakePQAggregator{}
+	c := &CommitteeSubscribeMgmt{
+		beaconConfig:    &cfg,
+		netConfig:       &netCfg,
+		syncedData:      syncedData,
+		gossipManager:   gossipManager,
+		aggregationPool: aggregation_mock.NewMockAggregationPool(ctrl),
+		pqAggregator:    pqAggregator,
+	}
+
+	for _, isAggregator := range []bool{true, false} {
+		require.NoError(t, c.AddAttestationSubscription(t.Context(), &cltypes.BeaconCommitteeSubscription{
+			ValidatorIndex:   7,
+			CommitteeIndex:   3,
+			CommitteesAtSlot: 4,
+			Slot:             40,
+			IsAggregator:     isAggregator,
+		}))
+	}
+	require.Equal(t, []pqDuty{{slot: 40, committeeIndex: 3, validatorIndex: 7}}, pqAggregator.duties)
+}

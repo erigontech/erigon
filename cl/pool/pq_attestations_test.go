@@ -66,6 +66,7 @@ func TestPQAttestationPoolSingles(t *testing.T) {
 }
 
 // The cases of the spec should_broadcast_aggregate table: an aggregate of attesters 0 and 1 in a committee of four.
+// A covered aggregate gets the kept aggregate that covers it.
 func TestPQAttestationPoolCovered(t *testing.T) {
 	data := pqData(33, 32, 1)
 	for _, tc := range []struct {
@@ -89,9 +90,13 @@ func TestPQAttestationPoolCovered(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, added)
 			}
-			covered, err := p.IsCovered(pqAggregate(data, 0, "1100"))
+			covering, err := p.Covering(pqAggregate(data, 0, "1100"))
 			require.NoError(t, err)
-			require.Equal(t, tc.covered, covered)
+			if !tc.covered {
+				require.Nil(t, covering)
+				return
+			}
+			require.Equal(t, &PQAggregate{Attestation: tc.received[0], Proof: []byte{1}}, covering)
 		})
 	}
 }

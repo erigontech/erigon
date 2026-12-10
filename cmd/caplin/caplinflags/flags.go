@@ -45,6 +45,7 @@ var CliFlags = []cli.Flag{
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinMaxPeerCount,
+	&utils.CaplinPQProverThreadsFlag,
 	&utils.CaplinIPBlockLimitsDisableFlag,
 	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,

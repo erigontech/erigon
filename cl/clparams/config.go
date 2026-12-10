@@ -99,6 +99,7 @@ type CaplinConfig struct {
 	SentinelPort                uint64
 	SubscribeAllTopics          bool
 	MaxPeerCount                uint64
+	PQProverThreads             int // 0 is one per physical core
 	DisableIPBlockLimits        bool
 	TrustedCIDRs                []string
 	EnableUPnP                  bool
@@ -982,6 +983,16 @@ func (b *BeaconChainConfig) AttestationDueMs(gloas bool) uint64 {
 // A half millisecond rounds up.
 func (b *BeaconChainConfig) BpsToMs(bps uint64) uint64 {
 	return (b.SecondsPerSlot*bps*1000 + BpsFactor/2) / BpsFactor
+}
+
+// AggregationCutoffMs is the spec get_aggregation_cutoff_ms: when the aggregator at position stops collecting.
+func (b *BeaconChainConfig) AggregationCutoffMs(position uint64) uint64 {
+	return b.BpsToMs(b.AggregationCutoffBps) + position*b.BpsToMs(b.AggregatorDelayBps)
+}
+
+// AggregateDueMsPQ is the PQ spec get_aggregate_due_ms: when the aggregator at position broadcasts.
+func (b *BeaconChainConfig) AggregateDueMsPQ(position uint64) uint64 {
+	return b.BpsToMs(b.AggregateDueBpsPQ) + position*b.BpsToMs(b.AggregatorDelayBps)
 }
 
 // PayloadAttestationDueMs returns the Gloas PTC deadline in milliseconds from slot start.

@@ -1008,6 +1008,11 @@ var (
 		Usage: "Max number of peers to connect",
 		Value: 128,
 	}
+	CaplinPQProverThreadsFlag = cli.IntFlag{
+		Name:  "caplin.pq-prover-threads",
+		Usage: "Threads of the leanVM prover that proves PQ aggregates (0 = one per physical core)",
+		Value: 0,
+	}
 	CaplinUseEngineApiFlag = cli.BoolFlag{
 		Name:  "caplin.use-engine-api",
 		Usage: "Use engine API for internal Caplin. useful for testing and if CL network is degraded",
@@ -2138,6 +2143,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 
 	cfg.CaplinConfig.SubscribeAllTopics = ctx.Bool(CaplinSubscribeAllTopicsFlag.Name)
 	cfg.CaplinConfig.MaxPeerCount = ctx.Uint64(CaplinMaxPeerCount.Name)
+	cfg.CaplinConfig.PQProverThreads = ctx.Int(CaplinPQProverThreadsFlag.Name)
 
 	cfg.CaplinConfig.SentinelAddr = ctx.String(SentinelAddrFlag.Name)
 	cfg.CaplinConfig.SentinelPort = ctx.Uint64(SentinelPortFlag.Name)

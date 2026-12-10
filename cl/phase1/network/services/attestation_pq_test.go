@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/utils/pqcrypto"
+	"github.com/erigontech/erigon/cl/validator/pq_aggregator"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -273,4 +274,35 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)), errNotAggregator)
 		require.NoError(t, service.ProcessMessage(t.Context(), nil, newAggregate(other, proof, other, aggregatorLeaf)))
 	})
+}
+
+// The aggregate the local aggregator builds, signed by the aggregator, passes aggregate gossip validation.
+func TestPQAggregatorAggregatePassesGossip(t *testing.T) {
+	f := newPQGossipFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	opPool := pool.NewOperationsPool(f.cfg)
+	attestationMessage := f.signingRoot(t, f.data, f.cfg.DomainBeaconAttester)
+	for _, index := range f.committee {
+		sig := f.sign(t, index, attestationMessage, pqcrypto.AttestationLeafIndex(0))
+		require.True(t, opPool.PQAttestations.AddSingle(&solid.SingleAttestation{AttesterIndex: index, Data: f.data, XMSSSignature: sig[:]}))
+	}
+	aggregator := f.committee[0]
+	aggregatorService := pq_aggregator.NewService(ctx, f.cfg, f.clock, f.syncedData, opPool.PQAttestations)
+	require.NoError(t, aggregatorService.AddDuty(f.data.Slot, 0, aggregator))
+	dataRoot, err := f.data.HashSSZ()
+	require.NoError(t, err)
+	aggregate, err := aggregatorService.Aggregate(t.Context(), f.data.Slot, 0, dataRoot)
+	require.NoError(t, err)
+	require.NotNil(t, aggregate)
+
+	message := &cltypes.AggregateAndProof{AggregatorIndex: aggregator, Aggregate: aggregate.Attestation}
+	message.SetVersion(clparams.PQVersion)
+	require.NoError(t, message.Proof.SetBytes(aggregate.Proof))
+	sig := f.sign(t, aggregator, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof), pqcrypto.SlotLeafIndex(f.data.Slot, pqcrypto.LeafOffsetAggregateAndProof))
+	signed := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
+	signed.SetVersion(clparams.PQVersion)
+	service := NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, opPool, false, NewBatchSignatureVerifier(ctx, nil))
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signed, ImmediateProcess: true}))
+	require.Equal(t, []pool.PQAggregate{*aggregate}, opPool.PQAttestations.Aggregates())
 }

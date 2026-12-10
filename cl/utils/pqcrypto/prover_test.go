@@ -118,3 +118,15 @@ func TestMergeProofs(t *testing.T) {
 	_, err = MergeProofs([]Proof{children[0], {Statements: children[2].Statements, Bytes: children[1].Bytes}})
 	require.Error(t, err)
 }
+
+func TestSetProverThreads(t *testing.T) {
+	require.Error(t, SetProverThreads(-1))
+	s := newSigner(t, 1)
+	statement := Statement{}
+	signatures := signStatement(t, []signer{s}, &statement, [32]byte{1}, AttestationLeafIndex(0))
+	_, err := ProveAggregates([]Statement{statement}, [][][]byte{signatures})
+	require.NoError(t, err)
+	// The prover runs with the default count now, and leanVM does not restart with another one.
+	require.NoError(t, SetProverThreads(0))
+	require.Error(t, SetProverThreads(1))
+}

@@ -114,21 +114,30 @@ func covers(a, b *solid.Attestation) bool {
 	return utils.IsNonStrictSupersetBitlist(a.AggregationBits.Bytes(), b.AggregationBits.Bytes())
 }
 
-func coveredBy(kept []PQAggregate, att *solid.Attestation) bool {
-	return slices.ContainsFunc(kept, func(a PQAggregate) bool { return covers(a.Attestation, att) })
+func covering(kept []PQAggregate, att *solid.Attestation) *PQAggregate {
+	at := slices.IndexFunc(kept, func(a PQAggregate) bool { return covers(a.Attestation, att) })
+	if at < 0 {
+		return nil
+	}
+	return &kept[at]
 }
 
-// IsCovered reports whether a kept aggregate with the data and committee of att has all of its attesters: the
-// negation of the spec should_broadcast_aggregate, and the superset IGNORE rule of aggregate gossip. Aggregates that
-// were replaced are covered by the ones that replaced them.
-func (p *PQAttestationPool) IsCovered(att *solid.Attestation) (bool, error) {
+// Covering returns a kept aggregate with the data and committee of att that has all of its attesters, or nil. A
+// non-nil result is the negation of the spec should_broadcast_aggregate, and the superset IGNORE rule of aggregate
+// gossip. Aggregates that were replaced are covered by the ones that replaced them.
+func (p *PQAttestationPool) Covering(att *solid.Attestation) (*PQAggregate, error) {
 	key, err := aggregateKey(att)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return coveredBy(p.aggregates[att.Data.Target.Epoch][key], att), nil
+	found := covering(p.aggregates[att.Data.Target.Epoch][key], att)
+	if found == nil {
+		return nil, nil
+	}
+	copied := *found
+	return &copied, nil
 }
 
 // AddAggregate keeps att unless a kept aggregate covers it, and drops the kept aggregates it covers. A proof cannot be
@@ -149,7 +158,7 @@ func (p *PQAttestationPool) AddAggregate(att *solid.Attestation, proof []byte) (
 		byKey = make(map[pqAggregateKey][]PQAggregate)
 		p.aggregates[epoch] = byKey
 	}
-	if coveredBy(byKey[key], att) {
+	if covering(byKey[key], att) != nil {
 		return false, nil
 	}
 	kept := slices.DeleteFunc(byKey[key], func(a PQAggregate) bool { return covers(att, a.Attestation) })

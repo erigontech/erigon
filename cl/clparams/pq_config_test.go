@@ -206,3 +206,12 @@ func TestAttestationSubnetCountAtEpoch(t *testing.T) {
 	require.Equal(t, network.AttestationSubnetCount, cfg.AttestationSubnetCountAtEpoch(4, &network))
 	require.Equal(t, uint64(16), cfg.AttestationSubnetCountAtEpoch(5, &network))
 }
+
+func TestAggregatorTimesByPosition(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	// The spec validator.md table for 12-second slots.
+	for position, want := range []struct{ cutoff, due uint64 }{{4800, 7200}, {5400, 7800}, {6000, 8400}, {6600, 9000}} {
+		require.Equal(t, want.cutoff, cfg.AggregationCutoffMs(uint64(position)))
+		require.Equal(t, want.due, cfg.AggregateDueMsPQ(uint64(position)))
+	}
+}

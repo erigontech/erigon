@@ -219,6 +219,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,
 	&utils.CaplinMaxPeerCount,
+	&utils.CaplinPQProverThreadsFlag,
 	&utils.CaplinEnableUPNPlag,
 	&utils.CaplinLocalDiscoveryFlag,
 	&utils.CaplinNATFlag,

@@ -17,17 +17,33 @@ type Proof struct {
 }
 
 // The leanVM prover is one per process: it proves one job at a time and starts its threads on the
-// first job, one per physical core.
+// first job.
 var prover struct {
 	mu      sync.Mutex
 	started bool
+	threads int
+}
+
+// SetProverThreads sets the thread count the prover starts with, 0 for one per physical core. leanVM cannot
+// change the count once it runs, so after the first job only the same count is accepted.
+func SetProverThreads(threads int) error {
+	if threads < 0 {
+		return fmt.Errorf("prover threads %d, want >= 0", threads)
+	}
+	prover.mu.Lock()
+	defer prover.mu.Unlock()
+	if prover.started && threads != prover.threads {
+		return fmt.Errorf("the leanVM prover already runs with %d threads", prover.threads)
+	}
+	prover.threads = threads
+	return nil
 }
 
 func aggregate(children []*leanpq.Aggregate, signed []leanpq.XmssSignedMessage) (*leanpq.Aggregate, error) {
 	prover.mu.Lock()
 	defer prover.mu.Unlock()
 	if !prover.started {
-		if err := leanpq.Setup(0); err != nil {
+		if err := leanpq.Setup(prover.threads); err != nil {
 			return nil, fmt.Errorf("start the leanVM prover: %w", err)
 		}
 		prover.started = true

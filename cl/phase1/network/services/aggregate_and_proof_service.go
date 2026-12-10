@@ -311,11 +311,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			return err
 		}
 		// [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen
-		covered, err := a.opPool.PQAttestations.IsCovered(aggregate)
+		covering, err := a.opPool.PQAttestations.Covering(aggregate)
 		if err != nil {
 			return err
 		}
-		if covered {
+		if covering != nil {
 			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
 		}
 	}
