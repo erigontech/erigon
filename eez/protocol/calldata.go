@@ -132,6 +132,45 @@ func decodeCanonical[T any](m abi.Method, input []byte, decode func([]byte, int)
 	return v, nil
 }
 
+// EncodeBatch returns abi.encode(b), the argument of postAndVerifyBatch(b):
+// a composition's batch as compose.v1 carries it.
+func EncodeBatch(b *ProofSystemBatch) ([]byte, error) {
+	enc, err := EncodePostAndVerifyBatch(b)
+	if err != nil {
+		return nil, err
+	}
+	return enc[4:], nil
+}
+
+// DecodeCanonicalBatch decodes abi.encode(b) that is exactly the canonical
+// encoding of b.
+func DecodeCanonicalBatch(enc []byte) (*ProofSystemBatch, error) {
+	return DecodeCanonicalPostAndVerifyBatch(slices.Concat(postAndVerifyBatchMethod.ID, enc))
+}
+
+// DecodeCanonicalExecutionEntry decodes abi.encode(e) that is exactly the
+// canonical encoding of e.
+func DecodeCanonicalExecutionEntry(enc []byte) (*ExecutionEntry, error) {
+	if err := checkSize(executionEntryArgs, enc, len(enc)); err != nil {
+		if errors.Is(err, errSizeLimit) {
+			err = fmt.Errorf("%w: %w", ErrNotCanonical, err)
+		}
+		return nil, fmt.Errorf("execution entry: %w", err)
+	}
+	values, err := executionEntryArgs.Unpack(bytes.Clone(enc))
+	if err != nil {
+		return nil, fmt.Errorf("execution entry: %w", err)
+	}
+	var e ExecutionEntry
+	if err := executionEntryArgs.Copy(&e, values); err != nil {
+		return nil, fmt.Errorf("execution entry: %w", err)
+	}
+	if re, err := EncodeExecutionEntry(&e); err != nil || !bytes.Equal(re, enc) {
+		return nil, fmt.Errorf("execution entry: %w", ErrNotCanonical)
+	}
+	return &e, nil
+}
+
 func tableOf(m abi.Method) func([]byte, int) (*L2ExecutionTable, error) {
 	return func(input []byte, limit int) (*L2ExecutionTable, error) { return decodeTable(m, input, limit) }
 }

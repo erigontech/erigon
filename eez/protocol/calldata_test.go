@@ -277,6 +277,41 @@ func TestDecodeCanonical(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotCanonical)
 }
 
+// TestStandaloneEncodings: a batch and an entry encode as abi.encode of
+// their value, and decode from their canonical encoding only.
+func TestStandaloneEncodings(t *testing.T) {
+	w, err := testfixtures.LoadWindow("captured-devnet-window-84")
+	require.NoError(t, err)
+	b, err := DecodeCanonicalPostAndVerifyBatch(w.PostBatch)
+	require.NoError(t, err)
+	enc, err := EncodeBatch(b)
+	require.NoError(t, err)
+	require.Equal(t, w.PostBatch[4:], enc)
+	got, err := DecodeCanonicalBatch(enc)
+	require.NoError(t, err)
+	require.Equal(t, b, got)
+	_, err = DecodeCanonicalBatch(append(bytes.Clone(enc), 0))
+	require.ErrorIs(t, err, ErrNotCanonical)
+
+	g := newValueGen(7)
+	for range 50 {
+		for _, e := range g.batch().Entries {
+			enc, err := EncodeExecutionEntry(&e)
+			require.NoError(t, err)
+			got, err := DecodeCanonicalExecutionEntry(enc)
+			require.NoError(t, err)
+			again, err := EncodeExecutionEntry(got)
+			require.NoError(t, err)
+			require.Equal(t, enc, again)
+			_, err = DecodeCanonicalExecutionEntry(append(bytes.Clone(enc), 0))
+			require.ErrorIs(t, err, ErrNotCanonical)
+			relocated := slices.Concat(common.LeftPadBytes([]byte{0x40}, 32), bytes.Repeat([]byte{0xff}, 32), enc[32:])
+			_, err = DecodeCanonicalExecutionEntry(relocated)
+			require.ErrorIs(t, err, ErrNotCanonical)
+		}
+	}
+}
+
 // TestCheckSizeOfCanonicalEncodings: the size of a canonical encoding's value
 // is its length.
 func TestCheckSizeOfCanonicalEncodings(t *testing.T) {
