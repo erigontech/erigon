@@ -296,6 +296,7 @@ func (e *ExecModule) finishedBlockHash(ctx context.Context, tx kv.Tx) (common.Ha
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
+// A header rejection is returned even if looking up its latest valid ancestor fails.
 func (e *ExecModule) unwindIfNeeded(
 	ctx context.Context,
 	tx kv.TemporalRwTx,
@@ -455,13 +456,16 @@ func (e *ExecModule) unwindIfNeeded(
 					rejected.Hashes[j] = block.hash
 				}
 				result := &ForkChoiceResult{Status: ExecutionStatusBadBlock, ValidationError: err.Error(), RejectedHeaders: rejected}
-				executedTo, readErr := stages.GetStageProgress(tx, stages.Execution)
-				if readErr != nil {
-					return nil, nil, readErr
+				parentValid := e.IsValidated(h.ParentHash)
+				// The parent at the fork point is canonical. Execution may still be behind it.
+				if !parentValid && canonicalSegment.number-1 == unwindTarget {
+					executedTo, readErr := stages.GetStageProgress(tx, stages.Execution)
+					if readErr != nil {
+						return result, nil, readErr
+					}
+					parentValid = unwindTarget <= executedTo
 				}
-				// Parents above the fork point are on the proposed branch. The
-				// canonical parent at the fork point may also be ahead of execution.
-				if e.IsValidated(h.ParentHash) || (canonicalSegment.number-1 == unwindTarget && unwindTarget <= executedTo) {
+				if parentValid {
 					result.LatestValidHash = h.ParentHash
 				}
 				return result, nil, nil
@@ -705,27 +709,28 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 	}()
 	result, fcuUnwindPoint, err := e.unwindIfNeeded(ctx, tx, currentContext, fcuHeader, blockHash, canonicalHash, safeHash, finalizedHash, *finalisedBlockNum, isDomainAheadOfBlocks)
-	if err != nil {
-		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
-	}
-	if result != nil {
-		if rejected := result.RejectedHeaders; rejected != nil {
-			// The caller can use the returned hash slice while cleanup is still running.
-			hashesToPurge := slices.Clone(rejected.Hashes)
-			for _, report := range reportRejected {
-				if report != nil {
-					report(*result)
-				}
+	if result != nil && result.RejectedHeaders != nil {
+		// The caller can use the returned hash slice while cleanup is still running.
+		hashesToPurge := slices.Clone(result.RejectedHeaders.Hashes)
+		for _, report := range reportRejected {
+			if report != nil {
+				report(*result)
 			}
-			sendForkchoiceResultWithoutWaiting(outcomeCh, *result, false)
+		}
+		// Send the outcome before cleanup can block on a database writer.
+		defer func() {
 			teardownOverlay()
 			roTx.Rollback()
 			roTx = nil
 			if err := e.purgeRejectedBranch(ctx, fcuHeader.Number.Uint64(), hashesToPurge, canonicalHash == blockHash); err != nil {
 				e.logger.Warn("Failed to clean up rejected forkchoice headers", "head", blockHash, "err", err)
 			}
-			return nil
-		}
+		}()
+	}
+	if err != nil {
+		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+	}
+	if result != nil {
 		sendForkchoiceResultWithoutWaiting(outcomeCh, *result, false)
 		return nil
 	}

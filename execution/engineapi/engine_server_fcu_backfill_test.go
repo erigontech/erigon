@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -67,7 +68,10 @@ func (e *rejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, head
 }
 
 func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
-	for _, failure := range []string{"caller timeout", "busy database writer", "purge write failure"} {
+	for _, failure := range []string{
+		"caller timeout", "busy database writer", "unreadable execution progress",
+		"purge write failure", "purge write failure after canonical recovery",
+	} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := t.Context()
 			var db failingPurgeDB
@@ -81,11 +85,17 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
 			chain, err := m.GenerateChain(3, nil)
 			require.NoError(t, err)
-			parent, rejected, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2]
+			parent, branch := chain.Blocks[0], chain.Blocks[1:]
+			canonicalHead := failure == "purge write failure after canonical recovery"
+			if canonicalHead {
+				// Catch-up published the rejected header directly above the last executed parent.
+				branch = branch[:1]
+			}
+			rejected, head := branch[0], branch[len(branch)-1]
 			_, err = m.InsertBlocks(ctx, chain.Blocks[:1])
 			require.NoError(t, err)
 			require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
-			_, err = m.InsertBlocks(ctx, chain.Blocks[1:])
+			_, err = m.InsertBlocks(ctx, branch)
 			require.NoError(t, err)
 			engine.rejected = rejected.Hash()
 
@@ -111,21 +121,45 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, engine_types.InvalidStatus, r.PayloadStatus.Status)
 				writer.Rollback()
-			case "purge write failure":
+			case "unreadable execution progress":
+				require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+					return tx.Put(kv.SyncStageProgress, []byte(stages.Execution), []byte{1})
+				}))
+				_, err := srv.ForkchoiceUpdatedV2(ctx, fcu, nil)
+				require.ErrorContains(t, err, "value must be at least 8 bytes")
+				require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+					return stages.SaveStageProgress(tx, stages.Execution, parent.NumberU64())
+				}))
+			case "purge write failure", "purge write failure after canonical recovery":
+				require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+					if err := rawdb.WriteBlock(tx, rejected); err != nil || !canonicalHead {
+						return err
+					}
+					if err := rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64()); err != nil {
+						return err
+					}
+					rawdb.WriteHeadBlockHash(tx, head.Hash())
+					return rawdb.WriteHeadHeaderHash(tx, head.Hash())
+				}))
 				db.failNextWrite.Store(true)
 				status := forkchoiceV2AndWait(t, srv, head.Hash())
 				require.Equal(t, engine_types.InvalidStatus, status.Status)
 				require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+				require.False(t, db.failNextWrite.Load())
 			}
 			m.ExecModule.Drain()
-			for _, block := range chain.Blocks[1:] {
+			fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
+			requireBodiesServedByHash(t, fresh, []bool{true}, parent.Hash())
+			for _, block := range branch {
+				requireBodiesServedByHash(t, fresh, []bool{false}, block.Hash())
 				_, cached := srv.blockDownloader.BadHeader(block.Hash())
 				require.True(t, cached, "forkchoice must retain the rejection before any retry")
+			}
+			for _, block := range branch {
 				status := forkchoiceV2AndWait(t, srv, block.Hash())
 				require.Equal(t, engine_types.InvalidStatus, status.Status)
 				require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 			}
-			requireBodiesServedByHash(t, srv, []bool{true, false, false}, parent.Hash(), rejected.Hash(), head.Hash())
 		})
 	}
 }

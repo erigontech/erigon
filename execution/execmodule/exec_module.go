@@ -1021,18 +1021,32 @@ func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number
 }
 
 func (e *ExecModule) purgeRejectedBranch(ctx context.Context, headNumber uint64, hashes []common.Hash, canonicalHead bool) error {
-	// The parent walk stops at the first canonical block. Only the requested head
-	// can be canonical here. Keep its data unless recovery moved the index back.
-	if canonicalHead {
-		checkpoint, err := e.pipelineExecutor.discardRejectedCanonicalTail(ctx, headNumber, hashes[0])
-		if err != nil || checkpoint == nil {
-			return err
+	// Later forkchoice requests can use the cached rejection and never reach cleanup again.
+	// Allow one retry across all storage operations.
+	retried := false
+	retryOnce := func(cleanup func() error) error {
+		err := cleanup()
+		if err != nil && !retried && ctx.Err() == nil {
+			retried = true
+			return cleanup()
 		}
-		e.forkValidator.NotifyCurrentHeight(checkpoint.number)
+		return err
 	}
-	// Both stores must see the recovered head before deciding which bodies to keep.
-	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		return e.purgeNoncanonicalBlocks(ctx, tx, headNumber, hashes)
+	return retryOnce(func() error {
+		// The parent walk stops at the first canonical block. Only the requested head
+		// can be canonical here. Keep its data unless recovery moved the index back.
+		if canonicalHead {
+			checkpoint, err := e.pipelineExecutor.discardRejectedCanonicalTail(ctx, headNumber, hashes[0])
+			if err != nil || checkpoint == nil {
+				return err
+			}
+			e.forkValidator.NotifyCurrentHeight(checkpoint.number)
+			canonicalHead = false
+		}
+		// The overlay needs the same pre-purge view even if the disk deletion already committed.
+		return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			return retryOnce(func() error { return e.purgeNoncanonicalBlocks(ctx, tx, headNumber, hashes) })
+		})
 	})
 }
 
