@@ -41,7 +41,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// publicationRecorder keeps "kind/role/outcome" of each cl publication record and "pq/outcome" of each pq one.
+// publicationRecorder keeps "kind/role/outcome" of each cl publication record, "pq/outcome" of each pq one and
+// "duty/outcome" of each closed duty.
 type publicationRecorder struct {
 	mu           sync.Mutex
 	publications []string
@@ -56,6 +57,8 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 		case "eth.cl.object_publication":
 		case "pq.aggregate_publication":
 			kind = "pq"
+		case "pq.duty_completed":
+			kind = "duty"
 		default:
 			continue
 		}
@@ -65,6 +68,8 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 				kind = kv.Value.AsString()
 			case "eth.cl.role":
 				role = kv.Value.AsString() + "/"
+			case "pq.outcome":
+				outcome = kv.Value.AsString()
 			case "eth.cl.result", "pq.result":
 				for _, field := range kv.Value.AsMap() {
 					if field.Key == "outcome" {

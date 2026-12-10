@@ -310,9 +310,11 @@ type pqBlockPacker interface {
 	Pack(s *state.CachingBeaconState, deadline time.Time) ([]*solid.Attestation, []byte, error)
 }
 
-// pqAggregateSource gives the aggregate the node proved for a committee and data root, or nil if it has none.
+// pqAggregateSource gives the aggregate the node proved for a committee and data root, or nil if it has none, and links
+// a submitted aggregate to its local duty.
 type pqAggregateSource interface {
 	Aggregate(ctx context.Context, slot, committeeIndex uint64, dataRoot common.Hash) (*pool.PQAggregate, error)
+	Link(aggregatorIndex uint64, att *solid.Attestation) telemetry.DutyLink
 }
 
 type envelopeRebuilder interface {

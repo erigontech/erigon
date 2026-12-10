@@ -35,7 +35,7 @@ func TestPQAggregatePublicationAccepted(t *testing.T) {
 	exporter.take(t, e)
 	signed, dataRoot := testAggregate(t)
 
-	ctx, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic)
+	ctx, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic, DutyLink{})
 	require.Nil(t, Invoke(ctx, gossip.TopicNameBeaconBlock, blockTopic, 1), "a publication is claimed by its own topic only")
 	claimed := Invoke(ctx, gossip.TopicNameBeaconAggregateAndProof, aggregateTopic, 1234)
 	require.Same(t, p, claimed)
@@ -117,7 +117,7 @@ func TestPQAggregatePublicationResults(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, _ := pq.SubmitAggregate(tc.ctx, signed, aggregateTopic)
+			ctx, _ := pq.SubmitAggregate(tc.ctx, signed, aggregateTopic, DutyLink{})
 			p := Invoke(ctx, gossip.TopicNameBeaconAggregateAndProof, aggregateTopic, 100)
 			if tc.validated {
 				p.Validated("\x01")
@@ -140,7 +140,7 @@ func TestPQAggregatePublicationAbandonedBeforeThePublishCall(t *testing.T) {
 	pq, e, exporter := newTestPQ(t, 0)
 	exporter.take(t, e)
 	signed, _ := testAggregate(t)
-	_, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic)
+	_, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic, DutyLink{})
 	p.Abandon()
 	p.Abandon()
 
@@ -163,7 +163,7 @@ func TestPQAggregatePublicationExpires(t *testing.T) {
 	pq := NewPQ(e, PQContext{Chain: Chain{SlotDuration: 10 * time.Millisecond}})
 	exporter.take(t, e)
 	signed, _ := testAggregate(t)
-	ctx, _ := pq.SubmitAggregate(context.Background(), signed, aggregateTopic)
+	ctx, _ := pq.SubmitAggregate(context.Background(), signed, aggregateTopic, DutyLink{})
 	p := Invoke(ctx, gossip.TopicNameBeaconAggregateAndProof, aggregateTopic, 100)
 	p.Validated("\x01")
 	var published []record
@@ -184,7 +184,7 @@ func TestPQAggregatePublicationExpires(t *testing.T) {
 func TestPQAggregatePublicationOfANilPQ(t *testing.T) {
 	var pq *PQ
 	signed, _ := testAggregate(t)
-	ctx, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic)
+	ctx, p := pq.SubmitAggregate(context.Background(), signed, aggregateTopic, DutyLink{})
 	require.Nil(t, p)
 	require.Equal(t, context.Background(), ctx)
 	require.Nil(t, Invoke(ctx, gossip.TopicNameBeaconAggregateAndProof, aggregateTopic, 1))

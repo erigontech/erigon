@@ -71,6 +71,43 @@ func TestProveAggregates(t *testing.T) {
 	require.Error(t, err)
 }
 
+type recordingObserver struct {
+	calls []string
+}
+
+func (o *recordingObserver) BackendStarted() { o.calls = append(o.calls, "started") }
+
+func (o *recordingObserver) BackendFinished() { o.calls = append(o.calls, "finished") }
+
+func TestProveAggregatesObserved(t *testing.T) {
+	a := newSigner(t, 1)
+	statements := make([]Statement, 1)
+	signatures := [][][]byte{signStatement(t, []signer{a}, &statements[0], [32]byte{0x11}, AttestationLeafIndex(4))}
+
+	observer := &recordingObserver{}
+	_, err := ProveAggregatesObserved(statements, signatures, observer)
+	require.NoError(t, err)
+	require.Equal(t, []string{"started", "finished"}, observer.calls)
+
+	// A signature of another message fails in leanVM.
+	observer = &recordingObserver{}
+	wrongMessage := []Statement{{Pubkeys: statements[0].Pubkeys, Message: [32]byte{0x22}, LeafIndex: statements[0].LeafIndex}}
+	_, err = ProveAggregatesObserved(wrongMessage, signatures, observer)
+	require.Error(t, err)
+	require.Equal(t, []string{"started", "finished"}, observer.calls)
+
+	// Inputs rejected before leanVM make no backend call.
+	observer = &recordingObserver{}
+	wrongLeaf := []Statement{statements[0]}
+	wrongLeaf[0].LeafIndex++
+	_, err = ProveAggregatesObserved(wrongLeaf, signatures, observer)
+	require.Error(t, err)
+	require.Empty(t, observer.calls)
+
+	_, err = ProveAggregatesObserved(statements, signatures, nil)
+	require.NoError(t, err)
+}
+
 func TestMergeProofs(t *testing.T) {
 	// One key signs a distinct message per child: key generation takes seconds, and the claims still differ.
 	s := newSigner(t, 1)

@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -563,6 +564,15 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	return req, nil
 }
 
+// pqDutyLink links an aggregate the validator client submitted and the aggregate validation took to the local duty of
+// its aggregator. A rejected submission leaves the duty open: the validator client may submit again.
+func (a *ApiHandler) pqDutyLink(v *cltypes.SignedAggregateAndProof) telemetry.DutyLink {
+	if a.pqTelemetry == nil || a.pqAggregates == nil {
+		return telemetry.DutyLink{}
+	}
+	return a.pqAggregates.Link(v.Message.AggregatorIndex, v.Message.Aggregate)
+}
+
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
 	req, err := a.decodeSignedAggregatesAndProofs(w, r)
 	if err != nil {
@@ -607,8 +617,13 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		switch {
 		case errors.Is(err, services.ErrAggregatorAlreadySeen):
 			// The service validated this exact aggregate earlier; its publication may have failed.
-		case errors.Is(err, services.ErrAggregatorAlreadyKnown), errors.Is(err, services.ErrAggregateCovered):
+		case errors.Is(err, services.ErrAggregatorAlreadyKnown):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
+			a.pqDutyLink(v).Duty.Complete("suppressed", telemetry.ReasonDuplicate)
+			continue
+		case errors.Is(err, services.ErrAggregateCovered):
+			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
+			a.pqDutyLink(v).Duty.Complete("suppressed", telemetry.ReasonAlreadyCovered)
 			continue
 		case errors.Is(err, services.ErrIgnore):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
@@ -619,7 +634,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
-		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof))
+		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof), a.pqDutyLink(v))
 		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ)
 		publication.Abandon()
 		if err != nil {

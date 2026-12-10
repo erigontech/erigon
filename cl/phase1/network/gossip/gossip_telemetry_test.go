@@ -365,7 +365,7 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	aggregate := &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{Aggregate: &solid.Attestation{
 		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, 2048), Data: &solid.AttestationData{}, CommitteeBits: committeeBits,
 	}}}
-	ctx, publication := pq.SubmitAggregate(t.Context(), aggregate, topic)
+	ctx, publication := pq.SubmitAggregate(t.Context(), aggregate, topic, telemetry.DutyLink{})
 	require.NoError(t, gm.PublishToForkDigest(ctx, digest, gossipnames.TopicNameBeaconAggregateAndProof, []byte("aggregate")))
 	publication.Abandon()
 	outcomes, messages = exporter.take(t, em)

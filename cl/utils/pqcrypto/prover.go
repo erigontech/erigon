@@ -39,7 +39,13 @@ func SetProverThreads(threads int) error {
 	return nil
 }
 
-func aggregate(children []*leanpq.Aggregate, signed []leanpq.XmssSignedMessage) (*leanpq.Aggregate, error) {
+// Observer is told right before a leanVM proving call and when it returns.
+type Observer interface {
+	BackendStarted()
+	BackendFinished()
+}
+
+func aggregate(children []*leanpq.Aggregate, signed []leanpq.XmssSignedMessage, observer Observer) (*leanpq.Aggregate, error) {
 	prover.mu.Lock()
 	defer prover.mu.Unlock()
 	if !prover.started {
@@ -48,11 +54,22 @@ func aggregate(children []*leanpq.Aggregate, signed []leanpq.XmssSignedMessage) 
 		}
 		prover.started = true
 	}
-	return leanpq.AggregateSignatures(children, signed, nil)
+	if observer == nil {
+		return leanpq.AggregateSignatures(children, signed, nil)
+	}
+	observer.BackendStarted()
+	proof, err := leanpq.AggregateSignatures(children, signed, nil)
+	observer.BackendFinished()
+	return proof, err
 }
 
 // ProveAggregates is the spec stark_prove_aggregates. No signatures give an empty proof.
 func ProveAggregates(statements []Statement, signatures [][][]byte) ([]byte, error) {
+	return ProveAggregatesObserved(statements, signatures, nil)
+}
+
+// ProveAggregatesObserved is ProveAggregates that tells observer about its leanVM call, if it makes one.
+func ProveAggregatesObserved(statements []Statement, signatures [][][]byte, observer Observer) ([]byte, error) {
 	if len(statements) != len(signatures) {
 		return nil, fmt.Errorf("%d statements, %d signature lists", len(statements), len(signatures))
 	}
@@ -74,7 +91,7 @@ func ProveAggregates(statements []Statement, signatures [][][]byte) ([]byte, err
 	if len(signed) == 0 {
 		return nil, nil
 	}
-	proof, err := aggregate(nil, signed)
+	proof, err := aggregate(nil, signed, observer)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +133,7 @@ func mergeProofs(proofs []Proof, maxChildren int) ([]byte, error) {
 				next = append(next, chunk[0])
 				continue
 			}
-			merged, err := aggregate(chunk, nil)
+			merged, err := aggregate(chunk, nil, nil)
 			if err != nil {
 				closeAggregates(next)
 				return nil, err

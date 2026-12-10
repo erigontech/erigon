@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -137,37 +139,54 @@ func TestPoolAggregatesAndProofsPQ(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockAggregateAndProofService(ctrl)
-	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+	processed := []error{nil, services.ErrAggregateCovered, errors.New("invalid proof")}
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Times(len(processed)).DoAndReturn(
 		func(_ context.Context, _ *uint64, msg *services.SignedAggregateAndProofForGossip) error {
 			require.Equal(t, want.XMSSSignature, msg.SignedAggregateAndProof.XMSSSignature)
 			require.Equal(t, proof.Bytes(), msg.SignedAggregateAndProof.Message.Proof.Bytes())
-			return nil
+			err := processed[0]
+			processed = processed[1:]
+			return err
 		})
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), digest, gossip.TopicNameBeaconAggregateAndProof, wantSSZ).DoAndReturn(
 		func(ctx context.Context, _ common.Bytes4, name string, _ []byte) error {
 			return gossipPublish(ctx, name, nil)
 		})
+	pq, take := newTestPQTelemetry(t)
+	source := &fakePQAggregates{}
 	h := &ApiHandler{
 		logger:                    log.Root(),
 		ethClock:                  clock,
 		beaconChainCfg:            cfg,
 		aggregateAndProofsService: service,
 		gossipManager:             gossipManager,
+		pqAggregates:              source,
 	}
-	pq, take := newTestPQTelemetry(t)
 	h.SetPQTelemetry(pq)
 
 	body := fmt.Sprintf(`[{"message":{"aggregator_index":"5","aggregate":{"aggregation_bits":"0x0b","data":%s,"committee_bits":"0x0200"},"proof":%q},"signature":%q}]`,
 		pqAttestationDataJSON, hexutil.Encode(proof.Bytes()), hexutil.Encode(want.XMSSSignature))
-	recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.PQVersion, body)
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Equal(t, []string{"pq/accepted"}, take())
+	// The publication closes the duty of the aggregator, a covered aggregate closes it without one, and a rejected one
+	// leaves it open.
+	for _, wantRecords := range [][]string{{"pq/accepted", "duty/published"}, {"duty/suppressed"}, nil} {
+		schedule := telemetry.CommitteeSchedule{Slot: 3, CommitteeIndex: 1, Members: 4, CommitteesPerSlot: 2}
+		source.link, source.aggregator = telemetry.DutyLink{Duty: pq.ScheduleCommittee(schedule), Operation: "pq-prove-1"}, 0
+		recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.PQVersion, body)
+		require.Equal(t, wantRecords, take())
+		if wantRecords == nil {
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		} else {
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Equal(t, uint64(5), source.aggregator)
+		}
+	}
+	source.link = telemetry.DutyLink{}
 
 	// A BLS aggregate for a PQ slot is a failure of that aggregate, not a server error.
 	body = fmt.Sprintf(`[{"message":{"aggregator_index":"5","aggregate":{"aggregation_bits":"0x0b","data":%s,"committee_bits":"0x0200"},"selection_proof":%q},"signature":%q}]`,
 		pqAttestationDataJSON, hexutil.Encode(make([]byte, 96)), hexutil.Encode(make([]byte, 96)))
-	recorder = postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.FuluVersion, body)
+	recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.FuluVersion, body)
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	var response poolingError
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
@@ -178,6 +197,13 @@ type fakePQAggregates struct {
 	aggregate            *pool.PQAggregate
 	slot, committeeIndex uint64
 	dataRoot             common.Hash
+	link                 telemetry.DutyLink
+	aggregator           uint64
+}
+
+func (f *fakePQAggregates) Link(aggregatorIndex uint64, _ *solid.Attestation) telemetry.DutyLink {
+	f.aggregator = aggregatorIndex
+	return f.link
 }
 
 func (f *fakePQAggregates) Aggregate(_ context.Context, slot, committeeIndex uint64, dataRoot common.Hash) (*pool.PQAggregate, error) {

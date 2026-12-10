@@ -357,8 +357,9 @@ func (a *AggregateAttempt) End(result Outcome) {
 }
 
 // SubmitAggregate starts the publication of a signed aggregate on topic. The one publish call on the aggregate topic made
-// with the returned context claims it. The caller has checked that the fields of the aggregate are not nil.
-func (p *PQ) SubmitAggregate(ctx context.Context, signed *cltypes.SignedAggregateAndProof, topic string) (context.Context, *Publication) {
+// with the returned context claims it, and its result closes the linked duty. The caller has checked that the fields of
+// the aggregate are not nil.
+func (p *PQ) SubmitAggregate(ctx context.Context, signed *cltypes.SignedAggregateAndProof, topic string, link DutyLink) (context.Context, *Publication) {
 	if p == nil {
 		return ctx, nil
 	}
@@ -379,18 +380,27 @@ func (p *PQ) SubmitAggregate(ctx context.Context, signed *cltypes.SignedAggregat
 		if outcome == "accepted" || (stage == "" && pub.claimed) {
 			dispatch = "not_exposed"
 		}
-		p.em.Emit("pq.aggregate_publication", now, pqContextID, publicationErrorType(outcome, reason),
+		id := p.nextID("pub")
+		attrs := []attribute.KeyValue{
 			message,
-			p.ref("pq.publication", p.nextID("pub")),
+			p.ref("pq.publication", id),
 			p.point("pq.handoff", pub.handoff),
 			p.pointOr("pq.invoked", pub.invoked, "not_reached"),
-			attribute.KeyValue{Key: "pq.origin_dispatch", Value: missing(dispatch)},
+			{Key: "pq.origin_dispatch", Value: missing(dispatch)},
 			publicationResult(p.em, "pq.result", now, outcome, stage, reason),
 			publicationClosed(p.em, "pq.closed", now, stage),
 			attribute.String("pq.metadata_status", "decoded"),
 			attribute.Map("pq.vote", vote...),
 			attribute.Map("pq.sizes", append(sizes, compressed)...),
-		)
+		}
+		if link.Duty != nil {
+			attrs = append(attrs, p.ref("pq.duty", link.Duty.id), attribute.Int("pq.duty_revision", 0))
+		}
+		if link.Operation != "" {
+			attrs = append(attrs, p.ref("pq.operation", link.Operation))
+		}
+		p.em.Emit("pq.aggregate_publication", now, pqContextID, publicationErrorType(outcome, reason), attrs...)
+		link.Duty.published(id, pub.invoked, outcome)
 	})
 }
 
