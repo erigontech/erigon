@@ -34,9 +34,9 @@ import (
 
 func TestPQRegistrationProofs(t *testing.T) {
 	type proof struct {
-		BLSPubkey  hexutil.Bytes `json:"blsPubkey"`
-		XMSSPubkey hexutil.Bytes `json:"xmssPubkey"`
-		Signature  hexutil.Bytes `json:"signature"`
+		BLSPubkey hexutil.Bytes `json:"blsPubkey"`
+		PQPubkey  hexutil.Bytes `json:"xmssPubkey"`
+		Signature hexutil.Bytes `json:"signature"`
 	}
 	var vectors struct {
 		ChainID   hexutil.Uint64 `json:"chainId"`
@@ -57,9 +57,9 @@ func TestPQRegistrationProofs(t *testing.T) {
 		unsignedPQData []byte
 	}{
 		{
-			name: "validator", address: common.HexToAddress("0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258"),
+			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
 			requestType: types.ValidatorPQRegistrationRequestType, proof: vectors.Validator,
-			unsignedPQData: []byte("validator PQ data, unsigned part"),
+			unsignedPQData: []byte("validator PQ data, the unsigned part"),
 		},
 		{
 			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
@@ -68,7 +68,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
-			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.XMSSPubkey, tc.unsignedPQData)
+			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.PQPubkey, tc.unsignedPQData)
 			valid := slices.Concat(registration, tc.proof.Signature)
 			invalid := slices.Clone(valid)
 			invalid[len(invalid)-1] ^= 1

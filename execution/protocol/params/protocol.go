@@ -307,7 +307,7 @@ var BuilderExitAddress = accounts.InternAddress(
 // provisional: the EIP-7997 factory deploys the current init code there, so
 // they change with it.
 var ValidatorPQRegistrationAddress = accounts.InternAddress(
-	common.HexToAddress("0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258"),
+	common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
 )
 
 var BuilderPQRegistrationAddress = accounts.InternAddress(
