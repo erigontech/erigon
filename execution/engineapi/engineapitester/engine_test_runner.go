@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -58,6 +59,23 @@ func (et *EngineTest) UnmarshalJSON(in []byte) error {
 	}
 	if fixture.Payloads == nil {
 		return errors.New("fixture has no engineNewPayloads")
+	}
+	// ErrorCode cannot tell an omitted errorCode from an empty one.
+	var codes struct {
+		Payloads []struct {
+			ErrorCode *string `json:"errorCode"`
+		} `json:"engineNewPayloads"`
+	}
+	if err := json.Unmarshal(in, &codes); err != nil {
+		return err
+	}
+	for i, p := range codes.Payloads {
+		if p.ErrorCode == nil {
+			continue
+		}
+		if code, err := strconv.Atoi(*p.ErrorCode); err != nil || strconv.Itoa(code) != *p.ErrorCode {
+			return fmt.Errorf("payload %d: invalid errorCode %q", i, *p.ErrorCode)
+		}
 	}
 	et.payloads = *fixture.Payloads
 	return nil
@@ -148,6 +166,9 @@ func (et *EngineTest) sendPayload(ctx context.Context, client *rpc.Client, chain
 	}
 	switch {
 	case isRPCErr && p.ErrorCode != "":
+		if strconv.Itoa(rpcErr.ErrorCode()) != p.ErrorCode {
+			return fmt.Errorf("JSON-RPC error %s, expected code %s", rpcErrorString(rpcErr), p.ErrorCode)
+		}
 		return nil
 	case err != nil:
 		return err

@@ -461,10 +461,13 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 
 	var blockAccessList *types.BlockAccessListSidecar
 	var blockAccessListErr error
-	if version < clparams.GloasVersion && req.SlotNumber != nil {
+	// At an Amsterdam timestamp an older version is the wrong fork, so the fork
+	// check below answers -38005 instead of these -32602 field checks.
+	preAmsterdam := version < clparams.GloasVersion && !e.config.IsAmsterdam(header.Time)
+	if preAmsterdam && req.SlotNumber != nil {
 		return nil, &rpc.InvalidParamsError{Message: "unexpected slotNumber before engine_newPayloadV5"}
 	}
-	if version < clparams.GloasVersion && req.BlockAccessList != nil && len(*req.BlockAccessList) > 0 {
+	if preAmsterdam && req.BlockAccessList != nil && len(*req.BlockAccessList) > 0 {
 		// Reject only a NON-EMPTY block access list pre-Amsterdam. An empty ("0x")
 		// param must fall through rather than error here: a pre-fork block that
 		// carries a bal-hash header is rejected by the ensuing block-hash mismatch,
