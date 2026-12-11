@@ -86,9 +86,12 @@ type ForkChoiceResult struct {
 	UpdateInProgress bool
 }
 
-// RejectedHeaders lists consecutive block hashes from the requested head back to the
-// header that failed verification. ParentHash identifies the failed header's parent,
-// which may still be awaiting validation.
+// BadHeaderCacheSize bounds the recent rejections kept for forkchoice retries.
+const BadHeaderCacheSize = 96
+
+// RejectedHeaders lists consecutive hashes ending at the header that failed verification.
+// A fresh rejection starts at the requested head. After cleanup, a retry may identify
+// only the failed header. Its parent may still be awaiting validation.
 type RejectedHeaders struct {
 	Hashes     []common.Hash
 	ParentHash common.Hash

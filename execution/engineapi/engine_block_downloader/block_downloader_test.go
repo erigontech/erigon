@@ -113,7 +113,7 @@ func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	e := NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
 	parent := m.Genesis.Hash()
-	for i := range badHeaderCacheSize {
+	for i := range execmodule.BadHeaderCacheSize {
 		header := &types.Header{ParentHash: parent, Number: *uint256.NewInt(uint64(i + 1))}
 		hash := header.Hash()
 		e.ReportBadHeaderWithParent(hash, parent, ValidAncestor{}, "invalid block")
@@ -239,6 +239,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		checkpoint *types.Header
 		validated  *types.Header
 		rejected   *types.Header
+		purged     bool
 		lookupErr  error
 		wantLatest *common.Hash
 	}{
@@ -247,6 +248,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, purged: true, wantLatest: new(older.Hash())},
 		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
@@ -261,6 +263,9 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			badHashes := []common.Hash{block.Hash(), requested}
 			if tc.rejected != nil {
 				exec.rejected = &execmodule.RejectedHeaders{Hashes: []common.Hash{block.Hash(), tc.rejected.Hash()}, ParentHash: tc.rejected.ParentHash}
+				if tc.purged {
+					exec.rejected.Hashes = []common.Hash{tc.rejected.Hash()}
+				}
 				badHashes = append(badHashes, tc.rejected.Hash())
 			}
 
