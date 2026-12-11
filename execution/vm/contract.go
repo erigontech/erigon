@@ -47,6 +47,7 @@ type Contract struct {
 
 	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
 	jumpsWithoutAnalysis uint8
+	analysisFrameLocal   bool // the bitmap has no verified code hash
 }
 
 // around 64MB cache in the worst case.
@@ -106,6 +107,7 @@ func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 // jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
 func (c *Contract) jumpdestAnalysis() bitvec {
 	if c.CodeHash.IsZero() {
+		c.analysisFrameLocal = true
 		return codeBitmap(c.Code)
 	}
 	codeHash := c.CodeHash.Value()
@@ -116,7 +118,8 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 	analysis := codeBitmap(c.Code)
 	// A speculative read can return bytecode and a hash from different state versions.
 	// A verified bitmap stays valid across unwinds, so it needs no transaction number.
-	if crypto.Keccak256Hash(c.Code) == codeHash {
+	c.analysisFrameLocal = crypto.Keccak256Hash(c.Code) != codeHash
+	if !c.analysisFrameLocal {
 		jumpDestCache.Put(codeHash[:], analysis, 0)
 	}
 	return analysis
