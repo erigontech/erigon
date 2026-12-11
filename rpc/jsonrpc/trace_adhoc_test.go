@@ -3599,6 +3599,7 @@ func TestTraceCallStateOverrideForms(t *testing.T) {
 	}{
 		{name: "positional state map", overrides: stateMap},
 		{name: "configuration wrapper", overrides: map[string]any{"stateOverrides": stateMap}},
+		{name: "configuration wrapper key in another case", overrides: map[string]any{"StateOverrides": stateMap}},
 	} {
 		t.Run("trace_call "+tc.name, func(t *testing.T) {
 			var result TraceCallResult
@@ -3614,11 +3615,25 @@ func TestTraceCallStateOverrideForms(t *testing.T) {
 		})
 	}
 
-	t.Run("addresses mixed with configuration fields", func(t *testing.T) {
-		mixed := map[string]any{target: stateMap[target], "stateOverrides": stateMap}
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", mixed), -32602)
-		requireErrorCode(t, client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", mixed), -32602)
-	})
+	for _, tc := range []struct {
+		name      string
+		overrides any
+		wantErr   string
+	}{
+		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}, wantErr: "mixes account addresses"},
+		{name: "unknown configuration field", overrides: map[string]any{"foo": 1}, wantErr: `unknown field "foo"`},
+		{name: "misspelled state overrides", overrides: map[string]any{"stateOverride": stateMap}, wantErr: `unknown field "stateOverride"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, err := range []error{
+				client.CallContext(t.Context(), nil, "trace_call", call, traceTypes, "latest", tc.overrides),
+				client.CallContext(t.Context(), nil, "trace_callMany", []any{[]any{call, traceTypes}}, "latest", tc.overrides),
+			} {
+				requireErrorCode(t, err, -32602)
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
