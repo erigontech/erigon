@@ -226,6 +226,7 @@ type ApiHandler struct {
 	columnStorage        blob_storage.DataColumnStorage
 	caplinSnapshots      caplinBlobSnapshotReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
+	emptySlotStates      *emptySlotStateCache
 
 	peerDas das.PeerDas
 	version string // Node's version
@@ -398,6 +399,7 @@ func NewApiHandler(
 		syncedData:            syncedData,
 		stateReader:           stateReader,
 		caplinStateSnapshots:  caplinStateSnapshots,
+		emptySlotStates:       newEmptySlotStateCache(),
 		peerDas:               peerDas,
 		unregisteredProposers: unregisteredProposers,
 		randaoMixesPool: sync.Pool{New: func() any {

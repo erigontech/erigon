@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,8 +38,8 @@ import (
 )
 
 // ErrBadBALResponse marks a reply with more entries than requested or a BAL
-// whose hash differs from its header commitment. In either case the fetcher
-// asks the sentry to penalize the peer.
+// whose hash differs from its header commitment. Fetch reports such peers for
+// a penalty.
 var ErrBadBALResponse = errors.New("bal: peer returned invalid block access list")
 
 // BALRequest carries the header fields needed to validate an EIP-8159 response.
@@ -54,7 +55,11 @@ type BALFetcher interface {
 	// Fetch queries peerId and fallbackPeers and keeps the first valid BAL for each
 	// block. The result may be partial. batchTimeout sets a deadline for all rounds.
 	// requestTimeout limits the wait for each reply after its request is sent.
-	Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerId, fallbackPeers []PeerId, batchTimeout time.Duration, requestTimeout time.Duration) map[common.Hash]*types.BlockAccessListSidecar
+	// badPeers are the peers that sent an invalid reply; Fetch does not ask them again.
+	Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerId, fallbackPeers []PeerId, batchTimeout time.Duration, requestTimeout time.Duration) (bals map[common.Hash]*types.BlockAccessListSidecar, badPeers []PeerId)
+	// Penalize kicks peerIds. A kick drops the replies the peer still owes, so
+	// call it once the body requests sent to those peers have returned.
+	Penalize(ctx context.Context, peerIds []PeerId)
 }
 
 // balFetchParallelism bounds how many peers Fetch queries concurrently for a batch's BALs.
@@ -78,14 +83,27 @@ type balFetcher struct {
 	peerTracker     *PeerTracker
 }
 
-func (f *balFetcher) Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerId, fallbackPeers []PeerId, batchTimeout time.Duration, requestTimeout time.Duration) map[common.Hash]*types.BlockAccessListSidecar {
+func (f *balFetcher) Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerId, fallbackPeers []PeerId, batchTimeout time.Duration, requestTimeout time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
 	if len(reqs) == 0 {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
 	defer cancel()
+	var mu sync.Mutex
+	var badPeers []PeerId
 	fetch := func(ctx context.Context, rs []BALRequest, p *PeerId) map[common.Hash]*types.BlockAccessListSidecar {
+		mu.Lock()
+		reported := slices.Contains(badPeers, *p)
+		mu.Unlock()
+		if reported {
+			return nil
+		}
 		got, err := f.fetchFromPeer(ctx, rs, p, requestTimeout)
+		if errors.Is(err, ErrBadBALResponse) {
+			mu.Lock()
+			badPeers = append(badPeers, *p)
+			mu.Unlock()
+		}
 		if err != nil && !commonerrors.IsOnlyCanceled(err) {
 			f.logger.Debug("[p2p.bal] peer did not serve BALs", "peerId", p, "err", err)
 		}
@@ -105,7 +123,8 @@ func (f *balFetcher) Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerI
 	if len(plausible) == 0 {
 		plausible = allPeers
 	}
-	return fetchAcrossPeers(ctx, reqs, plausible, balFetchParallelism, fetch)
+	bals := fetchAcrossPeers(ctx, reqs, plausible, balFetchParallelism, fetch)
+	return bals, badPeers
 }
 
 // peerFetchFunc fetches BALs from a single peer, injected so fetchAcrossPeers is
@@ -188,13 +207,9 @@ func (f *balFetcher) fetchFromPeer(ctx context.Context, reqs []BALRequest, peerI
 	}
 	entries, err := decodeBlockAccessListsResponse(payload, len(reqs))
 	if err != nil {
-		f.penalize(ctx, peerId, err)
 		return nil, err
 	}
 	out, err := validateBALResponse(reqs, entries)
-	if err != nil {
-		f.penalize(ctx, peerId, err)
-	}
 	// Mark a BAL missing only when the peer explicitly reports it as unavailable.
 	// A short reply leaves later blocks unanswered, and a discarded entry may
 	// still match its header commitment.
@@ -264,9 +279,11 @@ func decodeBlockAccessListsResponse(payload []byte, requested int) ([]rlp.RawVal
 		if len(entries) == requested {
 			return nil, fmt.Errorf("%w: response exceeds requested count %d", ErrBadBALResponse, requested)
 		}
+		offset := len(payload) - int(stream.Remaining())
 		entry, err := stream.Raw()
 		if err != nil {
-			return nil, fmt.Errorf("decode block access list entry %d: %w", len(entries), err)
+			// Raw rejects an item that is truncated or has a non-canonical size; keep the rest as the last entry and let its commitment decide.
+			return append(entries, payload[offset:]), nil
 		}
 		entries = append(entries, entry)
 	}
@@ -304,11 +321,17 @@ func (f *balFetcher) fetchOnce(ctx context.Context, reqs []BALRequest, peerId *P
 	return message.EncodedAccessLists, nil
 }
 
-func (f *balFetcher) penalize(ctx context.Context, peerId *PeerId, reason error) {
-	f.logger.Debug("[p2p.bal] penalizing peer for bad BAL response", "peerId", peerId, "err", reason)
-	if err := f.peerPenalizer.Penalize(ctx, peerId); err != nil {
-		f.logger.Debug("[p2p.bal] failed to penalize peer", "peerId", peerId, "err", err)
+func (f *balFetcher) Penalize(ctx context.Context, peerIds []PeerId) {
+	var wg sync.WaitGroup
+	for _, peerId := range peerIds {
+		wg.Go(func() {
+			f.logger.Debug("[p2p.bal] penalizing peer for bad BAL response", "peerId", &peerId)
+			if err := f.peerPenalizer.Penalize(ctx, &peerId); err != nil {
+				f.logger.Debug("[p2p.bal] failed to penalize peer", "peerId", &peerId, "err", err)
+			}
+		})
 	}
+	wg.Wait()
 }
 
 func filterBlockAccessLists(peerId *PeerId, requestId uint64) func(*DecodedInboundMessage[BlockAccessListsEnvelope]) bool {
