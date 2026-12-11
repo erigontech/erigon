@@ -17,8 +17,10 @@
 package kzg
 
 import (
+	"math/big"
 	"testing"
 
+	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/stretchr/testify/require"
@@ -43,13 +45,13 @@ func TestVerifyKZGProofMatchesGoEthKZG(t *testing.T) {
 		constant[i] = 7
 	}
 	one := goethkzg.SerializeScalar(fr.One())
-	openings := []opening{open(randBlob(), randFieldElement()), open(randBlob(), randFieldElement()),
+	valid := []opening{open(randBlob(), randFieldElement()), open(randBlob(), randFieldElement()),
 		open(randBlob(), goethkzg.Scalar{}), open(randBlob(), one), open(constant, randFieldElement()),
 		open(goethkzg.Blob{}, randFieldElement())}
 
 	var cases []opening
-	for i, o := range openings {
-		other := openings[(i+1)%len(openings)]
+	for i, o := range valid {
+		other := valid[(i+1)%len(valid)]
 		wrongY := o
 		wrongY.y[31] ^= 1
 		wrongZ := o
@@ -61,14 +63,26 @@ func TestVerifyKZGProofMatchesGoEthKZG(t *testing.T) {
 		cases = append(cases, o, wrongY, wrongZ, nonCanonical, badPoint,
 			opening{other.commitment, o.z, o.y, o.proof}, opening{o.commitment, o.z, o.y, other.proof})
 	}
-	valid := 0
+	// C = [y]G1 - [z]proof with proof != O makes the fixed-G2 left point the identity; both must reject it.
+	var y, z, k fr.Element
+	y.MustSetRandom()
+	z.MustSetRandom()
+	k.MustSetRandom()
+	var proof, yG, zProof, c bls12381.G1Affine
+	proof.ScalarMultiplication(&setupG1, k.BigInt(new(big.Int)))
+	yG.ScalarMultiplication(&setupG1, y.BigInt(new(big.Int)))
+	zProof.ScalarMultiplication(&proof, z.BigInt(new(big.Int)))
+	c.Sub(&yG, &zProof)
+	cases = append(cases, opening{c.Bytes(), goethkzg.SerializeScalar(z), goethkzg.SerializeScalar(y), proof.Bytes()})
+
+	accepted := 0
 	for i, c := range cases {
 		want := ctx.VerifyKZGProof(c.commitment, c.z, c.y, c.proof)
 		got := verifyKZGProof(c.commitment, c.z, c.y, c.proof)
 		require.Equal(t, want == nil, got == nil, "case %d: go-eth-kzg %v, fixed G2 %v", i, want, got)
 		if got == nil {
-			valid++
+			accepted++
 		}
 	}
-	require.GreaterOrEqual(t, valid, len(openings))
+	require.GreaterOrEqual(t, accepted, len(valid))
 }
