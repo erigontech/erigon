@@ -293,6 +293,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	var blockHash common.Hash
 	var header *types.Header
 	var blockCount, timestamp uint64
+	var blockCounted bool
 	checkRange := api.checkPruneBlocksRange
 	// Block-count queries must not return a partial block when older
 	// log-index entries are missing.
@@ -330,7 +331,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			}
 			blockHash = header.Hash()
 			timestamp = header.Time
-			blockCount++
+			blockCounted = false
 		}
 		if isSystemTxn {
 			continue
@@ -366,8 +367,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			continue
 		}
 
-		if len(blockLogs) == 0 {
-			continue
+		if !blockCounted {
+			blockCount++
+			blockCounted = true
 		}
 
 		for _, log := range filtered {
