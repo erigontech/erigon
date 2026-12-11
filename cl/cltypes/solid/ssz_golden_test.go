@@ -1,6 +1,7 @@
 package solid
 
 import (
+	"bytes"
 	"math"
 	"testing"
 
@@ -45,25 +46,16 @@ const (
 	validatorSetProgressiveGoldenRoot = "0x5f082041556cc2cc07f6ca7090ee3640b9f9ed7f4b723ea1ee2e2af540218b77"
 )
 
-func goldenHash(b byte) (h common.Hash) {
-	for i := range h {
-		h[i] = b
-	}
-	return h
+func goldenHash(b byte) common.Hash {
+	return common.Hash(bytes.Repeat([]byte{b}, 32))
 }
 
-func goldenPubkey(b byte) (p [48]byte) {
-	for i := range p {
-		p[i] = b
-	}
-	return p
+func goldenPubkey(b byte) [48]byte {
+	return [48]byte(bytes.Repeat([]byte{b}, 48))
 }
 
-func goldenSignature(b byte) (s common.Bytes96) {
-	for i := range s {
-		s[i] = b
-	}
-	return s
+func goldenSignature(b byte) common.Bytes96 {
+	return common.Bytes96(bytes.Repeat([]byte{b}, 96))
 }
 
 func goldenValidator(pub, credentials byte, balance uint64, slashed bool, activationEligibility, activation, exit, withdrawable uint64) Validator {
@@ -115,6 +107,64 @@ func TestSSZGoldenValidatorSet(t *testing.T) {
 
 	set.SetProgressiveHashing(true)
 	progressiveRoot, err := set.HashSSZProgressive()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(validatorSetProgressiveGoldenRoot), progressiveRoot[:])
+}
+
+func TestSSZGoldenValidatorDecode(t *testing.T) {
+	encoded := hexutil.MustDecode(validatorGoldenHex)
+	v := make(Validator, len(encoded))
+	require.NoError(t, v.DecodeSSZ(encoded, int(clparams.Phase0Version)))
+
+	reencoded, err := v.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+
+	root, err := v.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(validatorGoldenRoot), root[:])
+}
+
+func TestSSZGoldenAttestationDecode(t *testing.T) {
+	encoded := hexutil.MustDecode(attestationGoldenHex)
+	att := new(Attestation)
+	require.NoError(t, att.DecodeSSZ(encoded, int(clparams.Phase0Version)))
+
+	reencoded, err := att.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+
+	root, err := att.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(attestationGoldenRoot), root[:])
+}
+
+func TestSSZGoldenValidatorSetDecode(t *testing.T) {
+	encoded := hexutil.MustDecode(validatorSetGoldenHex)
+	set := NewValidatorSet(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
+	require.NoError(t, set.DecodeSSZ(encoded, int(clparams.Phase0Version)))
+	require.Equal(t, 3, set.Length())
+
+	reencoded, err := set.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+
+	flatRoot, err := set.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(validatorSetGoldenRoot), flatRoot[:])
+
+	set.SetProgressiveHashing(true)
+	progressiveRoot, err := set.HashSSZProgressive()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(validatorSetProgressiveGoldenRoot), progressiveRoot[:])
+
+	set.SetProgressiveHashing(false)
+	flatRoot, err = set.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hexutil.MustDecode(validatorSetGoldenRoot), flatRoot[:])
+
+	set.SetProgressiveHashing(true)
+	progressiveRoot, err = set.HashSSZProgressive()
 	require.NoError(t, err)
 	require.Equal(t, hexutil.MustDecode(validatorSetProgressiveGoldenRoot), progressiveRoot[:])
 }

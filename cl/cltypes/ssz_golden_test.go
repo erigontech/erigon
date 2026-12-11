@@ -1,6 +1,7 @@
 package cltypes_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,27 +16,88 @@ import (
 // These fixtures pin the encoded bytes and hash roots of the block-level
 // containers, so a storage-layout change cannot silently move a consensus byte.
 const (
-	signedBeaconBlockGoldenHex = "0x64000000999999999999999999999999999999999999999999999999999999" +
-		"9999999999999999999999999999999999999999999999999999999999999999" +
-		"9999999999999999999999999999999999999999999999999999999999999999" +
-		"999999999940e20100000000000700000000000000aaaaaaaaaaaaaaaaaaaaaa" +
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbb" +
-		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb54000000cccccccccccccc" +
-		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" +
-		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" +
-		"ccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddd" +
-		"dddddddddddddddddddddddddddddddddddddddddddddddddd05000000000000" +
-		"00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" +
-		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
-		"ffdc000000dc000000dc000000c5010000c501000004000000e400000040e201" +
-		"0000000000070000000000000077777777777777777777777777777777777777" +
-		"7777777777777777777777777764000000000000008888888888888888888888" +
-		"8888888888888888888888888888888888888888886500000000000000999999" +
-		"9999999999999999999999999999999999999999999999999999999999aaaaaa" +
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa29"
-	signedBeaconBlockGoldenRoot = "0xfb9df2289ebef3af02101f4920cd8d63b1b503d24ef15ce6beda80afa3a2d4f1"
+	signedBeaconBlockGoldenHex = "0x6400000099999999999999999999999999999999999999999999999999" +
+		"999999999999999999999999999999999999999999999999999999999999" +
+		"999999999999999999999999999999999999999999999999999999999999" +
+		"999999999999999999999940e20100000000000700000000000000aaaaaa" +
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabb" +
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" +
+		"bb54000000cccccccccccccccccccccccccccccccccccccccccccccccccc" +
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" +
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" +
+		"ccccccccccccccccccccccdddddddddddddddddddddddddddddddddddddd" +
+		"dddddddddddddddddddddddddd0500000000000000eeeeeeeeeeeeeeeeee" +
+		"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffff" +
+		"ffffffffffffffffffffffffffffffffffffffffffffffffffdc0000007c" +
+		"0200007c020000650300003d0800000a000000000000000b000000000000" +
+		"001212121212121212121212121212121212121212121212121212121212" +
+		"121212131313131313131313131313131313131313131313131313131313" +
+		"131313131314141414141414141414141414141414141414141414141414" +
+		"141414141414141515151515151515151515151515151515151515151515" +
+		"151515151515151515151515151515151515151515151515151515151515" +
+		"151515151515151515151515151515151515151515151515151515151515" +
+		"151515151515151515151515151400000000000000150000000000000022" +
+		"222222222222222222222222222222222222222222222222222222222222" +
+		"222323232323232323232323232323232323232323232323232323232323" +
+		"232323242424242424242424242424242424242424242424242424242424" +
+		"242424242425252525252525252525252525252525252525252525252525" +
+		"252525252525252525252525252525252525252525252525252525252525" +
+		"252525252525252525252525252525252525252525252525252525252525" +
+		"252525252525252525252504000000e400000040e2010000000000070000" +
+		"000000000077777777777777777777777777777777777777777777777777" +
+		"777777777777776400000000000000888888888888888888888888888888" +
+		"888888888888888888888888888888888865000000000000009999999999" +
+		"999999999999999999999999999999999999999999999999999999aaaaaa" +
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
+		"aaaaaa293131313131313131313131313131313131313131313131313131" +
+		"313131313131323232323232323232323232323232323232323232323232" +
+		"323232323232323233333333333333333333333333333333333333333333" +
+		"333333333333333333333434343434343434343434343434343434343434" +
+		"343434343434343434343434353535353535353535353535353535353535" +
+		"353535353535353535353535353536363636363636363636363636363636" +
+		"363636363636363636363636363636363737373737373737373737373737" +
+		"373737373737373737373737373737373737383838383838383838383838" +
+		"383838383838383838383838383838383838383839393939393939393939" +
+		"393939393939393939393939393939393939393939393a3a3a3a3a3a3a3a" +
+		"3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3b3b3b3b3b3b" +
+		"3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3c3c3c3c" +
+		"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d3d" +
+		"3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d" +
+		"3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e" +
+		"3e3e3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f" +
+		"3f3f3f3f4040404040404040404040404040404040404040404040404040" +
+		"404040404040414141414141414141414141414141414141414141414141" +
+		"414141414141414142424242424242424242424242424242424242424242" +
+		"424242424242424242424343434343434343434343434343434343434343" +
+		"434343434343434343434343444444444444444444444444444444444444" +
+		"444444444444444444444444444445454545454545454545454545454545" +
+		"454545454545454545454545454545454646464646464646464646464646" +
+		"464646464646464646464646464646464646474747474747474747474747" +
+		"474747474747474747474747474747474747474748484848484848484848" +
+		"484848484848484848484848484848484848484848484949494949494949" +
+		"4949494949494949494949494949494949494949494949494a4a4a4a4a4a" +
+		"4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4b4b4b4b" +
+		"4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4c4c" +
+		"4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c" +
+		"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d" +
+		"4d4d4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e" +
+		"4e4e4e4e4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f" +
+		"4f4f4f4f4f4f505050505050505050505050505050505050505050505050" +
+		"505050505050505051515151515151515151515151515151515151515151" +
+		"515151515151515151510b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b" +
+		"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c0c" +
+		"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c" +
+		"00ac23fc060000000d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d" +
+		"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d" +
+		"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d" +
+		"0d0d0d0d0d0d0d0d0d0d0d0d0d0d2c010000000000004d00000000000000" +
+		"262626262626262626262626262626262626262626262626262626262626" +
+		"262626262626262626262626262626262626262626262626262626262626" +
+		"262626262626262626262626262626262626262626262626262626262626" +
+		"262626262626"
+	signedBeaconBlockGoldenRoot = "0x98a3aa78c8bd344bb315583c0512e9b6e2985498bdb44b9504c8845ff5bb8a96"
 	aggregateAndProofGoldenHex  = "0x2a000000000000006c00000055555555555555555555555555555555555555" +
 		"5555555555555555555555555555555555555555555555555555555555555555" +
 		"5555555555555555555555555555555555555555555555555555555555555555" +
@@ -96,32 +158,20 @@ const (
 	blsToExecutionChangeGoldenRoot = "0x86ebbb720ca14a678976280fee26fc9165dd94af9e3a7626c6c2a71d714f3f30"
 )
 
-func goldenHash(b byte) (h common.Hash) {
-	for i := range h {
-		h[i] = b
-	}
-	return h
+func goldenHash(b byte) common.Hash {
+	return common.Hash(bytes.Repeat([]byte{b}, 32))
 }
 
-func goldenPubkey(b byte) (p [48]byte) {
-	for i := range p {
-		p[i] = b
-	}
-	return p
+func goldenPubkey(b byte) [48]byte {
+	return [48]byte(bytes.Repeat([]byte{b}, 48))
 }
 
-func goldenAddress(b byte) (a [20]byte) {
-	for i := range a {
-		a[i] = b
-	}
-	return a
+func goldenAddress(b byte) [20]byte {
+	return [20]byte(bytes.Repeat([]byte{b}, 20))
 }
 
-func goldenSignature(b byte) (s common.Bytes96) {
-	for i := range s {
-		s[i] = b
-	}
-	return s
+func goldenSignature(b byte) common.Bytes96 {
+	return common.Bytes96(bytes.Repeat([]byte{b}, 96))
 }
 
 func goldenAttestation() *solid.Attestation {
@@ -140,7 +190,23 @@ func goldenAttestation() *solid.Attestation {
 	return att
 }
 
-func TestSSZGoldenSignedBeaconBlock(t *testing.T) {
+func goldenDeposit() *cltypes.Deposit {
+	proof := solid.NewHashVector(cltypes.DepositProofLength)
+	for i := range cltypes.DepositProofLength {
+		proof.Set(i, goldenHash(0x31+byte(i)))
+	}
+	return &cltypes.Deposit{
+		Proof: proof,
+		Data: &cltypes.DepositData{
+			PubKey:                common.Bytes48(goldenPubkey(0x0b)),
+			WithdrawalCredentials: goldenHash(0x0c),
+			Amount:                30_000_000_000,
+			Signature:             goldenSignature(0x0d),
+		},
+	}
+}
+
+func goldenSignedBeaconBlock() *cltypes.SignedBeaconBlock {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	block.Block.Slot = 123_456
 	block.Block.ProposerIndex = 7
@@ -149,8 +215,40 @@ func TestSSZGoldenSignedBeaconBlock(t *testing.T) {
 	block.Block.Body.RandaoReveal = goldenSignature(0xcc)
 	block.Block.Body.Eth1Data = &cltypes.Eth1Data{Root: goldenHash(0xdd), DepositCount: 5, BlockHash: goldenHash(0xee)}
 	block.Block.Body.Graffiti = goldenHash(0xff)
+	block.Block.Body.ProposerSlashings.Append(&cltypes.ProposerSlashing{
+		Header1: &cltypes.SignedBeaconBlockHeader{
+			Header: &cltypes.BeaconBlockHeader{
+				Slot:          10,
+				ProposerIndex: 11,
+				ParentRoot:    goldenHash(0x12),
+				Root:          goldenHash(0x13),
+				BodyRoot:      goldenHash(0x14),
+			},
+			Signature: goldenSignature(0x15),
+		},
+		Header2: &cltypes.SignedBeaconBlockHeader{
+			Header: &cltypes.BeaconBlockHeader{
+				Slot:          20,
+				ProposerIndex: 21,
+				ParentRoot:    goldenHash(0x22),
+				Root:          goldenHash(0x23),
+				BodyRoot:      goldenHash(0x24),
+			},
+			Signature: goldenSignature(0x25),
+		},
+	})
 	block.Block.Body.Attestations.Append(goldenAttestation())
+	block.Block.Body.Deposits.Append(goldenDeposit())
+	block.Block.Body.VoluntaryExits.Append(&cltypes.SignedVoluntaryExit{
+		VoluntaryExit: &cltypes.VoluntaryExit{Epoch: 300, ValidatorIndex: 77},
+		Signature:     goldenSignature(0x26),
+	})
 	block.Signature = goldenSignature(0x99)
+	return block
+}
+
+func TestSSZGoldenSignedBeaconBlock(t *testing.T) {
+	block := goldenSignedBeaconBlock()
 
 	encoded, err := block.EncodeSSZ(nil)
 	require.NoError(t, err)
