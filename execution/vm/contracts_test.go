@@ -574,9 +574,10 @@ func TestPrecompilesAppendTheirOutput(t *testing.T) {
 			require.NotEmpty(t, want)
 			p, ok := tc.p.(outputAppender)
 			require.True(t, ok)
-			out, err := p.RunAppend([]byte{7}, tc.input)
+			dirty := bytes.Repeat([]byte{0xff}, 1024)
+			out, err := p.RunAppend(dirty[:1], tc.input)
 			require.NoError(t, err)
-			require.Equal(t, append([]byte{7}, want...), out)
+			require.Equal(t, append([]byte{0xff}, want...), out)
 
 			buf := make([]byte, 0, 512)
 			appendAllocs := testing.AllocsPerRun(10, func() { _, _ = p.RunAppend(buf[:0], tc.input) })
