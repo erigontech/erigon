@@ -2505,7 +2505,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
   - Default: `30000`
 
 - `--txpool.globalqueue value`: Sets the maximum number of non-executable transaction slots for all accounts.
-  - Default: `30000`
+  - Default: `10000`
 
 - `--txpool.trace.senders value`: A comma-separated list of addresses whose transactions will be traced.
 - `--txpool.commit.every value`: Sets how often transactions are committed to storage.
@@ -2517,6 +2517,10 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.queued.dormancy value`: Evicts queued transactions from senders with no on-chain state changes for at least this duration (e.g. `3h`, `2h30m`).
   - Default: `3h0m0s`
   - Set to `0` to disable dormancy-based eviction.
+
+- `--txpool.newpeer.announcements value`: Sets the maximum number of transaction hashes announced to a newly connected peer. Pending transactions go first, then base-fee transactions, each in best-first order. Queued transactions are never announced to new peers.
+  - Default: `4096`
+  - Set to `0` to disable the limit.
 
 ### Network and Peers
 
@@ -5084,6 +5088,7 @@ Flags:
       --txpool.globalbasefeeslots int      Maximum number of non-executable transactions where only not enough baseFee (default 30000)
       --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 10000)
       --txpool.globalslots int             Maximum number of executable transaction slots for all accounts (default 10000)
+      --txpool.newpeer.announcements uint  Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit) (default 4096)
       --txpool.gossip.disable              Disabling p2p gossip of txs. Any txs received by p2p - will be dropped. Some networks like 'Optimism execution engine'/'Optimistic Rollup' - using it to protect against MEV attacks
       --txpool.pricebump uint              Price bump percentage to replace an already existing transaction (default 10)
       --txpool.pricelimit uint             Minimum gas price (fee cap) limit to enforce for acceptance into the pool (default 1)

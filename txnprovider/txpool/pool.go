@@ -786,26 +786,35 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-// AppendAllAnnouncements skips queued txns: they cannot be included until their sender's state changes,
-// and promote announces them when they first enter pending.
-func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
+// AppendNewPeerAnnouncements appends up to cfg.NewPeerAnnouncementsLimit hashes: pending txns first, then base-fee
+// txns, each in their sub-pool's best order, so pool junk is offered last. Queued txns are skipped: they cannot be
+// included until their sender's state changes, and promote announces them when they first enter pending.
+func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	for hash, txn := range p.byHash {
-		if txn.currentSubPool == QueuedSubPool {
-			continue
+	limit := p.cfg.NewPeerAnnouncementsLimit
+	var n uint64
+	appendTxn := func(slot *TxnSlot) bool {
+		if limit > 0 && n == limit {
+			return false
 		}
-		types = append(types, txn.TxnSlot.TxType())
-		sizes = append(sizes, txn.TxnSlot.Size)
-		hashes = append(hashes, hash...)
+		types = append(types, slot.TxType())
+		sizes = append(sizes, slot.Size)
+		hashes = append(hashes, slot.IDHash[:]...)
+		n++
+		return true
 	}
-	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
-			continue
+	for _, txns := range [][]*metaTxn{p.pending.best.ms, p.baseFee.best.ms} {
+		for _, txn := range txns {
+			if !appendTxn(txn.TxnSlot) {
+				return types, sizes, hashes
+			}
 		}
-		types = append(types, txnSlot.TxType())
-		sizes = append(sizes, txnSlot.Size)
-		hashes = append(hashes, hash...)
+	}
+	for _, slot := range p.unprocessedRemoteByHash {
+		if slot.TxType() != FrameTxnType && !appendTxn(slot) {
+			break
+		}
 	}
 	return types, sizes, hashes
 }
@@ -3524,7 +3533,7 @@ func (p *TxPool) Run(ctx context.Context) error {
 			var hashes Hashes
 			var types []byte
 			var sizes []uint32
-			types, sizes, hashes = p.AppendAllAnnouncements(types, sizes, hashes[:0])
+			types, sizes, hashes = p.AppendNewPeerAnnouncements(types, sizes, hashes[:0])
 			go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
 			propagateToNewPeerTimer.ObserveDuration(t)
 		}

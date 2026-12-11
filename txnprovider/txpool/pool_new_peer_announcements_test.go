@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"context"
+	"encoding/binary"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -36,21 +37,22 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
-func TestNewPeerAnnouncementsSkipQueuedTxns(t *testing.T) {
+const announcementTestBaseFee = 200_000
+
+func newAnnouncementTestPool(t *testing.T, cfg txpoolcfg.Config) (context.Context, *TxPool, [20]byte) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	pool, err := New(ctx, make(chan Announcements, 100), mdbxtest.NewTestPoolDB(t), coreDB, txpoolcfg.DefaultConfig,
+	pool, err := New(ctx, make(chan Announcements, 100), mdbxtest.NewTestPoolDB(t), coreDB, cfg,
 		kvcache.New(kvcache.DefaultCoherentConfig), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(t, err)
 	pool.started.Store(true)
 
-	const pendingBaseFee = 200_000
 	var sender [20]byte
 	sender[0] = 0x42
 	acc := accounts.Account{Nonce: 5, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, pool.OnNewBlock(ctx, &remoteproto.StateChangeBatch{
-		PendingBlockBaseFee: pendingBaseFee,
+		PendingBlockBaseFee: announcementTestBaseFee,
 		BlockGasLimit:       1_000_000,
 		ChangeBatch: []*remoteproto.StateChange{{
 			BlockHash: gointerfaces.ConvertHashToH256([32]byte{}),
@@ -61,10 +63,24 @@ func TestNewPeerAnnouncementsSkipQueuedTxns(t *testing.T) {
 			}},
 		}},
 	}, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	return ctx, pool, sender
+}
+
+func announcedHashes(pool *TxPool) [][32]byte {
+	_, _, hashes := pool.AppendNewPeerAnnouncements(nil, nil, nil)
+	announced := make([][32]byte, 0, len(hashes)/32)
+	for i := 0; i < len(hashes); i += 32 {
+		announced = append(announced, [32]byte(hashes[i:i+32]))
+	}
+	return announced
+}
+
+func TestNewPeerAnnouncementsSkipQueuedTxns(t *testing.T) {
+	ctx, pool, sender := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
 
 	executable := newTestTxnSlot(5, 0, 300_000, 300_000, 100_000)
 	executable.IDHash[0] = 0x01
-	underpriced := newTestTxnSlot(6, 0, 1, pendingBaseFee-1, 100_000)
+	underpriced := newTestTxnSlot(6, 0, 1, announcementTestBaseFee-1, 100_000)
 	underpriced.IDHash[0] = 0x02
 	gapped := newTestTxnSlot(9, 0, 300_000, 300_000, 100_000)
 	gapped.IDHash[0] = 0x03
@@ -79,10 +95,61 @@ func TestNewPeerAnnouncementsSkipQueuedTxns(t *testing.T) {
 	require.Equal(t, BaseFeeSubPool, pool.byHash[string(underpriced.IDHash[:])].currentSubPool)
 	require.Equal(t, QueuedSubPool, pool.byHash[string(gapped.IDHash[:])].currentSubPool)
 
-	_, _, hashes := pool.AppendAllAnnouncements(nil, nil, nil)
-	var announced [][32]byte
-	for i := 0; i < len(hashes); i += 32 {
-		announced = append(announced, [32]byte(hashes[i:i+32]))
+	require.ElementsMatch(t, [][32]byte{executable.IDHash, underpriced.IDHash}, announcedHashes(pool))
+}
+
+// addAnnouncementTestTxns adds pendingCount executable txns, then baseFeeCount underpriced ones, and returns
+// the pending hashes.
+func addAnnouncementTestTxns(t *testing.T, ctx context.Context, pool *TxPool, sender [20]byte, pendingCount, baseFeeCount int) [][32]byte {
+	var txns TxnSlots
+	var pending [][32]byte
+	for i := range pendingCount + baseFeeCount {
+		nonce := uint64(5 + i)
+		feeCap := uint64(300_000)
+		if i >= pendingCount {
+			feeCap = announcementTestBaseFee - 1
+		}
+		slot := newTestTxnSlot(nonce, 0, feeCap, feeCap, 100_000)
+		binary.BigEndian.PutUint64(slot.IDHash[:8], nonce)
+		if i < pendingCount {
+			pending = append(pending, slot.IDHash)
+		}
+		txns.Append(slot, sender[:], true)
 	}
-	require.ElementsMatch(t, [][32]byte{executable.IDHash, underpriced.IDHash}, announced)
+	_, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, pendingCount, pool.pending.Len())
+	require.Equal(t, baseFeeCount, pool.baseFee.Len())
+	return pending
+}
+
+func TestNewPeerAnnouncementsLimitPrefersPending(t *testing.T) {
+	limit := int(txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit)
+	ctx, pool, sender := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	pending := addAnnouncementTestTxns(t, ctx, pool, sender, limit-4, 8)
+
+	announced := announcedHashes(pool)
+	require.Len(t, announced, limit)
+	require.Subset(t, announced, pending)
+}
+
+func TestNewPeerAnnouncementsConfiguredLimit(t *testing.T) {
+	for _, tc := range []struct {
+		limit uint64
+		want  int
+	}{
+		{limit: 2, want: 2},
+		{limit: 0, want: 6}, // zero disables the limit
+	} {
+		cfg := txpoolcfg.DefaultConfig
+		cfg.NewPeerAnnouncementsLimit = tc.limit
+		ctx, pool, sender := newAnnouncementTestPool(t, cfg)
+		pending := addAnnouncementTestTxns(t, ctx, pool, sender, 3, 3)
+
+		announced := announcedHashes(pool)
+		require.Len(t, announced, tc.want, "limit %d", tc.limit)
+		if tc.want <= len(pending) {
+			require.Subset(t, pending, announced)
+		}
+	}
 }

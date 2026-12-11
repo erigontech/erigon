@@ -104,14 +104,14 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 			var txns TxnSlots
 			txns.Append(frame, sender[:], false)
 			pool.AddRemoteTxns(ctx, txns, peer, sentry)
-			_, _, hashes := pool.AppendAllAnnouncements(nil, nil, nil)
+			_, _, hashes := pool.AppendNewPeerAnnouncements(nil, nil, nil)
 			require.Empty(t, hashes, "frames must pass simulation before they are announced")
 			require.NoError(t, pool.processRemoteTxns(ctx))
 			backend.onValidate = func() {
 				known, err := pool.IdHashKnown(nil, frame.IDHash[:])
 				require.NoError(t, err)
 				require.True(t, known, "in-flight frames remain known after leaving the input queue")
-				_, _, announcedHashes := pool.AppendAllAnnouncements(nil, nil, nil)
+				_, _, announcedHashes := pool.AppendNewPeerAnnouncements(nil, nil, nil)
 				require.Empty(t, announcedHashes)
 				pool.AddRemoteTxns(ctx, txns, peer, sentry)
 				require.Empty(t, pool.unprocessedRemoteTxns.Txns, "a duplicate must not consume another queue slot")
@@ -122,7 +122,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 			require.Len(t, backend.calls, 1)
 			_, admitted := pool.byHash[string(frame.IDHash[:])]
 			require.Equal(t, tc.valid, admitted)
-			_, _, hashes = pool.AppendAllAnnouncements(nil, nil, nil)
+			_, _, hashes = pool.AppendNewPeerAnnouncements(nil, nil, nil)
 			if tc.valid {
 				require.Equal(t, frame.IDHash[:], hashes)
 			} else {

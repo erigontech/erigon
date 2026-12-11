@@ -46,6 +46,9 @@ type Config struct {
 	// Zero disables dormancy eviction.
 	QueuedDormancyDuration time.Duration
 
+	// NewPeerAnnouncementsLimit caps the hashes announced to a newly connected peer. Zero disables the limit.
+	NewPeerAnnouncementsLimit uint64
+
 	// regular batch tasks processing
 	SyncToNewPeersEvery    time.Duration
 	ProcessRemoteTxnsEvery time.Duration
@@ -81,6 +84,8 @@ var DefaultConfig = Config{
 	MaxNonceGap: 64,
 
 	QueuedDormancyDuration: 3 * time.Hour,
+
+	NewPeerAnnouncementsLimit: 4096, // the devp2p soft limit per announcement message
 
 	NoGossip:     false,
 	MdbxWriteMap: false,
