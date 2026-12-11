@@ -18,6 +18,8 @@ package deriver_test
 
 import (
 	"context"
+	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -71,6 +73,14 @@ func (f *follower) requireForkChoice(t *testing.T, head, safe, finalized common.
 	fc, err := f.m.ExecModule.GetForkChoice(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ForkChoiceState{HeadHash: head, SafeHash: safe, FinalizedHash: finalized}, fc)
+}
+
+// followerOf returns a follower deriving onto the chain c built.
+func followerOf(t *testing.T, c *derivertest.Composer) *follower {
+	t.Helper()
+	f := followerOn(t, c.Chain)
+	f.m = c.L2
+	return f
 }
 
 // followerOn returns a follower deriving onto chain, an L2 at any height.
@@ -295,8 +305,7 @@ func TestRivalReplacesTheLocalTail(t *testing.T) {
 
 	local := derivertest.NewComposer(t)
 	tail := compose(local, bob, 5)
-	f := followerOn(t, local.Chain)
-	f.m = local.L2
+	f := followerOf(t, local)
 	fc, err := f.m.ExecModule.GetForkChoice(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, tail.Blocks[4].Hash(), fc.HeadHash)
@@ -340,6 +349,34 @@ func TestDroppedSyncBlockRefusesItsCrossChainTxs(t *testing.T) {
 	require.False(t, refused.Refuses(cross[0], last+deriver.RefusedBlocks))
 }
 
+// TestShorterWindowLandsFirst: a follower holding a longer window's blocks
+// settles a shorter window from the same block, which L1 applied first and
+// so reverted the longer one, then follows the next settlement off the
+// block left unsettled.
+func TestShorterWindowLandsFirst(t *testing.T) {
+	block := func(c *derivertest.Composer, value uint64) derivertest.Block {
+		return derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, value)}}
+	}
+	rival, local := derivertest.NewComposer(t), derivertest.NewComposer(t)
+	short := rival.Compose(nil, block(rival, 1), block(rival, 2))
+	rival.Post(derivertest.Posting{Batch: short})
+	long := local.Compose([]da.Action{inbound(alice, 7)}, block(local, 1), block(local, 2), block(local, 3))
+	require.Equal(t, short.Blocks[1].Hash(), long.Blocks[1].Hash())
+
+	f := followerOf(t, local)
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	require.Zero(t, f.chain.built, "the shorter window's blocks are local")
+	require.Equal(t, uint64(2), f.deriver.Safe())
+
+	// Block 3 again, without the delivery.
+	next := rival.Compose(nil, block(rival, 3))
+	rival.Post(derivertest.Posting{Batch: next})
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	derivertest.RequireChain(t, f.chain, slices.Concat(short.Blocks, next.Blocks)...)
+	require.Equal(t, 1, f.chain.built)
+	f.requireForkChoice(t, next.Blocks[0].Hash(), next.Blocks[0].Hash(), f.m.Genesis.Hash())
+}
+
 // TestOutboundGateOnLocalBlocks checks the outbound gate on a Sync block
 // the local chain already holds.
 func TestOutboundGateOnLocalBlocks(t *testing.T) {
@@ -377,22 +414,89 @@ func TestResumedBatch(t *testing.T) {
 	}
 	require.Equal(t, protocol.SystemTxType, sync[2].Type())
 
-	f := newFollower(t)
-	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[:1]))
-	f.requireForkChoice(t, rival.Syncs[1].Hash(), rival.Syncs[1].Hash(), f.m.Genesis.Hash())
+	perBatch := newFollower(t)
+	require.NoError(t, perBatch.deriver.Reconcile(t.Context(), batches[:1]))
+	perBatch.requireForkChoice(t, rival.Syncs[1].Hash(), rival.Syncs[1].Hash(), perBatch.m.Genesis.Hash())
 	// The rewrite moves safe off the block it replaces, then onto the new one.
-	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[1:]))
-	derivertest.RequireChain(t, f.chain, rival.Blocks[0], resumed.Syncs[2])
-	require.Equal(t, uint64(2), f.deriver.Cursor())
-	require.Equal(t, 3, f.chain.built, "two blocks for the rival, one rewrite")
-	f.requireForkChoice(t, resumed.Syncs[2].Hash(), resumed.Syncs[2].Hash(), f.m.Genesis.Hash())
+	require.NoError(t, perBatch.deriver.Reconcile(t.Context(), batches[1:]))
+	// Both posts are in one L1 block, which a follower reads in one call.
+	perL1Block := newFollower(t)
+	require.NoError(t, perL1Block.deriver.Reconcile(t.Context(), batches))
+	for name, f := range map[string]*follower{"per batch": perBatch, "per L1 block": perL1Block} {
+		t.Run(name, func(t *testing.T) {
+			derivertest.RequireChain(t, f.chain, rival.Blocks[0], resumed.Syncs[2])
+			require.Equal(t, uint64(2), f.deriver.Cursor())
+			require.Equal(t, 3, f.chain.built, "two blocks for the rival, one rewrite")
+			f.requireForkChoice(t, resumed.Syncs[2].Hash(), resumed.Syncs[2].Hash(), f.m.Genesis.Hash())
+		})
+	}
 
 	// Re-deriving from scratch rewrites the Sync block again, to the same
 	// end.
-	again := followerOn(t, f.chain.Chain)
+	again := followerOn(t, perBatch.chain.Chain)
 	require.NoError(t, again.deriver.Reconcile(t.Context(), batches))
 	derivertest.RequireChain(t, again.chain, rival.Blocks[0], resumed.Syncs[2])
 	require.Equal(t, 2, again.chain.built)
+}
+
+// TestResumedRoundTrip: a batch posted again with two entries appended that
+// move the root away and back has its stale entries skipped and settles the
+// appended ones alone, resumed at the Sync block it leaves as it is. Derived
+// one L1 block at a time, whether or not L1 finalized the first post before
+// the second is read, it rebuilds nothing, and the next batch follows it.
+func TestResumedRoundTrip(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	b := c.Compose(nil,
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
+	)
+	c.Post(derivertest.Posting{Batch: b})
+	hop := func(from, to common.Hash) protocol.ExecutionEntry {
+		return protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: 1, EtherDelta: new(big.Int), CurrentRoot: from, NewRoot: to}}}
+	}
+	sync, away := b.Syncs[0].Hash(), common.Hash{0xa7}
+	reposted := *b.Batch
+	reposted.Entries = append(slices.Clone(b.Batch.Entries), hop(sync, away), hop(away, sync))
+	reposted.ImmediateEntryCount = big.NewInt(int64(len(reposted.Entries)))
+	c.Post(derivertest.Posting{Batch: &derivertest.Batch{Batch: &reposted, Syncs: []*types.Block{b.Syncs[0], nil, b.Syncs[0]}}, Applied: []int{1, 2}})
+	batches := c.Scan()
+	require.Len(t, batches, 2)
+	require.True(t, batches[1].Settlement.Resumed())
+
+	live := newFollower(t)
+	for i := range batches {
+		require.NoError(t, live.deriver.Reconcile(t.Context(), batches[i:i+1]))
+	}
+	finalized := newFollower(t)
+	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[:1]))
+	require.NoError(t, finalized.deriver.OnFinalized(t.Context(), batches[0].L1Block))
+	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[1:]))
+
+	next := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 3)}})
+	c.Post(derivertest.Posting{Batch: next})
+	all := c.Scan()
+	for _, run := range []struct {
+		name      string
+		f         *follower
+		finalized common.Hash
+	}{
+		{"live", live, live.m.Genesis.Hash()},
+		{"first post finalized", finalized, sync},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			f := run.f
+			require.Equal(t, 2, f.chain.built, "the resumed batch rebuilds nothing")
+			last, ok := f.deriver.Last()
+			require.True(t, ok)
+			require.Equal(t, batches[1].TxHash, last.TxHash)
+			require.Equal(t, uint64(2), last.LastL2Block)
+
+			require.NoError(t, f.deriver.Reconcile(t.Context(), all[2:]))
+			derivertest.RequireChain(t, f.chain, slices.Concat(b.Blocks, next.Blocks)...)
+			require.Equal(t, 3, f.chain.built)
+			f.requireForkChoice(t, next.Blocks[0].Hash(), next.Blocks[0].Hash(), run.finalized)
+		})
+	}
 }
 
 // TestResumedBatchBelowFinalized refuses to rewrite a finalized block.
