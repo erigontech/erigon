@@ -1,0 +1,287 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package compose
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/seqsig"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+// testHeads is a head store the test signs into.
+type testHeads struct {
+	mu     sync.Mutex
+	latest *seqsig.Envelope
+	signed chan struct{}
+}
+
+func newTestHeads() *testHeads { return &testHeads{signed: make(chan struct{})} }
+
+func (h *testHeads) Watch() (seqsig.Envelope, bool, <-chan struct{}) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.latest == nil {
+		return seqsig.Envelope{}, false, h.signed
+	}
+	return *h.latest, true, h.signed
+}
+
+// sign makes b the latest head.
+func (h *testHeads) sign(b *types.Block) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.latest = &seqsig.Envelope{Head: seqsig.Head{RollupID: 1, Number: b.NumberU64(), BlockHash: b.Hash(), ParentHash: b.ParentHash()}, Signature: []byte{1}}
+	close(h.signed)
+	h.signed = make(chan struct{})
+}
+
+// testBlocks is a canonical chain by hash.
+type testBlocks map[common.Hash]*types.Block
+
+func (b testBlocks) CanonicalBlock(_ context.Context, hash common.Hash) (*types.Block, error) {
+	return b[hash], nil
+}
+
+// testChain returns n blocks, each the parent of the next.
+func testChain(n int) []*types.Block {
+	var out []*types.Block
+	parent := common.Hash{}
+	for i := range n {
+		b := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(uint64(i + 1)), ParentHash: parent, Extra: []byte{byte(i)}}, nil)
+		out, parent = append(out, b), b.Hash()
+	}
+	return out
+}
+
+var testConfig = Config{
+	RollupID: 1, L2ChainID: 2, GenesisHash: common.Hash{3}, Registry: common.Address{4}, EEZL2: common.Address{5},
+	L1BlockTimeMs: 12_000, L2BlockTimeMs: 2_000, ChainSpecDigest: common.Hash{8}, BlockRulesVersion: BlockRulesVersion,
+}
+
+type harness struct {
+	server *Server
+	remote *Remote
+	heads  *testHeads
+	blocks testBlocks
+	client composepb.ComposeClient
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	h := &harness{remote: NewRemote(testConfig.RollupID, log.New()), heads: newTestHeads(), blocks: testBlocks{}}
+	h.server = NewServer(testConfig, common.Address{0x5e}, h.heads, h.blocks, h.remote, log.New())
+	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	g := h.server.GRPC()
+	go func() { _ = g.Serve(lis) }()
+	t.Cleanup(g.Stop)
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	h.client = composepb.NewComposeClient(conn)
+	return h
+}
+
+func secretOf(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+
+// subscribe subscribes the composer holding secret with c.
+func (h *harness) subscribe(t *testing.T, c Config, secret []byte) grpc.ServerStreamingClient[composepb.Frame] {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	stream, err := h.client.Subscribe(ctx, c.Request(secret))
+	require.NoError(t, err)
+	return stream
+}
+
+// next returns the next frame of stream.
+func next(t *testing.T, stream grpc.ServerStreamingClient[composepb.Frame]) *composepb.Frame {
+	t.Helper()
+	type result struct {
+		f   *composepb.Frame
+		err error
+	}
+	got := make(chan result, 1)
+	go func() {
+		f, err := stream.Recv()
+		got <- result{f, err}
+	}()
+	select {
+	case r := <-got:
+		require.NoError(t, r.err)
+		return r.f
+	case <-time.After(5 * time.Second):
+		t.Fatal("no frame")
+		return nil
+	}
+}
+
+// headOf returns the block hash of a head frame.
+func headOf(t *testing.T, f *composepb.Frame) common.Hash {
+	t.Helper()
+	require.NotNil(t, f.GetHead(), "a head, got %v", f)
+	e, err := seqsig.Decode(f.GetHead())
+	require.NoError(t, err)
+	return e.Head.BlockHash
+}
+
+// TestSubscribeWelcomesThenTheHead: a composer whose config matches is
+// welcomed with the protocol version, the signer, the sequencer process and
+// its numbering, then gets the latest signed head and each newer one.
+func TestSubscribeWelcomesThenTheHead(t *testing.T) {
+	h := newHarness(t)
+	chain := testChain(2)
+	h.heads.sign(chain[0])
+	stream := h.subscribe(t, testConfig, secretOf(1))
+	w := next(t, stream).GetWelcome()
+	require.NotNil(t, w)
+	require.Equal(t, uint32(Version), w.GetVersion())
+	require.Equal(t, func() []byte { a := common.Address{0x5e}; return a[:] }(), w.GetSequencer())
+	require.Equal(t, h.remote.Instance(), Instance(w.GetInstance()))
+	require.Equal(t, uint64(1), w.GetNumbering())
+	require.Equal(t, chain[0].Hash(), headOf(t, next(t, stream)))
+	h.heads.sign(chain[1])
+	require.Equal(t, chain[1].Hash(), headOf(t, next(t, stream)))
+}
+
+// TestSubscribeRefusesAMismatch: a composer whose config differs is refused
+// FAILED_PRECONDITION naming the field; one without a secret,
+// INVALID_ARGUMENT.
+func TestSubscribeRefusesAMismatch(t *testing.T) {
+	h := newHarness(t)
+	theirs := testConfig
+	theirs.ChainSpecDigest = common.Hash{9}
+	_, err := h.subscribe(t, theirs, secretOf(1)).Recv()
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "chain_spec_digest")
+	_, err = h.subscribe(t, testConfig, nil).Recv()
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, "secret is missing")
+}
+
+// TestResubscribeAbortsTheOlder: a process subscribing again keeps its
+// session's numbering, and its older subscription ends ABORTED.
+func TestResubscribeAbortsTheOlder(t *testing.T) {
+	h := newHarness(t)
+	first := h.subscribe(t, testConfig, secretOf(1))
+	require.Equal(t, uint64(1), next(t, first).GetWelcome().GetNumbering())
+	second := h.subscribe(t, testConfig, secretOf(1))
+	require.Equal(t, uint64(1), next(t, second).GetWelcome().GetNumbering())
+	_, err := first.Recv()
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.ErrorContains(t, err, "subscribed again")
+}
+
+// TestFramesResentUntilAcknowledged: outcome and dispose frames go out in
+// sequence order and again on a resubscription, until acknowledged in their
+// numbering; an acknowledgement for another sequencer process or numbering is
+// refused.
+func TestFramesResentUntilAcknowledged(t *testing.T) {
+	h := newHarness(t)
+	stream := h.subscribe(t, testConfig, secretOf(1))
+	welcome := next(t, stream).GetWelcome()
+	composer := InstanceOf(secretOf(1))
+	for range 2 {
+		_, ok := h.remote.pushFrame(composer, welcome.GetNumbering(), &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{}}})
+		require.True(t, ok)
+	}
+	require.Equal(t, uint64(1), next(t, stream).GetSeq())
+	require.Equal(t, uint64(2), next(t, stream).GetSeq())
+	ack := func(sequencer []byte, numbering uint64) error {
+		through := uint64(1)
+		_, err := h.client.Acknowledge(t.Context(), &composepb.Acknowledgement{Through: &through, SequencerInstance: sequencer, Numbering: &numbering, Secret: secretOf(1)})
+		return err
+	}
+	other := make([]byte, 16)
+	require.Equal(t, codes.FailedPrecondition, status.Code(ack(other, welcome.GetNumbering())))
+	require.Equal(t, codes.FailedPrecondition, status.Code(ack(welcome.GetInstance(), welcome.GetNumbering()+1)))
+	require.NoError(t, ack(welcome.GetInstance(), welcome.GetNumbering()))
+	again := h.subscribe(t, testConfig, secretOf(1))
+	require.NotNil(t, next(t, again).GetWelcome())
+	require.Equal(t, uint64(2), next(t, again).GetSeq(), "only the frame not acknowledged")
+}
+
+// TestTicketAfterItsParentsHead: a ticket goes out right after the head of
+// its parent, with the time left to its deadline; one whose parent's head
+// does not go out by its deadline is withheld.
+func TestTicketAfterItsParentsHead(t *testing.T) {
+	h := newHarness(t)
+	chain := testChain(3)
+	h.heads.sign(chain[0])
+	stream := h.subscribe(t, testConfig, secretOf(1))
+	require.NotNil(t, next(t, stream).GetWelcome())
+	require.Equal(t, chain[0].Hash(), headOf(t, next(t, stream)))
+	ticket := func(parent *types.Block, within time.Duration) uint64 {
+		n, hash := parent.NumberU64(), parent.Hash()
+		return h.remote.issue(&composepb.Ticket{
+			Parent: &composepb.BlockRef{Number: &n, Hash: hash[:]},
+			Kind:   &composepb.Ticket_Live{Live: &composepb.Unit{}},
+		}, time.Now().Add(within))
+	}
+	id := ticket(chain[1], time.Minute)
+	h.heads.sign(chain[1])
+	require.Equal(t, chain[1].Hash(), headOf(t, next(t, stream)))
+	f := next(t, stream).GetTicket()
+	require.NotNil(t, f)
+	require.Equal(t, id, f.GetId())
+	require.Greater(t, f.GetTimeLeftMs(), uint64(50_000))
+
+	ticket(chain[2], 50*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	h.heads.sign(chain[2])
+	require.Equal(t, chain[2].Hash(), headOf(t, next(t, stream)), "the head, not the ticket past its deadline")
+}
+
+// TestBlocksNewestFirst: Blocks walks down from a canonical block by parent
+// hash, newest first, up to count, and stops off the canonical chain; a count
+// of 0 is refused.
+func TestBlocksNewestFirst(t *testing.T) {
+	h := newHarness(t)
+	chain := testChain(3)
+	for _, b := range chain[1:] {
+		h.blocks[b.Hash()] = b
+	}
+	from, five := chain[2].Hash(), uint64(5)
+	reply, err := h.client.Blocks(t.Context(), &composepb.BlocksRequest{FromHash: from[:], Count: &five})
+	require.NoError(t, err)
+	require.Len(t, reply.GetBlocks(), 2, "block 1 is not canonical")
+	for i, enc := range reply.GetBlocks() {
+		b := new(types.Block)
+		require.NoError(t, rlp.DecodeBytes(enc, b))
+		require.Equal(t, chain[2-i].Hash(), b.Hash())
+	}
+	zero := uint64(0)
+	_, err = h.client.Blocks(t.Context(), &composepb.BlocksRequest{FromHash: from[:], Count: &zero})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
