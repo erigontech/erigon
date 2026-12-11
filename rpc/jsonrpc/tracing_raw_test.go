@@ -447,6 +447,8 @@ func TestTraceBlockAfterTerminalDifficulty(t *testing.T) {
 		encodedBlock hexutil.Bytes
 		want         string
 	}{
+		// Genesis reaches the terminal total difficulty, so its child is a proof-of-stake block.
+		{"difficulty on the terminal block", withHeader(t, pack.Blocks[0], func(h *types.Header) { h.Difficulty.SetUint64(1) }), "invalid difficulty"},
 		{"difficulty before Shanghai", withHeader(t, pack.Blocks[1], func(h *types.Header) { h.Difficulty.SetUint64(1) }), "invalid difficulty"},
 		// Without the check it is traced with the rules before Shanghai on the state after it.
 		{"time before the parent's", withHeader(t, pack.Blocks[2], func(h *types.Header) { h.Time = 1 }), "timestamp older than parent"},
@@ -650,6 +652,23 @@ func TestTraceBlockAuRaBlock1(t *testing.T) {
 			require.Equal(t, byHash, raw)
 		})
 	}
+}
+
+// TestTraceBlockAuRaGasLimitContract pins that a Chiado block after block 1 has its gas limit checked against the
+// gas limit contract, as AuRa checks it, and not against the parent's.
+func TestTraceBlockAuRaGasLimitContract(t *testing.T) {
+	genesis := chainspec.ChiadoGenesisBlock()
+	engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(engine))
+	block1 := new(types.Block)
+	require.NoError(t, rlp.DecodeBytes(hexutil.MustDecode(chiadoBlock1), block1))
+	require.NoError(t, m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{block1.Header()}, Blocks: types.Blocks{block1}, Receipts: make([]types.Receipts, 1), TopBlock: block1}))
+	header := types.CopyHeader(block1.HeaderNoCopy())
+	header.ParentHash, header.Number, header.Time, header.TxHash = block1.Hash(), *uint256.NewInt(2), block1.Time()+5, empty.RootHash
+	header.GasLimit, header.BaseFee = block1.GasLimit()/2, misc.CalcBaseFee(genesis.Config, block1.HeaderNoCopy())
+	err = newDebugApiForTest(m).TraceBlock(m.Ctx, rawBlock(t, types.NewBlockWithHeader(header, nil)), nil, jsonstream.New(&bytes.Buffer{}))
+	require.ErrorContains(t, err, "block gas limit doesn't match BlockGasLimitContract with AuRa")
 }
 
 // TestTraceBlockNoRefundsOverriddenFork pins that before Amsterdam a transaction gives back the gas it does not use

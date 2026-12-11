@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -172,11 +173,11 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parentNum == 0 && chainConfig.Aura != nil {
 		return &rpc.InvalidParamsError{Message: "block 1 of an AuRa chain is traceable only as the stored canonical block"}
 	}
-	// From the merge on, and on a proof-of-stake parent, the header must pass the proof-of-stake header rules on
-	// its parent, as in newPayload; before it the proof-of-work header rules except the clock, difficulty and seal.
-	// The engine's own check also reads the parent's total difficulty, which nodes prune. A header with difficulty 0
-	// starts the block as proof-of-stake, so on a proof-of-work parent before the merge it must also reach the
-	// terminal total difficulty.
+	// From the merge on, and on a proof-of-stake or terminal parent, the header must pass the proof-of-stake header
+	// rules on its parent, as in newPayload; before it the proof-of-work header rules except the clock, difficulty
+	// and seal, and the parent-relative gas limit where an AuRa contract sets it. The parent's total difficulty
+	// decides the terminal block only while it is kept: nodes prune it. A header with difficulty 0 starts the block
+	// as proof-of-stake, so on a proof-of-work parent it must reach the terminal total difficulty.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -185,16 +186,13 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 		return fmt.Errorf("parent header %d not found", parentNum)
 	}
 	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, nil)
-	postMerge := parent.Difficulty.IsZero() || chainConfig.IsPostMerge(parentNum+1, header.Time)
+	terminal, tdErr := merge.IsTTDReached(chainReader, parentHash, parentNum)
+	postMerge := parent.Difficulty.IsZero() || terminal || chainConfig.IsPostMerge(parentNum+1, header.Time)
 	if postMerge || header.Difficulty.IsZero() {
-		err = merge.VerifyHeaderWithParent(chainConfig, header, parent)
-		if err == nil && !postMerge {
-			var reached bool
-			if reached, err = merge.IsTTDReached(chainReader, parentHash, parentNum); err == nil && !reached {
-				err = errors.New("terminal total difficulty not reached")
-			}
+		if err = merge.VerifyHeaderWithParent(chainConfig, header, parent); err == nil && !postMerge {
+			err = cmp.Or(tdErr, errors.New("terminal total difficulty not reached"))
 		}
-	} else if err = ethash.VerifyHeaderBasics(chainReader, header, parent, false); err == nil {
+	} else if err = ethash.VerifyHeaderBasics(chainReader, header, parent, false); err == nil && (chainConfig.Aura == nil || len(chainConfig.Aura.BlockGasLimitContractTransitions) == 0) {
 		err = misc.VerifyParentGasLimit(chainConfig, parent, header)
 	}
 	if err != nil {
