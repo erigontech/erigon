@@ -1232,7 +1232,7 @@ func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 }
 
 // on_tick runs before on_block, but a tick stores the time before it runs or hands over its slot start. A block
-// admitted in between must come after that slot start, so the votes it releases count in the head before the block.
+// admitted in between must run that slot start first.
 func TestBlockAdmittedBeforeTheDeferredSlotStartRunsItFirst(t *testing.T) {
 	f, block := importParent(t, nil)
 	d := startSlotBeforeItsWork(t, f, block.Block.Slot, true)
