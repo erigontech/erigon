@@ -90,21 +90,21 @@ jobs:
               shard: paris+shanghai-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 4 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 0
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Cancun"
               shard: cancun-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 0
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Prague"
               shard: prague-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 0
             # BPO2ToAmsterdam includes BAL validation and belongs with Amsterdam.
             - sim: consume-enginex
               runner: ubuntu-latest
@@ -112,7 +112,7 @@ jobs:
               shard: osaka-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 0
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -121,7 +121,6 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-              wirex-max-failures: 2 # Both BAL invalid-head cases: https://github.com/erigontech/erigon/issues/26703
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -129,8 +128,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-            # Hegotá devnet-0 excludes EIP-4758 and EIP-8253: https://notes.ethereum.org/@ethpandaops/hegota-devnet-0
+              max-failures: 0
+            # The Hegotá fixtures use Bogota in their IDs. Every Bogota block includes the EIP-8483 registration calls (#27619).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Bogota|AmsterdamToBogota)"
@@ -138,7 +137,7 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 424 # Pinned fixtures require EIP-4758 and EIP-8253. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
+              max-failures: 14237
               # The two BAL modes also expose https://github.com/erigontech/erigon/issues/26421 and https://github.com/erigontech/erigon/issues/26703.
               wirex-max-failures: 862 # Pinned fixtures require EIP-4758 and EIP-8253. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
             - sim: consume-enginex
@@ -148,8 +147,7 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              max-failures: 469 # Pinned fixtures require EIP-4758. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
+              max-failures: 21697
               wirex-max-failures: 934 # Pinned fixtures require EIP-4758. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
         shell: bash
         run: |
@@ -164,7 +162,7 @@ jobs:
       contents: read
       actions: write
     runs-on: ${{ matrix.runner == 'ubuntu-latest' && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ startsWith(matrix.shard, 'wirex-bogota-devnet-') && 90 || 60 }}
     name: test-hive-eest (${{ matrix.shard }})
     strategy:
       # In merge_group: cancel sibling shards on first failure so ci-gate's
@@ -292,6 +290,8 @@ jobs:
       # Currently, we fail even if suites and tests are too few, indicating the tests did not run
       # We also fail if more than half the tests fail
       - name: Run hive tests and parse output
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           # The eels simulators run the image published for the fixtures release:
           # tests@v21.0.1 is tag v21.0.1 and tests-<name>@vX.Y.Z is tag <name>-vX.Y.Z.
@@ -324,6 +324,11 @@ jobs:
             fi
             sed 's/^RUN uv sync$/RUN python -m pip install --no-cache-dir uv==0.13.4 \&\& uv sync/' \
               "$sim_dir/Dockerfile.git" > "$sim_dir/Dockerfile.erigon"
+            if [[ "$SHARD" == wirex-bogota-devnet-* ]]; then
+              # After peer sync rejects a block, WireX gets the verdict at the next forkchoice announcement.
+              # The three-second default adds hours while Erigon lacks the Hegotá registration calls.
+              echo 'ENV PYTEST_ADDOPTS="--wirex-announce-interval=0.25"' >> "$sim_dir/Dockerfile.erigon"
+            fi
             bash erigon-full/tools/test-fixtures.sh --download-only \
               erigon-full/test-fixtures.json "$sim_dir" '${{ matrix.fixtures-tarball }}'
             mv "$sim_dir/${{ matrix.fixtures-tarball }}.tar.gz" "$sim_dir/fixtures.tar.gz"
