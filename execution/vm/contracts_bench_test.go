@@ -248,6 +248,7 @@ func BenchmarkModExpKnownPrimes(b *testing.B) {
 		{"p256_p", inverse(p256fp.Modulus(), 0)},
 		{"p256_n", inverse(p256fr.Modulus(), 0)},
 		{"other_odd_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), bytes.Repeat([]byte{0xc5}, 32))},
+		{"zero_mod_1024", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), make([]byte, 1024))},
 		{"exp3_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), []byte{3}, bytes.Repeat([]byte{0xc5}, 32))},
 	}
 	p := &bigModExp{eip2565: true, osaka: true}

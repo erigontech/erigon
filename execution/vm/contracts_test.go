@@ -853,6 +853,8 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(full(32, 0xa7), new(big.Int).Sub(p, one).Bytes(), inv.mod)
 		f.Add(full(32, 0xa7), new(big.Int).Sub(p, big.NewInt(3)).Bytes(), inv.mod)
 		f.Add(full(32, 0xa7), inv.exp, new(big.Int).Add(p, big.NewInt(2)).Bytes())
+		f.Add(full(32, 0xa7), append([]byte{1}, inv.exp...), inv.mod)
+		f.Add(full(32, 0xa7), inv.exp, append([]byte{1}, inv.mod...))
 	}
 	for _, n := range []int{16, 24, 32} {
 		f.Add(full(32, 0xff), []byte{0xa7}, full(n, 0xc4))

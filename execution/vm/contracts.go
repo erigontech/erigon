@@ -639,14 +639,10 @@ func newModExpInversion(p *big.Int, inverse func(base []byte) [32]byte) modExpIn
 // modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
 // ignoring leading zero bytes.
 func modExpInverse(exp, mod []byte) func(base []byte) [32]byte {
-	mod = bytes.TrimLeft(mod, "\x00")
-	if len(mod) != 32 {
+	if len(mod) < 32 || len(exp) < 32 || bitutil.TestBytes(mod[:len(mod)-32]) || bitutil.TestBytes(exp[:len(exp)-32]) {
 		return nil
 	}
-	exp = bytes.TrimLeft(exp, "\x00")
-	if len(exp) != 32 {
-		return nil
-	}
+	mod, exp = mod[len(mod)-32:], exp[len(exp)-32:]
 	for i := range modExpInversions {
 		if bytes.Equal(mod, modExpInversions[i].mod) && bytes.Equal(exp, modExpInversions[i].exp) {
 			return modExpInversions[i].inverse
