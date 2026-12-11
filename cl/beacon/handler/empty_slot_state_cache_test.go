@@ -75,6 +75,22 @@ func TestEmptySlotStateCache(t *testing.T) {
 		})
 	})
 
+	t.Run("a late expiry does not drop a state used since", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, builds := newEmptySlotStateCache(), 0
+			_, err := c.get(t.Context(), key, counted(&builds))
+			require.NoError(t, err)
+			time.Sleep(emptySlotStateTTL - time.Second)
+			_, err = c.get(t.Context(), key, counted(&builds))
+			require.NoError(t, err)
+
+			c.drop()
+			_, err = c.get(t.Context(), key, counted(&builds))
+			require.NoError(t, err)
+			require.Equal(t, 1, builds)
+		})
+	})
+
 	t.Run("keeps the root of the kept state", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, builds, hashes := newEmptySlotStateCache(), 0, 0

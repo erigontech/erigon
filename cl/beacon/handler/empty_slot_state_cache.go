@@ -39,6 +39,7 @@ type emptySlotStateCache struct {
 	st      *state.CachingBeaconState
 	root    common.Hash
 	hasRoot bool
+	used    time.Time
 	expiry  *time.Timer
 }
 
@@ -99,7 +100,7 @@ func (c *emptySlotStateCache) load(key emptySlot) *state.CachingBeaconState {
 	if c.st == nil || c.key != key {
 		return nil
 	}
-	c.expiry.Reset(emptySlotStateTTL)
+	c.used = time.Now()
 	return c.st
 }
 
@@ -112,7 +113,7 @@ func (c *emptySlotStateCache) loadRoot(st *state.CachingBeaconState) (common.Has
 func (c *emptySlotStateCache) store(key emptySlot, st *state.CachingBeaconState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.key, c.st, c.hasRoot = key, st, false
+	c.key, c.st, c.hasRoot, c.used = key, st, false, time.Now()
 	if c.expiry == nil {
 		c.expiry = time.AfterFunc(emptySlotStateTTL, c.drop)
 		return
@@ -120,8 +121,16 @@ func (c *emptySlotStateCache) store(key emptySlot, st *state.CachingBeaconState)
 	c.expiry.Reset(emptySlotStateTTL)
 }
 
+// drop runs when the expiry timer fires, which may be after the state was used again.
 func (c *emptySlotStateCache) drop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.st == nil {
+		return
+	}
+	if idle := time.Since(c.used); idle < emptySlotStateTTL {
+		c.expiry.Reset(emptySlotStateTTL - idle)
+		return
+	}
 	c.st, c.hasRoot = nil, false
 }
