@@ -327,6 +327,29 @@ func TestTopLevelPrecompileOutputSurvivesLaterEntriesInOneTx(t *testing.T) {
 	require.Equal(t, want[:], first)
 }
 
+func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	const calls = 20
+	// STATICCALL(gas, 0x04, 0, size, 0, 0): a 240 KiB result, then 250 KiB results
+	identity := func(size int) []byte {
+		return []byte{byte(PUSH0), byte(PUSH0), byte(PUSH3), byte(size >> 16), byte(size >> 8), byte(size), byte(PUSH0), byte(PUSH1), 4, byte(GAS), byte(STATICCALL), byte(POP)}
+	}
+	code := identity(240 << 10)
+	for range calls {
+		code = append(code, identity(250<<10)...)
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+
+	allocs := testing.AllocsPerRun(3, func() {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	})
+	require.Less(t, allocs, float64(calls))
+}
+
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 

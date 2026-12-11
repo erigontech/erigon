@@ -74,7 +74,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if err != nil {
 		return nil, remaining, err
 	}
-	if evm.depth == 0 || uint64(cap(out)) <= maxKeptCallOutput {
+	if evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput {
 		*buf = out
 	}
 	return slices.Clip(out), remaining, nil
