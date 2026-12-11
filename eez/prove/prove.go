@@ -364,7 +364,8 @@ func (c *Client) ProveBy(ctx context.Context, w *Window, start time.Time, per ti
 
 // Charged reports a failure of a request its composition answers for: a
 // status a prover sent, a transient failure outlasting its retries, or a
-// quorum's verdict on its members' failures; not one the node met.
+// quorum's verdict on its members' failures; not one the node met, nor an
+// unavailable prover, which refused nothing.
 func Charged(err error) bool {
 	if errors.Is(err, ErrRegistration) {
 		return false
@@ -373,7 +374,13 @@ func Charged(err error) bool {
 		_, c := q.verdict()
 		return c
 	}
-	return charged(err)
+	return charged(err) && !outage(err)
+}
+
+// outage reports an unavailable prover.
+func outage(err error) bool {
+	_, sent := errors.AsType[*SentError](err)
+	return !sent && status.Code(err) == codes.Unavailable
 }
 
 func charged(err error) bool {

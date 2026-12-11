@@ -444,7 +444,8 @@ func TestProveRefusesAForeignAttestation(t *testing.T) {
 
 // TestProveStatus: only an unavailable prover, a timeout and an abort are
 // worth the same request again; a session the prover lost is an abort.
-// Whatever a prover sends is charged, a request cancelled here is not.
+// Whatever a prover sends is charged but UNAVAILABLE, an outage; a request
+// cancelled here is not.
 func TestProveStatus(t *testing.T) {
 	f := anchor402(t)
 	retryable := map[codes.Code]bool{codes.Unavailable: true, codes.DeadlineExceeded: true, codes.Aborted: true, codes.NotFound: true}
@@ -458,7 +459,7 @@ func TestProveStatus(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, want, status.Code(err), err)
 			require.Equal(t, retryable[code], Retryable(err))
-			require.True(t, Charged(err), "sent by the prover")
+			require.Equal(t, code != codes.Unavailable, Charged(err), "sent by the prover")
 		})
 		if code == codes.NotFound {
 			continue
@@ -471,7 +472,7 @@ func TestProveStatus(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, code, status.Code(err), err)
 			require.Equal(t, retryable[code], Retryable(err))
-			require.True(t, Charged(err), "sent by the prover")
+			require.Equal(t, code != codes.Unavailable, Charged(err), "sent by the prover")
 		})
 	}
 	t.Run("rejected OK", func(t *testing.T) {

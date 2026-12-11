@@ -929,7 +929,7 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		{name: "a refused proof", err: status.Error(codes.InvalidArgument, "window refused")},
 		{name: "a batch the batcher refuses", rollup: 2, skipped: true},
 		{name: "a posting over its gas", maxGas: 900_000, skipped: true},
-		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down")},
+		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down"), skipped: true},
 		{name: "a proof past its deadline", err: status.Error(codes.DeadlineExceeded, "too late")},
 		{name: "a proof too late to start", err: prove.ErrTooLate, skipped: true},
 		{name: "a cancelled proof", err: status.Error(codes.Canceled, "stopping"), skipped: true},

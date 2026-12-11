@@ -324,10 +324,12 @@ func TestQuorumGrace(t *testing.T) {
 // TestQuorumErrorStatus: the status of a failed quorum, whatever order the
 // members failed in: a refusal only when the refusals alone keep the
 // threshold out of reach; else the node's when a member's failure is the
-// node's; else the transient failure's.
+// node's; else the transient failure's, an outage's last. Only an outage
+// of every member failing charges nothing among the provers' failures.
 func TestQuorumErrorStatus(t *testing.T) {
 	refused := status.Error(codes.InvalidArgument, "window refused")
 	down := status.Error(codes.Unavailable, "down")
+	late := status.Error(codes.DeadlineExceeded, "too late")
 	local := errors.New("window block 9: no witness")
 	for _, c := range []struct {
 		name      string
@@ -335,15 +337,17 @@ func TestQuorumErrorStatus(t *testing.T) {
 		threshold uint64
 		errs      []error
 		want      codes.Code
+		charged   bool
 	}{
-		{"refusals blocking", 2, 2, []error{refused, local}, codes.InvalidArgument},
-		{"refusals blocking, other order", 2, 2, []error{local, refused}, codes.InvalidArgument},
-		{"a refusal not blocking, a node failure", 3, 2, []error{refused, local}, codes.Unknown},
-		{"a refusal not blocking, other order", 3, 2, []error{local, refused}, codes.Unknown},
-		{"a refusal not blocking, an outage", 3, 2, []error{refused, down}, codes.Unavailable},
-		{"an outage, then a blocking refusal", 2, 2, []error{down, refused}, codes.InvalidArgument},
-		{"outages", 2, 2, []error{down, down}, codes.Unavailable},
-		{"cancelled", 2, 2, []error{status.Error(codes.Canceled, "stopping"), down}, codes.Unknown},
+		{"refusals blocking", 2, 2, []error{refused, local}, codes.InvalidArgument, true},
+		{"refusals blocking, other order", 2, 2, []error{local, refused}, codes.InvalidArgument, true},
+		{"a refusal not blocking, a node failure", 3, 2, []error{refused, local}, codes.Unknown, false},
+		{"a refusal not blocking, other order", 3, 2, []error{local, refused}, codes.Unknown, false},
+		{"a refusal not blocking, an outage", 3, 2, []error{refused, down}, codes.Unavailable, true},
+		{"an outage, then a blocking refusal", 2, 2, []error{down, refused}, codes.InvalidArgument, true},
+		{"outages", 2, 2, []error{down, down}, codes.Unavailable, false},
+		{"an outage and a deadline", 2, 2, []error{down, late}, codes.DeadlineExceeded, true},
+		{"cancelled", 2, 2, []error{status.Error(codes.Canceled, "stopping"), down}, codes.Unknown, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := &QuorumError{Threshold: c.threshold, Usable: c.usable}
@@ -351,6 +355,7 @@ func TestQuorumErrorStatus(t *testing.T) {
 				e.Failures = append(e.Failures, MemberFailure{ProofSystem: common.Address{byte(i + 1)}, Err: err})
 			}
 			require.Equal(t, c.want, status.Code(e))
+			require.Equal(t, c.charged, Charged(e))
 		})
 	}
 }
