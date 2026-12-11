@@ -1894,7 +1894,11 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.NoError(t, err)
 	sync := f.sealed(t, []types.Transaction{bad.Tx})
 	chain[sync.NumberU64()] = sync
-	c.pending.fx.txs = []types.Transaction{bad.Tx}
+	rich, err := c.pending.fx.richBlock(sync, c.cfg.Batcher.RollupID)
+	require.NoError(t, err)
+	c.pending.rich, c.pending.block = rich, sync.Hash()
+	c.local.answer(sync, c.pending.fx.held)
+	require.ErrorIs(t, c.settleEffects(t.Context(), c.pending, sync.Header()), ErrFailedEffect)
 	c.SyncCommitted(t.Context(), sync.Header())
 	require.Empty(t, prover.proven)
 	p, ok := c.ledger.TakeFailed(0)
