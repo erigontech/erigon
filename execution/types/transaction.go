@@ -157,7 +157,7 @@ func (t BinaryTransactions) Len() int {
 }
 
 func (t BinaryTransactions) EncodeIndex(i int, w *bytes.Buffer) {
-	w.Write(t[i])
+	_ = t.writeTrieValue(i, nil, w)
 }
 
 func DecodeRLPTransaction(s *rlp.Stream, blobTxnsAreWrappedWithBlobs bool) (Transaction, error) {
@@ -247,6 +247,13 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 	if data[0] >= 0x80 {
 		return DecodeTransaction(data)
 	}
+	if data[0] == FrameTxType && (!blobTxnsAreWrappedWithBlobs || data[1] < 0xc0) {
+		tx := new(FrameTransaction)
+		if err := tx.decodeSSZ(data[1:]); err != nil {
+			return nil, err
+		}
+		return tx, nil
+	}
 	s := rlp.NewBytesStream(data[1:])
 	defer rlp.PutStream(s)
 	var t Transaction
@@ -264,16 +271,7 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 	case SetCodeTxType:
 		t = &SetCodeTransaction{}
 	case FrameTxType:
-		t = &FrameTransaction{}
-		if blobTxnsAreWrappedWithBlobs {
-			content, _, err := rlp.SplitList(data[1:])
-			if err != nil {
-				return nil, err
-			}
-			if len(content) > 0 && content[0] >= 0xc0 {
-				t = &FrameTxWrapper{}
-			}
-		}
+		t = &FrameTxWrapper{}
 	default:
 		if spec, ok := registeredTxType(data[0]); ok {
 			t = spec.New()
@@ -296,6 +294,19 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 func UnwrapTxPlayloadRlp(blobTxRlp []byte) ([]byte, error) {
 	if len(blobTxRlp) == 0 || (blobTxRlp[0] != BlobTxType && blobTxRlp[0] != FrameTxType) {
 		return blobTxRlp, nil
+	}
+	if blobTxRlp[0] == FrameTxType {
+		start, end, err := FramePayloadBounds(blobTxRlp[1:])
+		if err != nil {
+			return nil, err
+		}
+		if start == 0 {
+			return blobTxRlp, nil
+		}
+		// Include the byte before the SSZ body for its EIP-2718 type.
+		body := blobTxRlp[start : 1+end]
+		body[0] = FrameTxType
+		return body, nil
 	}
 	txType := blobTxRlp[0]
 	dataposPrev, _, isList, err := rlp.Prefix(blobTxRlp[1:], 0)
@@ -410,6 +421,10 @@ func (s Transactions) Len() int { return len(s) }
 // because we assume that *Transaction will only ever contain valid txs that were either
 // constructed by decoding or via public API in this package.
 func (s Transactions) EncodeIndex(i int, w *bytes.Buffer) {
+	if s[i].Type() == FrameTxType {
+		s[i].Unwrap().(*FrameTransaction).writeTrieValue(w)
+		return
+	}
 	if err := s[i].MarshalBinary(w); err != nil {
 		panic(err)
 	}

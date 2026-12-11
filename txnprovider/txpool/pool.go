@@ -1716,18 +1716,12 @@ func ValidateSerializedTxn(serializedTxn []byte) error {
 	if txnType == BlobTxnType {
 		maxSize = blobTxnMaxSize
 	} else if txnType == FrameTxnType {
-		bodyPos, bodyLen, err := rlp.ParseList(serializedTxn, 1)
+		start, end, err := types.FramePayloadBounds(serializedTxn[1:])
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrParseTxn, err)
 		}
-		if bodyLen > 0 && serializedTxn[bodyPos] >= 0xc0 {
-			innerPos, innerLen, err := rlp.ParseList(serializedTxn, bodyPos)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrParseTxn, err)
-			}
-			if 1+innerPos+innerLen-bodyPos <= txnMaxSize {
-				maxSize = blobTxnMaxSize
-			}
+		if start != 0 && 1+end-start <= txnMaxSize {
+			maxSize = blobTxnMaxSize
 		}
 	}
 	if len(serializedTxn) > maxSize {

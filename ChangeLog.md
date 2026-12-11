@@ -2,6 +2,7 @@
 
 ### Breaking Changes
 
+- execution, txpool: implement the SSZ proposal for type `0x06` transactions and receipts under consideration for Hegotá devnet-1. All frames use one layout. The signing hash covers each proof’s verifier, key, message and witness length. RPC returns the transaction ID derived from the full transaction root. The transaction and receipt tries commit to the corresponding typed SSZ roots (#27691). [EIP-8141 SSZ proposal](https://github.com/ethereum/EIPs/pull/12845).
 - execution, rpc, txpool: type `0x06` frame transactions use the sender's account nonce. The [Hegotá devnet-0 wire format](https://notes.ethereum.org/@ethpandaops/hegota-devnet-0) requires an empty `nonce_keys` list before the nonce. Keyed-nonce `TXPARAM` selectors and `ASSERT` frames with their opcodes are removed. Leading `PROOF` frames replace the `signatures` field and require zero flags. The signing hash commits to each claim and proof length. The transaction ID also commits to the ordered proof digests.
   `HASCLAIM` replaces `SIGPARAM` at opcode `0xb4`. `TXPARAM(0x0b)` now returns remaining state gas in place of the signature count. `SIGDATACOPY` (`0xb5`) and the old state-gas selector `TXPARAM(0x0c)` are invalid (#27329).
 - txpool: the public pool rejects the EIP-8272 recent-root verification prefix for frame transactions. Block execution still accepts ordinary calls to the verifier contract. [Bogota devnet-3 specification](https://notes.ethereum.org/@ethpandaops/bogota-devnet-3) (#27516).

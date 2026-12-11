@@ -165,10 +165,10 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		if len(frame.Data) < types.FrameProofHeaderSize {
+		if frame.TargetAddress() == (common.Address{}) || len(frame.Data) < types.FrameProofHeaderSize {
 			return nil, 0, ErrFrameParameter
 		}
-		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
+		claim := frame.Claim(ctx.SigningHash())
 		if evm.IsProtocolVerifier(target) {
 			// AsMessage has already checked the native proof and its minimum gas.
 			gas.Execution -= params.WarmStorageReadCostEIP2929

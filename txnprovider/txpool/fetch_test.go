@@ -2180,16 +2180,12 @@ func TestHasBlobTxnBareFrame(t *testing.T) {
 	require.True(t, hasBlobTxn(EncodeTransactions([][]byte{makeBareFrameBlobTxnRlp(t)}, nil)))
 }
 
-func TestHasBlobTxnBareFrameFieldLimit(t *testing.T) {
-	// A type-6 body of many empty strings followed by a nonempty list is not a
-	// valid frame body; the scan must give up instead of walking every field.
-	body := bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields)
-	body = append(body, 0xc1, 0x01)
-	rlpList := func(b []byte) []byte { return append([]byte{0xc0 + byte(len(b))}, b...) }
-	require.False(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
-	// A full frame body with a nonempty final list carries blobs.
-	body = append(bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields-1), 0xc1, 0x01)
-	require.True(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
+func TestHasBlobTxnMalformedFrame(t *testing.T) {
+	raw := makeBareFrameBlobTxnRlp(t)
+	require.True(t, isBlobEnvelope(raw))
+	require.False(t, isBlobEnvelope(raw[:len(raw)-1])) // partial versioned hash
+	raw[1]++                                           // noncanonical first SSZ offset
+	require.False(t, isBlobEnvelope(raw))
 }
 
 func TestPenalizePeerForBroadcastBlobTxn(t *testing.T) {

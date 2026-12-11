@@ -90,7 +90,7 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 				hash := tx.SigningHash(nil)
 				copy(tx.Frames[0].Data[32:64], hash[:])
 			}
-			proof := (FrameClaim{Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
+			proof := (FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
 			tx.Frames = append([]Frame{proof}, tx.Frames...)
 			require.NoError(b, tx.Validate())
 			b.ReportAllocs()

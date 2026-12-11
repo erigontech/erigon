@@ -158,10 +158,14 @@ func (r *Receipt) EncodeRLP(w io.Writer) error {
 
 // EncodeRLP69 writes the eth/69 receipt format without a bloom filter.
 // Legacy and standard typed receipts encode [type, post-state-or-status, cumulative-gas, logs].
-// Frame receipts encode [type, cumulative-gas, payer, frame-receipts].
+// Frame receipts encode [type, SSZ receipt payload].
 func (r *Receipt) EncodeRLP69(w io.Writer) error {
 	if r.Type == FrameTxType {
-		return rlp.Encode(w, []any{r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
+		payload, err := r.appendFrameSSZ(nil)
+		if err != nil {
+			return err
+		}
+		return rlp.Encode(w, []any{r.Type, payload})
 	}
 	if r.Type != LegacyTxType && !hasStandardReceiptPayload(r.Type) {
 		return ErrTxTypeNotSupported
@@ -174,7 +178,11 @@ func (r *Receipt) EncodeRLP69(w io.Writer) error {
 func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
 	w.WriteByte(r.Type)
 	if r.Type == FrameTxType {
-		return rlp.Encode(w, &frameReceiptRLP{r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
+		payload, err := r.appendFrameSSZ(w.AvailableBuffer())
+		if err == nil {
+			w.Write(payload)
+		}
+		return err
 	}
 	return rlp.Encode(w, data)
 }
@@ -223,14 +231,7 @@ func (r *Receipt) decodeTyped(b []byte) error {
 		return errShortTypedReceipt
 	}
 	if b[0] == FrameTxType {
-		var data frameReceiptRLP
-		if err := rlp.DecodeBytes(b[1:], &data); err != nil {
-			return err
-		}
-		r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts = FrameTxType, data.CumulativeGasUsed, data.Payer, data.Frames
-		r.deriveFrameFields()
-		r.Bloom = CreateBloom(Receipts{r})
-		return nil
+		return r.decodeFrameSSZ(b[1:])
 	}
 	if !hasStandardReceiptPayload(b[0]) {
 		return ErrTxTypeNotSupported
@@ -620,6 +621,13 @@ func (rs Receipts) Copy() Receipts {
 // EncodeIndex encodes the i'th receipt to w.
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
+	if r.Type == FrameTxType {
+		if root, err := r.frameReceiptRoot(); err == nil {
+			w.WriteByte(FrameTxType)
+			w.Write(root[:])
+		}
+		return
+	}
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
 	if r.Type == LegacyTxType {
 		if err := rlp.Encode(w, data); err != nil {
@@ -627,7 +635,7 @@ func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 		}
 		return
 	}
-	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
+	if !hasStandardReceiptPayload(r.Type) {
 		// Write nothing, as before. This runs under DeriveSha on the block
 		// path, so a type with no encoding here has to surface as a receipts
 		// root mismatch that rejects the block, not as a panic a peer can

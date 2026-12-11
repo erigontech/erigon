@@ -2355,13 +2355,8 @@ func hasPoolTransactionRow(t *testing.T, db kv.RoDB, hash common.Hash) bool {
 func TestFramePoolReloadDeletesInvalidEncoding(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
-	frame := framePoolSlot(t, sender, 1, 2)
-	var fields []rlp.RawValue
-	require.NoError(t, rlp.DecodeBytes(frame.Rlp[1:], &fields))
-	oldFees, err := rlp.EncodeToBytes([]uint64{1, 2, 3})
-	require.NoError(t, err)
-	fields[len(fields)-2] = oldFees
-	payload, err := rlp.EncodeToBytes(fields)
+	// A persisted frame from the RLP format cannot be served as an SSZ transaction.
+	payload, err := rlp.EncodeToBytes([]any{uint64(1), []uint64{}, uint64(0), sender, []types.Frame{}, []uint64{1, 2}, []common.Hash{}})
 	require.NoError(t, err)
 	encoded := append([]byte{types.FrameTxType}, payload...)
 	hash := crypto.Keccak256Hash(encoded)

@@ -143,7 +143,7 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 		return legacy, nil
 	}
 
-	// Typed transactions: type byte + RLP body
+	// Frame transactions carry SSZ. Other typed transactions carry an RLP list.
 	switch txBytes[0] {
 	case AccessListTxnType:
 		txn = &types.AccessListTx{}
@@ -154,7 +154,11 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	case SetCodeTxnType:
 		txn = &types.SetCodeTransaction{}
 	case FrameTxnType:
-		txn = &types.FrameTransaction{}
+		frame, err := types.UnmarshalTransactionFromBinary(txBytes, false)
+		if err != nil {
+			return nil, err
+		}
+		return frame, frame.(*types.FrameTransaction).ValidateNonce()
 	default:
 		return nil, fmt.Errorf("unknown transaction type: %d", txBytes[0])
 	}
@@ -168,21 +172,13 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	if s.Remaining() != 0 {
 		return nil, fmt.Errorf("trailing bytes after transaction")
 	}
-	switch tx := txn.(type) {
-	case *types.BlobTx:
-		if len(tx.BlobVersionedHashes) == 0 {
-			return nil, types.ErrBlobTxnEmptyBlobs
-		}
-	case *types.FrameTransaction:
-		// Classify an exhausted nonce as malformed gossip before checking pool policy.
-		if err := tx.ValidateNonce(); err != nil {
-			return nil, err
-		}
+	if blob, ok := txn.(*types.BlobTx); ok && len(blob.BlobVersionedHashes) == 0 {
+		return nil, types.ErrBlobTxnEmptyBlobs
 	}
 	return txn, nil
 }
 
-// A frame transaction's ID commits to its signing hash and ordered proof digests.
+// A frame transaction's ID hashes its typed SSZ root.
 // Other transaction types use the Keccak-256 hash of their encoded bytes.
 func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
 	if tx.Type() == FrameTxnType {
@@ -253,6 +249,11 @@ func (ctx *TxnParseContext) parseTransaction(
 		// Typed tx with RLP string envelope: inner bytes are the binary encoding
 		txBytes = payload[dataPos : dataPos+dataLen]
 		p = dataPos + dataLen
+	case payload[pos] == FrameTxnType && pos+1 < len(payload) && payload[pos+1] < 0xc0:
+		// SSZ offsets are relative to the transaction. The caller supplies its end,
+		// either as a standalone payload here or in the RLP string above.
+		txBytes = payload[pos:]
+		p = len(payload)
 	default:
 		// Typed tx without envelope: type byte at pos, followed by RLP list
 		var listPos, listLen int
@@ -286,15 +287,10 @@ func (ctx *TxnParseContext) parseTransaction(
 	var innerTxBytes []byte // only set for wrapped blob txns
 	wrapped := !legacy && txBytes[0] == BlobTxnType && wrappedWithBlobs
 	if !legacy && txBytes[0] == FrameTxnType && wrappedWithBlobs {
-		var bodyPos, bodyLen int
-		bodyPos, bodyLen, err = rlp.ParseList(txBytes, 1)
-		if err != nil || bodyLen == 0 {
-			return 0, fmt.Errorf("%w: invalid frame transaction body", ErrParseTxn)
-		}
-		wrapped = txBytes[bodyPos] >= 0xc0
+		wrapped = len(txBytes) > 1 && txBytes[1] >= 0xc0
 	}
 	if wrapped {
-		// Structure: type_byte || rlp([ rlp(tx_body), [wrapper_version], blobs, commitments, proofs ])
+		// The first wrapper element is the transaction body. Sidecars follow it.
 		var wrapperListPos, wrapperListLen int
 		wrapperListPos, wrapperListLen, err = rlp.ParseList(txBytes, 1)
 		if err != nil {
@@ -306,19 +302,24 @@ func (ctx *TxnParseContext) parseTransaction(
 
 		// Parse the inner tx_payload_body (first element of the wrapper list).
 		var innerBodyPos, innerBodyLen int
-		innerBodyPos, innerBodyLen, err = rlp.ParseList(txBytes, wrapperListPos)
+		bodyStart := wrapperListPos
+		if txBytes[0] == FrameTxnType {
+			innerBodyPos, innerBodyLen, err = rlp.ParseString(txBytes, wrapperListPos)
+			bodyStart = innerBodyPos
+		} else {
+			innerBodyPos, innerBodyLen, err = rlp.ParseList(txBytes, wrapperListPos)
+		}
 		if err != nil {
 			return 0, fmt.Errorf("%w: blob tx body in wrapper: %s", ErrParseTxn, err) //nolint
 		}
-		// innerTxBytes = type_byte + rlp_list(tx_body)
-		// The body RLP (with its list prefix) starts at wrapperListPos.
-		innerLen := 1 + innerBodyPos + innerBodyLen - wrapperListPos
+		// Retain the list prefix for type 3 and strip the string prefix for SSZ.
+		innerLen := 1 + innerBodyPos + innerBodyLen - bodyStart
 		if cap(ctx.innerTxBuf) < innerLen {
 			ctx.innerTxBuf = make([]byte, innerLen)
 		}
 		innerTxBytes = ctx.innerTxBuf[:innerLen]
 		innerTxBytes[0] = txBytes[0]
-		copy(innerTxBytes[1:], txBytes[wrapperListPos:innerBodyPos+innerBodyLen])
+		copy(innerTxBytes[1:], txBytes[bodyStart:innerBodyPos+innerBodyLen])
 
 		// Decode only the inner tx (no blobs/commitments/proofs).
 		txn, err = ctx.decodeTxn(innerTxBytes, false)

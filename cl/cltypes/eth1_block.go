@@ -166,7 +166,8 @@ func NewEth1BlockFromHeaderAndBody(header *types.Header, body *types.RawBody, be
 	if header.SlotNumber != nil {
 		block.BlockAccessList = solid.NewByteListSSZ(beaconCfg.MaxBytesPerTransaction)
 		block.SlotNumber = *header.SlotNumber
-		block.version = clparams.GloasVersion
+		// Gloas introduced the slot field. Later forks share the same header shape.
+		block.version = max(clparams.GloasVersion, beaconCfg.GetCurrentStateVersion(block.SlotNumber/beaconCfg.SlotsPerEpoch))
 	}
 	return block
 }
@@ -566,12 +567,16 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 		parentRoot = nil
 	}
 
+	txRoot, err := types.BinaryTransactions(b.Transactions.UnderlyngReference()).TrieRoot(nil, b.version >= clparams.HezeVersion)
+	if err != nil {
+		return nil, err
+	}
 	header := &types.Header{
 		ParentHash:            b.ParentHash,
 		UncleHash:             empty.UncleHash,
 		Coinbase:              b.FeeRecipient,
 		Root:                  b.StateRoot,
-		TxHash:                types.DeriveSha(types.BinaryTransactions(b.Transactions.UnderlyngReference())),
+		TxHash:                txRoot,
 		ReceiptHash:           b.ReceiptsRoot,
 		Bloom:                 b.LogsBloom,
 		Difficulty:            *merge.ProofOfStakeDifficulty,

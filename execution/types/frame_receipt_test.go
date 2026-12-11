@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 
@@ -31,24 +32,24 @@ import (
 
 func TestFrameReceiptEncoding(t *testing.T) {
 	t.Parallel()
-	payer := common.HexToAddress("0x1234")
-	log := &Log{Address: payer, Topics: []common.Hash{{1}}, Data: []byte{2}}
-	frames := []FrameReceipt{{Status: 1, GasUsed: mdgas.MdGas{Execution: 100}, Logs: Logs{log}}, {Status: 2, Logs: Logs{}}}
-	r := &Receipt{Type: FrameTxType, CumulativeGasUsed: 12_000, Payer: &payer, FrameReceipts: frames, Logs: Logs{log}}
-	data, err := rlp.EncodeToBytes([]any{uint64(12_000), payer, []any{
-		[]any{uint64(1), []uint64{100, 0}, []*Log{log}},
-		[]any{uint64(2), []uint64{0, 0}, []*Log{}},
-	}})
-	require.NoError(t, err)
-	want := append([]byte{6}, data...)
+	payer := common.BytesToAddress(bytes.Repeat([]byte{0x11}, 20))
+	log := &Log{Address: common.BytesToAddress(bytes.Repeat([]byte{0x22}, 20)), Topics: []common.Hash{common.HexToHash("0x01"), common.HexToHash("0x02")}, Data: []byte{0, 0x80, 0xff}}
+	frames := []FrameReceipt{
+		{Status: 1, GasUsed: mdgas.MdGas{Execution: 8000}, Logs: Logs{}},
+		{Status: 1, GasUsed: mdgas.MdGas{Execution: 41000, State: 32000}, Logs: Logs{log, log}},
+		{Status: 0, GasUsed: mdgas.MdGas{Execution: 30000}, Logs: Logs{}},
+		{Status: 2, Logs: Logs{}},
+	}
+	r := &Receipt{Type: FrameTxType, CumulativeGasUsed: 121000, Payer: &payer, FrameReceipts: frames, Logs: Logs{log, log}}
 	got, err := r.MarshalBinary()
 	require.NoError(t, err)
-	require.Equal(t, want, got)
+	// The EIP receipt example fixes both its wire encoding and its trie value.
+	require.Equal(t, common.HexToHash("a89810c4594b4f8029b81ff7d84df13edf2f1aa4e8e3455c5a57a61a08d4852e"), common.Hash(sha256.Sum256(got)))
 	var trie bytes.Buffer
 	Receipts{r}.EncodeIndex(0, &trie)
-	require.Equal(t, want, trie.Bytes())
+	require.Equal(t, common.FromHex("063f3e7983830488e65ac01775115047df92b1d644a089de428c2235f4124ea779"), trie.Bytes())
 	var decoded Receipt
-	require.NoError(t, decoded.UnmarshalBinary(want))
+	require.NoError(t, decoded.UnmarshalBinary(got))
 	require.Equal(t, r.Payer, decoded.Payer)
 	require.Equal(t, r.FrameReceipts, decoded.FrameReceipts)
 	require.Equal(t, r.Logs, decoded.Logs)
@@ -61,9 +62,54 @@ func TestFrameReceiptEncoding(t *testing.T) {
 	require.Equal(t, CreateBloom(Receipts{r}), decoded.Bloom)
 	var network bytes.Buffer
 	require.NoError(t, r.EncodeRLP69(&network))
-	wantNetwork, err := rlp.EncodeToBytes([]any{uint64(6), uint64(12_000), payer, frames})
+	wantNetwork, err := rlp.EncodeToBytes([]any{uint64(6), got[1:]})
 	require.NoError(t, err)
 	require.Equal(t, wantNetwork, network.Bytes())
+}
+
+func TestFrameReceiptRejectsInvalidSSZ(t *testing.T) {
+	r := &Receipt{Type: FrameTxType, Payer: new(common.Address), FrameReceipts: []FrameReceipt{{Logs: Logs{{Data: []byte{0xaa}}}}}}
+	data, err := r.MarshalBinary()
+	require.NoError(t, err)
+	frameStart := 1 + 1 + txReceiptFixed + 4
+	logStart := frameStart + 1 + frameReceiptFixed + 4
+	for _, at := range []int{1, 30, frameStart, frameStart + 18, logStart + 20} {
+		invalid := bytes.Clone(data)
+		invalid[at]++
+		require.Error(t, new(Receipt).UnmarshalBinary(invalid), "offset or selector at %d", at)
+	}
+	invalid := bytes.Clone(data)
+	invalid[frameStart+1] = byte(ReceiptStatusSkipped + 1)
+	require.Error(t, new(Receipt).UnmarshalBinary(invalid), "unknown receipt status")
+	invalid = bytes.Clone(data)
+	invalid[logStart+24]++ // one data byte would be part of a topic
+	require.Error(t, new(Receipt).UnmarshalBinary(invalid), "partial log topic")
+	r.FrameReceipts[0].Logs[0].Topics = make([]common.Hash, maxFrameLogTopics+1)
+	_, err = r.MarshalBinary()
+	require.Error(t, err)
+	// A canonical offset alone does not make five topics a valid bounded List.
+	data[logStart+24] = frameLogFixed + 32*(maxFrameLogTopics+1)
+	data = append(data, make([]byte, 32*(maxFrameLogTopics+1))...)
+	require.Error(t, new(Receipt).UnmarshalBinary(data))
+}
+
+func FuzzFrameReceiptSSZRoundTrip(f *testing.F) {
+	receipt := Receipt{Payer: new(common.Address), FrameReceipts: []FrameReceipt{
+		{Status: ReceiptStatusSuccessful, Logs: Logs{{Topics: []common.Hash{{1}}, Data: []byte{2}}}},
+		{Status: ReceiptStatusSkipped},
+	}}
+	seed, err := receipt.appendFrameSSZ(nil)
+	require.NoError(f, err)
+	f.Add(seed)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var decoded Receipt
+		if err := decoded.decodeFrameSSZ(data); err != nil {
+			return
+		}
+		encoded, err := decoded.appendFrameSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, data, encoded)
+	})
 }
 
 func TestFrameReceiptCopy(t *testing.T) {

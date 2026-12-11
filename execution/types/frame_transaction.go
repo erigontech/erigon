@@ -17,7 +17,6 @@
 package types
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +26,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -59,17 +57,14 @@ func validModeAndFlags(mode, flags uint8) bool {
 	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
 }
 
-// FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
-const FrameTxPayloadFields = 7
-
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
 // Frame is a call with its own caller mode, approval scope and gas budgets.
-// A nil target denotes the transaction sender; creation happens inside a frame call.
+// A nil or zero target denotes the transaction sender. Proof frames require a nonzero verifier.
 type Frame struct {
 	Mode   uint8
 	Flags  uint8
-	Target *common.Address `rlp:"nil"`
+	Target *common.Address
 	Limits mdgas.MdGas
 	Value  uint256.Int
 	Data   []byte
@@ -163,16 +158,22 @@ type FrameTransaction struct {
 	verifiedProofs      atomic.Pointer[[]nativeProofKey] `rlp:"-"`
 }
 
-// FrameNonceKeys reserves the RLP field for keyed nonces. Its only valid value is an empty list.
+// FrameNonceKeys reserves the payload field for keyed nonces. Its only valid value is an empty list.
 type FrameNonceKeys [0]uint256.Int
 
-type frameTransactionRLP FrameTransaction
-
-func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
+// TargetAddress returns the signed target, including the zero address for an omitted target.
+func (frame *Frame) TargetAddress() common.Address {
 	if frame.Target == nil {
-		return sender
+		return common.Address{}
 	}
 	return *frame.Target
+}
+
+func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
+	if target := frame.TargetAddress(); target != (common.Address{}) {
+		return target
+	}
+	return sender
 }
 
 // VERIFY runs in static context with APPROVE enabled. PROOF runs in pure context.
@@ -181,7 +182,7 @@ func (frame *Frame) IsStatic() bool {
 }
 
 func (frame *Frame) IsExpiryVerifier() bool {
-	return frame.Mode == FrameVerify && frame.Target != nil && *frame.Target == FrameExpiryVerifier
+	return frame.Mode == FrameVerify && frame.TargetAddress() == FrameExpiryVerifier
 }
 
 // ExpiryFrame returns the expiry verifier if it is the first non-PROOF frame.
@@ -225,8 +226,8 @@ func (tx *FrameTransaction) Validate() error {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
-			if frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
-				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
+			if frame.TargetAddress() == (common.Address{}) || frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a target, a nonzero key, a message field and zero state gas", i)
 			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
@@ -415,7 +416,14 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	return s.Decode((*frameTransactionRLP)(tx))
+	b, err := s.ViewBytes()
+	if err != nil {
+		return err
+	}
+	if len(b) == 0 || b[0] != FrameTxType {
+		return ErrInvalidTxType
+	}
+	return tx.decodeSSZ(b[1:])
 }
 
 // ValidateNonce checks that the sender nonce can be incremented.
@@ -427,75 +435,22 @@ func (tx *FrameTransaction) ValidateNonce() error {
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
-	if _, err := w.Write([]byte{FrameTxType}); err != nil {
+	b, err := tx.typedSSZ()
+	if err != nil {
 		return err
 	}
-	return rlp.Encode(w, (*frameTransactionRLP)(tx))
+	_, err = w.Write(b)
+	return err
 }
 
 func (tx *FrameTransaction) EncodeRLP(w io.Writer) error {
-	var payload bytes.Buffer
-	if err := tx.MarshalBinary(&payload); err != nil {
+	b, err := tx.typedSSZ()
+	if err != nil {
 		return err
 	}
-	return rlp.Encode(w, payload.Bytes())
+	return rlp.Encode(w, b)
 }
 
-func (tx *FrameTransaction) EncodingSize() int {
-	payloadSize := rlp.Uint256Len(tx.ChainID) + rlp.ListLen(0) // chain ID and empty nonce keys
-	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
-
-	framesSize := 0
-	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		targetSize := 1
-		if frame.Target != nil {
-			targetSize += len(*frame.Target)
-		}
-		frameSize := rlp.U64Len(uint64(frame.Mode)) + rlp.U64Len(uint64(frame.Flags)) + targetSize
-		frameSize += rlp.ListLen(rlp.U64Len(frame.Limits.Execution) + rlp.U64Len(frame.Limits.State))
-		frameSize += rlp.Uint256Len(frame.Value) + rlp.StringLen(frame.Data)
-		framesSize += rlp.ListLen(frameSize)
-	}
-	payloadSize += rlp.ListLen(framesSize)
-
-	payloadSize += rlp.ListLen(rlp.Uint256Len(tx.Fees.MaxFee) + rlp.Uint256Len(tx.Fees.TipCap))
-	payloadSize += rlp.ListLen(blobVersionedHashesSize(tx.BlobVersionedHashes))
-	return 1 + rlp.ListLen(payloadSize)
-}
-
-func (tx *FrameTransaction) Hash() common.Hash {
-	if hash := tx.hash.Load(); hash != nil {
-		return *hash
-	}
-	signingHash := tx.SigningHash(nil)
-	var digests []byte
-	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		if frame.Mode == FrameProof && len(frame.Data) >= FrameProofHeaderSize {
-			digest := crypto.Keccak256Hash(frame.Data[FrameProofHeaderSize:])
-			digests = append(digests, digest[:]...)
-		}
-	}
-	hash := prefixedRlpHash(FrameTxType, [2]common.Hash{signingHash, crypto.Keccak256Hash(digests)})
-	tx.hash.Store(&hash)
-	return hash
-}
-
-func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
-	frames := make([]any, len(tx.Frames))
-	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		if frame.Mode != FrameProof || len(frame.Data) < FrameProofHeaderSize {
-			frames[i] = frame
-			continue
-		}
-		data := []any{frame.Data[:FrameProofHeaderSize], uint64(len(frame.Data) - FrameProofHeaderSize)}
-		var target []byte
-		if frame.Target != nil {
-			target = frame.Target[:]
-		}
-		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, frame.Value, data}
-	}
-	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
+func (tx *FrameTransaction) typedSSZ() ([]byte, error) {
+	return tx.appendSSZ(append(make([]byte, 0, tx.EncodingSize()), FrameTxType))
 }

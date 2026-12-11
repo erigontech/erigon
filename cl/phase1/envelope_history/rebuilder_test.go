@@ -17,6 +17,7 @@
 package envelope_history
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -103,6 +104,8 @@ func TestRebuildRoundTrip(t *testing.T) {
 	fixture := newRebuildFixture(t)
 	rebuilt, err := fixture.rebuild(t, t.Context())
 	require.NoError(t, err)
+	require.NotNil(t, rebuilt)
+	require.Equal(t, clparams.GloasVersion, rebuilt.Message.Payload.Version())
 
 	wantSSZ, err := fixture.want.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -117,6 +120,18 @@ func TestRebuildRoundTrip(t *testing.T) {
 
 	fixture.bal[0] = 99
 	require.Equal(t, byte(12), rebuilt.Message.Payload.BlockAccessList.Bytes()[0])
+}
+
+func TestRebuildHezeFrameTransaction(t *testing.T) {
+	tx := &types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}}
+	var wire bytes.Buffer
+	require.NoError(t, tx.MarshalBinary(&wire))
+	fixture := newRebuildFixtureForFork(t, clparams.HezeVersion, []byte{0xc0}, wire.Bytes())
+	rebuilt, err := fixture.rebuild(t, t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt, "the reconstructed block hash must match the signed bid")
+	require.Equal(t, clparams.HezeVersion, rebuilt.Message.Payload.Version())
+	require.Equal(t, fixture.want.Message.Payload.BlockHash, rebuilt.Message.Payload.BlockHash)
 }
 
 func TestRebuildRejectsPayloadThatDoesNotMatchBid(t *testing.T) {
@@ -230,7 +245,7 @@ func TestRebuildReturnsUnavailableForMissingELData(t *testing.T) {
 			if test.bal != nil {
 				bal = test.bal
 			}
-			fixture := newRebuildFixtureWithBAL(t, bal)
+			fixture := newRebuildFixtureForFork(t, clparams.GloasVersion, bal, []byte{0xc0})
 			test.change(fixture)
 			rebuilt, err := fixture.rebuild(t, t.Context())
 			require.NoError(t, err)
@@ -440,16 +455,18 @@ func TestRebuildPassesCallerContextToEL(t *testing.T) {
 }
 
 func newRebuildFixture(t *testing.T) *rebuildFixture {
-	return newRebuildFixtureWithBAL(t, []byte{12, 13, 14})
+	return newRebuildFixtureForFork(t, clparams.GloasVersion, []byte{12, 13, 14}, []byte{0xc0})
 }
 
-func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
+func newRebuildFixtureForFork(t *testing.T, version clparams.StateVersion, bal, rawTx []byte) *rebuildFixture {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
 	reader := tests.NewMockBlockReader()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, &cfg)
+	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, version)
+	payload := cltypes.NewEth1Block(version, &cfg)
 	payload.ParentHash = common.Hash{1}
 	payload.FeeRecipient = common.Address{2}
 	payload.StateRoot = common.Hash{3}
@@ -459,10 +476,10 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	payload.GasLimit = 7
 	payload.GasUsed = 8
 	payload.Time = 9
-	payload.SlotNumber = 10
+	payload.SlotNumber = cfg.GetForkEpochByVersion(version) * cfg.SlotsPerEpoch
 	payload.Extra = solid.NewExtraData()
 	payload.Extra.SetBytes([]byte{11})
-	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{0xc0}})
+	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{rawTx})
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	require.NoError(t, payload.BlockAccessList.SetBytes(bal))
 	parentRoot := common.Hash{15}
@@ -473,7 +490,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	header, err := payload.RlpHeader(&parentRoot, requestsHash, nil)
 	require.NoError(t, err)
 
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, version)
 	block.Block.Slot = payload.SlotNumber
 	block.Block.ParentRoot = parentRoot
 	bid := block.Block.Body.SignedExecutionPayloadBid.Message
@@ -489,7 +506,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 
-	child := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	child := cltypes.NewSignedBeaconBlock(&cfg, version)
 	child.Block.Slot = block.Block.Slot + 2
 	child.Block.ParentRoot = root
 	child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = payload.BlockHash
@@ -509,7 +526,7 @@ func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
 		return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, root, signature)
 	}))
 	body := &engine_types.ExecutionPayloadBodyV2{
-		Transactions:    []hexutil.Bytes{{0xc0}},
+		Transactions:    []hexutil.Bytes{rawTx},
 		Withdrawals:     types.Withdrawals{},
 		BlockAccessList: (*hexutil.Bytes)(&bal),
 	}

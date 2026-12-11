@@ -21,6 +21,8 @@ package types
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -42,23 +44,69 @@ func DeriveSha(list DerivableList) common.Hash {
 	return trie.DeriveListRoot(list.Len(), list.EncodeIndex)
 }
 
+// TrieRoot checks SSZ frame payloads before committing to their tree roots.
+// Callers that already decoded the block can reuse its transactions.
+func (t BinaryTransactions) TrieRoot(decoded Transactions, sszFrames bool) (common.Hash, error) {
+	if !sszFrames {
+		// Before frame transactions activate, the header commits to the bytes even
+		// when later decoding rejects a transaction with an unknown type.
+		return trie.DeriveListRoot(len(t), func(i int, w *bytes.Buffer) { w.Write(t[i]) }), nil
+	}
+	if decoded != nil && len(decoded) != len(t) {
+		return common.Hash{}, errors.New("decoded transaction count mismatch")
+	}
+	var err error
+	root := trie.DeriveListRoot(len(t), func(i int, w *bytes.Buffer) {
+		if err == nil {
+			err = t.writeTrieValue(i, decoded, w)
+		}
+	})
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return root, nil
+}
+
+func (t BinaryTransactions) writeTrieValue(i int, decoded Transactions, w *bytes.Buffer) error {
+	raw := t[i]
+	if len(raw) == 0 || raw[0] != FrameTxType {
+		w.Write(raw)
+		return nil
+	}
+	if decoded != nil {
+		if frame, ok := decoded[i].(*FrameTransaction); ok {
+			frame.writeTrieValue(w)
+			return nil
+		}
+	}
+	var frame FrameTransaction
+	if err := frame.decodeSSZ(raw[1:]); err != nil {
+		return fmt.Errorf("frame transaction %d: %w", i, err)
+	}
+	frame.writeTrieValue(w)
+	return nil
+}
+
 func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
 	return crypto.Keccak256Hash(rawRlpData)
 }
 
 // TransactionHashFromEncoding returns the ID of a binary or RLP-wrapped transaction.
-// Frame transactions need decoding because their hash input depends on the proof fields.
+// A frame transaction commits to its SSZ root, so its payload must be decoded.
 func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
-	binary, err := BinaryFromStoredTxn(enc)
+	binary, err := unwrapStoredTxn(enc)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if binary[0] == FrameTxType {
+	if len(binary) != 0 && binary[0] == FrameTxType {
 		txn, err := DecodeTransaction(binary)
 		if err != nil {
 			return common.Hash{}, err
 		}
 		return txn.Hash(), nil
+	}
+	if err := checkTxnShape(binary); err != nil {
+		return common.Hash{}, err
 	}
 	return crypto.Keccak256Hash(binary), nil
 }

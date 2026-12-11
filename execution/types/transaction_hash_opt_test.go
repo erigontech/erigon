@@ -17,7 +17,6 @@
 package types
 
 import (
-	"bytes"
 	"testing"
 
 	"github.com/erigontech/erigon/common"
@@ -134,14 +133,10 @@ func TestFrameHashWithoutWitnesses(t *testing.T) {
 	tr := NewTRand()
 	for range 100 {
 		tx := tr.RandTransaction(FrameTxType).(*FrameTransaction)
-		var buf bytes.Buffer
-		if err := tx.MarshalBinary(&buf); err != nil {
-			t.Fatalf("MarshalBinary: %v", err)
-		}
-		signing, witness := crypto.Keccak256Hash(buf.Bytes()), crypto.Keccak256Hash(nil)
-		if got, want := tx.Hash(), prefixedRlpHash(FrameTxType, []common.Hash{signing, witness}); got != want {
-			t.Fatalf("Frame Hash %x != signature and empty witness hash %x", got, want)
-		}
+		payload := tx.payloadRoot()
+		emptyProofs := crypto.Sha256(make([]byte, 64))
+		root := crypto.Sha256(payload[:], emptyProofs[:])
+		assertHash(t, "frame without proofs", tx.Hash(), crypto.Keccak256Hash(append([]byte{FrameTxType}, root[:]...)))
 	}
 }
 

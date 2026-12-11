@@ -35,11 +35,34 @@ type FrameTxWrapper struct {
 }
 
 type frameTxWrapperRLP struct {
-	Transaction *frameTransactionRLP
+	Transaction []byte
 	Version     byte
 	Blobs       Blobs
 	Commitments BlobKzgs
 	Proofs      KZGProofs
+}
+
+// FramePayloadBounds locates the SSZ transaction payload inside a pooled frame
+// wrapper or a bare transaction. payload starts immediately after the type byte.
+func FramePayloadBounds(payload []byte) (start, end int, err error) {
+	if len(payload) == 0 {
+		return 0, 0, io.ErrUnexpectedEOF
+	}
+	if payload[0] < 0xc0 {
+		return 0, len(payload), nil
+	}
+	pos, size, err := rlp.ParseList(payload, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	if pos+size != len(payload) {
+		return 0, 0, errTrailingBytes
+	}
+	pos, size, err = rlp.ParseString(payload, pos)
+	if err != nil {
+		return 0, 0, err
+	}
+	return pos, pos + size, nil
 }
 
 func (tx *FrameTxWrapper) Unwrap() Transaction { return tx.FrameTransaction }
@@ -49,7 +72,10 @@ func (tx *FrameTxWrapper) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode(&wrapped); err != nil {
 		return err
 	}
-	tx.FrameTransaction = (*FrameTransaction)(wrapped.Transaction)
+	tx.FrameTransaction = new(FrameTransaction)
+	if err := tx.FrameTransaction.decodeSSZ(wrapped.Transaction); err != nil {
+		return err
+	}
 	tx.WrapperVersion, tx.Blobs, tx.Commitments, tx.Proofs = wrapped.Version, wrapped.Blobs, wrapped.Commitments, wrapped.Proofs
 	if err := tx.validateSidecarShape(); err != nil {
 		return err
@@ -64,7 +90,11 @@ func (tx *FrameTxWrapper) MarshalBinaryWrapped(w io.Writer) error {
 	if _, err := w.Write([]byte{FrameTxType}); err != nil {
 		return err
 	}
-	return rlp.Encode(w, frameTxWrapperRLP{(*frameTransactionRLP)(tx.FrameTransaction), tx.WrapperVersion, tx.Blobs, tx.Commitments, tx.Proofs})
+	payload, err := tx.FrameTransaction.appendSSZ(nil)
+	if err != nil {
+		return err
+	}
+	return rlp.Encode(w, frameTxWrapperRLP{payload, tx.WrapperVersion, tx.Blobs, tx.Commitments, tx.Proofs})
 }
 
 func (tx *FrameTxWrapper) validateSidecarShape() error {

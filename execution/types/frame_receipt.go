@@ -19,21 +19,12 @@ package types
 import (
 	"encoding/json"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 )
-
-// Frame receipts encode per-frame outcomes. The aggregate status, logs and bloom
-// are derived from them rather than included in the consensus payload.
-type frameReceiptRLP struct {
-	CumulativeGasUsed uint64
-	Payer             *common.Address
-	Frames            []FrameReceipt
-}
 
 func (r *Receipt) deriveFrameFields() {
 	numLogs := 0
