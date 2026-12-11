@@ -65,6 +65,8 @@ type DataColumnSidecarService interface {
 	// share the same seen key (slot, proposer, column index). The returned function publishes the claimed
 	// columns and releases any column it fails to publish.
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
+	// SetELColumnsImport sets the function called with each accepted Fulu column. Call it before the service runs.
+	SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar))
 }
 
 //go:generate mockgen -typed=true -destination=./mock_services/attester_slashing_service_mock.go -package=mock_services . AttesterSlashingService

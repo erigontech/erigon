@@ -487,7 +487,7 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 
 	syncCfg := ethconfig.Defaults.Sync
 	syncCfg.ExecWorkerCount = 2
-	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
+	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, nil)
 
 	rwTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)

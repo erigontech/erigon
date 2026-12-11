@@ -2018,3 +2018,27 @@ func (t *dataColumnSidecarTestSuite) assertGloasArchiveStoresSidecar(peerDas *da
 
 	t.NoError(err)
 }
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenValidFuluSidecar_StartsTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecarsWithoutEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	recovered := t.expectRecoverScheduled()
+	var started []*cltypes.DataColumnSidecar
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(_ context.Context, column *cltypes.DataColumnSidecar) { started = append(started, column) }
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	t.Require().NoError(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar))
+
+	t.Equal([]*cltypes.DataColumnSidecar{sidecar}, started)
+	t.waitFor(recovered)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFuluSidecarIsInvalid_DoesNotStartTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	verifyDataColumnSidecarKZGProofs = func(*cltypes.DataColumnSidecar) bool { return false }
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(context.Context, *cltypes.DataColumnSidecar) { t.Fail("started the EL import") }
+
+	t.Error(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)))
+}

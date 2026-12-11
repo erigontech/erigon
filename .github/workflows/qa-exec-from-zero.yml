@@ -228,6 +228,8 @@ jobs:
     - name: Check produced state snapshots against the published hashes
       id: hash_check_step
       if: ${{ steps.test_step.outputs.TEST_RESULT == 'success' }}
+      env:
+        DOWNLOADER_PIECE_SIZE: 2MB
       run: |
         set +e # Disable exit on error
 

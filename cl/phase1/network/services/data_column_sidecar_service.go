@@ -109,6 +109,9 @@ type dataColumnSidecarService struct {
 	expectedProposer     func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error)
 	ctx                  context.Context
 	backgroundWrites     chan struct{}
+	// startELColumnsImport, when set, is called with each accepted Fulu column, so the block's columns can be built
+	// from the EL's blobs before the block arrives.
+	startELColumnsImport func(context.Context, *cltypes.DataColumnSidecar)
 
 	// Key by the full sidecar root so an unverified candidate cannot suppress
 	// another candidate for the same block and column.
@@ -398,6 +401,9 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	msg.BlockRoot = blockRoot
 	msg.Slot = blockHeader.Slot
 	s.emitters.Operation().SendDataColumnSidecar(beaconevents.NewDataColumnSidecarData(msg))
+	if s.startELColumnsImport != nil {
+		s.startELColumnsImport(ctx, msg)
+	}
 	if !store {
 		return nil
 	}
@@ -449,6 +455,10 @@ func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Has
 // PublishColumns claims eligible columns and publishes them before returning.
 func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
 	s.ClaimColumns(sidecars)(ctx)
+}
+
+func (s *dataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	s.startELColumnsImport = start
 }
 
 // ClaimColumns marks eligible columns as seen immediately. The caller runs the returned function when ready to publish.
