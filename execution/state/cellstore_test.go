@@ -17,6 +17,9 @@
 package state
 
 import (
+	"maps"
+	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,7 +94,7 @@ func TestCellStoreLongPath(t *testing.T) {
 // allocation is measured.
 func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 	var s cellStore[int]
-	cells := make([]*WriteCell[int], longPath)
+	cells := make([]*WriteCell[int], cellChunkCap)
 	for i := range cells {
 		cells[i] = cell(0, i)
 	}
@@ -106,7 +109,7 @@ func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs, "re-appending within retained capacity must not allocate")
-	require.Equal(t, longPath, s.Len())
+	require.Equal(t, cellChunkCap, s.Len())
 }
 
 // With WriteCells pooled, a full write cycle — draw a cell from the store, fill it, append —
@@ -114,7 +117,7 @@ func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 // draws them back, and the append stays in place.
 func TestCellStoreWriteCellPooledZeroAlloc(t *testing.T) {
 	var s cellStore[int]
-	for i := range longPath {
+	for i := range cellChunkCap {
 		c := s.newCell()
 		c.Value = i
 		s.Set(i, c)
@@ -123,14 +126,14 @@ func TestCellStoreWriteCellPooledZeroAlloc(t *testing.T) {
 
 	allocs := testing.AllocsPerRun(50, func() {
 		s.reset()
-		for i := range longPath {
+		for i := range cellChunkCap {
 			c := s.newCell()
 			c.Value = i
 			s.Set(i, c)
 		}
 	})
 	require.Zero(t, allocs, "pooled cells plus in-place append must not allocate")
-	require.Equal(t, longPath, s.Len())
+	require.Equal(t, cellChunkCap, s.Len())
 }
 
 // A lock-free reader scanning the store while a writer appends and replaces must never
@@ -178,4 +181,64 @@ func TestCellStoreReplaceInPlaceZeroAlloc(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, -1, c.Value)
 	require.Equal(t, longPath, s.Len())
+}
+
+// Random inserts, replaces and deletes, mostly near the tail as out-of-order txs write, must
+// leave the store equal to a plain sorted model for Get, Descend, Scan and Len.
+func TestCellStoreMatchesModel(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	for round := range 20 {
+		var s cellStore[int]
+		model := map[int]int{}
+		top := 0
+		for op := range 3000 {
+			var tx int
+			if rng.Intn(4) == 0 {
+				tx = rng.Intn(top + 1)
+			} else {
+				tx = max(top-rng.Intn(16), 0)
+				top++
+			}
+			if rng.Intn(10) == 0 {
+				s.Delete(tx)
+				delete(model, tx)
+			} else {
+				s.Set(tx, cell(Incarnation(op%7), op))
+				model[tx] = op
+			}
+			if op%97 != 0 {
+				continue
+			}
+			keys := slices.Sorted(maps.Keys(model))
+			require.Equal(t, len(keys), s.Len(), "round %d op %d", round, op)
+			var got []int
+			s.Scan(func(k int, v *WriteCell[int]) bool {
+				require.Equal(t, model[k], v.Value)
+				got = append(got, k)
+				return true
+			})
+			require.Equal(t, keys, append([]int(nil), got...), "round %d op %d", round, op)
+			for range 20 {
+				pivot := rng.Intn(top + 2)
+				want, ok := -1, false
+				for _, k := range keys {
+					if k <= pivot {
+						want, ok = k, true
+					}
+				}
+				gotK, gotOK := -1, false
+				s.Descend(pivot, func(k int, _ *WriteCell[int]) bool { gotK, gotOK = k, true; return false })
+				require.Equal(t, ok, gotOK, "pivot %d", pivot)
+				require.Equal(t, want, gotK, "pivot %d", pivot)
+				c, found := s.Get(pivot)
+				_, inModel := model[pivot]
+				require.Equal(t, inModel, found)
+				if found {
+					require.Equal(t, model[pivot], c.Value)
+				}
+			}
+		}
+		s.reset()
+		require.Zero(t, s.Len())
+	}
 }
