@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
@@ -1943,16 +1944,31 @@ func TestComposeOnlySteadySlots(t *testing.T) {
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 }
 
+// ticketed records the tickets its composer is asked.
+type ticketed struct {
+	compose.Composer
+	tickets []*composepb.Ticket
+}
+
+func (r *ticketed) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	r.tickets = append(r.tickets, t)
+	return r.Composer.Ticket(ctx, t)
+}
+
 // TestTicketCarriesTheSlot: a steady slot's rich Sync ticket names its
 // parent and timestamp, the L1 parent, the exact target, the batch budget
-// and the cursor, its time left reaching the proof start.
+// and the cursor, its time left reaching the Sync block's compose deadline,
+// 200 ms before the proof start.
 func TestTicketCarriesTheSlot(t *testing.T) {
 	f := newCrossFixture(t)
 	c, _, _, chain := f.poster(t, nil)
+	asked := &ticketed{Composer: f.c}
+	c.ComposeWith(asked)
 	ts := f.w.sync.Time()
 	parent := chain[467].Header()
-	e := &emission{kind: emitAnchor, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}}
-	tk := c.syncTicket(e, parent, ts, l1Parent)
+	c.ComposeSyncSlot(t.Context(), parent, ts, l1Parent, sequencer.ModeSteady)
+	require.Len(t, asked.tickets, 1)
+	tk := asked.tickets[0]
 	require.Equal(t, uint64(1), tk.GetId())
 	require.Equal(t, func() []byte { h := parent.Hash(); return h[:] }(), tk.GetParent().GetHash())
 	require.Equal(t, uint64(467), tk.GetParent().GetNumber())
@@ -1964,7 +1980,33 @@ func TestTicketCarriesTheSlot(t *testing.T) {
 	b := s.GetBudget()
 	require.Equal(t, [3]uint64{uint64(c.cfg.MaxTxs), c.cfg.MaxGas, uint64(len(c.cfg.Batcher.ProofSystems))}, [3]uint64{b.GetMaxUserTxs(), b.GetMaxGas(), b.GetAttesters()})
 	require.NotNil(t, b.GetCalldata())
-	require.Equal(t, uint64(60_000-100-1_000), tk.GetTimeLeftMs())
+	require.Equal(t, uint64(60_000-100-1_000-200), tk.GetTimeLeftMs())
+}
+
+// TestNoTicketUnderMinTicket: a slot with under 100 ms to its Sync block's
+// compose deadline issues no rich Sync ticket, its held transactions left
+// queued, and posts its anchor; with 100 ms it issues one.
+func TestNoTicketUnderMinTicket(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	asked := &ticketed{Composer: f.c}
+	c.ComposeWith(asked)
+	lines := captureLogs(&c.logger)
+	ts := f.w.sync.Time()
+	deadline := time.Unix(int64(ts), 0).Add(-c.cfg.Slack - c.cfg.Proof - sequencer.SyncPrepareMargin)
+	c.now = func() time.Time { return deadline.Add(-sequencer.MinTicket + time.Millisecond) }
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Empty(t, asked.tickets)
+	require.Equal(t, emitAnchor, c.pending.kind)
+	require.Contains(t, lines.String(), "event=eez.sequencer.composer.unavailable")
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+
+	c.now = func() time.Time { return deadline.Add(-sequencer.MinTicket) }
+	c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Len(t, asked.tickets, 1)
+	require.Equal(t, uint64(sequencer.MinTicket.Milliseconds()), asked.tickets[0].GetTimeLeftMs())
 }
 
 // TestTicketBudgetBoundsTheDrain: the drain takes at most the ticket's
@@ -1974,7 +2016,7 @@ func TestTicketBudgetBoundsTheDrain(t *testing.T) {
 	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
 	c, _, _, chain := f.poster(t, nil)
 	ts := f.w.sync.Time()
-	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent)
+	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, time.Minute)
 	one := uint64(1)
 	tk.GetSync().GetBudget().MaxUserTxs = &one
 	rich := f.c.Ticket(t.Context(), tk).GetRich()
@@ -1991,7 +2033,7 @@ func TestTicketAnswers(t *testing.T) {
 	c, _, _, chain := f.poster(t, nil)
 	ts := f.w.sync.Time()
 	sync := func() *composepb.Ticket {
-		return c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent)
+		return c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, time.Minute)
 	}
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing())
 	live := sync()

@@ -314,7 +314,12 @@ func (s *Settlement) ComposeSyncSlot(ctx context.Context, parent *types.Header, 
 	}
 	s.pending = s.decide(cursor, sync, ts, target, mode, inFlight)
 	if e := &s.pending; s.composer != nil && e.kind == emitAnchor && e.target.Time != 0 {
-		if rich := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent)).GetRich(); rich != nil {
+		// The block is imported and re-executed before its proof starts.
+		left := time.Unix(int64(ts), 0).Add(-s.cfg.Slack - s.cfg.Proof - sequencer.SyncPrepareMargin).Sub(s.now())
+		if left < sequencer.MinTicket {
+			s.logger.Warn("[eez] no rich Sync block from a composer: too little time to its compose deadline", "event", "eez.sequencer.composer.unavailable",
+				"sync", e.sync, "timestamp", ts, "left", left, "min", sequencer.MinTicket)
+		} else if rich := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent, left)).GetRich(); rich != nil {
 			return s.takeAnswer(ctx, e, rich, ts)
 		}
 	}
@@ -322,12 +327,11 @@ func (s *Settlement) ComposeSyncSlot(ctx context.Context, parent *types.Header, 
 }
 
 // syncTicket returns the rich Sync ticket of e, the slot of the Sync block on
-// parent at ts, its bundle built on l1Parent. It is answered by the slot's
-// proof start.
-func (s *Settlement) syncTicket(e *emission, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref) *composepb.Ticket {
+// parent at ts, its bundle built on l1Parent, answered within left, the time
+// to the Sync block's compose deadline.
+func (s *Settlement) syncTicket(e *emission, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref, left time.Duration) *composepb.Ticket {
 	s.tickets++
-	id, left := s.tickets, time.Unix(int64(ts), 0).Add(-s.cfg.Slack-s.cfg.Proof).Sub(s.now())
-	leftMs := uint64(max(left, 0).Milliseconds())
+	id, leftMs := s.tickets, uint64(max(left, 0).Milliseconds())
 	return &composepb.Ticket{
 		Id: &id, Parent: blockRef(parent.Number.Uint64(), parent.Hash()), Timestamp: &ts, TimeLeftMs: &leftMs,
 		Kind: &composepb.Ticket_Sync{Sync: &composepb.SyncTicket{
