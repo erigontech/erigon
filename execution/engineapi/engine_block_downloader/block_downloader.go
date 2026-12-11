@@ -50,8 +50,6 @@ const (
 	Synced
 )
 
-const badHeaderCacheSize = 96
-
 type BadHeaderEntry struct {
 	ancestor      ValidAncestor
 	ValidationErr string
@@ -107,7 +105,7 @@ func NewEngineBlockDownloader(
 ) *EngineBlockDownloader {
 	var s atomic.Value
 	s.Store(Idle)
-	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](badHeaderCacheSize)
+	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](execmodule.BadHeaderCacheSize)
 	if err != nil {
 		panic(fmt.Errorf("failed to create badHeaders cache: %w", err))
 	}
@@ -166,7 +164,7 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	parentsToCheck := make([]common.Hash, 0, 1)
 	// The initial entry can be outside the cache. Bound the walk even if other
 	// requests replace entries while it runs.
-	for checked := 0; len(pending) > 0 && checked <= badHeaderCacheSize; checked++ {
+	for checked := 0; len(pending) > 0 && checked <= execmodule.BadHeaderCacheSize; checked++ {
 		last := len(pending) - 1
 		entry := pending[last]
 		pending = pending[:last]
@@ -253,7 +251,13 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 		entry, _ := e.BadHeader(hashes[len(hashes)-1])
 		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
 	}
-	return e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...).latestValidHash(), err
+	ancestor = e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...)
+	if head != hashes[0] {
+		// A cached verdict identifies the failed header even after cleanup removed the path from head.
+		ancestor.BadAncestorHash = hashes[0]
+		return e.ReportBadHeaderWithParent(head, common.Hash{}, ancestor, result.ValidationError), err
+	}
+	return ancestor.latestValidHash(), err
 }
 
 func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {

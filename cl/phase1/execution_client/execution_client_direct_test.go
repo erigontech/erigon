@@ -19,6 +19,7 @@ package execution_client
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,11 +34,106 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+type delayedHeaderRejection struct {
+	rules.Engine
+	hash   common.Hash
+	resume chan struct{}
+}
+
+func (e *delayedHeaderRejection) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() == e.hash {
+		<-e.resume
+		return rules.ErrInvalidBlock
+	}
+	return e.Engine.VerifyHeader(chain, header, seal)
+}
+
+func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		config          *chain.Config
+		engine          rules.Engine
+		parentValidated bool
+	}{
+		{"known proof-of-stake parent", chain.AllProtocolChanges, merge.NewFaker(ethash.NewFaker()), true},
+		{"proof-of-work parent validated after cleanup", chain.TestChainBerlinConfig, ethash.NewFaker(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine := &delayedHeaderRejection{Engine: tc.engine, resume: make(chan struct{})}
+			m := execmoduletester.New(t, execmoduletester.WithChainConfig(tc.config), execmoduletester.WithEngine(engine))
+			blocks, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			parent, rejected, head := blocks.Blocks[0], blocks.Blocks[1], blocks.Blocks[2]
+			_, err = m.InsertBlocks(ctx, blocks.Blocks)
+			require.NoError(t, err)
+			validateParent := func() {
+				result, err := m.UpdateForkChoice(ctx, parent.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+				m.ExecModule.WaitIdle(ctx)
+			}
+			if tc.parentValidated {
+				validateParent()
+			}
+
+			engine.hash = rejected.Hash()
+			release := sync.OnceFunc(func() { close(engine.resume) })
+			defer release()
+			reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 0)
+			client, err := NewExecutionClientDirect(reader, nil)
+			require.NoError(t, err)
+			client.EnableFastConfirmation = true
+			update := func(ctx context.Context, hash common.Hash) error {
+				_, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
+				return err
+			}
+			deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, update(deadline, head.Hash()), ErrForkChoiceUpdateTimeout)
+			release()
+			m.ExecModule.WaitIdle(ctx)
+
+			branch := [...]common.Hash{head.Hash(), rejected.Hash()}
+			for _, hash := range branch {
+				header, err := reader.HeaderByHash(ctx, hash)
+				require.NoError(t, err)
+				require.Nil(t, header)
+			}
+			result, err := reader.UpdateForkChoiceResult(ctx, head.Hash(), common.Hash{}, common.Hash{})
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
+			m.ExecModule.WaitIdle(ctx)
+			var wantLatest common.Hash
+			if tc.parentValidated {
+				require.Equal(t, parent.Hash(), result.LatestValidHash)
+				wantLatest = parent.Hash()
+			} else {
+				require.Zero(t, result.LatestValidHash)
+				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
+				m.ExecModule.WaitIdle(ctx)
+				validateParent()
+			}
+			for _, hash := range branch {
+				var invalid *InvalidPayloadError
+				require.ErrorAs(t, update(ctx, hash), &invalid)
+				require.Equal(t, wantLatest, invalid.LatestValidHash)
+				m.ExecModule.WaitIdle(ctx)
+			}
+		})
+	}
+}
 
 type newPayloadModuleStub struct {
 	execmodule.ExecutionModule

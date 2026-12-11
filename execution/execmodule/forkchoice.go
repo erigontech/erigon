@@ -50,6 +50,13 @@ type forkchoiceOutcome struct {
 	err    error
 }
 
+type headerRejection struct {
+	failedHash      common.Hash
+	parentHash      common.Hash
+	latestValidHash common.Hash
+	reason          string
+}
+
 func sendForkchoiceResultWithoutWaiting(ch chan forkchoiceOutcome, result ForkChoiceResult, alreadySent bool) {
 	if alreadySent {
 		return
@@ -616,6 +623,16 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 	if fcuHeader == nil {
+		if rejection, ok := e.rejectedHeaders.Get(blockHash); ok {
+			result := ForkChoiceResult{
+				Status:          ExecutionStatusBadBlock,
+				ValidationError: rejection.reason,
+				LatestValidHash: rejection.latestValidHash,
+				RejectedHeaders: &RejectedHeaders{Hashes: []common.Hash{rejection.failedHash}, ParentHash: rejection.parentHash},
+			}
+			sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
+			return nil
+		}
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, fmt.Errorf("forkchoice: block %x not found or was marked invalid", blockHash), false)
 	}
 
@@ -709,8 +726,21 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 	result, fcuUnwindPoint, err := e.unwindIfNeeded(ctx, tx, currentContext, fcuHeader, blockHash, canonicalHash, safeHash, finalizedHash, *finalisedBlockNum, isDomainAheadOfBlocks)
 	if result != nil && result.RejectedHeaders != nil {
+		// A direct caller can time out before it sees the verdict. Keep the failed
+		// header and its parent for retries, giving priority to hashes near the requested head.
+		hashes := result.RejectedHeaders.Hashes
+		cached := headerRejection{
+			failedHash:      hashes[len(hashes)-1],
+			parentHash:      result.RejectedHeaders.ParentHash,
+			latestValidHash: result.LatestValidHash,
+			reason:          result.ValidationError,
+		}
+		recent := hashes[:min(len(hashes), BadHeaderCacheSize)]
+		for _, hash := range slices.Backward(recent) {
+			e.rejectedHeaders.Add(hash, cached)
+		}
 		// The caller can use the returned hash slice while cleanup is still running.
-		hashesToPurge := slices.Clone(result.RejectedHeaders.Hashes)
+		hashesToPurge := slices.Clone(hashes)
 		for _, report := range reportRejected {
 			if report != nil {
 				report(*result)
