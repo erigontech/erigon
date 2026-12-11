@@ -547,7 +547,7 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
-	// CodeChangeSelfDelegation records an ECDSA-disabled delegation written by the account's code or the default wallet.
+	// CodeChangeSelfDelegation records an ECDSA-disabled delegation written by the account's code or the EIP-8141 default code.
 	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 

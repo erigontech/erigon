@@ -941,7 +941,8 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	return ret, address, gasRemaining, gasUsed, err
 }
 
-// An ordinary transaction and each EIP-8141 frame have their own top-level call or creation.
+// Pending delegations become visible when an ordinary transaction, an EIP-8141 frame,
+// or a protocol system call ends successfully.
 func (evm *EVM) commitPendingDelegations() error {
 	if evm.chainRules.IsBogota {
 		if err := evm.intraBlockState.CommitPendingDelegations(); err != nil {
