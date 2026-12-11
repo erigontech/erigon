@@ -172,10 +172,9 @@ type TransactionState struct {
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
 	// Block-STM invariant holds (versionMap mutated only at pre-exec seed and flush).
 	origins WriteSet
-	// committedBase memoizes the per-tx committed (pre-block) account fallback for
-	// accountBase. The base reader can serve the published writes of lower txs,
-	// so the memo keeps the attempt's view consistent; its read-only callers share the
-	// cached pointer. Reset per tx.
+	// committedBase keeps the first account record read for each address in this
+	// attempt. The backing state can change as earlier transactions publish writes.
+	// Callers share the cached records and must treat them as read-only.
 	committedBase       map[accounts.Address]*accounts.Account
 	accountReadDuration time.Duration
 	accountReadCount    int64
@@ -945,9 +944,10 @@ func (ts *TransactionState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
-// EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
-// from the same read as the code.
+// ResolveCode returns the code a call to addr executes. It follows one EIP-7702
+// delegation when followDelegation is set and treats the designator as ordinary
+// code otherwise. The hash comes from the code read, which can span two state
+// versions during speculative execution.
 func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
@@ -1327,7 +1327,7 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 	return readAccount, source, version, nil
 }
 
-// committedAccount reads the committed (pre-block) account once per tx.
+// committedAccount reads addr from the backing state once per transaction attempt.
 func (ts *TransactionState) committedAccount(addr accounts.Address) (*accounts.Account, error) {
 	if cached, ok := ts.committedBase[addr]; ok {
 		return cached, nil
