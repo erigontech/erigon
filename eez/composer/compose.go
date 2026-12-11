@@ -251,7 +251,7 @@ func (e *proverFailure) Unwrap() error { return e.err }
 // provers' failure, charged when owed; else not posted, uncharged.
 func failed(err error) *composepb.Outcome {
 	if r, ok := errors.AsType[*refusal](err); ok {
-		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: r.culprit.Hash[:]}}}
+		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: r.culprit[:]}}}
 	}
 	if _, ok := errors.AsType[*unbuildable](err); ok {
 		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
@@ -319,7 +319,7 @@ func (fx *effects) failedEffect(receipts types.Receipts) (*Held, bool) {
 // transactions: by the provers, or by the settlement for a trigger its
 // poster sent.
 type refusal struct {
-	culprit *Held
+	culprit common.Hash
 	err     error
 }
 
@@ -329,24 +329,14 @@ func (e *refusal) Unwrap() error { return e.err }
 // errPostersTrigger reports a held inbound transaction sent by the poster.
 var errPostersTrigger = errors.New("held transaction sent by the poster")
 
-// postersTrigger refuses e's batch for a trigger the poster sent: the
+// postersTrigger refuses re's batch for a trigger the poster sent: the
 // posting takes the poster's next nonce, so the bundle never runs both.
-func (c *Composer) postersTrigger(re *richEffects, e emission) error {
+func (c *Composer) postersTrigger(re *richEffects) error {
 	for _, tx := range re.txs {
-		if tx.GetDirection() != composepb.Direction_DIRECTION_INBOUND || !bytes.Equal(tx.GetSender(), c.cfg.Poster[:]) {
-			continue
+		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND && bytes.Equal(tx.GetSender(), c.cfg.Poster[:]) {
+			hash := common.BytesToHash(tx.GetHash())
+			return &refusal{culprit: hash, err: fmt.Errorf("%w: %x", errPostersTrigger, hash)}
 		}
-		if h := e.heldOf(common.BytesToHash(tx.GetHash())); h != nil {
-			return &refusal{culprit: h, err: fmt.Errorf("%w: %x", errPostersTrigger, h.Hash)}
-		}
-	}
-	return nil
-}
-
-// heldOf returns e's held transaction of hash, nil if none.
-func (e emission) heldOf(hash common.Hash) *Held {
-	if i := slices.IndexFunc(e.fx.held, func(h *Held) bool { return h.Hash == hash }); i >= 0 {
-		return e.fx.held[i]
 	}
 	return nil
 }
@@ -394,13 +384,7 @@ func (re *richEffects) culprit(r prove.Refused, batch *protocol.ProofSystemBatch
 // refusal for the held transaction r names, or as it is when r does not
 // match the request.
 func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffects, batch *protocol.ProofSystemBatch) error {
-	hash, cerr := re.culprit(r, batch)
-	var culprit *Held
-	if cerr == nil {
-		if culprit = e.heldOf(hash); culprit == nil {
-			cerr = errUnresolved
-		}
-	}
+	culprit, cerr := re.culprit(r, batch)
 	switch {
 	case errors.Is(cerr, errUnresolved):
 		c.logger.Error("[eez] refused effect matches no held transaction, all are charged", "event", "eez.composer.prover.actionable_unresolved",
@@ -426,7 +410,7 @@ func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*
 	if err != nil {
 		return nil, &unbuildable{err}
 	}
-	if err := c.postersTrigger(re, e); err != nil {
+	if err := c.postersTrigger(re); err != nil {
 		return nil, err
 	}
 	return re, nil

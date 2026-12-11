@@ -765,7 +765,7 @@ func TestUncommittedCompositionRequeues(t *testing.T) {
 		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady).Block.Transactions(), 1)
 		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
 		require.Len(t, composed.Block.Transactions(), 1, "composed again")
-		require.Equal(t, []*Held{trigger}, c.pending.fx.held)
+		require.Equal(t, asBatchTxs(trigger), batchTxs(c.pending.re.txs))
 	})
 	t.Run("another block", func(t *testing.T) {
 		f := newCrossFixture(t)
@@ -787,7 +787,7 @@ func TestUnassembledCompositionWaits(t *testing.T) {
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
 	require.Equal(t, sequencer.Composed{Empty: true}, composed)
 	require.Equal(t, emitAnchor, c.pending.kind)
-	require.Nil(t, c.pending.fx)
+	require.Nil(t, c.pending.re)
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	require.Zero(t, trigger.Attempts)
 }
@@ -1306,7 +1306,7 @@ func TestComposedWindowPosts(t *testing.T) {
 	e := c.ledger.entries[sync.NumberU64()]
 	c.ledger.mu.Unlock()
 	require.NotNil(t, e)
-	require.Equal(t, []*Held{first, second, trigger}, e.Txs)
+	require.Equal(t, asBatchTxs(first, second, trigger), e.Txs)
 }
 
 // TestComposeOutboundRefuses: an outbound transaction that cannot compose
@@ -1754,7 +1754,7 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	ts := f.w.sync.Time()
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
 	require.Len(t, composed.Block.Transactions(), 1)
-	fx := c.pending.fx
+	inbound := c.pending.re.fx.Inbound
 	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	target := post.Target{Block: 101, Time: ts}
@@ -1771,7 +1771,7 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	require.Len(t, p.batch.Entries, 2)
 	require.Equal(t, sync.Hash(), p.batch.Entries[1].RollupUpdates[0].NewRoot)
 	require.Equal(t, f.output, p.batch.Entries[1].ReturnData)
-	require.Equal(t, fx.deliveries[0].Sidecar.ProxyEntryHash, p.batch.Entries[1].ProxyEntryHash)
+	require.Equal(t, inbound[0].ProxyEntryHash, p.batch.Entries[1].ProxyEntryHash)
 	require.Equal(t, uint64(1), p.batch.ImmediateEntryCount.Uint64())
 
 	bundles := func() [][]common.Hash {
@@ -1786,7 +1786,7 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	e := c.ledger.entries[sync.NumberU64()]
 	c.ledger.mu.Unlock()
 	require.NotNil(t, e)
-	require.Equal(t, []*Held{trigger}, e.Txs)
+	require.Equal(t, asBatchTxs(trigger), e.Txs)
 }
 
 // TestComposedSyncBlockWithinTheGasLimit: across gas limits around a window
@@ -2134,7 +2134,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.NoError(t, err)
 	re, err := readRich(rich, c.cfg.Batcher.RollupID)
 	require.NoError(t, err)
-	e := emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}, fx: fx, block: sync.Hash(), re: re}
+	e := emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}, block: sync.Hash(), re: re}
 	c.local.answer(sync, fx.held)
 	c.importing.Store(sync)
 	err = c.stageEffects(t.Context(), &e)

@@ -144,9 +144,18 @@ func readRich(r *composepb.RichSyncBlock, rollupID uint64) (*richEffects, error)
 		}
 		re.fx.Outbound = append(re.fx.Outbound, *e)
 	}
+	inbound := map[common.Hash]bool{}
+	for _, tx := range r.GetTxs() {
+		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND {
+			inbound[common.BytesToHash(tx.GetHash())] = true
+		}
+	}
 	for i, c := range r.GetCompositions() {
 		if len(c.GetHeldTx()) != length.Hash {
 			return nil, fmt.Errorf("composition %d: no held transaction", i)
+		}
+		if !inbound[common.BytesToHash(c.GetHeldTx())] {
+			return nil, fmt.Errorf("composition %d: held transaction %x is none of the block's inbound ones", i, c.GetHeldTx())
 		}
 		var sidecars []protocol.ExecutionEntry
 		for _, t := range c.GetTargets() {

@@ -17,6 +17,7 @@
 package composer
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -96,7 +97,10 @@ func TestReadRichRefuses(t *testing.T) {
 		"no block":            func(r *composepb.RichSyncBlock) { r.Block = nil },
 		"no L1 context":       func(r *composepb.RichSyncBlock) { r.L1Context = nil },
 		"no held transaction": func(r *composepb.RichSyncBlock) { r.Compositions[0].HeldTx = nil },
-		"another rollup":      func(r *composepb.RichSyncBlock) { r.Compositions[0].Targets[0].RollupId = new(uint64) },
+		"a held transaction not inbound": func(r *composepb.RichSyncBlock) {
+			r.Compositions[0].HeldTx = bytes.Repeat([]byte{0xe}, 32)
+		},
+		"another rollup": func(r *composepb.RichSyncBlock) { r.Compositions[0].Targets[0].RollupId = new(uint64) },
 		"non-canonical batch": func(r *composepb.RichSyncBlock) {
 			r.Compositions[0].Targets[0].Batch = append(r.Compositions[0].Targets[0].Batch, 0)
 		},

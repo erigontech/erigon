@@ -22,9 +22,32 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/types"
 )
+
+// BatchTx is a held transaction as the settlement's ledger keeps it: what
+// compose.v1's BatchTx carries.
+type BatchTx struct {
+	Hash      common.Hash
+	Sender    common.Address
+	Direction Direction
+	Nonce     uint64
+}
+
+// batchTxs returns txs, a rich Sync block's, as the ledger keeps them.
+func batchTxs(txs []*composepb.BatchTx) []BatchTx {
+	out := make([]BatchTx, len(txs))
+	for i, tx := range txs {
+		d := Outbound
+		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND {
+			d = Inbound
+		}
+		out[i] = BatchTx{Hash: common.BytesToHash(tx.GetHash()), Sender: common.BytesToAddress(tx.GetSender()), Direction: d, Nonce: tx.GetNonce()}
+	}
+	return out
+}
 
 // Resolution is what is known of a posted batch.
 type Resolution uint8

@@ -124,14 +124,13 @@ type Composer struct {
 	// now times a composition against its slot's proof start.
 	now func() time.Time
 
-	ledger *Ledger[*Held]
+	ledger *Ledger[BatchTx]
 	// pending is the posting ComposeSyncSlot decided for SyncCommitted.
 	pending emission
-	// tickets counts the tickets issued. answered is the composition and
-	// block the last rich answer carries, which the settlement's ledger
-	// records until it keeps compose.v1's transactions.
+	// tickets counts the tickets issued; answered is the hash of the block
+	// the last rich answer carries, which outcomes name.
 	tickets  uint64
-	answered emission
+	answered common.Hash
 	// importBlock imports a rich Sync block and records its witness without
 	// committing it; importing is the block being proven, which reads of
 	// its height serve.
@@ -169,7 +168,7 @@ func New(cfg Config, chain Chain, witnesses Witnesses, prover Prover, poster Pos
 	return &Composer{
 		cfg: cfg, chain: chain, witnesses: witnesses, prover: prover, poster: poster, observer: observer,
 		cursor: cursor, finalized: finalized, l1Finalized: l1Finalized, headTo: headTo, logger: logger,
-		ledger: NewLedger[*Held](), ctx: ctx, cancel: cancel, now: time.Now,
+		ledger: NewLedger[BatchTx](), ctx: ctx, cancel: cancel, now: time.Now,
 	}
 }
 
@@ -255,11 +254,9 @@ type emission struct {
 	cursor, sync uint64
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
-	// fx, with emitEffects, is the Sync block's composition, block its hash
-	// and re the rich Sync block as the settlement read it; batch, proven,
-	// and bundle, its signed posting then its triggers, are staged for the
-	// block's commit.
-	fx     *effects
+	// block, with emitEffects, is the Sync block's hash and re the rich Sync
+	// block as the settlement read it; batch, proven, and bundle, its signed
+	// posting then its triggers, are staged for the block's commit.
 	block  common.Hash
 	re     *richEffects
 	batch  *protocol.ProofSystemBatch
@@ -394,7 +391,7 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 		return fail(err)
 	}
 	c.local.answer(built.Block, fx.held)
-	c.answered = emission{fx: fx, block: built.Block.Hash()}
+	c.answered = built.Block.Hash()
 	a.Kind = &composepb.Answer_Rich{Rich: rich}
 	return a
 }
@@ -404,11 +401,11 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 // staged, e becomes its emission. One the settlement refuses or cannot
 // post is told so at once and answered by an empty Sync block.
 func (c *Composer) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
-	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: c.answered.fx, block: c.answered.block}
-	c.answered = emission{}
+	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: c.answered}
+	c.answered = common.Hash{}
 	if err := c.stage(ctx, &answered, rich, ts); err != nil {
 		c.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
-			"sync", e.sync, "held", len(answered.fx.held), "err", err)
+			"sync", e.sync, "held", len(rich.GetTxs()), "err", err)
 		c.outcome(answered, failed(err))
 		return sequencer.Composed{Empty: true}
 	}
@@ -478,7 +475,7 @@ func (c *Composer) SyncCommitted(ctx context.Context, sync *types.Header) {
 			c.abandon()
 			return
 		}
-		c.send(emitEffects, e.cursor, sync, e.batch, e.bundle, e.target, e.fx.held)
+		c.send(emitEffects, e.cursor, sync, e.batch, e.bundle, e.target, batchTxs(e.re.txs))
 		return
 	}
 	var unproven *missingWitness
@@ -516,12 +513,12 @@ func (c *Composer) SyncCommitted(ctx context.Context, sync *types.Header) {
 func (c *Composer) abandon() {
 	e := c.pending
 	c.pending = emission{}
-	if e.fx == nil {
+	if e.kind != emitEffects {
 		return
 	}
 	c.logger.Warn("[eez] staged Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
-		"sync", e.sync, "held", len(e.fx.held))
-	c.dispose(Posted[*Held]{Height: e.sync, Post: e.bundle[0].Hash(), Txs: e.fx.held}, false, func(*Held) composepb.TxDisposition {
+		"sync", e.sync, "held", len(e.re.txs))
+	c.dispose(Posted[BatchTx]{Height: e.sync, Post: e.bundle[0].Hash(), Txs: batchTxs(e.re.txs)}, false, func(BatchTx) composepb.TxDisposition {
 		return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
 	})
 }
@@ -678,11 +675,11 @@ var dispatched = map[emitKind]string{
 // send records the posting bundle[0] of batch, cursor+1..terminal, carrying
 // held, then sends bundle for target and watches it, off the sequencer's
 // goroutine: a builder that hangs holds the verdict, not the chain.
-func (c *Composer) send(kind emitKind, cursor uint64, terminal *types.Header, batch *protocol.ProofSystemBatch, bundle []types.Transaction, target post.Target, held []*Held) {
+func (c *Composer) send(kind emitKind, cursor uint64, terminal *types.Header, batch *protocol.ProofSystemBatch, bundle []types.Transaction, target post.Target, held []BatchTx) {
 	to, hash := terminal.Number.Uint64(), bundle[0].Hash()
 	judged := *batch
 	judged.CallData, judged.Proofs = nil, nil
-	watch := c.ledger.Begin(Posted[*Held]{Height: to, Post: hash, Terminal: terminal, Batch: &judged, Txs: held})
+	watch := c.ledger.Begin(Posted[BatchTx]{Height: to, Post: hash, Terminal: terminal, Batch: &judged, Txs: held})
 	c.wg.Go(func() {
 		sent, err := c.poster.Send(c.ctx, bundle, target)
 		unsure := errors.Is(err, post.ErrUnsure)
@@ -829,7 +826,7 @@ func (c *Composer) RecoverFailed(ctx context.Context) {
 // recoverHeld undoes p, a failed batch carrying held transactions: its Sync
 // block is replaced by an empty one, the triggers that landed on L1 are let
 // go, the rest go back to the front of the pool.
-func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
+func (c *Composer) recoverHeld(ctx context.Context, p Posted[BatchTx]) {
 	// An outbound transaction lands in the Sync block replaced.
 	landed, _, err := c.landed(ctx, bundled(p.Txs))
 	if err != nil {
@@ -850,15 +847,15 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 		c.ledger.ReinsertFailed(p)
 		return
 	}
-	ran := func(tx *Held) bool { _, ok := landed[tx.Hash]; return ok }
-	var spent []*Held
+	ran := func(tx BatchTx) bool { _, ok := landed[tx.Hash]; return ok }
+	var spent []BatchTx
 	for _, tx := range p.Txs {
 		if ran(tx) {
 			spent = append(spent, tx)
 		}
 	}
 	c.burned(spent)
-	c.dispose(p, false, func(tx *Held) composepb.TxDisposition {
+	c.dispose(p, false, func(tx BatchTx) composepb.TxDisposition {
 		switch {
 		case ran(tx):
 			return composepb.TxDisposition_TX_DISPOSITION_RELEASE
@@ -875,7 +872,7 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 // one's; none leaves it with the ledger. The batch is named by its posting.
 // keepReleased keeps the bodies of those released, which the ledger still
 // holds.
-func (c *Composer) dispose(p Posted[*Held], keepReleased bool, how func(*Held) composepb.TxDisposition) {
+func (c *Composer) dispose(p Posted[BatchTx], keepReleased bool, how func(BatchTx) composepb.TxDisposition) {
 	if c.local == nil || len(p.Txs) == 0 || p.Post == (common.Hash{}) {
 		return
 	}
@@ -890,9 +887,9 @@ func (c *Composer) dispose(p Posted[*Held], keepReleased bool, how func(*Held) c
 
 // release has the transactions of each of ps, batches derivation settled,
 // released; the ledger keeps them until finality.
-func (c *Composer) release(ps []Posted[*Held]) {
+func (c *Composer) release(ps []Posted[BatchTx]) {
 	for _, p := range ps {
-		c.dispose(p, true, func(*Held) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_RELEASE })
+		c.dispose(p, true, func(BatchTx) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_RELEASE })
 	}
 }
 
@@ -943,7 +940,7 @@ func (c *Composer) settle(ctx context.Context) uint64 {
 // rewatch has p, a settlement whose posting left L1, pending again under a
 // new watch, as a posting the node may hold in its pool from L1's head on.
 // The watch waits for that head: its grace counts from it.
-func (c *Composer) rewatch(p Posted[*Held]) {
+func (c *Composer) rewatch(p Posted[BatchTx]) {
 	watch, ok := c.ledger.Repend(p.Height, p.Post)
 	if !ok {
 		return
@@ -1052,14 +1049,14 @@ func (c *Composer) confirmed(r deriver.Record) {
 }
 
 // superseded reports whether another posting than p's settled its height.
-func (c *Composer) superseded(p Posted[*Held]) bool {
+func (c *Composer) superseded(p Posted[BatchTx]) bool {
 	r, ok := c.settledBy(p.Height)
 	return ok && r.TxHash != p.Post
 }
 
 // burned logs txs, whose nonces a failed or partial batch spent: they do
 // not return to the pool, and one that reverted must be sent again.
-func (c *Composer) burned(txs []*Held) {
+func (c *Composer) burned(txs []BatchTx) {
 	for _, tx := range txs {
 		c.logger.Warn("[eez] held transaction's nonce spent, not requeued", "event", "eez.composer.recovery.nonce_burned",
 			"hash", tx.Hash, "sender", tx.Sender, "direction", tx.Direction, "nonce", tx.Nonce)
@@ -1079,12 +1076,12 @@ func (c *Composer) burned(txs []*Held) {
 // audit once L1 finalizes the receipt's block, which finds it final, moved
 // or gone; when that audit cannot read L1, p keeps it for one once L1
 // finality advances, as requeued it would no longer be tracked.
-func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
+func (c *Composer) audit(p Posted[BatchTx], l1Final uint64) {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
 	defer cancel()
 	requeue := func(event, msg string, args ...any) {
 		c.logger.Error(msg, append([]any{"event", event, "to", p.Height, "post", p.Post, "held", len(p.Txs)}, args...)...)
-		c.dispose(p, false, func(*Held) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_REQUEUE })
+		c.dispose(p, false, func(BatchTx) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_REQUEUE })
 	}
 	checkFailed := func(err error) {
 		if p.AuditAt > 0 {
@@ -1116,7 +1113,7 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 		return
 	}
 	how := map[common.Hash]composepb.TxDisposition{}
-	var unfinal []*Held
+	var unfinal []BatchTx
 	var auditAt, requeued uint64
 	for _, tx := range p.Txs {
 		switch b, ok := at[tx.Hash]; {
@@ -1134,7 +1131,7 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 		c.logger.Warn("[eez] finalized height left transactions out, requeued", "event", "eez.composer.finality_audit.requeued",
 			"to", p.Height, "post", p.Post, "requeued", requeued)
 	}
-	c.dispose(p, false, func(tx *Held) composepb.TxDisposition { return how[tx.Hash] })
+	c.dispose(p, false, func(tx BatchTx) composepb.TxDisposition { return how[tx.Hash] })
 	if len(unfinal) > 0 {
 		p.Txs, p.Landed, p.AuditAt = unfinal, false, auditAt
 		c.ledger.ReinsertFinalized(p)
@@ -1145,12 +1142,12 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 // height, each with the L1 block holding it: the outbound ones the block
 // derivation rebuilt there holds, at 0, the triggers L1 has a receipt of,
 // at the receipt's block; and whether one of those triggers reverted.
-func (c *Composer) ranAt(ctx context.Context, txs []*Held, height uint64) (map[common.Hash]uint64, bool, error) {
+func (c *Composer) ranAt(ctx context.Context, txs []BatchTx, height uint64) (map[common.Hash]uint64, bool, error) {
 	at, reverted, err := c.landed(ctx, bundled(txs))
 	if err != nil {
 		return nil, false, err
 	}
-	if slices.ContainsFunc(txs, func(tx *Held) bool { return tx.Direction == Outbound }) {
+	if slices.ContainsFunc(txs, func(tx BatchTx) bool { return tx.Direction == Outbound }) {
 		b, err := c.block(ctx, height)
 		if err != nil {
 			return nil, false, err
@@ -1175,7 +1172,7 @@ const receiptReads = 16
 // and whether one of those reverted, read receiptReads at a time, all
 // within one L1Read: the sequencer waits on L1 for one L1Read at most, and
 // a node answering each read in time is not held to all of them.
-func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uint64, bool, error) {
+func (c *Composer) landed(ctx context.Context, txs []BatchTx) (map[common.Hash]uint64, bool, error) {
 	rctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
 	defer cancel()
 	g, gctx := errgroup.WithContext(rctx)
@@ -1204,8 +1201,8 @@ func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uin
 
 // bundled returns the transactions of txs a bundle carries to L1: an
 // outbound one is the rollup's, in the Sync block.
-func bundled(txs []*Held) []*Held {
-	var out []*Held
+func bundled(txs []BatchTx) []BatchTx {
+	var out []BatchTx
 	for _, tx := range txs {
 		if tx.Direction != Outbound {
 			out = append(out, tx)
@@ -1228,22 +1225,19 @@ func (c *Composer) settledBy(n uint64) (deriver.Record, bool) {
 // partialCulprit returns the transaction where L1 stopped a partial batch of
 // txs, given those spent: its first unspent outbound transaction, else its
 // first inbound one when unspent, as one behind a spent trigger may only be
-// stuck behind it. Nil names none.
-func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
+// stuck behind it. False names none.
+func partialCulprit(txs []BatchTx, spent func(BatchTx) bool) (BatchTx, bool) {
 	for _, tx := range txs {
 		if tx.Direction == Outbound && !spent(tx) {
-			return tx
+			return tx, true
 		}
 	}
 	for _, tx := range txs {
 		if tx.Direction == Inbound {
-			if spent(tx) {
-				return nil
-			}
-			return tx
+			return tx, !spent(tx)
 		}
 	}
-	return nil
+	return BatchTx{}, false
 }
 
 // disposePartial disposes of p, a batch L1 kept part of, by what ran: the
@@ -1251,18 +1245,19 @@ func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
 // the triggers L1 has are spent and let go, kept with p for a later reorg;
 // the rest return to the pool, the one where L1 stopped charged when the
 // composer's own posting settled the batch: another posting, or a
-// settlement record derivation no longer holds, names no culprit. A batch its own posting settled
-// whole, derivation passing it before its verdict, is only released. False
+// settlement record derivation no longer holds, names no culprit. A batch
+// its own posting settled whole, derivation passing it before its verdict,
+// is only released. False
 // leaves p for the next call, a read having failed or derivation having
 // replaced or rolled out the settlement during the reads.
-func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
+func (c *Composer) disposePartial(ctx context.Context, p Posted[BatchTx]) bool {
 	settlement, derived := c.settledBy(p.Height)
 	spent, reverted, err := c.ranAt(ctx, p.Txs, p.Height)
 	if err != nil {
 		return false
 	}
-	isSpent := func(tx *Held) bool { _, ok := spent[tx.Hash]; return ok }
-	var ran, rest []*Held
+	isSpent := func(tx BatchTx) bool { _, ok := spent[tx.Hash]; return ok }
+	var ran, rest []BatchTx
 	for _, tx := range p.Txs {
 		if isSpent(tx) {
 			ran = append(ran, tx)
@@ -1279,7 +1274,7 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 	if !c.ledger.ClaimPartial(p.Height, p.Post, ran, derived && !own) {
 		return true
 	}
-	release := func(tx *Held) composepb.TxDisposition {
+	release := func(tx BatchTx) composepb.TxDisposition {
 		if isSpent(tx) {
 			return composepb.TxDisposition_TX_DISPOSITION_RELEASE
 		}
@@ -1290,19 +1285,15 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 		c.dispose(p, true, release)
 		return true
 	}
-	var culprit *Held
-	if own {
-		culprit = partialCulprit(p.Txs, isSpent)
-	}
-	charged := common.Hash{}
-	if culprit != nil {
+	var charged common.Hash
+	if culprit, ok := partialCulprit(p.Txs, isSpent); own && ok {
 		charged = culprit.Hash
 	}
 	c.logger.Info("[eez] partial settlement disposed of", "event", "eez.composer.recovery.settled_partial",
 		"to", p.Height, "post", p.Post, "txs", len(p.Txs), "spent", len(ran), "charged", charged)
 	c.burned(ran)
-	c.dispose(p, true, func(tx *Held) composepb.TxDisposition {
-		if tx == culprit {
+	c.dispose(p, true, func(tx BatchTx) composepb.TxDisposition {
+		if charged != (common.Hash{}) && tx.Hash == charged {
 			return composepb.TxDisposition_TX_DISPOSITION_CHARGE
 		}
 		return release(tx)

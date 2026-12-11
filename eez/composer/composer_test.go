@@ -349,7 +349,16 @@ func (h *harness) begin(p Posted[*Held]) uint64 {
 			l.staged[p.Post] = p.Height
 		}
 	}
-	return h.c.ledger.Begin(p)
+	return h.c.ledger.Begin(Posted[BatchTx]{Height: p.Height, Post: p.Post, Terminal: p.Terminal, Batch: p.Batch, Txs: asBatchTxs(p.Txs...)})
+}
+
+// asBatchTxs returns txs as the settlement's ledger keeps them.
+func asBatchTxs(txs ...*Held) []BatchTx {
+	out := make([]BatchTx, len(txs))
+	for i, tx := range txs {
+		out[i] = BatchTx{Hash: tx.Hash, Sender: tx.Sender, Direction: tx.Direction, Nonce: tx.Nonce}
+	}
+	return out
 }
 
 // refusedFor is the outcome of the Sync block terminal, refused for
@@ -1221,27 +1230,35 @@ func TestComposerDisposesOfAPartialBatchLedByOutbound(t *testing.T) {
 // inbound transaction may only be stuck behind one that ran and reverted.
 func TestPartialCulprit(t *testing.T) {
 	a, b := addr(0xa), addr(0xb)
-	spentOf := func(txs ...*Held) func(*Held) bool {
-		return func(tx *Held) bool { return slices.ContainsFunc(txs, func(s *Held) bool { return s.Hash == tx.Hash }) }
+	spentOf := func(txs ...*Held) func(BatchTx) bool {
+		return func(tx BatchTx) bool {
+			return slices.ContainsFunc(txs, func(s *Held) bool { return s.Hash == tx.Hash })
+		}
+	}
+	culprit := func(spent func(BatchTx) bool, txs ...*Held) *common.Hash {
+		tx, ok := partialCulprit(asBatchTxs(txs...), spent)
+		if !ok {
+			return nil
+		}
+		return &tx.Hash
 	}
 	t.Run("the first unspent outbound", func(t *testing.T) {
 		keptOut, cutOut := held(a, 5, Outbound, 1), held(a, 6, Outbound, 2)
 		includedIn, droppedIn := held(b, 3, Inbound, 3), held(b, 4, Inbound, 4)
 		// Drain order may lead with an inbound transaction.
-		txs := []*Held{includedIn, keptOut, cutOut, droppedIn}
-		require.Equal(t, cutOut, partialCulprit(txs, spentOf(includedIn, keptOut)))
+		require.Equal(t, &cutOut.Hash, culprit(spentOf(includedIn, keptOut), includedIn, keptOut, cutOut, droppedIn))
 	})
 	t.Run("the first inbound when unspent", func(t *testing.T) {
 		keptOut, droppedIn, behindIn := held(a, 5, Outbound, 1), held(b, 4, Inbound, 4), held(b, 5, Inbound, 5)
-		require.Equal(t, droppedIn, partialCulprit([]*Held{keptOut, droppedIn, behindIn}, spentOf(keptOut)))
+		require.Equal(t, &droppedIn.Hash, culprit(spentOf(keptOut), keptOut, droppedIn, behindIn))
 	})
 	t.Run("none behind a spent inbound", func(t *testing.T) {
 		revertedIn, stuckIn := held(b, 3, Inbound, 3), held(b, 4, Inbound, 4)
-		require.Nil(t, partialCulprit([]*Held{revertedIn, stuckIn}, spentOf(revertedIn)))
+		require.Nil(t, culprit(spentOf(revertedIn), revertedIn, stuckIn))
 	})
 	t.Run("none when all are spent", func(t *testing.T) {
 		x, y := held(a, 1, Inbound, 1), held(a, 2, Inbound, 2)
-		require.Nil(t, partialCulprit([]*Held{x, y}, spentOf(x, y)))
+		require.Nil(t, culprit(spentOf(x, y), x, y))
 	})
 }
 
@@ -1731,7 +1748,7 @@ func TestComposerDisposesOfAFailedBatchL1Settled(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, Settled, r)
 	h.c.ledger.mu.Lock()
-	require.Equal(t, []*Held{ran}, h.c.ledger.entries[8].Txs, "what ran is kept for a reorg")
+	require.Equal(t, asBatchTxs(ran), h.c.ledger.entries[8].Txs, "what ran is kept for a reorg")
 	h.c.ledger.mu.Unlock()
 	require.Equal(t, []*Held{cut}, pool.PopN(math.MaxInt))
 	pool.mu.Lock()
