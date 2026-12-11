@@ -2753,8 +2753,8 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 	}
 }
 
-// With storage removal marks, DomainDelPrefix hides the account's stored slots without deleting each one.
-func TestSharedDomain_MarkStorageRemovals(t *testing.T) {
+// With storage wiped in memory, DomainDelPrefix hides the account's stored slots without deleting each one.
+func TestSharedDomain_WipeStorageInMemory(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
 	other := common.HexToAddress("0x0000000000000000000000000000000000000006")
@@ -2776,10 +2776,12 @@ func TestSharedDomain_MarkStorageRemovals(t *testing.T) {
 	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 	require.NoError(t, err)
 	defer domains.Close()
-	require.NoError(t, domains.MarkStorageRemovals())
+	require.NoError(t, domains.WipeStorageInMemory())
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenBefore, []byte{2}, 2, nil))
 	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenAfter, []byte{3}, 4, nil))
+	_, _, inMem := domains.GetMemBatch().GetLatest(kv.StorageDomain, stored)
+	require.False(t, inMem, "the wipe wrote a delete for a stored slot")
 
 	for _, tc := range []struct {
 		key  []byte
@@ -2798,5 +2800,22 @@ func TestSharedDomain_MarkStorageRemovals(t *testing.T) {
 		return true, nil
 	}))
 	require.Equal(t, [][]byte{writtenAfter}, left)
+	require.Error(t, domains.IteratePrefix(kv.StorageDomain, addr[:length.Addr-1], rwTx, func(k, _ []byte) (bool, error) { return true, nil }))
 	require.Error(t, domains.Flush(t.Context(), rwTx))
+
+	target, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer target.Close()
+	require.Error(t, target.Merge(t.Context(), 0, domains, 4))
+
+	// A second wipe keeps the first one's txNum: an unwind between them leaves the account wiped.
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 5))
+	domains.Unwind(4, nil)
+	v, _, err := domains.GetLatest(kv.StorageDomain, rwTx, stored)
+	require.NoError(t, err)
+	require.Empty(t, v)
+	domains.Unwind(3, nil)
+	v, _, err = domains.GetLatest(kv.StorageDomain, rwTx, stored)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, v)
 }

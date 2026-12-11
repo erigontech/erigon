@@ -274,7 +274,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
 	sharedDomains.SetDeferCommitmentUpdates(false)
 	if dropsStorageSubtrees(sharedDomains) {
-		if err := sharedDomains.MarkStorageRemovals(); err != nil {
+		if err := sharedDomains.WipeStorageInMemory(); err != nil {
 			return nil, err
 		}
 	}
@@ -1334,6 +1334,9 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
+	if d == kv.StorageDomain && r.sd.StorageWiped(plainKey) {
+		return nil, kv.Step(asOf / stepSize), nil
+	}
 	if d == kv.CommitmentDomain {
 		asOf = r.commitmentAsOfTxNum
 	}
@@ -1370,7 +1373,8 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 //
 // Read routing:
 //   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
+//   - storage miss of an account wiped in memory: absent.
+//   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
@@ -1441,8 +1445,8 @@ func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains marks the removal, see
-// MarkStorageRemovals. The legacy trie needs a tombstone
+// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
+// WipeStorageInMemory. The legacy trie needs a tombstone
 // for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
 func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
@@ -1489,7 +1493,7 @@ func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
 	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
-	if ok {
+	if ok || domain == kv.StorageDomain && r.sd.StorageWiped(key) {
 		return enc, nil
 	}
 	enc, _, err := r.roTx.GetAsOf(domain, key, r.firstMinTxNum)

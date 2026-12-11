@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -238,8 +239,9 @@ type SharedDomains struct {
 	// Used when the commitment calculator goroutine owns the Updates buffer
 	// and feeds touches via TouchPlainKeyDirect from the fan-out channel.
 	disableInlineTouchKey bool
-	// marksStorageRemovals makes DomainDelPrefix mark a removed storage instead of deleting each stored slot.
-	marksStorageRemovals bool
+	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its first wipe;
+	// nil unless WipeStorageInMemory was called.
+	wipedStorage map[string]uint64
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -458,6 +460,9 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
+	if len(other.wipedStorage) > 0 {
+		return errWipedStorage
+	}
 	if err := sd.mem.Merge(other.mem); err != nil {
 		return err
 	}
@@ -858,6 +863,7 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
 	sd.mem.Unwind(txNumUnwindTo, changeset)
+	maps.DeleteFunc(sd.wipedStorage, func(_ string, txNum uint64) bool { return txNum >= txNumUnwindTo })
 	sd.unwindCollectedTouches(changeset)
 	if !sd.localCacheUnwind {
 		sd.invalidateCaches(txNumUnwindTo)
@@ -1098,6 +1104,14 @@ func (sd *SharedDomains) SetDiscardCommitment(v bool) {
 }
 
 func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
+	if domain == kv.StorageDomain && len(sd.wipedStorage) > 0 {
+		if len(prefix) < length.Addr {
+			return errors.New("IteratePrefix: a prefix shorter than an address can cover storage wiped in memory")
+		}
+		if sd.StorageWiped(prefix) {
+			roTx = nil
+		}
+	}
 	return sd.mem.IteratePrefix(domain, prefix, roTx, it)
 }
 
@@ -1148,6 +1162,9 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 }
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
+	if len(sd.wipedStorage) > 0 {
+		return errWipedStorage
+	}
 	defer sd.visibleEnds.reset()
 	if sd.sdCtx.HasPendingUpdate() {
 		if ttx, ok := tx.(kv.TemporalTx); ok {
@@ -1378,6 +1395,9 @@ func (sd *SharedDomains) latestFromMem(domain kv.Domain, key []byte) (v []byte, 
 	v, step, ok = sd.mem.GetLatest(domain, key)
 	if ok {
 		return v, step, maxStep, true
+	}
+	if domain == kv.StorageDomain && sd.StorageWiped(key) {
+		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), maxStep, true
 	}
 	maxStep = min(maxStep, step)
 
@@ -2000,16 +2020,29 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.mem.DomainDel(domain, ks, txNum, prevVal)
 }
 
-// MarkStorageRemovals makes a storage removal cost the slots written in memory, not all stored slots: the removal
-// marks the account in memory and commitment drops its storage subtree. Such SharedDomains cannot be flushed, so this
-// is only for state that is thrown away, and it needs commitment that collects updates.
-func (sd *SharedDomains) MarkStorageRemovals() error {
+// WipeStorageInMemory makes a storage removal cost the slots written in memory, not all stored slots: reads of the
+// account then see only the slots written in memory since, and commitment drops its storage subtree. Such
+// SharedDomains cannot be flushed or merged, so this is only for state that is thrown away, and it needs commitment
+// that collects updates.
+func (sd *SharedDomains) WipeStorageInMemory() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
-		return errors.New("MarkStorageRemovals: commitment does not drop storage subtrees")
+		return errors.New("WipeStorageInMemory: commitment does not drop storage subtrees")
 	}
-	sd.marksStorageRemovals = true
+	sd.wipedStorage = map[string]uint64{}
 	return nil
 }
+
+// StorageWiped reports whether storage key k belongs to an account whose storage is wiped in memory: a read of k
+// that misses memory must not fall through to the stored state.
+func (sd *SharedDomains) StorageWiped(k []byte) bool {
+	if len(sd.wipedStorage) == 0 || len(k) < length.Addr {
+		return false
+	}
+	_, wiped := sd.wipedStorage[common.ToStringZeroCopy(k[:length.Addr])]
+	return wiped
+}
+
+var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
 
 // DeleteStorageSubtree makes the next commitment drop the storage subtree of address.
 func (sd *SharedDomains) DeleteStorageSubtree(address []byte) {
@@ -2020,11 +2053,13 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 	if domain != kv.StorageDomain {
 		return errors.New("DomainDelPrefix: not supported")
 	}
-	if sd.marksStorageRemovals {
+	if sd.wipedStorage != nil {
 		if len(prefix) != length.Addr {
-			return fmt.Errorf("DomainDelPrefix: storage removal mark needs an address, got %d bytes", len(prefix))
+			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
 		}
-		sd.mem.MarkStorageRemoved(prefix, txNum)
+		if _, wiped := sd.wipedStorage[string(prefix)]; !wiped {
+			sd.wipedStorage[string(prefix)] = txNum
+		}
 		sd.DeleteStorageSubtree(prefix)
 	}
 

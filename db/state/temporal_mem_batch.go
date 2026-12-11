@@ -21,7 +21,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/maphash"
 	"maps"
@@ -73,9 +72,6 @@ type TemporalMemBatch struct {
 	latest [kv.DomainLen][latestShards]latestShard
 	// storage[i] is guarded by latest[kv.StorageDomain][i]; keys are sharded by address so a prefix scan of one account reads one tree.
 	storage [latestShards]btree2.Map[string, []dataWithTxNum]
-	// removedStorage[i] maps an address to the txNum of its first removal mark, which hides all its slots that have
-	// no value in memory; guarded by latest[kv.StorageDomain][i]. A batch with marks cannot be flushed or merged.
-	removedStorage [latestShards]map[string]uint64
 
 	domainWriters [kv.DomainLen]*DomainBufferedWriter
 	iiWriters     []*InvertedIndexBufferedWriter
@@ -459,35 +455,8 @@ func (sd *TemporalMemBatch) getLatest(i uint64, domain kv.Domain, key []byte) (v
 	if latest, ok := sd.overlayLatest(i, domain, key); ok {
 		return latest.data, kv.Step(latest.txNum / sd.stepSize), true
 	}
-	if domain == kv.StorageDomain && len(key) > length.Addr {
-		if txNum, removed := sd.removedStorage[i][common.ToStringZeroCopy(key[:length.Addr])]; removed {
-			return nil, kv.Step(txNum / sd.stepSize), true
-		}
-	}
 	return unwoundLatest(domain, common.ToStringZeroCopy(key))
 }
-
-// MarkStorageRemoved hides every slot of address that has no value in memory, until an Unwind below txNum. The caller
-// deletes the slots already written in memory.
-func (sd *TemporalMemBatch) MarkStorageRemoved(address []byte, txNum uint64) {
-	i := shardIndex(kv.StorageDomain, common.ToStringZeroCopy(address))
-	sh := &sd.latest[kv.StorageDomain][i]
-	sh.Lock()
-	defer sh.Unlock()
-	if sd.removedStorage[i] == nil {
-		sd.removedStorage[i] = map[string]uint64{}
-	}
-	if _, marked := sd.removedStorage[i][string(address)]; !marked {
-		sd.removedStorage[i][string(address)] = txNum
-	}
-}
-
-// removesStorage requires the storage domain's read locks to be held.
-func (sd *TemporalMemBatch) removesStorage() bool {
-	return slices.ContainsFunc(sd.removedStorage[:], func(m map[string]uint64) bool { return len(m) > 0 })
-}
-
-var errStorageRemovalMarks = errors.New("TemporalMemBatch: storage removal marks cannot be persisted")
 
 func (sd *TemporalMemBatch) GetAsOf(domain kv.Domain, key []byte, ts uint64) (v []byte, ok bool, err error) {
 	if !sd.inMemHistoryReads && domain != kv.ReceiptDomain {
@@ -574,16 +543,10 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		i := shardIndex(domain, common.ToStringZeroCopy(prefix))
 		sd.latest[domain][i].RLock()
 		defer sd.latest[domain][i].RUnlock()
-		if _, removed := sd.removedStorage[i][common.ToStringZeroCopy(prefix[:length.Addr])]; removed {
-			return sd.iterateMemStorage(i, prefix, it)
-		}
 		ramIter = sd.storage[i].Iter()
 	case domain == kv.StorageDomain:
 		sd.rlockDomain(domain)
 		defer sd.runlockDomain(domain)
-		if sd.removesStorage() {
-			return errStorageRemovalMarks
-		}
 		ramIter = sd.mergedStorage().Iter()
 	default:
 		sd.rlockDomain(domain)
@@ -618,25 +581,19 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		}
 		return it(k, v)
 	}
+	if roTx == nil {
+		if domain != kv.StorageDomain {
+			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
+		}
+		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
+			vals := ramIter.Value()
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+				return err
+			}
+		}
+		return nil
+	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
-}
-
-// iterateMemStorage visits the slots written in memory under prefix; the lock of shard i must be held.
-func (sd *TemporalMemBatch) iterateMemStorage(i uint64, prefix []byte, it func(k []byte, v []byte) (cont bool, err error)) error {
-	var err error
-	sd.storage[i].Ascend(string(prefix), func(k string, vals []dataWithTxNum) bool {
-		if !strings.HasPrefix(k, string(prefix)) {
-			return false
-		}
-		v := vals[len(vals)-1].data
-		if len(v) == 0 {
-			return true
-		}
-		var cont bool
-		cont, err = it(common.ToBytesZeroCopy(k), v)
-		return err == nil && cont
-	})
-	return err
 }
 
 // mergedStorage requires the storage domain's read locks to be held.
@@ -831,9 +788,6 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 		}
 	}
-	for _, marks := range sd.removedStorage {
-		maps.DeleteFunc(marks, func(_ string, txNum uint64) bool { return txNum >= unwindToTxNum })
-	}
 
 	var unwindChangeset *[kv.DomainLen]map[string]kv.DomainEntryDiff
 	var unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
@@ -926,9 +880,6 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 	}
 	if other.currentChangesAccumulator != nil {
 		return fmt.Errorf("can't merge from batch with non-nil currentChangesAccumulator")
-	}
-	if other.removesStorage() {
-		return errStorageRemovalMarks
 	}
 
 	for d := range other.latest {
@@ -1058,9 +1009,6 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 	sd.rlockAllDomains()
 	defer sd.runlockAllDomains()
 
-	if sd.removesStorage() {
-		return errStorageRemovalMarks
-	}
 	if err := flushWriterLists(ctx, tx, &sd.preUnwindDomainWriters, sd.preUnwindIIWriters, 0); err != nil {
 		return err
 	}

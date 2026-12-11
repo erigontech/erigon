@@ -685,11 +685,8 @@ type TemporalMemBatch interface {
 	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
+	// IteratePrefix with a nil roTx visits only the keys held in memory; only the storage domain supports it.
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
-	// MarkStorageRemoved makes GetLatest and IteratePrefix hide every slot of address that has no value in memory;
-	// the caller deletes the slots already written. Unwind below txNum drops the mark. A batch with such a mark
-	// cannot be flushed or merged.
-	MarkStorageRemoved(address []byte, txNum uint64)
 	SizeEstimate() uint64
 	Flush(ctx context.Context, tx RwTx, opts ...FlushOption) error
 	Close()
