@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/stretchr/testify/require"
 )
@@ -44,6 +45,19 @@ func TestAddMatchesGnark(t *testing.T) {
 		var p2 bls12381.G2Affine
 		p1.ScalarMultiplication(&g1, k.BigInt(new(big.Int)))
 		p2.ScalarMultiplication(&g2, k.BigInt(new(big.Int)))
+		g1s, g2s = append(g1s, p1), append(g2s, p2)
+	}
+	for k := range uint64(3) { // EIP-2537 ADD accepts points on the curve outside the subgroup
+		var f fp.Element
+		var e bls12381.E2
+		f.SetUint64(k + 2)
+		e.A0.SetUint64(k + 3)
+		e.A1.SetUint64(k + 9)
+		j1, j2 := bls12381.GeneratePointNotInG1(f), bls12381.GeneratePointNotInG2(e)
+		var p1 bls12381.G1Affine
+		var p2 bls12381.G2Affine
+		p1.FromJacobian(&j1)
+		p2.FromJacobian(&j2)
 		g1s, g2s = append(g1s, p1), append(g2s, p2)
 	}
 	n1, n2 := g1s[1], g2s[1]
