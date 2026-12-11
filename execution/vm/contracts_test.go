@@ -560,6 +560,10 @@ func TestPrecompilesAppendTheirOutput(t *testing.T) {
 		input []byte
 	}{
 		{"ecrecover", &ecrecover{}, ecInput},
+		{"sha256", &sha256hash{}, []byte("abc")},
+		{"ripemd160", &ripemd160hash{}, []byte("abc")},
+		{"identity", &dataCopy{}, []byte("abc")},
+		{"blake2f", &blake2F{}, slices.Concat([]byte{0, 0, 0, 12}, make([]byte, 208), []byte{1})},
 		{"bn254 add", &bn254AddIstanbul{}, slices.Concat(g1, g1)},
 		{"bn254 add byzantium", &bn254AddByzantium{}, slices.Concat(g1, g1)},
 		{"bn254 mul", &bn254ScalarMulIstanbul{}, slices.Concat(g1, common.LeftPadBytes([]byte{3}, 32))},
