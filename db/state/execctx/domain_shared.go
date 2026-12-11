@@ -460,7 +460,7 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
-	if len(other.wipedStorage) > 0 {
+	if len(sd.wipedStorage) > 0 || len(other.wipedStorage) > 0 {
 		return errWipedStorage
 	}
 	if err := sd.mem.Merge(other.mem); err != nil {
@@ -865,6 +865,9 @@ func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][
 	sd.mem.Unwind(txNumUnwindTo, changeset)
 	maps.DeleteFunc(sd.wipedStorage, func(_ string, txNum uint64) bool { return txNum >= txNumUnwindTo })
 	sd.unwindCollectedTouches(changeset)
+	for address := range sd.wipedStorage {
+		sd.DeleteStorageSubtree([]byte(address))
+	}
 	if !sd.localCacheUnwind {
 		sd.invalidateCaches(txNumUnwindTo)
 	}
