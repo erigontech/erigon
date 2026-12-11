@@ -633,7 +633,7 @@ func TestScheduling(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(35))
-	diverging := craftKey(rng, 20, []byte{0, (commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1] + 1) % 16}, accountNibbles)
+	diverging := craftKey(rng, 20, []byte{0, (commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1] + 1) % 16})
 	groupNext = append(groupNext, parityAccount(diverging, 1701))
 
 	for i := range 1200 {
@@ -641,11 +641,11 @@ func TestScheduling(t *testing.T) {
 		if prefix[0] == 0 {
 			prefix[1] = commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1]
 		}
-		key := craftKey(rng, 20, prefix, accountNibbles)
+		key := craftKey(rng, 20, prefix)
 		groupSeed = append(groupSeed, parityAccount(key, i+2000))
 		groupNext = append(groupNext, parityAccount(key, i+4000))
 	}
-	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}, accountNibbles), 6000))
+	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}), 6000))
 
 	for _, tc := range []struct {
 		name   string

@@ -176,7 +176,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getStorageValues", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetStorageValues(ctx, map[common.Address][]common.Hash{testAddr: {{}}}, &bnh)
+		return apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &bnh)
 	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
@@ -607,7 +607,9 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.Len(t, feeHistory.GasUsedRatio, blocks)
 						} else if pruned {
 							require.ErrorIs(t, err, state.ErrPruned)
-							if strings.HasPrefix(ep.name, "trace_") {
+							// The witness entry calls the resolution step, not the endpoint that
+							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
+							if strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {
@@ -629,6 +631,20 @@ func requirePrunedHistoryCode(t *testing.T, err error) {
 	require.True(t, ok, "error carries no RPC code: %v", err)
 	require.Equal(t, 4444, coded.ErrorCode())
 	require.True(t, strings.HasPrefix(coded.Error(), "Pruned history unavailable: "+state.ErrPruned.Error()), coded.Error())
+}
+
+func TestExecutionWitnessReportsPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: prune.KeepAllBlocksPruneMode},
+	})
+	require.NoError(t, apis.rwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	_, err := apis.debug.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)), nil)
+	require.ErrorIs(t, err, state.ErrPruned)
+	requirePrunedHistoryCode(t, err)
 }
 
 func pruneGateFires(boundary pruneGateBoundary, cfg pruneGatingConfig, blockNum, head uint64) bool {

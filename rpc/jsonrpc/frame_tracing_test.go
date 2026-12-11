@@ -364,10 +364,10 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 	failure := common.HexToAddress("0x3000")
 	revertCatcher := common.HexToAddress("0x4000")
 	revertingCaller := common.HexToAddress("0x5000")
-	sendAll := types.Frame{Mode: types.FrameSender, Target: &child, Limits: mdgas.MdGas{Execution: 20_000}}
+	selfdestruct := types.Frame{Mode: types.FrameSender, Target: &child, Limits: mdgas.MdGas{Execution: 20_000}}
 	fail := types.Frame{Mode: types.FrameSender, Target: &failure, Limits: mdgas.MdGas{Execution: 10_000}}
-	batchSendAll := sendAll
-	batchSendAll.Flags = types.FrameAtomicBatch
+	batchSelfdestruct := selfdestruct
+	batchSelfdestruct.Flags = types.FrameAtomicBatch
 	revertCode := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
 	catchInnerRevert := program.New().Call(uint256.NewInt(5_000), failure, 0, 0, 0, 0, 0).
 		Op(vm.POP, vm.STOP).Bytes()
@@ -378,30 +378,32 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 		name             string
 		frames           []types.Frame
 		wantChildBalance uint64
+		wantChildDeleted bool
 	}{
-		{name: "no revert", frames: []types.Frame{sendAll}},
-		{name: "separate frame reverts before transfer", frames: []types.Frame{fail, sendAll}},
-		{name: "transfer survives a later frame revert", frames: []types.Frame{sendAll, fail}},
+		{name: "no revert", frames: []types.Frame{selfdestruct}, wantChildDeleted: true},
+		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}, wantChildDeleted: true},
+		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}, wantChildDeleted: true},
 		{
 			name: "earlier frame catches an inner revert",
 			frames: []types.Frame{
 				{Mode: types.FrameSender, Target: &revertCatcher, Limits: mdgas.MdGas{Execution: 20_000}},
-				sendAll,
+				selfdestruct,
 			},
+			wantChildDeleted: true,
 		},
 		{
-			name: "enclosing call reverts the transfer",
+			name: "enclosing call reverts selfdestruct",
 			frames: []types.Frame{
 				{Mode: types.FrameSender, Target: &revertingCaller, Limits: mdgas.MdGas{Execution: 40_000}},
 			},
 			wantChildBalance: childEndowment,
 		},
-		{name: "atomic batch rollback", frames: []types.Frame{batchSendAll, fail}, wantChildBalance: childEndowment},
+		{name: "atomic batch rollback", frames: []types.Frame{batchSelfdestruct, fail}, wantChildBalance: childEndowment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTraceTestEnv(t)
 			ts := evm.TransactionState()
-			runtime := program.New().Push(tx.SenderAddress).Op(vm.SENDALL).Bytes()
+			runtime := program.New().Push(tx.SenderAddress).Op(vm.SELFDESTRUCT).Bytes()
 			require.NoError(t, ts.SetBalance(accounts.InternAddress(factory), uint256.Int{childEndowment}, tracing.BalanceChangeUnspecified))
 			prepareFactoryFrame(t, ts, &tx.Frames[1], runtime, childEndowment)
 			require.NoError(t, ts.SetCode(accounts.InternAddress(failure), revertCode, tracing.CodeChangeUnspecified))
@@ -414,6 +416,10 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, balance)
 			require.NotContains(t, diff.Pre, child)
+			if tc.wantChildDeleted {
+				require.NotContains(t, diff.Post, child)
+				return
+			}
 			require.Contains(t, diff.Post, child)
 			account := diff.Post[child]
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, uint256.Int(account.Balance))
@@ -423,11 +429,11 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 	}
 }
 
-func TestFramePrestateTracerSendAllToSelf(t *testing.T) {
+func TestFramePrestateTracerSelfdestructToSelf(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	ts := evm.TransactionState()
 	child := types.CreateAddress(*tx.Frames[1].Target, 0)
-	runtime := program.New().Sstore(0, 1).Op(vm.ADDRESS, vm.SENDALL).Bytes()
+	runtime := program.New().Sstore(0, 1).Op(vm.ADDRESS, vm.SELFDESTRUCT).Bytes()
 	prepareFactoryFrame(t, ts, &tx.Frames[1], runtime, 0)
 	tx.Frames = append(tx.Frames, types.Frame{
 		Mode: types.FrameSender, Target: &child, Value: uint256.Int{7},
@@ -443,9 +449,9 @@ func TestFramePrestateTracerSendAllToSelf(t *testing.T) {
 	require.Contains(t, diff.Post, child)
 	account := diff.Post[child]
 	require.Equal(t, uint256.Int{7}, uint256.Int(account.Balance))
-	require.Equal(t, hexutil.Bytes(runtime), account.Code)
-	require.EqualValues(t, 1, account.Nonce)
-	require.Equal(t, common.HexToHash("0x1"), account.Storage[common.Hash{}])
+	require.Empty(t, account.Code)
+	require.Zero(t, account.Nonce)
+	require.Empty(t, account.Storage)
 }
 
 func traceParityFrame(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, traceVM bool) (*TraceCallResult, *types.Receipt) {
