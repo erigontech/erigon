@@ -175,18 +175,25 @@ func (pt *poolTask) bumpInc(p *taskPool) bool {
 
 func (pt *poolTask) waitThen(t, next int) bool {
 	pt.next = next
-	return !pt.be.requeueAt(pt.tv.Index, t, pt)
+	return !pt.be.requeueAt(pt.tv.Index, t, pt, pt.be.wakeAt)
 }
 
 const poolNamedReruns = 3
 
 func (pt *poolTask) rerunAfter(named int) bool {
-	t := pt.tv.Index - 1
-	if pt.reruns < poolNamedReruns {
-		t = named
-	}
 	pt.reruns++
-	return pt.waitThen(t, psReexec)
+	if pt.reruns > poolNamedReruns {
+		return pt.waitThen(pt.tv.Index-1, psReexec)
+	}
+	pt.next = psReexec
+	return !pt.be.requeueAt(pt.tv.Index, named, pt, pt.be.wakeValidated)
+}
+
+// rerunAfterPredecessor re-runs the task once its predecessor commits: the predecessor's deferred sender charge
+// (pre-Amsterdam) lands only at commit, so waking on its validation could repeat the same failure.
+func (pt *poolTask) rerunAfterPredecessor() bool {
+	pt.reruns++
+	return pt.waitThen(pt.tv.Index-1, psReexec)
 }
 
 func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
@@ -271,14 +278,14 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
-		return pt.rerunAfter(tv.Index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
 		if finalExec {
 			pt.send(p, result)
 			return false
 		}
-		return pt.rerunAfter(tv.Index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
@@ -306,7 +313,7 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	if pt.pending {
 		pt.pending = false
 		pt.mu.Unlock()
-		return pt.rerunAfter(pt.tv.Index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	pt.parked = true
 	pt.mu.Unlock()
