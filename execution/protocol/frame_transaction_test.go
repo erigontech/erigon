@@ -1005,10 +1005,10 @@ func TestFrameTransactionFeeSettlement(t *testing.T) {
 			wantPayerBalance: 9_872_995, wantCoinbaseBalance: 76_203, wantBurnBalance: 50_802,
 		},
 		{
-			name: "calldata floor plus state gas", dataLen: 512,
+			name: "encoded frame floor plus state gas", dataLen: 512,
 			code:         program.New().Sstore(0, 1).Sstore(0, 0).Sstore(1, 1).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 46_193, State: 97_920}, wantReceiptGas: 144_113, wantRefund: 10_000,
-			wantPayerBalance: 9_279_435, wantCoinbaseBalance: 432_339, wantBurnBalance: 288_226,
+			wantBlockGas: mdgas.MdGas{Execution: 49_952, State: 97_920}, wantReceiptGas: 147_872, wantRefund: 10_000,
+			wantPayerBalance: 9_260_640, wantCoinbaseBalance: 443_616, wantBurnBalance: 295_744,
 		},
 		{
 			name: "blob fee survives storage refund", blob: true,

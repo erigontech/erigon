@@ -302,8 +302,8 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 }
 
 // GasLimits includes transaction overhead in the execution limit and sums state
-// limits separately. The calldata floor raises only the execution limit; neither
-// dimension can borrow capacity from the other.
+// limits separately. The floor on encoded frame bytes raises only the execution
+// limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
 	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
 	addData := func(data []byte) {
@@ -322,6 +322,7 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
+		args.EncodedFramesLen += uint64(frame.encodingSize())
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
@@ -441,21 +442,24 @@ func (tx *FrameTransaction) EncodeRLP(w io.Writer) error {
 	return rlp.Encode(w, payload.Bytes())
 }
 
+func (frame *Frame) encodingSize() int {
+	targetSize := 1
+	if frame.Target != nil {
+		targetSize += len(*frame.Target)
+	}
+	size := rlp.U64Len(uint64(frame.Mode)) + rlp.U64Len(uint64(frame.Flags)) + targetSize
+	size += rlp.ListLen(rlp.U64Len(frame.Limits.Execution) + rlp.U64Len(frame.Limits.State))
+	size += rlp.Uint256Len(frame.Value) + rlp.StringLen(frame.Data)
+	return rlp.ListLen(size)
+}
+
 func (tx *FrameTransaction) EncodingSize() int {
 	payloadSize := rlp.Uint256Len(tx.ChainID) + rlp.ListLen(0) // chain ID and empty nonce keys
 	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
 
 	framesSize := 0
 	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		targetSize := 1
-		if frame.Target != nil {
-			targetSize += len(*frame.Target)
-		}
-		frameSize := rlp.U64Len(uint64(frame.Mode)) + rlp.U64Len(uint64(frame.Flags)) + targetSize
-		frameSize += rlp.ListLen(rlp.U64Len(frame.Limits.Execution) + rlp.U64Len(frame.Limits.State))
-		frameSize += rlp.Uint256Len(frame.Value) + rlp.StringLen(frame.Data)
-		framesSize += rlp.ListLen(frameSize)
+		framesSize += tx.Frames[i].encodingSize()
 	}
 	payloadSize += rlp.ListLen(framesSize)
 
