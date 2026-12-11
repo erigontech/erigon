@@ -19,6 +19,7 @@ package compose
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
@@ -95,11 +97,44 @@ type harness struct {
 	heads  *testHeads
 	blocks testBlocks
 	client composepb.ComposeClient
+
+	mu sync.Mutex
+	// imported are the blocks imported, in order; rejected and refused
+	// the blocks the node refuses and the transactions the sequencer
+	// refuses.
+	imported []common.Hash
+	rejected map[common.Hash]bool
+	refused  map[common.Hash]bool
+}
+
+// testGasLimit is the gas limit of the blocks the sequencer asks for.
+const testGasLimit = 30_000_000
+
+// inputs returns the header inputs of the block on parent.
+func inputs(parent *types.Header) deriver.HeaderInputs {
+	return deriver.HeaderInputs{Number: parent.Number.Uint64() + 1, ParentHash: parent.Hash(), Time: parent.Time + 2, GasLimit: testGasLimit}
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	h := &harness{remote: NewRemote(testConfig.RollupID, log.New()), heads: newTestHeads(), blocks: testBlocks{}}
+	h := &harness{heads: newTestHeads(), blocks: testBlocks{}, rejected: map[common.Hash]bool{}, refused: map[common.Hash]bool{}}
+	h.remote = NewRemote(RemoteConfig{
+		RollupID: testConfig.RollupID, Timeout: 2 * time.Second, Inputs: inputs,
+		Refused: func(hash common.Hash, _ uint64) bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.refused[hash]
+		},
+		Import: func(_ context.Context, b *types.Block) error {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.imported = append(h.imported, b.Hash())
+			if h.rejected[b.Hash()] {
+				return fmt.Errorf("%w: block %d", deriver.ErrRejected, b.NumberU64())
+			}
+			return nil
+		},
+	}, log.New())
 	h.server = NewServer(testConfig, common.Address{0x5e}, h.heads, h.blocks, h.remote, log.New())
 	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -244,10 +279,10 @@ func TestTicketAfterItsParentsHead(t *testing.T) {
 	require.Equal(t, chain[0].Hash(), headOf(t, next(t, stream)))
 	ticket := func(parent *types.Block, within time.Duration) uint64 {
 		n, hash := parent.NumberU64(), parent.Hash()
-		return h.remote.issue(&composepb.Ticket{
-			Parent: &composepb.BlockRef{Number: &n, Hash: hash[:]},
-			Kind:   &composepb.Ticket_Live{Live: &composepb.Unit{}},
-		}, time.Now().Add(within))
+		tk := &composepb.Ticket{Parent: &composepb.BlockRef{Number: &n, Hash: hash[:]}, Kind: &composepb.Ticket_Live{Live: &composepb.Unit{}}}
+		o, reason := h.remote.issueTicket(tk, false, inputs(parent.Header()), time.Now().Add(within), within)
+		require.NotNil(t, o, reason)
+		return tk.GetId()
 	}
 	id := ticket(chain[1], time.Minute)
 	h.heads.sign(chain[1])

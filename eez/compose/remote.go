@@ -17,14 +17,37 @@
 package compose
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/execution/types"
 )
+
+// DefaultTicketTimeout is the default RemoteConfig.Timeout.
+const DefaultTicketTimeout = 500 * time.Millisecond
+
+// RemoteConfig sets the composers of a sequencer.
+type RemoteConfig struct {
+	RollupID uint64
+	// Timeout bounds the wait for a Live, Future or plain Sync block's
+	// answers; zero is DefaultTicketTimeout.
+	Timeout time.Duration
+	// Inputs returns the header inputs of the block on parent.
+	Inputs func(parent *types.Header) deriver.HeaderInputs
+	// Refused reports a transaction this sequencer refuses in a block on
+	// parent, a block's number.
+	Refused func(hash common.Hash, parent uint64) bool
+	// Import imports block without moving the head, failing
+	// deriver.ErrRejected for a block the node refuses.
+	Import func(ctx context.Context, block *types.Block) error
+}
 
 // Remote is the sequencer's composers: the composer processes subscribed to
 // it, up to MaxComposers, each in a session of its own, asked for blocks with
@@ -34,23 +57,28 @@ type Remote struct {
 	// instance is chosen at random when the process starts; answers and
 	// acknowledgements naming another are refused.
 	instance Instance
-	rollupID uint64
+	cfg      RemoteConfig
 	logger   log.Logger
 
 	mu       sync.Mutex
 	sessions sessions
-	// lastTicket is the id of the last ticket issued; the first is 1. open
-	// is the ticket being answered, zero for none.
-	lastTicket, open uint64
+	// lastTicket is the id of the last ticket issued; the first is 1.
+	lastTicket uint64
+	openTicket *openTicket
+	// closed are the closed tickets, oldest first.
+	closed []closedTicket
 	// pushed is closed when an outcome or dispose frame is pushed to any
 	// session, or a subscription is ended, then replaced: each writer looks
 	// at its own session then.
 	pushed chan struct{}
 }
 
-// NewRemote returns the composers of rollupID's sequencer.
-func NewRemote(rollupID uint64, logger log.Logger) *Remote {
-	r := &Remote{rollupID: rollupID, logger: logger, pushed: make(chan struct{})}
+// NewRemote returns the composers of the sequencer of cfg.
+func NewRemote(cfg RemoteConfig, logger log.Logger) *Remote {
+	if cfg.Timeout == 0 {
+		cfg.Timeout = DefaultTicketTimeout
+	}
+	r := &Remote{cfg: cfg, logger: logger, pushed: make(chan struct{})}
 	_, _ = rand.Read(r.instance[:])
 	return r
 }
@@ -118,7 +146,7 @@ func (r *Remote) pushFrame(composer Instance, numbering uint64, f *composepb.Fra
 			"composer", composer, "numbering", numbering)
 		return 0, false
 	}
-	seq, ok := s.outbox.push(r.rollupID, f)
+	seq, ok := s.outbox.push(r.cfg.RollupID, f)
 	if !ok {
 		r.sessions.refuse(composer)
 		s.end(fmt.Sprintf("this composer process left %d outcome and dispose frames unacknowledged and missed the ones after; restart it", MaxUnacknowledged))
@@ -132,31 +160,11 @@ func (r *Remote) pushFrame(composer Instance, numbering uint64, f *composepb.Fra
 	return seq, ok
 }
 
-// issue opens t, numbered as the next ticket, and queues it for every
-// connected session's writer, due by deadline; it returns its id.
-func (r *Remote) issue(t *composepb.Ticket, deadline time.Time) uint64 {
-	r.mu.Lock()
-	r.lastTicket++
-	id := r.lastTicket
-	t.Id, r.open = &id, id
-	var skipped []string
-	for _, s := range r.sessions.connected() {
-		if reason := s.queue(ticketOut{ticket: t, deadline: deadline}); reason != "" {
-			skipped = append(skipped, s.name+": "+reason)
-		}
-	}
-	r.mu.Unlock()
-	for _, reason := range skipped {
-		r.logger.Warn("[eez] ticket not queued for a composer", "event", "eez.sequencer.composer.ticket_not_queued", "ticket", id, "reason", reason)
-	}
-	return id
-}
-
 // isOpen reports whether ticket id is being answered.
 func (r *Remote) isOpen(id uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.open == id
+	return r.openTicket != nil && r.openTicket.ticket.GetId() == id
 }
 
 // isCurrent reports whether subscription id is its session's latest and open.

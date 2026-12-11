@@ -145,6 +145,11 @@ func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStre
 	return w.run(welcome)
 }
 
+// Submit takes a composer's answer to a ticket.
+func (s *Server) Submit(_ context.Context, a *composepb.Answer) (*composepb.SubmitReply, error) {
+	return s.remote.answer(a), nil
+}
+
 // Acknowledge drops the frames a composer process applied.
 func (s *Server) Acknowledge(_ context.Context, a *composepb.Acknowledgement) (*composepb.Unit, error) {
 	var sequencer Instance
