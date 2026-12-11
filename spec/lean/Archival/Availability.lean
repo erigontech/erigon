@@ -224,6 +224,40 @@ theorem an_arriving_member_does_not_change_the_verdict
     verdict (st ++ [(s, Presence.arriving)]) = verdict st := by
   simp [verdict, an_arriving_member_is_not_settled]
 
+/-- Whether a member covers the coordinate a read asks about. -/
+def covers (s : Span) (c : Boundary) : Bool :=
+  decide (s.start ≤ c) && decide (c < s.stop)
+
+/-- What the level reports **about a coordinate**, which is the question this
+    file opens by naming and `verdict` does not take. Dropping a transient is
+    sound only for a coordinate the transient does not cover; for one it does,
+    the settled listing looks complete and answers from state that is about to
+    change, which is the invention in a third form. -/
+def verdictAt (st : Staged) (c : Boundary) : Answer :=
+  if st.any (fun m => m.2 == Presence.arriving && covers m.1 c) then Answer.unreadable
+  else verdict st
+
+/-- **A transient the read does not reach does not change the verdict.** This is
+    the coordinate-bearing form of `an_arriving_member_does_not_change_the_verdict`,
+    and the hypotheses are what that statement left implicit. -/
+theorem an_arriving_member_clear_of_the_coordinate_does_not_change_the_verdict
+    (st : Staged) (s : Span) (c : Boundary)
+    (hclear : covers s c = false)
+    (hnone : st.any (fun m => m.2 == Presence.arriving && covers m.1 c) = false) :
+    verdictAt (st ++ [(s, Presence.arriving)]) c = verdictAt st c := by
+  simp [verdictAt, List.any_append, hnone, hclear,
+    an_arriving_member_does_not_change_the_verdict]
+
+/-- **A transient covering the coordinate reads unreadable.** A level asked
+    about a coordinate a member is still arriving at cannot answer from the
+    settled listing: that listing is contiguous below the transient, so it
+    reports `value` for a coordinate no level can show. Refusing is the only
+    answer that is not an invention. -/
+theorem an_arriving_member_covering_the_coordinate_is_unreadable
+    (st : Staged) (s : Span) (c : Boundary) (hcov : covers s c = true) :
+    verdictAt (st ++ [(s, Presence.arriving)]) c = Answer.unreadable := by
+  simp [verdictAt, hcov]
+
 /-- **A hole reads unreadable, never absent.** The members below the hole are
     there; a level that answers `absent` has reported on bytes it holds. -/
 theorem a_hole_reads_unreadable_not_absent (st : Staged)

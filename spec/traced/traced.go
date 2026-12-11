@@ -54,12 +54,12 @@ type Translation struct {
 //
 // The code is [github.com/erigontech/erigon/db/downloader.FilterManifestByServable].
 //
-// Code hash 997bfa92e427c6e2; no test runs it.
+// Code hash 997bfa92e427c6e2; a test runs it.
 var DownloaderFilterManifestByServable = Translation{
 	File:     "db/downloader/chaintoml_v2_servable_filter.go",
 	Decl:     "FilterManifestByServable",
 	Hash:     "997bfa92e427c6e2",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []string{
 		"Quorum.mayAdvertise",
 	},
@@ -72,12 +72,12 @@ var DownloaderFilterManifestByServable = Translation{
 //   - Residency.a_lapsed_lease_stops_counting, in spec/lean/Archival/Residency.lean
 //   - Residency.pieceResident, in spec/lean/Archival/Residency.lean
 //
-// Code hash 63cf0f6af491d444; no test runs it.
+// Code hash 63cf0f6af491d444; a test runs it.
 var DownloaderResidencyDocHolds = Translation{
 	File:     "db/downloader/residency.go",
 	Decl:     "ResidencyDoc.holds",
 	Hash:     "63cf0f6af491d444",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []string{
 		"Residency.a_lapsed_lease_stops_counting",
 		"Residency.pieceResident",
@@ -92,12 +92,12 @@ var DownloaderResidencyDocHolds = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.BuildResidency].
 //
-// Code hash faaaffdbbfa178ea; no test runs it.
+// Code hash faaaffdbbfa178ea; a test runs it.
 var DownloaderBuildResidency = Translation{
 	File:     "db/downloader/residency_build.go",
 	Decl:     "BuildResidency",
 	Hash:     "faaaffdbbfa178ea",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []string{
 		"Residency.Holding",
 	},
@@ -111,12 +111,12 @@ var DownloaderBuildResidency = Translation{
 //   - Residency.leaseEnd, in spec/lean/Archival/Residency.lean
 //   - Residency.same_period_same_lease, in spec/lean/Archival/Residency.lean
 //
-// Code hash d3a25f64ae468b5b; no test runs it.
+// Code hash d3a25f64ae468b5b; a test runs it.
 var DownloaderResidencyLeaseEnd = Translation{
 	File:     "db/downloader/residency_publish.go",
 	Decl:     "residencyLeaseEnd",
 	Hash:     "d3a25f64ae468b5b",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []string{
 		"Residency.a_lease_outlasts_its_period",
 		"Residency.leaseEnd",
@@ -133,12 +133,12 @@ var DownloaderResidencyLeaseEnd = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ResidencyView.Holders].
 //
-// Code hash a3364d66b2e8cc80; no test runs it.
+// Code hash a3364d66b2e8cc80; a test runs it.
 var DownloaderResidencyViewHolders = Translation{
 	File:     "db/downloader/residency_view.go",
 	Decl:     "ResidencyView.Holders",
 	Hash:     "a3364d66b2e8cc80",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []string{
 		"Residency.a_lapsed_lease_stops_counting",
 		"Residency.pieceResident",
@@ -604,12 +604,12 @@ var StateAdmittedAbove = Translation{
 //   - Retention.an_archive_keeps_everything, in spec/lean/Archival/Retention.lean
 //   - Retention.frontierOf, in spec/lean/Archival/Retention.lean
 //
-// Code hash 47ece914500a8cdf; the profile that produced this record does not describe it.
+// Code hash 47ece914500a8cdf; a test runs it.
 var StagedsyncHistoryRetireCutoffs = Translation{
 	File:     "execution/stagedsync/stage_execute.go",
 	Decl:     "historyRetireCutoffs",
 	Hash:     "47ece914500a8cdf",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Retention.a_bounded_class_keeps_only_its_window",
 		"Retention.an_archive_keeps_everything",
@@ -626,12 +626,12 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/manifest_exchange.CanonicalValidator].
 //
-// Code hash 2b36702afaf977d0; the profile that produced this record does not describe it.
+// Code hash 2b36702afaf977d0; a test runs it.
 var ManifestexchangeCanonicalValidator = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "CanonicalValidator",
 	Hash:     "2b36702afaf977d0",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Quorum.offer_does_not_confer_quorum",
 	},
@@ -649,12 +649,12 @@ var ManifestexchangeCanonicalValidator = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitArgs].
 //
-// Code hash e3221ab442c836da; the profile that produced this record does not describe it.
+// Code hash e3221ab442c836da; a test runs it.
 var SnapshotauthAdmitArgs = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitArgs",
 	Hash:     "e3221ab442c836da",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.a_reference_the_grant_does_not_name_is_refused",
 		"Admission.an_override_never_widens",
@@ -676,12 +676,12 @@ var SnapshotauthAdmitArgs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitKeyPolicy].
 //
-// Code hash db71cec3ba193bab; the profile that produced this record does not describe it.
+// Code hash db71cec3ba193bab; a test runs it.
 var SnapshotauthAdmitKeyPolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitKeyPolicy",
 	Hash:     "db71cec3ba193bab",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.a_reference_the_grant_does_not_name_is_refused",
 		"Admission.an_override_never_widens",
@@ -703,12 +703,12 @@ var SnapshotauthAdmitKeyPolicy = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitPermitsKey].
 //
-// Code hash 88756d7eba159258; the profile that produced this record does not describe it.
+// Code hash 88756d7eba159258; a test runs it.
 var SnapshotauthAdmitPermitsKey = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitPermitsKey",
 	Hash:     "88756d7eba159258",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.a_reference_the_grant_does_not_name_is_refused",
 		"Admission.an_override_never_widens",
@@ -730,12 +730,12 @@ var SnapshotauthAdmitPermitsKey = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.EvaluatePolicy].
 //
-// Code hash 61d125b1710d1819; the profile that produced this record does not describe it.
+// Code hash 61d125b1710d1819; a test runs it.
 var SnapshotauthEvaluatePolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "EvaluatePolicy",
 	Hash:     "61d125b1710d1819",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.a_reference_the_grant_does_not_name_is_refused",
 		"Admission.an_override_never_widens",
@@ -775,12 +775,12 @@ var SnapshotauthCapAdmit = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.DIDURL].
 //
-// Code hash 29b92323d4409bd9; the profile that produced this record does not describe it.
+// Code hash 29b92323d4409bd9; a test runs it.
 var ScidDIDURL = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "DIDURL",
 	Hash:     "29b92323d4409bd9",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.KeyRef",
 		"Admission.holder",
@@ -796,12 +796,12 @@ var ScidDIDURL = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.ParseDIDURL].
 //
-// Code hash d571fb594fbd79e1; the profile that produced this record does not describe it.
+// Code hash d571fb594fbd79e1; a test runs it.
 var ScidParseDIDURL = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "ParseDIDURL",
 	Hash:     "d571fb594fbd79e1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.KeyRef",
 		"Admission.holder",
@@ -817,12 +817,12 @@ var ScidParseDIDURL = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.ValidKeyID].
 //
-// Code hash abbad6a9be3d338f; the profile that produced this record does not describe it.
+// Code hash abbad6a9be3d338f; a test runs it.
 var ScidValidKeyID = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "ValidKeyID",
 	Hash:     "abbad6a9be3d338f",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []string{
 		"Admission.KeyRef",
 		"Admission.holder",

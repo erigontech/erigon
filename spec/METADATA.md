@@ -79,6 +79,22 @@ number either — see requirement 1.
    is storage answering a question only execution can answer, and that is the
    shape every defect here has taken.
 
+7. **A read at an admitted coordinate is reproducible.** Two reads of one
+   coordinate, from inputs that have not changed, give one answer. The archival
+   rules model every level's answer as a function of its inputs, so this is
+   assumed throughout and stated nowhere, and nothing measures it. *Not done* —
+   and it is the requirement a soak failure has already exercised: after a
+   shallow unwind, re-execution computed two different state roots for one block
+   while the read frontiers were whole, so the fault was in the value computed at
+   an admitted coordinate rather than in which coordinates were admitted.
+
+   This is execution's requirement, not storage's. The archival rules say which
+   coordinates a level may answer about and what it may say; they have nothing to
+   say about whether the value computed at an admitted coordinate is right, or
+   the same twice. Until execution has a spec, a determinism violation cannot be
+   stated as a rule violation at all, which is why this sits here rather than in
+   `spec/lean/`.
+
 ## What is deliberately not here
 
 The formal rules. Also: how a node changes class, which spans it is asked to

@@ -6,7 +6,7 @@
       "Quorum.mayAdvertise"
     ],
     "hash": "997bfa92e427c6e2",
-    "evidence": "untested",
+    "evidence": "exercised",
     "tags": [
       "Quorum.mayAdvertise"
     ]
@@ -19,7 +19,7 @@
       "Residency.pieceResident"
     ],
     "hash": "63cf0f6af491d444",
-    "evidence": "untested"
+    "evidence": "exercised"
   },
   {
     "file": "db/downloader/residency_build.go",
@@ -28,7 +28,7 @@
       "Residency.Holding"
     ],
     "hash": "faaaffdbbfa178ea",
-    "evidence": "untested",
+    "evidence": "exercised",
     "tags": [
       "Residency.Holding"
     ]
@@ -42,7 +42,7 @@
       "Residency.same_period_same_lease"
     ],
     "hash": "d3a25f64ae468b5b",
-    "evidence": "untested",
+    "evidence": "exercised",
     "tags": [
       "Residency.leaseEnd"
     ]
@@ -55,7 +55,7 @@
       "Residency.pieceResident"
     ],
     "hash": "a3364d66b2e8cc80",
-    "evidence": "untested",
+    "evidence": "exercised",
     "tags": [
       "Residency.pieceResident"
     ]
@@ -308,7 +308,7 @@
       "Retention.frontierOf"
     ],
     "hash": "47ece914500a8cdf",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -317,7 +317,7 @@
       "Quorum.offer_does_not_confer_quorum"
     ],
     "hash": "2b36702afaf977d0",
-    "evidence": "unmeasured",
+    "evidence": "exercised",
     "tags": [
       "Quorum.offer_does_not_confer_quorum"
     ]
@@ -333,7 +333,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "e3221ab442c836da",
-    "evidence": "unmeasured",
+    "evidence": "exercised",
     "tags": [
       "Admission.KeyRef"
     ]
@@ -349,7 +349,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "db71cec3ba193bab",
-    "evidence": "unmeasured",
+    "evidence": "exercised",
     "tags": [
       "Admission.exercises"
     ]
@@ -365,7 +365,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "88756d7eba159258",
-    "evidence": "unmeasured",
+    "evidence": "exercised",
     "tags": [
       "Admission.exercises"
     ]
@@ -381,7 +381,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "61d125b1710d1819",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/snapshotauth/capabilities.go",
@@ -404,7 +404,7 @@
       "Admission.holder"
     ],
     "hash": "29b92323d4409bd9",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/snapshotauth/scid/didurl.go",
@@ -414,7 +414,7 @@
       "Admission.holder"
     ],
     "hash": "d571fb594fbd79e1",
-    "evidence": "unmeasured",
+    "evidence": "exercised",
     "tags": [
       "Admission.KeyRef"
     ]
@@ -427,7 +427,7 @@
       "Admission.holder"
     ],
     "hash": "abbad6a9be3d338f",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/consumer_retention.go",

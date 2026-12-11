@@ -302,6 +302,7 @@ block's own root. Each of those is now a rule.
 
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
+| `Availability.covers`, `Availability.verdictAt`, `Availability.an_arriving_member_clear_of_the_coordinate_does_not_change_the_verdict`, `Availability.an_arriving_member_covering_the_coordinate_is_unreadable` | `AVAILABILITY.md` § A verdict is about a coordinate | *unimplemented — no Go decl answers per coordinate yet* | — | **rule only** |
 | `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
 | `Availability.gapAfter`, `Availability.a_gap_is_named_by_the_absent_range`, `Availability.a_contiguous_listing_names_no_gap` | `AVAILABILITY.md` § A consequence is not a cause | `db/state/dirty_files.go` `gapReport`, `visibilityRefusal` | `calcVisibleFiles` ← every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |

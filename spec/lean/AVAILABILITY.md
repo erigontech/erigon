@@ -283,6 +283,22 @@ whose lowest member begins **above** the frontier has a gap between the two that
 the node does answer from — the refusal below the frontier is not a licence to
 start reading wherever the next member happens to begin.
 
+**A verdict is about a coordinate.** This file opens by saying a level answers
+*about a coordinate*, and `verdict` did not take one. That made
+`an_arriving_member_does_not_change_the_verdict` unconditional, and unconditional
+is too strong: dropping a transient is sound for a coordinate the transient does
+not cover, and for one it does the settled listing is contiguous below it and
+reports `value` for a coordinate no level can show. So `verdictAt` carries the
+coordinate, the sound case keeps its hypotheses in the open, and a transient
+covering the read reads `unreadable`. A rule that is too strong licenses the
+defect it was written to forbid, which is harder to see than a missing rule.
+
+What this still does not reach: whether the value computed at an admitted
+coordinate is right, or the same twice. Every answer here is a function of its
+inputs, so reproducibility is assumed by the modelling and stated nowhere. That
+belongs to execution, which has no formal spec; `spec/METADATA.md` requirement 7
+carries it.
+
 **The remnant is the evidence.** That second shape is a hole only where a member
 sits below the frontier, because a remnant is the one sign a listing carries that
 a retire pass ever reached down there. Without one the range between was never
