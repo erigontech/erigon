@@ -359,7 +359,7 @@ func DecodeTransactions(txs [][]byte) ([]Transaction, error) {
 func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
 	var hashes []common.Hash
 	for _, raw := range txs {
-		// Skip decoding transaction types that cannot contain blob hashes; the EL validates them.
+		// Skip decoding transaction types whose valid encodings cannot carry blob hashes.
 		if len(raw) > 0 {
 			if raw[0] >= rlp.EmptyListCode {
 				continue
