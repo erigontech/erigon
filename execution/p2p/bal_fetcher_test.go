@@ -221,24 +221,32 @@ func TestBALFetcherAsksOtherPeersAfterReportingOne(t *testing.T) {
 	})
 }
 
-func TestBALFetcherPenalizeIsNotBlockedByAStalledKick(t *testing.T) {
-	runBALFetcherCase(t, "stalled kick", func(t *testing.T, test *messageListenerTest) {
-		stalled, other := PeerIdFromUint64(1), PeerIdFromUint64(2)
+func TestBALFetcherPenalizeIsNotBlockedByStalledOrFailedKicks(t *testing.T) {
+	runBALFetcherCase(t, "stalled and failed kicks", func(t *testing.T, test *messageListenerTest) {
+		var stalled []PeerId
+		for i := range 16 {
+			stalled = append(stalled, *PeerIdFromUint64(uint64(i + 1)))
+		}
+		failed, other := PeerIdFromUint64(17), PeerIdFromUint64(18)
 		otherKickErr := errors.New("never kicked")
 		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-				if PeerIdFromH512(req.PeerId).Equal(stalled) {
-					<-ctx.Done()
-					return nil, ctx.Err()
+				switch peerId := PeerIdFromH512(req.PeerId); {
+				case peerId.Equal(failed):
+					return nil, errors.New("sentry unavailable")
+				case peerId.Equal(other):
+					time.Sleep(time.Millisecond)
+					otherKickErr = ctx.Err()
+					return &emptypb.Empty{}, nil
 				}
-				otherKickErr = ctx.Err()
-				return &emptypb.Empty{}, nil
+				<-ctx.Done()
+				return nil, ctx.Err()
 			}).
-			Times(2)
+			Times(len(stalled) + 2)
 		ctx, cancel := context.WithTimeout(test.ctx, time.Second)
 		defer cancel()
 		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
-		fetcher.Penalize(ctx, []PeerId{*stalled, *other})
+		fetcher.Penalize(ctx, append(stalled, *failed, *other))
 		require.NoError(t, otherKickErr)
 	})
 }
