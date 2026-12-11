@@ -213,9 +213,8 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 
 // admitBlockLocked runs the admission checks of a block under the write lock. on_tick runs before on_block, but a
 // tick stores the time before it runs or defers its slot starts, so they run here first: their checkpoint promotion
-// can move the finalized checkpoint the block has to descend from, and the votes they release count in the head
-// before the block. A tick can also advance the time during the checks, so the checks run again until the store slot
-// stays the same.
+// can move the finalized checkpoint the block has to descend from. A tick can also advance the time during the checks,
+// so the checks run again until the store slot stays the same.
 func (f *ForkChoiceStore) admitBlockLocked(block *cltypes.SignedBeaconBlock, rejectEquivocation, requireEngineAcceptance bool) (common.Hash, clparams.StateVersion, error) {
 	for {
 		slot := f.runSlotStartsToStoreSlotLocked()
