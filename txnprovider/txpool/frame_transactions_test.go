@@ -3170,7 +3170,9 @@ func TestFramePoolReplacementIncreasesGasBudget(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 
 	replacement := framePoolSlot(t, sender, 15, 150).Txn.(*types.FrameTransaction)
-	replacement.Frames[0].Limits.Execution += first.GetGas()
+	intrinsic, _, _, err := replacement.GasLimits()
+	require.NoError(t, err)
+	replacement.Frames[0].Limits.Execution = 2*first.GetGas() - intrinsic
 	txns.Txns[0] = framePoolSlotFromTransaction(t, replacement)
 	require.Equal(t, 2*first.GetGas(), txns.Txns[0].GetGas())
 	reasons, err = pool.AddLocalTxns(ctx, txns)

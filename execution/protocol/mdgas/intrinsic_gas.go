@@ -68,6 +68,7 @@ func (r IntrinsicGasCalcResult) ExceedsExecutionGasCap(isAmsterdam bool) bool {
 
 type FrameIntrinsicGasCalcArgs struct {
 	FramesLen         uint64
+	EncodedFramesLen  uint64 // Sum of the RLP-encoded frame lengths, excluding the enclosing list prefix.
 	ValueTransfersLen uint64
 	DataLen           uint64
 	DataNonZeroLen    uint64
@@ -75,12 +76,13 @@ type FrameIntrinsicGasCalcArgs struct {
 
 // CalcFrameIntrinsicGas charges transaction overhead before any frame executes.
 func CalcFrameIntrinsicGas(args FrameIntrinsicGasCalcArgs) IntrinsicGasCalcResult {
+	const floorGasPerByte = params.TxTotalCostFloorPerTokenEIP7976 * params.TxStandardTokensPerByte
 	base := params.FrameIntrinsicGas + params.FrameOverheadGas*args.FramesLen
 	base += args.ValueTransfersLen * params.TxValueCostEIP2780
 	dataGas := (args.DataLen-args.DataNonZeroLen)*params.TxDataZeroGas + args.DataNonZeroLen*params.TxDataNonZeroGasEIP2028
 	return IntrinsicGasCalcResult{
 		ExecutionGas: base + dataGas,
-		FloorGasCost: base + params.TxTotalCostFloorPerTokenEIP7976*params.TxStandardTokensPerByte*args.DataLen,
+		FloorGasCost: params.FrameIntrinsicGas + floorGasPerByte*args.EncodedFramesLen,
 	}
 }
 

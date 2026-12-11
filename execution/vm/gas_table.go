@@ -785,7 +785,7 @@ func gasProofStaticCall(evm *EVM, call *CallContext, gas mdgas.MdGas, memorySize
 	to := evm.intraBlockState.InternAddress(call.Stack.back(1))
 	p, active := evm.precompile(to)
 	if _, stateful := p.(StatefulPrecompiledContract); !active || stateful {
-		return mdgas.MdGasCost{}, ErrWriteProtection
+		return mdgas.MdGasCost{}, ErrProofStaticCallTarget
 	}
 	// Every eligible precompile starts warm in the proof's private access set.
 	return gasStaticCall(evm, call, gas, memorySize)
