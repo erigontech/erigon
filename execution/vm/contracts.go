@@ -621,10 +621,10 @@ var modExpInversions = []modExpInversion{
 	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
 	newModExpInversion(bn254fp.Modulus(), func(b []byte) [32]byte { var x bn254fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
 	newModExpInversion(fr.Modulus(), func(b []byte) [32]byte { var x fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
-	newModExpInversion(secp256k1fp.Modulus(), func(b []byte) [32]byte { var x secp256k1fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
-	newModExpInversion(secp256k1fr.Modulus(), func(b []byte) [32]byte { var x secp256k1fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
-	newModExpInversion(p256fp.Modulus(), func(b []byte) [32]byte { var x p256fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
-	newModExpInversion(p256fr.Modulus(), func(b []byte) [32]byte { var x p256fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	bigModExpInversion(secp256k1fp.Modulus()),
+	bigModExpInversion(secp256k1fr.Modulus()),
+	bigModExpInversion(p256fp.Modulus()),
+	bigModExpInversion(p256fr.Modulus()),
 }
 
 type modExpInversion struct {
@@ -634,6 +634,16 @@ type modExpInversion struct {
 
 func newModExpInversion(p *big.Int, inverse func(base []byte) [32]byte) modExpInversion {
 	return modExpInversion{mod: p.Bytes(), exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(), inverse: inverse}
+}
+
+// bigModExpInversion inverts with math/big, which the gnark elements of these fields call anyway.
+func bigModExpInversion(p *big.Int) modExpInversion {
+	return newModExpInversion(p, func(b []byte) (out [32]byte) {
+		if x := new(big.Int).ModInverse(new(big.Int).SetBytes(b), p); x != nil {
+			x.FillBytes(out[:])
+		}
+		return out
+	})
 }
 
 // modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
@@ -699,16 +709,12 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// Allocate the result buffer once, zero-filled.
 	result := make([]byte, modLen)
 	smallExp := len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1])
-	inverse := modExpInverse(exp, mod)
 	switch {
 	case !bitutil.TestBytes(mod[:len(mod)-1]) && mod[len(mod)-1] <= 1:
 		// Leave the result as zero for mod 0 (undefined) and 1
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case inverse != nil:
-		out := inverse(base)
-		copy(result[modLen-32:], out[:])
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
@@ -726,7 +732,12 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 		m.SetBytes(mod)
 		b.ExpMod(&b, &e, &m).WriteToSlice(result)
 	default:
-		evmone.ModExp(result, base, exp, mod)
+		if inverse := modExpInverse(exp, mod); inverse != nil {
+			out := inverse(base)
+			copy(result[modLen-32:], out[:])
+		} else {
+			evmone.ModExp(result, base, exp, mod)
+		}
 	}
 	return result, nil
 }

@@ -36,6 +36,13 @@ import (
 	"testing"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	secp256k1fp "github.com/consensys/gnark-crypto/ecc/secp256k1/fp"
+	secp256k1fr "github.com/consensys/gnark-crypto/ecc/secp256k1/fr"
+	p256fp "github.com/consensys/gnark-crypto/ecc/secp256r1/fp"
+	p256fr "github.com/consensys/gnark-crypto/ecc/secp256r1/fr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -827,11 +834,21 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 }
 
 func modExpInput(base, exp, mod []byte) []byte {
-	in := make([]byte, 96, 96+len(base)+len(exp)+len(mod))
+	in := make([]byte, modExpHeaderLength, modExpHeaderLength+len(base)+len(exp)+len(mod))
 	binary.BigEndian.PutUint64(in[24:32], uint64(len(base)))
 	binary.BigEndian.PutUint64(in[56:64], uint64(len(exp)))
 	binary.BigEndian.PutUint64(in[88:96], uint64(len(mod)))
 	return append(append(append(in, base...), exp...), mod...)
+}
+
+func TestModExpInverseKnownPrimes(t *testing.T) {
+	for _, p := range []*big.Int{bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), secp256k1fp.Modulus(),
+		secp256k1fr.Modulus(), p256fp.Modulus(), p256fr.Modulus()} {
+		exp := new(big.Int).Sub(p, big.NewInt(2)).Bytes()
+		for _, pad := range []int{0, 1, 32, 992} {
+			require.NotNil(t, modExpInverse(append(make([]byte, pad), exp...), append(make([]byte, pad), p.Bytes()...)), "p %x pad %d", p, pad)
+		}
+	}
 }
 
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
@@ -844,7 +861,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(full(n, 0xa7), []byte{1, 0, 1}, append([]byte{0x80}, make([]byte, n-1)...))
 	}
 	for _, inv := range modExpInversions {
-		for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(512, 0xa7), inv.exp, inv.mod} {
+		for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(1024, 0xa7), inv.exp, inv.mod} {
 			f.Add(base, inv.exp, inv.mod)
 		}
 		pad := make([]byte, 32)
@@ -855,6 +872,9 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(full(32, 0xa7), inv.exp, new(big.Int).Add(p, big.NewInt(2)).Bytes())
 		f.Add(full(32, 0xa7), append([]byte{1}, inv.exp...), inv.mod)
 		f.Add(full(32, 0xa7), inv.exp, append([]byte{1}, inv.mod...))
+		high := []byte{1, 0, 0, 0, 0, 0, 0, 0}
+		f.Add([]byte{2}, append(high, inv.exp...), inv.mod)
+		f.Add([]byte{2}, inv.exp, append(high, inv.mod...))
 	}
 	for _, n := range []int{16, 24, 32} {
 		f.Add(full(32, 0xff), []byte{0xa7}, full(n, 0xc4))
@@ -866,7 +886,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 	}
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
-		if len(base) > 512 || len(exp) > 512 || len(mod) > 512 {
+		if len(base) > 1024 || len(exp) > 512 || len(mod) > 512 {
 			return
 		}
 		got, err := p.Run(modExpInput(base, exp, mod))
