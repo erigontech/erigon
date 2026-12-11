@@ -131,7 +131,7 @@ Flags:
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
       --txpool.commit.every duration       How often transactions should be committed to the storage (default 15s)
       --txpool.globalbasefeeslots int      Maximum number of non-executable transactions where only not enough baseFee (default 30000)
-      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 30000)
+      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 10000)
       --txpool.globalslots int             Maximum number of executable transaction slots for all accounts (default 10000)
       --txpool.gossip.disable              Disabling p2p gossip of txs. Any txs received by p2p - will be dropped. Some networks like 'Optimism execution engine'/'Optimistic Rollup' - using it to protect against MEV attacks
       --txpool.pricebump uint              Price bump percentage to replace an already existing transaction (default 10)

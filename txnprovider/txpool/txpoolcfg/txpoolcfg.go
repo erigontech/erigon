@@ -69,7 +69,7 @@ var DefaultConfig = Config{
 
 	PendingSubPoolLimit: 10_000,
 	BaseFeeSubPoolLimit: 30_000,
-	QueuedSubPoolLimit:  30_000,
+	QueuedSubPoolLimit:  10_000,
 
 	MinFeeCap:          1,
 	AccountSlots:       16,   // TODO: to choose right value (16 to be compatible with Geth)

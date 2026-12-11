@@ -786,10 +786,15 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
+// AppendAllAnnouncements skips queued txns: they cannot be included until their sender's state changes,
+// and promote announces them when they first enter pending.
 func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	for hash, txn := range p.byHash {
+		if txn.currentSubPool == QueuedSubPool {
+			continue
+		}
 		types = append(types, txn.TxnSlot.TxType())
 		sizes = append(sizes, txn.TxnSlot.Size)
 		hashes = append(hashes, hash...)
