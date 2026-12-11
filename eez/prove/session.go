@@ -537,9 +537,15 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 	if c.lockstep {
 		width = 1
 	}
+	// Between two requests the pipeline waits for the prover's replies: the
+	// prover's delay, not the node's.
+	var waited time.Duration
+	last := time.Now()
 	return c.exchange(ctx, a, s.id, s.epoch, width, n, func(ctx context.Context, i int) (*pending, error) {
+		waited += time.Since(last)
+		defer func() { last = time.Now() }()
 		if i == n-1 {
-			if late := time.Since(start); !start.IsZero() && late > 0 {
+			if late := time.Since(start) - waited; !start.IsZero() && late > 0 {
 				return nil, fmt.Errorf("%w: blocks ready %v past it", ErrTooLate, late.Round(time.Millisecond))
 			}
 			return &pending{frame: &provepb.ClientFrame{Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{

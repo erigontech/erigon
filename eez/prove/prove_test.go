@@ -768,6 +768,34 @@ func TestProveByCutoffOnAKeptStream(t *testing.T) {
 	require.Equal(t, 1, p.streams)
 }
 
+// TestProveByCutoffAfterTheProversDelay: blocks ready by the start go to
+// Finalize even when the prover's replies hold the pipeline past it, one
+// request at a time or a window past depth: the delay is the prover's.
+func TestProveByCutoffAfterTheProversDelay(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		lockstep bool
+		blocks   int
+		delay    time.Duration
+	}{{"lockstep", true, 3, 300 * time.Millisecond}, {"past depth", false, 12, 60 * time.Millisecond}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := anchor402(t)
+			w := f.long(c.blocks)
+			p := &prover{answer: f.proves, reply: func(_ int, fr *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+				if b := fr.GetBlock(); b != nil && (!c.lockstep || b.Data.Number == w.To) {
+					time.Sleep(c.delay)
+				}
+				return r, nil
+			}}
+			cl := dial(t, serve(t, p), f)
+			cl.lockstep = c.lockstep
+			_, err := cl.ProveBy(t.Context(), w, time.Now().Add(200*time.Millisecond), 5*time.Second)
+			require.NotErrorIs(t, err, ErrTooLate)
+			require.NotNil(t, p.finalized())
+		})
+	}
+}
+
 // TestProveByRetries: a retry after a transient refusal finalizes again on
 // the session the first attempt filled, sending no block again.
 func TestProveByRetries(t *testing.T) {
