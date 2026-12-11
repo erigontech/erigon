@@ -3560,7 +3560,8 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	if isGloas {
 		discardHead := a.forkchoiceStore.ApplyGloasHeadVerdict(executionHead, engineReportedValid, err)
 		if discardHead {
-			return err
+			// The block is stored. Canonical fork choice owns the next execution head update.
+			return nil
 		}
 		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
 	}

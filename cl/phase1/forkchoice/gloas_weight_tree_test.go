@@ -263,10 +263,11 @@ func (g *countingHeadForkGraph) GetCurrentJustifiedCheckpoint(root common.Hash) 
 
 type headSnapshotForkGraph struct {
 	*getFinalizedExecutionHashForkGraph
-	onGetBlock func()
-	invalid    map[common.Hash]bool
-	noEnvelope map[common.Hash]bool
-	rejected   map[common.Hash]bool
+	onGetBlock       func()
+	invalid          map[common.Hash]bool
+	noEnvelope       map[common.Hash]bool
+	acceptedPayloads map[common.Hash]bool
+	rejected         map[common.Hash]bool
 }
 
 func (g *headSnapshotForkGraph) IsBlockInvalid(root common.Hash) bool {
@@ -292,6 +293,10 @@ func (g *headSnapshotForkGraph) HasEnvelope(root common.Hash) bool {
 }
 
 func (g *headSnapshotForkGraph) PayloadAccepted(root common.Hash) (bool, bool) {
+	if g.acceptedPayloads != nil {
+		verified, ok := g.acceptedPayloads[root]
+		return verified, ok
+	}
 	return true, g.blocks[root] != nil && !g.IsEnvelopeRejected(root)
 }
 

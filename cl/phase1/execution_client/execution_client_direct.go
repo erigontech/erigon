@@ -163,7 +163,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 
 func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	if attr == nil {
-		valid, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
 		return nil, valid, err
 	}
 	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
@@ -182,9 +182,9 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 	return encodeDirectPayloadID(id), valid, nil
 }
 
-// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
+// forkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
 // the chain up to it.
-func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+func (cc *ExecutionClientDirect) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
 	if err != nil {
 		return false, err
