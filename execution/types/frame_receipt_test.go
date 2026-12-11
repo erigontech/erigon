@@ -177,3 +177,18 @@ func TestFrameReceiptForStorageMatchesStoredLayout(t *testing.T) {
 		require.Equal(t, len(r.FrameReceipts), len(decoded.FrameReceipts), "case %d", i)
 	}
 }
+
+func TestFrameReceiptForStorageEncodeDoesNotAllocate(t *testing.T) {
+	payer := common.HexToAddress("0x1234")
+	logs := Logs{{Address: payer, Topics: []common.Hash{{1}}, Data: []byte{2}}}
+	r := &ReceiptForStorage{Type: FrameTxType, Payer: &payer, FrameReceipts: []FrameReceipt{{Status: 1, Logs: logs}, {Logs: logs}}}
+	var buf bytes.Buffer
+	buf.Grow(1024)
+	allocs := testing.AllocsPerRun(100, func() {
+		buf.Reset()
+		if err := r.EncodeRLP(&buf); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
+}
