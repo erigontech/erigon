@@ -17,6 +17,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -586,7 +587,8 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 			peerIndex++
 		}
 		eg := errgroup.Group{}
-		for _, assignment := range batchAssignments {
+		badBALPeers := make([][]PeerId, len(batchAssignments))
+		for i, assignment := range batchAssignments {
 			peerId := assignment.peerId
 			batchIndex := assignment.batchIndex
 			headerBatch := headerBatches[batchIndex]
@@ -625,7 +627,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 						balPeers = append(balPeers, peerId)
 					}
 					batchEg.Go(func() error {
-						balsResponse = bbd.balFetcher.Fetch(batchCtx, balReqs, &balPrimary, balPeers, config.BALsBatchFetchTimeout, config.BALsRequestTimeout)
+						balsResponse, badBALPeers[i] = bbd.balFetcher.Fetch(batchCtx, balReqs, &balPrimary, balPeers, config.BALsBatchFetchTimeout, config.BALsRequestTimeout)
 						return nil
 					})
 				}
@@ -674,6 +676,13 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 		err := eg.Wait()
 		if err != nil {
 			panic(err) // workers do not return errs
+		}
+		if bbd.balFetcher != nil {
+			bad := slices.Concat(badBALPeers...)
+			slices.SortFunc(bad, func(a, b PeerId) int { return bytes.Compare(a[:], b[:]) })
+			penaltyCtx, cancel := context.WithTimeout(ctx, config.BALsRequestTimeout)
+			bbd.balFetcher.Penalize(penaltyCtx, slices.Compact(bad))
+			cancel()
 		}
 		// mark peers as exhausted for those that had unsuccessful fetches
 		for _, assignment := range batchAssignments {
