@@ -325,9 +325,32 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	require.ErrorIs(t, err, eez.ErrConfig)
 	require.ErrorIs(t, err, sequencer.ErrTiming)
 	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
-	cfg.Composer.L1Front = ""
+	cfg.Composer.L1Front, cfg.Composer.ComposeListen = "", "127.0.0.1:0"
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	require.ErrorIs(t, err, sequencer.ErrTiming, "the composer processes it serves would get no ticket either")
+	cfg.Composer.ComposeListen = ""
 	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
+}
+
+// TestRemoteComposersRefuse: serving compose.v1 needs a head signer, whose
+// heads the composers follow, and a ticket timeout below the L2 block time.
+func TestRemoteComposersRefuse(t *testing.T) {
+	eez.Register()
+	cfg := &eez.SequencerConfig{
+		ProofTime: 5 * time.Second, SubmissionSlack: 500 * time.Millisecond,
+		Composer: &eez.ComposerConfig{ComposeListen: "127.0.0.1:0", TicketTimeout: 2 * time.Second},
+	}
+	_, _, err := newRemoteComposers(t.Context(), networks.Devnet.Config, cfg, nil, nil, nil, nil, log.New())
+	require.ErrorIs(t, err, eez.ErrConfig)
+	require.ErrorContains(t, err, "does not sign")
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer, err := sequencer.NewHeadSigner(sequencer.SignerConfig{Key: key, Blocks: noBlocks{}}, log.New())
+	require.NoError(t, err)
+	_, _, err = newRemoteComposers(t.Context(), networks.Devnet.Config, cfg, nil, nil, signer, nil, log.New())
+	require.ErrorIs(t, err, eez.ErrConfig)
+	require.ErrorContains(t, err, "below the L2 block time")
 }
 
 // TestFrontServerTimeouts: the front bounds a request's body read, not only

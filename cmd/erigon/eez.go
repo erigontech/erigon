@@ -28,6 +28,7 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/urfave/cli/v3"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/cmd/utils"
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/announce"
+	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
@@ -282,7 +284,7 @@ func (h firstHalt) Err() error {
 
 // newSequencer returns the sequencer of the chain of backend, producing on
 // f from the backend's txpool; one that halts closes stop.
-func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.ExecChain, f *follower.Follower, stop interface{ Close() }, cfg *eez.SequencerConfig, witnesses sequencer.Witnesses, announcements sequencer.Announcements, composer sequencer.SyncSlotComposer, held func(common.Hash) bool, logger log.Logger) (*sequencer.Service, error) {
+func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.ExecChain, f *follower.Follower, stop interface{ Close() }, cfg *eez.SequencerConfig, witnesses sequencer.Witnesses, announcements sequencer.Announcements, composer sequencer.SyncSlotComposer, builder sequencer.BlockBuilder, held func(common.Hash) bool, logger log.Logger) (*sequencer.Service, error) {
 	pool := backend.TxPool()
 	if pool == nil {
 		return nil, errors.New("the sequencer needs the txpool")
@@ -290,7 +292,7 @@ func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.Exe
 	chainConfig := backend.ChainConfig()
 	timing := sequencerTiming(chainConfig.L2.(*config.L2Config), cfg)
 	budget := daBudget(cfg, timing.K())
-	s, err := sequencer.New(chainConfig, sequencer.Config{Timing: timing, FeeRecipient: cfg.FeeRecipient, MaxDepth: cfg.MaxDepth, DABudget: budget, Witnesses: witnesses, Announcements: announcements, Composer: composer, Held: held, Refused: chain.Refusals().Refuses}, f, pool, logger)
+	s, err := sequencer.New(chainConfig, sequencer.Config{Timing: timing, FeeRecipient: cfg.FeeRecipient, MaxDepth: cfg.MaxDepth, DABudget: budget, Witnesses: witnesses, Announcements: announcements, Composer: composer, Builder: builder, Held: held, Refused: chain.Refusals().Refuses}, f, pool, logger)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
@@ -338,7 +340,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 	c := cfg.Composer
 	l2 := chainConfig.L2.(*config.L2Config)
 	timing := sequencerTiming(l2, cfg)
-	if composes(c) {
+	if composesEffects(c) {
 		// With too little time, no rich Sync ticket is issued at any slot.
 		if err := timing.CheckSyncComposeTime(); err != nil {
 			return nil, nil, fmt.Errorf("%w: --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, err)
@@ -393,7 +395,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 	}
 	k := timing.K()
 	observer := &composer.Observer{Node: node, RollupID: l2.RollupID, EEZ: l2.Registry, Every: 500 * time.Millisecond, Logger: logger}
-	if composes(c) {
+	if composesEffects(c) {
 		// Inbound entries settle in their triggers, after the posting.
 		scanner := l1.NewScanner(node, l2.Registry, l2.RollupID)
 		observer.Scan = func(ctx context.Context, block uint64) ([]l1.ScannedBatch, error) {
@@ -429,6 +431,87 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 // composes reports whether c takes cross-chain transactions, through an L1
 // or an L2 front.
 func composes(c *eez.ComposerConfig) bool { return c.L1Front != "" || c.L2Front != "" }
+
+// composesEffects reports whether the Sync blocks of c carry cross-chain
+// effects: composed in process, or by the composer processes it serves.
+func composesEffects(c *eez.ComposerConfig) bool { return composes(c) || c.ComposeListen != "" }
+
+// newRemoteComposers returns the composer processes the sequencer of chain
+// serves over compose.v1, and the server of the link at c.ComposeListen.
+// They follow the heads signer signs; inputs gives the header inputs of the
+// block on a parent.
+func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez.SequencerConfig, chain *deriver.ExecChain, f *follower.Follower, signer *sequencer.HeadSigner,
+	inputs func(*types.Header) deriver.HeaderInputs, logger log.Logger,
+) (*compose.Remote, *composeServer, error) {
+	c := cfg.Composer
+	if signer == nil {
+		return nil, nil, fmt.Errorf("%w: --%s serves the heads the sequencer signs, which this rule set's sequencer does not sign", eez.ErrConfig, eez.ComposeListenFlag.Name)
+	}
+	l2 := chainConfig.L2.(*config.L2Config)
+	if t := sequencerTiming(l2, cfg); c.TicketTimeout >= t.L2 {
+		// A composer that never answers costs every block that long.
+		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, t.L2)
+	}
+	genesis, err := chain.HeaderByNumber(ctx, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	l2ChainID := chainConfig.ChainID.Uint64()
+	remote := compose.NewRemote(compose.RemoteConfig{
+		RollupID: l2.RollupID, Timeout: c.TicketTimeout, Inputs: inputs, Refused: chain.Refusals().Refuses,
+		Import: func(ctx context.Context, block *types.Block) error {
+			// Its witness is recorded once the sequencer commits it.
+			return f.Import(ctx, block, func(kv.TemporalTx, kv.TemporalGetter) error { return nil })
+		},
+		Header: func(ctx context.Context, n uint64) (*types.Header, error) {
+			h, err := chain.HeaderByNumber(ctx, n)
+			if err == nil && h == nil {
+				err = fmt.Errorf("no canonical block %d", n)
+			}
+			return h, err
+		},
+		L1ChainID: l2.L1ChainID, L2ChainID: l2ChainID,
+	}, logger)
+	link := compose.Config{
+		RollupID: l2.RollupID, L2ChainID: l2ChainID, GenesisHash: genesis.Hash(), Registry: l2.Registry, EEZL2: protocol.EEZL2Address,
+		L1BlockTimeMs: l2.L1BlockTime * 1000, L2BlockTimeMs: l2.BlockInterval * 1000,
+		ChainSpecDigest: compose.ChainSpecDigest(genesis.Hash(), chainConfig), BlockRulesVersion: compose.BlockRulesVersion, FeeCollector: chainConfig.FeeCollector,
+	}
+	if host, _, err := net.SplitHostPort(c.ComposeListen); err == nil {
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			logger.Warn("[eez] compose.v1 listens beyond loopback: a composer process proves nothing but its secret", "event", "eez.sequencer.compose.not_loopback",
+				"addr", c.ComposeListen)
+		}
+	}
+	server := compose.NewServer(link, signer.Address(), signer, chain, remote, logger)
+	return remote, &composeServer{addr: c.ComposeListen, grpc: server.GRPC(), logger: logger}, nil
+}
+
+// composeServer serves compose.v1 at addr.
+type composeServer struct {
+	addr   string
+	grpc   *grpc.Server
+	logger log.Logger
+}
+
+func (s *composeServer) Start() error {
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := s.grpc.Serve(ln); err != nil {
+			s.logger.Error("[eez] compose.v1 server stopped", "err", err)
+		}
+	}()
+	s.logger.Info("[eez] compose.v1 listening for composers", "event", "eez.sequencer.compose.listening", "addr", ln.Addr())
+	return nil
+}
+
+func (s *composeServer) Stop() error {
+	s.grpc.Stop()
+	return nil
+}
 
 // newComposer returns the composer of the transactions pool holds on the
 // Sync blocks of seq, under the rollup's engine, and the fronts of c taking
@@ -721,6 +804,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	}
 	var witnesses *witness.Store
 	var stopSettlement, stopComposer func()
+	var composeSrv *composeServer
 	closeStores := func() {
 		if witnesses != nil {
 			witnesses.Close()
@@ -751,6 +835,8 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		var comp sequencer.SyncSlotComposer
 		var cross func(*sequencer.Sequencer) ([]front, error)
 		var held func(common.Hash) bool
+		var builder sequencer.BlockBuilder
+		var remote func(*sequencer.Sequencer)
 		if c := cfg.Sequencer.Composer; c != nil {
 			var s *composer.Settlement
 			if s, stopSettlement, err = newSettlement(ctx, chainConfig, engine, cfg.Sequencer, chain, witnesses, f, logger); err != nil {
@@ -764,6 +850,22 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 					return capture.RecordValidated(ctx, blockTx, parentState, block.Header())
 				})
 			})
+			if c.ComposeListen != "" {
+				var producer *sequencer.Sequencer
+				var composers *compose.Remote
+				inputs := func(parent *types.Header) deriver.HeaderInputs { return producer.Inputs(parent) }
+				if composers, composeSrv, err = newRemoteComposers(ctx, chainConfig, cfg.Sequencer, chain, f, signer, inputs, logger); err != nil {
+					stopSettlement()
+					closeStores()
+					return nil, err
+				}
+				builder = composers
+				s.ComposeWith(composers)
+				remote = func(sq *sequencer.Sequencer) {
+					producer = sq
+					s.Recover(sq.Substitute)
+				}
+			}
 			if composes(c) {
 				pool := composer.NewHeldPool()
 				held = pool.Holds
@@ -779,8 +881,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				}
 			}
 		}
-		if seq, err = newSequencer(ctx, backend, chain, f, stop, cfg.Sequencer, capture, announcer, comp, held, logger); err == nil && cross != nil {
+		if seq, err = newSequencer(ctx, backend, chain, f, stop, cfg.Sequencer, capture, announcer, comp, builder, held, logger); err == nil && cross != nil {
 			fronts, err = cross(seq.Sequencer())
+		}
+		if err == nil && remote != nil {
+			remote(seq.Sequencer())
 		}
 		if err != nil {
 			if stopSettlement != nil {
@@ -821,6 +926,10 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	}
 	for _, f := range fronts {
 		n.RegisterLifecycle(newFrontServer(f, logger))
+	}
+	if composeSrv != nil {
+		// Stops before the settlement, whose blocks its composers answer.
+		n.RegisterLifecycle(composeSrv)
 	}
 	if signer != nil {
 		// Stops after the follower, the writer of the heads it signs, and
