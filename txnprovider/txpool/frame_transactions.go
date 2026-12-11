@@ -409,8 +409,6 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 			}
 			a.rejectedForFrame = !p.canReplaceFrame(a, pooled, nil) ||
 				claimedEarlier(AuthAndNonce{a.sender, a.txn.Nonce}) || slices.ContainsFunc(a.txn.AuthAndNonces, claimedEarlier)
-		case txpoolcfg.Spammer:
-			a.rejectedForFrame = pooled.subPool&IsLocal != 0
 		default:
 			a.rejectedForFrame = true
 		}

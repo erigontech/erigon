@@ -1131,6 +1131,7 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		badSelfAuthorization
 		pooledAuthorization
 		claimAuthorizationInBatch
+		localSuccessor
 	)
 	for _, tc := range []struct {
 		name        string
@@ -1146,6 +1147,7 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		{"remote dynamic fee above gas limit", false, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
 		{"dynamic fee below the replacement price", true, newTestTxnSlot, 21_000, 2, txpoolcfg.NotReplaced, unchanged},
 		{"underfunded dynamic fee", true, newTestTxnSlot, 21_000, common.Ether, txpoolcfg.InsufficientFunds, unchanged},
+		{"sender penalty stops at local successor", false, newTestTxnSlot, 21_000, 4, txpoolcfg.Spammer, localSuccessor},
 		{"SetCode with a bad self-authorization nonce", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.InvalidAuthorizationNonce, badSelfAuthorization},
 		{"SetCode with a reserved authorization", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, pooledAuthorization},
 		{"SetCode with an authorization claimed earlier in the batch", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, claimAuthorizationInBatch},
@@ -1179,6 +1181,9 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 				var batch TxnSlots
 				var want []txpoolcfg.DiscardReason
 				switch tc.setup {
+				case localSuccessor:
+					pool.cfg.AccountSlots = 1
+					requireLocalTxnResult(t, ctx, pool, sender, newTestSenderTxnSlot(t, sender, original.Nonce+1), txpoolcfg.Success)
 				case pooledAuthorization:
 					requireLocalTxnResult(t, ctx, pool, sender, holder, txpoolcfg.Success)
 				case claimAuthorizationInBatch:
