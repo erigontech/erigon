@@ -32,6 +32,8 @@ func (p publishedColumns) PublishColumns(_ context.Context, sidecars []*cltypes.
 	p <- sidecars
 }
 
+func (publishedColumns) SetELColumnsImport(func(context.Context, *cltypes.DataColumnSidecar)) {}
+
 func (p publishedColumns) ClaimColumns([]*cltypes.DataColumnSidecar) func(context.Context) {
 	panic("a Fulu import does not claim columns")
 }
@@ -49,6 +51,7 @@ func TestFirstFuluColumnImportsColumnsFromELBlobsOnce(t *testing.T) {
 	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, nil)
 	engine.EXPECT().GetBlobs(gomock.Any(), hashes, clparams.FuluVersion).Return(blobs, proofs, nil)
 	peerDas.EXPECT().ImportFuluColumnsFromBlobs(gomock.Any(), first, blobs, proofs).Return(built, nil)
+	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(true, nil)
 
 	b.startELColumnsImportForColumn(t.Context(), first)
 	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 4))
@@ -58,9 +61,9 @@ func TestFirstFuluColumnImportsColumnsFromELBlobsOnce(t *testing.T) {
 	case <-time.After(elImportTestTimeout):
 		t.Fatal("timed out waiting for the EL-built columns")
 	}
-	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
-	b.startELColumnsImportOnce(t.Context(), block)
-	require.Empty(t, *starts, "the block must not repeat an import its column started")
+	// The mocks fail the test on a second EL call: the block finds the columns stored.
+	_, needsRetry := b.importColumnsFromELBlobsCore(t.Context(), block)
+	require.False(t, needsRetry)
 }
 
 // When the EL lacks blobs at the first column, the block tries once more when it arrives, but later columns do not.
@@ -78,8 +81,6 @@ func TestColumnStartedELImportWithoutBlobsLetsTheBlockTryAgain(t *testing.T) {
 
 	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 3))
 	waitClosed(t, asked, "the EL blobs request")
-	key := blockGossipKey(block)
-	require.Eventually(t, func() bool { return !b.elImportsStarted.Contains(key) }, elImportTestTimeout, time.Millisecond)
 	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 4))
 
 	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
@@ -106,11 +107,31 @@ func TestColumnStartedELImportThatFailsToStoreLetsTheBlockTryAgain(t *testing.T)
 
 	b.startELColumnsImportForColumn(t.Context(), column)
 	waitClosed(t, failed, "the failed column import")
-	key := blockGossipKey(block)
-	require.Eventually(t, func() bool { return !b.elImportsStarted.Contains(key) }, elImportTestTimeout, time.Millisecond)
 
 	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
 	b.startELColumnsImportOnce(t.Context(), block)
+	require.Equal(t, []elImportStart{{root: root}}, *starts)
+}
+
+// A block that arrives while a column import runs starts its own import, so it does not depend on that import's result.
+func TestBlockArrivingDuringAColumnStartedELImportStartsItsOwn(t *testing.T) {
+	b, engine, peerDas, _ := setupELBlobsBlockService(t)
+	block, root, hashes := elBlobsTestBlock(t, clparams.FuluVersion, 2)
+	asked, answer := make(chan struct{}), make(chan struct{})
+
+	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, nil)
+	engine.EXPECT().GetBlobs(gomock.Any(), hashes, clparams.FuluVersion).DoAndReturn(
+		func(context.Context, []common.Hash, clparams.StateVersion) ([][]byte, [][][]byte, error) {
+			close(asked)
+			<-answer
+			return [][]byte{{1}, nil}, nil, nil
+		})
+
+	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 3))
+	waitClosed(t, asked, "the EL blobs request")
+	starts := recordELColumnsImportStarts(t, b, b.forkchoiceStore)
+	b.startELColumnsImportOnce(t.Context(), block)
+	close(answer)
 	require.Equal(t, []elImportStart{{root: root}}, *starts)
 }
 
@@ -121,9 +142,8 @@ func TestColumnDoesNotStartELImportTheBlockStarted(t *testing.T) {
 	b.startELColumnsImportOnce(t.Context(), block)
 	require.Equal(t, []elImportStart{{root: root}}, *starts)
 
-	// The mocks fail the test on any EL or PeerDAS call.
 	b.startELColumnsImportForColumn(t.Context(), elColumnOf(t, block, 3))
-	require.True(t, b.elImportsStarted.Contains(blockGossipKey(block)))
+	require.False(t, b.elImportsByColumn.Contains(blockGossipKey(block)))
 }
 
 func TestNewBlockServiceStartsELColumnsImportsFromTheColumnService(t *testing.T) {

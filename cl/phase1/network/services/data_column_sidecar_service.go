@@ -458,6 +458,10 @@ func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars 
 	s.ClaimColumns(sidecars)(ctx)
 }
 
+func (s *dataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	s.startELColumnsImport = start
+}
+
 // ClaimColumns marks the unseen sidecars of one block as seen. The returned function publishes the claimed ones and
 // releases the mark of each one it fails to publish.
 func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context)) {

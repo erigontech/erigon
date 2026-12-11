@@ -216,6 +216,7 @@ type blockValidationContext struct {
 type elColumnsPublisher interface {
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
+	SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar))
 }
 
 // ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
@@ -241,7 +242,8 @@ type blockService struct {
 	validationSlots chan struct{}
 
 	elImportsStarted *lru.Cache[proposerIndexAndSlot, struct{}]
-	// A column starts at most one EL import per proposer and slot, even when it releases elImportsStarted for the block.
+	// A column starts at most one EL import per proposer and slot. It does not take elImportsStarted, so the block
+	// still starts its own import unless the columns are stored by then: at most two getBlobs calls per block.
 	elImportsByColumn *lru.Cache[proposerIndexAndSlot, struct{}]
 	// Roots eligible for one retry on envelope arrival. The retry claims a root with Remove and never re-adds it.
 	elBlobRetryRoots *lru.Cache[common.Hash, struct{}]
@@ -280,8 +282,8 @@ func NewBlockService(
 	b.fetchParentEnvelope = fetchParentEnvelope
 	b.fetchCtx = ctx
 	b.dataColumns = dataColumns
-	if columns, ok := dataColumns.(*dataColumnSidecarService); ok {
-		columns.startELColumnsImport = b.startELColumnsImportForColumn
+	if dataColumns != nil {
+		dataColumns.SetELColumnsImport(b.startELColumnsImportForColumn)
 	}
 	go b.stopPublishedBlockJobsOnContext(ctx)
 	go b.loop(ctx)
@@ -485,52 +487,46 @@ func (b *blockService) blobCountOutOfRange(slot uint64, commitments *solid.ListS
 }
 
 // startELColumnsImportForColumn starts the EL column import of a Fulu block on its first valid gossip column, which
-// usually arrives before the block. If the import does not store the columns, the block may start the import once more.
+// usually arrives before the block.
 func (b *blockService) startELColumnsImportForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
 	if b.engine == nil {
 		return
 	}
 	header := column.SignedBlockHeader.Header
 	key := proposerIndexAndSlot{proposerIndex: header.ProposerIndex, slot: header.Slot}
+	if b.elImportsStarted.Contains(key) {
+		return
+	}
 	if started, _ := b.elImportsByColumn.ContainsOrAdd(key, struct{}{}); started {
 		return
 	}
-	if started, _ := b.elImportsStarted.ContainsOrAdd(key, struct{}{}); started {
-		return
-	}
-	go func() {
-		if !b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column) {
-			b.elImportsStarted.Remove(key)
-		}
-	}()
+	go b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column)
 }
 
-// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column. It reports
-// whether it stored the columns.
-func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) (imported bool) {
+// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column.
+func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
 	header := column.SignedBlockHeader.Header
 	peerDas := b.forkchoiceStore.GetPeerDas()
 	if peerDas == nil || b.blobCountOutOfRange(header.Slot, column.KzgCommitments) {
-		return false
+		return
 	}
 	blockRoot, err := header.HashSSZ()
 	if err != nil {
-		return false
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
 	blobs, proofs, ok, _ := b.blobsFromEL(ctx, peerDas, header.Slot, blockRoot, column.Version(), column.KzgCommitments)
 	if !ok {
-		return false
+		return
 	}
 	toPublish, err := peerDas.ImportFuluColumnsFromBlobs(ctx, column, blobs, proofs)
 	if err != nil {
 		log.Debug("[blockService] columns not imported from EL blobs", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "err", err)
-		return false
+		return
 	}
 	b.dataColumns.PublishColumns(context.WithoutCancel(ctx), toPublish)
 	log.Debug("[blockService] imported columns from EL blobs on a column", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "blobs", len(blobs))
-	return true
 }
 
 // blobsFromEL returns every blob of a block with its cell proofs from the EL's pool (engine_getBlobsV2). ok is false when
