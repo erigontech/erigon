@@ -2858,8 +2858,15 @@ func TestSharedDomain_InMemStorageWipeClearsSlotRestoredByUnwind(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, val, v)
 
-	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 16))
-	v, _, err = domains.GetLatest(kv.StorageDomain, rwTx, key)
-	require.NoError(t, err)
-	require.Empty(t, v)
+	slotBefore, slotAfter := common.HexToHash("0x01"), common.HexToHash("0x03")
+	before, after := composite(addr[:], slotBefore[:]), composite(addr[:], slotAfter[:])
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, before, val, 16, nil))
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, after, val, 16, nil))
+
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 17))
+	for _, k := range [][]byte{before, key, after} {
+		v, _, err = domains.GetLatest(kv.StorageDomain, rwTx, k)
+		require.NoError(t, err)
+		require.Empty(t, v, "%x", k)
+	}
 }

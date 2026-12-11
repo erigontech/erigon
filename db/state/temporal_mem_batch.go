@@ -585,22 +585,37 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		if domain != kv.StorageDomain {
 			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
 		}
-		inMem := map[string][]byte{}
-		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
-			vals := ramIter.Value()
-			inMem[ramIter.Key()] = vals[len(vals)-1].data
-		}
-		for k, entry := range values {
-			if _, ok := inMem[k]; !ok && strings.HasPrefix(k, string(prefix)) {
-				inMem[k] = entry.Value
+		var restored []string
+		for k := range values {
+			if strings.HasPrefix(k, string(prefix)) {
+				restored = append(restored, k)
 			}
 		}
-		for _, k := range slices.Sorted(maps.Keys(inMem)) {
-			if cont, err := wrappedIt(common.ToBytesZeroCopy(k), inMem[k]); err != nil || !cont {
+		slices.Sort(restored)
+		ok := ramIter.Seek(string(prefix))
+		for {
+			inRAM := ok && strings.HasPrefix(ramIter.Key(), string(prefix))
+			var k string
+			var v []byte
+			switch {
+			case inRAM && (len(restored) == 0 || ramIter.Key() <= restored[0]):
+				k = ramIter.Key()
+				vals := ramIter.Value()
+				v = vals[len(vals)-1].data
+				if len(restored) > 0 && restored[0] == k {
+					restored = restored[1:]
+				}
+				ok = ramIter.Next()
+			case len(restored) > 0:
+				k, v = restored[0], values[restored[0]].Value
+				restored = restored[1:]
+			default:
+				return nil
+			}
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(k), v); err != nil || !cont {
 				return err
 			}
 		}
-		return nil
 	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }
