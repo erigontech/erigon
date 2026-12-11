@@ -163,10 +163,17 @@ func (p *BuilderPQRegistration) Static() bool {
 	return true
 }
 
+// NewValidatorPQRegistrationList caches element roots: to change an element,
+// build a replacement and Set it; never mutate a stored element.
 func NewValidatorPQRegistrationList(limit uint64) *ListSSZ[*ValidatorPQRegistration] {
-	return NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](int(limit), SizeValidatorPQRegistration)
+	list := NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](int(limit), SizeValidatorPQRegistration)
+	list.cacheElementRoots = true
+	return list
 }
 
+// NewBuilderPQRegistrationList caches element roots, like NewValidatorPQRegistrationList.
 func NewBuilderPQRegistrationList(limit uint64) *ListSSZ[*BuilderPQRegistration] {
-	return NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](int(limit), SizeBuilderPQRegistration)
+	list := NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](int(limit), SizeBuilderPQRegistration)
+	list.cacheElementRoots = true
+	return list
 }
