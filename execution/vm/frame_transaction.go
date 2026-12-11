@@ -42,6 +42,8 @@ var ErrFrameContext = errors.New("opcode requires a frame transaction")
 
 var ErrProtocolVerifierCall = errors.New("protocol verifier requires a proof frame")
 
+var ErrProofStaticCallTarget = errors.New("proof STATICCALL requires an active stateless precompile")
+
 var ErrFrameSkipped = errors.New("frame skipped")
 
 func opApprove(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
