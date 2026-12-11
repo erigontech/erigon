@@ -350,6 +350,24 @@ func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
 	require.Less(t, allocs, float64(calls))
 }
 
+func TestExitHookKeepsTopLevelPrecompileOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	var outputs [][]byte
+	hooks := &tracing.Hooks{OnExit: func(depth int, output []byte, _ uint64, _ error, _ bool) {
+		outputs = append(outputs, output)
+	}}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	for _, input := range []string{"one", "two"} {
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte(input), mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	}
+	one, two := sha256.Sum256([]byte("one")), sha256.Sum256([]byte("two"))
+	require.Equal(t, [][]byte{one[:], two[:]}, outputs)
+}
+
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 
