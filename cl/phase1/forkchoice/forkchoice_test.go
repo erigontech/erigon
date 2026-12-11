@@ -2523,7 +2523,7 @@ func newViabilityTree(t testing.TB) *viabilityTree {
 	graph.blocks[justified.Root].Block.Slot = 32
 	graph.headers[justified.Root].Slot = 32
 	store.justifiedCheckpoint.Store(justified)
-	store.timeMs.Store(128 * store.beaconCfg.SecondsPerSlot * 1000)
+	store.setTimeWithSlotStartsRun(128 * store.beaconCfg.SecondsPerSlot * 1000)
 	store.checkpointStates.Store(justified, &checkpointState{
 		beaconConfig: store.beaconCfg, validatorSetSize: 1,
 		balances: []uint64{32}, actives: []byte{1}, slasheds: []byte{0},

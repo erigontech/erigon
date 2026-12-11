@@ -208,7 +208,7 @@ func TestOnAttestationUsesTargetShuffling(t *testing.T) {
 			}
 			store := newAttestationTestStore(t, fixture.cfg, headState, fixture.headRoot, fixture.attestationSlot, graph)
 			if test.headEpochOffset > 0 {
-				store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
+				store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
 			}
 			attestation := &solid.Attestation{
 				AggregationBits: aggregationBits(fixture.committeeSize(t, test.targetRoot), int(fixture.cfg.MaxValidatorsPerCommittee), fixture.committeePosition),
@@ -624,7 +624,7 @@ func TestOnAttestationRandaoMixWrapUsesTargetState(t *testing.T) {
 	}
 	linkHeadersToBlocks(graph)
 	store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
-	store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
 	targetCommittee, err := targetState.GetBeaconCommitee(attestationSlot, committeeIndex)
 	require.NoError(t, err)
 	attestation := &solid.Attestation{
@@ -863,7 +863,7 @@ func newAttestationTestStore(
 	}
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	store.gloasWeightTree = newGloasWeightTree(store)
-	store.timeMs.Store((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
 	store.SetSynced(true)
 	return store
 }

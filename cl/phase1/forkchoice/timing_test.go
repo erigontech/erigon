@@ -2,6 +2,7 @@ package forkchoice
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime"
 	"slices"
@@ -417,12 +418,12 @@ func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
 		f.OnTick(slotStartTimeMs(f, slot) + 2)
 	}()
 	awaitSignal(t, tickDone, "the tick to return while f.mu is held")
-	require.Less(t, f.proposerBoostResetSlot, slot)
+	require.Less(t, f.slotStartsRunThrough, slot)
 	f.mu.Unlock()
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
+		return f.slotStartsRunThrough == slot && f.ProposerBoostRoot() == (common.Hash{})
 	}, lockScopeTimeout, time.Millisecond)
 }
 
@@ -441,7 +442,7 @@ func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
+		return f.slotStartsRunThrough == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
 	}, lockScopeTimeout, time.Millisecond)
 	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
@@ -504,33 +505,21 @@ func TestGetHeadRunsTheDeferredSlotStartFirst(t *testing.T) {
 	require.NotZero(t, f.ProposerBoostRoot())
 
 	stale := common.Hash{0xde}
+	d := startSlotBeforeItsWork(t, f, block.Block.Slot, true)
 	f.mu.Lock()
 	f.headHash = stale
-	f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot) + 2)
-	// The worker of this slot start has not taken f.mu yet.
-	d := &f.deferredSlotStarts
-	d.pending, d.from, d.through, d.running = true, block.Block.Slot, block.Block.Slot, true
 	f.mu.Unlock()
 
 	head, _, err := f.GetHeadNode()
 	require.NoError(t, err)
 	require.NotEqual(t, stale, head.Root)
 	require.Zero(t, f.ProposerBoostRoot())
-	require.False(t, d.hasPending())
+	require.False(t, slotStartsDeferred(d))
 }
 
 // Head selection runs a slot start that a tick deferred after GetHead checked for one, so it does not cache a head
 // computed with the boost of the previous slot while the worker waits for f.mu. A try call leaves it to the worker.
 func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
-	deferNextSlotStart := func(f *ForkChoiceStore, slot uint64) *deferredSlotStarts {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.headHash = common.Hash{}
-		f.timeMs.Store(slotStartTimeMs(f, slot) + 2)
-		d := &f.deferredSlotStarts
-		d.pending, d.from, d.through, d.running = true, slot, slot, true
-		return d
-	}
 	preGloas := func(t *testing.T) (*ForkChoiceStore, uint64) {
 		f, block := importParent(t, nil)
 		_, _, err := f.GetHeadNode()
@@ -573,20 +562,100 @@ func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
 			return err
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f, slot := tc.store(t)
-			require.NotZero(t, f.ProposerBoostRoot())
-			d := deferNextSlotStart(f, slot)
+		for _, deferred := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deferred=%t", tc.name, deferred), func(t *testing.T) {
+				f, slot := tc.store(t)
+				require.NotZero(t, f.ProposerBoostRoot())
+				d := startSlotBeforeItsWork(t, f, slot, deferred)
 
-			require.ErrorIs(t, tc.getHead(f, true), errHeadWouldWait)
-			require.True(t, d.hasPending())
-			require.NotZero(t, f.ProposerBoostRoot())
+				require.ErrorIs(t, tc.getHead(f, true), errHeadWouldWait)
+				require.Equal(t, deferred, slotStartsDeferred(d))
+				require.NotZero(t, f.ProposerBoostRoot())
 
-			require.NoError(t, tc.getHead(f, false))
-			require.False(t, d.hasPending())
-			require.Zero(t, f.ProposerBoostRoot())
-		})
+				require.NoError(t, tc.getHead(f, false))
+				require.False(t, slotStartsDeferred(d))
+				require.Zero(t, f.ProposerBoostRoot())
+			})
+		}
 	}
+}
+
+// startSlotBeforeItsWork moves the store time into slot and clears the cached head, as a tick that has stored the
+// time but not run the slot start yet. With deferred, the tick has handed the slot start to a worker that has not
+// taken f.mu yet; without it, the tick has not handed it over yet.
+func startSlotBeforeItsWork(t *testing.T, f *ForkChoiceStore, slot uint64, deferred bool) *deferredSlotStarts {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.headHash = common.Hash{}
+	f.timeMs.Store(slotStartTimeMs(f, slot) + 2)
+	d := &f.deferredSlotStarts
+	if deferred {
+		d.pending, d.running = true, true
+	}
+	return d
+}
+
+func slotStartsDeferred(d *deferredSlotStarts) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pending
+}
+
+// A tick stores the time before it runs or hands over its slot start. A head selected in between must not count the
+// boost of the previous slot, and must not return the head cached in that slot.
+func TestHeadSelectedBeforeTheTickHandsOverItsSlotStartDropsThePreviousBoost(t *testing.T) {
+	f, block := importParent(t, nil)
+	_, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	boosted := f.ProposerBoostRoot()
+	require.NotZero(t, boosted)
+	f.mu.Lock()
+	boostedWeight := f.weights[boosted]
+	f.mu.Unlock()
+
+	f.timeMs.Store(slotStartTimeMs(f, block.Block.Slot) + 2)
+	_, _, err = f.GetHeadNode()
+	require.NoError(t, err)
+
+	require.Zero(t, f.ProposerBoostRoot())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Less(t, f.weights[boosted], boostedWeight)
+}
+
+// Head selection takes over the deferred slot starts, runs them up to the current slot and uses that slot: the worker
+// then finds nothing left to run and does not clear the head cached under that slot's rules.
+func TestHeadSelectionRunsTheDeferredSlotStartsAndUsesTheirSlot(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot + 2
+	d := startSlotBeforeItsWork(t, f, slot, true)
+
+	got, ok := f.lockStoreForHead(false)
+	defer f.mu.Unlock()
+
+	require.True(t, ok)
+	require.Equal(t, slot, got)
+	require.Equal(t, slot, f.slotStartsRunThrough)
+	require.False(t, slotStartsDeferred(d))
+}
+
+// Ticks can hand over their slot starts in any order. A later slot start runs the earlier ones first, so an epoch-start
+// promotion is not lost, and the earlier slot start then runs nothing.
+func TestSlotStartRunsTheEarlierSlotStartsFirst(t *testing.T) {
+	f, _ := importParent(t, nil)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	justified := f.JustifiedCheckpoint()
+	promoted := solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root}
+	f.unrealizedJustifiedCheckpoint.Store(promoted)
+	f.timeMs.Store(slotStartTimeMs(f, epochStart+1) + 2)
+
+	f.runSlotStart(epochStart + 1)
+	require.Equal(t, promoted, f.JustifiedCheckpoint())
+
+	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: promoted.Epoch + 1, Root: justified.Root})
+	f.runSlotStart(epochStart)
+	require.Equal(t, promoted, f.JustifiedCheckpoint())
 }
 
 // An epoch-start promotion run under the anchor fallback's lock can move the justified root into the fork graph. The
@@ -600,12 +669,7 @@ func TestAnchorHeadLeavesAPromotedJustifiedCheckpointToHeadSelection(t *testing.
 	promoted := solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root}
 	f.unrealizedJustifiedCheckpoint.Store(promoted)
 	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
-	f.mu.Lock()
-	f.headHash = common.Hash{}
-	f.timeMs.Store(slotStartTimeMs(f, epochStart) + 2)
-	d := &f.deferredSlotStarts
-	d.pending, d.from, d.through, d.running = true, epochStart, epochStart, true
-	f.mu.Unlock()
+	startSlotBeforeItsWork(t, f, epochStart, true)
 
 	_, _, ok, err := f.anchorHead(false)
 	require.NoError(t, err)
@@ -640,24 +704,21 @@ func TestTickAcrossSlotsRunsEverySlotStartBeforeItSendsEvents(t *testing.T) {
 	}, time.Second, time.Millisecond, "the epoch start must run while the event of an earlier slot is stuck")
 }
 
-// Moving the spec-test time back drops the slot starts that the worker has not taken yet; running them later would
-// reset the proposer boost and promote checkpoints for slots after the new time.
-func TestSetTimeForSpecTestDropsUntakenDeferredSlotStarts(t *testing.T) {
+// After the spec-test time moves back, the worker runs no deferred slot start after the new time; running one would
+// reset the proposer boost and promote checkpoints for a later slot.
+func TestDeferredSlotStartsRunNoSlotAfterTheSpecTestTimeMovedBack(t *testing.T) {
 	f, _ := importParent(t, nil)
 	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
 	slot := epochStart - 2
 	f.OnTick(slotStartTimeMs(f, slot))
-	f.mu.Lock()
-	d := &f.deferredSlotStarts
-	d.pending, d.from, d.through, d.running = true, slot+1, slot+5, true
-	f.mu.Unlock()
+	startSlotBeforeItsWork(t, f, slot+5, true)
 
 	f.SetTimeForSpecTest(slotStartTimeMs(f, slot))
 	f.runDeferredSlotStarts()
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Equal(t, slot, f.proposerBoostResetSlot)
+	require.Equal(t, slot, f.slotStartsRunThrough)
 	require.Equal(t, f.computeEpochAtSlot(slot), f.checkpointPromotionEpoch)
 }
 
@@ -667,12 +728,7 @@ func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
 	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
 	justified := f.JustifiedCheckpoint()
 	f.unrealizedJustifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root})
-	f.mu.Lock()
-	f.timeMs.Store(slotStartTimeMs(f, epochStart) + 2)
-	// The worker of this slot start has not taken f.mu yet.
-	d := &f.deferredSlotStarts
-	d.pending, d.from, d.through, d.running = true, epochStart, epochStart, true
-	f.mu.Unlock()
+	d := startSlotBeforeItsWork(t, f, epochStart, true)
 
 	f.checkpointStatesMu.Lock()
 	defer f.checkpointStatesMu.Unlock()
@@ -687,7 +743,7 @@ func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("TryGetHeadNode waited for checkpointStatesMu")
 	}
-	require.True(t, d.hasPending())
+	require.True(t, slotStartsDeferred(d))
 }
 
 func holdReadLockAfterTheTick(f *ForkChoiceStore) {
@@ -735,7 +791,7 @@ func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
 	resetSlot := func() uint64 {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot
+		return f.slotStartsRunThrough
 	}
 	awaitSignal(t, sending, "the worker to send the stuck event")
 
@@ -1172,5 +1228,41 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 // runSlotStart runs the slot-start work of currentSlot without advancing the time.
 func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 	f.mu.Lock()
-	f.runSlotStartsLocked(currentSlot, currentSlot)
+	f.runSlotStartsLocked(currentSlot)
+}
+
+// on_tick runs before on_block, but a tick stores the time before it runs or hands over its slot start. A block
+// admitted in between must come after that slot start, so the votes it releases count in the head before the block.
+func TestBlockAdmittedBeforeTheDeferredSlotStartRunsItFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	d := startSlotBeforeItsWork(t, f, block.Block.Slot, true)
+
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+
+	require.False(t, slotStartsDeferred(d))
+	requireSlotStartsRunThrough(t, f, block.Block.Slot)
+}
+
+// A tick can move the time into the next slot of the same epoch during the admission checks. The checks then run
+// again after that slot start.
+func TestSlotTickDuringAdmissionRunsThatSlotStartFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	require.Equal(t, f.computeEpochAtSlot(slot), f.computeEpochAtSlot(slot+1))
+	f.OnTick(slotStartTimeMs(f, slot) + 100)
+	f.forkGraph = &equivocationCheckHookForkGraph{
+		productionTestForkGraph: f.forkGraph.(productionTestForkGraph),
+		hook:                    func() { f.timeMs.Store(slotStartTimeMs(f, slot+1) + 2) }, // the tick's slot start waits for f.mu
+	}
+
+	require.NoError(t, f.OnBlockWithEquivocationCheck(t.Context(), block, false, true, false))
+
+	requireSlotStartsRunThrough(t, f, slot+1)
+}
+
+func requireSlotStartsRunThrough(t *testing.T, f *ForkChoiceStore, slot uint64) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, slot, f.slotStartsRunThrough)
 }
