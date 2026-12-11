@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/l1/post"
@@ -1869,6 +1870,33 @@ func TestComposeOutlivesAHungL1(t *testing.T) {
 		t.Fatal("the Sync slot waits on L1")
 	}
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+}
+
+// TestComposedSyncBlockDroppedIsExcluded: a proven bundle an on-time target
+// block left out counts an exclusion against its transactions, not an
+// attempt.
+func TestComposedSyncBlockDroppedIsExcluded(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	c.observer.Node = slotted{times: map[uint64]uint64{101: ts}}
+	c.substitute = func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrNotCanonical }
+	for slot := range uint32(3) {
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
+		require.NotNil(t, composed.Block, "slot %d composes the trigger", slot)
+		chain[468] = composed.Block
+		c.SyncCommitted(t.Context(), composed.Block.Header())
+		require.Eventually(t, func() bool {
+			c.ledger.mu.Lock()
+			defer c.ledger.mu.Unlock()
+			e := c.ledger.entries[468]
+			return e != nil && e.resolution == Failed
+		}, 5*time.Second, time.Millisecond)
+		c.RecoverFailed(t.Context())
+		require.Equal(t, [2]uint32{0, slot + 1}, [2]uint32{trigger.Attempts, trigger.Exclusions})
+	}
+	require.Equal(t, 1, f.pool.Len(), "within its exclusions")
 }
 
 // TestComposedSyncBlockWithThePostersTrigger: a trigger the poster sent

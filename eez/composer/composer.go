@@ -578,12 +578,13 @@ func (c *Composer) observe(to uint64, hash common.Hash, watch uint64, batch *pro
 	if err != nil {
 		return
 	}
-	c.ledger.Report(to, hash, watch, verdict, verdict == Failed && (free || c.missed(sent)))
+	failed := verdict == Failed || verdict == Dropped
+	c.ledger.Report(to, hash, watch, verdict, failed && (free || c.missed(sent)))
 	lvl := log.LvlInfo
-	switch verdict {
-	case SettledPartial:
+	switch {
+	case verdict == SettledPartial:
 		lvl = log.LvlWarn
-	case Failed:
+	case failed:
 		lvl = log.LvlError
 	}
 	c.logger.Log(lvl, "[eez] batch verdict", "event", "eez.composer.bundle.observed", "to", to, "post", hash, "verdict", verdict)
@@ -716,15 +717,16 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 		}
 	}
 	c.burned(spent)
-	charged := !p.SlotSkipped
 	c.dispose(p, false, func(tx *Held) composepb.TxDisposition {
 		switch {
 		case ran(tx):
 			return composepb.TxDisposition_TX_DISPOSITION_RELEASE
-		case charged:
-			return composepb.TxDisposition_TX_DISPOSITION_CHARGE
+		case p.SlotSkipped:
+			return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+		case p.Excluded:
+			return composepb.TxDisposition_TX_DISPOSITION_EXCLUDE
 		}
-		return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+		return composepb.TxDisposition_TX_DISPOSITION_CHARGE
 	})
 }
 

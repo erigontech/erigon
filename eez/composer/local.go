@@ -123,8 +123,7 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 }
 
 // Dispose applies the settlement's dispositions of the transactions of
-// staged batches, each named by its postBatch. Exclude, which this
-// settlement does not send, requeues uncounted.
+// staged batches, each named by its postBatch.
 func (l *Local) Dispose(d *composepb.Dispose) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -141,7 +140,7 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 		l.logger.Warn("[eez] disposition of a batch not staged here", "event", "eez.composer.dispose.unknown", "batch", id, "txs", len(b.GetTxs()))
 		return
 	}
-	var released, rest, charged, forgotten []*Held
+	var released, rest, charged, excluded, forgotten []*Held
 	disposed := map[*Held]bool{}
 	for _, t := range b.GetTxs() {
 		hash := common.BytesToHash(t.GetHash())
@@ -157,7 +156,10 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 		case composepb.TxDisposition_TX_DISPOSITION_CHARGE:
 			charged = append(charged, tx)
 			rest, disposed[tx] = append(rest, tx), true
-		case composepb.TxDisposition_TX_DISPOSITION_REQUEUE, composepb.TxDisposition_TX_DISPOSITION_EXCLUDE:
+		case composepb.TxDisposition_TX_DISPOSITION_EXCLUDE:
+			excluded = append(excluded, tx)
+			rest, disposed[tx] = append(rest, tx), true
+		case composepb.TxDisposition_TX_DISPOSITION_REQUEUE:
 			rest, disposed[tx] = append(rest, tx), true
 		case composepb.TxDisposition_TX_DISPOSITION_FORGET:
 			forgotten, disposed[tx] = append(forgotten, tx), true
@@ -168,6 +170,9 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 	}
 	if len(charged) > 0 {
 		rest = charge(l.pool, l.logger, rest, charged...)
+	}
+	if len(excluded) > 0 {
+		rest = exclude(l.pool, l.logger, rest, excluded)
 	}
 	if len(rest) > 0 {
 		l.pool.PushFront(rest)
@@ -180,8 +185,12 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 	}
 }
 
-// maxAttempts is how many failed bundles a held transaction is carried in.
-const maxAttempts = 3
+// maxAttempts is how many failed bundles a held transaction is carried in,
+// maxExclusions how many that missed their target.
+const (
+	maxAttempts   = 3
+	maxExclusions = 24
+)
 
 // eject evicts culprit, the transaction a batch was refused for, and the
 // rest of its nonce chain, among txs, the batch's recovered transactions,
@@ -209,36 +218,46 @@ func eject(pool *HeldPool, logger log.Logger, txs []*Held, culprit *Held) []*Hel
 // txs, and returns those of txs left: one at maxAttempts is evicted from
 // pool with the rest of its nonce chain.
 func charge(pool *HeldPool, logger log.Logger, txs []*Held, charged ...*Held) []*Held {
-	type root struct {
-		sender    common.Address
-		direction Direction
-		nonce     uint64
-	}
 	if len(charged) == 0 {
 		charged = txs
 	}
-	var roots []root
+	var over []*Held
 	for _, tx := range charged {
-		tx.Attempts++
-		if tx.Attempts >= maxAttempts {
-			roots = append(roots, root{tx.Sender, tx.Direction, tx.Nonce})
+		if tx.Attempts++; tx.Attempts >= maxAttempts {
+			over = append(over, tx)
 		}
 	}
+	return evictChains(pool, logger, txs, over, "[eez] held transaction evicted after failed bundles", "eez.composer.recovery.poison_evicted")
+}
+
+// exclude counts an exclusion against each of excluded, among txs, and
+// returns those of txs left: one at maxExclusions is evicted from pool with
+// the rest of its nonce chain.
+func exclude(pool *HeldPool, logger log.Logger, txs, excluded []*Held) []*Held {
+	var over []*Held
+	for _, tx := range excluded {
+		if tx.Exclusions++; tx.Exclusions >= maxExclusions {
+			over = append(over, tx)
+		}
+	}
+	return evictChains(pool, logger, txs, over, "[eez] held transaction evicted after bundles that missed their target", "eez.composer.recovery.exclusions_exhausted")
+}
+
+// evictChains evicts each of roots with the rest of its nonce chain, among
+// txs and in pool, logging msg and event, and returns those of txs left.
+func evictChains(pool *HeldPool, logger log.Logger, txs, roots []*Held, msg, event string) []*Held {
 	keep := txs[:0]
 	for _, tx := range txs {
-		if !slices.ContainsFunc(roots, func(r root) bool {
-			return r.sender == tx.Sender && r.direction == tx.Direction && tx.Nonce >= r.nonce
-		}) {
+		if !slices.ContainsFunc(roots, func(r *Held) bool { return r.chainKey() == tx.chainKey() && tx.Nonce >= r.Nonce }) {
 			keep = append(keep, tx)
 		}
 	}
 	for _, r := range roots {
-		evicted := pool.Evict(r.sender, r.direction, r.nonce)
-		logger.Error("[eez] held transaction evicted after failed bundles", "event", "eez.composer.recovery.poison_evicted",
-			"sender", r.sender, "direction", r.direction, "nonce", r.nonce)
+		evicted := pool.Evict(r.Sender, r.Direction, r.Nonce)
+		logger.Error(msg, "event", event, "sender", r.Sender, "direction", r.Direction, "nonce", r.Nonce)
 		if len(evicted) > 0 {
 			logger.Error("[eez] held transactions evicted behind it", "event", "eez.composer.recovery.nonce_chain_evicted",
-				"sender", r.sender, "direction", r.direction, "nonce", r.nonce, "queued", len(evicted))
+				"sender", r.Sender, "direction", r.Direction, "nonce", r.Nonce, "queued", len(evicted))
 		}
 	}
 	return keep

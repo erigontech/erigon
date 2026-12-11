@@ -41,6 +41,9 @@ const (
 	// SettledPartial is a batch L1 kept part of: its height stays canonical
 	// and its transactions await disposal.
 	SettledPartial
+	// Dropped is a verdict, recorded as Failed: a posting that can no longer
+	// land, with no receipt.
+	Dropped
 )
 
 func (r Resolution) String() string {
@@ -51,6 +54,8 @@ func (r Resolution) String() string {
 		return "failed"
 	case SettledPartial:
 		return "settled partially"
+	case Dropped:
+		return "dropped"
 	}
 	return "pending"
 }
@@ -70,6 +75,9 @@ type Posted[T any] struct {
 	Txs []T
 	// SlotSkipped reports a failure not owed to Txs.
 	SlotSkipped bool
+	// Excluded reports a failure owed to Txs as an exclusion: the bundle was
+	// sent and missed its target, not landing.
+	Excluded bool
 	// Landed reports a posting whose receipt showed it settling.
 	Landed bool
 	// Outcome, on a batch never staged, is what became of its committed
@@ -125,7 +133,7 @@ func (l *Ledger[T]) heights(from, to uint64) []uint64 {
 func (l *Ledger[T]) Begin(p Posted[T]) uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	p.SlotSkipped, p.Landed = false, false
+	p.SlotSkipped, p.Excluded, p.Landed = false, false, false
 	l.watches++
 	l.entries[p.Height] = &entry[T]{Posted: p, watch: l.watches}
 	return l.watches
@@ -225,9 +233,9 @@ func (e *entry[T]) mark(r Resolution, slotSkipped bool) {
 		if e.resolution == Pending {
 			e.resolution = SettledPartial
 		}
-	case Failed:
+	case Failed, Dropped:
 		if e.resolution == Pending {
-			e.resolution, e.SlotSkipped = Failed, slotSkipped
+			e.resolution, e.SlotSkipped, e.Excluded = Failed, slotSkipped, r == Dropped && !slotSkipped
 		}
 	}
 }

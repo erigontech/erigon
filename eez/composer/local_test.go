@@ -155,6 +155,15 @@ func TestLocalDispose(t *testing.T) {
 		require.NotContains(t, l.pool.inFlight, spent.Hash)
 		l.pool.mu.Unlock()
 	})
+	t.Run("exclusions run out", func(t *testing.T) {
+		x, behind := held(a, 0, Inbound, 1), held(a, 1, Inbound, 2)
+		x.Exclusions = maxExclusions - 1
+		l := staged(t, x)
+		push(t, l.pool, behind, 0)
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:]}, map[*Held]composepb.TxDisposition{x: exclude}, x))
+		require.Zero(t, l.pool.Len(), "evicted with its chain")
+		require.Zero(t, x.Attempts)
+	})
 	t.Run("a staged batch released, then final", func(t *testing.T) {
 		tx := held(a, 0, Outbound, 1)
 		l := staged(t, tx)

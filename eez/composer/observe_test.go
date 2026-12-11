@@ -201,7 +201,7 @@ func TestWatch(t *testing.T) {
 			if read == 3 {
 				c.head = 102
 			}
-		}, want: Failed},
+		}, want: Dropped},
 		{name: "the target block itself is no verdict", head: 100, script: func(c *scripted, read int) {
 			switch read {
 			case 2:
@@ -243,12 +243,12 @@ func TestWatch(t *testing.T) {
 			if read == 3 {
 				c.head = 102 + pooledGrace
 			}
-		}, want: Failed},
+		}, want: Dropped},
 		{name: "a pooled posting the node lost", head: 100, pooled: true, has: true, script: func(c *scripted, read int) {
 			if read == 3 {
 				c.has = false
 			}
-		}, want: Failed},
+		}, want: Dropped},
 		{name: "a lost pooled posting's late receipt", head: 100, pooled: true, has: true, script: func(c *scripted, read int) {
 			switch read {
 			case 3:
@@ -269,7 +269,7 @@ func TestWatch(t *testing.T) {
 			if read == 3 {
 				c.head = 102
 			}
-		}, want: Failed},
+		}, want: Dropped},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			node := &scripted{head: c.head, script: c.script, has: c.has}

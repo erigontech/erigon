@@ -53,6 +53,8 @@ type Held struct {
 	Hash common.Hash
 	// Attempts counts the bundles that carried it and failed for it.
 	Attempts uint32
+	// Exclusions counts the bundles that carried it and missed their target.
+	Exclusions uint32
 	// Deferred counts the compositions it waited out since it last composed:
 	// its nonce ahead of its sender's on its network, or no room behind the
 	// window.
