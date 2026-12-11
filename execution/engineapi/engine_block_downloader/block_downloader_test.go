@@ -234,6 +234,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}
 	powParent := &types.Header{Number: *uint256.NewInt(4999), Difficulty: *uint256.NewInt(1)}
 	posHash := posParent.Hash()
+	batchTip := &types.Header{Number: *uint256.NewInt(5000), ParentHash: posHash}
 	for _, tc := range []struct {
 		name       string
 		parentHash common.Hash
@@ -252,6 +253,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, purged: true, wantLatest: new(older.Hash())},
 		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, purged: true, validLater: older},
+		{name: "batch tip's parent validated after purge", parentHash: posHash, rejected: batchTip, purged: true, validLater: posParent},
 		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
@@ -263,7 +265,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
 			requested := common.Hash{0x02}
-			badHashes := []common.Hash{block.Hash(), requested}
+			badHashes := []common.Hash{requested, block.Hash()}
 			if tc.rejected != nil {
 				exec.rejected = &execmodule.RejectedHeaders{Hashes: []common.Hash{block.Hash(), tc.rejected.Hash()}, ParentHash: tc.rejected.ParentHash}
 				if tc.purged {
@@ -296,10 +298,12 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			}
 			if parent := tc.validLater; parent != nil {
 				exec.validated = parent
-				head, _ := e.BadHeader(block.Hash())
-				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), head, common.Hash{})
-				require.NoError(t, err)
-				require.Equal(t, new(parent.Hash()), ancestor.latestValidHash())
+				for _, hash := range badHashes {
+					entry, _ := e.BadHeader(hash)
+					ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
+					require.NoError(t, err)
+					require.Equal(t, new(parent.Hash()), ancestor.latestValidHash(), hash)
+				}
 			}
 		})
 	}

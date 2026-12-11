@@ -253,8 +253,6 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 	}
 	ancestor = e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...)
 	if head != hashes[0] {
-		// A cached verdict identifies the failed header even after cleanup removed the path from head.
-		ancestor.BadAncestorHash = hashes[0]
 		return e.ReportBadHeaderWithParent(head, common.Hash{}, ancestor, result.ValidationError), err
 	}
 	return ancestor.latestValidHash(), err
@@ -263,12 +261,18 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	tip := parent
 	for _, hash := range slices.Backward(hashes) {
-		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, reason)
-		parent = hash
+		ancestor = e.reportBadHeaderLocked(hash, tip, ancestor, reason)
+		tip = hash
 	}
+	// The forkchoice head and the download target can both lie beyond the reported
+	// tip. Link them to it so a retry can find the ancestor after cleanup.
+	ancestor.BadAncestorHash = tip
 	for _, hash := range descendants {
-		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
+		if hash != tip {
+			e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
+		}
 	}
 	return ancestor
 }
