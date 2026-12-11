@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,6 +136,10 @@ func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestVal
 func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) *common.Hash {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	return e.reportBadHeaderLocked(badHeader, parent, ancestor, validationErr).latestValidHash()
+}
+
+func (e *EngineBlockDownloader) reportBadHeaderLocked(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) ValidAncestor {
 	entry, _ := e.badHeaders.Peek(badHeader)
 	entry.ValidationErr = validationErr
 	entry.parentHash = cmp.Or(parent, entry.parentHash)
@@ -144,7 +149,7 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 		entry.ancestor.encoded = ancestor.encoded
 	}
 	e.badHeaders.Add(badHeader, entry)
-	return entry.ancestor.latestValidHash()
+	return entry.ancestor
 }
 
 func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, bool) {
@@ -219,24 +224,49 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 	return err
 }
 
-// ReportForkChoiceRejection uses the recovery checkpoint as the latest valid
-// ancestor only when it matches the rejected head's parent. A different checkpoint
-// leaves open which block on the proposed branch was last valid, so forkchoice
-// checks the cached ancestry or asks execution whether the parent is valid.
+// RecordRejectedHeaders keeps the rejected hashes and parent links even if the
+// forkchoice caller has timed out. It leaves database lookups to the caller or a retry.
+func (e *EngineBlockDownloader) RecordRejectedHeaders(result execmodule.ForkChoiceResult) {
+	rejected := result.RejectedHeaders
+	var ancestor ValidAncestor
+	if result.LatestValidHash == rejected.ParentHash {
+		ancestor.hash = rejected.ParentHash
+	}
+	e.recordRejectedBranch(rejected.Hashes, rejected.ParentHash, ancestor, result.ValidationError)
+}
+
+// ReportForkChoiceRejection records the rejected branch and resolves its latest valid ancestor.
+// It checks the failed header's parent, or the requested head's parent if execution did not
+// identify a failed header. Execution can confirm that parent directly or through a matching
+// recovery checkpoint. Otherwise, the downloader checks the cache or asks execution
+// whether the parent is valid.
 func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
+	hashes := []common.Hash{head}
+	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {
+		hashes, parent = rejected.Hashes, rejected.ParentHash
+	}
 	var ancestor ValidAncestor
 	var err error
 	if parent != (common.Hash{}) && result.LatestValidHash == parent {
 		ancestor, err = e.ResolveValidAncestor(ctx, parent)
 	} else {
-		entry, _ := e.BadHeader(head)
+		entry, _ := e.BadHeader(hashes[len(hashes)-1])
 		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
 	}
-	latest := e.ReportBadHeaderWithParent(head, parent, ancestor, result.ValidationError)
-	for _, hash := range descendants {
-		e.ReportBadHeaderWithParent(hash, common.Hash{}, ancestor, result.ValidationError)
+	return e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...).latestValidHash(), err
+}
+
+func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	for _, hash := range slices.Backward(hashes) {
+		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, reason)
+		parent = hash
 	}
-	return latest, err
+	for _, hash := range descendants {
+		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
+	}
+	return ancestor
 }
 
 func (e *EngineBlockDownloader) Status() Status {
@@ -449,7 +479,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, e.RecordRejectedHeaders)
 	if err != nil {
 		return err
 	}

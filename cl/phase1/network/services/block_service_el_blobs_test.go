@@ -67,6 +67,9 @@ func (r *recordingColumnsPublisher) PublishColumns(ctx context.Context, sidecars
 	r.contextErr = append(r.contextErr, ctx.Err())
 }
 
+func (*recordingColumnsPublisher) SetELColumnsImport(func(context.Context, *cltypes.DataColumnSidecar)) {
+}
+
 // ClaimColumns claims every sidecar it is given.
 func (r *recordingColumnsPublisher) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) func(context.Context) {
 	r.order = append(r.order, "claim")

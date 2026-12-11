@@ -133,6 +133,17 @@ func (e *ExecModule) ModuleFree() bool {
 	return true
 }
 
+func TestInsertBlockChecksRejectionUnderSemaphore(t *testing.T) {
+	module := &ExecModule{semaphore: semaphore.NewWeighted(1)}
+	rejected := errors.New("block rejected")
+	_, err := module.InsertBlockWithCheck(t.Context(), viewedBlock, func() error {
+		require.False(t, module.ModuleFree(), "forkchoice must be excluded until insertion finishes")
+		return rejected
+	})
+	require.ErrorIs(t, err, rejected)
+	require.True(t, module.ModuleFree())
+}
+
 // The payload witness view runs under the engine lock, so a module that stays busy must not make it wait longer than its wait.
 func TestValidateChainAndViewGivesUpOnABusyModule(t *testing.T) {
 	module := &ExecModule{db: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), semaphore: semaphore.NewWeighted(1), blockReader: sideForkReader{}, logger: log.New()}
