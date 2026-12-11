@@ -183,30 +183,56 @@ func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, 
 	return validateBlobs(config.GetMaxBlobsPerBlock(headerTime), &blobGasUsed, expectedBlobHashes, transactions)
 }
 
-func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
-	var count int
-	for _, txn := range transactions {
-		for _, h := range txn.GetBlobHashes() {
-			if h[0] != kzg.BlobCommitmentVersionKZG {
-				blockErr = ErrInvalidVersionedHash
-			}
-			if count < len(expectedBlobHashes) && h != expectedBlobHashes[count] {
-				hashErr = ErrMismatchBlobHashes
-			}
-			count++
-		}
+func ValidateBlobHashes(maxBlobsPerBlock uint64, expected, actual []common.Hash) error {
+	if expected == nil {
+		return ErrNilBlobHashes
 	}
-	if expectedBlobHashes != nil && count != len(expectedBlobHashes) {
+	v := blobHashValidator{expected: expected}
+	v.add(actual)
+	hashErr, blockErr := v.finish(maxBlobsPerBlock, nil)
+	return cmp.Or(hashErr, blockErr)
+}
+
+func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
+	v := blobHashValidator{expected: expectedBlobHashes}
+	for _, txn := range transactions {
+		v.add(txn.GetBlobHashes())
+	}
+	return v.finish(maxBlobsPerBlock, blobGasUsed)
+}
+
+type blobHashValidator struct {
+	expected []common.Hash
+	count    int
+	hashErr  error
+	blockErr error
+}
+
+func (v *blobHashValidator) add(hashes []common.Hash) {
+	for _, h := range hashes {
+		if h[0] != kzg.BlobCommitmentVersionKZG {
+			v.blockErr = ErrInvalidVersionedHash
+		}
+		if v.count < len(v.expected) && h != v.expected[v.count] {
+			v.hashErr = ErrMismatchBlobHashes
+		}
+		v.count++
+	}
+}
+
+func (v *blobHashValidator) finish(maxBlobsPerBlock uint64, blobGasUsed *uint64) (hashErr, blockErr error) {
+	hashErr, blockErr = v.hashErr, v.blockErr
+	if v.expected != nil && v.count != len(v.expected) {
 		hashErr = ErrMismatchBlobHashes
 	}
 	if blockErr != nil {
 		return hashErr, blockErr
 	}
-	if uint64(count) > maxBlobsPerBlock {
-		log.Debug("Block exceeds blob count limit", "blobs", count, "maxBlobsPerBlock", maxBlobsPerBlock)
+	if uint64(v.count) > maxBlobsPerBlock {
+		log.Debug("Block exceeds blob count limit", "blobs", v.count, "maxBlobsPerBlock", maxBlobsPerBlock)
 		return hashErr, ErrMaxBlobGasUsed
 	}
-	if want := GetBlobGasUsed(count); blobGasUsed != nil && *blobGasUsed != want {
+	if want := GetBlobGasUsed(v.count); blobGasUsed != nil && *blobGasUsed != want {
 		return hashErr, fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, *blobGasUsed)
 	}
 	return hashErr, nil
