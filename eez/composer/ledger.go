@@ -22,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -71,8 +72,9 @@ type Posted[T any] struct {
 	SlotSkipped bool
 	// Landed reports a posting whose receipt showed it settling.
 	Landed bool
-	// Culprit, when set, is the one of Txs the batch was refused for.
-	Culprit T
+	// Outcome, on a batch never staged, is what became of its committed
+	// Sync block, told once the block is replaced.
+	Outcome *composepb.Outcome
 	// Superseded reports a batch another posting settled: no posting of it
 	// is looked for at finality.
 	Superseded bool
@@ -258,8 +260,7 @@ func (l *Ledger[T]) ClaimPartial(height uint64, post common.Hash, spent []T, sup
 	if e == nil || e.resolution != SettledPartial {
 		return false
 	}
-	var none T
-	e.Txs, e.Culprit, e.resolution, e.confirmed, e.Superseded = spent, none, Settled, true, superseded
+	e.Txs, e.Outcome, e.resolution, e.confirmed, e.Superseded = spent, nil, Settled, true, superseded
 	return true
 }
 

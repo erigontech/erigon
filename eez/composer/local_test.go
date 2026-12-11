@@ -56,52 +56,78 @@ func disposed(b *composepb.BatchDisposition, how map[*Held]composepb.TxDispositi
 	return &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}}
 }
 
-func at(n uint64) *composepb.BatchDisposition { return &composepb.BatchDisposition{RefuseAt: &n} }
-
-// TestLocalOutcome: NotPosted and BlockRefused return a block's
-// transactions at once, BlockRefused charged; any other outcome names a
-// committed block, whose transactions wait for their disposition. One
-// naming another block at the height is not the composer's.
+// TestLocalOutcome: Staged keeps a block's transactions in flight; any
+// other outcome returns them to the pool, charged or with a culprit's nonce
+// chain evicted as it says. One naming another block at the height is not
+// the composer's.
 func TestLocalOutcome(t *testing.T) {
-	charge := true
+	yes, no := true, false
+	a, b := addr(0xa), addr(0xb)
 	for _, c := range []struct {
-		name    string
-		o       *composepb.Outcome
+		name string
+		o    *composepb.Outcome
+		// culprit, when set, is the held transaction Rejected names.
+		culprit bool
 		other   bool
-		queued  bool
-		charged bool
+		// queued are the transactions requeued, by sender, with their
+		// attempts.
+		queued map[common.Address]uint32
 	}{
-		{name: "not posted", o: &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}, queued: true},
-		{name: "block refused", o: &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}, queued: true, charged: true},
 		{name: "staged", o: &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}},
-		{name: "prover failed", o: &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &charge}}}},
-		{name: "rejected", o: &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}},
+		{name: "not posted", o: &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}, queued: map[common.Address]uint32{a: 0, b: 0}},
+		{name: "block refused", o: &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
+		{name: "prover failed, charged", o: &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &yes}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
+		{name: "prover failed, uncharged", o: &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &no}}}, queued: map[common.Address]uint32{a: 0, b: 0}},
+		{name: "rejected for a culprit", o: &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}, culprit: true, queued: map[common.Address]uint32{b: 0}},
+		{name: "rejected", o: &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
 		{name: "another block", o: &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}, other: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tx := held(addr(0xa), 0, Outbound, 1)
-			l, block := answered(t, tx)
+			culprit, other := held(a, 0, Outbound, 1), held(b, 0, Inbound, 2)
+			behind := held(a, 1, Outbound, 3)
+			l, block := answered(t, culprit, other)
+			push(t, l.pool, behind, 0)
+			if c.culprit {
+				c.o.GetRejected().Culprit = culprit.Hash[:]
+			}
 			if c.other {
 				block = types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8), Extra: []byte{1}}, nil)
 			}
 			l.Outcome(outcome(block, c.o))
-			if c.queued {
-				require.Equal(t, []*Held{tx}, l.pool.PopN(math.MaxInt))
-				require.Equal(t, c.charged, tx.Attempts == 1)
-				require.Empty(t, l.answered)
-				return
+			got := map[common.Address]uint32{}
+			for _, tx := range l.pool.PopN(math.MaxInt) {
+				if tx != behind {
+					got[tx.Sender] = tx.Attempts
+				}
 			}
-			require.Zero(t, l.pool.Len())
-			require.Contains(t, l.answered, uint64(8))
-			require.Equal(t, !c.other, tx.sync == 8, "the committed block holds it")
+			require.Equal(t, len(c.queued), len(got), "%v", got)
+			for sender, attempts := range c.queued {
+				require.Equal(t, attempts, got[sender], sender)
+			}
+			if c.queued == nil {
+				require.Contains(t, l.answered, uint64(8), "in flight")
+			} else {
+				require.Empty(t, l.answered)
+			}
+			require.Equal(t, c.culprit, !l.pool.Holds(behind.Hash), "a culprit's chain goes with it")
 		})
 	}
 }
 
-// TestLocalDispose: a batch's dispositions release, charge, requeue and
-// forget its transactions. A refusal's culprit is evicted with the rest of
-// its chain unless it ran; a staged batch is named by its posting; bodies
-// released are kept while the ledger holds them.
+// TestLocalCommitted: the transactions of a committed answer are marked
+// held by its Sync block.
+func TestLocalCommitted(t *testing.T) {
+	tx := held(addr(0xa), 0, Outbound, 1)
+	l, block := answered(t, tx)
+	l.committed(8, common.Hash{1})
+	require.Zero(t, tx.sync, "another block")
+	l.committed(8, block.Hash())
+	require.Equal(t, uint64(8), tx.sync)
+}
+
+// TestLocalDispose: a staged batch's dispositions release, charge, requeue
+// and forget its transactions; released bodies are kept while the ledger
+// holds them. A batch not staged here is not the composer's.
 func TestLocalDispose(t *testing.T) {
 	const (
 		release = composepb.TxDisposition_TX_DISPOSITION_RELEASE
@@ -111,43 +137,27 @@ func TestLocalDispose(t *testing.T) {
 		exclude = composepb.TxDisposition_TX_DISPOSITION_EXCLUDE
 	)
 	a, b := addr(0xa), addr(0xb)
+	post := common.Hash{0xf}
+	staged := func(t *testing.T, txs ...*Held) *Local {
+		l, block := answered(t, txs...)
+		l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}}))
+		return l
+	}
 	t.Run("a failed batch", func(t *testing.T) {
 		spent, x, y := held(a, 0, Inbound, 1), held(a, 1, Inbound, 2), held(b, 0, Outbound, 3)
-		l, _ := answered(t, spent, x, y)
-		l.Dispose(disposed(at(8), map[*Held]composepb.TxDisposition{spent: release, x: charged, y: exclude}, spent, x, y))
+		l := staged(t, spent, x, y)
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:]}, map[*Held]composepb.TxDisposition{spent: release, x: charged, y: exclude}, spent, x, y))
 		require.Equal(t, []*Held{x, y}, l.pool.PopN(math.MaxInt))
 		require.Equal(t, []uint32{0, 1, 0}, []uint32{spent.Attempts, x.Attempts, y.Attempts})
 		require.Empty(t, l.answered)
+		require.Empty(t, l.staged)
 		l.pool.mu.Lock()
 		require.NotContains(t, l.pool.inFlight, spent.Hash)
 		l.pool.mu.Unlock()
 	})
-	for _, ran := range []bool{false, true} {
-		t.Run(map[bool]string{false: "a refusal's culprit", true: "a culprit that ran"}[ran], func(t *testing.T) {
-			culprit, behind, other := held(a, 0, Outbound, 1), held(a, 1, Outbound, 2), held(b, 0, Inbound, 3)
-			queued := held(a, 2, Outbound, 4)
-			l, block := answered(t, culprit, behind, other)
-			push(t, l.pool, queued, 0)
-			l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: culprit.Hash[:]}}}))
-			how := map[*Held]composepb.TxDisposition{culprit: requeue, behind: requeue, other: requeue}
-			if ran {
-				how[culprit] = release
-			}
-			l.Dispose(disposed(at(8), how, culprit, behind, other))
-			if ran {
-				require.Equal(t, []*Held{behind, other, queued}, l.pool.PopN(math.MaxInt), "its nonce is spent: the chain stands")
-			} else {
-				require.Equal(t, []*Held{other}, l.pool.PopN(math.MaxInt))
-				require.True(t, l.pool.Holds(culprit.Hash), "the committed block held it")
-			}
-			require.Zero(t, culprit.Attempts+behind.Attempts+other.Attempts)
-		})
-	}
 	t.Run("a staged batch released, then final", func(t *testing.T) {
 		tx := held(a, 0, Outbound, 1)
-		l, block := answered(t, tx)
-		post := common.Hash{0xf}
-		l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}}))
+		l := staged(t, tx)
 		keep := true
 		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:], KeepReleased: &keep}, map[*Held]composepb.TxDisposition{tx: release}, tx))
 		require.True(t, l.pool.Holds(tx.Hash), "settled short of finality")
@@ -156,10 +166,13 @@ func TestLocalDispose(t *testing.T) {
 		require.Empty(t, l.answered)
 		require.Empty(t, l.staged)
 	})
-	t.Run("a batch the composer did not stage", func(t *testing.T) {
+	t.Run("a batch not staged here", func(t *testing.T) {
 		tx := held(a, 0, Inbound, 1)
-		l, _ := answered(t, tx)
-		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: []byte{0xe}}, map[*Held]composepb.TxDisposition{tx: requeue}, tx))
+		l := staged(t, tx)
+		n := uint64(8)
+		for _, d := range []*composepb.BatchDisposition{{BatchId: []byte{0xe}}, {RefuseAt: &n}} {
+			l.Dispose(disposed(d, map[*Held]composepb.TxDisposition{tx: requeue}, tx))
+		}
 		require.Zero(t, l.pool.Len())
 		require.Contains(t, l.answered, uint64(8))
 	})

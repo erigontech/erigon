@@ -1079,20 +1079,15 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 			p, ok := comp.ledger.TakeFailed(0)
 			require.True(t, ok)
 			require.False(t, p.SlotSkipped)
-			var want *Held
+			var want []byte
 			if c.want != nil {
-				want = c.want(first, second, trigger)
+				want = c.want(first, second, trigger).Hash[:]
 			}
-			require.Equal(t, want, p.Culprit)
+			require.Equal(t, want, p.Outcome.GetRejected().GetCulprit())
 			comp.local.mu.Lock()
 			a := comp.local.answered[sync.NumberU64()]
 			comp.local.mu.Unlock()
-			require.NotNil(t, a, "held until the batch's disposition")
-			if want != nil {
-				require.Equal(t, want.Hash, a.culprit)
-			} else {
-				require.Zero(t, a.culprit)
-			}
+			require.NotNil(t, a, "held until the block is replaced")
 			require.Zero(t, f.pool.Len(), "none requeued while the block stands")
 			if c.event != "" {
 				require.Regexp(t, `EROR.*event=eez.composer.prover.`+c.event, lines.String())
@@ -1896,11 +1891,7 @@ func TestComposedSyncBlockWithThePostersTrigger(t *testing.T) {
 	p, ok := c.ledger.TakeFailed(0)
 	require.True(t, ok)
 	require.True(t, p.SlotSkipped)
-	require.Equal(t, trigger, p.Culprit)
-	c.local.mu.Lock()
-	a := c.local.answered[sync.NumberU64()]
-	c.local.mu.Unlock()
-	require.Equal(t, trigger.Hash, a.culprit)
+	require.Equal(t, trigger.Hash[:], p.Outcome.GetRejected().GetCulprit())
 }
 
 // TestComposedSyncBlockWithAFailedDelivery: a Sync block whose delivery

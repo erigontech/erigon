@@ -43,12 +43,11 @@ type Local struct {
 	staged map[common.Hash]uint64
 }
 
-// answer is a rich Sync block answered: its hash, its held transactions in
-// batch order and the one a refusal of it names.
+// answer is a rich Sync block answered: its hash and its held transactions
+// in batch order.
 type answer struct {
-	block   common.Hash
-	txs     []*Held
-	culprit common.Hash
+	block common.Hash
+	txs   []*Held
 }
 
 // NewLocal returns the outcome and dispose side of a composer of pool.
@@ -66,17 +65,27 @@ func (l *Local) answer(block *types.Block, txs []*Held) {
 	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs)}
 }
 
+// committed marks the transactions of block, the answer at height n, held
+// by the committed Sync block: replaced, it hands them back to the rollup's
+// pool.
+func (l *Local) committed(n uint64, block common.Hash) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.answered[n]; a != nil && a.block == block {
+		l.pool.Composed(a.txs, n)
+	}
+}
+
 // drop forgets the block answered at height n.
 func (l *Local) drop(n uint64) {
 	delete(l.answered, n)
 	maps.DeleteFunc(l.staged, func(_ common.Hash, h uint64) bool { return h == n })
 }
 
-// Outcome applies o to the transactions of the block it names. The
-// settlement commits a Sync block before it proves it: an outcome other than
-// NotPosted or BlockRefused names a committed block, whose transactions its
-// batch's disposition returns once the block is replaced; a refusal's
-// culprit waits for that disposition.
+// Outcome applies o to the transactions of the block it names: Staged keeps
+// them in flight for the batch's dispositions; any other outcome returns
+// them to the pool, charged or with a culprit's nonce chain evicted as o
+// says.
 func (l *Local) Outcome(o *composepb.Outcome) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -85,30 +94,37 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	if a == nil || a.block != common.BytesToHash(o.GetBlock().GetHash()) {
 		return
 	}
+	txs := a.txs
 	switch k := o.GetKind().(type) {
-	case *composepb.Outcome_NotPosted:
-		l.drop(n)
-		l.pool.PushFront(a.txs)
-		return
-	case *composepb.Outcome_BlockRefused:
-		l.drop(n)
-		l.pool.PushFront(charge(l.pool, l.logger, a.txs))
-		return
 	case *composepb.Outcome_Staged:
 		l.staged[common.BytesToHash(k.Staged)] = n
-	case *composepb.Outcome_Rejected:
-		if c := k.Rejected.GetCulprit(); len(c) == len(common.Hash{}) {
-			a.culprit = common.BytesToHash(c)
+		return
+	case *composepb.Outcome_NotPosted:
+	case *composepb.Outcome_BlockRefused:
+		txs = charge(l.pool, l.logger, txs)
+	case *composepb.Outcome_ProverFailed:
+		if k.ProverFailed.GetChargeAttempt() {
+			txs = charge(l.pool, l.logger, txs)
 		}
+	case *composepb.Outcome_Rejected:
+		culprit := common.BytesToHash(k.Rejected.GetCulprit())
+		if i := slices.IndexFunc(txs, func(tx *Held) bool { return tx.Hash == culprit }); i >= 0 {
+			txs = eject(l.pool, l.logger, txs, txs[i])
+		} else {
+			txs = charge(l.pool, l.logger, txs)
+		}
+	default:
+		return
 	}
-	l.pool.Composed(a.txs, n)
+	l.drop(n)
+	if len(txs) > 0 {
+		l.pool.PushFront(txs)
+	}
 }
 
 // Dispose applies the settlement's dispositions of the transactions of
-// settled or failed batches, each naming its block by height or by its
-// staged postBatch. A refusal's culprit whose nonce is not spent is evicted
-// with the rest of its nonce chain. Exclude, which this settlement does not
-// send, requeues uncounted.
+// staged batches, each named by its postBatch. Exclude, which this
+// settlement does not send, requeues uncounted.
 func (l *Local) Dispose(d *composepb.Dispose) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -118,12 +134,11 @@ func (l *Local) Dispose(d *composepb.Dispose) {
 }
 
 func (l *Local) dispose(b *composepb.BatchDisposition) {
-	n, ok := b.GetRefuseAt(), b.RefuseAt != nil
-	if !ok {
-		n, ok = l.staged[common.BytesToHash(b.GetBatchId())]
-	}
+	id := common.BytesToHash(b.GetBatchId())
+	n, ok := l.staged[id]
 	a := l.answered[n]
 	if !ok || a == nil {
+		l.logger.Warn("[eez] disposition of a batch not staged here", "event", "eez.composer.dispose.unknown", "batch", id, "txs", len(b.GetTxs()))
 		return
 	}
 	var released, rest, charged, forgotten []*Held
@@ -150,14 +165,6 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 	}
 	if len(released) > 0 {
 		l.pool.Release(released)
-	}
-	if a.culprit != (common.Hash{}) {
-		// A culprit that ran on L1 anyway spent its nonce: the rest of its
-		// chain stands.
-		if i := slices.IndexFunc(rest, func(tx *Held) bool { return tx.Hash == a.culprit }); i >= 0 {
-			rest = eject(l.pool, l.logger, rest, rest[i])
-		}
-		a.culprit = common.Hash{}
 	}
 	if len(charged) > 0 {
 		rest = charge(l.pool, l.logger, rest, charged...)
