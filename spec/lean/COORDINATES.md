@@ -1,0 +1,135 @@
+# Coordinates: steps, txNums, and the handover
+
+The archival documents talk about spans and boundaries without saying what a
+boundary is. `Storage/Coordinates.lean` says: a boundary is a **txNum**, and
+files are named and sized in **steps** of `stepSize` txNums. Both spellings
+describe the same sequence, and the conversions between them are arithmetic that
+every call site re-derives for itself.
+
+This model sits **below** the archive rather than inside it. It states the
+coordinate arithmetic and the handover rule that storage owes the archive;
+`Availability`, `Retention` and `Reclamation` all express their spans in these
+terms and none of them defines them.
+
+`spec/METADATA.md` holds the storage and execution **requirements** — which
+component computes each piece of metadata and which invariant it owes. This is
+the first part of that area to get formal rules, and it is deliberately narrow:
+the coordinate system, not the policy that uses it.
+
+## Two spellings of one boundary
+
+A txNum is a position in the global sequence. A step is `stepSize` consecutive
+txNums, and it is the unit a file is named in — so almost every decision in the
+code reaches for a step, while the thing being decided is a txNum.
+
+Four conversions carry the whole relationship, and the code has all four:
+
+| Spelling | Lean | Go |
+|---|---|---|
+| which step holds a txNum | `stepOf` | `kv.Step(txNum / stepSize)` |
+| a step's first txNum | `firstTxNum` | `Step.ToTxNum`, `firstTxNumOfStep` |
+| a step's last txNum | `lastTxNum` | `Step.LastTxNum`, `lastTxNumOfStep` |
+| the last txNum a coverage end answers for | `lastCovered` | `end - 1` |
+
+Two pairs, each with two members that differ by one step or one txNum. Every
+defect in this area so far has been one member of a pair standing in for the
+other.
+
+## The four depths are the setHead modes
+
+A node holds the same sequence at four depths. Which one a coordinate lands in
+is already named: it is the **mode A/B/C/D taxonomy** the soak legs are built
+from, and `integration regime-depths` computes the thresholds that cut the
+regions — regime N is mode N.
+
+| Mode | Where the target lands | What an unwind does to the files |
+|---|---|---|
+| A | at or above the retained-changeset floor | nothing is unwound |
+| B | below that floor, above the files frontier | the writable store alone answers there, so no file is touched |
+| C | inside a per-step file, one step wide | the straddler regenerates in place and takes a mid-step name |
+| D | inside a merged, multi-step file | split emit: an aligned wide file plus a stub for the head step's remainder |
+
+The modes are not four code paths that happen to exist. They are the four
+regions the thresholds cut, which is why the taxonomy is the right vocabulary
+here and a second one would be a second vocabulary for one question.
+
+The split that matters to this model: **A and B move no coverage; C and D move
+it to a coordinate that is not step-aligned.** `modes_a_and_b_leave_coverage_alone`
+and `modes_c_and_d_cut_coverage_into_a_step` are those two statements.
+
+## The handover is per txNum, the names are per step
+
+A coverage end `e` divides the sequence. Published files answer `[0, e)`; the
+writable store answers `[e, ∞)`. `the_handover_is_total_and_disjoint` proves the
+division is exactly that — every txNum answered by one side and not the other —
+which is what makes it an interface rather than a convention.
+
+The division is per txNum. The names are per step. So when `e` falls inside a
+step — which is every mode C or D unwind — that step holds txNums on **both
+sides of the handover at once**, and no step-granular decision can implement the
+boundary. `a_mid_step_end_straddles_its_step` is the statement, and the four
+sections below are the ways it bites.
+
+### A coverage end is exclusive
+
+A file named `from-to` answers up to `to-1`. A stamp claiming `to` claims a
+txNum the file does not hold. The `Coverage` abbreviation carries the doc comment
+so the convention has one home.
+
+### "Not fully covered" and "not in files" are adjacent steps, not one step
+
+For a mid-step `e`, `lastFullyCovered e = e/ss - 1` and
+`firstStepNotInFiles e = e/ss`. The step between them is covered **in part**.
+`straddler_sits_above_the_last_fully_covered_step` pins the relation. Treating
+the two helpers as one step drops that step; treating them as unrelated
+double-counts it.
+
+### A step's last txNum is not its first
+
+An ordering stamp has to bound what a source can answer. For the straddled step
+the step's **first** txNum sits at or below what the file already answers, so a
+writable-store row stamped with it ranks *behind* the file entry it supersedes,
+and a read that merges sources by stamp returns the stale value. The step's
+**last** txNum ranks it ahead.
+`a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum`
+is the rule, and both bounds are in it: first-txNum is not merely imprecise, it
+inverts the order.
+
+This is a live divergence, not a hypothetical. `main` stamps DB cursors with the
+step's first txNum, under a doc comment that is coherent only while every file
+is step-aligned. A mid-step file — the normal product of mode C and D — is
+exactly the case it excludes.
+
+### Coverage does not only rise
+
+Modes C and D lower `e` to a non-aligned coordinate, returning a filed step to
+straddled. Any code assuming a monotone frontier assumes those two modes away.
+`Domain.dirtyFilesEndTxNumMinimax` deliberately advances a domain's visible end
+to a mid-step coordinate, and the guard that panics when a visible end falls
+(`ForbidVisibilityLowering`) is the same fact approached from the other side.
+
+## What this is for
+
+The point of writing the relations down is to be able to **check** them. The
+rules name the conversions; a check can then assert at a site that the
+conversion used is the one the rule names, rather than that the number looks
+plausible. Three sites already want it: the cursor stamp above, the regenerated
+straddler's name, and the visible-end advance.
+
+It is not yet an explanation of the open step-boundary defect. What is
+established there is that the unwind's output is correct at its target and the
+executed range is reproducible; what is not established is which read or write
+site turns a correct unwind into wrong values when the first post-unwind
+commitment fold is preempted by a step boundary. The rules are the vocabulary
+for that question, not the answer to it.
+
+## What is modelled and what is not
+
+Modelled: the conversions, the handover, the straddled step, the ordering rule,
+and what each mode does to coverage.
+
+Not modelled: which spans a node holds (`Retention`), when files are built or
+merged (`Reclamation`), and what a read returns once a source has been chosen
+(`Availability`). Also not modelled: bytes, names, compression and versions — a
+coordinate here is a position, and `A NAME MUST DETERMINE ITS BYTES` is a
+separate requirement about packaging.

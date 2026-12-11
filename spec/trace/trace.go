@@ -46,7 +46,7 @@ var (
 	theoremPattern = regexp.MustCompile(`(?m)^\s*theorem\s+([A-Za-z0-9_']+)`)
 	pathPattern    = regexp.MustCompile("`([A-Za-z0-9_./-]+\\.(?:go|lean|md))`")
 	citePattern    = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
-	headPattern    = regexp.MustCompile(`(?m)^#+\s+(.+)$`)
+	headPattern    = regexp.MustCompile(`(?m)^(?:#+\s+(.+)|\*\*(.+?)\*\*)`)
 )
 
 // Citation is a reference from the traceability table to a design document's
@@ -87,7 +87,11 @@ func Headings(contents string) []string {
 	found := headPattern.FindAllStringSubmatch(contents, -1)
 	out := make([]string, 0, len(found))
 	for _, m := range found {
-		out = append(out, strings.TrimSpace(m[1]))
+		if m[1] != "" {
+			out = append(out, strings.TrimSpace(m[1]))
+			continue
+		}
+		out = append(out, strings.TrimSuffix(strings.TrimSpace(m[2]), "."))
 	}
 	return out
 }

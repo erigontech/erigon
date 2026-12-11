@@ -65,18 +65,8 @@ func TestDanglingReportsATagNamingNothing(t *testing.T) {
 func TestEverySpecTagNamesARealRule(t *testing.T) {
 	root := repoRoot(t)
 
-	decls := map[string]map[string]struct{}{}
-	leanDir := filepath.Join(root, "spec", "lean", "Archival")
-	entries, err := os.ReadDir(leanDir)
+	decls, err := leanDeclarations(root, ParseDecls)
 	require.NoError(t, err, "the Lean spec must be readable for the tags to mean anything")
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lean") {
-			continue
-		}
-		body, err := os.ReadFile(filepath.Join(leanDir, e.Name()))
-		require.NoError(t, err)
-		decls[strings.TrimSuffix(e.Name(), ".lean")] = ParseDecls(string(body))
-	}
 	require.NotEmpty(t, decls)
 
 	var tags []Tag
@@ -130,6 +120,20 @@ func TestCitationsAndPathsAreParsed(t *testing.T) {
 	require.Equal(t, []Citation{{Doc: "AVAILABILITY.md", Section: "Nodes are partial"}}, Citations(doc))
 	require.Equal(t, []string{"AVAILABILITY.md", "db/snapshotsync/canonical_view.go"}, ReferencedPaths(doc))
 	require.Equal(t, []string{"The tiers", "Sub"}, Headings("## The tiers\ntext\n### Sub\n"))
+}
+
+// These documents structure themselves with a bold lead-in as often as with a
+// heading, and a citation names either. Reading only headings made two rows
+// cite prose that was there and report it missing.
+func TestABoldLeadInIsASection(t *testing.T) {
+	require.Equal(t,
+		[]string{"The tiers", "A verdict is about a coordinate"},
+		Headings("## The tiers\n\n**A verdict is about a coordinate.** This file opens by\nsaying a level answers.\n"))
+}
+
+// A bold run inside a sentence is emphasis, not a section anchor.
+func TestEmphasisMidParagraphIsNotASection(t *testing.T) {
+	require.Empty(t, Headings("A level answers **value**, absent or unreadable.\n"))
 }
 
 func TestUnresolvedCitationsReportsARenamedSection(t *testing.T) {

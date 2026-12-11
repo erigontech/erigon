@@ -19,6 +19,7 @@ package trace
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -40,6 +41,10 @@ type Report struct {
 	Unexercised     []string
 	Unmeasured      []string
 	Untagged        []string
+	// Declared is every name the spec makes, rules and the vocabulary they are
+	// written in. A row may cite either, so this is the set a reference can
+	// name, while Rules is the narrower set an implementation is owed for.
+	Declared []string
 }
 
 // Violations are the findings that should fail a build. An untagged rule is
@@ -61,17 +66,22 @@ var skipDirs = map[string]struct{}{
 // exercise check is skipped rather than reported as universally failing - a
 // missing profile is the caller's omission, not the code's.
 func Audit(root string, cov Coverage) (Report, error) {
-	dir := filepath.Join(root, "spec", "lean", "Archival")
-	decls, err := leanDeclarations(dir, ParseDecls)
+	decls, err := leanDeclarations(root, ParseDecls)
 	if err != nil {
 		return Report{}, err
 	}
-	theorems, err := leanDeclarations(dir, ParseTheorems)
+	theorems, err := leanDeclarations(root, ParseTheorems)
 	if err != nil {
 		return Report{}, err
 	}
 
 	rep := Report{Tagged: map[string][]Impl{}}
+	for module, named := range decls {
+		for decl := range named {
+			rep.Declared = append(rep.Declared, module+"."+decl)
+		}
+	}
+	sort.Strings(rep.Declared)
 	for module, named := range theorems {
 		for decl := range named {
 			rep.Rules = append(rep.Rules, module+"."+decl)
@@ -158,27 +168,57 @@ func Audit(root string, cov Coverage) (Report, error) {
 	return rep, nil
 }
 
-// leanDeclarations reads each module in dir through one of the Lean parsers,
-// so the same walk serves both the rules a report is about and the wider set
-// of names a tag may legitimately resolve to.
-func leanDeclarations(dir string, parse func(string) map[string]struct{}) (map[string]map[string]struct{}, error) {
-	entries, err := os.ReadDir(dir)
+// LeanModuleDirs maps each module name to the library directory that declares
+// it, relative to the repository root, so a rule ID can be rendered as the
+// file it is spelled in.
+func LeanModuleDirs(root string) (map[string]string, error) {
+	leanDir := filepath.Join(root, "spec", "lean")
+	libs, err := os.ReadDir(leanDir)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]map[string]struct{}{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lean") {
+	out := map[string]string{}
+	for _, lib := range libs {
+		if !lib.IsDir() {
 			continue
 		}
-		body, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		modules, err := os.ReadDir(filepath.Join(leanDir, lib.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range modules {
+			if m.IsDir() || !strings.HasSuffix(m.Name(), ".lean") {
+				continue
+			}
+			module := strings.TrimSuffix(m.Name(), ".lean")
+			if other, dup := out[module]; dup {
+				return nil, fmt.Errorf("spec/lean: %s and %s both declare module %q",
+					other, path.Join("spec", "lean", lib.Name()), module)
+			}
+			out[module] = path.Join("spec", "lean", lib.Name())
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s: no Lean modules", leanDir)
+	}
+	return out, nil
+}
+
+// leanDeclarations reads every module of every library through one of the Lean
+// parsers, so the same walk serves both the rules a report is about and the
+// wider set of names a tag may legitimately resolve to.
+func leanDeclarations(root string, parse func(string) map[string]struct{}) (map[string]map[string]struct{}, error) {
+	dirs, err := LeanModuleDirs(root)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]map[string]struct{}, len(dirs))
+	for module, dir := range dirs {
+		body, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(dir), module+".lean"))
 		if readErr != nil {
 			return nil, readErr
 		}
-		out[strings.TrimSuffix(e.Name(), ".lean")] = parse(string(body))
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%s: no Lean modules", dir)
+		out[module] = parse(string(body))
 	}
 	return out, nil
 }

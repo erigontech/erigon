@@ -17,6 +17,8 @@
 package commands
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,4 +68,73 @@ func TestRebuildTargetStep_BudgetIsDistanceFromFrontier(t *testing.T) {
 func TestRebuildTargetStep_EmptyInput(t *testing.T) {
 	_, ok := rebuildTargetStep(nil)
 	require.False(t, ok)
+}
+
+func domainDirWith(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "v1.2-commitment.0-64.kv.d"), 0o755))
+	return dir
+}
+
+// Coordinates.stepOf: the scan reads a step range from a name that may spell
+// its bounds either way. Up to the naming pivot the name carries steps; from
+// it the name carries txNums and the step range has to be derived.
+func TestScanCommitmentKVFilesReadsBothNamings(t *testing.T) {
+	t.Parallel()
+
+	const stepSize = 1000
+	dir := domainDirWith(t,
+		"v1.2-commitment.256-384.kv",
+		"v4.0-commitment.384000-392000.kv",
+	)
+
+	files, err := scanCommitmentKVFiles(dir, stepSize)
+	require.NoError(t, err)
+	require.Equal(t, []commitmentKV{
+		{name: "v1.2-commitment.256-384.kv", fromStep: 256, toStep: 384},
+		{name: "v4.0-commitment.384000-392000.kv", fromStep: 384, toStep: 392},
+	}, files)
+}
+
+// Only this domain's whole .kv files answer. Another domain's file, an index
+// beside it, a directory and an empty range are each something the regime
+// thresholds must not be computed from.
+func TestScanCommitmentKVFilesIgnoresWhatIsNotACommitmentValueFile(t *testing.T) {
+	t.Parallel()
+
+	dir := domainDirWith(t,
+		"v1.2-accounts.256-384.kv",
+		"v1.2-commitment.256-384.kvei",
+		"v1.2-commitment.384-384.kv",
+		"not-a-snapshot-name.kv",
+	)
+
+	files, err := scanCommitmentKVFiles(dir, 1000)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestScanCommitmentKVFilesOrdersByStep(t *testing.T) {
+	t.Parallel()
+
+	dir := domainDirWith(t,
+		"v1.2-commitment.384-392.kv",
+		"v1.2-commitment.0-256.kv",
+		"v1.2-commitment.256-384.kv",
+	)
+
+	files, err := scanCommitmentKVFiles(dir, 1000)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 256, 384}, []uint64{files[0].fromStep, files[1].fromStep, files[2].fromStep})
+}
+
+func TestScanCommitmentKVFilesReportsAnUnreadableDir(t *testing.T) {
+	t.Parallel()
+
+	_, err := scanCommitmentKVFiles(filepath.Join(t.TempDir(), "absent"), 1000)
+	require.Error(t, err)
 }

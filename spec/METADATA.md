@@ -1,10 +1,17 @@
 # Storage and execution: requirements
 
 Storage and execution both need a specification, and neither has one. This is
-the **requirements and informal spec** for them, and deliberately stops there.
-No formal rules, no traceability rows, no ledger entries — formalising is a
-separate decision about when there is time for it, not something this document
-anticipates.
+the **requirements and informal spec** for them: what each component owns, and
+the invariant it owes.
+
+One part of it has since been formalised. The coordinate system — txNum against
+step, and where the writable store hands over to published files — is now
+`spec/lean/Storage/Coordinates.lean`, described in
+[`lean/COORDINATES.md`](lean/COORDINATES.md), with rules and traceability rows
+like any archival module. It was taken first because the conversions were the
+arithmetic every site re-derived and two sites derived differently. The rest of
+the requirements below stay informal; formalising more of them is a separate
+decision each time, not something this document anticipates.
 
 ## What the work actually is
 

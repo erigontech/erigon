@@ -12,6 +12,7 @@ import (
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -418,4 +419,165 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 
 	require.Equal(v1[:], gotVal,
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
+}
+
+// Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+// for a LargeValues domain and for both directions at once: a DB row above the
+// files horizon must beat the file entry it supersedes, while a stale row below
+// the horizon must lose to it.
+//
+// It takes two keys to reach advanceLargeValsDBCursor at all. initCursorOnDB
+// pushes the first row at or above the horizon and stops, so the advance runs
+// only once a second qualifying key is there to move on to.
+func TestDomainLatestIterFile_LargeValues_ADbRowAboveTheHorizonWins(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+	t.Parallel()
+
+	ctx := context.Background()
+	require := require.New(t)
+
+	stepSize := uint64(16)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
+
+	var filed, writable [8]byte
+	filed[0], filed[7] = 0x01, 0x01
+	writable[0], writable[7] = 0x02, 0x02
+
+	var v0, v1, w0, w1 [8]byte
+	v0[7], v1[7], w0[7], w1[7] = 0xAA, 0xBB, 0xCC, 0xDD
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	require.NoError(writer.PutWithPrev(filed[:], v0[:], 1, nil))
+	require.NoError(writer.PutWithPrev(writable[:], w0[:], 2, nil))
+	require.NoError(writer.Flush(ctx, tx))
+	require.NoError(writer.PutWithPrev(filed[:], v1[:], 17, v0[:]))
+	require.NoError(writer.Flush(ctx, tx))
+	// Step 2 stays in the writable store: no file is built for it.
+	require.NoError(writer.PutWithPrev(writable[:], w1[:], 33, w0[:]))
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	require.NoError(tx.Commit())
+
+	tx, err = db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), false)
+	collateAndMergeOnce(t, d, tx, kv.Step(1), false)
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	filesEnd := dt.files.EndTxNum()
+	dt.Close()
+	require.Equal(2*stepSize, filesEnd, "files must stop at the step-2 boundary")
+
+	// Leave only the stale step-0 row for the filed key, so its DB row sits
+	// below the horizon while the other key's step-2 row sits above it.
+	tx, err = db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	var step1Key [16]byte
+	copy(step1Key[:8], filed[:])
+	binary.BigEndian.PutUint64(step1Key[8:], ^uint64(1))
+	require.NoError(tx.Delete(d.ValuesTable, step1Key[:]))
+	require.NoError(tx.Commit())
+
+	roTx := beginRo(t, db)
+	dt = d.beginForTests()
+	defer dt.Close()
+
+	iter, err := dt.DebugRangeLatest(roTx, nil, nil, kv.Unlim)
+	require.NoError(err)
+	defer iter.Close()
+
+	got := map[string][]byte{}
+	for iter.HasNext() {
+		k, v, err := iter.Next()
+		require.NoError(err)
+		got[string(k)] = bytes.Clone(v)
+	}
+
+	require.Equal(v1[:], got[string(filed[:])],
+		"a DB row below the files horizon is stale: the file value must win")
+	require.Equal(w1[:], got[string(writable[:])],
+		"a DB row above the files horizon is newer than any file entry: it must win")
+}
+
+// Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+// under the horizon that makes the two stamps differ.
+//
+// A step-aligned horizon cannot tell them apart: the step's first txNum and the
+// horizon coincide, so either stamp admits the row. Only a horizon inside a
+// step separates them — the step's first txNum falls below it and drops a row
+// the files do not answer for, while the step's last txNum keeps it. The
+// horizon is set directly because a mid-step one is the product of a mode-C or
+// mode-D unwind, not of collation.
+func TestDbCursorsAreStampedWithTheStepsLastTxNum(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	require := require.New(t)
+
+	const stepSize = 16
+	const straddledStep = kv.Step(1)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
+
+	var first, second [8]byte
+	first[0], first[7] = 0x01, 0x01
+	second[0], second[7] = 0x02, 0x02
+
+	var v, w [8]byte
+	v[7], w[7] = 0xAA, 0xBB
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	require.NoError(writer.PutWithPrev(first[:], v[:], straddledStep.ToTxNum(stepSize)+1, nil))
+	require.NoError(writer.PutWithPrev(second[:], w[:], straddledStep.ToTxNum(stepSize)+2, nil))
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	require.NoError(tx.Commit())
+
+	roTx := beginRo(t, db)
+	dt = d.beginForTests()
+	defer dt.Close()
+
+	midStep := straddledStep.ToTxNum(stepSize) + stepSize/2
+	hi := &DomainLatestIterFile{
+		aggStep:       stepSize,
+		filesEndTxNum: midStep,
+		roTx:          roTx,
+		valsTable:     d.ValuesTable,
+		largeVals:     true,
+		orderAscend:   order.Asc,
+		limit:         kv.Unlim,
+		h:             &CursorHeap{},
+		logger:        d.logger,
+	}
+	heap.Init(hi.h)
+	defer hi.Close()
+
+	require.NoError(hi.initCursorOnDB(dt))
+	require.Equal(1, hi.h.Len(), "the straddled step's row is not answered for by the files")
+
+	item := heap.Pop(hi.h).(*CursorItem)
+	require.Equal(first[:], item.key)
+	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
+
+	require.NoError(hi.advanceLargeValsDBCursor(item))
+	require.Equal(1, hi.h.Len(), "the advance must carry the same stamp to the next key")
+
+	item = heap.Pop(hi.h).(*CursorItem)
+	require.Equal(second[:], item.key)
+	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
 }

@@ -155,14 +155,11 @@ func (hi *DomainLatestIterFile) Trace(prefix string) *stream.TracedDuo[[]byte, [
 }
 
 func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
-	// Implementation:
-	//     File endTxNum  = last txNum of file step
-	//     DB endTxNum    = first txNum of step in db
-	//     RAM endTxNum   = current txnum
-	//  Example: stepSize=8, file=0-2.kv, db has key of step 2, current txn num is 17
-	//     File endTxNum  = 15, because `0-2.kv` has steps 0 and 1, last txNum of step 1 is 15
-	//     DB endTxNum    = 16, because db has step 2, and first txNum of step 2 is 16.
-	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
+	// Sources are ranked by the last txNum each can answer for: a file by its
+	// top step's last txNum, a DB row by its step's last txNum, RAM by the
+	// current one. A DB row's own txNum is unknown within its step, and under a
+	// mid-step files horizon the step's *first* txNum would rank the row behind
+	// the file entry it supersedes, so the read would return the stale value.
 	hi.largeVals = domainRoTx.d.LargeValues
 	hi.filesEndTxNum = domainRoTx.files.EndTxNum()
 	heap.Init(hi.h)
@@ -240,13 +237,6 @@ func (hi *DomainLatestIterFile) initCursorOnDB(domainRoTx *DomainRoTx) error {
 			k := key[:len(key)-8]
 			stepBytes := key[len(key)-8:]
 			step := ^binary.BigEndian.Uint64(stepBytes)
-			// Use the step's LAST txN, not its first: the row's actual
-			// txN is somewhere in [step*ss, (step+1)*ss). Under a mid-
-			// step files horizon (mode-C v4 file), a row in the
-			// containing step may be post-horizon; the first-txN
-			// check would drop it, the last-txN check keeps it and
-			// gives the heap the correct upper-bound stamp so a newer
-			// DB row wins over an older file entry.
 			endTxNum := lastTxNumOfStep(kv.Step(step), domainRoTx.d.stepSize)
 			if endTxNum >= hi.filesEndTxNum {
 				heap.Push(hi.h, &CursorItem{t: DB_CURSOR, key: bytes.Clone(k), val: bytes.Clone(value), cNonDup: valsCursor, endTxNum: endTxNum, reverse: true})

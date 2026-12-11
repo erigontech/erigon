@@ -33,8 +33,9 @@ package traced
 
 // A Translation is one claimed rendering of the spec into code.
 type Translation struct {
-	// Rules are the spec rules this declaration carries, as Module.declaration.
-	Rules []string
+	// Rules are the spec rules this declaration carries. They are constants, so
+	// a rule the spec no longer declares stops compiling here.
+	Rules []Rule
 	// File and Decl name the Go declaration, as the traceability table spells it.
 	File string
 	Decl string
@@ -43,6 +44,52 @@ type Translation struct {
 	Hash string
 	// Evidence is what coverage could say: exercised, untested or unmeasured.
 	Evidence string
+}
+
+// CommandsRebuildTargetStep is the recorded translation of 4 rules into
+// cmd/integration/commands/regime_depths.go, rebuildTargetStep.
+//
+// Rules carried:
+//   - Coordinates.Hierarchy, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Mode, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 284f57a11f5b49cc; a test runs it.
+var CommandsRebuildTargetStep = Translation{
+	File:     "cmd/integration/commands/regime_depths.go",
+	Decl:     "rebuildTargetStep",
+	Hash:     "284f57a11f5b49cc",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Hierarchy,
+		Coordinates_Mode,
+		Coordinates_modeFor,
+		Coordinates_modes_a_and_b_leave_coverage_alone,
+	},
+}
+
+// CommandsScanCommitmentKVFiles is the recorded translation of 4 rules into
+// cmd/integration/commands/regime_depths.go, scanCommitmentKVFiles.
+//
+// Rules carried:
+//   - Coordinates.Hierarchy, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Mode, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 7c596910e950c8f1; a test runs it.
+var CommandsScanCommitmentKVFiles = Translation{
+	File:     "cmd/integration/commands/regime_depths.go",
+	Decl:     "scanCommitmentKVFiles",
+	Hash:     "7c596910e950c8f1",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Hierarchy,
+		Coordinates_Mode,
+		Coordinates_modeFor,
+		Coordinates_modes_a_and_b_leave_coverage_alone,
+	},
 }
 
 // DownloaderFilterManifestByServable is the recorded translation of one
@@ -60,8 +107,8 @@ var DownloaderFilterManifestByServable = Translation{
 	Decl:     "FilterManifestByServable",
 	Hash:     "997bfa92e427c6e2",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.mayAdvertise",
+	Rules: []Rule{
+		Quorum_mayAdvertise,
 	},
 }
 
@@ -78,9 +125,9 @@ var DownloaderResidencyDocHolds = Translation{
 	Decl:     "ResidencyDoc.holds",
 	Hash:     "63cf0f6af491d444",
 	Evidence: "exercised",
-	Rules: []string{
-		"Residency.a_lapsed_lease_stops_counting",
-		"Residency.pieceResident",
+	Rules: []Rule{
+		Residency_a_lapsed_lease_stops_counting,
+		Residency_pieceResident,
 	},
 }
 
@@ -98,8 +145,8 @@ var DownloaderBuildResidency = Translation{
 	Decl:     "BuildResidency",
 	Hash:     "faaaffdbbfa178ea",
 	Evidence: "exercised",
-	Rules: []string{
-		"Residency.Holding",
+	Rules: []Rule{
+		Residency_Holding,
 	},
 }
 
@@ -117,10 +164,10 @@ var DownloaderResidencyLeaseEnd = Translation{
 	Decl:     "residencyLeaseEnd",
 	Hash:     "d3a25f64ae468b5b",
 	Evidence: "exercised",
-	Rules: []string{
-		"Residency.a_lease_outlasts_its_period",
-		"Residency.leaseEnd",
-		"Residency.same_period_same_lease",
+	Rules: []Rule{
+		Residency_a_lease_outlasts_its_period,
+		Residency_leaseEnd,
+		Residency_same_period_same_lease,
 	},
 }
 
@@ -139,9 +186,63 @@ var DownloaderResidencyViewHolders = Translation{
 	Decl:     "ResidencyView.Holders",
 	Hash:     "a3364d66b2e8cc80",
 	Evidence: "exercised",
-	Rules: []string{
-		"Residency.a_lapsed_lease_stops_counting",
-		"Residency.pieceResident",
+	Rules: []Rule{
+		Residency_a_lapsed_lease_stops_counting,
+		Residency_pieceResident,
+	},
+}
+
+// KvStepLastTxNum is the recorded translation of 5 rules into
+// db/kv/kv_interface.go, Step.LastTxNum.
+//
+// Rules carried:
+//   - Coordinates.firstTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum_is_before_next_first, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.stepOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.step_contains_its_txNums, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/kv.Step.LastTxNum].
+//
+// Code hash 625b18c06a0c9c8e; a test runs it.
+var KvStepLastTxNum = Translation{
+	File:     "db/kv/kv_interface.go",
+	Decl:     "Step.LastTxNum",
+	Hash:     "625b18c06a0c9c8e",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstTxNum,
+		Coordinates_lastTxNum,
+		Coordinates_lastTxNum_is_before_next_first,
+		Coordinates_stepOf,
+		Coordinates_step_contains_its_txNums,
+	},
+}
+
+// KvStepToTxNum is the recorded translation of 5 rules into
+// db/kv/kv_interface.go, Step.ToTxNum.
+//
+// Rules carried:
+//   - Coordinates.firstTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum_is_before_next_first, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.stepOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.step_contains_its_txNums, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/kv.Step.ToTxNum].
+//
+// Code hash 7d0fae39dc492646; a test runs it.
+var KvStepToTxNum = Translation{
+	File:     "db/kv/kv_interface.go",
+	Decl:     "Step.ToTxNum",
+	Hash:     "7d0fae39dc492646",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstTxNum,
+		Coordinates_lastTxNum,
+		Coordinates_lastTxNum_is_before_next_first,
+		Coordinates_stepOf,
+		Coordinates_step_contains_its_txNums,
 	},
 }
 
@@ -159,8 +260,8 @@ var SnapshotsyncCanonicalViewDemote = Translation{
 	Decl:     "CanonicalView.Demote",
 	Hash:     "93177acdfc8b43b6",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.demote",
+	Rules: []Rule{
+		Quorum_demote,
 	},
 }
 
@@ -178,8 +279,8 @@ var SnapshotsyncCanonicalViewIsCanonical = Translation{
 	Decl:     "CanonicalView.IsCanonical",
 	Hash:     "03dc8caa6153a725",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.hasQuorum",
+	Rules: []Rule{
+		Quorum_hasQuorum,
 	},
 }
 
@@ -197,8 +298,8 @@ var SnapshotsyncCanonicalViewObserve = Translation{
 	Decl:     "CanonicalView.Observe",
 	Hash:     "fff0f055fe5eee14",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.learn",
+	Rules: []Rule{
+		Quorum_learn,
 	},
 }
 
@@ -214,8 +315,8 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 	Decl:     "CanonicalView.quorum",
 	Hash:     "9997002279263c2a",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.floorFor",
+	Rules: []Rule{
+		Quorum_floorFor,
 	},
 }
 
@@ -236,11 +337,11 @@ var SnapshotsyncNewPruneKeeper = Translation{
 	Decl:     "NewPruneKeeper",
 	Hash:     "8c0aa230aa983650",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
 
@@ -261,11 +362,11 @@ var SnapshotsyncPruneKeeper = Translation{
 	Decl:     "PruneKeeper",
 	Hash:     "028870e7b71f2faf",
 	Evidence: "unmeasured",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
 
@@ -286,11 +387,11 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 	Decl:     "PruneKeeper.Keeps",
 	Hash:     "edeafe680153d014",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
 
@@ -309,11 +410,11 @@ var SnapshotsyncIsStateHistory = Translation{
 	Decl:     "isStateHistory",
 	Hash:     "3a7ee9bb3dc0f5fb",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.Spelling",
-		"Retention.a_decision_that_reads_the_spelling_is_not_about_the_member",
-		"Retention.decidesByMember",
-		"Retention.refusing_one_member_of_a_run_holes_it",
+	Rules: []Rule{
+		Retention_Spelling,
+		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
+		Retention_decidesByMember,
+		Retention_refusing_one_member_of_a_run_holes_it,
 	},
 }
 
@@ -332,11 +433,11 @@ var SnapshotsyncIsStateHistoryRel = Translation{
 	Decl:     "isStateHistoryRel",
 	Hash:     "082452a635fcadf8",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.Spelling",
-		"Retention.a_decision_that_reads_the_spelling_is_not_about_the_member",
-		"Retention.decidesByMember",
-		"Retention.refusing_one_member_of_a_run_holes_it",
+	Rules: []Rule{
+		Retention_Spelling,
+		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
+		Retention_decidesByMember,
+		Retention_refusing_one_member_of_a_run_holes_it,
 	},
 }
 
@@ -355,11 +456,11 @@ var SnapshotsyncIsStateSnapshot = Translation{
 	Decl:     "isStateSnapshot",
 	Hash:     "27eb4c5e3f00dcbc",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.Spelling",
-		"Retention.a_decision_that_reads_the_spelling_is_not_about_the_member",
-		"Retention.decidesByMember",
-		"Retention.refusing_one_member_of_a_run_holes_it",
+	Rules: []Rule{
+		Retention_Spelling,
+		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
+		Retention_decidesByMember,
+		Retention_refusing_one_member_of_a_run_holes_it,
 	},
 }
 
@@ -384,15 +485,15 @@ var StateAggregatorCheckExecutable = Translation{
 	Decl:     "Aggregator.CheckExecutable",
 	Hash:     "78e8dee495a70b2d",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_gap_above_the_frontier_still_holes",
-		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
-		"Availability.a_gap_spanning_the_frontier_is_a_hole",
-		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
-		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
-		"Availability.an_unreadable_level_faults_rather_than_rejects",
-		"Availability.coverageFrom",
-		"Availability.remnants",
+	Rules: []Rule{
+		Availability_a_gap_above_the_frontier_still_holes,
+		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
+		Availability_a_gap_spanning_the_frontier_is_a_hole,
+		Availability_a_listing_entirely_below_the_frontier_reaches_it,
+		Availability_a_listing_that_never_reached_the_frontier_is_behind,
+		Availability_an_unreadable_level_faults_rather_than_rejects,
+		Availability_coverageFrom,
+		Availability_remnants,
 	},
 }
 
@@ -417,15 +518,15 @@ var StateAggregatorSetReadFrontier = Translation{
 	Decl:     "Aggregator.SetReadFrontier",
 	Hash:     "1731aadb1c234208",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_rewind_lowers_the_answer",
-		"Retention.a_served_span_is_not_in_the_read_listing",
-		"Retention.a_wider_window_lowers_the_answer",
-		"Retention.an_unbounded_answer_clears_the_record",
-		"Retention.applyFrontier",
-		"Retention.holding_is_not_reading",
-		"Retention.mayAdmit",
-		"Retention.the_record_does_not_follow_the_answer_down",
+	Rules: []Rule{
+		Retention_a_rewind_lowers_the_answer,
+		Retention_a_served_span_is_not_in_the_read_listing,
+		Retention_a_wider_window_lowers_the_answer,
+		Retention_an_unbounded_answer_clears_the_record,
+		Retention_applyFrontier,
+		Retention_holding_is_not_reading,
+		Retention_mayAdmit,
+		Retention_the_record_does_not_follow_the_answer_down,
 	},
 }
 
@@ -445,12 +546,12 @@ var StateAggregatorLoadReadFrontiers = Translation{
 	Decl:     "Aggregator.loadReadFrontiers",
 	Hash:     "bc0ce582fe0c3d7e",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_rewind_lowers_the_answer",
-		"Retention.a_wider_window_lowers_the_answer",
-		"Retention.an_unbounded_answer_clears_the_record",
-		"Retention.applyFrontier",
-		"Retention.the_record_does_not_follow_the_answer_down",
+	Rules: []Rule{
+		Retention_a_rewind_lowers_the_answer,
+		Retention_a_wider_window_lowers_the_answer,
+		Retention_an_unbounded_answer_clears_the_record,
+		Retention_applyFrontier,
+		Retention_the_record_does_not_follow_the_answer_down,
 	},
 }
 
@@ -473,15 +574,103 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 	Decl:     "Aggregator.recalcVisibleFiles",
 	Hash:     "bb06d5b28f1f785b",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_gap_above_the_frontier_still_holes",
-		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
-		"Availability.a_gap_spanning_the_frontier_is_a_hole",
-		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
-		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
-		"Availability.coverageFrom",
-		"Availability.remnants",
-		"Availability.the_cause_is_the_level_that_lowers_the_starting_cap",
+	Rules: []Rule{
+		Availability_a_gap_above_the_frontier_still_holes,
+		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
+		Availability_a_gap_spanning_the_frontier_is_a_hole,
+		Availability_a_listing_entirely_below_the_frontier_reaches_it,
+		Availability_a_listing_that_never_reached_the_frontier_is_behind,
+		Availability_coverageFrom,
+		Availability_remnants,
+		Availability_the_cause_is_the_level_that_lowers_the_starting_cap,
+	},
+}
+
+// StateFirstTxNumOfStep is the recorded translation of 5 rules into
+// db/state/aggregator.go, firstTxNumOfStep.
+//
+// Rules carried:
+//   - Coordinates.firstTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum_is_before_next_first, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.stepOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.step_contains_its_txNums, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 2cacf452fa93773a; a test runs it.
+var StateFirstTxNumOfStep = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "firstTxNumOfStep",
+	Hash:     "2cacf452fa93773a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstTxNum,
+		Coordinates_lastTxNum,
+		Coordinates_lastTxNum_is_before_next_first,
+		Coordinates_stepOf,
+		Coordinates_step_contains_its_txNums,
+	},
+}
+
+// StateLastFullyCoveredStep is the recorded translation of one rule into
+// db/state/aggregator.go, lastFullyCoveredStep.
+//
+// Rules carried:
+//   - Coordinates.lastFullyCovered, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 0ad4c3436291939d; a test runs it.
+var StateLastFullyCoveredStep = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "lastFullyCoveredStep",
+	Hash:     "0ad4c3436291939d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_lastFullyCovered,
+	},
+}
+
+// StateLastTxNumOfStep is the recorded translation of 5 rules into
+// db/state/aggregator.go, lastTxNumOfStep.
+//
+// Rules carried:
+//   - Coordinates.firstTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastTxNum_is_before_next_first, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.stepOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.step_contains_its_txNums, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash d40e9f1ffe32ced5; a test runs it.
+var StateLastTxNumOfStep = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "lastTxNumOfStep",
+	Hash:     "d40e9f1ffe32ced5",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstTxNum,
+		Coordinates_lastTxNum,
+		Coordinates_lastTxNum_is_before_next_first,
+		Coordinates_stepOf,
+		Coordinates_step_contains_its_txNums,
+	},
+}
+
+// StateFilesItemIsRawTxN is the recorded translation of 2 rules into
+// db/state/dirty_files.go, FilesItem.IsRawTxN.
+//
+// Rules carried:
+//   - Coordinates.a_mid_step_end_is_strictly_inside_its_step, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.aligned, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.FilesItem.IsRawTxN].
+//
+// Code hash 1716d4e69c4bbbc5; a test runs it.
+var StateFilesItemIsRawTxN = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "FilesItem.IsRawTxN",
+	Hash:     "1716d4e69c4bbbc5",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_mid_step_end_is_strictly_inside_its_step,
+		Coordinates_aligned,
 	},
 }
 
@@ -499,10 +688,10 @@ var StateGapReport = Translation{
 	Decl:     "gapReport",
 	Hash:     "67706335ff080ef0",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_contiguous_listing_names_no_gap",
-		"Availability.a_gap_is_named_by_the_absent_range",
-		"Availability.gapAfter",
+	Rules: []Rule{
+		Availability_a_contiguous_listing_names_no_gap,
+		Availability_a_gap_is_named_by_the_absent_range,
+		Availability_gapAfter,
 	},
 }
 
@@ -520,10 +709,142 @@ var StateVisibilityRefusal = Translation{
 	Decl:     "visibilityRefusal",
 	Hash:     "1d969ea5d891314b",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_contiguous_listing_names_no_gap",
-		"Availability.a_gap_is_named_by_the_absent_range",
-		"Availability.gapAfter",
+	Rules: []Rule{
+		Availability_a_contiguous_listing_names_no_gap,
+		Availability_a_gap_is_named_by_the_absent_range,
+		Availability_gapAfter,
+	},
+}
+
+// StateDomainRoTxFirstStepNotInFiles is the recorded translation of 2 rules
+// into db/state/domain.go, DomainRoTx.FirstStepNotInFiles.
+//
+// Rules carried:
+//   - Coordinates.firstStepNotInFiles, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.straddler_sits_above_the_last_fully_covered_step, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DomainRoTx.FirstStepNotInFiles].
+//
+// Code hash 68cedcd548f8d855; a test runs it.
+var StateDomainRoTxFirstStepNotInFiles = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.FirstStepNotInFiles",
+	Hash:     "68cedcd548f8d855",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstStepNotInFiles,
+		Coordinates_straddler_sits_above_the_last_fully_covered_step,
+	},
+}
+
+// StateDomainRoTxGetLatest is the recorded translation of 4 rules into
+// db/state/domain.go, DomainRoTx.getLatest.
+//
+// Rules carried:
+//   - Coordinates.answeredByFiles, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.answeredByWritable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lastCovered, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_handover_is_total_and_disjoint, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 6ecb222f01fd97c9; a test runs it.
+var StateDomainRoTxGetLatest = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.getLatest",
+	Hash:     "6ecb222f01fd97c9",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_answeredByFiles,
+		Coordinates_answeredByWritable,
+		Coordinates_lastCovered,
+		Coordinates_the_handover_is_total_and_disjoint,
+	},
+}
+
+// StateDomainLatestIterFileAdvanceDupSortDBCursor is the recorded
+// translation of 3 rules into db/state/domain_stream.go,
+// DomainLatestIterFile.advanceDupSortDBCursor.
+//
+// Rules carried:
+//   - Coordinates.a_mid_step_end_straddles_its_step, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 3b69ad5bcc640338; a test runs it.
+var StateDomainLatestIterFileAdvanceDupSortDBCursor = Translation{
+	File:     "db/state/domain_stream.go",
+	Decl:     "DomainLatestIterFile.advanceDupSortDBCursor",
+	Hash:     "3b69ad5bcc640338",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_mid_step_end_straddles_its_step,
+		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+		Coordinates_coverageOf,
+	},
+}
+
+// StateDomainLatestIterFileAdvanceLargeValsDBCursor is the recorded
+// translation of 3 rules into db/state/domain_stream.go,
+// DomainLatestIterFile.advanceLargeValsDBCursor.
+//
+// Rules carried:
+//   - Coordinates.a_mid_step_end_straddles_its_step, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 4053d7798b61320b; a test runs it.
+var StateDomainLatestIterFileAdvanceLargeValsDBCursor = Translation{
+	File:     "db/state/domain_stream.go",
+	Decl:     "DomainLatestIterFile.advanceLargeValsDBCursor",
+	Hash:     "4053d7798b61320b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_mid_step_end_straddles_its_step,
+		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+		Coordinates_coverageOf,
+	},
+}
+
+// StateDomainLatestIterFileInitCursorOnDB is the recorded translation of 3
+// rules into db/state/domain_stream.go,
+// DomainLatestIterFile.initCursorOnDB.
+//
+// Rules carried:
+//   - Coordinates.a_mid_step_end_straddles_its_step, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 92ee83e721463ea4; a test runs it.
+var StateDomainLatestIterFileInitCursorOnDB = Translation{
+	File:     "db/state/domain_stream.go",
+	Decl:     "DomainLatestIterFile.initCursorOnDB",
+	Hash:     "92ee83e721463ea4",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_mid_step_end_straddles_its_step,
+		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+		Coordinates_coverageOf,
+	},
+}
+
+// StateDomainRoTxDebugIteratePrefixLatest is the recorded translation of 3
+// rules into db/state/domain_stream.go,
+// DomainRoTx.debugIteratePrefixLatest.
+//
+// Rules carried:
+//   - Coordinates.a_mid_step_end_straddles_its_step, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 2aeb702357b5109b; a test runs it.
+var StateDomainRoTxDebugIteratePrefixLatest = Translation{
+	File:     "db/state/domain_stream.go",
+	Decl:     "DomainRoTx.debugIteratePrefixLatest",
+	Hash:     "2aeb702357b5109b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_mid_step_end_straddles_its_step,
+		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
+		Coordinates_coverageOf,
 	},
 }
 
@@ -545,14 +866,14 @@ var StateCoverageEndFrom = Translation{
 	Decl:     "coverageEndFrom",
 	Hash:     "7faa6dd76af8386d",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_gap_above_the_frontier_still_holes",
-		"Availability.a_gap_below_the_frontier_does_not_stop_the_reader",
-		"Availability.a_gap_spanning_the_frontier_is_a_hole",
-		"Availability.a_listing_entirely_below_the_frontier_reaches_it",
-		"Availability.a_listing_that_never_reached_the_frontier_is_behind",
-		"Availability.coverageFrom",
-		"Availability.remnants",
+	Rules: []Rule{
+		Availability_a_gap_above_the_frontier_still_holes,
+		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
+		Availability_a_gap_spanning_the_frontier_is_a_hole,
+		Availability_a_listing_entirely_below_the_frontier_reaches_it,
+		Availability_a_listing_that_never_reached_the_frontier_is_behind,
+		Availability_coverageFrom,
+		Availability_remnants,
 	},
 }
 
@@ -570,10 +891,10 @@ var StateInvertedIndexSetReadFrontier = Translation{
 	Decl:     "InvertedIndex.setReadFrontier",
 	Hash:     "9b6adcaa49918a62",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_served_span_is_not_in_the_read_listing",
-		"Retention.holding_is_not_reading",
-		"Retention.mayAdmit",
+	Rules: []Rule{
+		Retention_a_served_span_is_not_in_the_read_listing,
+		Retention_holding_is_not_reading,
+		Retention_mayAdmit,
 	},
 }
 
@@ -590,9 +911,47 @@ var StateAdmittedAbove = Translation{
 	Decl:     "admittedAbove",
 	Hash:     "267a938b4b0ea9b5",
 	Evidence: "exercised",
-	Rules: []string{
-		"Availability.a_member_below_the_frontier_is_refused",
-		"Availability.readable",
+	Rules: []Rule{
+		Availability_a_member_below_the_frontier_is_refused,
+		Availability_readable,
+	},
+}
+
+// StateDomainDirtyFilesEndTxNumMinimax is the recorded translation of 2
+// rules into db/state/merge.go, Domain.dirtyFilesEndTxNumMinimax.
+//
+// Rules carried:
+//   - Coordinates.coverageAfterUnwind, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.modes_c_and_d_cut_coverage_into_a_step, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash ccbbd728ca39350c; a test runs it.
+var StateDomainDirtyFilesEndTxNumMinimax = Translation{
+	File:     "db/state/merge.go",
+	Decl:     "Domain.dirtyFilesEndTxNumMinimax",
+	Hash:     "ccbbd728ca39350c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_coverageAfterUnwind,
+		Coordinates_modes_c_and_d_cut_coverage_into_a_step,
+	},
+}
+
+// StagedsyncFirstStepNotInFiles is the recorded translation of 2 rules into
+// execution/stagedsync/stage_custom_trace.go, firstStepNotInFiles.
+//
+// Rules carried:
+//   - Coordinates.firstStepNotInFiles, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.straddler_sits_above_the_last_fully_covered_step, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 9f62c09c7ab597af; a test runs it.
+var StagedsyncFirstStepNotInFiles = Translation{
+	File:     "execution/stagedsync/stage_custom_trace.go",
+	Decl:     "firstStepNotInFiles",
+	Hash:     "9f62c09c7ab597af",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_firstStepNotInFiles,
+		Coordinates_straddler_sits_above_the_last_fully_covered_step,
 	},
 }
 
@@ -610,10 +969,10 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 	Decl:     "historyRetireCutoffs",
 	Hash:     "47ece914500a8cdf",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_bounded_class_keeps_only_its_window",
-		"Retention.an_archive_keeps_everything",
-		"Retention.frontierOf",
+	Rules: []Rule{
+		Retention_a_bounded_class_keeps_only_its_window,
+		Retention_an_archive_keeps_everything,
+		Retention_frontierOf,
 	},
 }
 
@@ -632,8 +991,8 @@ var ManifestexchangeCanonicalValidator = Translation{
 	Decl:     "CanonicalValidator",
 	Hash:     "2b36702afaf977d0",
 	Evidence: "exercised",
-	Rules: []string{
-		"Quorum.offer_does_not_confer_quorum",
+	Rules: []Rule{
+		Quorum_offer_does_not_confer_quorum,
 	},
 }
 
@@ -655,12 +1014,12 @@ var SnapshotauthAdmitArgs = Translation{
 	Decl:     "AdmitArgs",
 	Hash:     "e3221ab442c836da",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.a_reference_the_grant_does_not_name_is_refused",
-		"Admission.an_override_never_widens",
-		"Admission.exercises",
-		"Admission.mayExercise",
-		"Admission.no_override_is_the_identity_default",
+	Rules: []Rule{
+		Admission_a_reference_the_grant_does_not_name_is_refused,
+		Admission_an_override_never_widens,
+		Admission_exercises,
+		Admission_mayExercise,
+		Admission_no_override_is_the_identity_default,
 	},
 }
 
@@ -682,12 +1041,12 @@ var SnapshotauthAdmitKeyPolicy = Translation{
 	Decl:     "AdmitKeyPolicy",
 	Hash:     "db71cec3ba193bab",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.a_reference_the_grant_does_not_name_is_refused",
-		"Admission.an_override_never_widens",
-		"Admission.exercises",
-		"Admission.mayExercise",
-		"Admission.no_override_is_the_identity_default",
+	Rules: []Rule{
+		Admission_a_reference_the_grant_does_not_name_is_refused,
+		Admission_an_override_never_widens,
+		Admission_exercises,
+		Admission_mayExercise,
+		Admission_no_override_is_the_identity_default,
 	},
 }
 
@@ -709,12 +1068,12 @@ var SnapshotauthAdmitPermitsKey = Translation{
 	Decl:     "AdmitPermitsKey",
 	Hash:     "88756d7eba159258",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.a_reference_the_grant_does_not_name_is_refused",
-		"Admission.an_override_never_widens",
-		"Admission.exercises",
-		"Admission.mayExercise",
-		"Admission.no_override_is_the_identity_default",
+	Rules: []Rule{
+		Admission_a_reference_the_grant_does_not_name_is_refused,
+		Admission_an_override_never_widens,
+		Admission_exercises,
+		Admission_mayExercise,
+		Admission_no_override_is_the_identity_default,
 	},
 }
 
@@ -736,12 +1095,12 @@ var SnapshotauthEvaluatePolicy = Translation{
 	Decl:     "EvaluatePolicy",
 	Hash:     "61d125b1710d1819",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.a_reference_the_grant_does_not_name_is_refused",
-		"Admission.an_override_never_widens",
-		"Admission.exercises",
-		"Admission.mayExercise",
-		"Admission.no_override_is_the_identity_default",
+	Rules: []Rule{
+		Admission_a_reference_the_grant_does_not_name_is_refused,
+		Admission_an_override_never_widens,
+		Admission_exercises,
+		Admission_mayExercise,
+		Admission_no_override_is_the_identity_default,
 	},
 }
 
@@ -760,9 +1119,9 @@ var SnapshotauthCapAdmit = Translation{
 	Decl:     "CapAdmit",
 	Hash:     "200525a3696793d3",
 	Evidence: "unmeasured",
-	Rules: []string{
-		"Admission.Grant",
-		"Admission.admits",
+	Rules: []Rule{
+		Admission_Grant,
+		Admission_admits,
 	},
 }
 
@@ -781,9 +1140,9 @@ var ScidDIDURL = Translation{
 	Decl:     "DIDURL",
 	Hash:     "29b92323d4409bd9",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.KeyRef",
-		"Admission.holder",
+	Rules: []Rule{
+		Admission_KeyRef,
+		Admission_holder,
 	},
 }
 
@@ -802,9 +1161,9 @@ var ScidParseDIDURL = Translation{
 	Decl:     "ParseDIDURL",
 	Hash:     "d571fb594fbd79e1",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.KeyRef",
-		"Admission.holder",
+	Rules: []Rule{
+		Admission_KeyRef,
+		Admission_holder,
 	},
 }
 
@@ -823,9 +1182,9 @@ var ScidValidKeyID = Translation{
 	Decl:     "ValidKeyID",
 	Hash:     "abbad6a9be3d338f",
 	Evidence: "exercised",
-	Rules: []string{
-		"Admission.KeyRef",
-		"Admission.holder",
+	Rules: []Rule{
+		Admission_KeyRef,
+		Admission_holder,
 	},
 }
 
@@ -844,11 +1203,11 @@ var StorageConsumerRetention = Translation{
 	Decl:     "consumerRetention",
 	Hash:     "6566c2d077181e00",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
 
@@ -869,11 +1228,11 @@ var FlowOrchestratorWants = Translation{
 	Decl:     "Orchestrator.Wants",
 	Hash:     "a74af4237c74e76d",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
 
@@ -892,10 +1251,10 @@ var FlowOfferedBlockTip = Translation{
 	Decl:     "offeredBlockTip",
 	Hash:     "5a2a18732dc642a2",
 	Evidence: "exercised",
-	Rules: []string{
-		"Retention.a_consumer_fetches_nothing_below_its_frontier",
-		"Retention.an_offer_does_not_widen_read_retention",
-		"Retention.fetchable",
-		"Retention.narrowing_the_fetch_keeps_every_readable_member",
+	Rules: []Rule{
+		Retention_a_consumer_fetches_nothing_below_its_frontier,
+		Retention_an_offer_does_not_widen_read_retention,
+		Retention_fetchable,
+		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }

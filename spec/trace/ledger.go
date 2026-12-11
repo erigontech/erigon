@@ -175,7 +175,7 @@ func ParseLedger(body []byte) ([]Claim, error) {
 // TableClaims reads the traceability table as the structure it is - the
 // mapping lives there - and records what is true of the code it names.
 func TableClaims(root string, cov Coverage) ([]Claim, []string, error) {
-	known, err := leanDeclarations(filepath.Join(root, "spec", "lean", "Archival"), ParseDecls)
+	known, err := leanDeclarations(root, ParseDecls)
 	if err != nil {
 		return nil, nil, err
 	}

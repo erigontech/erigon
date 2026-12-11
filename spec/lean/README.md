@@ -13,10 +13,15 @@ artefacts:
 
 The target is the **release-2** model. Today's code is a waypoint.
 
-This set covers the **archive**, bounded by the components that implement it.
-Storage and execution are not in it: `spec/METADATA.md` holds their requirements
-and informal spec, with no formal rules, which is where they stay until someone
-decides there is time for more.
+This set covers the **archive**, bounded by the components that implement it,
+plus one module **below** it: `Storage/Coordinates.lean` states the coordinate
+system — txNums, steps and the handover from the writable store to published
+files — that the archival modules all express their spans in and none of them
+defines. See [`COORDINATES.md`](COORDINATES.md).
+
+The rest of storage and execution is still informal: `spec/METADATA.md` holds
+their requirements, which component owns each piece of metadata, and the
+invariant each owes.
 
 That list is the model's **scope** — which questions are specified where. It is
 not the document **layering**, which runs informal spec → formal spec →
@@ -27,7 +32,7 @@ read this set before.
 ## Status
 
 **Checked.** Builds clean under Lean 4.36.0 with no `sorry`: every theorem in
-`Archival/Ownership.lean` is proved.
+`Archival/Ownership.lean` and `Storage/Coordinates.lean` is proved.
 
 ```sh
 cd spec/lean && lake build
@@ -58,6 +63,7 @@ retire a set the inner workflow still holds open.
 | `Archival/Roster.lean` | outer | who counts: the agreed roster, roster change as a protocol act, and where age may sit |
 | `Archival/Residency.lean` | outer | who holds the bytes: pieces, leases, availability as a property of the population |
 | `Archival/Admission.lean` | outer | which population a count is measured against: who may admit to the archive, pinned to the coordinate's era |
+| `Storage/Coordinates.lean` | below both | txNum against step, the files/writable-store handover, and what each setHead mode does to coverage |
 
 ## What residency added, and what it corrected
 
@@ -189,7 +195,7 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
-## The model, in five documents
+## The model, in six documents
 
 | Document | Covers |
 | --- | --- |
@@ -198,6 +204,7 @@ under the proofs.
 | [`AVAILABILITY.md`](AVAILABILITY.md) | what the archive must guarantee as a population, coverage, and why availability is not canonicity |
 | [`ANCHORING.md`](ANCHORING.md) | how a decision becomes a permanent verifiable record: a postbox at the cost of a write |
 | [`RETENTION.md`](RETENTION.md) | what a node keeps: read retention against serve retention, the retirement pipeline that moves the frontier, and reclamation as node-local config |
+| [`COORDINATES.md`](COORDINATES.md) | below the archive: txNum against step, the handover the files and the writable store divide, and what each setHead mode does to coverage |
 
 The contract the whole thing rests on is one rule, in `LOOKUP.md`: *a lookup
 must never convert `unreadable` into `absent`*. That rule is the whole of

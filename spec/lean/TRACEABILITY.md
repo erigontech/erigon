@@ -116,7 +116,7 @@ it pass - and that is cheaper to answer than to ask.
 
 | Finding | Fails | Means |
 |---|---|---|
-| table names absent code | yes | the row's Go declaration does not exist |
+| table names absent code | yes, at **compile** time | the row's Go declaration does not exist |
 | tests fail | yes | from `-retest`, for a package whose claim drifted |
 | drifted | yes | hash, rules or evidence differ from the ledger |
 | untested | yes | no test runs the code the row claims |
@@ -124,6 +124,35 @@ it pass - and that is cheaper to answer than to ask.
 | unmeasured | no | the profile cannot speak for it |
 | unclaimed rule | no | no row names it; written to `TODO.md` by `-todo` |
 | moved or deleted tag | no | advisory, under `-tags` |
+
+## Names are a build failure; evidence is a test failure
+
+A check that fails a test is easy to not run. So the **name** half of this table
+is also generated as Go: `-assert` writes a `<pkg>/spec_claims.go` into each package
+holding claims, one reference per claimed declaration —
+
+```go
+var _ = firstTxNumOfStep
+var _ = (*DomainRoTx).getLatest
+```
+
+The file sits in the claimed code's **own** package, which is what makes it
+work: most claims name unexported declarations, and nothing outside the package
+can refer to them. Rename or delete one and `go build ./...` fails at the
+reference, before any test runs.
+
+What cannot be moved to the compiler is everything that is not a name. Whether a
+test runs the code, and whether the code has been rewritten under a standing
+claim, are measurements of behaviour and of history; no reference can check
+either, and they stay in the ledger and the drift report. The split is worth
+stating because it bounds what a green build means here: **a green build says
+the names still resolve, not that the claims still hold.**
+
+Two limits. A **generic** declaration has no reference that compiles without
+inventing an instantiation, so those are reported as unassertable rather than
+faked — the table and the ledger still carry them. And the references are a
+second copy of the name half, so they are generated, never hand-edited; a test
+fails when the checked-in copy drifts from what the driver would write.
 
 `spec/lean/implementations.json` is the ledger: one entry per claimed
 declaration, with its rules, hash, evidence and tags. `-record` rewrites it,
@@ -276,6 +305,7 @@ inside one. Where the modules stand against that today:
 | `Retention` | `db/state` **+ `execution/stagedsync`** | crosses two |
 | `Quorum` | `db/snapshotsync` **+ `db/downloader` + `node/components/manifest_exchange`** | crosses three |
 | `Roster`, `Reclamation` | — | no code yet |
+| `Coordinates` | `db/state` **+ `db/kv`** | crosses two |
 
 The two misalignments are work, not notes. `Retention` claims
 `historyRetireCutoffs`, which lives in execution because the policy is applied
@@ -330,7 +360,7 @@ Writing that filter corrected the rule. The first draft refused a member whose
 — and retirement keeps a straddling member, because it removes a file only when
 all of it is below the cutoff step. Admission drawing the line elsewhere would
 have left the straddler refused by one pass and kept by the other, so the rule
-now reads "entirely below" and `Retention.soundFor` follows it.
+now reads "entirely below" and `Retention.mayAdmit` follows it.
 
 `a_member_below_the_frontier_holes_the_listing` stays **prospective**: nothing
 re-admits a member from below the frontier today, and the rule is there to bar
@@ -660,3 +690,51 @@ Worth recording how both rows got here: the first draft of this section claimed
 unimplemented. Reading the code corrected both — `holds` does enforce the lease,
 and `available` has no implementation at all. A table filled in from memory is
 worse than no table.
+
+## Storage.Coordinates
+
+Written 2026-12-11, below the archive rather than inside it. The archival
+modules state spans without defining what a boundary is; this one defines it,
+and is the first part of the storage requirements in `spec/METADATA.md` to carry
+rules at all. [`COORDINATES.md`](COORDINATES.md) is the prose.
+
+The rules are conversions, so the mapping is unusually direct — the Go has a
+named declaration for nearly every one, which is the point: the conversions
+existed, scattered, and nothing said which spelling a site owed.
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `Coordinates.stepOf`, `Coordinates.firstTxNum`, `Coordinates.lastTxNum`, `Coordinates.lastTxNum_is_before_next_first`, `Coordinates.step_contains_its_txNums` | `COORDINATES.md` § Two spellings of one boundary | `db/kv/kv_interface.go` `Step.ToTxNum`, `Step.LastTxNum`, `db/state/aggregator.go` `firstTxNumOfStep`, `lastTxNumOfStep` | `Aggregator.CollateAndPrune` ← staged sync | **full** |
+| `Coordinates.aligned`, `Coordinates.a_mid_step_end_is_strictly_inside_its_step` | `COORDINATES.md` § The handover is per txNum, the names are per step | `db/state/dirty_files.go` `FilesItem.IsRawTxN` | `calcVisibleFiles` ← every file-change notification | **full** |
+| `Coordinates.firstStepNotInFiles`, `Coordinates.straddler_sits_above_the_last_fully_covered_step` | `COORDINATES.md` § "Not fully covered" and "not in files" are adjacent steps, not one step | `db/state/domain.go` `DomainRoTx.FirstStepNotInFiles`, `execution/stagedsync/stage_custom_trace.go` `firstStepNotInFiles` | `SpawnCustomTrace` ← staged sync | **full** |
+| `Coordinates.lastFullyCovered` | `COORDINATES.md` § "Not fully covered" and "not in files" are adjacent steps, not one step | `db/state/aggregator.go` `lastFullyCoveredStep` | `AggregatorRoTx.StepsInFiles` ← prune and retire paths | **partial** |
+| `Coordinates.answeredByFiles`, `Coordinates.answeredByWritable`, `Coordinates.lastCovered`, `Coordinates.the_handover_is_total_and_disjoint` | `COORDINATES.md` § The handover is per txNum, the names are per step | `db/state/domain.go` `DomainRoTx.getLatest` | `Tx.GetLatest` ← rpcdaemon and execution | **full** |
+| `Coordinates.coverageOf`, `Coordinates.a_mid_step_end_straddles_its_step`, `Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum` | `COORDINATES.md` § A step's last txNum is not its first | `db/state/domain_stream.go` `DomainLatestIterFile.initCursorOnDB`, `DomainLatestIterFile.advanceLargeValsDBCursor`, `DomainLatestIterFile.advanceDupSortDBCursor`, `DomainRoTx.debugIteratePrefixLatest` | `Tx.RangeAsOf` ← rpcdaemon state range | **full** |
+| `Coordinates.coverageAfterUnwind`, `Coordinates.modes_c_and_d_cut_coverage_into_a_step` | `COORDINATES.md` § Coverage does not only rise | `db/state/merge.go` `Domain.dirtyFilesEndTxNumMinimax` | `Aggregator.recalcVisibleFiles` ← every file-change notification | **full** |
+| `Coordinates.Hierarchy`, `Coordinates.Mode`, `Coordinates.modeFor`, `Coordinates.modes_a_and_b_leave_coverage_alone` | `COORDINATES.md` § The four depths are the setHead modes | `cmd/integration/commands/regime_depths.go` `scanCommitmentKVFiles`, `rebuildTargetStep` | — | **unwired** |
+
+Three rows are worth reading past the level.
+
+**`lastFullyCovered` is partial because the two disagree below one step.** The
+Lean returns `none` when no step is wholly covered; `lastFullyCoveredStep`
+returns step 0, which is also what it returns when step 0 *is* wholly covered.
+A caller cannot tell the two apart from the return value, and its own test pins
+that collapse deliberately. It is sound where every caller already knows there
+is data, which is true of the prune and retire paths today. It is the kind of
+difference that only shows up once a caller is added, so the rule records it
+rather than the mapping claiming agreement.
+
+**The ordering rule is the one with a live divergence.** This stream's branch
+stamps DB cursors with `lastTxNumOfStep`, which is what the rule names. `main`
+stamps `Step.ToTxNum` — the step's **first** txNum — under a doc comment that is
+coherent only while every file is step-aligned, and a mid-step file is the normal
+product of a mode C or D unwind. The rule says which of the two is right, and
+the merge is where it has to be applied.
+
+**No production declaration names a mode.** The four regions exist as thresholds
+the unwind applies per file; `integration regime-depths` is a diagnostic command
+that computes them offline, so the row is **unwired** by the definition this
+file uses — implemented, no production caller. That is not a gap to close by
+wiring the command in. What it says is that the taxonomy the soak legs are built
+from has no counterpart the node itself can be asked about, so a check on which
+region a target landed in has nowhere to live yet.

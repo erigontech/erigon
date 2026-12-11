@@ -198,3 +198,69 @@ func TestEveryTagInTheTreeResolvesToADeclaration(t *testing.T) {
 		t.Errorf("%s", v)
 	}
 }
+
+// A library is a directory under spec/lean, and the spec has two of them: the
+// archival modules, and the storage coordinate system they rest on. The walk
+// has to cover both, or a rule in the newer library resolves to nothing and
+// every row naming it is silently unclaimed.
+func TestEveryLeanLibraryIsRead(t *testing.T) {
+	t.Parallel()
+
+	root := fixture(t, map[string]string{
+		"spec/lean/Archival.lean":       "import Archival.Demo\n",
+		"spec/lean/Archival/Demo.lean":  leanModule,
+		"spec/lean/Storage.lean":        "import Storage.Coords\n",
+		"spec/lean/Storage/Coords.lean": "namespace Storage\ntheorem a_coordinate_rule : True := trivial\nend Storage\n",
+	})
+
+	rep, err := Audit(root, nil)
+	require.NoError(t, err)
+	require.Contains(t, rep.Rules, "Coords.a_coordinate_rule")
+	require.Contains(t, rep.Rules, "Demo.implemented_rule")
+}
+
+// A library root beside the directory it names is imports only, so reading it
+// as a module would declare an empty one under the library's own name.
+func TestALibraryRootIsNotAModule(t *testing.T) {
+	t.Parallel()
+
+	root := fixture(t, map[string]string{
+		"spec/lean/Archival.lean":      "import Archival.Demo\n",
+		"spec/lean/Archival/Demo.lean": leanModule,
+	})
+
+	decls, err := leanDeclarations(root, ParseDecls)
+	require.NoError(t, err)
+	require.NotContains(t, decls, "Archival")
+	require.Contains(t, decls, "Demo")
+}
+
+// Two libraries declaring one module name would make a rule ID ambiguous, and
+// the ID is the whole mechanism. Refuse it rather than let one win.
+func TestTwoLibrariesCannotShareAModuleName(t *testing.T) {
+	t.Parallel()
+
+	root := fixture(t, map[string]string{
+		"spec/lean/Archival/Demo.lean": leanModule,
+		"spec/lean/Storage/Demo.lean":  "namespace Storage\ntheorem other : True := trivial\nend Storage\n",
+	})
+
+	_, err := leanDeclarations(root, ParseDecls)
+	require.ErrorContains(t, err, "Demo")
+}
+
+// The repository's own spec, as the check that the two libraries both resolve
+// for real rather than only in a fixture.
+func TestTheRepositorySpecHasRulesInEveryLibrary(t *testing.T) {
+	root := repoRoot(t)
+
+	dirs, err := LeanModuleDirs(root)
+	require.NoError(t, err)
+	libs := map[string]struct{}{}
+	for _, dir := range dirs {
+		libs[dir] = struct{}{}
+	}
+	require.Contains(t, libs, "spec/lean/Archival")
+	require.Contains(t, libs, "spec/lean/Storage")
+	require.Equal(t, "spec/lean/Storage", dirs["Coordinates"])
+}

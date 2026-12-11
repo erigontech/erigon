@@ -1,5 +1,29 @@
 [
   {
+    "file": "cmd/integration/commands/regime_depths.go",
+    "decl": "rebuildTargetStep",
+    "rules": [
+      "Coordinates.Hierarchy",
+      "Coordinates.Mode",
+      "Coordinates.modeFor",
+      "Coordinates.modes_a_and_b_leave_coverage_alone"
+    ],
+    "hash": "284f57a11f5b49cc",
+    "evidence": "exercised"
+  },
+  {
+    "file": "cmd/integration/commands/regime_depths.go",
+    "decl": "scanCommitmentKVFiles",
+    "rules": [
+      "Coordinates.Hierarchy",
+      "Coordinates.Mode",
+      "Coordinates.modeFor",
+      "Coordinates.modes_a_and_b_leave_coverage_alone"
+    ],
+    "hash": "7c596910e950c8f1",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/downloader/chaintoml_v2_servable_filter.go",
     "decl": "FilterManifestByServable",
     "rules": [
@@ -59,6 +83,32 @@
     "tags": [
       "Residency.pieceResident"
     ]
+  },
+  {
+    "file": "db/kv/kv_interface.go",
+    "decl": "Step.LastTxNum",
+    "rules": [
+      "Coordinates.firstTxNum",
+      "Coordinates.lastTxNum",
+      "Coordinates.lastTxNum_is_before_next_first",
+      "Coordinates.stepOf",
+      "Coordinates.step_contains_its_txNums"
+    ],
+    "hash": "625b18c06a0c9c8e",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/kv/kv_interface.go",
+    "decl": "Step.ToTxNum",
+    "rules": [
+      "Coordinates.firstTxNum",
+      "Coordinates.lastTxNum",
+      "Coordinates.lastTxNum_is_before_next_first",
+      "Coordinates.stepOf",
+      "Coordinates.step_contains_its_txNums"
+    ],
+    "hash": "7d0fae39dc492646",
+    "evidence": "exercised"
   },
   {
     "file": "db/snapshotsync/canonical_view.go",
@@ -242,6 +292,51 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/state/aggregator.go",
+    "decl": "firstTxNumOfStep",
+    "rules": [
+      "Coordinates.firstTxNum",
+      "Coordinates.lastTxNum",
+      "Coordinates.lastTxNum_is_before_next_first",
+      "Coordinates.stepOf",
+      "Coordinates.step_contains_its_txNums"
+    ],
+    "hash": "2cacf452fa93773a",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "lastFullyCoveredStep",
+    "rules": [
+      "Coordinates.lastFullyCovered"
+    ],
+    "hash": "0ad4c3436291939d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "lastTxNumOfStep",
+    "rules": [
+      "Coordinates.firstTxNum",
+      "Coordinates.lastTxNum",
+      "Coordinates.lastTxNum_is_before_next_first",
+      "Coordinates.stepOf",
+      "Coordinates.step_contains_its_txNums"
+    ],
+    "hash": "d40e9f1ffe32ced5",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/dirty_files.go",
+    "decl": "FilesItem.IsRawTxN",
+    "rules": [
+      "Coordinates.a_mid_step_end_is_strictly_inside_its_step",
+      "Coordinates.aligned"
+    ],
+    "hash": "1716d4e69c4bbbc5",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/state/dirty_files.go",
     "decl": "gapReport",
     "rules": [
@@ -261,6 +356,72 @@
       "Availability.gapAfter"
     ],
     "hash": "1d969ea5d891314b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain.go",
+    "decl": "DomainRoTx.FirstStepNotInFiles",
+    "rules": [
+      "Coordinates.firstStepNotInFiles",
+      "Coordinates.straddler_sits_above_the_last_fully_covered_step"
+    ],
+    "hash": "68cedcd548f8d855",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain.go",
+    "decl": "DomainRoTx.getLatest",
+    "rules": [
+      "Coordinates.answeredByFiles",
+      "Coordinates.answeredByWritable",
+      "Coordinates.lastCovered",
+      "Coordinates.the_handover_is_total_and_disjoint"
+    ],
+    "hash": "6ecb222f01fd97c9",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain_stream.go",
+    "decl": "DomainLatestIterFile.advanceDupSortDBCursor",
+    "rules": [
+      "Coordinates.a_mid_step_end_straddles_its_step",
+      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
+      "Coordinates.coverageOf"
+    ],
+    "hash": "3b69ad5bcc640338",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain_stream.go",
+    "decl": "DomainLatestIterFile.advanceLargeValsDBCursor",
+    "rules": [
+      "Coordinates.a_mid_step_end_straddles_its_step",
+      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
+      "Coordinates.coverageOf"
+    ],
+    "hash": "4053d7798b61320b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain_stream.go",
+    "decl": "DomainLatestIterFile.initCursorOnDB",
+    "rules": [
+      "Coordinates.a_mid_step_end_straddles_its_step",
+      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
+      "Coordinates.coverageOf"
+    ],
+    "hash": "92ee83e721463ea4",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain_stream.go",
+    "decl": "DomainRoTx.debugIteratePrefixLatest",
+    "rules": [
+      "Coordinates.a_mid_step_end_straddles_its_step",
+      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
+      "Coordinates.coverageOf"
+    ],
+    "hash": "2aeb702357b5109b",
     "evidence": "exercised"
   },
   {
@@ -297,6 +458,26 @@
       "Availability.readable"
     ],
     "hash": "267a938b4b0ea9b5",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/merge.go",
+    "decl": "Domain.dirtyFilesEndTxNumMinimax",
+    "rules": [
+      "Coordinates.coverageAfterUnwind",
+      "Coordinates.modes_c_and_d_cut_coverage_into_a_step"
+    ],
+    "hash": "ccbbd728ca39350c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "execution/stagedsync/stage_custom_trace.go",
+    "decl": "firstStepNotInFiles",
+    "rules": [
+      "Coordinates.firstStepNotInFiles",
+      "Coordinates.straddler_sits_above_the_last_fully_covered_step"
+    ],
+    "hash": "9f62c09c7ab597af",
     "evidence": "exercised"
   },
   {

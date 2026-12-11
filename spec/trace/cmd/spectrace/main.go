@@ -55,6 +55,7 @@ func main() {
 	retest := flag.Bool("retest", false, "run the tests of the packages whose claims drifted")
 	tags := flag.Bool("tags", false, "also report spec comments that moved or went")
 	godoc := flag.Bool("godoc", false, "render the recorded ledger as "+trace.GodocPath)
+	assert := flag.Bool("assert", false, "write each claimed package's compile-time "+trace.AssertionsFile)
 	flag.Parse()
 
 	cov := readCoverage(*cover)
@@ -142,10 +143,28 @@ func main() {
 	// The rendered record follows the ledger, never the working tree: an
 	// unaffirmed translation has no business being published as one.
 	if *godoc {
+		body, marshalErr := trace.MarshalRules(rep.Declared)
+		if marshalErr != nil {
+			fail(marshalErr)
+		}
+		if err := os.WriteFile(filepath.Join(*root, filepath.FromSlash(trace.RulesPath)), body, 0o644); err != nil {
+			fail(err)
+		}
 		if err := writeGodoc(*root, recorded); err != nil {
 			fail(err)
 		}
-		fmt.Printf("\nrendered %d claims in %s\n", len(recorded), trace.GodocPath)
+		fmt.Printf("\nrendered %d spec names in %s and %d claims in %s\n",
+			len(rep.Declared), trace.RulesPath, len(recorded), trace.GodocPath)
+	}
+	if *assert {
+		written, unassertable, err := writeAssertions(*root, recorded)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Printf("\nwrote %s into %d packages\n", trace.AssertionsFile, written)
+		for _, u := range unassertable {
+			fmt.Printf("  no reference compiles for %s\n", u)
+		}
 	}
 	if *record {
 		return
@@ -158,12 +177,36 @@ func main() {
 	}
 }
 
+// writeAssertions puts the references beside the code they name, which is what
+// makes a rename a build failure rather than a reader's problem.
+func writeAssertions(root string, claims []trace.Claim) (int, []string, error) {
+	modulePath, err := modulePathOf(root)
+	if err != nil {
+		return 0, nil, err
+	}
+	files, unassertable, err := trace.AssertionFiles(root, modulePath, claims)
+	if err != nil {
+		return 0, nil, err
+	}
+	for rel, body := range files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			return 0, nil, err
+		}
+	}
+	return len(files), unassertable, nil
+}
+
 func writeGodoc(root string, claims []trace.Claim) error {
 	modulePath, err := modulePathOf(root)
 	if err != nil {
 		return err
 	}
-	body, err := trace.MarshalGodoc(modulePath, claims)
+	leanDirs, err := trace.LeanModuleDirs(root)
+	if err != nil {
+		return err
+	}
+	body, err := trace.MarshalGodoc(modulePath, leanDirs, claims)
 	if err != nil {
 		return err
 	}

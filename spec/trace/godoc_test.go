@@ -34,7 +34,9 @@ func TestTheRenderedRecordMatchesTheLedger(t *testing.T) {
 
 	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	require.NoError(t, err)
-	rendered, err := MarshalGodoc(ModulePath(string(mod)), recorded)
+	leanDirs, err := LeanModuleDirs(root)
+	require.NoError(t, err)
+	rendered, err := MarshalGodoc(ModulePath(string(mod)), leanDirs, recorded)
 	require.NoError(t, err)
 
 	checkedIn, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(GodocPath)))
