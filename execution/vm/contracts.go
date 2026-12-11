@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto/blake2b"
 	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
+	"github.com/erigontech/erigon/common/crypto/ripemd160"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -54,9 +55,6 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-
-	//lint:ignore SA1019 Needed for precompile
-	"golang.org/x/crypto/ripemd160"
 )
 
 // PrecompiledContract is the input-dependent part of a native Go contract.
@@ -427,11 +425,10 @@ func (c *ripemd160hash) RequiredGas(input []byte) uint64 {
 }
 
 func (c *ripemd160hash) Run(input []byte) ([]byte, error) {
-	ripemd := ripemd160.New()
-	ripemd.Write(input)
-	// Pre-allocate 32 bytes with 12-byte zero prefix for left-padding.
-	// Sum appends the 20-byte hash after the prefix.
-	return ripemd.Sum(make([]byte, 12, 32)), nil
+	out := make([]byte, 32)
+	h := ripemd160.Sum(input)
+	copy(out[32-ripemd160.Size:], h[:])
+	return out, nil
 }
 
 func (c *ripemd160hash) Name() string {
