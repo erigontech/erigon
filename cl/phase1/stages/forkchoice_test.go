@@ -848,6 +848,8 @@ func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
 		require.Contains(t, record.Ctx, verdict)
 		require.True(t, store.ApplyGloasHeadVerdict(envelope.Message.Payload.BlockHash, true, nil),
 			"a late VALID reply for an invalidated head must also rerun head selection")
+		require.Len(t, records, 1)
+		require.Equal(t, log.LvlError, (<-records).Lvl)
 		next, _, err := store.GetHeadNode()
 		require.NoError(t, err)
 		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)

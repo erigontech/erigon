@@ -373,7 +373,7 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
 			require.NoError(t, err)
-			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, m.head.Hash(), clparams.GloasVersion)
+			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, m.head.Hash(), nil, clparams.GloasVersion)
 			require.False(t, valid)
 			require.Error(t, err)
 			if tc.lookupErr != nil {
@@ -421,7 +421,7 @@ func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, clparams.ElectraVersion)
+			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
 
 			require.Equal(t, tc.wantValid, valid)
 			require.Equal(t, tc.wantErr, err != nil, err)

@@ -171,7 +171,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	version clparams.StateVersion,
 ) ([]byte, bool, error) {
 	if attributes == nil {
-		valid, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
 		if err != nil {
 			return nil, valid, err
 		}
@@ -205,7 +205,7 @@ func forkChoiceHeadVerdict(status *engine_types.PayloadStatus, version clparams.
 	return status.Status == engine_types.ValidStatus && err == nil, err
 }
 
-func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+func (cc *ExecutionClientEngine) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
 	if err != nil {
 		return false, err
