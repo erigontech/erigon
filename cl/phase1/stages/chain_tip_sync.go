@@ -339,14 +339,15 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 
 // handChainTipGapToForwardSync makes ChainTipSync go to ForwardSync next, at most once per epoch.
 func handChainTipGapToForwardSync(cfg *Cfg, orphanSlot, windowStart uint64) {
-	currentSlot := cfg.ethClock.GetCurrentSlot()
-	if cfg.chainTipGapForwardSyncSlot != 0 && currentSlot < cfg.chainTipGapForwardSyncSlot+cfg.beaconCfg.SlotsPerEpoch {
+	if cfg.forwardSyncForChainTipGap {
+		return
+	}
+	if last := cfg.chainTipGapForwardSyncSlot; last != 0 && cfg.ethClock.GetCurrentSlot() < last+cfg.beaconCfg.SlotsPerEpoch {
 		return
 	}
 	log.Info("[chainTipSync] a chain-tip block links only below the ancestor lookup window, running forward sync",
 		"orphanSlot", orphanSlot, "windowStart", windowStart)
 	cfg.forwardSyncForChainTipGap = true
-	cfg.chainTipGapForwardSyncSlot = currentSlot
 }
 
 // fetchLinkedAncestors requests slots from start through the slot before the orphan.

@@ -502,6 +502,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					}
 					if cfg.forwardSyncForChainTipGap {
 						cfg.forwardSyncForChainTipGap = false
+						cfg.chainTipGapForwardSyncSlot = cfg.ethClock.GetCurrentSlot()
 						return ForwardSync
 					}
 					if x := catchUpPublishingHead(args); x != "" {

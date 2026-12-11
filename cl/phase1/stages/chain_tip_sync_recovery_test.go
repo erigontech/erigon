@@ -2877,3 +2877,23 @@ func TestChainTipGapHandoverWaitsForAPendingSafeUpdate(t *testing.T) {
 	f.cfg.safeUpdatePending = false
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
 }
+
+// The throttle counts from the handover, so a handover delayed by a safe update is not followed by another one soon after.
+func TestChainTipGapThrottleCountsFromTheDelayedHandover(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	f.cfg.safeUpdatePending = true
+	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
+	require.Equal(t, ForkChoice, transition(f.cfg, Args{}, nil))
+	f.cfg.safeUpdatePending = false
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+
+	slot += 2
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil), "a gap two slots after the handover")
+}
