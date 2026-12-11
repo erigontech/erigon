@@ -786,37 +786,51 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-// AppendNewPeerAnnouncements appends up to cfg.NewPeerAnnouncementsLimit hashes: pending txns first, then base-fee
-// txns, each in their sub-pool's best order, so pool junk is offered last. Queued txns are skipped: they cannot be
-// included until their sender's state changes, and promote announces them when they first enter pending.
+// AppendNewPeerAnnouncements appends up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then
+// base-fee txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped:
+// promote announces them when they first enter pending.
 func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	limit := p.cfg.NewPeerAnnouncementsLimit
 	var n uint64
-	appendTxn := func(slot *TxnSlot) bool {
-		if limit > 0 && n == limit {
-			return false
+	for _, best := range []struct {
+		txns           []*metaTxn
+		pendingBaseFee uint256.Int
+	}{
+		{p.pending.best.ms, p.pending.best.pendingBaseFee},
+		{p.baseFee.best.ms, p.baseFee.best.pendingBaseFee},
+	} {
+		txns := best.txns
+		if limit > 0 {
+			txns = bestTxns(txns, best.pendingBaseFee, limit-n)
 		}
-		types = append(types, slot.TxType())
-		sizes = append(sizes, slot.Size)
-		hashes = append(hashes, slot.IDHash[:]...)
-		n++
-		return true
-	}
-	for _, txns := range [][]*metaTxn{p.pending.best.ms, p.baseFee.best.ms} {
 		for _, txn := range txns {
-			if !appendTxn(txn.TxnSlot) {
-				return types, sizes, hashes
-			}
+			types = append(types, txn.TxnSlot.TxType())
+			sizes = append(sizes, txn.TxnSlot.Size)
+			hashes = append(hashes, txn.TxnSlot.IDHash[:]...)
 		}
-	}
-	for _, slot := range p.unprocessedRemoteByHash {
-		if slot.TxType() != FrameTxnType && !appendTxn(slot) {
-			break
-		}
+		n += uint64(len(txns))
 	}
 	return types, sizes, hashes
+}
+
+// bestTxns returns the n best txns without reordering txns, which is a sub-pool's live heap or best slice.
+func bestTxns(txns []*metaTxn, pendingBaseFee uint256.Int, n uint64) []*metaTxn {
+	if uint64(len(txns)) <= n {
+		return txns
+	}
+	sorted := slices.Clone(txns)
+	slices.SortFunc(sorted, func(a, b *metaTxn) int {
+		switch {
+		case a.better(b, pendingBaseFee):
+			return -1
+		case b.better(a, pendingBaseFee):
+			return 1
+		}
+		return 0
+	})
+	return sorted[:n]
 }
 
 func (p *TxPool) idHashKnown(tx kv.Tx, hash []byte, hashS string) (bool, error) {

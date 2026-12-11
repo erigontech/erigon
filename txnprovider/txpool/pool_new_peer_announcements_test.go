@@ -40,6 +40,12 @@ import (
 const announcementTestBaseFee = 200_000
 
 func newAnnouncementTestPool(t *testing.T, cfg txpoolcfg.Config) (context.Context, *TxPool, [20]byte) {
+	ctx, pool, senders := newAnnouncementTestPoolWithSenders(t, cfg, 1)
+	return ctx, pool, senders[0]
+}
+
+// newAnnouncementTestPoolWithSenders funds senderCount senders at nonce 5.
+func newAnnouncementTestPoolWithSenders(t *testing.T, cfg txpoolcfg.Config, senderCount int) (context.Context, *TxPool, [][20]byte) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -48,22 +54,27 @@ func newAnnouncementTestPool(t *testing.T, cfg txpoolcfg.Config) (context.Contex
 	require.NoError(t, err)
 	pool.started.Store(true)
 
-	var sender [20]byte
-	sender[0] = 0x42
 	acc := accounts.Account{Nonce: 5, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+	senders := make([][20]byte, senderCount)
+	changes := make([]*remoteproto.AccountChange, senderCount)
+	for i := range senders {
+		senders[i][0] = 0x42
+		senders[i][1] = byte(i)
+		changes[i] = &remoteproto.AccountChange{
+			Action:  remoteproto.Action_UPSERT,
+			Address: gointerfaces.ConvertAddressToH160(senders[i]),
+			Data:    accounts.SerialiseV3(&acc),
+		}
+	}
 	require.NoError(t, pool.OnNewBlock(ctx, &remoteproto.StateChangeBatch{
 		PendingBlockBaseFee: announcementTestBaseFee,
 		BlockGasLimit:       1_000_000,
 		ChangeBatch: []*remoteproto.StateChange{{
 			BlockHash: gointerfaces.ConvertHashToH256([32]byte{}),
-			Changes: []*remoteproto.AccountChange{{
-				Action:  remoteproto.Action_UPSERT,
-				Address: gointerfaces.ConvertAddressToH160(sender),
-				Data:    accounts.SerialiseV3(&acc),
-			}},
+			Changes:   changes,
 		}},
 	}, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	return ctx, pool, sender
+	return ctx, pool, senders
 }
 
 func announcedHashes(pool *TxPool) [][32]byte {
@@ -152,4 +163,40 @@ func TestNewPeerAnnouncementsConfiguredLimit(t *testing.T) {
 			require.Subset(t, pending, announced)
 		}
 	}
+}
+
+func TestNewPeerAnnouncementsLimitTakesBestBaseFeeTxns(t *testing.T) {
+	cfg := txpoolcfg.DefaultConfig
+	cfg.NewPeerAnnouncementsLimit = 2
+	feeCaps := []uint64{190_000, 170_000, 180_000, 1_000}
+	ctx, pool, senders := newAnnouncementTestPoolWithSenders(t, cfg, len(feeCaps))
+	byFeeCap := map[uint64][32]byte{}
+	for i, feeCap := range feeCaps {
+		slot := newTestTxnSlot(5, 0, feeCap, feeCap, 100_000)
+		slot.IDHash[0] = byte(i + 1)
+		byFeeCap[feeCap] = slot.IDHash
+		var txns TxnSlots
+		txns.Append(slot, senders[i][:], true)
+		_, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+	}
+	heapOrder := make([]uint64, 0, len(feeCaps))
+	for _, mt := range pool.baseFee.best.ms {
+		heapOrder = append(heapOrder, mt.minFeeCap.Uint64())
+	}
+	require.Equal(t, feeCaps, heapOrder, "the base-fee heap must not be sorted for this test")
+
+	require.ElementsMatch(t, [][32]byte{byFeeCap[190_000], byFeeCap[180_000]}, announcedHashes(pool))
+}
+
+func TestNewPeerAnnouncementsSkipUnvalidatedRemoteTxns(t *testing.T) {
+	ctx, pool, sender := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	gapped := newTestTxnSlot(9, 0, 300_000, 300_000, 100_000)
+	gapped.IDHash[0] = 0x01
+	var txns TxnSlots
+	txns.Append(gapped, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	require.Len(t, pool.unprocessedRemoteTxns.Txns, 1)
+
+	require.Empty(t, announcedHashes(pool))
 }
