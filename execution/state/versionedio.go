@@ -1851,8 +1851,17 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 }
 
 func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
-	if vw, ok := ws.accountValues[addr]; ok {
-		vw.Val.selfDestruct = false
+	vw, ok := ws.accountValues[addr]
+	if !ok {
+		return
+	}
+	vw.Val.selfDestruct = false
+	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
+	// cleared and nothing else on it, drop the cell so the account reads from its committed
+	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
+	// would leave a reverted self-destruct's account absent.
+	if vw.Val.IsNil() && !vw.Val.createContract {
+		ws.DelAccountValues(addr)
 	}
 }
 
