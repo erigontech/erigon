@@ -308,8 +308,8 @@ func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.B
 	return result.ValidationStatus, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
-	result, err := c.UpdateForkChoiceResult(ctx, headHash, safeHash, finalizeHash, timeoutOverride...)
+func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ExecutionStatus, *string, common.Hash, error) {
+	result, err := c.UpdateForkChoiceResult(ctx, headHash, safeHash, finalizeHash)
 	if err != nil {
 		return 0, nil, common.Hash{}, err
 	}
@@ -320,10 +320,7 @@ func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, s
 	return result.Status, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ForkChoiceResult, error) {
-	if len(timeoutOverride) > 0 {
-		c.fcuTimeout = time.Duration(timeoutOverride[0]) * time.Millisecond
-	}
+func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ForkChoiceResult, error) {
 	return c.UpdateForkChoiceWithHeaderRejections(ctx, headHash, safeHash, finalizeHash, nil)
 }
 
