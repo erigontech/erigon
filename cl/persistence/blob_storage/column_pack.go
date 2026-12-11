@@ -267,7 +267,7 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 	return pk, err
 }
 
-func (s *dataColumnStorageImpl) EarliestStoredSlot() (uint64, error) {
+func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
 	return s.earliestStoredSlot(s.holdsColumn)
 }
 

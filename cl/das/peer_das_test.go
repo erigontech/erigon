@@ -471,7 +471,8 @@ func TestPeerDasPruneBelowUpdatesEarliestAvailableSlot(t *testing.T) {
 		{name: "does not move backwards on a store error", initial: 100, floor: 50, storedErr: errors.New("readdir failed"), want: 100},
 		{name: "advances to the floor on a store error", initial: 0, floor: 100, storedErr: errors.New("readdir failed"), want: 100},
 		{name: "zero floor resets to the lowest stored bucket", initial: 100, floor: 0, stored: 150, want: 150},
-		{name: "zero floor resets on an empty store", initial: 100, floor: 0, want: 0},
+		{name: "empty store keeps the slot above a zero floor", initial: 100, floor: 0, want: 100},
+		{name: "empty store does not move down to the floor", initial: 300, floor: 100, want: 300},
 		{name: "zero floor resets on a store error", initial: 100, floor: 0, stored: 150, storedErr: errors.New("readdir failed"), want: 0},
 		{name: "advances after prune error", initial: 100, floor: 200, pruneErr: errors.New("prune failed"), want: 200},
 		{name: "does not advance when prune did not start", initial: 100, floor: 200, pruneErr: fmt.Errorf("readdir: %w", blob_storage.ErrPruneNotStarted), want: 100},
@@ -482,7 +483,7 @@ func TestPeerDasPruneBelowUpdatesEarliestAvailableSlot(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
 			columnStorage.EXPECT().PruneBelow(test.floor).Return(test.pruneErr)
-			columnStorage.EXPECT().EarliestStoredSlot().Return(test.stored, test.storedErr).AnyTimes()
+			columnStorage.EXPECT().EarliestStoredSlot().Return(test.stored, test.stored != 0, test.storedErr).AnyTimes()
 			cfg := clparams.MainnetBeaconConfig
 			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 			state.SetEarliestAvailableSlot(test.initial)
@@ -490,6 +491,36 @@ func TestPeerDasPruneBelowUpdatesEarliestAvailableSlot(t *testing.T) {
 
 			err := d.PruneBelow(test.floor)
 			require.ErrorIs(t, err, test.pruneErr)
+			require.Equal(t, test.want, state.GetEarliestAvailableSlot())
+		})
+	}
+}
+
+func TestPeerDasInitEarliestAvailableSlotAdvertisesOnlyStoredColumns(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	const currentSlot = 15_000_000
+	floor := cfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	tests := []struct {
+		name      string
+		stored    uint64
+		found     bool
+		storedErr error
+		want      uint64
+	}{
+		{name: "empty store advertises no history", want: currentSlot + 1},
+		{name: "store error advertises no history", storedErr: errors.New("readdir failed"), want: currentSlot + 1},
+		{name: "stored bucket below the floor advertises the floor", stored: floor / 10_000 * 10_000, found: true, want: floor},
+		{name: "stored bucket above the floor advertises the bucket", stored: floor + 30_000, found: true, want: floor + 30_000},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+			columnStorage.EXPECT().EarliestStoredSlot().Return(test.stored, test.found, test.storedErr)
+			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
+
+			InitEarliestAvailableSlot(state, columnStorage, &cfg, currentSlot)
+
 			require.Equal(t, test.want, state.GetEarliestAvailableSlot())
 		})
 	}
@@ -551,7 +582,7 @@ func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
 			columnStorage.EXPECT().PruneBelow(uint64(10)).Return(test.err)
-			columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), nil).AnyTimes()
+			columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil).AnyTimes()
 			cfg := clparams.MainnetBeaconConfig
 			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 			d := &peerdas{state: state, columnStorage: columnStorage, recoverBlobsQueue: make(chan recoverBlobsRequest, 8)}
@@ -592,7 +623,7 @@ func TestPeerDasPruneBelowHandlesQueuedAndActiveRecovery(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
 	columnStorage.EXPECT().PruneBelow(uint64(10)).Return(nil)
-	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), nil).AnyTimes()
+	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil).AnyTimes()
 	cfg := clparams.MainnetBeaconConfig
 	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 	d := &peerdas{state: state, columnStorage: columnStorage, recoverBlobsQueue: make(chan recoverBlobsRequest, 2)}

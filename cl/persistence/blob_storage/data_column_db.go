@@ -41,7 +41,8 @@ type DataColumnStorage interface {
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error)
 	PruneBelow(slot uint64) error
-	EarliestStoredSlot() (uint64, error)
+	// EarliestStoredSlot returns the start of the lowest bucket holding a column; found is false when none is stored.
+	EarliestStoredSlot() (slot uint64, found bool, err error)
 }
 
 type dataColumnStorageImpl struct {
