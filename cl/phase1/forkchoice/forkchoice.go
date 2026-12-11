@@ -1268,6 +1268,17 @@ func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 	return f.forkGraph.IsBlockInvalid(blockRoot)
 }
 
+func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
+	if status, seen := f.GetRecentExecutionPayloadStatus(f.GetEth1Hash(blockRoot)); seen &&
+		(status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated) {
+		return true
+	}
+	if status, seen := f.GetRecentExecutionPayloadStatusByRoot(blockRoot); seen && status == execution_client.PayloadStatusInvalidated {
+		return true
+	}
+	return f.forkGraph.IsPayloadProcessed(blockRoot)
+}
+
 // IsPayloadVerified returns whether the execution payload for the beacon block root
 // has been accepted by the execution layer.
 // [New in Gloas:EIP7732]

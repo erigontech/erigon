@@ -680,6 +680,38 @@ func TestInvalidPayloadRemainsUnavailableAfterRootStatusEviction(t *testing.T) {
 	require.False(t, f.IsPayloadVerified(root))
 }
 
+func TestInvalidPayloadVerdictSurvivesLRUEvictionForNotRetainedBlock(t *testing.T) {
+	root := common.HexToHash("0x5678")
+	invalidatedHeader := common.Hash{}
+	retained := true
+	f := newPayloadVoteTestStore(t, root, false, false)
+	f.forkGraph = payloadVoteForkGraph{invalidatedHeader: &invalidatedHeader, retained: &retained}
+
+	var err error
+	f.verifiedExecutionPayloadHashes, err = lru.New[common.Hash, common.Hash](16)
+	require.NoError(t, err)
+	f.MarkPayloadInvalid(root, common.HexToHash("0xabcd"))
+	f.eth2Roots.Purge()
+	f.executionPayloadStatus.Purge()
+	f.payloadStatusByRoot.Purge()
+	retained = false
+
+	status, found := f.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, found)
+	require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusInvalidated), status)
+}
+
+func TestConsensusInvalidNotRetainedBlockHasNoPayloadVerdict(t *testing.T) {
+	root := common.HexToHash("0x5678")
+	invalidatedHeader := root
+	retained := false
+	f := newPayloadVoteTestStore(t, root, false, false)
+	f.forkGraph = payloadVoteForkGraph{invalidatedHeader: &invalidatedHeader, retained: &retained}
+
+	_, found := f.GetRecentExecutionPayloadStatusByRoot(root)
+	require.False(t, found)
+}
+
 func TestPayloadAvailabilityByEngineStatus(t *testing.T) {
 	root := common.HexToHash("0x5678")
 	for _, test := range []struct {
@@ -1522,4 +1554,32 @@ func TestGloasLatestValidHashAcrossInvalidatedPayload(t *testing.T) {
 	require.True(t, f.executionHashMarkedInvalid(first.BlockHash))
 	require.False(t, f.isPayloadAvailable(siblingRoot))
 	require.False(t, f.executionHashMarkedInvalid(latestValid))
+}
+
+func TestNotRetainedParentPayloadStatusLookups(t *testing.T) {
+	root := common.HexToHash("0x5678")
+	execHash := common.HexToHash("0xabcd")
+	for name, tc := range map[string]struct {
+		status        execution_client.PayloadStatus
+		wantByRoot    bool
+		wantByRootVal execution_client.PayloadStatus
+	}{
+		"validated is visible only through the execution hash": {status: execution_client.PayloadStatusValidated},
+		"invalidated is also visible by root":                  {status: execution_client.PayloadStatusInvalidated, wantByRoot: true, wantByRootVal: execution_client.PayloadStatusInvalidated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			retained := false
+			f := newPayloadVoteTestStore(t, root, false, false)
+			f.forkGraph = payloadVoteForkGraph{retained: &retained, acceptedPayloads: map[common.Hash]bool{}}
+			f.markPayloadStatusLocked(root, execHash, tc.status)
+
+			status, ok := f.GetRecentExecutionPayloadStatus(f.GetEth1Hash(root))
+			require.True(t, ok)
+			require.Equal(t, tc.status, status)
+
+			status, ok = f.GetRecentExecutionPayloadStatusByRoot(root)
+			require.Equal(t, tc.wantByRoot, ok)
+			require.Equal(t, tc.wantByRootVal, status)
+		})
+	}
 }
