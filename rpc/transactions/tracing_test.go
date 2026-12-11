@@ -185,7 +185,7 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000}
 			txnGasUsage, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
 				uint256.NewInt(0), common.Hash{}, 0, ts, &tracersConfig.TraceConfig{Tracer: &name},
-				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil)
+				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil, nil)
 			require.Equal(t, 1, calls)
 			require.Equal(t, received, txnGasUsage)
 			if gasLimit == 100 {
@@ -356,7 +356,7 @@ func BenchmarkTraceTxAccountReads(b *testing.B) {
 				}
 				_, err := TraceTx(b.Context(), nil, txn, msg, blockCtx, protocol.NewEVMTxContext(msg),
 					uint256.NewInt(0), common.Hash{}, 0, ts, config, chain.TestChainOsakaConfig,
-					jsonstream.New(io.Discard), time.Minute, nil)
+					jsonstream.New(io.Discard), time.Minute, nil, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
