@@ -1197,31 +1197,6 @@ func (ws *WriteSet) IsEmpty() bool {
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
 }
 
-func (ws *WriteSet) hasPath(path AccountPath) bool {
-	if ws == nil {
-		return false
-	}
-	switch path {
-	case BalancePath:
-		return len(ws.balance) > 0
-	case NoncePath:
-		return len(ws.nonce) > 0
-	case IncarnationPath:
-		return len(ws.incarnation) > 0
-	case CodeHashPath:
-		return len(ws.codeHash) > 0
-	case CodePath:
-		return len(ws.code) > 0
-	case SelfDestructPath:
-		return len(ws.selfDestruct) > 0
-	case CreateContractPath:
-		return len(ws.createContract) > 0
-	case StoragePath:
-		return len(ws.storage) > 0
-	}
-	return true
-}
-
 // Has reports whether a write exists at h's (Address, Path, Key).
 func (ws *WriteSet) Has(h WriteHeader) bool {
 	return ws.hasHeader(h)
@@ -1674,54 +1649,110 @@ func (ws *WriteSet) addrs() map[accounts.Address]struct{} {
 // Per-path typed iterators over the write collections. Consumers that depend on
 // the self-destruct-vs-field priority iterate these in explicit order (e.g.
 // SelfDestructs before the reviving field writes) rather than relying on a flat
-// stream's element order.
+// stream's element order. Each stays small enough to inline, so ranging an empty
+// collection costs no allocation.
 func (ws *WriteSet) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint256.Int](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.balance {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.balance)
 }
 
 func (ws *WriteSet) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint64](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.nonce {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.nonce)
 }
 
 func (ws *WriteSet) Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint64](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.incarnation {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.incarnation)
 }
 
 func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.selfDestruct {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.selfDestruct)
 }
 
 func (ws *WriteSet) CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.createContract {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.createContract)
 }
 
 func (ws *WriteSet) Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[accounts.Code](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[accounts.Code]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.code {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.code)
 }
 
 func (ws *WriteSet) CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.CodeHash]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[accounts.CodeHash](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[accounts.CodeHash]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, vw := range ws.codeHash {
+			if !yield(addr, vw) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.codeHash)
+}
+
+func (ws *WriteSet) Storages() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
+	return func(yield func(accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]) bool) {
+		if ws == nil {
+			return
+		}
+		for addr, inner := range ws.storage {
+			if !yield(addr, inner) {
+				return
+			}
+		}
+	}
 }
 
 // StorageChanges has nothing to filter: a plain WriteSet carries no version map
@@ -1730,13 +1761,22 @@ func (ws *WriteSet) StorageChanges() iter.Seq2[accounts.Address, map[accounts.St
 	return ws.Storages()
 }
 
-func (ws *WriteSet) AccountChanges() iter.Seq[accounts.Address] { return accountChangeAddrs(ws) }
-
-func (ws *WriteSet) Storages() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int](nil))
+// AccountChanges yields each address whose account leaf this write set changes.
+func (ws *WriteSet) AccountChanges() iter.Seq[accounts.Address] {
+	return func(yield func(accounts.Address) bool) {
+		_ = ws != nil && yieldKeys(ws.balance, yield) && yieldKeys(ws.nonce, yield) && yieldKeys(ws.codeHash, yield) &&
+			yieldKeys(ws.incarnation, yield) && yieldKeys(ws.code, yield) && yieldKeys(ws.createContract, yield) &&
+			yieldKeys(ws.selfDestruct, yield)
 	}
-	return maps.All(ws.storage)
+}
+
+func yieldKeys[T any](m map[accounts.Address]*VersionedWrite[T], yield func(accounts.Address) bool) bool {
+	for a := range m {
+		if !yield(a) {
+			return false
+		}
+	}
+	return true
 }
 
 func eachWriteHeaderOf[T any](m map[accounts.Address]*VersionedWrite[T], yield func(WriteHeader) bool) bool {

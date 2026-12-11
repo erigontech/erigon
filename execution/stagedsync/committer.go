@@ -439,7 +439,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		if pb != nil && pb.failed {
 			return
 		}
-		if r.writes != nil && !r.writes.IsEmpty() {
+		if !r.writes.IsEmpty() {
 			cc.balBlock = r.rules != nil && r.rules.IsAmsterdam
 			cc.hashAtFold = !perBlock
 			if !cc.computedAhead[r.blockNum] || dbg.BALShadowCompute {
@@ -765,7 +765,7 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 		cc.clearFoldedKeys()
 	}
 	cc.balBlock = true
-	cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
+	cc.accumulateTouched(state.NewVersionMapWriteView(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil, 0), nil)
 	err := cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	cc.clearFoldedKeys()
 	if err != nil {

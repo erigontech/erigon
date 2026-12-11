@@ -1042,7 +1042,7 @@ func TestFinalizeTxSimple_BurntFeeWriteStampsWorkerIncarnation(t *testing.T) {
 
 // --- per-tx view tests ---
 // These pin the behaviours the removed WriteSet.Normalize used to fold in one
-// pass, now resolved through the read-only versionMapWriteView (keyed by
+// pass, now resolved through the read-only VersionMapWriteView (keyed by
 // blockIO.WriteSet(txIndex), values from the versionMap floor). Redundant-write
 // elision against the prior/pre-block value happens in the domain applier (rw_v3's
 // bytes.Equal dedup), not on the view — so the invariant these pin is value

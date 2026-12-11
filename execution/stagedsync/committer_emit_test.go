@@ -261,7 +261,7 @@ func TestEmitTouched_BaseReadErrorFailsTheFold(t *testing.T) {
 	t.Run("account", func(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		cc := &commitmentCalculator{updates: newTestUpdates()}
-		cc.accumulateTouched(newWS().nonce(addr, ver, 1).build(), nil)
+		cc.accumulateTouched(state.NewVersionMapWriteView(newWS().nonce(addr, ver, 1).build(), nil, 0), nil)
 		err := cc.emitTouched(vm.View(txIdx+1, &failingAccountReader{mapStateReader: newMapStateReader(), err: boom}), newTestUpdates())
 		require.ErrorIs(t, err, boom)
 	})
@@ -271,7 +271,7 @@ func TestEmitTouched_BaseReadErrorFailsTheFold(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(newWS().bal(addr, ver, *uint256.NewInt(1)).build(), true)
 		cc := &commitmentCalculator{updates: newTestUpdates()}
-		cc.accumulateTouched(ws, nil)
+		cc.accumulateTouched(state.NewVersionMapWriteView(ws, nil, 0), nil)
 		err := cc.emitTouched(vm.View(txIdx+1, &errStorageBase{mapStateReader: newMapStateReader(), err: boom}), newTestUpdates())
 		require.ErrorIs(t, err, boom)
 	})
