@@ -22,6 +22,7 @@ package vm
 import (
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -52,6 +53,12 @@ type Contract struct {
 }
 
 var jdMissCount, jdMissBytes, jdMissNanos atomic.Uint64
+var jdAllCount, jdAllAllocBytes, jdZeroInitCount, jdZeroHashedCount, jdZeroAllocBytes atomic.Uint64
+
+// TakeJumpdestAllocStats returns and resets the count and bitmap bytes of all JUMPDEST analyses, and of those that found no JUMPDEST.
+func TakeJumpdestAllocStats() (all, allBytes, zeroInit, zeroHashed, zeroBytes uint64) {
+	return jdAllCount.Swap(0), jdAllAllocBytes.Swap(0), jdZeroInitCount.Swap(0), jdZeroHashedCount.Swap(0), jdZeroAllocBytes.Swap(0)
+}
 
 // TakeJumpdestMissStats returns and resets the count, code bytes and time of the JUMPDEST analyses of hashed code that missed jumpDestCache.
 func TakeJumpdestMissStats() (count, bytes uint64, d time.Duration) {
@@ -128,6 +135,16 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 
 	t0 := time.Now()
 	analysis := codeBitmap(c.Code)
+	jdAllCount.Add(1)
+	jdAllAllocBytes.Add(uint64(len(analysis) * 8))
+	if !slices.ContainsFunc(analysis, func(w uint64) bool { return w != 0 }) {
+		if isCodeHashZero {
+			jdZeroInitCount.Add(1)
+		} else {
+			jdZeroHashedCount.Add(1)
+		}
+		jdZeroAllocBytes.Add(uint64(len(analysis) * 8))
+	}
 	if !isCodeHashZero {
 		jdMissCount.Add(1)
 		jdMissBytes.Add(uint64(len(c.Code)))
