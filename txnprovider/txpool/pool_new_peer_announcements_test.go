@@ -200,3 +200,13 @@ func TestNewPeerAnnouncementsSkipUnvalidatedRemoteTxns(t *testing.T) {
 
 	require.Empty(t, announcedHashes(pool))
 }
+
+func TestBestTxnsWithoutSlotsDoesNotCopy(t *testing.T) {
+	txns := []*metaTxn{{}, {}, {}}
+	var best []*metaTxn
+	allocs := testing.AllocsPerRun(10, func() {
+		best = bestTxns(txns, uint256.Int{}, 0)
+	})
+	require.Empty(t, best)
+	require.Zero(t, allocs)
+}

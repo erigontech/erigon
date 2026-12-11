@@ -817,6 +817,9 @@ func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes
 
 // bestTxns returns the n best txns without reordering txns, which is a sub-pool's live heap or best slice.
 func bestTxns(txns []*metaTxn, pendingBaseFee uint256.Int, n uint64) []*metaTxn {
+	if n == 0 {
+		return nil
+	}
 	if uint64(len(txns)) <= n {
 		return txns
 	}
