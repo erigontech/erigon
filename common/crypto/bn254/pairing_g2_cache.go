@@ -44,7 +44,8 @@ var g2Cache = struct {
 func UnmarshalPairingG2(input []byte) (bn254.G2Affine, *G2Lines, error) {
 	if len(input) != 128 {
 		var p bn254.G2Affine
-		return p, nil, UnmarshalCurvePointG2(input, &p)
+		err := UnmarshalCurvePointG2(input, &p)
+		return p, nil, err
 	}
 	key := [128]byte(input)
 	g2Cache.Lock()
