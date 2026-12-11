@@ -17,6 +17,7 @@
 package execution_client
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -237,14 +238,15 @@ func (cc *ExecutionClientDirect) latestValidForkChoiceHash(ctx context.Context, 
 		// Header cleanup can finish before Caplin receives the verdict.
 		parent = rejected.ParentHash
 	} else {
-		header, err := cc.chainRW.HeaderByHash(ctx, head)
+		rejectedHash := cmp.Or(result.RejectedBlockHash, head)
+		header, err := cc.chainRW.HeaderByHash(ctx, rejectedHash)
 		if err != nil || header == nil || header.ParentHash == (common.Hash{}) {
 			return nil, err
 		}
 		parent = header.ParentHash
 	}
-	// The execution module returns its recovery checkpoint. Only a matching parent
-	// or an independently validated parent establishes the boundary on this branch.
+	// A recovery checkpoint can be older or on another branch. Report the rejected block's
+	// parent only if the checkpoint matches it or execution has validated it separately.
 	if parent == result.LatestValidHash {
 		return cc.chainRW.LatestValidHash(ctx, parent)
 	}

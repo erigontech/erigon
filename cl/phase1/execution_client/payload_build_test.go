@@ -351,17 +351,26 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 	parent := &types.Header{}
 	parentHash := parent.Hash()
 	for _, tc := range []struct {
-		name        string
-		status      execmodule.ExecutionStatus
-		checkpoint  common.Hash
-		parentValid bool
-		wantHash    *common.Hash
-		lookupErr   error
-		reason      string
+		name             string
+		status           execmodule.ExecutionStatus
+		checkpoint       common.Hash
+		parentValid      bool
+		rejectedAncestor bool
+		wantHash         *common.Hash
+		lookupErr        error
+		reason           string
 	}{
 		{name: "parent checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash, wantHash: &parentHash},
 		{name: "validated parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash},
 		{name: "unrelated checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}},
+		{
+			name: "rejected ancestor with unverified parent", status: execmodule.ExecutionStatusBadBlock,
+			rejectedAncestor: true, checkpoint: common.Hash{99},
+		},
+		{
+			name: "rejected ancestor with validated parent", status: execmodule.ExecutionStatusBadBlock,
+			rejectedAncestor: true, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash,
+		},
 		{
 			name: "ancestor read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash,
 			lookupErr: context.DeadlineExceeded, reason: "invalid state root",
@@ -371,9 +380,14 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &rejectedHeadModule{head: &types.Header{ParentHash: parentHash}, parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
 			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
+			headHash := m.head.Hash()
+			if tc.rejectedAncestor {
+				m.forkChoiceResult.RejectedBlockHash = headHash
+				headHash = (&types.Header{ParentHash: headHash}).Hash()
+			}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
 			require.NoError(t, err)
-			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, m.head.Hash(), nil, clparams.GloasVersion)
+			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, headHash, nil, clparams.GloasVersion)
 			require.False(t, valid)
 			require.Error(t, err)
 			if tc.lookupErr != nil {

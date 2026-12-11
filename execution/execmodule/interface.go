@@ -82,6 +82,8 @@ type ForkChoiceResult struct {
 	ValidationError string
 	MissingHash     common.Hash
 	RejectedHeaders *RejectedHeaders
+	// RejectedBlockHash identifies the block that failed execution on the requested chain, or is zero if unknown.
+	RejectedBlockHash common.Hash
 	// UpdateInProgress distinguishes admitted asynchronous work from a Busy rejection.
 	UpdateInProgress bool
 }
