@@ -372,10 +372,11 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 	})
 }
 
-// applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
-// a head change. Other frames retry when their generation or blocker changes
-// while time remains. After the deadline, keep current simulations and check
-// stale frames for policy or nonce rejections. Insertion resolves sender conflicts
+// applyFrameValidation requires the pool lock. Fixed sidecar rejections and
+// prechecked duplicates whose hash is still pooled survive a head change. Other
+// frames retry when their generation or blocker changes while time remains.
+// After the deadline, keep current simulations and check stale frames for policy
+// or nonce rejections. Insertion confirms duplicates and resolves sender conflicts
 // in input order. A frame that still needs simulation gets FrameValidationUnavailable.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
@@ -386,6 +387,10 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 		}
 		txn := a.txn
 		result := a.frame
+		if result.reason == txpoolcfg.DuplicateHash && p.byHash[string(txn.IDHash[:])] != nil {
+			a.reason = txpoolcfg.DuplicateHash
+			continue
+		}
 		if stale {
 			if ctx.Err() == nil {
 				return errFrameStateChanged
@@ -400,11 +405,6 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			a.reason = result.reason
 			continue
 		}
-		blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
-		if result.reason == txpoolcfg.DuplicateHash && !blockerChanged {
-			a.reason = txpoolcfg.DuplicateHash
-			continue
-		}
 		// A consumed nonce takes precedence over a sender conflict or an unavailable
 		// simulation. Check it against the state view used for admission.
 		consumed, err := p.nonceConsumed(txn, stateCache)
@@ -415,6 +415,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			a.reason = txpoolcfg.NonceTooLow
 			continue
 		}
+		blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
 		if blockerChanged && ctx.Err() == nil {
 			return errFrameStateChanged
 		}

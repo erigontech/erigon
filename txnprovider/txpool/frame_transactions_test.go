@@ -1975,6 +1975,38 @@ func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
 	})
 }
 
+func TestFramePoolStaleBatchReannouncesLocalDuplicate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := keyedFramePoolEnv(t)
+		original := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+		requireLocalFrameResult(t, ctx, pool, original, txpoolcfg.Success)
+
+		other := common.Address{7}
+		slow := framePoolSlot(t, other, 1, 2, uint256.Int{2})
+		pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+			require.Equal(t, slow.Rlp, req.Transaction)
+			change := newBlockChangeForAccounts(common.Hash{2}, 0, other)
+			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			// Only count announcements from the resubmission.
+			for len(pool.newPendingTxns) > 0 {
+				<-pool.newPendingTxns
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+
+		var batch TxnSlots
+		batch.Append(framePoolSlot(t, sender, 1, 2, uint256.Int{1}), sender[:], true)
+		batch.Append(slow, other[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, batch)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.FrameValidationUnavailable}, reasons)
+		require.Len(t, pool.newPendingTxns, 1)
+		announced := <-pool.newPendingTxns
+		require.Equal(t, Hashes(original.IDHash[:]), announced.Hashes())
+	})
+}
+
 func TestFramePoolStaleBatchPreservesSenderConflict(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
