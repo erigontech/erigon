@@ -90,6 +90,36 @@ func TestTimingRejected(t *testing.T) {
 	}
 }
 
+// TestTimingSyncComposeTime: on 5 s L1 and 1 s L2 blocks with a 2.5 s
+// proof, the slack decides the time from the Sync trigger to the compose
+// deadline: 1300 ms leaves none, 1201 ms leaves 99 ms, under the 100 ms a
+// rich Sync ticket needs; 1200 ms leaves 100 ms and 900 ms 400 ms. Ported
+// from eez-rollup0 crates/eez-compose-rpc/src/sync_tests.rs at 4e99732.
+func TestTimingSyncComposeTime(t *testing.T) {
+	for _, tc := range []struct {
+		slack int
+		left  time.Duration
+		ok    bool
+	}{
+		{1_300, 0, false},
+		{1_201, 99 * time.Millisecond, false},
+		{1_200, 100 * time.Millisecond, true},
+		{900, 400 * time.Millisecond, true},
+	} {
+		tm := timing(5_000, 1_000, 2_500, tc.slack)
+		require.NoError(t, tm.Validate())
+		require.Equal(t, tc.left, tm.SyncComposeTime(), "slack %d", tc.slack)
+		err := tm.CheckSyncComposeTime()
+		if tc.ok {
+			require.NoError(t, err, "slack %d", tc.slack)
+			continue
+		}
+		require.ErrorIs(t, err, sequencer.ErrTiming, "slack %d", tc.slack)
+		require.ErrorContains(t, err, "such as 3.7s", "slack %d", tc.slack)
+	}
+	require.Equal(t, 300*time.Millisecond, mainnet().SyncComposeTime())
+}
+
 // TestTimingOffGridRealigns: after an off-grid settlement the cursor sits one
 // below the grid; the next trigger still ends on it, the range longer.
 func TestTimingOffGridRealigns(t *testing.T) {

@@ -337,6 +337,13 @@ const registrationTimeout = 5 * time.Second
 func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, cfg *eez.SequencerConfig, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (s *composer.Settlement, stop func(), err error) {
 	c := cfg.Composer
 	l2 := chainConfig.L2.(*config.L2Config)
+	timing := sequencerTiming(l2, cfg)
+	if composes(c) {
+		// With too little time, no rich Sync ticket is issued at any slot.
+		if err := timing.CheckSyncComposeTime(); err != nil {
+			return nil, nil, fmt.Errorf("%w: --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, err)
+		}
+	}
 	node, err := l1.DialRPC(ctx, c.L1, logger)
 	if err != nil {
 		return nil, nil, err
@@ -384,7 +391,6 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 		}
 		return l1.ReadRegistration(ctx, node, l2.Registry, l2.RollupID, proofSystems, head.Hash)
 	}
-	timing := sequencerTiming(l2, cfg)
 	k := timing.K()
 	observer := &composer.Observer{Node: node, RollupID: l2.RollupID, EEZ: l2.Registry, Every: 500 * time.Millisecond, Logger: logger}
 	if composes(c) {

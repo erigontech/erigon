@@ -312,6 +312,24 @@ func TestDABudgetFollowsTheComposer(t *testing.T) {
 	require.Less(t, daBudget(cfg, 6), daBudget(&eez.SequencerConfig{}, 6))
 }
 
+// TestSettlementRefusesNoComposeTime: a composing settlement whose timing
+// leaves a rich Sync ticket under 100 ms refuses to start, naming the flags,
+// before it dials L1; one without fronts issues no ticket and starts.
+func TestSettlementRefusesNoComposeTime(t *testing.T) {
+	eez.Register()
+	cfg := &eez.SequencerConfig{
+		ProofTime: 5 * time.Second, SubmissionSlack: 900 * time.Millisecond,
+		Composer: &eez.ComposerConfig{L1: "http://127.0.0.1:1", L1Front: "127.0.0.1:0"},
+	}
+	_, _, err := newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	require.ErrorIs(t, err, eez.ErrConfig)
+	require.ErrorIs(t, err, sequencer.ErrTiming)
+	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
+	cfg.Composer.L1Front = ""
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	require.NotErrorIs(t, err, sequencer.ErrTiming)
+}
+
 // TestFrontServerTimeouts: the front bounds a request's body read, not only
 // its headers, as the node's RPC listener does.
 func TestFrontServerTimeouts(t *testing.T) {
