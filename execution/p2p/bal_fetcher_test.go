@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -167,6 +168,55 @@ func TestBALFetcherReportsOnlyThePeerWithABadReply(t *testing.T) {
 		out, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, primary, []PeerId{*bad, *silent}, time.Minute, 10*time.Second)
 		require.Len(t, out, 1)
 		require.Less(t, time.Since(start), 10*time.Second, "the silent peer must be cancelled, not timed out")
+		require.Equal(t, []PeerId{*bad}, badPeers)
+	})
+}
+
+func TestBALFetcherDoesNotAskAReportedPeerAgain(t *testing.T) {
+	runBALFetcherCase(t, "valid entry and mismatch", func(t *testing.T, test *messageListenerTest) {
+		reqs := []BALRequest{
+			{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash},
+			{Hash: common.Hash{2}, Number: 101, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{0xbb}},
+		}
+		peerId := PeerIdFromUint64(1)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				assert.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc0}, {0xc0}})
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(1)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		out, badPeers := fetcher.Fetch(test.ctx, reqs, peerId, nil, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
+		require.Equal(t, []PeerId{*peerId}, badPeers)
+	})
+}
+
+func TestBALFetcherAsksOtherPeersAfterReportingOne(t *testing.T) {
+	runBALFetcherCase(t, "empty primary, bad fallback", func(t *testing.T, test *messageListenerTest) {
+		reqs := []BALRequest{
+			{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash},
+			{Hash: common.Hash{2}, Number: 101, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{0xbb}},
+		}
+		primary, bad := PeerIdFromUint64(1), PeerIdFromUint64(2)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				assert.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				peerId := PeerIdFromH512(r.PeerId)
+				var reply []rlp.RawValue
+				if peerId.Equal(bad) {
+					reply = []rlp.RawValue{{0xc0}, {0xc0}}
+				}
+				test.sendBlockAccessLists(t, peerId, packet.RequestId, reply)
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(3)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		out, badPeers := fetcher.Fetch(test.ctx, reqs, primary, []PeerId{*bad}, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
 		require.Equal(t, []PeerId{*bad}, badPeers)
 	})
 }
