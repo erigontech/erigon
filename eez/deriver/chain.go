@@ -302,16 +302,26 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 	return built, nil
 }
 
+// Assemble builds the block of exactly txs with header inputs in on the
+// head, with its receipts, without committing it.
 func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 	// Assembly binds a native transaction's gas limit to its position.
 	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
 	if err != nil {
 		return nil, err
 	}
-	if !in.Matches(built.Block.Header()) {
-		return nil, fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
+	if err := in.check(built.Block.Header()); err != nil {
+		return nil, err
 	}
 	return built, nil
+}
+
+// check refuses header unless built from inputs in.
+func (in HeaderInputs) check(header *types.Header) error {
+	if !in.Matches(header) {
+		return fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
+	}
+	return nil
 }
 
 // Budgeted is a transaction provider whose block takes its transactions
@@ -375,8 +385,8 @@ func (c *ExecChain) parameters(in HeaderInputs, txs txnprovider.TxnProvider, str
 // commit inserts block, built from inputs in, validates it and makes it the
 // head.
 func (c *ExecChain) commit(ctx context.Context, in HeaderInputs, block *types.Block, safe, finalized common.Hash) error {
-	if !in.Matches(block.Header()) {
-		return fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
+	if err := in.check(block.Header()); err != nil {
+		return err
 	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, []*types.Block{block})

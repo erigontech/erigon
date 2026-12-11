@@ -369,6 +369,9 @@ func (p *HeldPool) PushFront(recovered []*Held) {
 // chain, or after a replacement of its nonces taken while it was released,
 // would otherwise queue ahead of it.
 func (p *HeldPool) order(txs []*Held) {
+	if len(txs) == 0 {
+		return
+	}
 	chains := map[chainKey][]int{}
 	for _, tx := range txs {
 		chains[tx.chainKey()] = nil

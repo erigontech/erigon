@@ -441,16 +441,12 @@ func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*
 
 func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
 	re := e.re
-	block, err := c.block(ctx, e.sync)
+	block, w, err := c.windowBlock(ctx, e.sync)
 	if err != nil {
 		return err
 	}
 	if block.Hash() != sync.Hash() || block.Hash() != re.block.Hash() {
 		return fmt.Errorf("committed block %d is not the composed one", e.sync)
-	}
-	_, w, err := c.windowBlock(ctx, e.sync)
-	if err != nil {
-		return err
 	}
 	candidates, err := Candidates(c.x.L2Config, c.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
 	if errors.Is(err, ErrFailedEffect) {

@@ -716,6 +716,17 @@ func TestProveRefusesABrokenWindow(t *testing.T) {
 	}
 }
 
+// readyPast has w's block n read only past start.
+func readyPast(w *Window, n uint64, start time.Time) {
+	load := w.Block
+	w.Block = func(ctx context.Context, m uint64) (*types.Block, *Witness, error) {
+		if m == n {
+			time.Sleep(time.Until(start) + 50*time.Millisecond)
+		}
+		return load(ctx, m)
+	}
+}
+
 // TestProveByCutoffBehindAReply: blocks ready past the start while a
 // block's reply is awaited end the request ErrTooLate at once, uncharged.
 func TestProveByCutoffBehindAReply(t *testing.T) {
@@ -730,13 +741,7 @@ func TestProveByCutoffBehindAReply(t *testing.T) {
 	}}
 	w := f.long(2)
 	start := time.Now().Add(200 * time.Millisecond)
-	load := w.Block
-	w.Block = func(ctx context.Context, n uint64) (*types.Block, *Witness, error) {
-		if n == w.To {
-			time.Sleep(time.Until(start) + 50*time.Millisecond)
-		}
-		return load(ctx, n)
-	}
+	readyPast(w, w.To, start)
 	begin := time.Now()
 	_, err := dial(t, serve(t, p), f).ProveBy(t.Context(), w, start, 5*time.Second)
 	require.ErrorIs(t, err, ErrTooLate)
@@ -756,13 +761,7 @@ func TestProveByCutoffOnAKeptStream(t *testing.T) {
 	require.True(t, ok)
 	w := f.long(3)
 	start := time.Now().Add(200 * time.Millisecond)
-	load := w.Block
-	w.Block = func(ctx context.Context, n uint64) (*types.Block, *Witness, error) {
-		if n == w.From+1 {
-			time.Sleep(time.Until(start) + 50*time.Millisecond)
-		}
-		return load(ctx, n)
-	}
+	readyPast(w, w.From+1, start)
 	_, err = cl.ProveBy(t.Context(), w, start, 5*time.Second)
 	require.ErrorIs(t, err, ErrTooLate)
 	require.False(t, Charged(err))

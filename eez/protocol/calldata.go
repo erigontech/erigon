@@ -151,19 +151,13 @@ func DecodeCanonicalBatch(enc []byte) (*ProofSystemBatch, error) {
 // DecodeCanonicalExecutionEntry decodes abi.encode(e) that is exactly the
 // canonical encoding of e.
 func DecodeCanonicalExecutionEntry(enc []byte) (*ExecutionEntry, error) {
-	if err := checkSize(executionEntryArgs, enc, len(enc)); err != nil {
-		if errors.Is(err, errSizeLimit) {
-			err = fmt.Errorf("%w: %w", ErrNotCanonical, err)
-		}
-		return nil, fmt.Errorf("execution entry: %w", err)
-	}
-	values, err := executionEntryArgs.Unpack(bytes.Clone(enc))
-	if err != nil {
-		return nil, fmt.Errorf("execution entry: %w", err)
-	}
 	var e ExecutionEntry
-	if err := executionEntryArgs.Copy(&e, values); err != nil {
-		return nil, fmt.Errorf("execution entry: %w", err)
+	err := decodeArgs("execution entry", executionEntryArgs, enc, &e, len(enc))
+	if errors.Is(err, errSizeLimit) {
+		return nil, fmt.Errorf("%w: %w", ErrNotCanonical, err)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if re, err := EncodeExecutionEntry(&e); err != nil || !bytes.Equal(re, enc) {
 		return nil, fmt.Errorf("execution entry: %w", ErrNotCanonical)
@@ -202,18 +196,24 @@ func decodeCall(m abi.Method, input []byte, out any, limit int) error {
 	if len(input) < 4 || !bytes.Equal(input[:4], m.ID) {
 		return fmt.Errorf("%s: %w", m.Name, ErrSelector)
 	}
+	return decodeArgs(m.Name, m.Inputs, input[4:], out, limit)
+}
+
+// decodeArgs decodes data, args' encoding, into out, refusing, before
+// decoding, a value whose canonical encoding is longer than limit.
+func decodeArgs(name string, args abi.Arguments, data []byte, out any, limit int) error {
 	if limit != unbounded {
-		if err := checkSize(m.Inputs, input[4:], limit); err != nil {
-			return fmt.Errorf("%s: %w", m.Name, err)
+		if err := checkSize(args, data, limit); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	// Decoded byte strings alias the buffer they are decoded from.
-	values, err := m.Inputs.Unpack(bytes.Clone(input[4:]))
+	values, err := args.Unpack(bytes.Clone(data))
 	if err != nil {
-		return fmt.Errorf("%s: %w", m.Name, err)
+		return fmt.Errorf("%s: %w", name, err)
 	}
-	if err := m.Inputs.Copy(out, values); err != nil {
-		return fmt.Errorf("%s: %w", m.Name, err)
+	if err := args.Copy(out, values); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }

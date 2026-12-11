@@ -296,37 +296,42 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 		fx := c.compose(cctx, cursor, parent, target, ts)
 		cancel()
 		if fx != nil {
-			built, err := c.x.Assemble(ctx, parent, fx.txs)
-			if err == nil {
-				if culprit, failed := fx.failedEffect(built.Receipts); failed {
-					c.evictFailed(sync, fx, culprit)
-					return sequencer.Composed{Empty: true}
-				}
-			}
-			var block *types.Block
-			var rich *composepb.RichSyncBlock
-			if err == nil {
-				block = built.Block
-				rich, err = fx.richBlock(block, c.cfg.Batcher.RollupID)
-			}
-			if err == nil {
-				c.local.answer(block, fx.held)
-				answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: fx, block: block.Hash()}
-				if answered.re, err = c.take(answered, rich, ts); err != nil {
-					c.logger.Warn("[eez] composed Sync block refused before its commit", "event", "eez.composer.sync.refused",
-						"sync", sync, "held", len(fx.held), "err", err)
-					c.outcome(answered, failed(err))
-					return sequencer.Composed{Empty: true}
-				}
-				*e = answered
-				return sequencer.Composed{Block: block}
-			}
-			c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
-				"sync", sync, "held", len(fx.held), "err", err)
-			c.x.Pool.PushFront(fx.held)
+			return c.seal(ctx, e, parent, fx, ts)
 		}
 	}
 	return sequencer.Composed{Empty: true}
+}
+
+// seal assembles fx into the Sync block on parent and answers it, e
+// becoming its emission once the settlement takes it. A composition whose
+// block fails to assemble waits, uncharged; one with a failed effect, or
+// one the settlement refuses, is answered by an empty Sync block.
+func (c *Composer) seal(ctx context.Context, e *emission, parent *types.Header, fx *effects, ts uint64) sequencer.Composed {
+	built, err := c.x.Assemble(ctx, parent, fx.txs)
+	var rich *composepb.RichSyncBlock
+	if err == nil {
+		if culprit, failed := fx.failedEffect(built.Receipts); failed {
+			c.evictFailed(e.sync, fx, culprit)
+			return sequencer.Composed{Empty: true}
+		}
+		rich, err = fx.richBlock(built.Block, c.cfg.Batcher.RollupID)
+	}
+	if err != nil {
+		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
+			"sync", e.sync, "held", len(fx.held), "err", err)
+		c.x.Pool.PushFront(fx.held)
+		return sequencer.Composed{Empty: true}
+	}
+	c.local.answer(built.Block, fx.held)
+	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: fx, block: built.Block.Hash()}
+	if answered.re, err = c.take(answered, rich, ts); err != nil {
+		c.logger.Warn("[eez] composed Sync block refused before its commit", "event", "eez.composer.sync.refused",
+			"sync", e.sync, "held", len(fx.held), "err", err)
+		c.outcome(answered, failed(err))
+		return sequencer.Composed{Empty: true}
+	}
+	*e = answered
+	return sequencer.Composed{Block: built.Block}
 }
 
 // evictFailed evicts culprit, the held transaction whose effect failed in

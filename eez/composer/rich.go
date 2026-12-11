@@ -23,6 +23,7 @@ import (
 	"math/big"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -35,13 +36,13 @@ import (
 // anchor and per_effect are left empty: the settlement derives the roots
 // from the block's witness.
 func (fx *effects) richBlock(block *types.Block, rollupID uint64) (*composepb.RichSyncBlock, error) {
-	var enc bytes.Buffer
-	if err := block.EncodeRLP(&enc); err != nil {
+	enc, err := rlp.EncodeToBytes(block)
+	if err != nil {
 		return nil, err
 	}
 	targetGas, l1Time, mainnet := fx.targetGas, block.Time(), uint64(protocol.MainnetRollupID)
 	r := &composepb.RichSyncBlock{
-		Block:             enc.Bytes(),
+		Block:             enc,
 		OutboundTargetGas: &targetGas,
 		L1Context:         &composepb.SettlementContext{ParentHash: fx.anchor[:], Timestamp: &l1Time},
 	}
@@ -132,7 +133,7 @@ func readRich(r *composepb.RichSyncBlock, rollupID uint64) (*richEffects, error)
 		return nil, fmt.Errorf("block: %w", err)
 	}
 	ctx := r.GetL1Context()
-	if len(ctx.GetParentHash()) != len(common.Hash{}) || ctx.Timestamp == nil {
+	if len(ctx.GetParentHash()) != length.Hash || ctx.Timestamp == nil {
 		return nil, errors.New("no L1 context")
 	}
 	re.l1Parent, re.l1Time = common.BytesToHash(ctx.GetParentHash()), ctx.GetTimestamp()
@@ -144,7 +145,7 @@ func readRich(r *composepb.RichSyncBlock, rollupID uint64) (*richEffects, error)
 		re.fx.Outbound = append(re.fx.Outbound, *e)
 	}
 	for i, c := range r.GetCompositions() {
-		if len(c.GetHeldTx()) != len(common.Hash{}) {
+		if len(c.GetHeldTx()) != length.Hash {
 			return nil, fmt.Errorf("composition %d: no held transaction", i)
 		}
 		var sidecars []protocol.ExecutionEntry
