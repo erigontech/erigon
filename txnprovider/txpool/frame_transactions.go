@@ -208,32 +208,43 @@ func (a *txnAdmission) needsFrameValidation() bool {
 	return a.txn.TxType() == FrameTxnType && a.fixedReason == txpoolcfg.NotSet
 }
 
-// prepareFrames checks pool policy under the lock, then simulates against the
-// captured head without holding the lock. applyFrameValidation checks the state
-// generation under the lock before these results can be used for admission.
+// Osaka changes the proof format, and Amsterdam starts caching derived cells.
+// If both are active when verification starts, the batch can reuse a successful
+// sidecar check even when a new head requires another frame simulation.
+func (p *TxPool) frameSidecarRulesStable() bool {
+	return p.isOsaka() && p.isAmsterdam()
+}
+
+// prepareFrames checks pool policy under the pool lock. It releases the lock
+// for the backend simulation against the captured head and for sidecar matching.
+// applyFrameValidation rechecks the state generation under the lock before
+// admission uses a simulation result.
 // After ordinary preparation, only blocked frames need another check at the same head.
-func (p *TxPool) prepareFrames(ctx, simulationCtx context.Context, txns []txnAdmission, previousGeneration *uint64) (uint64, error) {
-	if previousGeneration != nil && !slices.ContainsFunc(txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
+func (p *TxPool) prepareFrames(ctx, simulationCtx context.Context, batch *admissionBatch, previousGeneration *uint64) (uint64, error) {
+	if previousGeneration != nil && !slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
 		return *previousGeneration, nil
 	}
 	generation, stateBlockHash, needsState := func() (uint64, common.Hash, bool) {
 		p.lock.Lock()
 		defer p.lock.Unlock()
-		return p.precheckFramesLocked(txns, previousGeneration, nil)
+		return p.precheckFramesLocked(batch.txns, previousGeneration, nil)
 	}()
 	if needsState {
 		err := p.withLockedState(ctx, nil, func(state kvcache.CacheView) error {
-			generation, stateBlockHash, _ = p.precheckFramesLocked(txns, previousGeneration, state)
+			generation, stateBlockHash, _ = p.precheckFramesLocked(batch.txns, previousGeneration, state)
 			return nil
 		})
 		if err != nil {
 			return 0, err
 		}
 	}
-	for i := range txns {
-		a := &txns[i]
+	for i := range batch.txns {
+		a := &batch.txns[i]
 		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.NotSet && a.frame.validation == nil {
 			a.frame = p.simulateFrameResult(simulationCtx, a.txn, generation, stateBlockHash, true /* admission */)
+			if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
+				a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
+			}
 			if a.frame.headChanged && p.waitForStateChange(simulationCtx, generation) {
 				break
 			}
