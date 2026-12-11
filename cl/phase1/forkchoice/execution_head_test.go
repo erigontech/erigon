@@ -27,6 +27,10 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 type executionHeadGraph struct {
@@ -193,4 +197,51 @@ func TestRecordExecutionHead(t *testing.T) {
 			require.Equal(t, tc.want, store.LastExecutionHead())
 		})
 	}
+}
+
+func TestEmbeddedGloasHeadRejectionInvalidatesBothChildrenOfFailedBlock(t *testing.T) {
+	ctx := t.Context()
+	module := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	blocks, err := module.GenerateChain(3, nil)
+	require.NoError(t, err)
+	parent := blocks.Blocks[0]
+	require.NoError(t, module.InsertValidateAndUfc1By1(ctx, []*types.Block{parent}))
+
+	header := blocks.Blocks[1].Header()
+	header.ReceiptHash = common.Hash{0xff}
+	rejected := blocks.Blocks[1].WithSeal(header)
+	header = blocks.Blocks[2].Header()
+	header.ParentHash = rejected.Hash()
+	head := blocks.Blocks[2].WithSeal(header)
+	header.Extra = []byte("sibling")
+	sibling := head.WithSeal(header)
+
+	reader := chainreader.NewChainReaderEth1(module.ChainConfig, module.ExecModule, 0)
+	require.NoError(t, reader.InsertBlocks(ctx, []*types.Block{rejected, head}))
+	client, err := execution_client.NewExecutionClientDirect(reader, nil)
+	require.NoError(t, err)
+	store := newGloasPayloadTestStore(t)
+	graph := newOptimisticTestGraph(store)
+	for i, block := range []*types.Block{parent, rejected, head, sibling} {
+		root := common.Hash{byte(i + 1)}
+		payload := &cltypes.Eth1Block{BlockHash: block.Hash(), ParentHash: block.ParentHash(), SlotNumber: block.NumberU64()}
+		graph.addBlock(root, payload)
+		store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+	}
+	require.False(t, store.ApplyGloasHeadVerdict(parent.Hash(), true, nil))
+
+	_, valid, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, head.Hash(), nil, clparams.GloasVersion)
+	require.False(t, valid)
+	var verdict *execution_client.InvalidPayloadError
+	require.ErrorAs(t, err, &verdict)
+	require.Equal(t, parent.Hash(), verdict.LatestValidHash)
+	require.True(t, store.ApplyGloasHeadVerdict(head.Hash(), valid, err))
+	for _, block := range []*types.Block{rejected, head, sibling} {
+		status, found := store.GetRecentExecutionPayloadStatus(block.Hash())
+		require.True(t, found)
+		require.EqualValues(t, execution_client.PayloadStatusInvalidated, status, "block %s", block.Hash())
+	}
+	status, found := store.GetRecentExecutionPayloadStatus(parent.Hash())
+	require.True(t, found)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 }

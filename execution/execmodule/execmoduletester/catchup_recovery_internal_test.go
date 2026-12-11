@@ -42,6 +42,11 @@ func TestForkchoiceRejectionUsesFinishedCheckpoint(t *testing.T) {
 		wantReason   string
 	}{
 		{"invalid block without a hash", rules.ErrInvalidBlock, rules.ErrInvalidBlock.Error()},
+		{
+			"rejected block on another branch",
+			&stagedsync.RejectedBlockError{Number: 2, Hash: common.Hash{99}, Err: rules.ErrInvalidBlock},
+			rules.ErrInvalidBlock.Error(),
+		},
 		{"head did not advance", nil, "headHash and blockHash mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,6 +68,7 @@ func TestForkchoiceRejectionUsesFinishedCheckpoint(t *testing.T) {
 			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 			require.Contains(t, result.ValidationError, tc.wantReason)
 			require.Equal(t, executed.Hash(), result.LatestValidHash)
+			require.Zero(t, result.RejectedBlockHash)
 		})
 	}
 }
