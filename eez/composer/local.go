@@ -65,17 +65,6 @@ func (l *Local) answer(block *types.Block, txs []*Held) {
 	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs)}
 }
 
-// committed marks the transactions of block, the answer at height n, held
-// by the committed Sync block: replaced, it hands them back to the rollup's
-// pool.
-func (l *Local) committed(n uint64, block common.Hash) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if a := l.answered[n]; a != nil && a.block == block {
-		l.pool.Composed(a.txs, n)
-	}
-}
-
 // drop forgets the block answered at height n.
 func (l *Local) drop(n uint64) {
 	delete(l.answered, n)
@@ -97,7 +86,10 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	txs := a.txs
 	switch k := o.GetKind().(type) {
 	case *composepb.Outcome_Staged:
+		// The Sync block holding them commits next: replaced, it hands them
+		// back to the rollup's pool.
 		l.staged[common.BytesToHash(k.Staged)] = n
+		l.pool.Composed(a.txs, n)
 		return
 	case *composepb.Outcome_NotPosted:
 	case *composepb.Outcome_BlockRefused:

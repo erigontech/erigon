@@ -747,6 +747,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 			}
 			comp = c
 			capture.OnRecorded(c.Prevalidate)
+			c.ImportWith(func(ctx context.Context, block *types.Block) error {
+				return f.Import(ctx, block, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+					return capture.RecordValidated(ctx, blockTx, parentState, block.Header())
+				})
+			})
 			if pool != nil {
 				held = pool.Holds
 			}

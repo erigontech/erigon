@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
@@ -234,31 +235,6 @@ func child(config *chain.Config, parent *types.Header, time uint64) *types.Heade
 // transaction.
 func full(err error) bool { return errors.Is(err, ErrFull) || errors.Is(err, errOverBudget) }
 
-// postEffects settles e, the composed Sync block sync: its candidates
-// from its witness, the live batch over its window, proven in time for the
-// slot; the bundle carries the posting, then the held transactions as the
-// triggers that consume its inbound entries. A failure fails the batch, so
-// recovery replaces the Sync block; the block committed, its outcome is
-// told once it is replaced, as its transactions return to the pool then.
-func (c *Composer) postEffects(ctx context.Context, e emission, sync *types.Header) {
-	err := c.settleEffects(ctx, e, sync)
-	if err == nil {
-		return
-	}
-	c.logger.Warn("[eez] composed Sync block not posted, it will be replaced", "event", "eez.composer.effects.failed",
-		"sync", e.sync, "err", err)
-	o := failed(err)
-	o.Block = blockRef(e.sync, e.block)
-	watch := c.ledger.Begin(Posted[*Held]{Height: e.sync, Terminal: sync, Txs: e.fx.held, Outcome: o})
-	c.ledger.Report(e.sync, common.Hash{}, watch, Failed, !owed(err))
-	if unproven := (*missingWitness)(nil); errors.As(err, &unproven) {
-		// Rebuilt, the block's witness is captured again.
-		err := c.headTo(ctx, unproven.parent)
-		c.logger.Error("[eez] block has no witness, head moved back to rebuild it", "event", "eez.composer.witness.missing",
-			"number", unproven.number, "err", err)
-	}
-}
-
 // proverFailure is the provers' failure to prove a composition, charged
 // to its transactions when they answer for it.
 type proverFailure struct {
@@ -269,26 +245,19 @@ type proverFailure struct {
 func (e *proverFailure) Error() string { return e.err.Error() }
 func (e *proverFailure) Unwrap() error { return e.err }
 
-// owed reports a failure to post a composition that charges its
-// transactions.
-func owed(err error) bool {
-	if _, ok := errors.AsType[*unbuildable](err); ok {
-		return true
-	}
-	f, ok := errors.AsType[*proverFailure](err)
-	return ok && f.charged
-}
-
-// failed returns the outcome of a committed Sync block whose batch failed
-// with err: a refusal naming a culprit, or naming none when charged, as
-// for a batch that cannot be built; the provers' failure, charged when
-// owed; else not posted, uncharged.
+// failed returns the outcome of a rich Sync block whose batch failed with
+// err: a refusal naming a culprit, or naming none when charged, as for a
+// batch that cannot be built; a block the node refused to import; the
+// provers' failure, charged when owed; else not posted, uncharged.
 func failed(err error) *composepb.Outcome {
 	if r, ok := errors.AsType[*refusal](err); ok {
 		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: r.culprit.Hash[:]}}}
 	}
 	if _, ok := errors.AsType[*unbuildable](err); ok {
 		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
+	}
+	if errors.Is(err, deriver.ErrRejected) {
+		return &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}
 	}
 	if f, ok := errors.AsType[*proverFailure](err); ok {
 		if _, refused := prove.Refusal(err); refused && f.charged {
@@ -463,14 +432,17 @@ func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*
 	return re, nil
 }
 
-func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
+// stageEffects builds, proves and signs the batch of e, whose rich Sync
+// block is imported and not yet committed: e then carries the bundle
+// SyncCommitted sends once the block commits.
+func (c *Composer) stageEffects(ctx context.Context, e *emission) error {
 	re := e.re
 	block, w, err := c.windowBlock(ctx, e.sync)
 	if err != nil {
 		return err
 	}
-	if block.Hash() != sync.Hash() || block.Hash() != re.block.Hash() {
-		return fmt.Errorf("committed block %d is not the composed one", e.sync)
+	if block.Hash() != re.block.Hash() {
+		return fmt.Errorf("block %d is not the imported one", e.sync)
 	}
 	candidates, err := Candidates(c.x.L2Config, c.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
 	if errors.Is(err, ErrFailedEffect) {
@@ -482,9 +454,6 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	blocks, err := c.blocks(ctx, e.cursor, e.sync)
 	if err != nil {
 		return err
-	}
-	if last := blocks[len(blocks)-1]; last.Hash() != sync.Hash() {
-		return fmt.Errorf("block %d is %x, no longer the committed %x", e.sync, last.Hash(), sync.Hash())
 	}
 	batch, err := c.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
 	if err != nil {
@@ -511,7 +480,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 		switch charged := prove.Charged(err); {
 		case charged:
 			if r, ok := prove.Refusal(err); ok {
-				err = c.refused(err, r, e, re, batch)
+				err = c.refused(err, r, *e, re, batch)
 			}
 			err = &proverFailure{err: err, charged: true}
 		case !errors.Is(err, prove.ErrTooLate):
@@ -531,9 +500,6 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	if err != nil {
 		return err
 	}
-	post := tx.Hash()
-	c.outcome(e, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
-	bundle := append([]types.Transaction{tx}, re.triggers...)
-	c.send(emitEffects, e.cursor, sync, batch, bundle, e.target, e.fx.held)
+	e.batch, e.bundle = batch, append([]types.Transaction{tx}, re.triggers...)
 	return nil
 }

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -131,6 +132,11 @@ type Composer struct {
 	// records until it keeps compose.v1's transactions.
 	tickets  uint64
 	answered emission
+	// importBlock imports a rich Sync block and records its witness without
+	// committing it; importing is the block being proven, which reads of
+	// its height serve.
+	importBlock func(ctx context.Context, block *types.Block) error
+	importing   atomic.Pointer[types.Block]
 	// last is the cursor RecoverFailed saw last.
 	last uint64
 	// settlements returns derivation's settlements of a range of blocks.
@@ -250,10 +256,14 @@ type emission struct {
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
 	// fx, with emitEffects, is the Sync block's composition, block its hash
-	// and re the rich Sync block as the settlement read it.
-	fx    *effects
-	block common.Hash
-	re    *richEffects
+	// and re the rich Sync block as the settlement read it; batch, proven,
+	// and bundle, its signed posting then its triggers, are staged for the
+	// block's commit.
+	fx     *effects
+	block  common.Hash
+	re     *richEffects
+	batch  *protocol.ProofSystemBatch
+	bundle []types.Transaction
 }
 
 // decide returns the posting of the Sync slot at sync on cursor: none while
@@ -301,7 +311,7 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 	c.pending = c.decide(cursor, sync, ts, target, mode, inFlight)
 	if e := &c.pending; c.x != nil && e.kind == emitAnchor && e.target.Time != 0 {
 		if rich := c.Ticket(ctx, c.syncTicket(e, parent, ts, l1Parent)).GetRich(); rich != nil {
-			return c.takeAnswer(e, rich, ts)
+			return c.takeAnswer(ctx, e, rich, ts)
 		}
 	}
 	return sequencer.Composed{Empty: true}
@@ -390,21 +400,46 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 }
 
 // takeAnswer takes rich, the answer to e's rich Sync ticket, for the slot
-// of the Sync block at ts: e becomes its emission, or the settlement
-// refuses it before the sequencer commits it.
-func (c *Composer) takeAnswer(e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
+// of the Sync block at ts, and proves it before the sequencer commits it:
+// staged, e becomes its emission. One the settlement refuses or cannot
+// post is told so at once and answered by an empty Sync block.
+func (c *Composer) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
 	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: c.answered.fx, block: c.answered.block}
 	c.answered = emission{}
-	re, err := c.take(answered, rich, ts)
-	if err != nil {
-		c.logger.Warn("[eez] composed Sync block refused before its commit", "event", "eez.composer.sync.refused",
+	if err := c.stage(ctx, &answered, rich, ts); err != nil {
+		c.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
 			"sync", e.sync, "held", len(answered.fx.held), "err", err)
 		c.outcome(answered, failed(err))
 		return sequencer.Composed{Empty: true}
 	}
-	answered.re = re
+	post := answered.bundle[0].Hash()
+	c.outcome(answered, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
 	*e = answered
-	return sequencer.Composed{Block: re.block}
+	return sequencer.Composed{Block: answered.re.block}
+}
+
+// stage takes rich into e, imports its block and stages its batch.
+func (c *Composer) stage(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) error {
+	re, err := c.take(*e, rich, ts)
+	if err != nil {
+		return err
+	}
+	e.re = re
+	if c.importBlock == nil {
+		return errors.New("no import of rich Sync blocks")
+	}
+	c.importing.Store(re.block)
+	defer c.importing.Store(nil)
+	if err := c.importBlock(ctx, re.block); err != nil {
+		return err
+	}
+	return c.stageEffects(ctx, e)
+}
+
+// ImportWith has the composer import a rich Sync block through f, which
+// records its witness, before the sequencer commits it.
+func (c *Composer) ImportWith(f func(ctx context.Context, block *types.Block) error) {
+	c.importBlock = f
 }
 
 // evictFailed evicts culprit, the held transaction whose effect failed in
@@ -437,8 +472,13 @@ func (c *Composer) SyncCommitted(ctx context.Context, sync *types.Header) {
 		return
 	}
 	if e.kind == emitEffects {
-		c.local.committed(e.sync, sync.Hash())
-		c.postEffects(ctx, e, sync)
+		if sync.Hash() != e.block {
+			c.logger.Warn("[eez] committed Sync block is not the staged one", "event", "eez.composer.sync.mismatch", "number", e.sync, "hash", sync.Hash(), "staged", e.block)
+			c.pending = e
+			c.abandon()
+			return
+		}
+		c.send(emitEffects, e.cursor, sync, e.batch, e.bundle, e.target, e.fx.held)
 		return
 	}
 	var unproven *missingWitness
@@ -471,17 +511,19 @@ func (c *Composer) SyncCommitted(ctx context.Context, sync *types.Header) {
 	}
 }
 
-// abandon reports a composition whose Sync block never committed as not
-// posted, which returns its transactions to the pool.
+// abandon disposes of a staged batch whose Sync block never committed, its
+// bundle never sent: its transactions return to the pool uncharged.
 func (c *Composer) abandon() {
 	e := c.pending
 	c.pending = emission{}
 	if e.fx == nil {
 		return
 	}
-	c.logger.Warn("[eez] composed Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
+	c.logger.Warn("[eez] staged Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
 		"sync", e.sync, "held", len(e.fx.held))
-	c.outcome(e, &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}})
+	c.dispose(Posted[*Held]{Height: e.sync, Post: e.bundle[0].Hash(), Txs: e.fx.held}, false, func(*Held) composepb.TxDisposition {
+		return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+	})
 }
 
 // outcome sends o, what became of e's Sync block.
@@ -702,6 +744,9 @@ func (c *Composer) observe(to uint64, hash common.Hash, watch uint64, batch *pro
 // block returns block n, failing when it is not canonical: the follower may
 // have rewound the chain since the slot was decided.
 func (c *Composer) block(ctx context.Context, n uint64) (*types.Block, error) {
+	if b := c.importing.Load(); b != nil && b.NumberU64() == n {
+		return b, nil
+	}
 	b, err := c.chain.BlockByNumber(ctx, n)
 	if err == nil && b == nil {
 		err = fmt.Errorf("no canonical block %d", n)
@@ -806,19 +851,6 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 		return
 	}
 	ran := func(tx *Held) bool { _, ok := landed[tx.Hash]; return ok }
-	if o := p.Outcome; o != nil {
-		// Never staged, its block now replaced: its transactions return to
-		// the pool, the drain dropping those whose nonce is spent. A culprit
-		// that ran on L1 anyway spent its nonce: the rest of its chain
-		// stands.
-		if _, culpritRan := landed[common.BytesToHash(o.GetRejected().GetCulprit())]; culpritRan && o.GetRejected() != nil {
-			o = &composepb.Outcome{Block: o.Block, Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}
-		}
-		if c.local != nil {
-			c.local.Outcome(o)
-		}
-		return
-	}
 	var spent []*Held
 	for _, tx := range p.Txs {
 		if ran(tx) {
@@ -841,20 +873,13 @@ func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
 
 // dispose sends the dispositions of p's transactions, how returning each
 // one's; none leaves it with the ledger. The batch is named by its posting.
-// One never staged whose height L1 settled after all, its Sync block
-// standing, is staged first under the block's hash, its only name.
 // keepReleased keeps the bodies of those released, which the ledger still
 // holds.
 func (c *Composer) dispose(p Posted[*Held], keepReleased bool, how func(*Held) composepb.TxDisposition) {
-	if c.local == nil || len(p.Txs) == 0 {
+	if c.local == nil || len(p.Txs) == 0 || p.Post == (common.Hash{}) {
 		return
 	}
-	id := p.Post
-	if id == (common.Hash{}) {
-		id = p.Terminal.Hash()
-		c.local.Outcome(&composepb.Outcome{Block: blockRef(p.Height, id), Kind: &composepb.Outcome_Staged{Staged: id[:]}})
-	}
-	d := &composepb.BatchDisposition{BatchId: id[:], KeepReleased: &keepReleased}
+	d := &composepb.BatchDisposition{BatchId: p.Post[:], KeepReleased: &keepReleased}
 	for _, tx := range p.Txs {
 		if disposition := how(tx); disposition != composepb.TxDisposition_TX_DISPOSITION_UNSPECIFIED {
 			d.Txs = append(d.Txs, &composepb.DisposedTx{Hash: tx.Hash[:], Disposition: disposition})
@@ -1111,7 +1136,7 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 	}
 	c.dispose(p, false, func(tx *Held) composepb.TxDisposition { return how[tx.Hash] })
 	if len(unfinal) > 0 {
-		p.Txs, p.Landed, p.Outcome, p.AuditAt = unfinal, false, nil, auditAt
+		p.Txs, p.Landed, p.AuditAt = unfinal, false, auditAt
 		c.ledger.ReinsertFinalized(p)
 	}
 }
@@ -1226,9 +1251,7 @@ func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
 // the triggers L1 has are spent and let go, kept with p for a later reorg;
 // the rest return to the pool, the one where L1 stopped charged when the
 // composer's own posting settled the batch: another posting, or a
-// settlement record derivation no longer holds, names no culprit. A batch
-// refused for a culprit was never posted: its culprit, unless it ran, is
-// charged instead, as no disposition evicts, and no other is. A batch its own posting settled
+// settlement record derivation no longer holds, names no culprit. A batch its own posting settled
 // whole, derivation passing it before its verdict, is only released. False
 // leaves p for the next call, a read having failed or derivation having
 // replaced or rolled out the settlement during the reads.
@@ -1268,14 +1291,7 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 		return true
 	}
 	var culprit *Held
-	switch r := p.Outcome.GetRejected(); {
-	case r != nil:
-		// A refusal's culprit that did not run is charged: no disposition
-		// evicts it.
-		if i := slices.IndexFunc(p.Txs, func(tx *Held) bool { return tx.Hash == common.BytesToHash(r.GetCulprit()) }); i >= 0 && !isSpent(p.Txs[i]) {
-			culprit = p.Txs[i]
-		}
-	case own:
+	if own {
 		culprit = partialCulprit(p.Txs, isSpent)
 	}
 	charged := common.Hash{}

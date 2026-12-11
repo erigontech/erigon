@@ -114,14 +114,15 @@ func TestLocalOutcome(t *testing.T) {
 	}
 }
 
-// TestLocalCommitted: the transactions of a committed answer are marked
-// held by its Sync block.
-func TestLocalCommitted(t *testing.T) {
+// TestLocalStagedMarksComposed: a staged answer's transactions are marked
+// held by the Sync block that commits next.
+func TestLocalStagedMarksComposed(t *testing.T) {
 	tx := held(addr(0xa), 0, Outbound, 1)
 	l, block := answered(t, tx)
-	l.committed(8, common.Hash{1})
+	other := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8), Extra: []byte{1}}, nil)
+	l.Outcome(outcome(other, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
 	require.Zero(t, tx.sync, "another block")
-	l.committed(8, block.Hash())
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
 	require.Equal(t, uint64(8), tx.sync)
 }
 
