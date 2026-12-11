@@ -77,12 +77,18 @@ type stubExecutionModule struct {
 	readyFunc              func(ctx context.Context) (bool, error)
 	isCanonicalHashFunc    func(ctx context.Context, hash common.Hash) (bool, error)
 	isValidatedFunc        func(hash common.Hash) bool
-	getTDFunc              func(hash common.Hash) *uint256.Int
+	scheduleBadBlockPurge  func(common.Hash, uint64)
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
 }
 
 var _ execmodule.ExecutionModule = (*stubExecutionModule)(nil)
+
+func (s *stubExecutionModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	if s.scheduleBadBlockPurge != nil {
+		s.scheduleBadBlockPurge(hash, number)
+	}
+}
 
 func (s *stubExecutionModule) GetHeader(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error) {
 	if s.getHeaderFunc != nil {
@@ -204,10 +210,7 @@ func (s *stubExecutionModule) GetHeaderHashNumber(ctx context.Context, hash comm
 	return nil, nil
 }
 
-func (s *stubExecutionModule) GetTD(_ context.Context, hash *common.Hash, _ *uint64) (*uint256.Int, error) {
-	if s.getTDFunc != nil && hash != nil {
-		return s.getTDFunc(*hash), nil
-	}
+func (s *stubExecutionModule) GetTD(_ context.Context, _ *common.Hash, _ *uint64) (*uint256.Int, error) {
 	return nil, nil
 }
 
@@ -1151,7 +1154,9 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: seq,
 			NonceKeys: []uint256.Int{*uint256.NewInt(nonceKey)},
 			Frames:    []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
-			Fees:      types.FrameFees{FeeCap: *uint256.NewInt(1_000_000_000)},
+		}
+		if nonceKey == 0 {
+			tx.NonceKeys = nil
 		}
 		var encoded bytes.Buffer
 		require.NoError(t, tx.MarshalBinary(&encoded))
@@ -1239,11 +1244,13 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			approval := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}
 			first := &types.FrameTransaction{
 				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{*uint256.NewInt(tc.key)}, SenderAddress: sender,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}},
 				Frames: []types.Frame{
 					{Mode: types.FrameDefault, Target: &creator, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 					approval,
 				},
+			}
+			if tc.key == 0 {
+				first.NonceKeys = nil
 			}
 			// CREATE increments the creator's nonce, and legacy approval increments
 			// it once more when the creator is also the transaction sender.
@@ -1253,8 +1260,8 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			}
 			secondNonce = uint64(int64(secondNonce) + tc.nonceOffset)
 			second := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: creator, Nonce: secondNonce,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}}, Frames: []types.Frame{approval},
+				ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: creator, Nonce: secondNonce,
+				Frames: []types.Frame{approval},
 			}
 			frames := []*types.FrameTransaction{first, second}
 			if tc.duplicate {
@@ -1262,12 +1269,13 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			}
 			if tc.independent {
 				frames = append(frames, &types.FrameTransaction{
-					ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: independent,
-					Fees: types.FrameFees{FeeCap: uint256.Int{1}}, Frames: []types.Frame{approval},
+					ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: independent,
+					Frames: []types.Frame{approval},
 				})
 			}
 			txs := make([]hexutil.Bytes, 0, len(frames))
 			for _, tx := range frames {
+				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 				var encoded bytes.Buffer
 				require.NoError(t, tx.MarshalBinary(&encoded))
 				txs = append(txs, encoded.Bytes())
@@ -1329,13 +1337,13 @@ func TestBuildBlockV1FrameNonceAfterOrdinaryCreate(t *testing.T) {
 		*types.MakeSigner(cfg, parent.NumberU64()+1, parent.Time()+1), key)
 	require.NoError(t, err)
 	frame := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: creator, Nonce: 1,
-		Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: creator, Nonce: 1,
 		Frames: []types.Frame{{
 			Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1},
 			Limits: mdgas.MdGas{Execution: 1_000},
 		}},
 	}
+	frame.Fees.MaxFee.SetUint64(frame.GetGasLimit())
 	var txs []hexutil.Bytes
 	for _, tx := range []types.Transaction{ordinary, frame} {
 		var encoded bytes.Buffer
@@ -1868,7 +1876,7 @@ func TestDecodePayloadTransactionsReportsTheFirstInvalidTx(t *testing.T) {
 		{"Amsterdam state gas over block limit", []hexutil.Bytes{signed(30_000_001)}, true, protocol.ErrGasLimitReached.Error()},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam, false, nil)
+			_, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
@@ -1903,7 +1911,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 	srv := NewEngineServer(log.New(), config, &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	t.Run("every tx decoded in order", func(t *testing.T) {
-		_, transactions, _, status := srv.decodePayloadTransactions(payload(), 30_000_000, false, false, nil)
+		_, transactions, status := srv.decodePayloadTransactions(payload(), 30_000_000, false)
 		require.Nil(t, status)
 		require.Len(t, transactions, n)
 		for i, txn := range transactions {
@@ -1932,7 +1940,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			raw := payload()
 			test.mark(raw)
-			_, _, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false, false, nil)
+			_, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
