@@ -1129,7 +1129,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						occ = float64(busy) / (float64(pe.workerCount) * float64(wall))
 					}
 					jdN, jdB, jdT := vm.TakeJumpdestMissStats()
-			pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum, "jdMiss", jdN, "jdBytes", jdB, "jdTime", jdT,
+			fmt.Printf("JDSTAT blk=%d miss=%d bytes=%d ns=%d busy_ns=%d\n", blockResult.BlockNum, jdN, jdB, jdT.Nanoseconds(), blockExecutor.execCpuNanos.Load())
+			pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
 						"wait", npWait, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
