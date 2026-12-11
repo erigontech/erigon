@@ -262,6 +262,15 @@ type RwCursor interface {
 	DeleteCurrent() error
 }
 
+// PutBatcher writes pairs through a cursor in batches. A pair may reach the
+// table only at the next Flush. Call Flush before any other use of that cursor
+// and before a read of the table. A Flush that fails drops the pairs that it
+// did not write.
+type PutBatcher interface {
+	Put(k, v []byte) error
+	Flush() error
+}
+
 /*
 CursorDupSort
 Example iterate over DupSort table:

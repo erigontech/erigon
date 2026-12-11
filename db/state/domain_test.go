@@ -1247,6 +1247,93 @@ func TestDomain_Delete(t *testing.T) {
 	}
 }
 
+// loopOnlyTx counts the single puts of its cursors and, unless batched is set, hides their batched
+// writer, so flushValues puts pair by pair.
+type loopOnlyTx struct {
+	kv.RwTx
+	batched bool
+	puts    int
+}
+
+type batchingCursor struct {
+	loopOnlyCursor
+	batcher interface{ PutBatcher() kv.PutBatcher }
+}
+
+func (c batchingCursor) PutBatcher() kv.PutBatcher { return c.batcher.PutBatcher() }
+
+type loopOnlyCursor struct {
+	kv.RwCursor
+	tx *loopOnlyTx
+}
+
+func (tx *loopOnlyTx) RwCursor(table string) (kv.RwCursor, error) {
+	c, err := tx.RwTx.RwCursor(table) //nolint:gocritic // the caller closes the returned cursor
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := c.(interface{ PutBatcher() kv.PutBatcher }); ok && tx.batched {
+		return batchingCursor{loopOnlyCursor{c, tx}, b}, nil
+	}
+	return loopOnlyCursor{c, tx}, nil
+}
+
+func (c loopOnlyCursor) Put(k, v []byte) error {
+	c.tx.puts++
+	return c.RwCursor.Put(k, v)
+}
+
+func TestDomain_FlushValuesBatchedSameAsLoop(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Two flushes of two steps each: the second flush replaces the values of step 1, by a delete
+	// for every third key, and adds step 2.
+	flushedValues := func(loop *loopOnlyTx) (rows [][2]string) {
+		db, d := testDbAndDomain(t)
+		tx, err := db.BeginRw(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		domainRoTx := d.beginForTests()
+		defer domainRoTx.Close()
+		loop.RwTx = tx
+		flushTx := kv.RwTx(loop)
+
+		for flush := range uint64(2) {
+			writer := domainRoTx.NewWriter(db)
+			for i := range uint64(300) {
+				k := binary.BigEndian.AppendUint64(nil, i)
+				v := bytes.Repeat([]byte{byte('a' + flush)}, int(1+(i+flush*5)%40))
+				for step := flush; step <= flush+1; step++ {
+					txNum := step*d.stepSize + i%d.stepSize
+					if flush == 1 && step == 1 && i%3 == 0 {
+						require.NoError(t, writer.DeleteWithPrev(k, txNum, nil))
+						continue
+					}
+					require.NoError(t, writer.PutWithPrev(k, v, txNum, nil))
+				}
+			}
+			err := writer.flushValues(ctx, flushTx)
+			writer.Close()
+			require.NoError(t, err)
+		}
+		require.NoError(t, tx.ForEach(d.ValuesTable, nil, func(k, v []byte) error {
+			rows = append(rows, [2]string{string(k), string(v)})
+			return nil
+		}))
+		return rows
+	}
+
+	batchedTx := &loopOnlyTx{batched: true}
+	batched := flushedValues(batchedTx)
+	require.Zero(t, batchedTx.puts, "the batched flush puts no single pair")
+	loop := &loopOnlyTx{}
+	looped := flushedValues(loop)
+	require.Equal(t, 4*300, loop.puts, "the loop puts every pair")
+	require.Len(t, looped, 3*300)
+	require.Equal(t, looped, batched)
+}
+
 func TestNewSegStreamReader(t *testing.T) {
 	logger := log.New()
 	keyCount := 1000

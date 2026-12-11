@@ -239,6 +239,13 @@ func (c *Collector) Load(db kv.RwTx, toBucket string, loadFunc LoadFunc, args Tr
 		}
 	}
 
+	put := func(k, v []byte) error { return cursor.Put(k, v) }
+	flushPuts := func() error { return nil }
+	if batched, ok := cursor.(interface{ PutBatcher() kv.PutBatcher }); ok && args.BatchPuts {
+		batcher := batched.PutBatcher()
+		put, flushPuts = batcher.Put, batcher.Flush
+	}
+
 	var canUseAppend bool
 	isDupSort := kv.ChaindataTablesCfg[bucket].Flags&kv.DupSort != 0
 
@@ -256,6 +263,9 @@ func (c *Collector) Load(db kv.RwTx, toBucket string, loadFunc LoadFunc, args Tr
 		if isNil && !args.EmptyVals {
 			if canUseAppend {
 				return nil // nothing to delete after end of bucket
+			}
+			if err := flushPuts(); err != nil {
+				return err
 			}
 			if err := cursor.Delete(k); err != nil {
 				return err
@@ -278,7 +288,7 @@ func (c *Collector) Load(db kv.RwTx, toBucket string, loadFunc LoadFunc, args Tr
 
 			return nil
 		}
-		if err := cursor.Put(k, v); err != nil {
+		if err := put(k, v); err != nil {
 			return fmt.Errorf("%s: put: k=%x, %w", c.logPrefix, k, err)
 		}
 		return nil
@@ -288,11 +298,14 @@ func (c *Collector) Load(db kv.RwTx, toBucket string, loadFunc LoadFunc, args Tr
 		loadNextFunc = func(_, k, v []byte) error { return nil }
 	}
 
-	currentTable := &currentTableReader{db, bucket}
+	currentTable := &currentTableReader{db, bucket, flushPuts}
 	simpleLoad := func(k, v []byte) error {
 		return loadFunc(k, v, currentTable, loadNextFunc)
 	}
 	if err := mergeSortFiles(c.logPrefix, c.dataProviders, simpleLoad, args); err != nil {
+		return fmt.Errorf("loadIntoTable %s: %w", toBucket, err)
+	}
+	if err := flushPuts(); err != nil {
 		return fmt.Errorf("loadIntoTable %s: %w", toBucket, err)
 	}
 	//logger.Trace(fmt.Sprintf("[%s] ETL Load done", c.logPrefix), "bucket", bucket, "records", i)
