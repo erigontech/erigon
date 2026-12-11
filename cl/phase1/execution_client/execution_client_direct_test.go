@@ -95,7 +95,7 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			require.NoError(t, err)
 			client.EnableFastConfirmation = true
 			update := func(ctx context.Context, hash common.Hash) error {
-				_, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
+				_, _, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
 				return err
 			}
 			deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)

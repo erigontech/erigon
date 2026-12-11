@@ -169,27 +169,43 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	finalized, safe, head common.Hash,
 	attributes *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
-) ([]byte, error) {
+) ([]byte, bool, error) {
 	if attributes == nil {
-		if _, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version); err != nil {
-			return nil, err
+		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		if err != nil {
+			return nil, valid, err
 		}
-		return []byte{}, nil
+		return []byte{}, valid, nil
 	}
 	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if resp.PayloadId == nil {
-		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
-			return nil, err
-		}
-		return nil, ErrForkChoiceUpdateNoPayloadID
+	if resp == nil {
+		return nil, false, ErrForkChoiceUpdateNoPayloadID
 	}
-	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
+	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus, version)
+	if resp.PayloadId != nil {
+		return *resp.PayloadId, valid, err
+	}
+	if err == nil {
+		err = ErrForkChoiceUpdateNoPayloadID
+	}
+	return nil, valid, err
 }
 
-func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+func forkChoiceHeadVerdict(status *engine_types.PayloadStatus, version clparams.StateVersion) (bool, error) {
+	if status == nil {
+		return false, nil
+	}
+	err := checkPayloadStatus(status)
+	if version >= clparams.GloasVersion && status.Status == engine_types.InvalidStatus {
+		return false, invalidPayloadError(version, status.LatestValidHash, err)
+	}
+	return status.Status == engine_types.ValidStatus && err == nil, err
+}
+
+func (cc *ExecutionClientEngine) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
 	if err != nil {
 		return false, err
@@ -200,11 +216,12 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, final
 		}
 		return false, nil
 	}
-	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus, version)
+	if err != nil {
 		return false, err
 	}
 	if !cc.EnableFastConfirmation {
-		return resp.PayloadStatus.Status == engine_types.ValidStatus, nil
+		return valid, nil
 	}
 	if resp.PayloadId != nil {
 		return false, errors.New("engine forkchoice returned a payload ID without attributes")

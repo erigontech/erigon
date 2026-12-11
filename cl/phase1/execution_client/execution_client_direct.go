@@ -17,6 +17,7 @@
 package execution_client
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -161,28 +162,30 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	if attr == nil {
-		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
-		return nil, err
+		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		return nil, valid, err
 	}
-	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
-		return nil, err
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
+	if err != nil {
+		return nil, false, err
 	}
+	valid := result.Status == execmodule.ExecutionStatusSuccess
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
 	// build that follows it is usually busy for tens of milliseconds.
 	id, err := retryAssembleBlock(ctx, 30, 10*time.Millisecond, 200*time.Millisecond, func(ctx context.Context) (uint64, error) {
 		return cc.chainRW.AssembleBlock(ctx, head, attr)
 	})
 	if err != nil {
-		return nil, err
+		return nil, valid, err
 	}
-	return encodeDirectPayloadID(id), nil
+	return encodeDirectPayloadID(id), valid, nil
 }
 
-// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
+// forkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
 // the chain up to it.
-func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+func (cc *ExecutionClientDirect) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
 	if err != nil {
 		return false, err
@@ -215,21 +218,39 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		if rejected := result.RejectedHeaders; version >= clparams.GloasVersion && rejected != nil {
-			parent := rejected.ParentHash
-			var latest *common.Hash
-			if result.LatestValidHash == parent {
-				latest, err = cc.chainRW.LatestValidHash(ctx, parent)
-			} else {
-				latest, err = cc.chainRW.KnownValidHash(ctx, parent)
-			}
-			return result, invalidPayloadError(version, latest, errors.Join(errors.New(result.ValidationError), err))
+		if version < clparams.GloasVersion {
+			return result, errors.New("bad block as forkchoice")
 		}
-		return result, errors.New("bad block as forkchoice")
+		latest, err := cc.latestValidForkChoiceHash(ctx, head, result)
+		if result.ValidationError != "" {
+			err = errors.Join(errors.New(result.ValidationError), err)
+		}
+		return result, invalidPayloadError(version, latest, err)
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}
 	return result, nil
+}
+
+func (cc *ExecutionClientDirect) latestValidForkChoiceHash(ctx context.Context, head common.Hash, result execmodule.ForkChoiceResult) (*common.Hash, error) {
+	var parent common.Hash
+	if rejected := result.RejectedHeaders; rejected != nil {
+		// Header cleanup can finish before Caplin receives the verdict.
+		parent = rejected.ParentHash
+	} else {
+		rejectedHash := cmp.Or(result.RejectedBlockHash, head)
+		header, err := cc.chainRW.HeaderByHash(ctx, rejectedHash)
+		if err != nil || header == nil || header.ParentHash == (common.Hash{}) {
+			return nil, err
+		}
+		parent = header.ParentHash
+	}
+	// A recovery checkpoint can be older or on another branch. Report the rejected block's
+	// parent only if the checkpoint matches it or execution has validated it separately.
+	if parent == result.LatestValidHash {
+		return cc.chainRW.LatestValidHash(ctx, parent)
+	}
+	return cc.chainRW.KnownValidHash(ctx, parent)
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

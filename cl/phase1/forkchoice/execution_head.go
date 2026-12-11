@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // GetExecutionHead resolves the execution hash for a Gloas fork-choice node.
@@ -52,6 +53,68 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 		return hash
 	}
 	return f.GetEth1Hash(head.Root)
+}
+
+// ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
+// For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
+// Callers must discard this head update if the engine rejects it or the hash is already invalid.
+// A conflicting engine reply leaves the stored verdict in place.
+func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool) {
+	invalid, rejectedWithHash := errors.AsType[*execution_client.InvalidPayloadError](err)
+	if !engineReportedValid && !rejectedWithHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
+		return f.executionHashMarkedInvalid(hash)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	knownInvalid := f.executionHashMarkedInvalid(hash)
+	switch {
+	case engineReportedValid && knownInvalid:
+		log.Error("[Caplin] Execution layer confirmed a rejected fork choice head", "executionHash", hash)
+		return true
+	case engineReportedValid:
+		f.validateExecutionHeadLocked(hash)
+		return false
+	case !knownInvalid && f.executionHashWasValidatedLocked(hash):
+		log.Error("[Caplin] Execution layer rejected a validated fork choice head", "executionHash", hash, "err", err)
+		f.validateExecutionHeadLocked(hash)
+		return true
+	}
+	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
+	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid)
+	return true
+}
+
+func (f *ForkChoiceStore) validateExecutionHeadLocked(hash common.Hash) {
+	if payload := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated); payload != nil {
+		f.validateOptimisticAncestorsLocked(payload.parentHash)
+	} else if f.executionPayloadStatus != nil {
+		f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
+	}
+}
+
+func (f *ForkChoiceStore) executionHashWasValidatedLocked(hash common.Hash) bool {
+	if f.executionPayloadStatus != nil {
+		if status, _ := f.executionPayloadStatus.Peek(hash); status == execution_client.PayloadStatusValidated {
+			return true
+		}
+	}
+	if f.forkGraph == nil {
+		return false
+	}
+	// Another beacon root can still carry the verified payload after its hash is evicted.
+	for root, block := range f.forkGraph.RangeRetainedBlocks {
+		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
+			if bid.Message.BlockHash != hash {
+				continue
+			}
+		} else if payload := block.Body.ExecutionPayload; payload == nil || payload.BlockHash != hash {
+			continue
+		}
+		if verified, _ := f.forkGraph.PayloadAccepted(root); verified {
+			return true
+		}
+	}
+	return false
 }
 
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.

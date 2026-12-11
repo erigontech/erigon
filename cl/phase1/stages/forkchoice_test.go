@@ -616,8 +616,8 @@ func TestComputeForkChoiceSendsPreGloasExecutionHeadEveryPass(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
-		Return(false, nil).Times(2)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.Phase0Version).
+		Return(nil, false, nil).Times(2)
 
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 	require.NoError(t, err)
@@ -644,8 +644,8 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
-		Return(false, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.Phase0Version).
+		Return(nil, false, nil)
 	head, headSlot, err := selectForkChoiceHead(fixture.cfg)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -712,12 +712,209 @@ func TestComputeForkChoiceSendsGloasEmptyExecutionHead(t *testing.T) {
 	require.Equal(t, bid.ParentBlockHash, cfg.forkChoice.LastExecutionHead())
 }
 
+func TestGloasForkChoiceKeepsRejectedUntrackedParent(t *testing.T) {
+	cfg, _, _, block, _, engine := newGloasCanonicalForkChoiceFixture(t, false)
+	parent := block.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
+	run := ConsensusClStages().Stages[ForkChoice].ActionFunc
+	synctest.Test(t, func(t *testing.T) {
+		engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}
+		err := run(t.Context(), log.New(), cfg, Args{})
+		require.ErrorIs(t, err, engine.forkChoiceErr)
+
+		engine.forkChoiceErr = nil // SYNCING on a head-only update.
+		require.Error(t, run(t.Context(), log.New(), cfg, Args{}))
+	})
+	require.Equal(t, []common.Hash{parent, parent}, engine.forkChoiceHeads)
+	require.NotEqual(t, parent, cfg.forkChoice.LastExecutionHead())
+	head, _, err := cfg.forkChoice.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, cfg.forkChoice.JustifiedCheckpoint().Root, head.Root)
+}
+
+func TestGloasHeadForkChoiceVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		headVariant                 cltypes.PayloadStatus
+		reply                       engine_types.EngineStatus
+		wantParent, wantChild       execution_client.PayloadStatus
+		invalidateChildDuringUpdate bool
+	}{
+		{
+			name: "valid full", headVariant: cltypes.PayloadStatusFull, reply: engine_types.ValidStatus,
+			wantParent: execution_client.PayloadStatusValidated, wantChild: execution_client.PayloadStatusValidated,
+		},
+		{
+			name: "valid empty", headVariant: cltypes.PayloadStatusEmpty, reply: engine_types.ValidStatus,
+			wantParent: execution_client.PayloadStatusValidated, wantChild: execution_client.PayloadStatusNotValidated,
+		},
+		{
+			name: "invalid full", headVariant: cltypes.PayloadStatusFull, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+		},
+		{
+			name: "invalid empty", headVariant: cltypes.PayloadStatusEmpty, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+		},
+		{
+			name: "invalid full after newPayload", headVariant: cltypes.PayloadStatusFull, reply: engine_types.InvalidStatus,
+			wantParent: execution_client.PayloadStatusInvalidated, wantChild: execution_client.PayloadStatusInvalidated,
+			invalidateChildDuringUpdate: true,
+		},
+		{
+			name: "syncing", headVariant: cltypes.PayloadStatusFull, reply: engine_types.SyncingStatus,
+			wantParent: execution_client.PayloadStatusNotValidated, wantChild: execution_client.PayloadStatusNotValidated,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, graph, parentRoot, parent, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+			store := cfg.forkChoice
+			parentPayload := envelope.Message.Payload
+			store.RecordGloasPayloadResult(parentRoot, parentPayload, execution_client.PayloadStatusNotValidated, nil)
+			child := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+			child.Block.Slot = parent.Block.Slot + 1
+			child.Block.ParentRoot = parentRoot
+			bid := child.Block.Body.GetSignedExecutionPayloadBid().Message
+			bid.BlockHash, bid.ParentBlockHash = common.Hash{0xdd}, parentPayload.BlockHash
+			store.OnTick(utils.SecondsToMilliseconds((child.Block.Slot + 2) * cfg.beaconCfg.SecondsPerSlot))
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			childRoot, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			wantHead := parentPayload.BlockHash
+			payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
+			store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+			if tc.headVariant == cltypes.PayloadStatusFull {
+				graph.envelopes[childRoot] = &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}}
+				wantHead = bid.BlockHash
+			}
+			head, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.EqualValues(t, childRoot, head.Root)
+			require.Equal(t, tc.headVariant, head.PayloadStatus)
+			require.Equal(t, wantHead, store.GetHeadExecutionHash(head))
+			require.True(t, store.IsNodeOptimistic(head))
+
+			engine.forkChoiceValid = tc.reply == engine_types.ValidStatus
+			if tc.reply == engine_types.InvalidStatus {
+				engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: parentPayload.ParentHash}
+			}
+			if tc.invalidateChildDuringUpdate {
+				engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
+					store.RecordGloasPayloadResult(childRoot, payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+					return nil, false, engine.forkChoiceErr
+				}
+			}
+			err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+
+			require.Equal(t, []common.Hash{wantHead}, engine.forkChoiceHeads)
+			status, found := store.GetRecentExecutionPayloadStatusByRoot(parentRoot)
+			require.True(t, found)
+			require.Equal(t, tc.wantParent, status)
+			if tc.reply == engine_types.InvalidStatus {
+				require.ErrorIs(t, err, errHeadSuperseded)
+				require.NotEqual(t, wantHead, store.LastExecutionHead())
+				next, _, err := store.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, parentPayload.ParentHash, store.GetHeadExecutionHash(next))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, wantHead, store.LastExecutionHead())
+			}
+			childStatus, found := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
+			require.True(t, found)
+			require.Equal(t, tc.wantChild, childStatus)
+		})
+	}
+}
+
+func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
+	records := make(chan *log.Record, 4)
+	previous := log.Root().GetHandler()
+	defer log.Root().SetHandler(previous)
+	for _, verdict := range []error{execution_client.ErrInvalidEnvelope, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}} {
+		cfg, _, root, _, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+		store := cfg.forkChoice
+		store.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated, nil)
+		head, slot, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
+		engine.forkChoiceErr = verdict
+		log.Root().SetHandler(log.MatchFilterHandler("executionHash", envelope.Message.Payload.BlockHash, log.ChannelHandler(records)))
+
+		err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+		require.ErrorIs(t, err, errHeadSuperseded)
+		require.Len(t, records, 1)
+		record := <-records
+		require.Equal(t, log.LvlWarn, record.Lvl)
+		require.Contains(t, record.Ctx, verdict)
+		require.True(t, store.ApplyGloasHeadVerdict(envelope.Message.Payload.BlockHash, true, nil),
+			"a late VALID reply for an invalidated head must also rerun head selection")
+		require.Len(t, records, 1)
+		require.Equal(t, log.LvlError, (<-records).Lvl)
+		next, _, err := store.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)
+		require.False(t, store.IsEnvelopeRejected(root))
+	}
+}
+
+func TestGloasForkChoiceYieldsWhenJustifiedFallbackUsesRejectedPayload(t *testing.T) {
+	cfg, graph, parentRoot, parent, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
+	payload := envelope.Message.Payload
+	status, retained := cfg.forkChoice.RecordGloasPayloadResult(parentRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+	addEmptyBlock := func(parentRoot common.Hash, slot uint64) common.Hash {
+		t.Helper()
+		block := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+		block.Block.ParentRoot = parentRoot
+		block.Block.Slot = slot
+		block.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = payload.BlockHash
+		require.NoError(t, graph.parentState.SetSlot(slot))
+		cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(slot * cfg.beaconCfg.SecondsPerSlot))
+		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), block, false, false, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		return root
+	}
+	checkpointSlot := parent.Block.Slot + cfg.beaconCfg.SlotsPerEpoch
+	checkpoint := solid.Checkpoint{Epoch: checkpointSlot / cfg.beaconCfg.SlotsPerEpoch, Root: addEmptyBlock(parentRoot, checkpointSlot)}
+	graph.parentState.SetCurrentJustifiedCheckpoint(checkpoint)
+	tipSlot := checkpointSlot + cfg.beaconCfg.SlotsPerEpoch
+	tip := addEmptyBlock(checkpoint.Root, tipSlot)
+	setGloasClockAndRPC(t, cfg, tipSlot)
+	require.Equal(t, checkpoint, cfg.forkChoice.JustifiedCheckpoint())
+	head, _, err := cfg.forkChoice.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, tip, head.Root)
+	invalid := &execution_client.InvalidPayloadError{LatestValidHash: payload.ParentHash}
+	stage := ConsensusClStages().Stages[ForkChoice]
+	atTip := Args{hasDownloaded: true, atForwardSyncTip: true}
+
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		for attempt, reply := range []error{invalid, invalid, execution_client.ErrForkChoiceUpdateTimeout} {
+			engine.forkChoiceErr = reply
+			err := stage.ActionFunc(t.Context(), log.New(), cfg, atTip)
+			require.NotEqual(t, payload.BlockHash, cfg.forkChoice.LastExecutionHead())
+			require.Equal(t, CleanupAndPruning, stage.TransitionFunc(cfg, atTip, err))
+			require.ErrorIs(t, err, reply)
+			require.Equal(t, time.Duration(attempt)*sleepForSlotRewakeInterval, time.Since(started))
+			head, _, err := cfg.forkChoice.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, forkchoice.ForkChoiceNode{Root: checkpoint.Root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			require.Equal(t, payload.BlockHash, cfg.forkChoice.GetHeadExecutionHash(head))
+		}
+	})
+	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash, payload.BlockHash}, engine.forkChoiceHeads)
+	require.Zero(t, cfg.committedRoot)
+}
+
 func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, true, nil)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.GloasVersion).
-		Return(false, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.GloasVersion).
+		Return(nil, false, nil)
 
 	_, computedRoot, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 
@@ -2578,9 +2775,9 @@ func TestPendingSafeUpdatePacesFatalErrors(t *testing.T) {
 	cfg, _, _, _, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 	want := errors.New("execution unavailable")
 	var calls []time.Time
-	engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+	engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 		calls = append(calls, time.Now())
-		return nil, want
+		return nil, false, want
 	}
 	cfg.safeUpdatePending = true
 	synctest.Test(t, func(t *testing.T) {
@@ -2613,10 +2810,10 @@ func TestPendingSafeUpdateRefreshesFinalityAfterWait(t *testing.T) {
 	head := forkchoice.ForkChoiceNode{Root: common.Hash{1}}
 	headHash, finalizedHash := common.Hash{2}, common.Hash{3}
 	cfg.forkChoice.MarkPayloadVerified(head.Root, headHash)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), common.Hash{}, common.Hash{}, headHash, gomock.Any()).
-		Return(false, execution_client.ErrForkChoiceUpdateBusy)
-	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), finalizedHash, finalizedHash, headHash, gomock.Any()).
-		Return(true, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), common.Hash{}, common.Hash{}, headHash, nil, gomock.Any()).
+		Return(nil, false, execution_client.ErrForkChoiceUpdateBusy)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), finalizedHash, finalizedHash, headHash, nil, gomock.Any()).
+		Return(nil, true, nil)
 
 	synctest.Test(t, func(t *testing.T) {
 		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
@@ -2745,8 +2942,8 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 			headRoot, err := head.Block.HashSSZ()
 			require.NoError(t, err)
 			require.True(t, store.IsRootOptimistic(headRoot))
-			engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), gomock.Any(), gomock.Any(), head.Block.Body.ExecutionPayload.BlockHash, gomock.Any()).
-				Return(headValid, nil)
+			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), head.Block.Body.ExecutionPayload.BlockHash, nil, gomock.Any()).
+				Return(nil, headValid, nil)
 			cfg := &Cfg{
 				forkChoice: store,
 				beaconCfg:  beaconCfg,

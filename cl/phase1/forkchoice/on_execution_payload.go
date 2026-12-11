@@ -737,7 +737,8 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
-		f.invalidateGloasPayloadLocked(payload, validationErr)
+		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
+		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid)
 	}
 	return effective, true
 }
@@ -780,66 +781,170 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 
 func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) {
 	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	for parent := payload.ParentHash; ; {
-		next, found := f.optimisticPayloads.Load(parent)
-		if !found {
+	f.validateOptimisticAncestorsLocked(payload.ParentHash)
+}
+
+func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) {
+	for {
+		payload := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
+		if payload == nil {
 			return
 		}
-		f.resolveOptimisticPayloadLocked(parent, execution_client.PayloadStatusValidated)
-		parent = next.(*optimisticPayload).parentHash
+		hash = payload.parentHash
 	}
 }
 
-func (f *ForkChoiceStore) invalidateGloasPayloadLocked(payload *cltypes.Eth1Block, validationErr error) {
-	// Retain the parent link even when INVALID is the first verdict for this payload.
-	f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
+func (f *ForkChoiceStore) trackedPayloadLocked(hash common.Hash) *optimisticPayload {
+	entry, ok := f.optimisticPayloads.Load(hash)
+	if !ok && f.invalidatedExecutionPayloads != nil {
+		entry, _ = f.invalidatedExecutionPayloads.Load(hash)
+	}
+	payload, _ := entry.(*optimisticPayload)
+	return payload
+}
+
+type retainedInlinePayload struct {
+	blocks  map[common.Hash]*cltypes.BeaconBlock
+	parent  *common.Hash
+	checked bool
+}
+
+// Forward sync can skip newPayload. Only follow a parent link if the inline
+// fields actually hash to the execution hash whose verdict we are applying.
+func (p *retainedInlinePayload) verifiedParent() (common.Hash, bool) {
+	if p == nil {
+		return common.Hash{}, false
+	}
+	if !p.checked {
+		p.checked = true
+		for _, block := range p.blocks {
+			payload := block.Body.ExecutionPayload
+			requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
+			if _, err := payload.RlpHeader(&block.ParentRoot, requestsHash, nil); err == nil {
+				p.parent = &payload.ParentHash
+				break
+			}
+		}
+	}
+	if p.parent == nil {
+		return common.Hash{}, false
+	}
+	return *p.parent, true
+}
+
+func (f *ForkChoiceStore) invalidationParentLocked(hash common.Hash, inline *retainedInlinePayload) (common.Hash, bool) {
+	if payload := f.trackedPayloadLocked(hash); payload != nil {
+		return payload.parentHash, true
+	}
+	return inline.verifiedParent()
+}
+
+// Pre-Gloas blocks imported without newPayload still carry the links needed to
+// invalidate their branch. Only a rejection while such blocks are retained needs this scan.
+func (f *ForkChoiceStore) retainedInlinePayloadsLocked() map[common.Hash]*retainedInlinePayload {
+	if f.forkGraph == nil || f.beaconCfg == nil || f.beaconCfg.GloasForkEpoch == 0 {
+		return nil
+	}
+	// The fork graph also retains the block one slot before LowestAvailableSlot.
+	if lowest := f.forkGraph.LowestAvailableSlot(); lowest > 0 && f.computeEpochAtSlot(lowest-1) >= f.beaconCfg.GloasForkEpoch {
+		return nil
+	}
+	inline := make(map[common.Hash]*retainedInlinePayload)
+	for root, block := range f.forkGraph.RangeRetainedBlocks {
+		payload := block.Body.ExecutionPayload
+		if block.Version() >= clparams.GloasVersion || payload == nil {
+			continue
+		}
+		if verified, _ := f.forkGraph.PayloadAccepted(root); verified || f.payloadValidatedLocked(root, payload.BlockHash) {
+			continue
+		}
+		if inline[payload.BlockHash] == nil {
+			inline[payload.BlockHash] = &retainedInlinePayload{blocks: make(map[common.Hash]*cltypes.BeaconBlock)}
+		}
+		inline[payload.BlockHash].blocks[root] = block
+	}
+	return inline
+}
+
+func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError) {
+	inline := f.retainedInlinePayloadsLocked()
+	if parentHash == (common.Hash{}) {
+		parentHash, _ = f.invalidationParentLocked(hash, inline[hash])
+	}
+	// A head update can reject a payload before its parent hash is known.
+	f.invalidatedExecutionPayloads.Store(hash, &optimisticPayload{parentHash: parentHash})
 
 	// Include the ancestors back to the child of latestValidHash only if the
 	// retained links reach it. An unknown latestValidHash invalidates just the
 	// reported payload and its descendants.
-	invalidHashes := []common.Hash{payload.BlockHash}
-	if invalid, ok := errors.AsType[*execution_client.InvalidPayloadError](validationErr); ok {
+	invalidHashes := []common.Hash{hash}
+	if invalid != nil {
 		visited := make(map[common.Hash]bool)
-		for parent := payload.ParentHash; parent != invalid.LatestValidHash; {
-			entry, ok := f.optimisticPayloads.Load(parent)
-			if !ok {
-				// A previous verdict can move a link out of the optimistic set.
-				entry, _ = f.invalidatedExecutionPayloads.Load(parent)
-			}
-			next, _ := entry.(*optimisticPayload)
-			if next == nil || visited[parent] {
+		for parent := parentHash; parent != invalid.LatestValidHash; {
+			next, known := f.invalidationParentLocked(parent, inline[parent])
+			if parent == (common.Hash{}) || visited[parent] || !known {
 				invalidHashes = invalidHashes[:1]
 				break
 			}
 			visited[parent] = true
 			invalidHashes = append(invalidHashes, parent)
-			parent = next.parentHash
+			parent = next
 		}
 	}
-	f.invalidateOptimisticPayloadsLocked(invalidHashes)
+	f.invalidateOptimisticPayloadsLocked(invalidHashes, inline)
 }
 
 // Each invalid execution hash cuts off its optimistic descendants across beacon roots and forks.
-func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Hash) {
+func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Hash, inline map[common.Hash]*retainedInlinePayload) {
 	childrenByParent := make(map[common.Hash][]common.Hash)
 	f.optimisticPayloads.Range(func(hash, entry any) bool {
 		parent := entry.(*optimisticPayload).parentHash
 		childrenByParent[parent] = append(childrenByParent[parent], hash.(common.Hash))
 		return true
 	})
+	for hash, payload := range inline {
+		if _, tracked := f.optimisticPayloads.Load(hash); !tracked {
+			for _, block := range payload.blocks {
+				parent := block.Body.ExecutionPayload.ParentHash
+				childrenByParent[parent] = append(childrenByParent[parent], hash)
+			}
+		}
+	}
 	for len(pending) != 0 {
 		hash := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
+		if payload := inline[hash]; payload != nil {
+			parentHash, _ := f.invalidationParentLocked(hash, payload)
+			record, _ := f.optimisticPayloads.LoadOrStore(hash, &optimisticPayload{parentHash: parentHash, roots: make(map[common.Hash]payloadSource)})
+			roots := record.(*optimisticPayload).roots
+			for root := range payload.blocks {
+				roots[root] = payloadInBeaconBlock
+			}
+			delete(inline, hash)
+		}
 		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
-		pending = append(pending, childrenByParent[hash]...)
+		if f.executionPayloadStatus != nil {
+			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
+		}
+		for _, child := range childrenByParent[hash] {
+			if candidate := inline[child]; candidate != nil {
+				if parent, known := f.invalidationParentLocked(child, candidate); !known || parent != hash {
+					continue
+				}
+			}
+			pending = append(pending, child)
+		}
 		delete(childrenByParent, hash)
 	}
+	// A head can still use a rejected execution parent with no tracked beacon roots.
+	f.invalidateCachedHead()
+	f.selectedHead.Store(nil)
 }
 
-func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) {
+func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) *optimisticPayload {
 	entry, ok := f.optimisticPayloads.Load(hash)
 	if !ok {
-		return
+		return nil
 	}
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
@@ -863,6 +968,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		f.executionPayloadStatus.Add(hash, status)
 	}
 	f.optimisticPayloads.Delete(hash)
+	return payload
 }
 
 func (f *ForkChoiceStore) pruneOptimisticPayloads() {
@@ -900,7 +1006,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		keepChain(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
-	f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
+	for _, block := range f.forkGraph.RangeRetainedBlocks {
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
@@ -909,7 +1015,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			keepChain(payload.BlockHash)
 			keepChain(payload.ParentHash)
 		}
-	})
+	}
 	if len(f.blockImportsInFlight) != 0 {
 		for hash, link := range linksToPrune {
 			for root := range link.roots {
@@ -1008,7 +1114,7 @@ func (f *ForkChoiceStore) rejectKnownInvalidPayloadStatusLocked(payloadStatus ex
 // justified chain because pre-Gloas fork choice starts its head search there.
 func (f *ForkChoiceStore) invalidatePreGloasPayloadLocked(newPayloadErr error, invalidBlock *cltypes.BeaconBlock) error {
 	invalidHashes := []common.Hash{invalidBlock.Body.ExecutionPayload.BlockHash}
-	defer func() { f.invalidateOptimisticPayloadsLocked(invalidHashes) }()
+	defer func() { f.invalidateOptimisticPayloadsLocked(invalidHashes, nil) }()
 
 	var invalidPayload *execution_client.InvalidPayloadError
 	if !errors.As(newPayloadErr, &invalidPayload) {

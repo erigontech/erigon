@@ -910,10 +910,17 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		var latestValidHash common.Hash
+		var latestValidHash, rejectedBlockHash common.Hash
 		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
 		switch {
 		case rejected && bad.Hash != (common.Hash{}):
+			// The overlay still contains the chain selected for this request.
+			onRequestedChain, readErr := e.blockReader.IsCanonical(ctx, tx, bad.Hash, bad.Number)
+			if readErr != nil {
+				err = errors.Join(err, readErr)
+			} else if bad.Number <= headNum && onRequestedChain {
+				rejectedBlockHash = bad.Hash
+			}
 			// A catch-up batch from this forkchoice or an earlier one may have
 			// marked the rejected block canonical on disk.
 			// Check the committed view before taking the writer lock for cleanup.
@@ -947,9 +954,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-			Status:          ExecutionStatusBadBlock,
-			ValidationError: err.Error(),
-			LatestValidHash: latestValidHash,
+			Status:            ExecutionStatusBadBlock,
+			ValidationError:   err.Error(),
+			LatestValidHash:   latestValidHash,
+			RejectedBlockHash: rejectedBlockHash,
 		}, stateFlushingInParallel)
 		return nil
 	}

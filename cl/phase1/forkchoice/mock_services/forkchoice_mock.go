@@ -923,6 +923,10 @@ func (f *ForkChoiceStorageMock) TryLockExecutionHead() (func(), bool) {
 	return func() {}, true
 }
 
+func (*ForkChoiceStorageMock) ApplyGloasHeadVerdict(common.Hash, bool, error) bool {
+	return false
+}
+
 func (f *ForkChoiceStorageMock) RecordExecutionHead(hash common.Hash, fcuErr error) {
 	if forkchoice.ForkChoiceUpdateApplied(fcuErr) {
 		f.lastExecutionHead.Store(hash)

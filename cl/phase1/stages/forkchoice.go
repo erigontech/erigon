@@ -64,7 +64,12 @@ func selectForkChoiceHead(cfg *Cfg) (head forkchoice.ForkChoiceNode, headSlot ui
 }
 
 type forkChoiceUpdate struct {
-	beaconHead, head, safe, finalized common.Hash
+	beaconRoot, executionHead, safe, finalized common.Hash
+}
+
+func (cfg *Cfg) scheduleForkChoiceRetry(update forkChoiceUpdate) {
+	cfg.lastFailedForkChoice = update
+	cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
 }
 
 // notifyServicesOfHead sends the head's FCU and returns the head node it was sent for, which from Gloas is re-read
@@ -73,11 +78,9 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
 	engine := cfg.forkChoice.Engine()
-	if engine != nil && cfg.safeUpdatePending && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
-		if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
-			if err := common.Sleep(ctx, delay); err != nil {
-				return head, err
-			}
+	if engine != nil && time.Now().Before(cfg.forkChoiceRetryAt) && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
+		if err := common.Sleep(ctx, time.Until(cfg.forkChoiceRetryAt)); err != nil {
+			return head, err
 		}
 	}
 	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
@@ -92,8 +95,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		cfg.forkChoiceRetryAt = time.Time{}
 	default:
 		if cfg.safeUpdatePending {
-			cfg.lastFailedForkChoice = update
-			cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
+			cfg.scheduleForkChoiceRetry(update)
 		}
 		switch {
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
@@ -110,7 +112,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 	}
 	// The stage's payload decision may differ from the poll that woke it.
 	// Keep the wake's throttle key current without changing its timestamp.
-	cfg.sleepForSlotLastWake.executionHead = update.head
+	cfg.sleepForSlotLastWake.executionHead = update.executionHead
 
 	// Set the status in the RPC
 	if err2 := cfg.rpc.SetStatus(
@@ -127,7 +129,12 @@ func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUp
 	finalized, safe := cfg.forkChoice.GetExecutionFinalityHashes(head.Root,
 		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.FinalizedCheckpoint().Root),
 		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.JustifiedCheckpoint().Root))
-	return forkChoiceUpdate{beaconHead: head.Root, head: cfg.forkChoice.GetHeadExecutionHash(head), safe: safe, finalized: finalized}
+	return forkChoiceUpdate{
+		beaconRoot:    head.Root,
+		executionHead: cfg.forkChoice.GetHeadExecutionHash(head),
+		safe:          safe,
+		finalized:     finalized,
+	}
 }
 
 // sendHeadForkChoiceUpdate resolves the head's FCU and sends it, under the execution head lock from Gloas.
@@ -150,14 +157,35 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 	update = headForkChoiceUpdate(cfg, head)
 	if engine := cfg.forkChoice.Engine(); engine != nil {
 		logger.Debug("Caplin is sending forkchoice")
-		var headValid bool
-		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
-		if headValid {
-			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)
+		var engineReportedValid bool
+		_, engineReportedValid, fcuErr = engine.ForkChoiceUpdate(ctx, update.finalized, update.safe, update.executionHead, nil, headVersion)
+		if headVersion >= clparams.GloasVersion {
+			discardHead := cfg.forkChoice.ApplyGloasHeadVerdict(update.executionHead, engineReportedValid, fcuErr)
+			if discardHead {
+				return head, update, fcuErr, cfg.retryAfterHeadRejection(update, fcuErr)
+			}
+		} else if engineReportedValid {
+			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.executionHead)
 		}
 	}
-	cfg.forkChoice.RecordExecutionHead(update.head, fcuErr)
+	cfg.forkChoice.RecordExecutionHead(update.executionHead, fcuErr)
 	return head, update, fcuErr, nil
+}
+
+func (cfg *Cfg) retryAfterHeadRejection(rejected forkChoiceUpdate, fcuErr error) error {
+	next, _, headErr := cfg.forkChoice.GetHeadNode()
+	retry := rejected
+	if headErr == nil {
+		retry = headForkChoiceUpdate(cfg, next)
+	}
+	// A different beacon head can still use the rejected execution hash. Rerun fork choice
+	// immediately if the execution hash changes. Otherwise delay retries of the selected
+	// update to avoid a tight loop.
+	if retry.executionHead != rejected.executionHead {
+		return errHeadSuperseded
+	}
+	cfg.scheduleForkChoiceRetry(retry)
+	return errors.Join(fmt.Errorf("no replacement for rejected execution head %s", rejected.executionHead), fcuErr, headErr)
 }
 
 // updateCanonicalChainInTheDatabase marks the chain from headRoot back to a canonical

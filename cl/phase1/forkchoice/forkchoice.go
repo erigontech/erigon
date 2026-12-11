@@ -1518,7 +1518,11 @@ func (f *ForkChoiceStore) markPayloadStatus(
 					f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
 				}
 				if f.forkGraph != nil {
-					f.invalidatePayloadRoot(root, location)
+					inline := location == payloadInBeaconBlock
+					if block, ok := f.forkGraph.GetBlock(root); ok {
+						inline = block.Version() < clparams.GloasVersion
+					}
+					f.invalidatePayloadRoot(root, inline)
 				}
 			}
 			if isRetained != nil {
@@ -1563,7 +1567,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 			f.forkGraph.MarkPayloadAvailable(blockRoot)
 			f.forkGraph.MarkPayloadAccepted(blockRoot, true)
 		case execution_client.PayloadStatusInvalidated:
-			f.invalidatePayloadRoot(blockRoot, location)
+			f.invalidatePayloadRoot(blockRoot, location == payloadInBeaconBlock)
 		}
 	}
 	if !known || current != effective {
@@ -1574,13 +1578,13 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	return effective
 }
 
-func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadSource) {
+func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, inline bool) {
 	f.forkGraph.ClearPayloadAccepted(root)
-	if location != payloadInBeaconBlock {
-		f.forkGraph.MarkPayloadUnavailable(root)
-	} else {
+	if inline {
 		f.forkGraph.MarkPayloadAvailable(root)
 		f.forkGraph.MarkHeaderAsInvalid(root)
+	} else {
+		f.forkGraph.MarkPayloadUnavailable(root)
 	}
 }
 

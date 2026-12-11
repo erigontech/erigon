@@ -442,7 +442,7 @@ func TestProduceBlockBuildsOnTheParentAppliedDuringTheWait(t *testing.T) {
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, errors.New("local execution unavailable")).AnyTimes()
+		Return(nil, false, errors.New("local execution unavailable")).AnyTimes()
 	handler.engine = engine
 	handler.epbsPool = pool.NewEpbsPool()
 	for _, parentHash := range []common.Hash{emptyHash, fullHash} {
