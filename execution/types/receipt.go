@@ -450,10 +450,7 @@ type ReceiptForStorage Receipt
 // into an RLP stream.
 func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if r.Type == FrameTxType {
-		return rlp.Encode(w, []any{
-			r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts,
-			r.FirstLogIndexWithinBlock, r.TransactionIndex, r.GasUsed,
-		})
+		return r.encodeFrameStorage(w)
 	}
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
@@ -465,10 +462,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 	status := (*Receipt)(r).statusEncoding()
-	logsLen := 0
-	for _, l := range r.Logs {
-		logsLen += l.encodingSize()
-	}
+	logsLen := r.Logs.payloadSize()
 	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
 		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
 		rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
@@ -487,13 +481,8 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
 		return err
 	}
-	if err := rlp.EncodeListPrefix(logsLen, w, b[:]); err != nil {
+	if err := r.Logs.encodeRLP(logsLen, w, b[:]); err != nil {
 		return err
-	}
-	for _, l := range r.Logs {
-		if err := l.encodeRLP(w, b[:]); err != nil {
-			return err
-		}
 	}
 	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
 		return err
@@ -502,6 +491,75 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 		return err
 	}
 	return rlp.EncodeU64(r.GasUsed, w, b[:])
+}
+
+func (r *ReceiptForStorage) encodeFrameStorage(w io.Writer) error {
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	var payer []byte
+	if r.Payer != nil {
+		payer = r.Payer[:]
+	}
+	framesLen := 0
+	for i := range r.FrameReceipts {
+		framesLen += rlp.ListLen(r.FrameReceipts[i].payloadSize())
+	}
+	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.U64Len(r.CumulativeGasUsed) + rlp.StringLen(payer) + rlp.ListLen(framesLen) +
+		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.U64Len(uint64(r.TransactionIndex)) + rlp.U64Len(r.GasUsed)
+	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.Type), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(payer, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeListPrefix(framesLen, w, b[:]); err != nil {
+		return err
+	}
+	for i := range r.FrameReceipts {
+		if err := r.FrameReceipts[i].encodeRLP(w, b[:]); err != nil {
+			return err
+		}
+	}
+	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
+		return err
+	}
+	return rlp.EncodeU64(r.GasUsed, w, b[:])
+}
+
+func (r *FrameReceipt) gasPayloadSize() int {
+	return rlp.U64Len(r.GasUsed.Execution) + rlp.U64Len(r.GasUsed.State)
+}
+
+func (r *FrameReceipt) payloadSize() int {
+	return rlp.U64Len(r.Status) + rlp.ListLen(r.gasPayloadSize()) + rlp.ListLen(r.Logs.payloadSize())
+}
+
+func (r *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(r.payloadSize(), w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.Status, w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeListPrefix(r.gasPayloadSize(), w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.GasUsed.Execution, w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.GasUsed.State, w, b); err != nil {
+		return err
+	}
+	return r.Logs.encodeRLP(r.Logs.payloadSize(), w, b)
 }
 
 func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {

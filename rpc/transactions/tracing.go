@@ -110,7 +110,8 @@ func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signe
 	return msg, txContext, nil
 }
 
-// TraceTx writes the transaction trace to stream and returns its gas usage.
+// TraceTx writes the transaction trace to stream and returns its gas usage. gp is the gas pool the
+// transaction shares with its block; with nil it gets a pool of its own gas.
 func TraceTx(
 	ctx context.Context,
 	engine rules.EngineReader,
@@ -127,6 +128,7 @@ func TraceTx(
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
 	precompiles vm.PrecompiledContracts,
+	gp *protocol.GasPool,
 ) (txnGasUsage mdgas.TxnGasUsage, err error) {
 	tracer, streaming, traceCtx, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
 	if err != nil {
@@ -134,7 +136,9 @@ func TraceTx(
 	}
 	defer cancel()
 	execCb := func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
-		gp := new(protocol.GasPool).AddGas(message.Gas()).AddBlobGas(message.BlobGas())
+		if gp == nil {
+			gp = new(protocol.GasPool).AddGas(message.Gas()).AddBlobGas(message.BlobGas())
+		}
 		if tracer != nil && tracer.OnTxStart != nil {
 			tracer.OnTxStart(evm.GetVMContext(), tx, message.From())
 		}

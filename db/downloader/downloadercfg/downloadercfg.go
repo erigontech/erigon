@@ -115,7 +115,9 @@ type Cfg struct {
 	// TODO: Can we get rid of this?
 	ChainName string
 
-	ClientConfig   *torrent.ClientConfig
+	ClientConfig *torrent.ClientConfig
+	// WaitPublicIp, if set, blocks until ClientConfig.PublicIp4/6 are final.
+	WaitPublicIp   func()
 	TorrentLogFile io.Closer
 
 	MdbxWriteMap bool
