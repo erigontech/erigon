@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"slices"
@@ -305,6 +306,25 @@ func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
 			require.Less(t, allocs, float64(calls))
 		})
 	}
+}
+
+func prepareTx(evm *EVM, ts *state.TransactionState, to accounts.Address) {
+	ts.Prepare(evm.ChainRules(), accounts.ZeroAddress, accounts.ZeroAddress, to, ActivePrecompiles(evm.ChainRules()), nil)
+}
+
+func TestTopLevelPrecompileOutputSurvivesLaterEntriesInOneTx(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	prepareTx(evm, ts, addr)
+	gas := mdgas.MdGas{Execution: 100_000}
+	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte("one"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	_, _, _, err = evm.StaticCall(accounts.ZeroAddress, addr, []byte("two"), gas)
+	require.NoError(t, err)
+	want := sha256.Sum256([]byte("one"))
+	require.Equal(t, want[:], first)
 }
 
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {

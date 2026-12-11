@@ -312,9 +312,6 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	depth := evm.depth
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	var (
@@ -733,9 +730,6 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	depth := evm.depth
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
@@ -988,6 +982,9 @@ func (evm *EVM) callTraceDepth(depth int) int {
 }
 
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
+	if depth == 0 {
+		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
+	}
 	evm.TraceFrame(from, to)
 	if traced {
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)
