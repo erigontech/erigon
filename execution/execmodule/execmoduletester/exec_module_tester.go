@@ -29,7 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/erigontech/erigon/execution/cache"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/cenkalti/backoff/v4"
@@ -145,7 +144,6 @@ type ExecModuleTester struct {
 	retirementDone       chan struct{}
 	stateRetirementStart chan bool
 	stateRetirementDone  chan struct{}
-	domainCache          *cache.StateCache
 	// adminUnwindInventory is the *snapshot.Inventory pointer the
 	// admin-unwind Provider observes. Populated lazily via
 	// RescanAdminUnwindInventory() after blocks execute.
@@ -919,10 +917,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	if opt.wrapExecModuleDB != nil {
 		execModuleDB = opt.wrapExecModuleDB(mock.DB)
 	}
-
-	// Per-instance domain cache, held on the tester so Close releases its
-	// envelope reservation.
-	mock.domainCache = cache.NewDefaultStateCache()
 
 	// AdminUnwind wiring (default disabled). When WithAdminUnwindWired()
 	// is set, construct a minimal storage.Provider and an inline adapter
