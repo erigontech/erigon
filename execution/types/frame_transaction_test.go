@@ -167,9 +167,12 @@ func TestFrameTransactionProofGas(t *testing.T) {
 	for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
 		tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 0)}}
 		require.NoError(t, tx.Validate())
-		intrinsic, _, _, err := tx.GasLimits()
+		intrinsic, floor, _, err := tx.GasLimits()
 		require.NoError(t, err)
 		require.EqualValuesf(t, wantIntrinsic, intrinsic, "witness=%x", witness)
+		encoded, err := rlp.EncodeToBytes(&tx.Frames[0])
+		require.NoError(t, err)
+		require.EqualValues(t, 12_000+64*len(encoded), floor)
 	}
 }
 
@@ -444,11 +447,31 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		}
 		require.Equal(t, uint64(12_000+475+20+10_000+1_000), tx.GetGasLimit())
 	})
-	t.Run("calldata floor", func(t *testing.T) {
+	t.Run("encoded frame floor", func(t *testing.T) {
+		target := common.HexToAddress("0x1234")
 		tx := FrameTransaction{
-			Frames: []Frame{{Limits: mdgas.MdGas{Execution: 100, State: 1_000}, Data: make([]byte, 100)}},
+			Frames: []Frame{
+				{Mode: FrameVerify, Flags: FrameApproveBoth},
+				{
+					Mode: FrameSender, Target: &target, Value: *uint256.NewInt(1),
+					Limits: mdgas.MdGas{Execution: 100, State: 1_000}, Data: make([]byte, 100),
+				},
+			},
+			BlobVersionedHashes: []common.Hash{{1}},
 		}
-		require.Equal(t, uint64(12_000+475+100*64+1_000), tx.GetGasLimit())
+		var frameBytes int
+		for i := range tx.Frames {
+			encoded, err := rlp.EncodeToBytes(&tx.Frames[i])
+			require.NoError(t, err)
+			frameBytes += len(encoded)
+		}
+		wantFloor := uint64(12_000 + 64*frameBytes)
+		intrinsic, floor, limits, err := tx.GasLimits()
+		require.NoError(t, err)
+		require.EqualValues(t, 12_000+2*475+6_000+100*4, intrinsic)
+		require.Equal(t, wantFloor, floor)
+		require.Equal(t, mdgas.MdGas{Execution: wantFloor, State: 1_000}, limits)
+		require.Equal(t, wantFloor+1_000, tx.GetGasLimit())
 	})
 	t.Run("value transfer", func(t *testing.T) {
 		target := common.HexToAddress("0x1234")
@@ -457,7 +480,7 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		}
 		require.Equal(t, uint64(12_000+475+6_000), tx.GetGasLimit())
 		tx.Frames[0].Target = nil
-		require.Equal(t, uint64(12_000+475), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
 	})
 }
 
