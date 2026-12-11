@@ -154,6 +154,14 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	case base.LtUint64(2): // base == 1
 		// 1 ^ y == 1
 		exponent.SetOne()
+	case base.LtUint64(3): // base == 2
+		if exponent.LtUint64(256) {
+			n := uint(exponent.Uint64())
+			exponent.SetOne()
+			exponent.Lsh(exponent, n)
+		} else {
+			exponent.Clear()
+		}
 	case base[0]&base[1]&base[2]&base[3] == math.MaxUint64:
 		if exponent[0]&1 == 0 {
 			exponent.SetOne()
@@ -162,23 +170,19 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		}
 	case base[0]&1 != 0 && !exponent.IsUint64():
 		expOdd(exponent, base, exponent)
-	default:
-		if base[0]&1 == 0 && expEven(exponent, base, exponent) {
-			break
-		}
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
+	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
+		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
 			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
+			factor *= factor
+			power >>= 1
 		}
+		exponent.SetUint64(result)
+	case base[0]&1 == 0 && expEven(exponent, base, exponent):
+	default:
+		exponent.Exp(base, exponent)
 	}
 	return pc, nil, nil
 }

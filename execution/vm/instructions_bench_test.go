@@ -478,7 +478,7 @@ func BenchmarkExpEvenBase(b *testing.B) {
 		{"256^31", "0100", "1f"},
 		{"4^100", "04", "64"},
 		{"6^300", "06", "012c"},
-		{"6^max", "06", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+		{"12^128", "0c", "80"},
 		{"large_even^max", "8a5e0b27221309b932be85af9c8a042a0b3ad21d2543c3646504dbb73cb57b3a", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
 		{"10^18", "0a", "12"},
 		{"10^40", "0a", "28"},
