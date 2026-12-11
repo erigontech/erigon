@@ -337,6 +337,15 @@ tests only for genuine gaps. Representative existing coverage per rule:
 - **R7 cross-path SD-wipe / revival** — `TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead`,
   `destruct_wipe_consistency_test.go`, `TestVersionedAccountView_RevivalDropsPreDestructNonce`,
   `TestCreditAfterADestructReadsAFreshNonce`, `TestBaseReadOfZeroIsStaleAfterADestruct`.
+- **R10 revert is a left-inverse** — reverting a lifecycle write (self-destruct or create) that
+  allocated a bare ValuesPath marker restores the committed-base reading; a content-less bare
+  marker must never survive a revert to read as a removal. The single ValuesPath cell carries
+  selfDestruct/createContract/record together, so the drop is decided on the cell, not per field.
+  Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` (general over the marker)
+  + `Revert.bug_reads_reverted_account_absent` (necessity). Coverage:
+  `TestBurnSelfDestructRevert_AccountSurvives`, `reverted_create_phantom_test.go`
+  (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
+  `TestEIP8246PreserveSelfDestructRevert`.
 - **R8 one-value-per-version / drop** — `TestOneValuePerVersion_WriteSide/StorageCell…`,
   `TestDropWrite*` (re-seed on drop).
 - **recordOverride / field-folded** — `TestFieldReadOfADroppedCellIsInvalid`,
