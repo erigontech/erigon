@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -54,7 +55,7 @@ type BALFetcher interface {
 	// Fetch queries peerId and fallbackPeers and keeps the first valid BAL for each
 	// block. The result may be partial. batchTimeout sets a deadline for all rounds.
 	// requestTimeout limits the wait for each reply after its request is sent.
-	// badPeers are the peers that sent an invalid reply.
+	// badPeers are the peers that sent an invalid reply; Fetch does not ask them again.
 	Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerId, fallbackPeers []PeerId, batchTimeout time.Duration, requestTimeout time.Duration) (bals map[common.Hash]*types.BlockAccessListSidecar, badPeers []PeerId)
 	// Penalize kicks peerIds. A kick drops the replies the peer still owes, so
 	// call it once the body requests sent to those peers have returned.
@@ -91,6 +92,12 @@ func (f *balFetcher) Fetch(ctx context.Context, reqs []BALRequest, peerId *PeerI
 	var mu sync.Mutex
 	var badPeers []PeerId
 	fetch := func(ctx context.Context, rs []BALRequest, p *PeerId) map[common.Hash]*types.BlockAccessListSidecar {
+		mu.Lock()
+		reported := slices.Contains(badPeers, *p)
+		mu.Unlock()
+		if reported {
+			return nil
+		}
 		got, err := f.fetchFromPeer(ctx, rs, p, requestTimeout)
 		if errors.Is(err, ErrBadBALResponse) {
 			mu.Lock()
