@@ -38,7 +38,7 @@ require (
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
 	github.com/erigontech/evmone_precompiles v0.26.0
-	github.com/erigontech/fastkeccak v1.1.1
+	github.com/erigontech/fastkeccak v1.1.2-0.20261211054545-9fd69c33a7d6
 	github.com/erigontech/mdbx-go v0.43.2
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
