@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -793,17 +794,13 @@ func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes
 	defer p.lock.Unlock()
 	limit := p.cfg.NewPeerAnnouncementsLimit
 	var n uint64
-	for _, best := range []struct {
-		txns           []*metaTxn
-		pendingBaseFee uint256.Int
-	}{
-		{p.pending.best.ms, p.pending.best.pendingBaseFee},
-		{p.baseFee.best.ms, p.baseFee.best.pendingBaseFee},
-	} {
-		txns := best.txns
-		if limit > 0 {
-			txns = bestTxns(txns, best.pendingBaseFee, limit-n)
+	slots := func(available int) int {
+		if limit == 0 {
+			return available
 		}
+		return int(min(uint64(available), limit-n))
+	}
+	appendTxns := func(txns []*metaTxn) {
 		for _, txn := range txns {
 			types = append(types, txn.TxnSlot.TxType())
 			sizes = append(sizes, txn.TxnSlot.Size)
@@ -811,19 +808,14 @@ func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes
 		}
 		n += uint64(len(txns))
 	}
+	pending, baseFee := p.pending.best, p.baseFee.best
+	appendTxns(bestOfSlice(pending.ms, pending.pendingBaseFee, slots(len(pending.ms))))
+	appendTxns(bestOfHeap(baseFee.ms, baseFee.pendingBaseFee, slots(len(baseFee.ms))))
 	return types, sizes, hashes
 }
 
-// bestTxns returns the n best txns without reordering txns, which is a sub-pool's live heap or best slice.
-func bestTxns(txns []*metaTxn, pendingBaseFee uint256.Int, n uint64) []*metaTxn {
-	if n == 0 {
-		return nil
-	}
-	if uint64(len(txns)) <= n {
-		return txns
-	}
-	sorted := slices.Clone(txns)
-	slices.SortFunc(sorted, func(a, b *metaTxn) int {
+func compareBest(pendingBaseFee uint256.Int) func(a, b *metaTxn) int {
+	return func(a, b *metaTxn) int {
 		switch {
 		case a.better(b, pendingBaseFee):
 			return -1
@@ -831,8 +823,57 @@ func bestTxns(txns []*metaTxn, pendingBaseFee uint256.Int, n uint64) []*metaTxn 
 			return 1
 		}
 		return 0
-	})
-	return sorted[:n]
+	}
+}
+
+// bestOfSlice returns the n best txns, best first, without reordering txns. The pending best slice is
+// usually sorted already, so a copy is sorted only when it is not.
+func bestOfSlice(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 {
+		return nil
+	}
+	cmp := compareBest(pendingBaseFee)
+	if !slices.IsSortedFunc(txns, cmp) {
+		txns = slices.Clone(txns)
+		slices.SortFunc(txns, cmp)
+	}
+	return txns[:n:n]
+}
+
+// bestOfHeap returns the n best txns of a best queue's heap, best first, without changing the heap. It pops
+// from a frontier that starts at the root and gains the children of each popped txn, so it costs O(n log n)
+// whatever the heap size. Sorting a copy is cheaper when all txns are wanted.
+func bestOfHeap(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 || n == len(txns) {
+		return bestOfSlice(txns, pendingBaseFee, n)
+	}
+	best := make([]*metaTxn, 0, n)
+	frontier := &heapFrontier{ms: make([]*metaTxn, 1, n+1), pendingBaseFee: pendingBaseFee}
+	frontier.ms[0] = txns[0]
+	for len(best) < n {
+		mt := heap.Pop(frontier).(*metaTxn)
+		best = append(best, mt)
+		for child := 2*mt.bestIndex + 1; child <= 2*mt.bestIndex+2 && child < len(txns); child++ {
+			heap.Push(frontier, txns[child])
+		}
+	}
+	return best
+}
+
+// heapFrontier is a best-first heap that, unlike BestQueue, leaves metaTxn.bestIndex unchanged.
+type heapFrontier struct {
+	ms             []*metaTxn
+	pendingBaseFee uint256.Int
+}
+
+func (f *heapFrontier) Len() int           { return len(f.ms) }
+func (f *heapFrontier) Less(i, j int) bool { return f.ms[i].better(f.ms[j], f.pendingBaseFee) }
+func (f *heapFrontier) Swap(i, j int)      { f.ms[i], f.ms[j] = f.ms[j], f.ms[i] }
+func (f *heapFrontier) Push(x any)         { f.ms = append(f.ms, x.(*metaTxn)) }
+func (f *heapFrontier) Pop() any {
+	last := f.ms[len(f.ms)-1]
+	f.ms = f.ms[:len(f.ms)-1]
+	return last
 }
 
 func (p *TxPool) idHashKnown(tx kv.Tx, hash []byte, hashS string) (bool, error) {

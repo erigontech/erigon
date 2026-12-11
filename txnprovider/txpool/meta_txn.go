@@ -124,6 +124,11 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 		if mt.minFeeCap.Cmp(&than.minFeeCap) != 0 {
 			return mt.minFeeCap.Cmp(&than.minFeeCap) > 0
 		}
+		// A sender's later nonce has at most the earlier nonce's minFeeCap, so on a tie the earlier nonce
+		// must come first.
+		if mt.nonceDistance != than.nonceDistance {
+			return mt.nonceDistance < than.nonceDistance
+		}
 	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance < than.nonceDistance

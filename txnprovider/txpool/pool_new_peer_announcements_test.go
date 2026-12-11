@@ -19,6 +19,8 @@ package txpool
 import (
 	"context"
 	"encoding/binary"
+	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -165,11 +167,10 @@ func TestNewPeerAnnouncementsConfiguredLimit(t *testing.T) {
 	}
 }
 
-func TestNewPeerAnnouncementsLimitTakesBestBaseFeeTxns(t *testing.T) {
-	cfg := txpoolcfg.DefaultConfig
-	cfg.NewPeerAnnouncementsLimit = 2
+// addBaseFeeTxnsInHeapOrder adds one base-fee txn per sender, fee caps 190k, 170k, 180k and 1k, which the
+// base-fee heap keeps in that unsorted order, and returns the hashes by fee cap.
+func addBaseFeeTxnsInHeapOrder(t *testing.T, ctx context.Context, pool *TxPool, senders [][20]byte) map[uint64][32]byte {
 	feeCaps := []uint64{190_000, 170_000, 180_000, 1_000}
-	ctx, pool, senders := newAnnouncementTestPoolWithSenders(t, cfg, len(feeCaps))
 	byFeeCap := map[uint64][32]byte{}
 	for i, feeCap := range feeCaps {
 		slot := newTestTxnSlot(5, 0, feeCap, feeCap, 100_000)
@@ -185,8 +186,16 @@ func TestNewPeerAnnouncementsLimitTakesBestBaseFeeTxns(t *testing.T) {
 		heapOrder = append(heapOrder, mt.minFeeCap.Uint64())
 	}
 	require.Equal(t, feeCaps, heapOrder, "the base-fee heap must not be sorted for this test")
+	return byFeeCap
+}
 
-	require.ElementsMatch(t, [][32]byte{byFeeCap[190_000], byFeeCap[180_000]}, announcedHashes(pool))
+func TestNewPeerAnnouncementsLimitTakesBestBaseFeeTxns(t *testing.T) {
+	cfg := txpoolcfg.DefaultConfig
+	cfg.NewPeerAnnouncementsLimit = 2
+	ctx, pool, senders := newAnnouncementTestPoolWithSenders(t, cfg, 4)
+	byFeeCap := addBaseFeeTxnsInHeapOrder(t, ctx, pool, senders)
+
+	require.Equal(t, [][32]byte{byFeeCap[190_000], byFeeCap[180_000]}, announcedHashes(pool))
 }
 
 func TestNewPeerAnnouncementsSkipUnvalidatedRemoteTxns(t *testing.T) {
@@ -201,12 +210,101 @@ func TestNewPeerAnnouncementsSkipUnvalidatedRemoteTxns(t *testing.T) {
 	require.Empty(t, announcedHashes(pool))
 }
 
-func TestBestTxnsWithoutSlotsDoesNotCopy(t *testing.T) {
+func TestBestTxnsWithoutSlotsDoesNotAllocate(t *testing.T) {
 	txns := []*metaTxn{{}, {}, {}}
-	var best []*metaTxn
 	allocs := testing.AllocsPerRun(10, func() {
-		best = bestTxns(txns, uint256.Int{}, 0)
+		require.Empty(t, bestOfSlice(txns, uint256.Int{}, 0))
+		require.Empty(t, bestOfHeap(txns, uint256.Int{}, 0))
 	})
-	require.Empty(t, best)
 	require.Zero(t, allocs)
+}
+
+func TestNewPeerAnnouncementsLastSlotKeepsSenderNonceOrder(t *testing.T) {
+	cfg := txpoolcfg.DefaultConfig
+	cfg.NewPeerAnnouncementsLimit = 1
+	ctx, pool, sender := newAnnouncementTestPool(t, cfg)
+	feeCap := uint64(announcementTestBaseFee - 1)
+	next := newTestTxnSlot(6, 0, feeCap, feeCap, 100_000)
+	next.IDHash[0] = 0x06
+	first := newTestTxnSlot(5, 0, feeCap, feeCap, 100_000)
+	first.IDHash[0] = 0x05
+
+	var txns TxnSlots
+	txns.Append(next, sender[:], true)
+	_, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.NoError(t, pool.OnNewBlock(ctx, &remoteproto.StateChangeBatch{
+		PendingBlockBaseFee: announcementTestBaseFee,
+		BlockGasLimit:       1_000_000,
+		ChangeBatch:         []*remoteproto.StateChange{{BlockHeight: 1, BlockHash: gointerfaces.ConvertHashToH256([32]byte{1})}},
+	}, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	txns = TxnSlots{}
+	txns.Append(first, sender[:], true)
+	_, err = pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, 2, pool.baseFee.Len())
+	require.Less(t, pool.byHash[string(next.IDHash[:])].timestamp, pool.byHash[string(first.IDHash[:])].timestamp,
+		"the later nonce must arrive first for this test")
+
+	require.Equal(t, [][32]byte{first.IDHash}, announcedHashes(pool))
+}
+
+func TestNewPeerAnnouncementsBaseFeeBestFirst(t *testing.T) {
+	for _, limit := range []uint64{4, 4096, 0} {
+		cfg := txpoolcfg.DefaultConfig
+		cfg.NewPeerAnnouncementsLimit = limit
+		ctx, pool, senders := newAnnouncementTestPoolWithSenders(t, cfg, 4)
+		byFeeCap := addBaseFeeTxnsInHeapOrder(t, ctx, pool, senders)
+
+		want := [][32]byte{byFeeCap[190_000], byFeeCap[180_000], byFeeCap[170_000], byFeeCap[1_000]}
+		require.Equal(t, want, announcedHashes(pool), "limit %d", limit)
+	}
+}
+
+func TestBestOfHeapMatchesSortAndKeepsHeap(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	pool := NewSubPool(BaseFeeSubPool, 1_000)
+	for i := range 500 {
+		mt := newMetaTxn(newTestTxnSlot(uint64(i), uint64(i), 1, 1, 21_000), false, rng.Uint64N(10))
+		mt.minFeeCap.SetUint64(rng.Uint64N(20))
+		mt.nonceDistance = rng.Uint64N(5)
+		pool.Add(mt, "test", log.New())
+	}
+	heapOrder := slices.Clone(pool.best.ms)
+	sorted := slices.Clone(heapOrder)
+	slices.SortFunc(sorted, compareBest(pool.best.pendingBaseFee))
+	keys := func(txns []*metaTxn) [][3]uint64 {
+		out := make([][3]uint64, len(txns))
+		for i, mt := range txns {
+			out[i] = [3]uint64{mt.minFeeCap.Uint64(), mt.nonceDistance, mt.timestamp}
+		}
+		return out
+	}
+	for _, n := range []int{1, 2, 7, 64, 499, 500} {
+		best := bestOfHeap(pool.best.ms, pool.best.pendingBaseFee, n)
+		require.Equal(t, keys(sorted[:n]), keys(best), "n %d", n)
+		require.Equal(t, heapOrder, pool.best.ms, "n %d", n)
+		for i, mt := range pool.best.ms {
+			require.Equal(t, i, mt.bestIndex)
+		}
+	}
+}
+
+func TestBestOfSliceSortsACopyOfAnUnsortedSlice(t *testing.T) {
+	txns := make([]*metaTxn, 0, 4)
+	for _, feeCap := range []uint64{170, 190, 1, 180} {
+		mt := newMetaTxn(newTestTxnSlot(5, feeCap, 1, 1, 21_000), false, 0)
+		mt.currentSubPool = BaseFeeSubPool
+		mt.minFeeCap.SetUint64(feeCap)
+		txns = append(txns, mt)
+	}
+	unsorted := slices.Clone(txns)
+
+	best := bestOfSlice(txns, uint256.Int{}, 2)
+	require.Equal(t, []*metaTxn{txns[1], txns[3]}, best)
+	require.Equal(t, unsorted, txns)
+
+	slices.SortFunc(txns, compareBest(uint256.Int{}))
+	sorted := bestOfSlice(txns, uint256.Int{}, 4)
+	require.Same(t, &txns[0], &sorted[0], "a sorted slice is returned without a copy")
 }
