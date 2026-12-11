@@ -318,7 +318,7 @@ type downloaderTest struct {
 
 // newDownloaderTest creates a Downloader with proper cleanup handling.
 // All resources (cfg.TorrentLogFile and downloader) are automatically cleaned up via t.Cleanup.
-func newDownloaderTest(t *testing.T) *downloaderTest {
+func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *downloaderTest {
 	require := require.New(t)
 
 	dirs := datadir.New(t.TempDir())
@@ -343,6 +343,9 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		// on UDP bind).
 		cfg.ClientConfig.DisableUTP = true
 	}
+	for _, f := range configure {
+		f(cfg)
+	}
 
 	d, err := New(t.Context(), cfg, log.New())
 	require.NoError(err)
@@ -361,6 +364,17 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		cfg:        cfg,
 		downloader: d,
 	}
+}
+
+func TestNewWaitsForPublicIpBeforeTorrentClient(t *testing.T) {
+	var waited bool
+	newDownloaderTest(t, func(cfg *downloadercfg.Cfg) {
+		cfg.WaitPublicIp = func() {
+			require.Nil(t, cfg.ClientConfig.DefaultStorage, "torrent client created before the public IP is final")
+			waited = true
+		}
+	})
+	require.True(t, waited, "New did not wait for the public IP")
 }
 
 func TestDownloaderCompletedAndResetProgress(t *testing.T) {
