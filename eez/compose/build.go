@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
-	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -85,10 +84,11 @@ func (r *Remote) Build(ctx context.Context, kind sequencer.Kind, parent *types.H
 func (r *Remote) takeBest(ctx context.Context, ticket *composepb.Ticket, answers []received, until time.Time) (*received, [][2]string, error) {
 	var refusals [][2]string
 	judged := map[common.Hash]string{}
-	for i, a := range answers {
+	for i := range answers {
+		a := &answers[i]
 		if i > 0 && !time.Now().Before(until) {
-			for _, left := range answers[i:] {
-				refusals = append(refusals, [2]string{left.name, "the ticket's deadline passed before it was imported"})
+			for j := i; j < len(answers); j++ {
+				refusals = append(refusals, [2]string{answers[j].name, "the ticket's deadline passed before it was imported"})
 			}
 			r.logger.Info("[eez] ticket past its deadline; the blocks left are not imported", "event", "eez.sequencer.ticket.out_of_time",
 				"ticket", ticket.GetId(), "kind", kindName(ticket), "left", len(answers)-i)
@@ -99,7 +99,7 @@ func (r *Remote) takeBest(ctx context.Context, ticket *composepb.Ticket, answers
 		if !ok {
 			err := r.cfg.Import(ctx, b)
 			if err == nil {
-				return &answers[i], refusals, nil
+				return a, refusals, nil
 			}
 			if !errors.Is(err, deriver.ErrRejected) {
 				return nil, nil, err
@@ -148,6 +148,18 @@ func (r *Remote) check(a *composepb.Answer, in arrived) (*composepb.SubmitReply,
 			}
 			return accepted(), checked{kind: answerBlock, block: b, bytes: len(k.Block)}
 		}
+	case *composepb.Answer_Nothing:
+		if in.rich {
+			return accepted(), checked{kind: answerNothing}
+		}
+	case *composepb.Answer_Rich:
+		if in.rich {
+			b, digest, reply := r.checkRich(k.Rich, in)
+			if reply != nil {
+				return refuse(reply)
+			}
+			return accepted(), checked{kind: answerBlock, block: b, bytes: len(k.Rich.GetBlock()), rich: k.Rich, digest: digest}
+		}
 	}
 	return refuse(refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("the answer does not fit a %s ticket", kindName(in.ticket))))
 }
@@ -167,27 +179,9 @@ const maxReasonChars = 512
 // needs. The beneficiary and the extra data are the builder's choice; what
 // execution yields is checked by the import.
 func (r *Remote) checkBlock(enc []byte, in arrived) (*types.Block, *composepb.SubmitReply) {
-	b := new(types.Block)
-	if err := rlp.DecodeBytes(enc, b); err != nil {
-		return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_MALFORMED, "the block: "+err.Error())
-	}
-	if err := b.Body().MatchesHeader(b.Header()); err != nil {
-		return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_MALFORMED, "the block: "+err.Error())
-	}
-	h, want := b.Header(), in.inputs
-	for _, f := range []struct {
-		name      string
-		got, want any
-	}{
-		{"number", h.Number.Uint64(), want.Number},
-		{"parent hash", h.ParentHash, want.ParentHash},
-		{"timestamp", h.Time, want.Time},
-		{"gas limit", h.GasLimit, want.GasLimit},
-		{"prevRandao", h.MixDigest, want.MixDigest},
-	} {
-		if f.got != f.want {
-			return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("the block's %s is %v, not %v", f.name, f.got, f.want))
-		}
+	b, reply := r.decodeBlock(enc, in)
+	if reply != nil {
+		return nil, reply
 	}
 	var refused [][]byte
 	var hashes []common.Hash
@@ -195,7 +189,7 @@ func (r *Remote) checkBlock(enc []byte, in arrived) (*types.Block, *composepb.Su
 		if tx.Type() == protocol.SystemTxType {
 			return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("transaction %d is a system transaction", i))
 		}
-		if hash := tx.Hash(); r.cfg.Refused != nil && r.cfg.Refused(hash, want.Number-1) {
+		if hash := tx.Hash(); r.cfg.Refused != nil && r.cfg.Refused(hash, in.inputs.Number-1) {
 			refused, hashes = append(refused, hash[:]), append(hashes, hash)
 		}
 	}

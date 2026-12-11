@@ -60,9 +60,13 @@ const (
 // checked is a composer's answer to a ticket, checked.
 type checked struct {
 	kind answerKind
-	// block is the block it carries and bytes the size of its encoding.
-	block *types.Block
-	bytes int
+	// block is the block it carries and bytes the size of its encoding;
+	// rich, of a rich Sync block, the answer, and digest that of its whole
+	// message.
+	block  *types.Block
+	bytes  int
+	rich   *composepb.RichSyncBlock
+	digest common.Hash
 	// reason is why it carries none.
 	reason string
 }
@@ -503,11 +507,12 @@ type sorted struct {
 // and why each other composer gave none.
 func (r *Remote) sort(id uint64, c collected) sorted {
 	var s sorted
-	for _, a := range c.answers {
+	for i := range c.answers {
+		a := &c.answers[i]
 		var reason string
 		switch a.answer.kind {
 		case answerBlock:
-			s.blocks = append(s.blocks, a)
+			s.blocks = append(s.blocks, *a)
 			continue
 		case answerNothing:
 			if s.nothing == "" {
@@ -526,8 +531,9 @@ func (r *Remote) sort(id uint64, c collected) sorted {
 	s.reasons, s.ranToDeadline = append(s.reasons, c.silent...), c.ranToDeadline
 	r.mu.Lock()
 	standings := map[Instance]Standing{}
-	for _, a := range s.blocks {
-		standings[a.composer] = r.sessions.standing(a.composer, id)
+	for i := range s.blocks {
+		composer := s.blocks[i].composer
+		standings[composer] = r.sessions.standing(composer, id)
 	}
 	r.mu.Unlock()
 	rank(s.blocks, func(i Instance) Standing { return standings[i] })

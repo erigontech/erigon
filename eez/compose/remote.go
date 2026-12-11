@@ -47,6 +47,11 @@ type RemoteConfig struct {
 	// Import imports block without moving the head, failing
 	// deriver.ErrRejected for a block the node refuses.
 	Import func(ctx context.Context, block *types.Block) error
+	// Header returns the canonical header of block n.
+	Header func(ctx context.Context, n uint64) (*types.Header, error)
+	// L1ChainID is the chain an inbound L1 transaction may name; L2ChainID
+	// is the rollup's.
+	L1ChainID, L2ChainID uint64
 }
 
 // Remote is the sequencer's composers: the composer processes subscribed to
@@ -67,6 +72,11 @@ type Remote struct {
 	openTicket *openTicket
 	// closed are the closed tickets, oldest first.
 	closed []closedTicket
+	// syncAnswers are the rich Sync answers of the slot the settlement is
+	// deciding; batchBuilders the composer that built each staged batch,
+	// until its last disposition.
+	syncAnswers   *syncAnswers
+	batchBuilders map[common.Hash]*batchBuilder
 	// pushed is closed when an outcome or dispose frame is pushed to any
 	// session, or a subscription is ended, then replaced: each writer looks
 	// at its own session then.
@@ -78,7 +88,7 @@ func NewRemote(cfg RemoteConfig, logger log.Logger) *Remote {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = DefaultTicketTimeout
 	}
-	r := &Remote{cfg: cfg, logger: logger, pushed: make(chan struct{})}
+	r := &Remote{cfg: cfg, logger: logger, pushed: make(chan struct{}), batchBuilders: map[common.Hash]*batchBuilder{}}
 	_, _ = rand.Read(r.instance[:])
 	return r
 }

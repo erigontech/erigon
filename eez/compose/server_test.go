@@ -105,7 +105,13 @@ type harness struct {
 	imported []common.Hash
 	rejected map[common.Hash]bool
 	refused  map[common.Hash]bool
+	// headers are the canonical headers by number.
+	headers map[uint64]*types.Header
 }
+
+// testL1ChainID and testL2ChainID are the chains inbound L1 and user
+// transactions name.
+const testL1ChainID, testL2ChainID = 5, 2
 
 // testGasLimit is the gas limit of the blocks the sequencer asks for.
 const testGasLimit = 30_000_000
@@ -117,9 +123,17 @@ func inputs(parent *types.Header) deriver.HeaderInputs {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	h := &harness{heads: newTestHeads(), blocks: testBlocks{}, rejected: map[common.Hash]bool{}, refused: map[common.Hash]bool{}}
+	h := &harness{heads: newTestHeads(), blocks: testBlocks{}, rejected: map[common.Hash]bool{}, refused: map[common.Hash]bool{}, headers: map[uint64]*types.Header{}}
 	h.remote = NewRemote(RemoteConfig{
-		RollupID: testConfig.RollupID, Timeout: 2 * time.Second, Inputs: inputs,
+		RollupID: testConfig.RollupID, Timeout: 2 * time.Second, Inputs: inputs, L1ChainID: testL1ChainID, L2ChainID: testL2ChainID,
+		Header: func(_ context.Context, n uint64) (*types.Header, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if hdr := h.headers[n]; hdr != nil {
+				return hdr, nil
+			}
+			return nil, fmt.Errorf("no block %d", n)
+		},
 		Refused: func(hash common.Hash, _ uint64) bool {
 			h.mu.Lock()
 			defer h.mu.Unlock()
