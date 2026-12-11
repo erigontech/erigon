@@ -32,6 +32,7 @@ import (
 	"testing"
 	"testing/quick"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1396,6 +1397,18 @@ func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	ReleasePooled(ts)
 	require.Nil(t, p.held, "an oversized state must not be pooled")
 	require.NotSame(t, ts, NewPooled(NewNoopReader()))
+}
+
+func TestReleasePooledDropsALargeLogArena(t *testing.T) {
+	p := withSlotPool(t)
+	ts := NewPooled(NewNoopReader())
+	ts.WithTxContext(1, 0)
+	for range 64 {
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
+	}
+	ReleasePooled(ts)
+	require.Same(t, ts, p.held)
+	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
