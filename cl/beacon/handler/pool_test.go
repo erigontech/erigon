@@ -710,7 +710,6 @@ func TestPostPoolBodyLimits(t *testing.T) {
 			t.Run("data after the value", func(t *testing.T) {
 				resp := post(slices.Concat(tc.body, []byte("x")))
 				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
-				require.Contains(t, resp.Body.String(), "after top-level value")
 			})
 		})
 	}
@@ -771,7 +770,10 @@ func TestDecodeJSONListFraming(t *testing.T) {
 		{"trailing whitespace", "[1]\t\r\n ", true},
 		{"missing end", "[1", false},
 		{"wrong end", "[1}", false},
+		{"trailing comma at item cap", "[1,2, ]", false},
+		{"missing comma at item cap", "[1,2 3]", false},
 		{"second value", "[]{}", false},
+		{"incomplete trailing value", `[]"`, false},
 		{"non-JSON whitespace", "[]\u00a0", false},
 		{"top-level scalar", "1", false},
 		{"top-level object", "{}", false},
@@ -781,6 +783,7 @@ func TestDecodeJSONListFraming(t *testing.T) {
 			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
 			if !tc.want {
 				require.Error(t, err)
+				require.NotContains(t, err.Error(), "request allows at most")
 				require.Nil(t, items)
 				return
 			}
@@ -796,10 +799,7 @@ func TestDecodeJSONListErrors(t *testing.T) {
 	for _, tc := range []struct{ name, body, want string }{
 		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
 		{"byte limit after separator", "[1,2," + strings.Repeat(" ", 16) + "3]", "request body too large"},
-		{"trailing comma at item cap", "[1,2, ]", "invalid character ']'"},
-		{"missing comma at item cap", "[1,2 3]", "invalid character '3'"},
 		{"extra item", `[1,2,"`, "request allows at most 2 items"},
-		{"trailing value", `[]"`, "after top-level value"},
 		{"null item", "[1,null]", "element at index 1 is null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

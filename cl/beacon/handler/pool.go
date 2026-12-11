@@ -631,7 +631,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version header: %w", err))
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAggregateAndProofsSSZSize))
+	body, err := io.ReadAll(limitedRequestBody(w, r, maxAggregateAndProofsSSZSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
