@@ -57,9 +57,9 @@ func TestPQRegistrationProofs(t *testing.T) {
 		unsignedPQData []byte
 	}{
 		{
-			name: "validator", address: common.HexToAddress("0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258"),
+			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
 			requestType: types.ValidatorPQRegistrationRequestType, proof: vectors.Validator,
-			unsignedPQData: []byte("validator PQ data, unsigned part"),
+			unsignedPQData: []byte("validator PQ data, the unsigned part"),
 		},
 		{
 			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
