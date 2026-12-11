@@ -642,6 +642,10 @@ var (
 )
 
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
 	header := getData(input, 0, 3*32)
 	var (
@@ -669,7 +673,7 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 
 	// Handle a special case when mod length is zero
 	if modLen == 0 && modLenHighBitsAreZero {
-		return []byte{}, nil
+		return dst, nil
 	}
 
 	if !baseLenHighBitsAreZero || !expLenHighBitsAreZero || !modLenHighBitsAreZero {
@@ -686,8 +690,9 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	exp := getData(input, baseLen, expLen)
 	mod := getData(input, baseLen+expLen, modLen)
 
-	// Allocate the result buffer once, zero-filled.
-	result := make([]byte, modLen)
+	n := len(dst)
+	dst = append(dst, make([]byte, modLen)...)
+	result := dst[n:]
 	smallExp := len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1])
 	switch {
 	case !bitutil.TestBytes(mod[:len(mod)-1]) && mod[len(mod)-1] <= 1:
@@ -720,7 +725,7 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	default:
 		evmone.ModExp(result, base, exp, mod)
 	}
-	return result, nil
+	return dst, nil
 }
 
 func (c *bigModExp) Name() string {

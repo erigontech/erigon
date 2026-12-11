@@ -548,6 +548,11 @@ func TestPrecompilesAppendTheirOutput(t *testing.T) {
 	ecInput[63] = sig[64] + 27
 	copy(ecInput[64:], sig[:64])
 	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
+	modexp := func(base, exp, mod []byte) []byte {
+		size := func(b []byte) []byte { return common.LeftPadBytes([]byte{byte(len(b))}, 32) }
+		return slices.Concat(size(base), size(exp), size(mod), base, exp, mod)
+	}
+	mod33 := slices.Concat([]byte{1}, bytes.Repeat([]byte{0x11}, 32))
 
 	for _, tc := range []struct {
 		name  string
@@ -567,6 +572,11 @@ func TestPrecompilesAppendTheirOutput(t *testing.T) {
 		{"bls pairing", &bls12381Pairing{}, make([]byte, 384)},
 		{"bls map fp to g1", &bls12381MapFpToG1{}, make([]byte, 64)},
 		{"bls map fp2 to g2", &bls12381MapFp2ToG2{}, make([]byte, 128)},
+		{"modexp", &bigModExp{}, modexp([]byte{3}, []byte{5}, []byte{0, 7})},
+		{"modexp mod 1", &bigModExp{}, modexp([]byte{3}, []byte{5}, []byte{0, 1})},
+		{"modexp base 1", &bigModExp{}, modexp([]byte{1}, []byte{5}, []byte{0, 7})},
+		{"modexp big", &bigModExp{}, modexp([]byte{3}, []byte{1}, mod33)},
+		{"modexp evmone", &bigModExp{}, modexp([]byte{3}, []byte{3}, mod33)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want, err := tc.p.Run(tc.input)

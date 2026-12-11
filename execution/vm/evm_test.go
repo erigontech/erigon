@@ -268,6 +268,20 @@ func TestCachedPrecompileSharedResultIsNotTheOutputBuffer(t *testing.T) {
 	require.Equal(t, common.LeftPadBytes([]byte{1}, 32), true32Byte)
 }
 
+// The transaction output buffer has its own, larger bound than a nested call output buffer.
+func TestTopLevelPrecompileKeepsALargeTxOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	var buf []byte
+	evm.txOutput = &buf
+	input := make([]byte, maxKeptCallOutput+1)
+	out, _, err := evm.runPrecompile(&dataCopy{}, input, mdgas.MdGas{Execution: 1_000_000}, evm.Config().Tracer)
+	require.NoError(t, err)
+	require.Len(t, out, len(input))
+	require.GreaterOrEqual(t, cap(buf), len(input))
+}
+
 func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
 	for _, addr := range []byte{0x02, 0x03, 0x09} {
 		t.Run(fmt.Sprintf("%#x", addr), func(t *testing.T) {

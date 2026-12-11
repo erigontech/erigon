@@ -103,9 +103,6 @@ func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
 	if r, ok := precompileResults.Get(key); ok && r.domain == c.domain && r.check == check {
-		if dst == nil {
-			return bytes.Clone(r.output), nil
-		}
 		return append(dst, r.output...), nil
 	}
 	out, err := c.run(dst, input)
