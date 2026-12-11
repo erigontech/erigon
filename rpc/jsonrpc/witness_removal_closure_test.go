@@ -19,11 +19,16 @@ package jsonrpc
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
@@ -76,4 +81,33 @@ func TestHeadWitnessesRemovalClosure(t *testing.T) {
 	defer pin.Close()
 	_, err = closure.Build(ctx, pin, chain.Blocks[0].Hash())
 	require.ErrorContains(t, err, "not a child of the pinned head")
+}
+
+// TestHeadWitnessesValidated: the witness of a block validated and not yet
+// committed equals the one built once it commits.
+func TestHeadWitnessesValidated(t *testing.T) {
+	m, chain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+	ctx := context.Background()
+	w := NewHeadWitnesses(m.DB, m.BlockReader, m.Engine)
+	for n := range chain.Length() {
+		block := chain.Blocks[n]
+		pin, err := w.Pin(ctx)
+		require.NoError(t, err)
+		_, err = m.ExecModule.InsertBlocks(ctx, []*types.Block{block})
+		require.NoError(t, err)
+		var got *ExecutionWitnessResult
+		res, view, err := m.ExecModule.ValidateChainAndView(ctx, block, time.Second, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+			got, err = w.Validated(ctx, blockTx, parentState, block.Hash())
+			return err
+		})
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, res.ValidationStatus, "block %d", n+1)
+		require.NotNil(t, view, "block %d", n+1)
+		require.NoError(t, view())
+		require.NoError(t, m.InsertChain(chain.Slice(n, n+1)))
+		want, err := w.Build(ctx, pin, block.Hash())
+		require.NoError(t, err)
+		pin.Close()
+		require.Equal(t, [4][]hexutil.Bytes{want.State, want.Codes, want.Keys, want.Headers}, [4][]hexutil.Bytes{got.State, got.Codes, got.Keys, got.Headers}, "block %d", n+1)
+	}
 }
