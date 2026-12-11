@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -296,6 +297,16 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 		st, err := a.emptySlotState(ctx, tx, empty)
 		if err != nil {
 			return nil, err
+		}
+		// A block built on the state is in the next slot. On the way there only
+		// an epoch transition changes what the withdrawals are computed from.
+		if next := empty.slot + 1; next%a.beaconChainCfg.SlotsPerEpoch == 0 {
+			if st, err = st.Copy(); err != nil {
+				return nil, err
+			}
+			if err := transition.DefaultMachine.ProcessSlots(st, next); err != nil {
+				return nil, err
+			}
 		}
 		expectedWithdrawals, err := state.GetExpectedWithdrawals(st, state.Epoch(st))
 		if err != nil {

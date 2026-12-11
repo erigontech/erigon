@@ -457,20 +457,32 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 func TestExpectedWithdrawalsAtEmptySlot(t *testing.T) {
 	const path = "/eth/v1/builder/states/%d/expected_withdrawals"
 
-	t.Run("computed from the state at the slot", func(t *testing.T) {
-		const slot = 8352
-		f := newEmptySlotFixture(t, clparams.CapellaVersion, slot)
-		want, err := state.GetExpectedWithdrawals(f.state, state.Epoch(f.state))
-		require.NoError(t, err)
-		require.NotEmpty(t, want.Withdrawals)
+	// A block built on the state is in the next slot: 8351 is the last slot of
+	// an epoch, so the epoch transition comes before that block.
+	for _, slot := range []uint64{8351, 8352} {
+		t.Run(fmt.Sprintf("of the block built on the state at %d", slot), func(t *testing.T) {
+			f := newEmptySlotFixture(t, clparams.CapellaVersion, slot)
+			next, err := f.state.Copy()
+			require.NoError(t, err)
+			require.NoError(t, transition.DefaultMachine.ProcessSlots(next, slot+1))
+			want, err := state.GetExpectedWithdrawals(next, state.Epoch(next))
+			require.NoError(t, err)
+			require.NotEmpty(t, want.Withdrawals)
+			if state.Epoch(next) != state.Epoch(f.state) {
+				atSlot, err := state.GetExpectedWithdrawals(f.state, state.Epoch(f.state))
+				require.NoError(t, err)
+				require.NotEqual(t, want.Withdrawals, atSlot.Withdrawals)
+			}
 
-		status, out := f.do(t, http.MethodGet, fmt.Sprintf(path, slot), nil, "")
-		require.Equal(t, http.StatusOK, status, string(out))
-		var resp emptySlotResponse
-		require.NoError(t, json.Unmarshal(out, &resp))
-		require.True(t, resp.Finalized)
-		requireJSONData(t, want.Withdrawals, resp.Data)
-	})
+			status, out := f.do(t, http.MethodGet, fmt.Sprintf(path, slot), nil, "")
+			require.Equal(t, http.StatusOK, status, string(out))
+			var resp emptySlotResponse
+			require.NoError(t, json.Unmarshal(out, &resp))
+			require.True(t, resp.Finalized)
+			requireJSONData(t, want.Withdrawals, resp.Data)
+			testEmptySlotFullState(t, f)
+		})
+	}
 
 	t.Run("before Capella", func(t *testing.T) {
 		const slot = 8300
