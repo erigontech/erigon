@@ -747,7 +747,7 @@ type deferredOnceExecutionModule struct {
 	forkChoiceCalls int
 }
 
-func (m *deferredOnceExecutionModule) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+func (m *deferredOnceExecutionModule) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	m.forkChoiceCalls++
 	if m.forkChoiceCalls == 1 {
 		return m.firstResult, nil

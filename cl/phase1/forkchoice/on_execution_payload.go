@@ -414,14 +414,9 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	})
 }
 
-// executionHashMarkedInvalid reports whether this execution payload is already known bad.
 func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.Hash) bool {
-	// invalidatedExecutionPayloads outlives the bounded status caches, so it has to be
-	// consulted too or the verdict is lost once the entry is evicted.
-	if f.invalidatedExecutionPayloads != nil {
-		if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
-			return true
-		}
+	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
+		return true
 	}
 	if f.inFlightInvalidPayloads != nil {
 		if _, invalidated := f.inFlightInvalidPayloads.Load(executionBlockHash); invalidated {
@@ -874,28 +869,30 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	unreferenced := make(map[common.Hash]*optimisticPayload)
-	collect := func(hash, entry any) bool {
-		if p, ok := entry.(*optimisticPayload); ok {
-			unreferenced[hash.(common.Hash)] = p
+	linksToPrune := make(map[common.Hash]*optimisticPayload)
+	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
+	collect := func(key, entry any) bool {
+		hash := key.(common.Hash)
+		if link, ok := entry.(*optimisticPayload); ok {
+			linksToPrune[hash] = link
+		} else if entry == nil && len(f.executionPayloadRoots[hash]) == 0 {
+			hashOnlyVerdictsToPrune[hash] = struct{}{}
 		}
 		return true
 	}
 	f.optimisticPayloads.Range(collect)
-	if f.invalidatedExecutionPayloads != nil {
-		f.invalidatedExecutionPayloads.Range(collect)
-	}
-	if len(unreferenced) == 0 {
+	f.invalidatedExecutionPayloads.Range(collect)
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
-			p, ok := unreferenced[hash]
+			link, ok := linksToPrune[hash]
 			if !ok {
 				return
 			}
-			delete(unreferenced, hash)
-			hash = p.parentHash
+			delete(linksToPrune, hash)
+			hash = link.parentHash
 		}
 	}
 	if bid := f.anchorExecutionPayloadBid; bid != nil {
@@ -908,13 +905,14 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
 		} else if payload := block.Body.ExecutionPayload; payload != nil {
+			delete(hashOnlyVerdictsToPrune, payload.BlockHash)
 			keepChain(payload.BlockHash)
 			keepChain(payload.ParentHash)
 		}
 	})
 	if len(f.blockImportsInFlight) != 0 {
-		for hash, p := range unreferenced {
-			for root := range p.roots {
+		for hash, link := range linksToPrune {
+			for root := range link.roots {
 				if _, importing := f.blockImportsInFlight[root]; importing {
 					keepChain(hash)
 					break
@@ -922,14 +920,16 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			}
 		}
 	}
-	for hash, p := range unreferenced {
+	for hash := range hashOnlyVerdictsToPrune {
+		f.invalidatedExecutionPayloads.Delete(hash)
+	}
+	for hash, link := range linksToPrune {
 		switch {
-		case p.roots != nil:
+		case link.roots != nil:
 			f.optimisticPayloads.Delete(hash)
 		case len(f.executionPayloadRoots[hash]) != 0:
-			// Drop the parent link but keep the verdict while a beacon root still carries the
-			// payload: an import of that root can be in flight, and the bounded status caches
-			// can evict it. Evicting the last root from verifiedExecutionPayloadHashes removes it.
+			// Drop the unreachable parent link. An in-flight import of a cached beacon
+			// root can still need the INVALID verdict.
 			f.invalidatedExecutionPayloads.Store(hash, nil)
 		default:
 			f.invalidatedExecutionPayloads.Delete(hash)
