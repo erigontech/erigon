@@ -352,6 +352,11 @@ func (h *harness) recover(pool *HeldPool, substitute func(context.Context, *type
 // dispositions.
 type disposer struct{ *Local }
 
+func (d disposer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
+	d.Local.Outcome(o)
+	return nil
+}
+
 func (disposer) Ticket(_ context.Context, t *composepb.Ticket) *composepb.Answer {
 	id := t.GetId()
 	return &composepb.Answer{TicketId: &id, Kind: &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}}

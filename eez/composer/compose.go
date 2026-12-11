@@ -102,8 +102,12 @@ func NewComposer(batcher *Batcher, chain Chain, finalized func() uint64, x *Cros
 	return &Composer{batcher: batcher, chain: chain, finalized: finalized, x: x, local: NewLocal(x.Pool, logger), logger: logger}
 }
 
-// Outcome applies o to the held transactions of the block it names.
-func (c *Composer) Outcome(o *composepb.Outcome) { c.local.Outcome(o) }
+// Outcome applies o to the held transactions of the block it names; no
+// other block takes its place.
+func (c *Composer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
+	c.local.Outcome(o)
+	return nil
+}
 
 // Dispose applies d to the held transactions of staged batches.
 func (c *Composer) Dispose(d *composepb.Dispose) { c.local.Dispose(d) }

@@ -29,8 +29,10 @@ import (
 type Composer interface {
 	// Ticket answers t within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
-	// Outcome applies what became of a rich Sync block the sequencer took.
-	Outcome(o *composepb.Outcome)
+	// Outcome applies what became of a rich Sync block the sequencer took,
+	// and returns another rich Sync block to take in its place, nil for
+	// none.
+	Outcome(o *composepb.Outcome) *composepb.RichSyncBlock
 	// Dispose applies recovery's decisions on the held transactions of
 	// settled or failed batches. It may run while a ticket is answered.
 	Dispose(d *composepb.Dispose)

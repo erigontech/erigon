@@ -319,8 +319,19 @@ func (s *Settlement) ComposeSyncSlot(ctx context.Context, parent *types.Header, 
 		if left < sequencer.MinTicket {
 			s.logger.Warn("[eez] no rich Sync block from a composer: too little time to its compose deadline", "event", "eez.sequencer.composer.unavailable",
 				"sync", e.sync, "timestamp", ts, "left", left, "min", sequencer.MinTicket)
-		} else if rich := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent, left)).GetRich(); rich != nil {
-			return s.takeAnswer(ctx, e, rich, ts)
+		} else {
+			a := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent, left))
+			if rich := a.GetRich(); rich != nil {
+				return s.takeAnswer(ctx, e, rich, ts)
+			}
+			if reason := a.GetFailed(); reason != "" {
+				// What failed the composers would fail any batch of the
+				// slot: its Sync block is a plain one, and it posts nothing.
+				s.logger.Warn("[eez] no rich Sync block, the slot posts nothing", "event", "eez.composer.sync_slot.failed",
+					"sync", e.sync, "reason", reason)
+				s.pending = emission{}
+				return sequencer.Composed{}
+			}
 		}
 	}
 	return sequencer.Composed{Empty: true}
@@ -359,19 +370,23 @@ func syncBudget(maxTxs int, maxGas uint64, attesters int) *composepb.BatchBudget
 // takeAnswer takes rich, the answer to e's rich Sync ticket, for the slot
 // of the Sync block at ts, and proves it before the sequencer commits it:
 // staged, e becomes its emission. One the settlement refuses or cannot
-// post is told so at once and answered by an empty Sync block.
+// post is told so at once, and the block the composer offers in its place
+// is taken next; with none, the slot answers an empty Sync block.
 func (s *Settlement) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
-	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: richHash(rich)}
-	if err := s.stage(ctx, &answered, rich, ts); err != nil {
+	for rich != nil {
+		answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: richHash(rich)}
+		err := s.stage(ctx, &answered, rich, ts)
+		if err == nil {
+			post := answered.bundle[0].Hash()
+			s.outcome(answered, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
+			*e = answered
+			return sequencer.Composed{Block: answered.re.block}
+		}
 		s.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
 			"sync", e.sync, "held", len(rich.GetTxs()), "err", err)
-		s.outcome(answered, failed(err))
-		return sequencer.Composed{Empty: true}
+		rich = s.outcome(answered, failed(err))
 	}
-	post := answered.bundle[0].Hash()
-	s.outcome(answered, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
-	*e = answered
-	return sequencer.Composed{Block: answered.re.block}
+	return sequencer.Composed{Empty: true}
 }
 
 // stage takes rich into e, imports its block and stages its batch.
@@ -466,10 +481,11 @@ func (s *Settlement) abandon() {
 	})
 }
 
-// outcome sends o, what became of e's Sync block.
-func (s *Settlement) outcome(e emission, o *composepb.Outcome) {
+// outcome sends o, what became of e's Sync block, and returns the rich
+// Sync block the composer offers in its place.
+func (s *Settlement) outcome(e emission, o *composepb.Outcome) *composepb.RichSyncBlock {
 	o.Block = blockRef(e.sync, e.block)
-	s.composer.Outcome(o)
+	return s.composer.Outcome(o)
 }
 
 // missingWitness reports a block whose witness the store lacks.

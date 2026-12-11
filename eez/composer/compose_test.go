@@ -783,16 +783,16 @@ func TestUncommittedCompositionRequeues(t *testing.T) {
 }
 
 // TestUnassembledCompositionWaits: a composition whose Sync block fails to
-// assemble waits uncharged, and the slot posts an anchor on an empty block.
+// assemble waits uncharged; the composer's failure makes the slot's Sync
+// block a plain one, and the slot posts nothing.
 func TestUnassembledCompositionWaits(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	f.assembleErr = errors.New("assembly failed")
 	c, _, _, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
-	require.Equal(t, sequencer.Composed{Empty: true}, composed)
-	require.Equal(t, emitAnchor, c.pending.kind)
-	require.Nil(t, c.pending.re)
+	require.Equal(t, sequencer.Composed{}, composed)
+	require.Equal(t, emitNone, c.pending.kind)
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	require.Zero(t, trigger.Attempts)
 }
@@ -1895,6 +1895,52 @@ func TestRichSyncBlockImportRefused(t *testing.T) {
 		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 		require.Equal(t, refused, trigger.Attempts == 1)
 	}
+}
+
+// offering is a composer that offers its first rich Sync block again, once,
+// in place of a refused one, and records the outcomes it is sent.
+type offering struct {
+	compose.Composer
+	first    *composepb.RichSyncBlock
+	outcomes []string
+}
+
+func (o *offering) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	a := o.Composer.Ticket(ctx, t)
+	o.first = a.GetRich()
+	return a
+}
+
+func (o *offering) Outcome(out *composepb.Outcome) *composepb.RichSyncBlock {
+	o.outcomes = append(o.outcomes, fmt.Sprintf("%T", out.GetKind()))
+	o.Composer.Outcome(out)
+	if len(o.outcomes) == 1 {
+		return o.first
+	}
+	return nil
+}
+
+// TestRichSyncBlockOfferedInPlace: the rich Sync block a composer offers in
+// place of a refused one is staged next, and answers the slot.
+func TestRichSyncBlockOfferedInPlace(t *testing.T) {
+	f := newCrossFixture(t)
+	f.hold(t, 0, f.call.Source, f.call.Data)
+	c, prover, _, chain := f.poster(t, nil)
+	offer := &offering{Composer: f.c}
+	c.ComposeWith(offer)
+	imports := 0
+	c.ImportWith(func(context.Context, *types.Block) error {
+		if imports++; imports == 1 {
+			return fmt.Errorf("%w: bad block", deriver.ErrRejected)
+		}
+		return nil
+	})
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.NotNil(t, composed.Block)
+	require.Equal(t, richHash(offer.first), composed.Block.Hash())
+	require.Equal(t, []string{"*composepb.Outcome_BlockRefused", "*composepb.Outcome_Staged"}, offer.outcomes)
+	require.Len(t, prover.proven, 1)
+	require.Equal(t, emitEffects, c.pending.kind)
 }
 
 // TestComposedSyncBlockMismatch: a staged Sync block another block took
