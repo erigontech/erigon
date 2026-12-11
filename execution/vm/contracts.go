@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/common/bitutil"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/blake2b"
+	libbls12381 "github.com/erigontech/erigon/common/crypto/bls12381"
 	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
@@ -988,10 +989,10 @@ func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	p0.Add(&p0, &p1)
+	r := libbls12381.AddG1(&p0, &p1)
 
 	// Encode the G1 point result into 128 bytes
-	return encodePointG1(&p0), nil
+	return encodePointG1(&r), nil
 }
 
 func (c *bls12381G1Add) Name() string {
@@ -1098,8 +1099,7 @@ func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	var r bls12381.G2Affine
-	r.Add(&p0, &p1)
+	r := libbls12381.AddG2(&p0, &p1)
 
 	// Encode the G2 point into 256 bytes
 	return encodePointG2(&r), nil
