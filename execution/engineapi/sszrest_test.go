@@ -1812,7 +1812,7 @@ func TestEncodeBuiltPayloadIgnoresExecutionRequestsBeforeElectra(t *testing.T) {
 
 func TestSSZRESTGetPayload(t *testing.T) {
 	const payloadID uint64 = 0x0102030405060708
-	request := make(hexutil.Bytes, 1+types.WithdrawalRequestDataLen)
+	request := make(hexutil.Bytes, 1+solid.SizeWithdrawalRequest)
 	request[0], request[1] = types.WithdrawalRequestType, 0x42
 	block := minimalPayloadBlock(1, types.FlatRequests{{Type: request[0], RequestData: request[1:]}})
 	blockValue := uint256.NewInt(112233)

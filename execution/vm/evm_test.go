@@ -410,6 +410,29 @@ func TestSetCodeFromNewAuthority(t *testing.T) {
 	require.Equal(t, adopted.Hash, got)
 }
 
+func TestSetCodeFromSystemContract(t *testing.T) {
+	defaults := chain.AllProtocolChanges.Copy()
+	defaults.BogotaTime = common.NewUint64(0)
+	overridden := defaults.Copy()
+	validator, builder := common.Address{0xa1}, common.Address{0xb1}
+	overridden.ValidatorPQRegistrationContract, overridden.BuilderPQRegistrationContract = &validator, &builder
+	for _, config := range []*chain.Config{defaults, overridden} {
+		for _, addr := range []accounts.Address{
+			params.BeaconRootsAddress, params.HistoryStorageAddress,
+			config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
+			config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+			config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
+		} {
+			ts := state.New(state.NewNoopReader())
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
+			code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
+			_, _, _, err := evm.Run(Contract{addr: addr, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
+			require.ErrorIs(t, err, ErrWriteProtection, addr.Value().Hex())
+			ts.Close()
+		}
+	}
+}
+
 func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
