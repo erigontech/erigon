@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	libcrypto "github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -367,6 +368,12 @@ func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
 			switch raw[0] {
 			case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
 				continue
+			case BlobTxType:
+				var err error
+				if hashes, err = appendBlobTxHashes(hashes, raw[1:]); err != nil {
+					return nil, err
+				}
+				continue
 			}
 		}
 		tx, err := UnmarshalTransactionFromBinary(raw, false)
@@ -374,6 +381,38 @@ func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
 			return nil, err
 		}
 		hashes = append(hashes, tx.GetBlobHashes()...)
+	}
+	return hashes, nil
+}
+
+// appendBlobTxHashes reads only the blob hashes of a BlobTx payload. It must not reject
+// anything BlobTx.DecodeRLP accepts; the other fields are left to the EL.
+func appendBlobTxHashes(hashes []common.Hash, payload []byte) ([]common.Hash, error) {
+	fields, rest, err := rlp.SplitList(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) != 0 {
+		return nil, errTrailingBytes
+	}
+	for range 10 { // chainID, nonce, tip, feeCap, gas, to, value, data, accessList, maxFeePerBlobGas
+		if _, _, fields, err = rlp.Split(fields); err != nil {
+			return nil, err
+		}
+	}
+	list, _, err := rlp.SplitList(fields)
+	if err != nil {
+		return nil, fmt.Errorf("read BlobVersionedHashes: %w", err)
+	}
+	for len(list) > 0 {
+		var h []byte
+		if h, list, err = rlp.SplitString(list); err != nil {
+			return nil, err
+		}
+		if len(h) != length.Hash {
+			return nil, fmt.Errorf("wrong size for blob hash: %d", len(h))
+		}
+		hashes = append(hashes, common.Hash(h))
 	}
 	return hashes, nil
 }

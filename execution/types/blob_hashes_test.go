@@ -134,3 +134,33 @@ func TestBlobHashesFromTransactionsBinarySkipsByTypeByte(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, hashes)
 }
+
+// The CL must not reject a transaction the EL accepts, so the BlobTx reader may only
+// fail where the decoder fails, and must return the decoder's hashes otherwise.
+func FuzzBlobHashesFromTransactionsBinaryMatchesDecoder(f *testing.F) {
+	tr := NewTRand()
+	for _, hashes := range [][]common.Hash{nil, {{0x01, 1}}, {{0x01, 2}, {0x01, 3}, {0x02, 4}}} {
+		blob := requireTo(tr.RandTransaction(BlobTxType)).(*BlobTx)
+		blob.BlobVersionedHashes = hashes
+		raw, err := MarshalTransactionsBinary(Transactions{blob})
+		require.NoError(f, err)
+		f.Add(raw[0])
+		f.Add(append(raw[0], 0))
+		f.Add(raw[0][:len(raw[0])-1])
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) == 0 || raw[0] != BlobTxType {
+			return
+		}
+		want, wantErr := referenceBlobHashes([][]byte{raw})
+		got, gotErr := BlobHashesFromTransactionsBinary([][]byte{raw})
+		if wantErr != nil {
+			return
+		}
+		require.NoError(t, gotErr)
+		require.Equal(t, len(want), len(got))
+		for i := range want {
+			require.Equal(t, want[i], got[i])
+		}
+	})
+}
