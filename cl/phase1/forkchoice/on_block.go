@@ -53,7 +53,7 @@ var (
 )
 
 func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock, expectedBlobHashes []common.Hash) error {
-	transactions, err := types.DecodeTransactions(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
+	actualBlobHashes, err := types.BlobHashesFromTransactionsBinary(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
 	if err != nil {
 		return fmt.Errorf("unable to decode transactions: %w", err)
 	}
@@ -62,7 +62,7 @@ func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, bl
 	if block.Version() >= clparams.FuluVersion {
 		maxBlobsPerBlock = cfg.GetBlobParameters(block.Slot / cfg.SlotsPerEpoch).MaxBlobsPerBlock
 	}
-	return misc.ValidateBlobs(maxBlobsPerBlock, expectedBlobHashes, transactions)
+	return misc.ValidateBlobHashes(maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
 }
 
 func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64) {

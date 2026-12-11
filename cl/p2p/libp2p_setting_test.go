@@ -22,6 +22,8 @@ import (
 	"encoding/hex"
 	"io"
 	"reflect"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -359,6 +361,61 @@ func TestSeenMessagesTTLIsTwoEpochs(t *testing.T) {
 			require.Equal(t, tc.ttl, time.Duration(ps.FieldByName("seenMsgTTL").Int()), "seen messages cache")
 			deliveries := ps.FieldByName("rt").Elem().Elem().FieldByName("score").Elem().FieldByName("deliveries").Elem()
 			require.Equal(t, tc.ttl, time.Duration(deliveries.FieldByName("seenMsgTTL").Int()), "peer score deliveries")
+		})
+	}
+}
+
+func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
+	t.Parallel()
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
+	require.NoError(t, err)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	digests, err := manager.scheduledForkDigests(beaconConfig)
+	require.NoError(t, err)
+	var topics []string
+	for _, digest := range digests[:2] {
+		for _, name := range gossipTopicNames(networkConfig, beaconConfig) {
+			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
+		}
+	}
+	require.Len(t, topics, 436)
+
+	for _, limit := range []int{200, 154} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			t.Parallel()
+			mn := mocknet.New()
+			t.Cleanup(func() { require.NoError(t, mn.Close()) })
+			senderHost, err := mn.GenPeer()
+			require.NoError(t, err)
+			receiverHost, err := mn.GenPeer()
+			require.NoError(t, err)
+
+			senderOpts, err := manager.pubsubOptions(beaconConfig)
+			require.NoError(t, err)
+			sender, err := pubsub.NewGossipSub(t.Context(), senderHost, senderOpts...)
+			require.NoError(t, err)
+			receiver, err := pubsub.NewGossipSub(t.Context(), receiverHost,
+				pubsub.WithSubscriptionFilter(pubsub.WrapLimitSubscriptionFilter(pubsub.NewAllowlistSubscriptionFilter(topics...), limit)))
+			require.NoError(t, err)
+
+			for _, name := range topics {
+				topic, err := sender.Join(name)
+				require.NoError(t, err)
+				_, err = topic.Subscribe()
+				require.NoError(t, err)
+			}
+			require.NoError(t, mn.LinkAll())
+			_, err = mn.ConnectPeers(senderHost.ID(), receiverHost.ID())
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool {
+				for _, name := range topics {
+					if !slices.Contains(receiver.ListPeers(name), senderHost.ID()) {
+						return false
+					}
+				}
+				return true
+			}, 10*time.Second, 50*time.Millisecond)
 		})
 	}
 }

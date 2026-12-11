@@ -4,7 +4,7 @@ go 1.27.4
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
-replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261209102031-115416446e81
+replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261211015146-93dca474fced
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -39,7 +39,7 @@ require (
 	github.com/elastic/go-freelru v0.16.0
 	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.1.1
-	github.com/erigontech/mdbx-go v0.43.1
+	github.com/erigontech/mdbx-go v0.43.2
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5

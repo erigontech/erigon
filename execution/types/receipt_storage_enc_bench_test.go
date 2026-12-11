@@ -45,6 +45,21 @@ func BenchmarkReceiptForStorageEncode(b *testing.B) {
 	}
 }
 
+func BenchmarkFrameReceiptForStorageEncode(b *testing.B) {
+	r := storageReceiptFixture()
+	payer := r.ContractAddress
+	frames := []FrameReceipt{{Status: 1, Logs: r.Logs}, {Status: 1, Logs: r.Logs}}
+	f := &ReceiptForStorage{Type: FrameTxType, CumulativeGasUsed: r.CumulativeGasUsed, Payer: &payer, FrameReceipts: frames, GasUsed: r.GasUsed}
+	var buf bytes.Buffer
+	b.ReportAllocs()
+	for b.Loop() {
+		buf.Reset()
+		if err := f.EncodeRLP(&buf); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkReceiptForStorageDecode(b *testing.B) {
 	for _, copies := range []int{1, 4, 16, 64} {
 		r := storageReceiptFixture()
