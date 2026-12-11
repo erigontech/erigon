@@ -76,6 +76,26 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	require.Equal(t, txn.Hash(), fromList.Hash())
 }
 
+func TestFrameZeroTarget(t *testing.T) {
+	sender := common.Address{1}
+	tx := &FrameTransaction{SenderAddress: sender, Frames: []Frame{{Mode: FrameSender, Value: *uint256.NewInt(1)}}}
+	wantWire, err := tx.appendSSZ(nil)
+	require.NoError(t, err)
+	wantHash := tx.SigningHash(nil)
+	wantLimits := tx.GetGasLimit()
+
+	tx.Frames[0].Target = new(common.Address)
+	require.Equal(t, sender, tx.Frames[0].ResolvedTarget(sender))
+	require.Equal(t, wantLimits, tx.GetGasLimit())
+	require.Equal(t, wantHash, tx.SigningHash(nil))
+	wire, err := tx.appendSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, wantWire, wire)
+	var decoded FrameTransaction
+	require.NoError(t, decoded.decodeSSZ(wire))
+	require.Nil(t, decoded.Frames[0].Target)
+}
+
 func TestFrameTransactionRequiresEmptyNonceKeys(t *testing.T) {
 	payload, err := (&FrameTransaction{Frames: []Frame{{}}}).appendSSZ(nil)
 	require.NoError(t, err)
@@ -162,7 +182,7 @@ func TestFrameTransactionEncodingSizeBoundaries(t *testing.T) {
 }
 
 func TestFrameTransactionProofGas(t *testing.T) {
-	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
+	claim := FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}, Message: common.Hash{2}}
 	// Each witness byte costs 16 gas even when zero.
 	const wantIntrinsic = 12_000 + 475 + (62*4 + 2*16) + 2*16
 	for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
@@ -354,7 +374,7 @@ func TestFrameTransactionNativeProofCache(t *testing.T) {
 		copy(tx.Frames[0].Data[32:64], message[:])
 		return tx.Frames[0]
 	}
-	contractProof := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
+	contractProof := (FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
 	tx := &FrameTransaction{Frames: []Frame{explicitProof(FrameSecp256k1Verifier), contractProof}}
 	require.NoError(t, tx.Validate())
 	allocs := testing.AllocsPerRun(100, func() {
@@ -376,7 +396,7 @@ func TestFrameTransactionNativeProofCache(t *testing.T) {
 }
 
 func TestFrameTransactionContractProofValidationNoAllocations(t *testing.T) {
-	frame := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
+	frame := (FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
 	tx := &FrameTransaction{Frames: []Frame{frame}}
 	allocs := testing.AllocsPerRun(100, func() {
 		if err := tx.Validate(); err != nil {
@@ -387,9 +407,10 @@ func TestFrameTransactionContractProofValidationNoAllocations(t *testing.T) {
 }
 
 func TestMalformedProofFrames(t *testing.T) {
-	valid := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
+	valid := FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}, Message: common.Hash{2}}
 	for name, change := range map[string]func(*FrameTransaction){
 		"implicit verifier":    func(tx *FrameTransaction) { tx.Frames[0].Target = nil },
+		"zero verifier":        func(tx *FrameTransaction) { tx.Frames[0].Target = new(common.Address) },
 		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
 		"length":               func(tx *FrameTransaction) { tx.Frames[0].Data = make([]byte, 63) },
 		"state":                func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
@@ -475,7 +496,7 @@ func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
 
 func TestFrameProofHashVectors(t *testing.T) {
 	// The EIP publishes the raw transactions alongside their signing hashes and IDs.
-	// https://github.com/ethereum/EIPs/blob/2e99e89526c004c87fb17c83250ebdbaedd7c2a1/assets/eip-8141/transaction-hash-vectors.json
+	// https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/assets/eip-8141/transaction-hash-vectors.json
 	data, err := os.ReadFile("testdata/frame-proof-hashes.json")
 	require.NoError(t, err)
 	var vectors []struct {
@@ -527,29 +548,47 @@ func TestFrameTransactionRejectsNoncanonicalSSZ(t *testing.T) {
 	var wire bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&wire))
 	raw := wire.Bytes()
-	// Offsets inside each frame start after its union selector.
-	firstFrame := 1 + 8 + 1 + framePayloadFixed + 4*len(tx.Frames)
-	secondFrame := firstFrame + 1 + proofFrameFixed
+	const payloadStart = 1 + 8 + 1 // type, transaction offsets, payload selector
+	const blobOffset = payloadStart + framePayloadFixed - 4
+	const frameList = payloadStart + framePayloadFixed
+	firstFrame := frameList + int(binary.LittleEndian.Uint32(raw[frameList:]))
+	secondFrame := frameList + int(binary.LittleEndian.Uint32(raw[frameList+4:]))
 	proofs := 1 + int(binary.LittleEndian.Uint32(raw[5:]))
+	// Move the enclosing SSZ offsets with the inserted byte to isolate the malformed field.
+	insertByte := func(b []byte, at int, offsets ...int) []byte {
+		for _, pos := range offsets {
+			binary.LittleEndian.PutUint32(b[pos:], binary.LittleEndian.Uint32(b[pos:])+1)
+		}
+		return slices.Insert(b, at, byte(0))
+	}
 	for name, change := range map[string]func([]byte) []byte{
-		"outer offset":            func(b []byte) []byte { b[1]++; return b },
-		"unknown payload":         func(b []byte) []byte { b[9]++; return b },
-		"unknown frame":           func(b []byte) []byte { b[firstFrame] = 0xff; return b },
-		"proof in basic frame":    func(b []byte) []byte { b[firstFrame] = basicSSZOption; return b },
-		"verify in proof frame":   func(b []byte) []byte { b[firstFrame+1] = FrameVerify; return b },
-		"proof in implicit frame": func(b []byte) []byte { b[secondFrame+1] = FrameProof; return b },
+		"outer offset":               func(b []byte) []byte { b[1]++; return b },
+		"proofs inside fixed fields": func(b []byte) []byte { binary.LittleEndian.PutUint32(b[5:], 8); return b },
+		"unknown payload":            func(b []byte) []byte { b[9]++; return b },
+		"unknown frame":              func(b []byte) []byte { b[firstFrame] = 0xff; return b },
+		"implicit target selector":   func(b []byte) []byte { b[secondFrame] = 2; return b },
+		"proof selector":             func(b []byte) []byte { b[firstFrame] = 3; return b },
+		"witness for verify":         func(b []byte) []byte { b[firstFrame+1] = FrameVerify; return b },
+		"proof without witness":      func(b []byte) []byte { b[secondFrame+1] = FrameProof; return b },
+		"unaligned first frame offset": func(b []byte) []byte {
+			return insertByte(b, firstFrame, 5, blobOffset, frameList, frameList+4)
+		},
+		"decreasing frame offsets":   func(b []byte) []byte { binary.LittleEndian.PutUint32(b[frameList+4:], 7); return b },
+		"extra signed proof byte":    func(b []byte) []byte { return insertByte(b, secondFrame, 5, blobOffset, frameList+4) },
+		"little-endian proof length": func(b []byte) []byte { binary.LittleEndian.PutUint32(b[secondFrame-4:], 2); return b },
+		"partial blob hash":          func(b []byte) []byte { return insertByte(b, proofs, 5) },
 		"proof after verify": func(b []byte) []byte {
 			second := bytes.Clone(b[secondFrame:proofs])
 			copy(b[firstFrame+len(second):], b[firstFrame:secondFrame])
 			copy(b[firstFrame:], second)
-			binary.LittleEndian.PutUint32(b[firstFrame-4:], uint32(8+len(second)))
+			binary.LittleEndian.PutUint32(b[frameList+4:], uint32(8+len(second)))
 			return b
 		},
 		"missing proof":       func(b []byte) []byte { return b[:proofs] },
 		"short proof":         func(b []byte) []byte { return b[:len(b)-1] },
 		"extra proof byte":    func(b []byte) []byte { return append(b, 0) },
 		"extra empty proof":   func(b []byte) []byte { return append(b[:proofs], 8, 0, 0, 0, 10, 0, 0, 0, 3, 4) },
-		"gap before calldata": func(b []byte) []byte { b[secondFrame+1+implicitFrameFixed-4]++; return b },
+		"gap before calldata": func(b []byte) []byte { b[secondFrame+1+basicFrameFixed-4]++; return b },
 	} {
 		t.Run(name, func(t *testing.T) {
 			invalid := change(bytes.Clone(raw))
@@ -559,6 +598,26 @@ func TestFrameTransactionRejectsNoncanonicalSSZ(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func FuzzFrameTransactionSSZRoundTrip(f *testing.F) {
+	claim := FrameClaim{Verifier: common.Address{1}, Key: common.Hash{2}}
+	tx := FrameTransaction{
+		Frames:              []Frame{claim.ProofFrame(nil, 100), claim.ProofFrame([]byte{3}, 100), {Mode: FrameVerify}},
+		BlobVersionedHashes: []common.Hash{{1}},
+	}
+	seed, err := tx.appendSSZ(nil)
+	require.NoError(f, err)
+	f.Add(seed)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var decoded FrameTransaction
+		if err := decoded.decodeSSZ(data); err != nil {
+			return
+		}
+		encoded, err := decoded.appendSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, data, encoded)
+	})
 }
 
 func TestFrameTransactionSigner(t *testing.T) {
@@ -609,6 +668,9 @@ func TestFrameTransactionJSON(t *testing.T) {
 	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
 	tx, err := UnmarshalTransactionFromJSON(input)
 	require.NoError(t, err)
+	zeroTarget, err := UnmarshalTransactionFromJSON(bytes.ReplaceAll(input, []byte(`"target":null`), []byte(`"target":"0x0000000000000000000000000000000000000000"`)))
+	require.NoError(t, err)
+	require.Equal(t, tx.Hash(), zeroTarget.Hash())
 	require.Equal(t, uint64(7), tx.GetNonce())
 	require.Equal(t, []byte{1, 2}, tx.(*FrameTransaction).Frames[0].Data)
 	require.Len(t, tx.(*FrameTransaction).Frames, 2)

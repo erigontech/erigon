@@ -29,13 +29,10 @@ import (
 )
 
 const (
-	basicSSZOption            = 1
-	implicitTargetFrameOption = 2
-	proofFrameOption          = 3
-	basicFrameFixed           = 2 + 20 + 16 + 32 + 4
-	implicitFrameFixed        = basicFrameFixed - 20
-	proofFrameFixed           = 2 + 20 + 16 + FrameProofHeaderSize + 4
-	framePayloadFixed         = 32 + 4 + 8 + 20 + 4 + 64 + 4
+	basicSSZOption    = 1
+	basicFrameFixed   = 2 + 20 + 16 + 32 + 4
+	proofDataSize     = FrameProofHeaderSize + 4
+	framePayloadFixed = 32 + 4 + 8 + 20 + 4 + 64 + 4
 )
 
 // An SSZ list of variable-sized items starts with one offset per item.
@@ -112,53 +109,47 @@ func readFrameGas(data []byte) mdgas.MdGas {
 	return mdgas.MdGas{Execution: binary.LittleEndian.Uint64(data), State: binary.LittleEndian.Uint64(data[8:])}
 }
 
-func (frame *Frame) sszSize() int {
-	switch {
-	case frame.Mode == FrameProof:
-		return 1 + proofFrameFixed
-	case frame.Target == nil:
-		return 1 + implicitFrameFixed + len(frame.Data)
-	default:
-		return 1 + basicFrameFixed + len(frame.Data)
-	}
-}
-
 func (tx *FrameTransaction) EncodingSize() int {
 	// Type byte, two offsets in Transaction, and the payload union selector.
 	size := 1 + 8 + 1 + framePayloadFixed + 32*len(tx.BlobVersionedHashes)
 	for i := range tx.Frames {
 		f := &tx.Frames[i]
-		size += 4 + f.sszSize()
+		size += 4 + 1 + basicFrameFixed + len(f.Data)
 		if f.Mode == FrameProof {
-			size += 4 + max(0, len(f.Data)-FrameProofHeaderSize)
+			// Moving the witness to the proofs list adds its offset and its signed length.
+			size += 4 + 4
 		}
 	}
 	return size
 }
 
+// In memory a proof frame holds the verifier input (key || message || witness).
+// Its signed data replaces the witness with its four-byte big-endian length.
+func (frame *Frame) signedData(proofData *[proofDataSize]byte) ([]byte, error) {
+	if frame.Mode != FrameProof {
+		return frame.Data, nil
+	}
+	if len(frame.Data) < FrameProofHeaderSize {
+		return nil, errors.New("proof frame is missing its key or message")
+	}
+	copy(proofData[:FrameProofHeaderSize], frame.Data)
+	binary.BigEndian.PutUint32(proofData[FrameProofHeaderSize:], uint32(len(frame.Data)-FrameProofHeaderSize))
+	return proofData[:], nil
+}
+
 func (frame *Frame) appendSSZ(dst []byte) ([]byte, error) {
-	if frame.Mode == FrameProof {
-		if frame.Target == nil || !frame.Value.IsZero() || len(frame.Data) < FrameProofHeaderSize {
-			return nil, errors.New("invalid SSZ proof frame")
-		}
-		dst = append(dst, proofFrameOption, frame.Mode, frame.Flags)
-		dst = append(dst, frame.Target[:]...)
-		dst = appendFrameGas(dst, frame.Limits)
-		dst = append(dst, frame.Data[:FrameProofHeaderSize]...)
-		return binary.LittleEndian.AppendUint32(dst, uint32(len(frame.Data)-FrameProofHeaderSize)), nil
+	var proofData [proofDataSize]byte
+	data, err := frame.signedData(&proofData)
+	if err != nil {
+		return nil, err
 	}
-	size := uint32(implicitFrameFixed)
-	if frame.Target == nil {
-		dst = append(dst, implicitTargetFrameOption, frame.Mode, frame.Flags)
-	} else {
-		dst = append(dst, basicSSZOption, frame.Mode, frame.Flags)
-		dst = append(dst, frame.Target[:]...)
-		size = basicFrameFixed
-	}
+	dst = append(dst, basicSSZOption, frame.Mode, frame.Flags)
+	target := frame.TargetAddress()
+	dst = append(dst, target[:]...)
 	dst = appendFrameGas(dst, frame.Limits)
 	dst, _ = frame.Value.MarshalSSZAppend(dst)
-	dst = binary.LittleEndian.AppendUint32(dst, size)
-	return append(dst, frame.Data...), nil
+	dst = binary.LittleEndian.AppendUint32(dst, basicFrameFixed)
+	return append(dst, data...), nil
 }
 
 func (tx *FrameTransaction) appendSSZ(dst []byte) ([]byte, error) {
@@ -203,52 +194,37 @@ func (tx *FrameTransaction) appendSSZ(dst []byte) ([]byte, error) {
 	})
 }
 
-// Frame uses the verifier's execution input (key || message || proof) in memory.
-// On the wire, only the claim and proof length belong to the signed frame.
-func (frame *Frame) decodeSSZ(buf []byte, proof []byte, hasProof bool) error {
-	if len(buf) < 3 {
+func (frame *Frame) decodeSSZ(buf, proof []byte, hasProof bool) error {
+	if len(buf) < 1+basicFrameFixed {
 		return ssz.ErrLowBufferSize
 	}
-	option := buf[0]
+	if buf[0] != basicSSZOption {
+		return fmt.Errorf("unknown SSZ frame selector %d", buf[0])
+	}
 	b := buf[1:]
-	frame.Mode, frame.Flags = b[0], b[1]
-	if hasProof != (option == proofFrameOption) || hasProof != (frame.Mode == FrameProof) {
-		return errors.New("frame option, mode and proof list disagree")
+	if binary.LittleEndian.Uint32(b[basicFrameFixed-4:]) != basicFrameFixed {
+		return ssz.ErrFirstOffset
 	}
-	switch option {
-	case proofFrameOption:
-		if len(b) != proofFrameFixed {
-			return ssz.ErrBadOffset
-		}
-		if uint64(binary.LittleEndian.Uint32(b[proofFrameFixed-4:])) != uint64(len(proof)) {
-			return errors.New("frame proof length mismatch")
-		}
-		frame.Target = new(common.Address(b[2:22]))
-		frame.Limits = readFrameGas(b[22:38])
-		frame.Data = make([]byte, FrameProofHeaderSize+len(proof))
-		copy(frame.Data, b[38:38+FrameProofHeaderSize])
-		copy(frame.Data[FrameProofHeaderSize:], proof)
-		return nil
-	case basicSSZOption, implicitTargetFrameOption:
-		fixed := implicitFrameFixed
-		if option == basicSSZOption {
-			fixed = basicFrameFixed
-		}
-		if len(b) < fixed || binary.LittleEndian.Uint32(b[fixed-4:]) != uint32(fixed) {
-			return ssz.ErrFirstOffset
-		}
-		gasStart := 2
-		if option == basicSSZOption {
-			frame.Target = new(common.Address(b[2:22]))
-			gasStart += 20
-		}
-		frame.Limits = readFrameGas(b[gasStart:])
-		_ = frame.Value.UnmarshalSSZ(b[gasStart+16 : fixed-4])
-		frame.Data = bytes.Clone(b[fixed:])
-		return nil
-	default:
-		return fmt.Errorf("unknown SSZ frame selector %d", option)
+	*frame = Frame{Mode: b[0], Flags: b[1], Limits: readFrameGas(b[22:38])}
+	if hasProof != (frame.Mode == FrameProof) {
+		return errors.New("frame mode and proof list disagree")
 	}
+	if target := common.Address(b[2:22]); target != (common.Address{}) {
+		frame.Target = &target
+	}
+	_ = frame.Value.UnmarshalSSZ(b[38 : basicFrameFixed-4])
+	data := b[basicFrameFixed:]
+	if !hasProof {
+		frame.Data = bytes.Clone(data)
+		return nil
+	}
+	if len(data) != proofDataSize || binary.BigEndian.Uint32(data[FrameProofHeaderSize:]) != uint32(len(proof)) {
+		return errors.New("frame proof length mismatch")
+	}
+	frame.Data = make([]byte, FrameProofHeaderSize+len(proof))
+	copy(frame.Data, data[:FrameProofHeaderSize])
+	copy(frame.Data[FrameProofHeaderSize:], proof)
+	return nil
 }
 
 // All slices borrow the input. Keeping the proof list separate lets the decoder

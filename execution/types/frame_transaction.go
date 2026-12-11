@@ -60,7 +60,7 @@ func validModeAndFlags(mode, flags uint8) bool {
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
 // Frame is a call with its own caller mode, approval scope and gas budgets.
-// A nil target denotes the transaction sender. Proof frames require an explicit verifier.
+// A nil or zero target denotes the transaction sender. Proof frames require a nonzero verifier.
 type Frame struct {
 	Mode   uint8
 	Flags  uint8
@@ -161,11 +161,19 @@ type FrameTransaction struct {
 // FrameNonceKeys reserves the payload field for keyed nonces. Its only valid value is an empty list.
 type FrameNonceKeys [0]uint256.Int
 
-func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
+// TargetAddress returns the signed target, including the zero address for an omitted target.
+func (frame *Frame) TargetAddress() common.Address {
 	if frame.Target == nil {
-		return sender
+		return common.Address{}
 	}
 	return *frame.Target
+}
+
+func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
+	if target := frame.TargetAddress(); target != (common.Address{}) {
+		return target
+	}
+	return sender
 }
 
 // VERIFY runs in static context with APPROVE enabled. PROOF runs in pure context.
@@ -174,7 +182,7 @@ func (frame *Frame) IsStatic() bool {
 }
 
 func (frame *Frame) IsExpiryVerifier() bool {
-	return frame.Mode == FrameVerify && frame.Target != nil && *frame.Target == FrameExpiryVerifier
+	return frame.Mode == FrameVerify && frame.TargetAddress() == FrameExpiryVerifier
 }
 
 // ExpiryFrame returns the expiry verifier if it is the first non-PROOF frame.
@@ -218,7 +226,7 @@ func (tx *FrameTransaction) Validate() error {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
-			if frame.Target == nil || frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
+			if frame.TargetAddress() == (common.Address{}) || frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a target, a nonzero key, a message field and zero state gas", i)
 			}
 		}

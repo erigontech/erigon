@@ -166,7 +166,8 @@ func NewEth1BlockFromHeaderAndBody(header *types.Header, body *types.RawBody, be
 	if header.SlotNumber != nil {
 		block.BlockAccessList = solid.NewByteListSSZ(beaconCfg.MaxBytesPerTransaction)
 		block.SlotNumber = *header.SlotNumber
-		block.version = clparams.GloasVersion
+		// Gloas introduced the slot field. Later forks share the same header shape.
+		block.version = max(clparams.GloasVersion, beaconCfg.GetCurrentStateVersion(block.SlotNumber/beaconCfg.SlotsPerEpoch))
 	}
 	return block
 }

@@ -30,7 +30,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 )
 
-// Preserve a null target. Replacing it with the sender would change the signing hash.
+// A JSON null encodes the zero SSZ target. The signing hash covers that address before sender resolution.
 type frameJSON struct {
 	Mode          hexutil.Uint64  `json:"mode"`
 	Flags         hexutil.Uint64  `json:"flags"`

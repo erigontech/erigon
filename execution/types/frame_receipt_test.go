@@ -68,16 +68,22 @@ func TestFrameReceiptEncoding(t *testing.T) {
 }
 
 func TestFrameReceiptRejectsInvalidSSZ(t *testing.T) {
-	r := &Receipt{Type: FrameTxType, Payer: new(common.Address), FrameReceipts: []FrameReceipt{{Logs: Logs{{}}}}}
+	r := &Receipt{Type: FrameTxType, Payer: new(common.Address), FrameReceipts: []FrameReceipt{{Logs: Logs{{Data: []byte{0xaa}}}}}}
 	data, err := r.MarshalBinary()
 	require.NoError(t, err)
 	frameStart := 1 + 1 + txReceiptFixed + 4
 	logStart := frameStart + 1 + frameReceiptFixed + 4
-	for _, at := range []int{1, 30, frameStart, frameStart + 18, logStart + 20, logStart + 24} {
+	for _, at := range []int{1, 30, frameStart, frameStart + 18, logStart + 20} {
 		invalid := bytes.Clone(data)
 		invalid[at]++
 		require.Error(t, new(Receipt).UnmarshalBinary(invalid), "offset or selector at %d", at)
 	}
+	invalid := bytes.Clone(data)
+	invalid[frameStart+1] = byte(ReceiptStatusSkipped + 1)
+	require.Error(t, new(Receipt).UnmarshalBinary(invalid), "unknown receipt status")
+	invalid = bytes.Clone(data)
+	invalid[logStart+24]++ // one data byte would be part of a topic
+	require.Error(t, new(Receipt).UnmarshalBinary(invalid), "partial log topic")
 	r.FrameReceipts[0].Logs[0].Topics = make([]common.Hash, maxFrameLogTopics+1)
 	_, err = r.MarshalBinary()
 	require.Error(t, err)
@@ -85,6 +91,25 @@ func TestFrameReceiptRejectsInvalidSSZ(t *testing.T) {
 	data[logStart+24] = frameLogFixed + 32*(maxFrameLogTopics+1)
 	data = append(data, make([]byte, 32*(maxFrameLogTopics+1))...)
 	require.Error(t, new(Receipt).UnmarshalBinary(data))
+}
+
+func FuzzFrameReceiptSSZRoundTrip(f *testing.F) {
+	receipt := Receipt{Payer: new(common.Address), FrameReceipts: []FrameReceipt{
+		{Status: ReceiptStatusSuccessful, Logs: Logs{{Topics: []common.Hash{{1}}, Data: []byte{2}}}},
+		{Status: ReceiptStatusSkipped},
+	}}
+	seed, err := receipt.appendFrameSSZ(nil)
+	require.NoError(f, err)
+	f.Add(seed)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var decoded Receipt
+		if err := decoded.decodeFrameSSZ(data); err != nil {
+			return
+		}
+		encoded, err := decoded.appendFrameSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, data, encoded)
+	})
 }
 
 func TestFrameReceiptCopy(t *testing.T) {

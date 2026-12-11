@@ -68,27 +68,15 @@ func frameGasRoot(gas mdgas.MdGas) [32]byte {
 }
 
 func (frame *Frame) sszRoot() [32]byte {
-	mode, flags := [32]byte{frame.Mode}, [32]byte{frame.Flags}
-	var target [32]byte
-	if frame.Target != nil {
-		target = frameAddressRoot(*frame.Target)
+	var proofData [proofDataSize]byte
+	data, err := frame.signedData(&proofData)
+	if err != nil {
+		return [32]byte{}
 	}
-	limits := frameGasRoot(frame.Limits)
-	if frame.Mode == FrameProof {
-		if len(frame.Data) < FrameProofHeaderSize {
-			return [32]byte{}
-		}
-		claim := framePair([32]byte(frame.Data[:32]), [32]byte(frame.Data[32:64]))
-		proofLength := merkle_tree.Uint64Root(uint64(len(frame.Data) - FrameProofHeaderSize))
-		return frameUnionRoot(proofFrameOption, frameContainerRoot(0b1100_1111,
-			mode, flags, target, limits, [32]byte{}, [32]byte{}, claim, proofLength,
-		))
-	}
-	value, data := frameUint256Root(&frame.Value), frameBytesRoot(frame.Data)
-	if frame.Target == nil {
-		return frameUnionRoot(implicitTargetFrameOption, frameContainerRoot(0b0011_1011, mode, flags, target, limits, value, data))
-	}
-	return frameUnionRoot(basicSSZOption, frameContainerRoot(0b0011_1111, mode, flags, target, limits, value, data))
+	return frameUnionRoot(basicSSZOption, frameContainerRoot(0b0011_1111,
+		[32]byte{frame.Mode}, [32]byte{frame.Flags}, frameAddressRoot(frame.TargetAddress()),
+		frameGasRoot(frame.Limits), frameUint256Root(&frame.Value), frameBytesRoot(data),
+	))
 }
 
 func (tx *FrameTransaction) payloadRoot() [32]byte {
