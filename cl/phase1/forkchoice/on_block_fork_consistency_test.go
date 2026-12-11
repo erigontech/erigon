@@ -25,8 +25,10 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 func TestKzgCommitmentValidationErrorIsPermanent(t *testing.T) {
@@ -34,6 +36,40 @@ func TestKzgCommitmentValidationErrorIsPermanent(t *testing.T) {
 	err := invalidKzgCommitmentsError(cause)
 	require.ErrorIs(t, err, ErrBlockInvalid)
 	require.ErrorIs(t, err, cause)
+}
+
+func TestOnBlockBlobMismatchSchedulesPurge(t *testing.T) {
+	f, block := newFuluStoreWithBlock(t)
+	f.OnTick(block.Block.Slot * f.beaconCfg.SecondsPerSlot * 1000)
+	client, purges := newBlobPurgeTestClient(t)
+	f.engine = client
+	payload := block.Block.Body.ExecutionPayload
+	payload.Extra = solid.NewExtraData()
+	payload.Transactions = &solid.TransactionsSSZ{}
+	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(f.beaconCfg.MaxWithdrawalsPerPayload), 44)
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+	setBlockHash := func() {
+		t.Helper()
+		hash, err := payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+		require.NoError(t, err)
+		payload.BlockHash = hash
+	}
+	reject := func() {
+		t.Helper()
+		err := f.OnBlock(t.Context(), block, true, false, false)
+		require.ErrorIs(t, err, ErrBlockInvalid)
+		require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+	}
+
+	setBlockHash()
+	reject()
+	require.Empty(t, purges.hashes, "wrong commitments alone must preserve the body")
+	payload.BlobGasUsed = misc.GetBlobGasUsed(1)
+	reject()
+	require.Empty(t, purges.hashes, "the payload still claims the previous block hash")
+	setBlockHash()
+	reject()
+	require.Equal(t, []common.Hash{payload.BlockHash}, purges.hashes)
 }
 
 // A response's decoded schema comes from the peer-chosen fork digest, so it is

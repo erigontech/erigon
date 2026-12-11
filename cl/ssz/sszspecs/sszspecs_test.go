@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,6 +28,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/ssz"
 )
 
 type sszCase struct {
@@ -36,6 +39,27 @@ type sszCase struct {
 	Value           json.RawMessage `json:"value"`
 	Root            string          `json:"root"`
 	RejectionReason string          `json:"rejectionReason"`
+}
+
+// rejectionErrors maps each rejectionReason of the ssz format to the errors Erigon refuses
+// it with, and it reports a wrong fixed width as too short or as trailing bytes.
+var rejectionErrors = map[string][]error{
+	"EMPTY_ENCODING":     {ssz.ErrBitlistEmpty},
+	"FIRST_OFFSET":       {ssz.ErrFirstOffset},
+	"LIMIT":              {ssz.ErrTooBigList},
+	"NOT_A_BIT":          {ssz.ErrInvalidBool},
+	"NO_DELIMITER":       {ssz.ErrBitlistNoDelimiter},
+	"NO_SELECTOR":        {errNoSelector},
+	"OFFSET_BELOW_TABLE": {ssz.ErrOffsetBelowTable},
+	"OFFSET_PAST_SCOPE":  {ssz.ErrOffsetPastEnd},
+	"OFFSET_UNALIGNED":   {ssz.ErrOffsetUnaligned},
+	"OFFSET_UNORDERED":   {ssz.ErrOffsetOrder},
+	"PADDING_BITS":       {ssz.ErrBitvectorPadding},
+	"SCOPE":              {ssz.ErrLowBufferSize, ssz.ErrTrailingBytes},
+	"SCOPE_TOO_SMALL":    {ssz.ErrLowBufferSize},
+	"SCOPE_UNDIVIDED":    {ssz.ErrBufferNotRounded},
+	"TRAILING_ZEROS":     {ssz.ErrBitlistTrailingZeros},
+	"UNKNOWN_SELECTOR":   {errUnknownSelector},
 }
 
 func fixturesDir(t *testing.T) string {
@@ -79,8 +103,15 @@ func runSSZCase(t *testing.T, c *sszCase) {
 
 	err = n.DecodeSSZStrict(serialized, 0)
 	if !c.Valid {
+		wants, ok := rejectionErrors[c.RejectionReason]
+		require.Truef(t, ok, "unknown rejectionReason %q", c.RejectionReason)
 		require.Errorf(t, err, "decoder accepted input that must be refused with %s", c.RejectionReason)
-		return
+		for _, want := range wants {
+			if errors.Is(err, want) {
+				return
+			}
+		}
+		t.Fatalf("refused with %v, want %s", err, c.RejectionReason)
 	}
 	require.NoError(t, err)
 

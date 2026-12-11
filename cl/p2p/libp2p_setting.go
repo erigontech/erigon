@@ -17,9 +17,8 @@ const (
 	gossipSubDout = 1  // topic stable mesh target out degree. // Dout must be set below Dlo, and must not exceed D / 2.
 
 	// gossip parameters
-	gossipSubMcacheLen    = 6   // number of windows to retain full messages in cache for `IWANT` responses
-	gossipSubMcacheGossip = 3   // number of windows to gossip about
-	gossipSubSeenTTL      = 550 // number of heartbeat intervals to retain message IDs
+	gossipSubMcacheLen    = 6 // number of windows to retain full messages in cache for `IWANT` responses
+	gossipSubMcacheGossip = 3 // number of windows to gossip about
 	// heartbeat interval
 	gossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
 )
@@ -39,6 +38,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 	}
 	oneSlotDuration := time.Duration(beaconConfig.SecondsPerSlot) * time.Second
 	oneEpochDuration := time.Duration(beaconConfig.SlotsPerEpoch) * oneSlotDuration
+	seenTTL := 2 * oneEpochDuration // seen_ttl of the consensus p2p spec
 
 	thresholds := &pubsub.PeerScoreThresholds{
 		GossipThreshold:             -4000,
@@ -63,11 +63,13 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		DecayInterval:               oneSlotDuration,
 		DecayToZero:                 gossip.DecayToZero,
 		RetainScore:                 100 * oneEpochDuration, // Retain for 100 epochs
+		SeenMsgTTL:                  seenTTL,
 	}
 	pubsubQueueSize := 600
 	psOpts := []pubsub.Option{
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
 		pubsub.WithMessageIdFn(p.msgId),
+		pubsub.WithSeenMessagesTTL(seenTTL),
 		pubsub.WithNoAuthor(),
 		pubsub.WithPeerOutboundQueueSize(pubsubQueueSize),
 		pubsub.WithMaxMessageSize(int(p.cfg.NetworkConfig.MaxGossipMessageSize())),
@@ -76,6 +78,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil
 }
@@ -87,6 +90,10 @@ func gossipMessageHasPriority(m *pubsub.Message) bool {
 
 // maxSubscriptionsPerRPC is above what an honest peer sends for all subnets of two fork digests.
 const maxSubscriptionsPerRPC = 500
+
+// maxOutboundSubscriptionsPerRPC keeps each RPC under the limit of peers that ignore the subscriptions of an RPC above
+// twice their topic count per fork. Every fork has at least 69 topics.
+const maxOutboundSubscriptionsPerRPC = 128
 
 // gossipTopicNames lists every gossip topic name. Gossipsub keeps each topic a peer subscribes to until it
 // disconnects, so the accepted set has to be finite. A topic missing here can be neither joined nor seen from peers.

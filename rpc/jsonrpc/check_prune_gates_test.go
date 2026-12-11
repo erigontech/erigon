@@ -146,7 +146,7 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, hexutil.Uint64(pruneGatingChainLen-1), *nonce)
 
-			values, err := apis.eth.GetStorageValues(ctx, map[common.Address][]common.Hash{testAddr: {{}}}, &selector)
+			values, err := apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
 			require.NoError(t, err)
 			require.Equal(t, []hexutil.Bytes{make([]byte, 32)}, values[testAddr])
 
@@ -168,7 +168,7 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 		_, err := apis.eth.GetBalance(ctx, testAddr, &selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, err = apis.eth.GetStorageValues(ctx, map[common.Address][]common.Hash{testAddr: {{}}}, &selector)
+		_, err = apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
 		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, belowFloor)
