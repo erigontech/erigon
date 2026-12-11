@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -312,6 +314,79 @@ func TestCheckForVisibilityRequiresAccessors(t *testing.T) {
 			require.True(t, checkForVisibility(it, tc.acc, false))
 		})
 	}
+}
+
+// TestCalcVisibleFilesLean checks build_sub and build_desc of spec/visiblefiles/VisibleFiles.lean
+// on the real calcVisibleFiles for random dirty files, and that visible files are maximal and sorted.
+func TestCalcVisibleFilesLean(t *testing.T) {
+	t.Parallel()
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		laminar := rnd.IntN(2) == 0
+		dirty := newDirtyFiles()
+		for range 1 + rnd.IntN(12) {
+			var start, end uint64
+			if laminar { // power-of-two aligned ranges are nested or disjoint, as merges make them
+				size := uint64(1) << rnd.IntN(5)
+				start = uint64(rnd.IntN(int(32/size))) * size
+				end = start + size
+			} else {
+				start = uint64(rnd.IntN(32))
+				end = start + uint64(rnd.IntN(8))
+			}
+			if rnd.IntN(10) == 0 {
+				end = start // scanDirtyFiles keeps an N-N file
+			}
+			item := newFilesItem(start, end)
+			switch rnd.IntN(8) {
+			case 0: // no decompressor: filtered out
+			case 1:
+				item.decompressor = &seg.Decompressor{}
+				item.canDelete.Store(true)
+			default:
+				item.decompressor = &seg.Decompressor{}
+			}
+			dirty.Set(item)
+		}
+		toTxNum := uint64(rnd.IntN(40))
+		var passed []*FilesItem // the theorems' input: dirty files left by the filters, in btree order
+		var ranges []string
+		dirty.Scan(func(it *FilesItem) bool {
+			if it.endTxNum <= toTxNum && checkForVisibility(it, 0, false) {
+				passed = append(passed, it)
+				ranges = append(ranges, fmt.Sprintf("%d-%d", it.startTxNum, it.endTxNum))
+			}
+			return true
+		})
+
+		visible := calcVisibleFiles(dirty, 0, nil, false, toTxNum)
+		for i, v := range visible {
+			require.True(t, slices.Contains(passed, v.src), "build_sub: %d-%d in %v", v.startTxNum, v.endTxNum, ranges)
+			require.Equal(t, [2]uint64{v.src.startTxNum, v.src.endTxNum}, [2]uint64{v.startTxNum, v.endTxNum})
+			for _, d := range passed {
+				require.False(t, v.src.isProperSubsetOf(d), "maximal: %d-%d in %v", v.startTxNum, v.endTxNum, ranges)
+			}
+			if i == 0 {
+				continue
+			}
+			prev := visible[i-1]
+			require.True(t, prev.startTxNum < v.startTxNum && prev.endTxNum < v.endTxNum,
+				"sorted: %d-%d, %d-%d in %v", prev.startTxNum, prev.endTxNum, v.startTxNum, v.endTxNum, ranges)
+			if laminar {
+				require.LessOrEqual(t, prev.endTxNum, v.startTxNum, "build_desc: %v", ranges)
+			}
+		}
+	}
+
+	t.Run("partial overlap", func(t *testing.T) {
+		// nothing checks that dirty files are nested or disjoint: both stay visible and overlap
+		dirty := newDirtyFiles()
+		dirty.Set(visibleItem(0, 4))
+		dirty.Set(visibleItem(2, 6))
+		visible := calcVisibleFiles(dirty, 0, nil, false, 6)
+		require.Len(t, visible, 2)
+		require.Equal(t, [4]uint64{0, 4, 2, 6}, [4]uint64{visible[0].startTxNum, visible[0].endTxNum, visible[1].startTxNum, visible[1].endTxNum})
+	})
 }
 
 func TestScanDirtyFilesIgnoresUnrelatedNames(t *testing.T) {
