@@ -22,6 +22,8 @@ package vm
 import (
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/cache"
@@ -47,6 +49,13 @@ type Contract struct {
 
 	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
 	jumpsWithoutAnalysis uint8
+}
+
+var jdMissCount, jdMissBytes, jdMissNanos atomic.Uint64
+
+// TakeJumpdestMissStats returns and resets the count, code bytes and time of the JUMPDEST analyses of hashed code that missed jumpDestCache.
+func TakeJumpdestMissStats() (count, bytes uint64, d time.Duration) {
+	return jdMissCount.Swap(0), jdMissBytes.Swap(0), time.Duration(jdMissNanos.Swap(0))
 }
 
 // around 64MB cache in the worst case.
@@ -117,7 +126,13 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 		}
 	}
 
+	t0 := time.Now()
 	analysis := codeBitmap(c.Code)
+	if !isCodeHashZero {
+		jdMissCount.Add(1)
+		jdMissBytes.Add(uint64(len(c.Code)))
+		jdMissNanos.Add(uint64(time.Since(t0)))
+	}
 
 	if !isCodeHashZero {
 		// content-addressed by codeHash and never unwound, so txNum is irrelevant
