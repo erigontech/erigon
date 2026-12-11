@@ -42,7 +42,7 @@ type collapseTestEvent struct {
 func TestCollapseRuleAbsentDelete(t *testing.T) {
 	rng := rand.New(rand.NewSource(19))
 	pre := witnessState(rng, witnessShape{accounts: 2, accountPrefixes: [][]byte{{1, 2}, {1, 3}}})
-	missing := craftKey(rng, 20, []byte{8}, accountNibbles)
+	missing := craftKey(rng, 20, []byte{8})
 	batch := []commitmenttest.Op{commitmenttest.DeleteAt(missing)}
 	for _, route := range []string{"untraced", "Process", "TraceCollapsesRoot"} {
 		t.Run(route, func(t *testing.T) {
@@ -105,11 +105,10 @@ func accountCollapseEvent(a, b []byte) collapseTestEvent {
 
 func storageCollapseEvent(addr, slot, other []byte) collapseTestEvent {
 	addrPath := accountNibbles(addr)
-	slotPath := slotNibbles(addr)
-	otherPath := slotPath(other)
+	otherPath := commitment.KeyToNibblizedHash(other)
 	return collapseTestEvent{
 		sibling: slices.Concat(addrPath, otherPath),
-		prefix:  slices.Concat(addrPath, commonNibblePrefix(slotPath(slot), otherPath)),
+		prefix:  slices.Concat(addrPath, commonNibblePrefix(commitment.KeyToNibblizedHash(slot), otherPath)),
 	}
 }
 
