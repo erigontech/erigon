@@ -176,14 +176,14 @@ func (l *Local) dispose(b *composepb.BatchDisposition) {
 // maxAttempts is how many failed bundles a held transaction is carried in.
 const maxAttempts = 3
 
-// eject evicts culprit, the transaction the provers refused a batch for,
-// and the rest of its nonce chain, among txs, the batch's recovered
-// transactions, and in pool. The others of txs are returned uncharged: the
+// eject evicts culprit, the transaction a batch was refused for, and the
+// rest of its nonce chain, among txs, the batch's recovered transactions,
+// and in pool. The others of txs are returned uncharged: the
 // refusal is not theirs.
 func eject(pool *HeldPool, logger log.Logger, txs []*Held, culprit *Held) []*Held {
 	in := func(tx *Held) bool { return tx.chainKey() == culprit.chainKey() && tx.Nonce >= culprit.Nonce }
 	rest := slices.DeleteFunc(slices.Clone(txs), in)
-	logger.Error("[eez] held transaction evicted: the provers refused its batch for it", "event", "eez.composer.prover.poison_ejected",
+	logger.Error("[eez] held transaction evicted: its batch was refused for it", "event", "eez.composer.prover.poison_ejected",
 		"hash", culprit.Hash, "sender", culprit.Sender, "direction", culprit.Direction, "nonce", culprit.Nonce, "retrying", len(rest))
 	for _, tx := range txs {
 		if tx != culprit && in(tx) {

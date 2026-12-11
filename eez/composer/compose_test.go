@@ -1876,6 +1876,33 @@ func TestComposeOutlivesAHungL1(t *testing.T) {
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 }
 
+// TestComposedSyncBlockWithThePostersTrigger: a trigger the poster sent
+// never runs behind the posting, which takes the poster's nonce; the batch
+// is refused for it unproven.
+func TestComposedSyncBlockWithThePostersTrigger(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	f.holdOutbound(t, 0)
+	f.holdOutbound(t, 1)
+	c, prover, _, chain := f.poster(t, nil)
+	c.cfg.Poster = trigger.Sender
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
+	require.Len(t, composed.Block.Transactions(), 5)
+	sync := composed.Block
+	chain[sync.NumberU64()] = sync
+	require.ErrorIs(t, c.settleEffects(t.Context(), c.pending, sync.Header()), errPostersTrigger)
+	c.SyncCommitted(t.Context(), sync.Header())
+	require.Empty(t, prover.proven)
+	p, ok := c.ledger.TakeFailed(0)
+	require.True(t, ok)
+	require.True(t, p.SlotSkipped)
+	require.Equal(t, trigger, p.Culprit)
+	c.local.mu.Lock()
+	a := c.local.answered[sync.NumberU64()]
+	c.local.mu.Unlock()
+	require.Equal(t, trigger.Hash, a.culprit)
+}
+
 // TestComposedSyncBlockWithAFailedDelivery: a Sync block whose delivery
 // failed is not posted, uncharged.
 func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {

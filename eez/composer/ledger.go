@@ -71,8 +71,7 @@ type Posted[T any] struct {
 	SlotSkipped bool
 	// Landed reports a posting whose receipt showed it settling.
 	Landed bool
-	// Culprit, when set, is the one of Txs the provers refused the batch
-	// for.
+	// Culprit, when set, is the one of Txs the batch was refused for.
 	Culprit T
 	// Superseded reports a batch another posting settled: no posting of it
 	// is looked for at finality.
