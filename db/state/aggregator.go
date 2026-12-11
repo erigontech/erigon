@@ -34,6 +34,8 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -55,7 +57,6 @@ import (
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
-	"github.com/erigontech/erigon/execution/commitment"
 )
 
 type Aggregator struct {
@@ -102,6 +103,8 @@ type Aggregator struct {
 
 	// To keep DB small - need move data to small files ASAP.
 	// It means goroutine which creating small files - can't be locked by merge or indexing.
+	// A build that starts a merge sets mergingFiles before it clears buildingFiles, so
+	// WaitForBuildAndMerge never sees both flags clear while a merge is still to start.
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
@@ -428,10 +431,10 @@ func (a *Aggregator) ConfigureDomains() error {
 	// opt out (e.g. one-shot genesis processing has no cross-block reuse).
 	if dbg.UseStateCache && !a.branchCacheDisabled {
 		if cd := a.d[kv.CommitmentDomain]; cd != nil && cd.branchCache == nil {
-			cd.branchCache = commitment.NewBranchCache(commitment.DefaultBranchCacheTailCapacity)
+			cd.branchCache = branchcache.NewBranchCache(branchcache.DefaultBranchCacheTailCapacity)
 			if !dbg.DisableAdaptivePin {
-				cd.adaptivePinController = commitment.NewAdaptivePinController(
-					cd.branchCache, commitment.DefaultAdaptivePinControllerConfig(), a.logger,
+				cd.adaptivePinController = branchcache.NewAdaptivePinController(
+					cd.branchCache, branchcache.DefaultAdaptivePinControllerConfig(), a.logger,
 				)
 			}
 		}
@@ -959,13 +962,16 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 	go func() {
 		defer close(res)
 
-		chkEvery := time.NewTicker(3 * time.Second)
+		chkEvery := time.NewTicker(50 * time.Millisecond)
 		defer chkEvery.Stop()
+		logEvery := time.NewTicker(3 * time.Second)
+		defer logEvery.Stop()
 		for a.buildingFiles.Load() || a.mergingFiles.Load() {
 			select {
 			case <-ctx.Done():
 				return
 			case <-chkEvery.C:
+			case <-logEvery.C:
 				a.logger.Trace("[agg] waiting for files",
 					"buildingFiles", a.buildingFiles.Load(),
 					"mergingFiles", a.mergingFiles.Load())
@@ -1203,12 +1209,14 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			a.onFilesChange(nil)
 		}
 
-		if doMerge {
-			a.background.TryGo(func() {
-				if err := a.mergeLoop(ctx); err != nil {
+		if doMerge && a.tryStartMerge() {
+			if !a.background.TryGo(func() {
+				if err := a.runMergeLoop(ctx); err != nil {
 					panic(err)
 				}
-			})
+			}) {
+				a.mergingFiles.Store(false)
+			}
 		}
 	})
 	if !started {
@@ -1256,14 +1264,19 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 		return nil
 	}
 	defer a.background.Done()
-	return a.mergeLoop(ctx)
+	if !a.tryStartMerge() {
+		return nil
+	}
+	return a.runMergeLoop(ctx)
 }
 
-func (a *Aggregator) mergeLoop(ctx context.Context) (err error) {
-	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
-		return nil // currently merging or merge is prohibited
-	}
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off.
+func (a *Aggregator) tryStartMerge() bool {
+	return !dbg.NoMerge() && a.mergingFiles.CompareAndSwap(false, true)
+}
 
+// runMergeLoop must be called after a successful tryStartMerge and clears mergingFiles on return.
+func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	// Pin worker counts for the duration of the merge; mergeFiles reads
 	// per-domain CompressorCfg.Workers that ExecV3's Preset* calls would race.
 	a.LockWorkersEditing()
@@ -2390,13 +2403,13 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 			a.onFilesChange(nil)
 		}
-		if !doMerge {
+		if !doMerge || !a.tryStartMerge() {
 			close(fin)
 			return
 		}
 		merged := a.background.TryGo(func() {
 			defer close(fin)
-			if err := a.mergeLoop(a.ctx); err != nil {
+			if err := a.runMergeLoop(a.ctx); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					return
 				}
@@ -2404,6 +2417,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		})
 		if !merged {
+			a.mergingFiles.Store(false)
 			close(fin)
 			return
 		}
@@ -2696,8 +2710,8 @@ func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
 	return ac
 }
 
-// BranchCache attached to the commitment domain (implements commitment.BranchCacheProvider).
-func (at *AggregatorRoTx) BranchCache() *commitment.BranchCache {
+// BranchCache attached to the commitment domain (implements branchcache.BranchCacheProvider).
+func (at *AggregatorRoTx) BranchCache() *branchcache.BranchCache {
 	if at.d[kv.CommitmentDomain] == nil {
 		return nil
 	}
@@ -2705,8 +2719,8 @@ func (at *AggregatorRoTx) BranchCache() *commitment.BranchCache {
 }
 
 // AdaptivePinController attached to the commitment domain (implements
-// commitment.AdaptivePinControllerProvider).
-func (at *AggregatorRoTx) AdaptivePinController() *commitment.AdaptivePinController {
+// branchcache.AdaptivePinControllerProvider).
+func (at *AggregatorRoTx) AdaptivePinController() *branchcache.AdaptivePinController {
 	if at.d[kv.CommitmentDomain] == nil {
 		return nil
 	}
@@ -2911,7 +2925,7 @@ func (at *AggregatorRoTx) GetLatest(domain kv.Domain, k []byte, tx kv.Tx, opts k
 	if metrics != nil && dbg.KVReadLevelledMetrics {
 		metrics.UpdateFileReadsUnique(domain, k, start)
 	}
-	v, err = at.replaceShortenedKeysInBranch(k, commitment.BranchData(v), fileStartTxNum, fileEndTxNum)
+	v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	step = kv.Step(fileEndTxNum / at.StepSize())
 	if err == nil {
 		at.cacheLatestBranch(cacheBranch, k, v, step, tx)
@@ -2936,7 +2950,7 @@ func (at *AggregatorRoTx) DebugGetLatestFromDB(domain kv.Domain, key []byte, tx 
 func (at *AggregatorRoTx) DebugGetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	v, found, fileStartTxNum, fileEndTxNum, err = at.d[domain].debugGetLatestFromFiles(k, maxTxNum)
 	if domain == kv.CommitmentDomain && found {
-		v, err = at.replaceShortenedKeysInBranch(k, commitment.BranchData(v), fileStartTxNum, fileEndTxNum)
+		v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	}
 	return
 }
@@ -2953,7 +2967,7 @@ func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo 
 	defer logEvery.Stop()
 
 	for idx, d := range at.d {
-		var expandBranch func([]byte, commitment.BranchData, uint64, uint64) (commitment.BranchData, error)
+		var expandBranch func([]byte, branch.BranchData, uint64, uint64) (branch.BranchData, error)
 		if kv.Domain(idx) == kv.CommitmentDomain {
 			expandBranch = at.replaceShortenedKeysInBranch
 		}

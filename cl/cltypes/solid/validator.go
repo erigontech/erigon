@@ -37,15 +37,84 @@ import (
 // WithdrawableEpoch 8
 //
 // total: 121
-const validatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
+const ValidatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
 
 // The Validator type represents an Ethereum 2.0 validator.
 // It is stored as a flat buffer, which is a serialized representation of the struct.
 // A flat buffer enables efficient read and write operations, as well as memory storage, without the need for serialization or deserialization.
 type Validator []byte
 
+// ValidatorView is a read-only window onto registry storage. It aliases the
+// registry, so it is not a stable snapshot; use Clone for an owned copy.
+type ValidatorView struct{ b []byte }
+
+func (v Validator) View() ValidatorView {
+	return ValidatorView{b: v}
+}
+
+func (v ValidatorView) Clone() Validator {
+	return append(Validator(nil), v.b...)
+}
+
+func (v ValidatorView) HashSSZ() ([32]byte, error) {
+	return Validator(v.b).HashSSZ()
+}
+
+func (v ValidatorView) EncodeSSZ(dst []byte) ([]byte, error) {
+	return append(dst, v.b...), nil
+}
+
+func (v ValidatorView) PublicKey() [48]byte {
+	return Validator(v.b).PublicKey()
+}
+
+// PublicKeyBytes aliases the registry: callers must not write to it, and it is valid only until the state is next written.
+func (v ValidatorView) PublicKeyBytes() []byte {
+	return v.b[:48:48]
+}
+
+func (v ValidatorView) WithdrawalCredentials() common.Hash {
+	return Validator(v.b).WithdrawalCredentials()
+}
+
+func (v ValidatorView) EffectiveBalance() uint64 {
+	return Validator(v.b).EffectiveBalance()
+}
+
+func (v ValidatorView) Slashed() bool {
+	return Validator(v.b).Slashed()
+}
+
+func (v ValidatorView) ActivationEligibilityEpoch() uint64 {
+	return Validator(v.b).ActivationEligibilityEpoch()
+}
+
+func (v ValidatorView) ActivationEpoch() uint64 {
+	return Validator(v.b).ActivationEpoch()
+}
+
+func (v ValidatorView) ExitEpoch() uint64 {
+	return Validator(v.b).ExitEpoch()
+}
+
+func (v ValidatorView) WithdrawableEpoch() uint64 {
+	return Validator(v.b).WithdrawableEpoch()
+}
+
+func (v ValidatorView) Active(epoch uint64) bool {
+	return Validator(v.b).Active(epoch)
+}
+
+func (v ValidatorView) IsSlashable(epoch uint64) bool {
+	return Validator(v.b).IsSlashable(epoch)
+}
+
+func (v ValidatorView) MarshalJSON() ([]byte, error) {
+	return Validator(v.b).MarshalJSON()
+}
+
 func NewValidator() Validator {
-	return make([]byte, validatorSize)
+	return make([]byte, ValidatorSize)
 }
 
 // NewValidatorFromParameters creates a new Validator object from the provided parameters.
@@ -113,10 +182,6 @@ func (v Validator) PublicKey() (o [48]byte) {
 	return
 }
 
-func (v Validator) PublicKeyBytes() (o []byte) {
-	return v[:48]
-}
-
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
 	copy(o[:], v[48:80])
 	return
@@ -175,10 +240,6 @@ func (v Validator) SetWithdrawalCredentials(o common.Hash) {
 
 func (v Validator) SetEffectiveBalance(i uint64) {
 	binary.LittleEndian.PutUint64(v[80:88], i)
-}
-
-func (v Validator) SetEffectiveBalanceFromBytes(b []byte) {
-	copy(v[80:88], b)
 }
 
 func (v Validator) SetSlashed(b bool) {

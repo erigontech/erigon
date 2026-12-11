@@ -30,9 +30,9 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-// A remote txn that never reaches a sub-pool still allocates a sender id, and
-// the only eviction walks p.deletedTxns, which such a txn never enters. Without
-// a sweep, one peer can grow senderIDs/senderID2Addr for the process lifetime.
+// New submissions rejected before insertion never reach p.deletedTxns, so flush
+// cannot reclaim their sender IDs. Admission must release unused IDs or a peer
+// can grow both sender maps indefinitely by submitting from new addresses.
 func TestProcessRemoteTxnsDoesNotLeakSenderIDsForRejectedTxns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -64,8 +64,8 @@ func TestProcessRemoteTxnsDoesNotLeakSenderIDsForRejectedTxns(t *testing.T) {
 		"senderID2Addr must be swept in step with senderIDs")
 }
 
-// The same defect on the local path: AddLocalTxns registers senders, then
-// validateTxns can reject every txn.
+// Local submission also registers senders before it knows whether any input
+// from those senders will enter the pool.
 func TestAddLocalTxnsDoesNotLeakSenderIDsForRejectedTxns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -100,8 +100,8 @@ func TestAddLocalTxnsReleasesPrecheckedSenderOnCancellation(t *testing.T) {
 	ctx, pool, frameSender := keyedFramePoolEnv(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Frame simulation runs after the SetCode precheck allocates a sender ID
-	// and before admission gets a chance to clean up unused IDs.
+	// Cancel between the SetCode precheck and the final admission pass. Any
+	// unused sender ID left by the precheck would still be present on return.
 	pool.ethBackend.(*frameValidationBackend).onValidate = cancel
 
 	setCodeSender := common.Address{2}

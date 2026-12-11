@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -26,7 +27,7 @@ import (
 const benchRegistrySize = 200_000
 
 func benchRegistry() (*solid.ValidatorSet, solid.Uint64ListSSZ) {
-	validators := solid.NewValidatorSetWithLength(benchRegistrySize, benchRegistrySize)
+	validators := solid.NewValidatorSetWithLength(benchRegistrySize, benchRegistrySize, false)
 	balances := solid.NewUint64ListSSZ(benchRegistrySize)
 	for range benchRegistrySize {
 		balances.Append(32_000_000_000)
@@ -71,5 +72,20 @@ func BenchmarkResponseValidatorsBalancesFiltered(b *testing.B) {
 				responseValidatorsBalances(filter, balances, false, false)
 			}
 		})
+	}
+}
+
+type discardResponseWriter struct{ header http.Header }
+
+func (d discardResponseWriter) Header() http.Header         { return d.header }
+func (d discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d discardResponseWriter) WriteHeader(int)             {}
+
+func BenchmarkResponseValidatorsAll(b *testing.B) {
+	validators, balances := benchRegistry()
+	w := discardResponseWriter{http.Header{}}
+	b.ReportAllocs()
+	for b.Loop() {
+		responseValidators(w, nil, nil, 0, balances, validators, false, false)
 	}
 }

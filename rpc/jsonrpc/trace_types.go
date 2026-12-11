@@ -144,12 +144,13 @@ func (t *ParityTrace) marshalFastJSONTo(s *jsonstream.Stream) {
 func writeIntElem(s *jsonstream.Stream, v *int) { s.Int(int64(*v)) }
 
 type CallTraceAction struct {
-	From     common.Address `json:"from"`
-	CallType string         `json:"callType"`
-	Gas      hexutil.U256   `json:"gas"`
-	Input    hexutil.Bytes  `json:"input"`
-	To       common.Address `json:"to"`
-	Value    hexutil.U256   `json:"value"`
+	From     common.Address  `json:"from"`
+	CallType string          `json:"callType"`
+	Gas      hexutil.U256    `json:"gas"`
+	StateGas *hexutil.Uint64 `json:"stateGasReservoir,omitempty"`
+	Input    hexutil.Bytes   `json:"input"`
+	To       common.Address  `json:"to"`
+	Value    hexutil.U256    `json:"value"`
 }
 
 func (a *CallTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
@@ -161,6 +162,9 @@ func (a *CallTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
 	ethjson.Data(s, "from", a.From[:])
 	s.Field("callType").WriteString(a.CallType)
 	ethjson.Quantity256(s, "gas", (*uint256.Int)(&a.Gas))
+	if a.StateGas != nil {
+		ethjson.Quantity(s, "stateGasReservoir", *a.StateGas)
+	}
 	ethjson.Data(s, "input", a.Input)
 	ethjson.Data(s, "to", a.To[:])
 	ethjson.Quantity256(s, "value", (*uint256.Int)(&a.Value))
@@ -186,7 +190,7 @@ func (a *CreateTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
 	s.Field("creationMethod").WriteString(a.CreationMethod)
 	ethjson.Quantity256(s, "gas", (*uint256.Int)(&a.Gas))
 	if a.StateGas != nil {
-		jsonstream.Text(s, "stateGasReservoir", a.StateGas)
+		ethjson.Quantity(s, "stateGasReservoir", *a.StateGas)
 	}
 	ethjson.Data(s, "init", a.Init)
 	ethjson.Quantity256(s, "value", (*uint256.Int)(&a.Value))
@@ -290,7 +294,9 @@ func (t ParityTrace) String() string {
 	//ret.WriteString(fmt.Sprintf("Action.To: %s\n", t.Action.To))
 	//ret.WriteString(fmt.Sprintf("Action.Value: %s\n", t.Action.Value))
 	ret.WriteString(fmt.Sprintf("BlockHash: %v\n", t.BlockHash))
-	ret.WriteString(fmt.Sprintf("BlockNumber: %d\n", t.BlockNumber))
+	if t.BlockNumber != nil {
+		ret.WriteString(fmt.Sprintf("BlockNumber: %d\n", *t.BlockNumber))
+	}
 	//ret.WriteString(fmt.Sprintf("Result.Address: %s\n", t.Result.Address))
 	//ret.WriteString(fmt.Sprintf("Result.Code: %s\n", t.Result.Code))
 	//ret.WriteString(fmt.Sprintf("Result.GasUsed: %s\n", t.Result.GasUsed))
@@ -298,7 +304,9 @@ func (t ParityTrace) String() string {
 	ret.WriteString(fmt.Sprintf("Subtraces: %d\n", t.Subtraces))
 	ret.WriteString(fmt.Sprintf("TraceAddress: %v\n", t.TraceAddress))
 	ret.WriteString(fmt.Sprintf("TransactionHash: %v\n", t.TransactionHash))
-	ret.WriteString(fmt.Sprintf("TransactionPosition: %d\n", t.TransactionPosition))
+	if t.TransactionPosition != nil {
+		ret.WriteString(fmt.Sprintf("TransactionPosition: %d\n", *t.TransactionPosition))
+	}
 	ret.WriteString(fmt.Sprintf("Type: %s\n", t.Type))
 	return ret.String()
 }

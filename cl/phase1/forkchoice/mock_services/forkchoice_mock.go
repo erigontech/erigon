@@ -43,6 +43,7 @@ import (
 )
 
 type ForkChoiceStorageMock struct {
+	HeadLate                              bool
 	PreparationImports                    forkchoice.PayloadPreparationImports
 	ProposerLookaheadVal                  solid.Uint64VectorSSZ
 	AttestationDataFn                     func(common.Hash, uint64) (solid.AttestationData, bool)
@@ -59,13 +60,19 @@ type ForkChoiceStorageMock struct {
 	HeadVal                               common.Hash
 	HeadSlotVal                           uint64
 	HeadPayloadStatusVal                  cltypes.PayloadStatus
+	lastExecutionHead                     atomic.Value
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
+	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
+	ViewNextEpochStateFn                  func(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error)
+	NextEpochStateParentRoot              common.Hash
+	NextEpochState                        *state.CachingBeaconState
 	ViewCurrentStateAtBlockRootFn         func(common.Hash, func(*state.CachingBeaconState) error) error
 	HighestSeenVal                        uint64
+	StallObservedVal                      bool
 	// HighestImportedDescendantVal is the slot of the highest imported descendant of any root,
 	// unless HasImportedDescendantAfterFn is set.
 	HighestImportedDescendantVal uint64
@@ -125,7 +132,8 @@ type ForkChoiceStorageMock struct {
 	ReadEnvelopeFromDiskFunc                           func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
-	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error)
+	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
+	ResolveTargetCommitteesFn                          func(target solid.Checkpoint, claimBuild func() bool) (forkchoice.TargetCommitteeView, error)
 
 	Pool pool.OperationsPool
 
@@ -185,8 +193,8 @@ func makeSyncContributionPoolMock(t *testing.T) sync_contribution_pool.SyncContr
 	u := map[syncContributionKey]*cltypes.Contribution{}
 	pool := syncpoolmock.NewMockSyncContributionPool(ctrl)
 	pool.EXPECT().
-		AddSyncContribution(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+		AddSyncContribution(gomock.Any()).
+		DoAndReturn(func(contribution *cltypes.Contribution) error {
 			key := syncContributionKey{
 				slot:              contribution.Slot,
 				subcommitteeIndex: contribution.SubcommitteeIndex,
@@ -359,6 +367,10 @@ func (f *ForkChoiceStorageMock) GetEth1Hash(eth2Root common.Hash) common.Hash {
 	return common.Hash{}
 }
 
+func (f *ForkChoiceStorageMock) GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash) {
+	return finalizedFallback, safeFallback
+}
+
 func (f *ForkChoiceStorageMock) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	return f.GetEth1Hash(eth2Root)
 }
@@ -371,15 +383,26 @@ func (f *ForkChoiceStorageMock) HeadStateHasTargetShuffling(*state.CachingBeacon
 	return !f.HeadLacksTargetShuffling
 }
 
-func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 	if f.TargetBeaconCommitteeFn == nil {
 		return nil, 0, errors.New("target beacon committee not implemented")
 	}
 	return f.TargetBeaconCommitteeFn(target, slot, committeeIndex, claimBuild)
 }
 
+func (f *ForkChoiceStorageMock) ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (forkchoice.TargetCommitteeView, error) {
+	if f.ResolveTargetCommitteesFn == nil {
+		return nil, errors.New("target committee view not implemented")
+	}
+	return f.ResolveTargetCommitteesFn(target, claimBuild)
+}
+
 func (f *ForkChoiceStorageMock) HighestSeen() uint64 {
 	return f.HighestSeenVal
+}
+
+func (f *ForkChoiceStorageMock) StallObserved(uint64) bool {
+	return f.StallObservedVal
 }
 
 func (f *ForkChoiceStorageMock) HasImportedDescendantAfter(root common.Hash, slot uint64) bool {
@@ -418,6 +441,21 @@ func (f *ForkChoiceStorageMock) GetStateAtBlockRoot(blockRoot common.Hash) (*sta
 
 func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, _ *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	return f.GetStateAtBlockRoot(blockRoot)
+}
+
+func (f *ForkChoiceStorageMock) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, func(), error) {
+	st, err := f.GetStateAtBlockRoot(blockRoot)
+	return st, func() {}, err
+}
+
+func (f *ForkChoiceStorageMock) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	if f.ViewNextEpochStateFn != nil {
+		return f.ViewNextEpochStateFn(parentRoot, slot, fn)
+	}
+	if f.NextEpochState == nil || f.NextEpochStateParentRoot != parentRoot || f.NextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.NextEpochState)
 }
 
 func (f *ForkChoiceStorageMock) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {
@@ -480,7 +518,7 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
-	test bool,
+	test, validateKnown bool,
 ) error {
 	f.Pool.AttesterSlashingsPool.Insert(
 		pool.ComputeKeyForAttesterSlashing(attesterSlashing),
@@ -728,6 +766,8 @@ func (f *ForkChoiceStorageMock) HasBlockChildAtOrAfter(blockRoot common.Hash, sl
 	return false
 }
 
+func (f *ForkChoiceStorageMock) IsHeadLate(common.Hash) bool { return f.HeadLate }
+
 func (f *ForkChoiceStorageMock) HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool {
 	for root, header := range f.Headers {
 		if root != exceptRoot && header != nil && header.Slot == slot && header.ProposerIndex == proposerIndex {
@@ -871,6 +911,29 @@ func (f *ForkChoiceStorageMock) GetHeadNode() (forkchoice.ForkChoiceNode, uint64
 	return forkchoice.ForkChoiceNode{Root: f.HeadVal, PayloadStatus: f.HeadPayloadStatusVal}, f.HeadSlotVal, nil
 }
 
+func (f *ForkChoiceStorageMock) GetHeadExecutionHash(head forkchoice.ForkChoiceNode) common.Hash {
+	return f.GetEth1Hash(head.Root)
+}
+
+func (f *ForkChoiceStorageMock) LockExecutionHead(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
+func (f *ForkChoiceStorageMock) TryLockExecutionHead() (func(), bool) {
+	return func() {}, true
+}
+
+func (f *ForkChoiceStorageMock) RecordExecutionHead(hash common.Hash, fcuErr error) {
+	if forkchoice.ForkChoiceUpdateApplied(fcuErr) {
+		f.lastExecutionHead.Store(hash)
+	}
+}
+
+func (f *ForkChoiceStorageMock) LastExecutionHead() common.Hash {
+	hash, _ := f.lastExecutionHead.Load().(common.Hash)
+	return hash
+}
+
 func (f *ForkChoiceStorageMock) TryGetHeadNode() (forkchoice.ForkChoiceNode, bool) {
 	if f.TryGetHeadNodeFn != nil {
 		return f.TryGetHeadNodeFn()
@@ -919,7 +982,7 @@ func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(
 }
 
 // func (f *ForkChoiceStorageMock) OnSignedContributionAndProof(signedContribution *cltypes.SignedContributionAndProof, test bool) error {
-// 	f.SyncContributionPool.AddSyncContribution(nil, signedContribution.Message.Contribution)
+// 	f.SyncContributionPool.AddSyncContribution(signedContribution.Message.Contribution)
 // 	return nil
 // }
 
@@ -941,8 +1004,23 @@ func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
 	return f.IsRootOptimisticVal
 }
 
+func (f *ForkChoiceStorageMock) IsNodeOptimistic(node forkchoice.ForkChoiceNode) bool {
+	if f.IsNodeOptimisticFn != nil {
+		return f.IsNodeOptimisticFn(node)
+	}
+	return f.IsRootOptimistic(node.Root)
+}
+
 func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
 	return false
+}
+
+func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
+	head, _, err := f.GetHeadNode()
+	if err != nil || head.Root != root {
+		return false, false
+	}
+	return f.IsNodeOptimistic(head), true
 }
 
 func (f *ForkChoiceStorageMock) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {

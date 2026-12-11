@@ -19,9 +19,11 @@ package execmoduletester
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/remotedbserver"
@@ -40,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/notifications"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -168,7 +170,7 @@ func newReorgChains(t *testing.T, canonicalLen, sideLen int, opts ...Option) (*E
 
 func subscribeStateChangeHeads(t *testing.T, m *ExecModuleTester) func(common.Hash) *remoteproto.StateChangeBatch {
 	batches := make(chan *remoteproto.StateChangeBatch, 16)
-	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{}, grpc.WaitForReady(true))
+	stream, err := m.stateChangesClient.StateChanges(t.Context(), &remoteproto.StateChangeRequest{WithStorage: true}, grpc.WaitForReady(true))
 	require.NoError(t, err)
 	go func() {
 		for {
@@ -341,7 +343,7 @@ func TestReorgAccountNotificationAcrossSteps(t *testing.T) {
 	}))
 }
 
-func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
+func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -349,27 +351,17 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(1)
 	frameSender := common.Address{0xcc}
-	data := make([]byte, 72)
-	data[0], data[39], data[71] = 1, 1, 2
 	frame := &types.FrameTransaction{
 		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: frameSender,
-		Frames: []types.Frame{
-			{Mode: types.FrameVerify, Target: &types.FrameRecentRootVerifier, Data: data, Limits: mdgas.MdGas{Execution: 20_000}},
-			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-		},
-		Fees: types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
+		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
+		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}
-	refs := protocol.FrameTransactionRecentRoots(frame)
-	require.Len(t, refs, 1)
 	m := New(t, WithKey(key), WithGenesisSpec(&types.Genesis{
-		Config: cfg, SlotNumber: common.NewUint64(0),
+		Config: cfg,
 		Alloc: types.GenesisAlloc{
 			sender:      {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 			contract:    {Balance: big.NewInt(1)},
 			frameSender: {Balance: big.NewInt(1_000_000_000_000_000_000), Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
-			types.FrameRecentRootVerifier: {Code: protocol.RecentRootCode, Storage: map[common.Hash]common.Hash{
-				refs[0].StorageKey: refs[0].EntryHash,
-			}},
 		},
 	}))
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
@@ -432,7 +424,7 @@ func TestReorgCodeRollbackPreservesRecentRoots(t *testing.T) {
 	batch := waitForBatchWithHead(side.TopBlock.Hash())
 	require.NoError(t, pool.OnNewBlock(ctx, batch, txpool.TxnSlots{}, txpool.TxnSlots{}, txpool.TxnSlots{}))
 	hash := frame.Hash()
-	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the recent-root transaction pooled")
+	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the frame transaction pooled")
 	require.False(t, batch.StateChangesIncomplete, "a streamed code rollback must preserve unrelated frame validations")
 	var restored *remoteproto.AccountChange
 	for _, change := range batch.ChangeBatch {
@@ -876,30 +868,15 @@ func TestBelowFinalityForkchoiceKeepsPendingNotifications(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 	m.ExecModule.WaitIdle(t.Context())
 
-	header := types.CopyHeader(chain.TopBlock.HeaderNoCopy())
-	header.Root[0] ^= 1
-	badTip := types.NewBlockFromNetwork(header, chain.TopBlock.Body(), chain.TopBlock.BlockAccessListSidecar())
-	blocks := append([]*types.Block(nil), chain.Blocks[2:]...)
-	blocks[len(blocks)-1] = badTip
-	status, err := m.InsertBlocks(t.Context(), blocks)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-	fcu, err = m.UpdateForkChoice(t.Context(), badTip.Header())
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
-	m.ExecModule.WaitIdle(t.Context())
-
+	committed := rejectBadTipCatchup(t, m, chain, 2)
 	retained := append([]notifications.StateChange(nil), m.Notifications.Accumulator.Changes()...)
 	require.NotEmpty(t, retained)
-	var committed uint64
-	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		committed, err = stages.GetStageProgress(tx, stages.Finish)
-		require.Equal(t, badTip.Hash(), rawdb.ReadCurrentHeader(tx).Hash(), "the rejected catch-up left its requested head marker")
-		return err
-	}))
 	require.Greater(t, committed, uint64(2))
-	require.Less(t, committed, badTip.NumberU64())
+	require.Less(t, committed, chain.TopBlock.NumberU64())
+	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+		require.Equal(t, chain.Blocks[committed-1].Hash(), rawdb.ReadCurrentHeader(tx).Hash())
+		return nil
+	}))
 	fcu, err = m.UpdateForkChoice(t.Context(), chain.Blocks[0].Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
@@ -918,19 +895,14 @@ func TestBelowFinalityForkchoiceKeepsPendingNotifications(t *testing.T) {
 	require.Empty(t, m.Notifications.Accumulator.Changes())
 }
 
-func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
-	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
-	chain, err := m.GenerateChain(100, nil)
-	require.NoError(t, err)
-	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
-	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), chain.Blocks[:2]))
-	m.ExecModule.WaitIdle(t.Context())
-	waitForBatchWithHead(chain.Blocks[1].Hash())
-
+// rejectBadTipCatchup inserts chain.Blocks[from:] with an invalid tip, runs a catch-up forkchoice to it that
+// fails with BadBlock, and returns the last committed block.
+func rejectBadTipCatchup(t *testing.T, m *ExecModuleTester, chain *blockgen.ChainPack, from int) uint64 {
+	t.Helper()
 	header := types.CopyHeader(chain.TopBlock.HeaderNoCopy())
 	header.Root[0] ^= 1
 	badTip := types.NewBlockFromNetwork(header, chain.TopBlock.Body(), chain.TopBlock.BlockAccessListSidecar())
-	blocks := append([]*types.Block(nil), chain.Blocks[2:]...)
+	blocks := append([]*types.Block(nil), chain.Blocks[from:]...)
 	blocks[len(blocks)-1] = badTip
 	status, err := m.InsertBlocks(t.Context(), blocks)
 	require.NoError(t, err)
@@ -946,12 +918,25 @@ func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
 		committed, err = stages.GetStageProgress(tx, stages.Finish)
 		return err
 	}))
+	return committed
+}
+
+func TestRejectedHeadOnlyCatchupRetainsHeaderRange(t *testing.T) {
+	m := New(t, WithStepSize(16), WithLoopBlockLimit(8))
+	chain, err := m.GenerateChain(100, nil)
+	require.NoError(t, err)
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), chain.Blocks[:2]))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(chain.Blocks[1].Hash())
+
+	committed := rejectBadTipCatchup(t, m, chain, 2)
 	require.Greater(t, committed, uint64(10))
 	require.Greater(t, m.Notifications.Accumulator.Changes()[0].BlockHeight, uint64(3), "catch-up must omit individual block changes")
 	headers, unsubscribe := m.Notifications.Events.AddHeaderSubscription()
 	t.Cleanup(unsubscribe)
 	accepted := chain.Blocks[committed-1]
-	fcu, err = m.UpdateForkChoice(t.Context(), accepted.Header())
+	fcu, err := m.UpdateForkChoice(t.Context(), accepted.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 	m.ExecModule.WaitIdle(t.Context())
@@ -969,29 +954,21 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			sameHead := name == "committed head"
 			m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
 			waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+
+			// Removed logs come from receipts cached while the old branch was canonical.
+			logs, unsubscribeLogs := m.Notifications.Events.AddLogsSubscription()
+			t.Cleanup(unsubscribeLogs)
+			m.Notifications.Events.EmptyLogSubscription(false)
+			receipts, unsubscribeReceipts := m.Notifications.Events.AddReceiptsSubscription()
+			t.Cleanup(unsubscribeReceipts)
+			m.Notifications.Events.EmptyReceiptSubscription(false)
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
 			m.ExecModule.WaitIdle(t.Context())
-			waitForBatchWithHead(canonical.TopBlock.Hash())
+			oldTip := canonical.TopBlock.Hash()
+			waitForBatchWithHead(oldTip)
+			require.Equal(t, 1, collectReorgSubscriptions(nil, logs, receipts).logCount(oldTip, false))
 
-			header := types.CopyHeader(side.TopBlock.HeaderNoCopy())
-			header.Root[0] ^= 1
-			badTip := types.NewBlockFromNetwork(header, side.TopBlock.Body(), side.TopBlock.BlockAccessListSidecar())
-			blocks := append([]*types.Block(nil), side.Blocks[1:]...)
-			blocks[len(blocks)-1] = badTip
-			status, err := m.InsertBlocks(t.Context(), blocks)
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-			fcu, err := m.UpdateForkChoice(t.Context(), badTip.Header())
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
-			m.ExecModule.WaitIdle(t.Context())
-
-			var committed uint64
-			require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-				var err error
-				committed, err = stages.GetStageProgress(tx, stages.Finish)
-				return err
-			}))
+			committed := rejectBadTipCatchup(t, m, side, 1)
 			require.Greater(t, committed, canonical.TopBlock.NumberU64(), "catch-up must commit before the rejected cycle")
 			require.Less(t, committed, side.TopBlock.NumberU64()-1, "the failed cycle must also contain a valid, uncommitted block")
 			changes := m.Notifications.Accumulator.Changes()
@@ -1009,11 +986,11 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			if sameHead {
 				newHead = side.Blocks[committed-1]
 			} else {
-				status, err = m.InsertBlocks(t.Context(), []*types.Block{newHead})
+				status, err := m.InsertBlocks(t.Context(), []*types.Block{newHead})
 				require.NoError(t, err)
 				require.Equal(t, execmodule.ExecutionStatusSuccess, status)
 			}
-			fcu, err = m.UpdateForkChoice(t.Context(), newHead.Header())
+			fcu, err := m.UpdateForkChoice(t.Context(), newHead.Header())
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 			m.ExecModule.WaitIdle(t.Context())
@@ -1031,16 +1008,146 @@ func TestRejectedCatchupForkchoiceKeepsCommittedNotifications(t *testing.T) {
 			for _, block := range side.Blocks[1:newHead.NumberU64()] {
 				wantHeaders = append(wantHeaders, block.Hash())
 			}
-			got := collectReorgSubscriptions(headers, nil, nil)
+			got := collectReorgSubscriptions(headers, logs, receipts)
 			require.Equal(t, wantHeaders, got.headerHashes(t), "headers from committed catch-up cycles must also be delivered")
+			require.Equal(t, 1, got.logCount(oldTip, true), "the old tip's log must be announced as removed")
+			require.Zero(t, got.logCount(oldTip, false))
+			replacement := side.Blocks[1]
+			require.Equal(t, 1, got.logCount(replacement.Hash(), false))
+			require.Equal(t, 1, got.receiptCount(replacement.Hash(), replacement.Transactions()[0].Hash()))
+			require.Equal(t, 1, got.logCount(newHead.Hash(), false))
+			require.Equal(t, 1, got.receiptCount(newHead.Hash(), newHead.Transactions()[0].Hash()))
 
 			fcu, err = m.UpdateForkChoice(t.Context(), newHead.Header())
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
 			m.ExecModule.WaitIdle(t.Context())
 			require.Empty(t, m.Notifications.Accumulator.Changes())
-			require.Empty(t, collectReorgSubscriptions(headers, nil, nil).headers, "repeated forkchoice must not repeat delivered headers")
+			require.Equal(t, &reorgSubscriptions{}, collectReorgSubscriptions(headers, logs, receipts), "repeated forkchoice must not repeat notifications")
+			if !sameHead {
+				return
+			}
+
+			// An empty child at a reused height exposes receipts left by the discarded block.
+			child, err := m.GenerateChainFrom(newHead, 1, nil)
+			require.NoError(t, err)
+			require.Empty(t, child.TopBlock.Transactions())
+			insertAndSwitchTo(t, m, child.Blocks)
+			waitForBatchWithHead(child.TopBlock.Hash())
+			got = collectReorgSubscriptions(nil, logs, receipts)
+			require.Empty(t, got.receipts, "an empty block must not announce receipts")
+			require.Empty(t, got.logs, "an empty block must not announce logs")
 		})
+	}
+}
+
+func TestRejectedCatchupCycleDropsUncommittedReceipts(t *testing.T) {
+	m, canonical, side := newReorgChains(t, 2, 27, WithStepSize(16), WithLoopBlockLimit(8))
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), side.Blocks[:1]))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(side.Blocks[0].Hash())
+	logs, unsubscribe := m.Notifications.Events.AddLogsSubscription()
+	t.Cleanup(unsubscribe)
+	m.Notifications.Events.EmptyLogSubscription(false)
+
+	committed := rejectBadTipCatchup(t, m, side, 1)
+	require.Greater(t, committed, uint64(2), "catch-up must commit before the rejected cycle")
+	require.Less(t, committed, side.TopBlock.NumberU64()-1, "the failed cycle must also contain a valid, uncommitted block")
+	var uncommitted []uint64
+	for bn := committed + 1; bn < side.TopBlock.NumberU64(); bn++ {
+		uncommitted = append(uncommitted, bn)
+	}
+	require.Equal(t, uncommitted, m.Notifications.RecentReceipts.Missing(committed+1, side.TopBlock.NumberU64()), "receipts of the failed cycle must not stay cached")
+
+	a2 := canonical.Blocks[1]
+	status, err := m.InsertBlocks(t.Context(), []*types.Block{a2})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err := m.UpdateForkChoice(t.Context(), a2.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(a2.Hash())
+
+	got := collectReorgSubscriptions(nil, logs, nil)
+	for _, block := range side.Blocks[1:committed] {
+		require.Equal(t, 1, got.logCount(block.Hash(), true), "committed block %d", block.NumberU64())
+	}
+	for _, block := range side.Blocks[committed:] {
+		require.Zero(t, got.logCount(block.Hash(), true), "never committed block %d", block.NumberU64())
+	}
+}
+
+type failingCommitDB struct {
+	kv.TemporalRwDB
+	fail *atomic.Bool
+}
+
+func (db failingCommitDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
+	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx) //nolint:gocritic // The caller owns the returned transaction.
+	if err != nil {
+		return nil, err
+	}
+	return failingCommitTx{tx, db.fail}, nil
+}
+
+func (db failingCommitDB) Agg() any { return db.TemporalRwDB.(interface{ Agg() any }).Agg() }
+
+type failingCommitTx struct {
+	kv.TemporalRwTx
+	fail *atomic.Bool
+}
+
+func (tx failingCommitTx) Commit() error {
+	if tx.fail.Load() {
+		return errors.New("injected commit failure")
+	}
+	return tx.TemporalRwTx.Commit()
+}
+
+// The final commit of a catch-up forkchoice fails after its notifications were sent: they must not be sent again.
+func TestCatchupFinalCommitFailureSendsRemovedLogsOnce(t *testing.T) {
+	var armed, fail atomic.Bool
+	m, canonical, side := newReorgChains(t, 3, 28, WithStepSize(16), WithLoopBlockLimit(8),
+		WithExecModuleDBWrap(func(db kv.TemporalRwDB) kv.TemporalRwDB { return failingCommitDB{db, &fail} }),
+		WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionCommitReady && armed.Load() {
+				fail.Store(true)
+			}
+		}))
+	waitForBatchWithHead := subscribeStateChangeHeads(t, m)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), canonical.Blocks))
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(canonical.TopBlock.Hash())
+	logs, unsubscribe := m.Notifications.Events.AddLogsSubscription()
+	t.Cleanup(unsubscribe)
+	m.Notifications.Events.EmptyLogSubscription(false)
+
+	failingHead := side.Blocks[len(side.Blocks)-2]
+	status, err := m.InsertBlocks(t.Context(), side.Blocks[1:len(side.Blocks)-1])
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	armed.Store(true)
+	fcu, err := m.UpdateForkChoice(t.Context(), failingHead.Header())
+	m.ExecModule.WaitIdle(t.Context())
+	armed.Store(false)
+	require.True(t, fail.Load(), "the final commit must have been reached")
+	fail.Store(false)
+	require.True(t, err != nil || fcu.Status != execmodule.ExecutionStatusSuccess, "the forkchoice update must fail")
+
+	status, err = m.InsertBlocks(t.Context(), []*types.Block{side.TopBlock})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	fcu, err = m.UpdateForkChoice(t.Context(), side.TopBlock.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	waitForBatchWithHead(side.TopBlock.Hash())
+
+	got := collectReorgSubscriptions(nil, logs, nil)
+	for _, block := range canonical.Blocks[1:] {
+		require.Equal(t, 1, got.logCount(block.Hash(), true), "removed logs of block %d", block.NumberU64())
 	}
 }
 
@@ -1177,4 +1284,40 @@ func testRandomReorgs(t *testing.T, config *chain.Config, seed uint64) {
 	for _, blocks := range sides {
 		insertAndSwitchTo(t, m, blocks)
 	}
+}
+
+func TestForkchoiceWithMissingTipChangesetKeepsCanonicalHead(t *testing.T) {
+	ctx := t.Context()
+	m, canonical, side := newReorgChains(t, 4, 3)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, canonical.Blocks[:3]))
+	m.ExecModule.WaitIdle(ctx)
+	status, err := m.InsertBlocks(ctx, side.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	tip := canonical.Blocks[2]
+	missing := dbutils.BlockBodyKey(tip.NumberU64(), tip.Hash())
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		value, err := tx.GetOne(kv.ChangeSets3, missing)
+		require.NoError(t, err)
+		require.NotEmpty(t, value)
+		return tx.Delete(kv.ChangeSets3, missing)
+	}))
+	_, forkchoiceErr := m.UpdateForkChoice(ctx, side.TopBlock.Header())
+	m.ExecModule.WaitIdle(ctx)
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		require.Equal(t, tip.Hash(), rawdb.ReadHeadBlockHash(tx), "a failed unwind must keep the canonical tip")
+		return nil
+	}))
+	require.ErrorContains(t, forkchoiceErr, fmt.Sprintf("missing diffset for executed block %d", tip.NumberU64()))
+
+	// Extending the canonical tip needs no unwind. Leave its changeset missing
+	// so retrying the rejected unwind would fail on this forkchoice.
+	insertAndSwitchTo(t, m, canonical.Blocks[3:])
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		require.Equal(t, canonical.TopBlock.Hash(), rawdb.ReadHeadBlockHash(tx))
+		value, err := tx.GetOne(kv.ChangeSets3, missing)
+		require.NoError(t, err)
+		require.Empty(t, value, "extension must not need to repair the failed unwind")
+		return nil
+	}))
 }

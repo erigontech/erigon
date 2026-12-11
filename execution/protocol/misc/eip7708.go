@@ -50,7 +50,7 @@ func EthTransferLog(from, to common.Address, amount uint256.Int) *types.Log {
 }
 
 // Transfer subtracts amount from sender and adds amount to recipient using the given Db
-func Transfer(db evmtypes.IntraBlockState, sender, recipient accounts.Address, amount uint256.Int, bailout bool, rules *chain.Rules) error {
+func Transfer(db evmtypes.TransactionState, sender, recipient accounts.Address, amount uint256.Int, bailout bool, rules *chain.Rules) error {
 	if !bailout {
 		err := db.SubBalance(sender, amount, tracing.BalanceChangeTransfer)
 		if err != nil {

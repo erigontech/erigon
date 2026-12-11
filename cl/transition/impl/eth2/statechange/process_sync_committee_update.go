@@ -22,7 +22,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
-// ProcessSyncCommitteeUpdate implements processing for the sync committee update. unfortunately there is no easy way to test it.
+// ProcessSyncCommitteeUpdate implements processing for the sync committee update.
 func ProcessSyncCommitteeUpdate(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessSyncCommitteeUpdateTime).End()
 	if (state.Epoch(s)+1)%s.BeaconConfig().EpochsPerSyncCommitteePeriod != 0 {

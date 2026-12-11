@@ -70,6 +70,7 @@ type PeerDas interface {
 	BackfillCustodyColumns(fromSlot, toSlot uint64)
 	IsDataAvailable(slot uint64, blockRoot common.Hash) (bool, error)
 	ImportColumnsFromBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock, blobs [][]byte, cellProofs [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error)
+	ImportFuluColumnsFromBlobs(ctx context.Context, column *cltypes.DataColumnSidecar, blobs [][]byte, cellProofs [][][]byte) ([]*cltypes.DataColumnSidecar, error)
 	PruneBelow(slot uint64) error
 	UpdateValidatorsCustody(cgc uint64)
 	TryScheduleRecover(slot uint64, blockRoot common.Hash) error
@@ -1334,19 +1335,19 @@ func newBlobSidecar(index int, blob *cltypes.Blob, commitments *solid.ListSSZ[*c
 	return cltypes.NewBlobSidecar(uint64(index), blob, kzgCommitment, common.Bytes48(proof), header, inclusionProof), nil
 }
 
-func hasSignedHeaderOfBlock(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash) bool {
+func VerifyDataColumnSidecarForBlock(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash) bool {
 	if sidecar.SignedBlockHeader == nil || sidecar.SignedBlockHeader.Header == nil {
 		return false
 	}
 	root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
-	return err == nil && root == blockRoot
+	return err == nil && root == blockRoot && VerifyDataColumnSidecar(sidecar) && VerifyDataColumnSidecarInclusionProof(sidecar)
 }
 
 func isBlockColumn(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash, isGloas bool, gloasCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
 	if isGloas {
 		return sidecar.BeaconBlockRoot == blockRoot && VerifyDataColumnSidecarWithCommitments(sidecar, gloasCommitments)
 	}
-	return VerifyDataColumnSidecar(sidecar) && hasSignedHeaderOfBlock(sidecar, blockRoot) && VerifyDataColumnSidecarInclusionProof(sidecar)
+	return VerifyDataColumnSidecarForBlock(sidecar, blockRoot)
 }
 
 func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
@@ -2510,7 +2511,7 @@ func (d *peerdas) slotDuration() time.Duration {
 }
 
 func (d *peerdas) payloadDueMs() uint64 {
-	return d.beaconConfig.SecondsPerSlot * d.beaconConfig.PayloadDueBps / (clparams.BpsFactor / 1000)
+	return d.beaconConfig.BpsToMs(d.beaconConfig.PayloadDueBps)
 }
 
 // deferredColumnSyncDelay is how long gossip gets before missing columns are requested. A

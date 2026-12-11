@@ -225,6 +225,7 @@ type ApiHandler struct {
 	columnStorage        blob_storage.DataColumnStorage
 	caplinSnapshots      caplinBlobSnapshotReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
+	emptySlotStates      *emptySlotStateCache
 
 	peerDas das.PeerDas
 	version string // Node's version
@@ -248,6 +249,7 @@ type ApiHandler struct {
 	validatorParams *validator_params.ValidatorParams
 	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
 	unregisteredProposers     *lru.Cache[uint64, struct{}]
+	stallProposerDuties       *lru.Cache[stallDutiesKey, []proposerDuties]
 	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
 	engine                    execution_client.ExecutionEngine
 	elClientVersion           atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
@@ -350,6 +352,10 @@ func NewApiHandler(
 	if err != nil {
 		panic(err)
 	}
+	stallProposerDuties, err := lru.New[stallDutiesKey, []proposerDuties]("stallProposerDuties", stallProposerDutiesCacheSize)
+	if err != nil {
+		panic(err)
+	}
 	var blobSnapshots caplinBlobSnapshotReader
 	if caplinSnapshots != nil {
 		blobSnapshots = caplinSnapshots
@@ -392,6 +398,7 @@ func NewApiHandler(
 		syncedData:            syncedData,
 		stateReader:           stateReader,
 		caplinStateSnapshots:  caplinStateSnapshots,
+		emptySlotStates:       newEmptySlotStateCache(),
 		peerDas:               peerDas,
 		unregisteredProposers: unregisteredProposers,
 		randaoMixesPool: sync.Pool{New: func() any {
@@ -407,6 +414,7 @@ func NewApiHandler(
 		attestationProducer:                attestationProducer,
 		importWait:                         defaultImportWait,
 		blobBundles:                        blobBundles,
+		stallProposerDuties:                stallProposerDuties,
 		engine:                             engine,
 		syncMessagePool:                    syncMessagePool,
 		committeeSub:                       committeeSub,
