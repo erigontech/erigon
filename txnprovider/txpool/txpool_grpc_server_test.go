@@ -702,7 +702,7 @@ func TestQueryAllWithoutPanicUnknown(t *testing.T) {
 	chainDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	poolDB := mdbxtest.NewTestPoolDB(t)
 	cfg := txpoolcfg.DefaultConfig
-	cache := kvcache.New(kvcache.DefaultCoherentConfig)
+	cache := newAnnouncedStateCache()
 	pool, err := New(ctx, newTxns, poolDB, chainDB, cfg, cache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	if err != nil {
 		t.Fatalf("new pool: %v", err)
@@ -955,7 +955,7 @@ func TestP2PPropagationContinuesWhileOnAddSubscriberStalls(t *testing.T) {
 		poolDB,
 		coreDB,
 		txpoolcfg.DefaultConfig,
-		kvcache.New(kvcache.DefaultCoherentConfig),
+		newAnnouncedStateCache(),
 		chain.AllProtocolChanges,
 		nil, // sentry clients for the fetcher: this test only drives the sender
 		stateChanges,

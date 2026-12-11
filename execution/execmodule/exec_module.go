@@ -106,8 +106,7 @@ func GetBlockHashFromMissingSegmentError(err error) (common.Hash, bool) {
 // The exec module's read lock protects selection of its current SD, not later reads.
 //
 // OnNewBlock is intentionally a no-op: in the embedded (non-remote) rpcdaemon
-// the SD is the authoritative source, so the coherent cache's state-tracking
-// machinery is unnecessary.
+// the SD is the authoritative source.
 type Cache struct {
 	execModule  *ExecModule
 	publishedSD func() *execctx.SharedDomains // returns the latest published SD from Events

@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
@@ -403,6 +402,9 @@ func ApplyFlagsForNodeConfig(ctx *cli.Command, cfg *nodecfg.Config, logger log.L
 			"action", "This flag will be removed in a future release. The downloader now manages concurrent downloads automatically.",
 		)
 	}
+	if v := ctx.String(utils.StateCacheFlag.Name); v != utils.StateCacheFlag.Value {
+		logger.Warn("[DEPRECATED] --state.cache flag is deprecated and has no effect", "flag", "state.cache", "provided_value", v)
+	}
 }
 
 func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logger) {
@@ -498,7 +500,6 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 
 		TxPoolApiAddr: ctx.String(utils.TxpoolApiAddrFlag.Name),
 
-		StateCache:          kvcache.DefaultCoherentConfig,
 		RPCSlowLogThreshold: ctx.Duration(utils.RPCSlowFlag.Name),
 
 		RpcTxSyncDefaultTimeout: ctx.Duration(utils.RpcTxSyncDefaultTimeoutFlag.Name),
@@ -531,16 +532,6 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 		}
 	} else {
 		c.WebsocketCompression = false
-	}
-
-	err := c.StateCache.CacheSize.UnmarshalText([]byte(ctx.String(utils.StateCacheFlag.Name)))
-	if err != nil {
-		utils.Fatalf("Invalid state.cache value provided")
-	}
-
-	err = c.StateCache.CodeCacheSize.UnmarshalText([]byte(ctx.String(utils.StateCacheFlag.Name)))
-	if err != nil {
-		utils.Fatalf("Invalid state.cache value provided")
 	}
 
 	/*
