@@ -282,6 +282,21 @@ func newValidPayloadServer(t *testing.T) (*EngineServer, *stubExecutionModule, *
 	return srv, stub, payload
 }
 
+func TestNewPayloadRejectsKnownBadParentBeforeCheckingReadiness(t *testing.T) {
+	srv, stub, payload := newValidPayloadServer(t)
+	latestValidHash := common.Hash{0x11}
+	srv.blockDownloader.ReportBadHeader(payload.ParentHash, &latestValidHash, "forkchoice rejected parent")
+	stub.readyFunc = func(context.Context) (bool, error) {
+		t.Fatal("newPayload checked execution readiness for a known bad parent")
+		return false, nil
+	}
+
+	status, err := srv.NewPayloadV2(t.Context(), payload)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &latestValidHash, status.LatestValidHash)
+}
+
 // The witness view and onValid run after the engine lock is released, so a slow witness build delays no other
 // engine call.
 func TestNewPayloadBuildsTheWitnessAfterTheEngineLock(t *testing.T) {
