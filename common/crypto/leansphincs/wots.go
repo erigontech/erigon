@@ -19,53 +19,48 @@
 
 package leansphincs
 
-// encode hashes the message and counter under the WOTS+C encoding address
-// and reads the result as 64 base-4 digits, most significant first. The
-// digits form a codeword only if they sum to targetSum.
-func (h *hasher) encode(layer uint32, tree uint64, leaf uint32, m node, counter []byte) (x [chains]uint8, ok bool) {
-	h.setAdrs(layer, tree, adrsWotsEnc, leaf)
-	copy(h.buf[offMsg:], m[:])
-	copy(h.buf[offMsg+n:], counter[:counterLen])
-	d := h.th(n + counterLen)
+// WOTS+C parameters: chains of chainLength positions (4-bit digits) whose
+// digits must sum to targetSum, found by grinding a 4-byte counter.
+const (
+	chains      = 36
+	chainLength = 16
+	targetSum   = 340
+	counterLen  = 4
 
-	sum := 0
+	wotsSigSize = counterLen + chains*n
+)
+
+// digits are the chain positions a one-time key at (layer, tree, leaf) signs
+// for m under counter: the first 144 bits of Keccak-256(P || ADRSc || m ||
+// counter), 4 bits each, most significant first.
+func (h *hasher) digits(layer byte, tree uint64, leaf uint32, m *node, counter []byte) (x [chains]byte, sum int) {
+	h.setAdrs(layer, tree, adrsEncoding, leaf, 0, 0)
+	copy(h.buf[offMsg:], m[:])
+	copy(h.buf[offMsg+n:], counter)
+	h.keccak(n + counterLen)
 	for i := range x {
-		x[i] = d[i/4] >> (6 - 2*(i%4)) & 3
+		x[i] = h.out[i/2] >> (4 * (1 - i%2)) & 0xf
 		sum += int(x[i])
 	}
-	return x, sum == targetSum
+	return x, sum
 }
 
-// chain walks chain i for steps steps from position start.
-func (h *hasher) chain(layer uint32, tree uint64, leaf, i uint32, start, steps uint8, v node) node {
-	for j := start; j < start+steps; j++ {
-		h.setAdrs(layer, tree, adrsWotsHash, leaf)
-		h.setWord2(i)
-		h.setWord3(uint32(j))
-		v = h.thNode(v)
-	}
-	return v
-}
-
-// wotsLeafFromSig recovers the Merkle leaf of the one-time key from the
-// WOTS+C signature of m: the counter and 64 chain values.
-func (h *hasher) wotsLeafFromSig(layer uint32, tree uint64, leaf uint32, m node, wsig []byte) (node, bool) {
-	x, ok := h.encode(layer, tree, leaf, m, wsig[:counterLen])
-	if !ok {
+// wotsPkFromSig recovers the leaf of a one-time key from its signature of m.
+func (h *hasher) wotsPkFromSig(layer byte, tree uint64, leaf uint32, m *node, sig []byte) (node, bool) {
+	x, sum := h.digits(layer, tree, leaf, m, sig[:counterLen])
+	if sum != targetSum {
 		return node{}, false
 	}
 	var ends [chains * n]byte
-	for i := range uint32(chains) {
-		v := node(wsig[counterLen+i*n : counterLen+(i+1)*n])
-		e := h.chain(layer, tree, leaf, i, x[i], chainLength-1-x[i], v)
-		copy(ends[i*n:], e[:])
+	for i := range chains {
+		v := node(sig[counterLen+i*n:])
+		for j := x[i]; j < chainLength-1; j++ {
+			h.setAdrs(layer, tree, adrsChain, leaf, uint32(i), uint32(j))
+			v = h.thNode(&v)
+		}
+		copy(ends[i*n:], v[:])
 	}
-	return h.leafHash(layer, tree, leaf, &ends), true
-}
-
-// leafHash hashes the 64 chain ends into the Merkle leaf of the one-time key.
-func (h *hasher) leafHash(layer uint32, tree uint64, leaf uint32, ends *[chains * n]byte) node {
-	h.setAdrs(layer, tree, adrsWotsPk, leaf)
+	h.setAdrs(layer, tree, adrsWotsPk, leaf, 0, 0)
 	copy(h.buf[offMsg:], ends[:])
-	return h.th(len(ends))
+	return h.th(chains * n), true
 }
