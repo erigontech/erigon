@@ -2809,52 +2809,11 @@ func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	require.Error(t, target.Merge(t.Context(), 0, domains, 4))
 	require.Error(t, domains.Merge(t.Context(), 4, target, 4))
 
-	// A second wipe keeps the first one's txNum: an unwind between them leaves the account wiped.
-	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 5))
-	domains.Unwind(4, nil)
-	v, _, err := domains.GetLatest(kv.StorageDomain, rwTx, stored)
-	require.NoError(t, err)
-	require.Empty(t, v)
-	domains.Unwind(3, nil)
-	v, _, err = domains.GetLatest(kv.StorageDomain, rwTx, stored)
-	require.NoError(t, err)
-	require.Equal(t, []byte{1}, v)
-}
+	require.Panics(t, func() { domains.Unwind(4, nil) })
 
-func TestSharedDomain_InMemStorageWipesRootAfterUnwind(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(true))
-	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
-	slot := common.Hash{31: 1}
-	stored := composite(addr[:], slot[:])
-
-	db := newTestDb(t, 100)
-	rwTx, err := db.BeginTemporalRw(t.Context())
+	unwound, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 	require.NoError(t, err)
-	defer rwTx.Rollback()
-	for bn := uint64(0); bn <= 4; bn++ {
-		require.NoError(t, rawdbv3.TxNums.Append(rwTx, bn, bn))
-	}
-	base, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-	require.NoError(t, err)
-	require.NoError(t, base.DomainPut(kv.AccountsDomain, rwTx, addr[:], accounts.SerialiseV3(&accounts.Account{Nonce: 1}), 1, nil))
-	require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 1, nil))
-	_, err = base.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
-	require.NoError(t, err)
-	require.NoError(t, base.Flush(t.Context(), rwTx))
-	base.Close()
-
-	root := func(unwindTo uint64) []byte {
-		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-		require.NoError(t, err)
-		defer domains.Close()
-		require.NoError(t, domains.EnableInMemStorageWipes())
-		require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
-		if unwindTo > 0 {
-			domains.Unwind(unwindTo, nil)
-		}
-		rh, err := domains.ComputeCommitment(t.Context(), rwTx, false, 2, 4, "", nil)
-		require.NoError(t, err)
-		return rh
-	}
-	require.Equal(t, root(0), root(5), "an unwind after the wipe kept the wiped storage in the root")
+	defer unwound.Close()
+	unwound.Unwind(1, nil)
+	require.Error(t, unwound.EnableInMemStorageWipes())
 }

@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -239,7 +238,7 @@ type SharedDomains struct {
 	// Used when the commitment calculator goroutine owns the Updates buffer
 	// and feeds touches via TouchPlainKeyDirect from the fan-out channel.
 	disableInlineTouchKey bool
-	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its first wipe;
+	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its last wipe;
 	// nil unless EnableInMemStorageWipes was called.
 	wipedStorage map[string]uint64
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
@@ -862,12 +861,11 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
-	sd.mem.Unwind(txNumUnwindTo, changeset)
-	maps.DeleteFunc(sd.wipedStorage, func(_ string, txNum uint64) bool { return txNum >= txNumUnwindTo })
-	sd.unwindCollectedTouches(changeset)
-	for address := range sd.wipedStorage {
-		sd.DeleteStorageSubtree([]byte(address))
+	if sd.wipedStorage != nil {
+		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
+	sd.mem.Unwind(txNumUnwindTo, changeset)
+	sd.unwindCollectedTouches(changeset)
 	if !sd.localCacheUnwind {
 		sd.invalidateCaches(txNumUnwindTo)
 	}
@@ -2025,11 +2023,14 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 
 // EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: reads of the
 // account then see only the slots written in memory since, and commitment drops its storage subtree. Such
-// SharedDomains cannot be flushed or merged, so this is only for state that is thrown away, and it needs commitment
+// SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown away, and it needs commitment
 // that collects updates.
 func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
 		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
+	}
+	if sd.cacheUnwind.pending {
+		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
 	sd.wipedStorage = map[string]uint64{}
 	return nil
@@ -2060,9 +2061,7 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 		if len(prefix) != length.Addr {
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
 		}
-		if _, wiped := sd.wipedStorage[string(prefix)]; !wiped {
-			sd.wipedStorage[string(prefix)] = txNum
-		}
+		sd.wipedStorage[string(prefix)] = txNum
 		sd.DeleteStorageSubtree(prefix)
 	}
 
