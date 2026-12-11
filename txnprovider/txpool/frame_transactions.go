@@ -313,11 +313,41 @@ func (a *txnAdmission) mayFreeFrameSlot(pooled *metaTxn) bool {
 	return mayReplace || mayEvict
 }
 
-func (p *TxPool) canReplaceFrame(a *txnAdmission, pooled *metaTxn) bool {
-	if pooled == nil || pooled.keyedNonce || pooled.TxnSlot.Nonce != a.txn.Nonce {
+func (p *TxPool) canReplaceFrame(a *txnAdmission, pooled *metaTxn, released map[AuthAndNonce]bool) bool {
+	if a.needsPreparation || pooled == nil || pooled.keyedNonce || pooled.TxnSlot.Nonce != a.txn.Nonce {
 		return false
 	}
-	return p.checkReplacement(a.txn, a.local, pooled).reason == txpoolcfg.NotSet
+	return p.checkReplacement(a.txn, a.local, pooled).reason == txpoolcfg.NotSet &&
+		p.checkAuthorizations(a.txn, a.sender, pooled, released) == txpoolcfg.NotSet
+}
+
+// A later replacement can use an authorization that a penalty or an earlier
+// replacement releases. Insertion checks the actual owner at each input's turn.
+func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, released map[AuthAndNonce]bool) {
+	for _, evicted := range a.evictions {
+		for _, auth := range evicted.TxnSlot.AuthAndNonces {
+			released[auth] = true
+		}
+	}
+	if a.reason != txpoolcfg.NotSet || a.needsPreparation || a.txn.hasKeyedNonce() {
+		return
+	}
+	owner := p.all.get(a.txn.SenderID, a.txn.Nonce)
+	if owner == nil || len(owner.TxnSlot.AuthAndNonces) == 0 || owner.TxnSlot.IDHash == a.txn.IDHash {
+		return
+	}
+	if p.checkReplacement(a.txn, a.local, owner).reason != txpoolcfg.NotSet || p.checkAuthorizations(a.txn, a.sender, owner, released) != txpoolcfg.NotSet {
+		return
+	}
+	retained := make(map[AuthAndNonce]bool, len(a.txn.AuthAndNonces))
+	for _, auth := range a.txn.AuthAndNonces {
+		retained[auth] = true
+	}
+	for _, auth := range owner.TxnSlot.AuthAndNonces {
+		if !retained[auth] {
+			released[auth] = true
+		}
+	}
 }
 
 // Check replacement eligibility at the head used for frame simulation, including
@@ -325,6 +355,19 @@ func (p *TxPool) canReplaceFrame(a *txnAdmission, pooled *metaTxn) bool {
 func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kvcache.CacheView) (needsState bool) {
 	if len(txns) < 2 || len(p.all.senderIDFrameTxn) == 0 {
 		return false
+	}
+	firstClaim := make(map[AuthAndNonce]int)
+	if state != nil {
+		for i := range txns {
+			if txns[i].fixedReason != txpoolcfg.NotSet {
+				continue
+			}
+			for _, auth := range txns[i].txn.AuthAndNonces {
+				if _, exists := firstClaim[auth]; !exists {
+					firstClaim[auth] = i
+				}
+			}
+		}
 	}
 	laterFrames := make(map[common.Address]*metaTxn)
 	for i := len(txns) - 1; i >= 0; i-- {
@@ -342,7 +385,7 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 		pooled := laterFrames[a.sender]
 		a.rejectedForFrame = false
 		if !a.mayFreeFrameSlot(pooled) {
-			// Admission checks a deferred input's replacement price when it becomes eligible.
+			// Admission checks a deferred input's price and authorizations after preparation.
 			a.rejectedForFrame = pooled != nil && a.needsPreparation
 			continue
 		}
@@ -358,7 +401,14 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 		}
 		switch reason {
 		case txpoolcfg.Success:
-			a.rejectedForFrame = !p.canReplaceFrame(a, pooled)
+			// An earlier SetCode can reserve this sender nonce or one of this input's
+			// authorizations. Simulate independent frames before relying on the replacement.
+			claimedEarlier := func(auth AuthAndNonce) bool {
+				first, ok := firstClaim[auth]
+				return ok && first < i
+			}
+			a.rejectedForFrame = !p.canReplaceFrame(a, pooled, nil) ||
+				claimedEarlier(AuthAndNonce{a.sender, a.txn.Nonce}) || slices.ContainsFunc(a.txn.AuthAndNonces, claimedEarlier)
 		case txpoolcfg.Spammer:
 			a.rejectedForFrame = pooled.subPool&IsLocal != 0
 		default:

@@ -1817,6 +1817,33 @@ func (p *TxPool) recoverAuthorizations(tx *TxnSlot) {
 	tx.AuthAndNonces = authorities
 }
 
+// A pooled authorization reserves its authority's account nonce. A replacement
+// may reuse its predecessor's reservations. Frame admission can also consider
+// releases by earlier inputs. At insertion the pool already reflects those inputs.
+// The caller holds the pool lock.
+func (p *TxPool) checkAuthorizations(txn *TxnSlot, sender common.Address, replaced *metaTxn, released map[AuthAndNonce]bool) txpoolcfg.DiscardReason {
+	reserved := func(auth AuthAndNonce) bool {
+		owner := p.auths[auth]
+		return owner != nil && owner != replaced && !released[auth]
+	}
+	if !txn.hasKeyedNonce() && reserved(AuthAndNonce{sender, txn.Nonce}) {
+		return txpoolcfg.ErrAuthorityReserved
+	}
+	if txn.TxType() == SetCodeTxnType {
+		for _, auth := range txn.AuthAndNonces {
+			if auth.authority == sender && auth.nonce != txn.Nonce+1 {
+				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", sender, "txn", common.Hash(txn.IDHash))
+				return txpoolcfg.InvalidAuthorizationNonce
+			}
+			if reserved(auth) {
+				p.logger.Debug("setCodeTxn", "duplicateAuthority", auth.authority, "nonce", auth.nonce, "txn", common.Hash(txn.IDHash))
+				return txpoolcfg.ErrAuthorityReserved
+			}
+		}
+	}
+	return txpoolcfg.NotSet
+}
+
 var (
 	errStateViewStale      = errors.New("pool state recovery pending")
 	errPoolNotReady        = errors.New("transaction pool is not ready; retry later")
@@ -2077,6 +2104,10 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 	view := admissionView{state: state}
 	var offenders kzgOffenders
 	var retryBlockedFrames bool
+	var released map[AuthAndNonce]bool
+	if batch.hasFrames && len(p.auths) != 0 && slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.rejectedForFrame }) {
+		released = make(map[AuthAndNonce]bool)
+	}
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		a.evictions = nil
@@ -2113,16 +2144,18 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
-		if !a.rejectedForFrame {
-			continue
+		if a.rejectedForFrame {
+			// Retry blocked frames only if this input can now replace their blocker
+			// or its planned penalty will remove that entry.
+			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
+			canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceFrame(a, pooled, released)
+			if canReplace || slices.Contains(a.evictions, pooled) {
+				a.rejectedForFrame = false
+				retryBlockedFrames = true
+			}
 		}
-		// Retry blocked frames only if this input can now replace their blocker
-		// or its planned penalty will remove that entry.
-		pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
-		canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceFrame(a, pooled)
-		if canReplace || slices.Contains(a.evictions, pooled) {
-			a.rejectedForFrame = false
-			retryBlockedFrames = true
+		if released != nil {
+			p.recordPossibleAuthorizationReleases(a, released)
 		}
 	}
 	if retryBlockedFrames {
@@ -2608,32 +2641,18 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		return txpoolcfg.FeeTooLow
 	}
 
-	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
 	senderAddr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]
 	if !ok {
 		p.logger.Info("senderID not registered, discarding transaction for safety")
 		return txpoolcfg.InvalidSender
 	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; !mt.keyedNonce && ok && owner != found {
-		return txpoolcfg.ErrAuthorityReserved
-	}
-
-	// Check if we have txn with same authorization in the pool
-	if mt.TxnSlot.TxType() == SetCodeTxnType {
-		for _, a := range mt.TxnSlot.AuthAndNonces {
-			// Self authorization nonce should be senderNonce + 1
-			if a.authority == senderAddr && a.nonce != mt.TxnSlot.Nonce+1 {
-				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", a.authority, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				// This pool rule is stricter than execution. Its rejection depends only on
-				// the transaction, so cache it to avoid repeating authorization recovery.
-				p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
-				return txpoolcfg.InvalidAuthorizationNonce
-			}
-			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
-				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				return txpoolcfg.ErrAuthorityReserved
-			}
+	if reason := p.checkAuthorizations(mt.TxnSlot, senderAddr, found, nil); reason != txpoolcfg.NotSet {
+		if reason == txpoolcfg.InvalidAuthorizationNonce {
+			// This pool rule is stricter than execution. Its rejection depends only on
+			// the transaction, so cache it to avoid repeating authorization recovery.
+			p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), reason)
 		}
+		return reason
 	}
 
 	if found != nil {
