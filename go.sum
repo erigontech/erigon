@@ -208,8 +208,8 @@ github.com/dlclark/regexp2/v2 v2.11.0/go.mod h1:avUrQvPaLz2DrFNHJF0taWAFFX2C1GMS
 github.com/docker/go-units v0.5.0 h1:69rxXcBk27SvSaaxTtLh/8llcHD8vYHT7WSdRZ/jvr4=
 github.com/docker/go-units v0.5.0/go.mod h1:fgPhTUdO+D/Jk86RDLlptpiXQzgHJF7gydDDbaIK4Dk=
 github.com/docopt/docopt-go v0.0.0-20180111231733-ee0de3bc6815/go.mod h1:WwZ+bS3ebgob9U8Nd0kOddGdZWjyMGR8Wziv+TBNwSE=
-github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3 h1:5eluxZ+O6ew2qsei5pUbP2k1qS7SI0+QJdAMnOuXoKc=
-github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3/go.mod h1:F0oKCGLFJNy9b0TyRi04b+LchEzq0t2eZyJuxwAIyDE=
+github.com/domiwei/go-libp2p-pubsub v0.0.0-20261211015146-93dca474fced h1:vWYrijj45NFxbLdRE5QDQHse6Xms0GyswyJ6bDY9ZgE=
+github.com/domiwei/go-libp2p-pubsub v0.0.0-20261211015146-93dca474fced/go.mod h1:F0oKCGLFJNy9b0TyRi04b+LchEzq0t2eZyJuxwAIyDE=
 github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c h1:DrPWTQKJbBWxW/xaQcnUMPtoYScy0n7bkJR3ONvcIBA=
 github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c/go.mod h1:L1yoLBco9M3b2Gdh1UZHg+BIePeAdV1bwknaLLxAgoc=
 github.com/dunglas/httpsfv v1.1.0 h1:Jw76nAyKWKZKFrpMMcL76y35tOpYHqQPzHQiwDvpe54=
