@@ -212,27 +212,44 @@ func (a *txnAdmission) needsFrameValidation() bool {
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
 // After ordinary preparation, only blocked frames need another check at the same head.
-func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission, previousGeneration *uint64) uint64 {
+func (p *TxPool) prepareFrames(ctx, simulationCtx context.Context, txns []txnAdmission, previousGeneration *uint64) (uint64, error) {
 	if previousGeneration != nil && !slices.ContainsFunc(txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
-		return *previousGeneration
+		return *previousGeneration, nil
 	}
-	generation, stateBlockHash := p.precheckFrames(txns, previousGeneration)
+	generation, stateBlockHash, needsState := func() (uint64, common.Hash, bool) {
+		p.lock.Lock()
+		defer p.lock.Unlock()
+		return p.precheckFramesLocked(txns, previousGeneration, nil)
+	}()
+	if needsState {
+		err := p.withLockedState(ctx, nil, func(state kvcache.CacheView) error {
+			generation, stateBlockHash, _ = p.precheckFramesLocked(txns, previousGeneration, state)
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
 	for i := range txns {
 		a := &txns[i]
 		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.NotSet && a.frame.validation == nil {
-			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
-			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
+			a.frame = p.simulateFrameResult(simulationCtx, a.txn, generation, stateBlockHash, true /* admission */)
+			if a.frame.headChanged && p.waitForStateChange(simulationCtx, generation) {
 				break
 			}
 		}
 	}
-	return generation
+	return generation, nil
 }
 
-func (p *TxPool) precheckFrames(txns []txnAdmission, previousGeneration *uint64) (uint64, common.Hash) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
+// Ask for an account view only when a later frame would rely on an earlier
+// ordinary transaction to free its slot. Opening the view can release the lock,
+// so the second pass checks pool membership and the head again.
+func (p *TxPool) precheckFramesLocked(txns []txnAdmission, previousGeneration *uint64, state kvcache.CacheView) (uint64, common.Hash, bool) {
 	reuseResults := previousGeneration != nil && *previousGeneration == p.stateGeneration
+	if !reuseResults && p.precheckOrdinaryFrameReplacements(txns, state) {
+		return 0, common.Hash{}, true
+	}
 	ordinaryMayFreeSlot := make(map[*metaTxn]bool)
 	frameMayDisplaceHash := make(map[*metaTxn]bool)
 	for i := range txns {
@@ -246,14 +263,8 @@ func (p *TxPool) precheckFrames(txns []txnAdmission, previousGeneration *uint64)
 			pooled = p.all.senderIDFrameTxn[senderID]
 		}
 		if a.txn.TxType() != FrameTxnType {
-			if pooled != nil {
-				// A replacement at the same account nonce or a remote sender penalty
-				// can free this slot before insertion reaches a later frame.
-				mayReplace := a.reason == txpoolcfg.NotSet && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce
-				mayEvict := !a.local && pooled.subPool&IsLocal == 0 && (a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer)
-				if mayReplace || mayEvict {
-					ordinaryMayFreeSlot[pooled] = true
-				}
+			if !a.rejectedForFrame && a.mayFreeFrameSlot(pooled) {
+				ordinaryMayFreeSlot[pooled] = true
 			}
 			continue
 		}
@@ -276,7 +287,58 @@ func (p *TxPool) precheckFrames(txns []txnAdmission, previousGeneration *uint64)
 			frameMayDisplaceHash[pooled] = true
 		}
 	}
-	return p.stateGeneration, p.stateBlockHash
+	return p.stateGeneration, p.stateBlockHash, false
+}
+
+// A replacement at the same account nonce or a remote sender penalty can free
+// the pooled frame's slot before insertion reaches a later frame.
+func (a *txnAdmission) mayFreeFrameSlot(pooled *metaTxn) bool {
+	if pooled == nil {
+		return false
+	}
+	eligible := !a.needsPreparation && a.reason == txpoolcfg.NotSet
+	mayReplace := eligible && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce
+	mayEvict := !a.local && pooled.subPool&IsLocal == 0 && (eligible || a.reason == txpoolcfg.Spammer)
+	return mayReplace || mayEvict
+}
+
+// SetCode and type-3 blob inputs already have a preparation result. For the
+// other types, NotSet can also mean that ordinary validation has not run yet.
+func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kvcache.CacheView) (needsState bool) {
+	if len(txns) < 2 || len(p.all.senderIDFrameTxn) == 0 {
+		return false
+	}
+	laterFrames := make(map[common.Address]*metaTxn)
+	for i := len(txns) - 1; i >= 0; i-- {
+		a := &txns[i]
+		if a.fixedReason != txpoolcfg.NotSet {
+			continue
+		}
+		switch a.txn.TxType() {
+		case FrameTxnType:
+			senderID, _ := p.senders.getID(a.sender)
+			if pooled := p.all.senderIDFrameTxn[senderID]; pooled != nil {
+				laterFrames[a.sender] = pooled
+			}
+		case SetCodeTxnType, BlobTxnType:
+			continue
+		default:
+			pooled := laterFrames[a.sender]
+			a.rejectedForFrame = false
+			if !a.mayFreeFrameSlot(pooled) {
+				continue
+			}
+			if state == nil {
+				return true
+			}
+			replacement := *a.txn
+			replacement.SenderID = pooled.TxnSlot.SenderID
+			reason, err := p.validateOrdinaryTxn(&replacement, a.local, &admissionView{state: state}, false)
+			// A failed state read leaves eligibility undecided until admission.
+			a.rejectedForFrame = err == nil && reason != txpoolcfg.Success && !(reason == txpoolcfg.Spammer && pooled.subPool&IsLocal == 0)
+		}
+	}
+	return false
 }
 
 // precheckFrame requires the pool lock. The caller passes nil when another input

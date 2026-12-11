@@ -1842,6 +1842,7 @@ type txnAdmission struct {
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
+	rejectedForFrame     bool // the ordinary input failed the eligibility check used to schedule a later frame
 }
 
 type admissionBatch struct {
@@ -2042,6 +2043,7 @@ func (o *kzgOffenders) add(source remoteSource) {
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
+	var retryBlockedFrames bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		a.evictions = nil
@@ -2080,6 +2082,14 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
+		if a.rejectedForFrame && (a.reason == txpoolcfg.NotSet || len(a.evictions) != 0) {
+			// This input can now free a slot that blocked a later frame's simulation.
+			a.rejectedForFrame = false
+			retryBlockedFrames = true
+		}
+	}
+	if retryBlockedFrames {
+		return errPreparationRequired
 	}
 	if batch.needsInitialPrecheck {
 		if (view.partial || len(view.bySender) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
@@ -2266,17 +2276,19 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		defer cancel()
 	}
 	var frameGeneration uint64
-	needFrameSimulation := batch.hasFrames
+	var previousGeneration *uint64
 	for {
-		if needFrameSimulation {
+		if batch.hasFrames {
 			p.lock.Lock()
 			stale := p.stateViewStale
 			p.lock.Unlock()
 			if stale {
 				return nil, errStateViewStale
 			}
-			frameGeneration = p.prepareFrames(simulationCtx, batch.txns, nil)
-			needFrameSimulation = false
+			frameGeneration, err = p.prepareFrames(ctx, simulationCtx, batch.txns, previousGeneration)
+			if err != nil {
+				return nil, err
+			}
 		}
 		var reasons []txpoolcfg.DiscardReason
 		err = p.withLockedState(ctx, &newTxns, func(cacheView kvcache.CacheView) error {
@@ -2304,15 +2316,13 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if err := p.prepareCandidates(ctx, batch.txns, batch.cellsByHash); err != nil {
 				return nil, err
 			}
-			if batch.hasFrames {
-				// A newly eligible replacement can free a previously blocked frame's slot.
-				frameGeneration = p.prepareFrames(simulationCtx, batch.txns, &frameGeneration)
-			}
+			// A newly eligible replacement can free a previously blocked frame's slot.
+			previousGeneration = &frameGeneration
 		case errors.Is(err, errFrameStateChanged):
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			needFrameSimulation = true
+			previousGeneration = nil
 		default:
 			return reasons, err
 		}
