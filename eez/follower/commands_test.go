@@ -283,8 +283,10 @@ func TestAssemble(t *testing.T) {
 	genesis, err := n.chain.Head(ctx)
 	require.NoError(t, err)
 	txs := provide(t, c.Transfer(bob, 1), c.Transfer(bob, 2)).txs
-	b1, err := n.follower.Assemble(ctx, inputs(genesis), txs)
+	built, err := n.follower.Assemble(ctx, inputs(genesis), txs)
 	require.NoError(t, err)
+	b1 := built.Block
+	require.Len(t, built.Receipts, 2)
 	got := b1.Transactions()
 	require.Len(t, got, 2)
 	require.Equal(t, txs[0].Hash(), got[0].Hash())

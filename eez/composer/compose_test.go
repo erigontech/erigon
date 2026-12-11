@@ -118,6 +118,8 @@ type crossFixture struct {
 	escrowAt common.Hash
 	// assembleErr, when set, fails the Sync block's assembly.
 	assembleErr error
+	// failAt, when set, fails the assembled Sync block's receipt at it.
+	failAt *int
 }
 
 func newCrossFixture(t *testing.T) *crossFixture {
@@ -191,11 +193,15 @@ func newCrossFixture(t *testing.T) *crossFixture {
 		Header: func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
 			return types.CopyHeader(w.sync.Header()), nil
 		},
-		Assemble: func(_ context.Context, _ *types.Header, txs []types.Transaction) (*types.Block, error) {
+		Assemble: func(_ context.Context, _ *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 			if f.assembleErr != nil {
 				return nil, f.assembleErr
 			}
-			return f.sealed(t, txs), nil
+			block, receipts := f.assembled(t, txs)
+			if f.failAt != nil {
+				receipts[*f.failAt].Status = types.ReceiptStatusFailed
+			}
+			return &types.BlockWithReceipts{Block: block, Receipts: receipts}, nil
 		},
 		L2Config: w.config, Engine: w.engine, Sync: w.ctx(),
 		Escrow: func(_ context.Context, block common.Hash) (*uint256.Int, error) {
@@ -928,8 +934,8 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		skipped bool
 	}{
 		{name: "a refused proof", err: status.Error(codes.InvalidArgument, "window refused")},
-		{name: "a batch the batcher refuses", rollup: 2, skipped: true},
-		{name: "a posting over its gas", maxGas: 900_000, skipped: true},
+		{name: "a batch the batcher refuses", rollup: 2},
+		{name: "a posting over its gas", maxGas: 900_000},
 		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down"), skipped: true},
 		{name: "a proof past its deadline", err: status.Error(codes.DeadlineExceeded, "too late")},
 		{name: "a proof too late to start", err: prove.ErrTooLate, skipped: true},
@@ -1537,7 +1543,7 @@ func TestComposedWindowCountsTargetGas(t *testing.T) {
 		require.Equal(t, over, failed)
 		require.Equal(t, over, len(prover.proven) == 0)
 		if over {
-			require.True(t, p.SlotSkipped)
+			require.False(t, p.SlotSkipped, "charged: every attempt would be over")
 		}
 	}
 }
@@ -1664,6 +1670,13 @@ func (s syncWitness) Get(context.Context, uint64, common.Hash) (json.RawMessage,
 // sealed returns the sibling of window 468's Sync block that carries txs.
 func (f *crossFixture) sealed(t *testing.T, txs []types.Transaction) *types.Block {
 	t.Helper()
+	block, _ := f.assembled(t, txs)
+	return block
+}
+
+// assembled is sealed with the block's receipts.
+func (f *crossFixture) assembled(t *testing.T, txs []types.Transaction) (*types.Block, types.Receipts) {
+	t.Helper()
 	d, err := NewDraft(f.w.config, f.w.engine, f.w.sync.Header(), f.w.pre)
 	require.NoError(t, err)
 	for _, tx := range txs {
@@ -1679,7 +1692,11 @@ func (f *crossFixture) sealed(t *testing.T, txs []types.Transaction) *types.Bloc
 	require.NoError(t, err)
 	sealed := types.CopyHeader(h)
 	sealed.Root = res.StateRoot
-	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil)
+	receipts := make(types.Receipts, len(d.Receipts()))
+	for i, r := range d.Receipts() {
+		receipts[i] = r.Copy()
+	}
+	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil), receipts
 }
 
 // poster returns a composer of the window's chain, cursor at its first
@@ -1922,8 +1939,8 @@ func TestComposedSyncBlockWithThePostersTrigger(t *testing.T) {
 	require.Equal(t, trigger.Hash[:], p.Outcome.GetRejected().GetCulprit())
 }
 
-// TestComposedSyncBlockWithAFailedDelivery: a Sync block whose delivery
-// failed is not posted, uncharged.
+// TestComposedSyncBlockWithAFailedDelivery: a committed Sync block whose
+// delivery failed cannot be posted: refused, its transactions charged.
 func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	f := newCrossFixture(t)
 	f.hold(t, 0, f.call.Source, f.call.Data)
@@ -1949,7 +1966,50 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.Empty(t, prover.proven)
 	p, ok := c.ledger.TakeFailed(0)
 	require.True(t, ok)
-	require.True(t, p.SlotSkipped)
+	require.False(t, p.SlotSkipped)
+	require.NotNil(t, p.Outcome.GetRejected())
+	require.Empty(t, p.Outcome.GetRejected().GetCulprit())
+}
+
+// TestComposeEvictsAFailedEffect: a Sync block assembled with a failed
+// effect is not answered: the held transaction it carries is evicted, the
+// others return uncharged; a failed transaction carrying none charges all.
+func TestComposeEvictsAFailedEffect(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		at   int
+		// kept are the held transactions requeued, by their place in the
+		// batch: the outbound ones, one sender's chain, then the trigger.
+		kept    []int
+		charged bool
+	}{
+		{name: "an outbound transaction", at: 1, kept: []int{2}},
+		{name: "a delivery", at: 4, kept: []int{0, 1}},
+		{name: "a load", at: 0, kept: []int{0, 1, 2}, charged: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCrossFixture(t)
+			trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+			first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+			f.failAt = &c.at
+			comp, _, _, chain := f.poster(t, nil)
+			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
+			require.Equal(t, sequencer.Composed{Empty: true}, composed)
+			batch := []*Held{first, second, trigger}
+			var want []*Held
+			for _, i := range c.kept {
+				want = append(want, batch[i])
+			}
+			got := f.pool.PopN(math.MaxInt)
+			require.ElementsMatch(t, want, got)
+			for _, tx := range got {
+				require.Equal(t, c.charged, tx.Attempts == 1, "charged only when none is named")
+			}
+			comp.local.mu.Lock()
+			defer comp.local.mu.Unlock()
+			require.Empty(t, comp.local.answered)
+		})
+	}
 }
 
 func mustDraft(t *testing.T, f *crossFixture) *Draft {

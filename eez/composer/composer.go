@@ -296,9 +296,17 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 		fx := c.compose(cctx, cursor, parent, target, ts)
 		cancel()
 		if fx != nil {
-			block, err := c.x.Assemble(ctx, parent, fx.txs)
+			built, err := c.x.Assemble(ctx, parent, fx.txs)
+			if err == nil {
+				if culprit, failed := fx.failedEffect(built.Receipts); failed {
+					c.evictFailed(sync, fx, culprit)
+					return sequencer.Composed{Empty: true}
+				}
+			}
+			var block *types.Block
 			var rich *composepb.RichSyncBlock
 			if err == nil {
+				block = built.Block
 				rich, err = fx.richBlock(block, c.cfg.Batcher.RollupID)
 			}
 			if err == nil {
@@ -312,6 +320,22 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 		}
 	}
 	return sequencer.Composed{Empty: true}
+}
+
+// evictFailed evicts culprit, the held transaction whose effect failed in
+// the Sync block sync assembled of fx, with the rest of its nonce chain,
+// and returns fx's others to the pool uncharged; all are charged when the
+// failed transaction carries none of them.
+func (c *Composer) evictFailed(sync uint64, fx *effects, culprit *Held) {
+	c.logger.Error("[eez] composed Sync block has a failed effect, not answered", "event", "eez.composer.sync.effect_failed",
+		"sync", sync, "held", len(fx.held), "culprit", culprit != nil)
+	rest := slices.Clone(fx.held)
+	if culprit != nil {
+		rest = eject(c.x.Pool, c.logger, rest, culprit)
+	} else {
+		rest = charge(c.x.Pool, c.logger, rest)
+	}
+	c.x.Pool.PushFront(rest)
 }
 
 // SyncCommitted posts what ComposeSyncSlot decided for sync.

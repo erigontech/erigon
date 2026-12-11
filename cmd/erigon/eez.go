@@ -450,7 +450,7 @@ func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Seq
 		Header: func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error) {
 			return composer.SyncHeader(chainConfig, engine, headers, parent, seq.Inputs(parent))
 		},
-		Assemble: func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.Block, error) {
+		Assemble: func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 			return f.Assemble(ctx, seq.Inputs(parent), txs)
 		},
 		L2Config: chainConfig, Engine: engine,

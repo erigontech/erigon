@@ -96,19 +96,17 @@ func (f *Follower) Produce(ctx context.Context, in deriver.HeaderInputs, txs txn
 // Assemble builds the block of inputs in on the head from exactly txs, in
 // order, without committing it. A transaction the block cannot take fails
 // it; a head other than in's parent fails it with ErrStaleParent.
-func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction) (*types.Block, error) {
-	var block *types.Block
+func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
+	var built *types.BlockWithReceipts
 	err := f.do(ctx, func(ctx context.Context) error {
 		if err := f.requireHead(ctx, in.ParentHash); err != nil {
 			return err
 		}
-		built, err := f.chain.Assemble(ctx, in, txs)
-		if err == nil {
-			block = built.Block
-		}
+		var err error
+		built, err = f.chain.Assemble(ctx, in, txs)
 		return err
 	})
-	return block, err
+	return built, err
 }
 
 // Insert stores blocks, the first a child of the head, and makes the last

@@ -839,7 +839,7 @@ func TestComposerBlock(t *testing.T) {
 	c := &slotComposer{answer: func(parent *types.Header) *types.Block {
 		b, err := h.follower.Assemble(t.Context(), s.Inputs(parent), txs)
 		require.NoError(t, err)
-		return b
+		return b.Block
 	}}
 	s = h.sequencerOf(t, sequencer.Config{Composer: c, Witnesses: w})
 	g := h.genesis.Time

@@ -65,8 +65,8 @@ type CrossChain struct {
 	L2     func(ctx context.Context, parent *types.Header, read func(PreState) error) error
 	Header func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error)
 	// Assemble seals the Sync block of exactly txs on parent, the head,
-	// without committing it.
-	Assemble func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.Block, error)
+	// without committing it, with its receipts.
+	Assemble func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error)
 	L2Config *chain.Config
 	Engine   rules.Engine
 	Sync     protocol.SyncTxContext
@@ -265,16 +265,23 @@ func (e *proverFailure) Unwrap() error { return e.err }
 // owed reports a failure to post a composition that charges its
 // transactions.
 func owed(err error) bool {
+	if _, ok := errors.AsType[*unbuildable](err); ok {
+		return true
+	}
 	f, ok := errors.AsType[*proverFailure](err)
 	return ok && f.charged
 }
 
 // failed returns the outcome of a committed Sync block whose batch failed
-// with err: a refusal naming a culprit, or naming none when charged; the
-// provers' failure, charged when owed; else not posted, uncharged.
+// with err: a refusal naming a culprit, or naming none when charged, as
+// for a batch that cannot be built; the provers' failure, charged when
+// owed; else not posted, uncharged.
 func failed(err error) *composepb.Outcome {
 	if r, ok := errors.AsType[*refusal](err); ok {
 		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: r.culprit.Hash[:]}}}
+	}
+	if _, ok := errors.AsType[*unbuildable](err); ok {
+		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
 	}
 	if f, ok := errors.AsType[*proverFailure](err); ok {
 		if _, refused := prove.Refusal(err); refused && f.charged {
@@ -288,6 +295,31 @@ func failed(err error) *composepb.Outcome {
 // blockRef names Sync block hash at height n.
 func blockRef(n uint64, hash common.Hash) *composepb.BlockRef {
 	return &composepb.BlockRef{Number: &n, Hash: hash[:]}
+}
+
+// unbuildable is a composition the settlement cannot build a batch of,
+// which its transactions answer for: every attempt would fail alike.
+type unbuildable struct{ err error }
+
+func (e *unbuildable) Error() string { return e.err.Error() }
+func (e *unbuildable) Unwrap() error { return e.err }
+
+// failedEffect returns the held transaction whose effect failed in
+// receipts, those of the Sync block of fx's transactions, and whether one
+// failed: nil when the failed transaction carries none of them.
+func (fx *effects) failedEffect(receipts types.Receipts) (*Held, bool) {
+	i := slices.IndexFunc(receipts, func(r *types.Receipt) bool { return r.Status != types.ReceiptStatusSuccessful })
+	if i < 0 || i >= len(fx.txs) {
+		return nil, i >= 0
+	}
+	hash := fx.txs[i].Hash()
+	if j := slices.IndexFunc(fx.deliveries, func(d *Delivery) bool { return d.Tx.Hash() == hash }); j >= 0 {
+		return fx.owners[j], true
+	}
+	if j := slices.IndexFunc(fx.held, func(h *Held) bool { return h.Hash == hash }); j >= 0 {
+		return fx.held[j], true
+	}
+	return nil, true
 }
 
 // refusal is a composition refused for culprit, one of its held
@@ -392,7 +424,7 @@ func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffec
 func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
 	re, err := readRich(e.rich, c.cfg.Batcher.RollupID)
 	if err != nil {
-		return err
+		return &unbuildable{err}
 	}
 	if err := c.postersTrigger(re, e); err != nil {
 		return err
@@ -409,6 +441,9 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 		return err
 	}
 	candidates, err := Candidates(c.x.L2Config, c.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
+	if errors.Is(err, ErrFailedEffect) {
+		return &unbuildable{err}
+	}
 	if err != nil {
 		return err
 	}
@@ -421,14 +456,14 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	}
 	batch, err := c.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
 	if err != nil {
-		return err
+		return &unbuildable{err}
 	}
 	gas, err := postingGas(batch, re.targetGas)
 	if err != nil {
-		return err
+		return &unbuildable{err}
 	}
 	if gas > c.cfg.MaxGas {
-		return fmt.Errorf("%w: %d over %d", errOverBudget, gas, c.cfg.MaxGas)
+		return &unbuildable{fmt.Errorf("%w: %d over %d", errOverBudget, gas, c.cfg.MaxGas)}
 	}
 	anchor, err := c.anchor(ctx, blocks[0])
 	if err != nil {
@@ -456,7 +491,7 @@ func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.He
 	attach(batch, atts)
 	input, err := protocol.EncodePostAndVerifyBatch(batch)
 	if err != nil {
-		return err
+		return &unbuildable{err}
 	}
 	sctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
 	tx, err := c.poster.Sign(sctx, input, c.cfg.MaxGas)
