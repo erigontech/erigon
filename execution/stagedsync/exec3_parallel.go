@@ -2617,10 +2617,13 @@ type blockExecutor struct {
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
 	// Fan-out: each worker waits for its actual dependency target, not the linear
 	// predecessor. wakeAt maps a frontier value to its waiters; finalizing task F
-	// re-queues exactly wakeAt[F] on the pool (directed, no broadcast).
+	// re-queues wakeAt[F] and wakeValidated[F] on the pool (directed, no broadcast).
 	committedFrontier atomic.Int64
 	wakeMu            sync.Mutex
 	wakeAt            map[int][]*poolTask
+	// wakeValidated maps a task to the named re-runs waiting for it to validate; a waiter
+	// added after that validation waits for the commit, which also drains this queue.
+	wakeValidated map[int][]*poolTask
 	// poolTasks[i] is task i's pool state. After sending its result a task is parked
 	// (no goroutine); the committed-dependent re-check re-queues it to re-execute.
 	poolTasks []*poolTask
@@ -3008,7 +3011,21 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	be.wakeMu.Lock()
 	be.committedFrontier.Store(int64(tx))
 	waiters := be.wakeAt[tx]
+	waiters = append(waiters, be.wakeValidated[tx]...)
 	delete(be.wakeAt, tx)
+	delete(be.wakeValidated, tx)
+	be.wakeMu.Unlock()
+	for _, pt := range waiters {
+		be.pool.push(pt)
+	}
+}
+
+// signalValidated wakes the named re-runs waiting for tx: its writes are now
+// Validated, which a reader continues on.
+func (be *blockExecutor) signalValidated(tx int) {
+	be.wakeMu.Lock()
+	waiters := be.wakeValidated[tx]
+	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
 	for _, pt := range waiters {
 		be.pool.push(pt)
@@ -3030,7 +3047,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx int) {
 	if pt.parked {
 		pt.parked = false
 		pt.mu.Unlock()
-		if !be.requeueAt(tx, tx-1, pt) {
+		if !be.requeueAt(tx, tx-1, pt, be.wakeAt) {
 			be.pool.push(pt)
 		}
 		return
@@ -3059,9 +3076,9 @@ func (be *blockExecutor) dispatchLimit(workers int) int {
 	return min(len(be.tasks)-1, be.frontier()+dispatchWindow(workers))
 }
 
-// requeueAt registers pt to be re-queued when the frontier reaches target. Returns
+// requeueAt registers pt in queue (wakeAt or wakeValidated) under target. Returns
 // false when the frontier is already there; the caller then continues in place.
-func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask) bool {
+func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask, queue map[int][]*poolTask) bool {
 	// A target beyond the last task can never be signalled — the worker would park
 	// forever. That means a versionMap (block-TxIndex) dependency reached here
 	// without a taskIndexOf translation; fail loud at the exact site.
@@ -3081,7 +3098,7 @@ func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask) bool {
 	if int(be.committedFrontier.Load()) >= target {
 		return false
 	}
-	be.wakeAt[target] = append(be.wakeAt[target], pt)
+	queue[target] = append(queue[target], pt)
 	return true
 }
 
@@ -3215,6 +3232,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 					be.blockState.MarkWritesValidated(be.slotWrites(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
+				be.signalValidated(tx)
 				// Validated against current state; only a later write to one of its
 				// read cells (markReadersDirty) re-flags it for finalize re-validation.
 				delete(be.revalidate, tx)
@@ -3631,6 +3649,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			be.runInc[i].Store(-1)
 		}
 		be.wakeAt = map[int][]*poolTask{}
+		be.wakeValidated = map[int][]*poolTask{}
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
