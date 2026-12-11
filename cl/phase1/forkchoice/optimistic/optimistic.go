@@ -32,4 +32,6 @@ type OptimisticStore interface {
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	InvalidateSubtree(blockRoot common.Hash)
 	IsOptimistic(root common.Hash) bool
+	// PruneRoots removes the blocks for which drop returns true.
+	PruneRoots(drop func(root common.Hash) bool)
 }

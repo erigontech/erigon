@@ -228,6 +228,38 @@ func (t *optimisticTestSuite) TestAddImportedBlock() {
 	t.Require().True(t.opStore.IsOptimistic(mockBlock1Root))
 }
 
+func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks() {
+	// mock1 (optimistic) -> mock2 (imported, link) -> 100 imported blocks
+	//                    -> side (imported, VALID)
+	//                    -> mock3_1 (optimistic)
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root)
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock3Root, &cltypes.BeaconBlock{
+		ParentRoot: mockBlock1Root,
+		Body:       &cltypes.BeaconBody{ExecutionPayload: &cltypes.Eth1Block{BlockNumber: 2}},
+	}))
+	side := common.Hash{15}
+	t.opStore.AddImportedBlock(side, mockBlock1Root)
+
+	t.opStore.ValidateChain(side)
+	parent := mockBlock2Root
+	for i := range 100 {
+		root := common.Hash{16, byte(i)}
+		t.opStore.AddImportedBlock(root, parent)
+		parent = root
+	}
+	t.Require().True(t.opStore.IsOptimistic(mockBlock3Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestPruneRoots() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock2Root, mockBlock2))
+	t.opStore.PruneRoots(func(root common.Hash) bool { return root == mockBlock1Root })
+	t.Require().False(t.opStore.IsOptimistic(mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
+}
+
 func (t *optimisticTestSuite) TestInvalidateBlock() {
 	for _, blockWithRoot := range []struct {
 		root  common.Hash

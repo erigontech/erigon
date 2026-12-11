@@ -217,6 +217,31 @@ func TestOnNewFinalizedKeepsOptimisticRoots(t *testing.T) {
 	require.Equal(t, []common.Hash{{2}, {3}, {5}, {9}}, optimisticRoots)
 }
 
+func TestOnNewFinalizedDropsOptimisticRootsOfConflictingForks(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 <- 5 (finalized)
+	//   <- side 9 (optimistic, slot 2) <- 10 (optimistic, slot 33)
+	parent := common.Hash{3}
+	for n := byte(4); n <= 5; n++ {
+		addInvalidAncestorsBlock(graph, common.Hash{n}, optimisticAncestorsTestBlock(store, uint64(n), parent))
+		parent = common.Hash{n}
+	}
+	side := optimisticAncestorsTestBlock(store, 2, common.Hash{1})
+	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
+	sideChild := optimisticAncestorsTestBlock(store, 33, common.Hash{9})
+	addInvalidAncestorsBlock(graph, common.Hash{10}, sideChild)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{10}, sideChild.Block))
+
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{5}})
+
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
+	// Above the finalized slot: dropped at a later finality.
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{10}))
+}
+
 func TestInvalidPayloadStopsAtValidatedAncestor(t *testing.T) {
 	for name, markValidated := range map[string]func(*ForkChoiceStore, *invalidTrackingGraph){
 		"status cache": func(store *ForkChoiceStore, _ *invalidTrackingGraph) {

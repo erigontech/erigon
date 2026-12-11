@@ -17,6 +17,7 @@
 package optimistic
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -80,8 +81,30 @@ func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash) {
 		if !ok {
 			return
 		}
+		impl.removeLinksLocked(node.(*opNode).children)
 		root = node.(*opNode).parent
 	}
+}
+
+// removeLinksLocked removes the link nodes under a validated block, as no optimistic ancestor is left for them to reach.
+func (impl *optimisticStoreImpl) removeLinksLocked(children []common.Hash) {
+	for roots := slices.Clone(children); len(roots) > 0; roots = roots[1:] {
+		if node, ok := impl.optimisticRoots.Load(roots[0]); ok && !node.(*opNode).optimistic {
+			impl.optimisticRoots.Delete(roots[0])
+			roots = append(roots, node.(*opNode).children...)
+		}
+	}
+}
+
+func (impl *optimisticStoreImpl) PruneRoots(drop func(root common.Hash) bool) {
+	impl.opMutex.Lock()
+	defer impl.opMutex.Unlock()
+	impl.optimisticRoots.Range(func(root, _ any) bool {
+		if drop(root.(common.Hash)) {
+			impl.optimisticRoots.Delete(root)
+		}
+		return true
+	})
 }
 
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {

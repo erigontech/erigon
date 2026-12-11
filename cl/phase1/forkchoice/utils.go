@@ -215,6 +215,17 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		}
 		return true
 	})
+	// A block at or below the finalized slot that is not an ancestor of the finalized block can never get a verdict.
+	if f.optimisticStore != nil {
+		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has || header.Slot > finalizedSlot {
+				return false
+			}
+			ancestor := f.Ancestor(newFinalized.Root, header.Slot).Root
+			return ancestor != (common.Hash{}) && ancestor != root
+		})
+	}
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
