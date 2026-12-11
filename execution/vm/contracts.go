@@ -615,7 +615,7 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
-// modExpInversions are 256-bit primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
+// modExpInversions are 32-byte primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
 // mod p is the inverse of base for a prime p, and 0 for base 0. PLONK verifiers invert BN254 scalars this way.
 var modExpInversions = []modExpInversion{
 	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
@@ -649,12 +649,16 @@ func bigModExpInversion(p *big.Int) modExpInversion {
 // modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
 // ignoring leading zero bytes.
 func modExpInverse(exp, mod []byte) func(base []byte) [32]byte {
-	if len(mod) < 32 || len(exp) < 32 || bitutil.TestBytes(mod[:len(mod)-32]) || bitutil.TestBytes(exp[:len(exp)-32]) {
+	if len(mod) < 32 || len(exp) < 32 {
 		return nil
 	}
+	modHigh, expHigh := mod[:len(mod)-32], exp[:len(exp)-32]
 	mod, exp = mod[len(mod)-32:], exp[len(exp)-32:]
 	for i := range modExpInversions {
 		if bytes.Equal(mod, modExpInversions[i].mod) && bytes.Equal(exp, modExpInversions[i].exp) {
+			if bitutil.TestBytes(modHigh) || bitutil.TestBytes(expHigh) {
+				return nil
+			}
 			return modExpInversions[i].inverse
 		}
 	}
