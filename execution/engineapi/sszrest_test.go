@@ -1387,49 +1387,82 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 	require.Nil(t, witness)
 }
 
+// A payload with more transactions than its gas limit allows is rejected without decoding its transactions, and
+// reports its parent as the latest valid ancestor when the parent is valid.
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
-	var tx bytes.Buffer
-	require.NoError(t, (&types.LegacyTx{}).MarshalBinary(&tx))
-	txs := make([]hexutil.Bytes, txCount)
+	to := common.Address{0x1}
+	txs := make(types.Transactions, txCount)
 	for i := range txs {
-		txs[i] = tx.Bytes()
+		txs[i] = &types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: 21_000}}
 	}
+	parent := makeParentHeader(100)
+	parentHash := parent.Hash()
 
 	for _, tc := range []struct {
 		fork      string
 		version   clparams.StateVersion
-		timestamp hexutil.Uint64
+		timestamp uint64
 	}{
 		{"cancun", clparams.DenebVersion, 200},
 		{"prague", clparams.ElectraVersion, 300},
 		{"osaka", clparams.FuluVersion, 400},
 		{"amsterdam", clparams.GloasVersion, 500},
 	} {
-		t.Run(tc.fork, func(t *testing.T) {
-			payload := engine_types.NewExecutionPayloadSSZ(tc.version)
-			payload.Timestamp = tc.timestamp
-			payload.GasLimit = 21_000
-			payload.Transactions = txs
-			if tc.version >= clparams.GloasVersion {
-				payload.BlockAccessList = &hexutil.Bytes{0xc0}
-			}
-			body, err := encodeNewPayloadEnvelope(tc.version, payload, common.Hash{}, nil)
-			require.NoError(t, err)
-			srv := newTestEngineServer(allForksConfig(), true)
-			handler := srv.SSZRESTHandler()
-			var rec *httptest.ResponseRecorder
-			allocs := testing.AllocsPerRun(1, func() {
-				rec = httptest.NewRecorder()
-				handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
+		for _, parentKnown := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/parent known %t", tc.fork, parentKnown), func(t *testing.T) {
+				header := makeParentHeader(tc.timestamp)
+				header.ParentHash = parentHash
+				header.UncleHash = empty.UncleHash
+				header.GasLimit = 21_000
+				header.BlobGasUsed = new(uint64)
+				header.ExcessBlobGas = new(uint64)
+				header.ParentBeaconBlockRoot = &common.Hash{}
+				if tc.version >= clparams.ElectraVersion {
+					header.RequestsHash = (types.FlatRequests{}).Hash()
+				}
+				if tc.version >= clparams.GloasVersion {
+					balHash := empty.BlockAccessListHash
+					header.BlockAccessListHash = &balHash
+					header.SlotNumber = new(uint64)
+				}
+				block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
+				payload, err := engine_types.ExecutionPayloadFromBlock(block)
+				require.NoError(t, err)
+				payload.SSZVersion = tc.version
+				if tc.version >= clparams.GloasVersion {
+					payload.BlockAccessList = &hexutil.Bytes{0xc0}
+				}
+				body, err := encodeNewPayloadEnvelope(tc.version, payload, common.Hash{}, nil)
+				require.NoError(t, err)
+				stub := &stubExecutionModule{
+					isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+						return parentKnown && hash == parentHash, nil
+					},
+				}
+				if parentKnown {
+					stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
+				}
+				srv := newBlobValidationTestServer(t, allForksConfig(), stub)
+				handler := srv.SSZRESTHandler()
+				var rec *httptest.ResponseRecorder
+				allocs := testing.AllocsPerRun(1, func() {
+					rec = httptest.NewRecorder()
+					handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
+				})
+				require.Equal(t, http.StatusOK, rec.Code)
+				var status engine_types.PayloadStatus
+				require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
+				if parentKnown {
+					require.Equal(t, &parentHash, status.LatestValidHash)
+				} else {
+					require.Nil(t, status.LatestValidHash)
+				}
+				require.Less(t, allocs, float64(txCount/10), "rejected payload must not allocate transaction objects")
 			})
-			require.Equal(t, http.StatusOK, rec.Code)
-			var status engine_types.PayloadStatus
-			require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
-			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
-			require.Less(t, allocs, float64(txCount/10), "rejected payload must not allocate transaction objects")
-		})
+		}
 	}
 }
 

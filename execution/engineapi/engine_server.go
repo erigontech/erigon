@@ -349,6 +349,53 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 	return txs, transactions, nil
 }
 
+// rejectOverGasLimitPayload answers a well-formed payload with more transactions than its gas limit allows. Like a
+// blob block error, the rejection is cached before cleanup and reports the latest valid ancestor, unless the blob
+// versioned hashes do not match, which the Cancun specification answers with a null latestValidHash.
+func (e *EngineServer) rejectOverGasLimitPayload(ctx context.Context, req *engine_types.ExecutionPayload, blockHash common.Hash, blockNumber uint64, version clparams.StateVersion, expectedBlobHashes []common.Hash, gasLimitErr error) (*engine_types.PayloadStatus, error) {
+	var hashErr error
+	if version >= clparams.DenebVersion {
+		var err error
+		if hashErr, err = overGasLimitBlobHashesErr(req.Transactions, expectedBlobHashes); err != nil {
+			return invalidPayloadStatus(err), nil
+		}
+	}
+	defer e.chainRW.ScheduleBadBlockPurge(blockHash, blockNumber)
+	if hashErr == nil {
+		entry, _ := e.blockDownloader.BadHeader(blockHash)
+		ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
+		return e.recordBadBlock(blockHash, req.ParentHash, gasLimitErr.Error(), ancestor, lookupErr)
+	}
+	e.blockDownloader.ReportBadHeaderWithParent(blockHash, req.ParentHash, engine_block_downloader.ValidAncestor{}, gasLimitErr.Error())
+	return invalidPayloadStatus(hashErr), nil
+}
+
+// overGasLimitBlobHashesErr returns misc.ErrMismatchBlobHashes when the blob versioned hashes of the transactions
+// differ from expected. Only blob and frame transactions carry blob hashes, and they are decoded one at a time, so
+// an oversized payload does not allocate all of its transactions. A malformed one returns an error.
+func overGasLimitBlobHashesErr(raw []hexutil.Bytes, expected []common.Hash) (hashErr, err error) {
+	var count int
+	for _, transaction := range raw {
+		if len(transaction) == 0 || (transaction[0] != types.BlobTxType && transaction[0] != types.FrameTxType) {
+			continue
+		}
+		txn, err := types.UnmarshalTransactionFromBinary(transaction, false /* blobTxnsAreWrappedWithBlobs */)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range txn.GetBlobHashes() {
+			if count < len(expected) && h != expected[count] {
+				hashErr = misc.ErrMismatchBlobHashes
+			}
+			count++
+		}
+	}
+	if expected != nil && count != len(expected) {
+		hashErr = misc.ErrMismatchBlobHashes
+	}
+	return hashErr, nil
+}
+
 func invalidPayloadStatus(err error) *engine_types.PayloadStatus {
 	return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}
 }
@@ -511,10 +558,13 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, &rpc.UnsupportedForkError{Message: "Unsupported fork"}
 	}
 
+	// A payload with more transactions than its gas limit allows is INVALID. Its transactions are not decoded, so
+	// memory stays bounded, but the block hash and blob hash checks below still run before the latest valid
+	// ancestor is reported.
+	var gasLimitErr error
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
-		err := fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
-		return invalidPayloadStatus(err), nil
+		gasLimitErr = fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
 	}
 
 	// If these checks fail, skip early sender recovery. Leave rejection to full block validation
@@ -531,7 +581,17 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
-	txs, transactions, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
+	var txs [][]byte
+	var transactions []types.Transaction
+	var invalidTransactionStatus *engine_types.PayloadStatus
+	if gasLimitErr == nil {
+		txs, transactions, invalidTransactionStatus = e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
+	} else {
+		txs = make([][]byte, len(req.Transactions))
+		for i, transaction := range req.Transactions {
+			txs[i] = transaction
+		}
+	}
 
 	var sendersRecovery *exec.SendersRecovery
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
@@ -558,6 +618,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 	if blockAccessListErr != nil {
 		return invalidPayloadStatus(blockAccessListErr), nil
+	}
+	if gasLimitErr != nil {
+		return e.rejectOverGasLimitPayload(ctx, req, blockHash, header.Number.Uint64(), version, expectedBlobHashes, gasLimitErr)
 	}
 	if sendersRecovery != nil {
 		e.executionService.AddSendersRecovery(blockHash, sendersRecovery)

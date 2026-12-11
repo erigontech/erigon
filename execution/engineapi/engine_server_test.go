@@ -438,6 +438,143 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 	}
 }
 
+// A payload with more transactions than its gas limit allows is INVALID. Once its block hash and blob hashes are
+// checked, it reports its latest valid ancestor like a blob block error, and caches the rejection.
+func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = 21_000                                         // one transaction fits, two do not
+	gasLimitErr := "gas limit reached: 2 transactions use at least" // 16800 gas before Prague, 21000 after
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(1000)
+	parentHash := parent.Hash()
+	to := common.Address{0x1}
+	blobHash := common.Hash{kzg.BlobCommitmentVersionKZG, 0x1}
+	// payload builds a two-transaction payload. On Prague the second transaction carries one blob.
+	payload := func(t *testing.T, prague bool, raw []hexutil.Bytes) (*engine_types.ExecutionPayload, *types.Header) {
+		txs := types.Transactions{&types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21_000}}}
+		if prague {
+			txs = append(txs, &types.BlobTx{
+				DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21_000}},
+				BlobVersionedHashes:   []common.Hash{blobHash},
+			})
+		} else {
+			txs = append(txs, &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21_000}})
+		}
+		header := makeParentHeader(1001)
+		header.Number.SetUint64(1001)
+		header.ParentHash = parentHash
+		header.UncleHash = empty.UncleHash
+		header.GasLimit = gasLimit
+		header.TxHash = types.DeriveSha(txs)
+		withdrawals := types.Withdrawals{}
+		withdrawalsHash := types.DeriveSha(withdrawals)
+		header.WithdrawalsHash = &withdrawalsHash
+		if prague {
+			header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(1))
+			header.ExcessBlobGas = new(uint64)
+			header.ParentBeaconBlockRoot = &common.Hash{}
+			header.RequestsHash = (types.FlatRequests{}).Hash()
+		}
+		block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+		p, err := engine_types.ExecutionPayloadFromBlock(block)
+		require.NoError(t, err)
+		if raw != nil {
+			p.Transactions = raw
+			binary := make([][]byte, len(raw))
+			for i := range raw {
+				binary[i] = raw[i]
+			}
+			header.TxHash = types.DeriveSha(types.BinaryTransactions(binary))
+			p.BlockHash = types.RlpHash(header) // Hash() would return the hash cached above
+		}
+		return p, header
+	}
+	newPayload := func(srv *EngineServer, p *engine_types.ExecutionPayload, header *types.Header, prague bool, blobHashes []common.Hash) (*engine_types.PayloadStatus, error) {
+		if prague {
+			return srv.NewPayloadV4(context.Background(), p, blobHashes, header.ParentBeaconBlockRoot, []hexutil.Bytes{})
+		}
+		return srv.NewPayloadV2(context.Background(), p)
+	}
+	validParent := func() *stubExecutionModule {
+		return &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(parentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == parentHash },
+		}
+	}
+
+	for _, test := range []struct {
+		name            string
+		prague          bool
+		blobHashes      []common.Hash
+		raw             []hexutil.Bytes // replaces the payload's transactions, keeping the block hash right
+		wrongBlockHash  bool
+		module          func() *stubExecutionModule
+		badParent       *common.Hash // caches the parent as bad with this latest valid ancestor
+		wantErr         string
+		wantLatestValid *common.Hash
+		wantCached      bool
+	}{
+		{name: "validated parent", module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
+		{name: "parent awaiting validation", module: func() *stubExecutionModule {
+			return &stubExecutionModule{getHeaderFunc: getHeaderReturning(parentHash, parent)}
+		}, wantErr: gasLimitErr, wantCached: true},
+		{name: "unknown parent", module: func() *stubExecutionModule { return &stubExecutionModule{} }, wantErr: gasLimitErr, wantCached: true},
+		{name: "known bad parent", module: func() *stubExecutionModule { return &stubExecutionModule{} }, badParent: &common.Hash{0x9}, wantErr: gasLimitErr, wantLatestValid: &common.Hash{0x9}, wantCached: true},
+		{name: "wrong block hash", module: validParent, wrongBlockHash: true, wantErr: "invalid block hash"},
+		{name: "blob hashes on Prague", prague: true, blobHashes: []common.Hash{blobHash}, module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
+		{name: "wrong blob hash on Prague", prague: true, blobHashes: []common.Hash{{kzg.BlobCommitmentVersionKZG, 0x2}}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
+		{name: "missing blob hash on Prague", prague: true, blobHashes: []common.Hash{}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
+		{name: "malformed blob transaction on Prague", prague: true, blobHashes: []common.Hash{blobHash}, raw: []hexutil.Bytes{{0xc0}, {types.BlobTxType, 0xc0}}, module: validParent, wantErr: "rlp"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := preCancunChainConfig()
+			if test.prague {
+				cfg = preOsakaChainConfig()
+			}
+			p, header := payload(t, test.prague, test.raw)
+			if test.wrongBlockHash {
+				p.BlockHash = common.Hash{0x2}
+			}
+			srv := newBlobValidationTestServer(t, cfg, test.module())
+			srv.test = true
+			if test.badParent != nil {
+				srv.blockDownloader.ReportBadHeader(parentHash, test.badParent, "invalid parent")
+			}
+			status, err := newPayload(srv, p, header, test.prague, test.blobHashes)
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), test.wantErr)
+			require.Equal(t, test.wantLatestValid, status.LatestValidHash)
+			entry, bad := srv.blockDownloader.BadHeader(p.BlockHash)
+			require.Equal(t, test.wantCached, bad)
+			if test.wantCached {
+				require.Contains(t, entry.ValidationErr, gasLimitErr)
+			}
+		})
+	}
+
+	t.Run("parent validated after the rejection", func(t *testing.T) {
+		t.Parallel()
+
+		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(parentHash, parent)}
+		p, header := payload(t, false, nil)
+		srv := newBlobValidationTestServer(t, preCancunChainConfig(), stub)
+		srv.test = true
+		status, err := newPayload(srv, p, header, false, nil)
+		require.NoError(t, err)
+		require.Nil(t, status.LatestValidHash)
+
+		stub.isValidatedFunc = func(hash common.Hash) bool { return hash == parentHash }
+		fcu, err := srv.ForkchoiceUpdatedV2(context.Background(), &engine_types.ForkChoiceState{HeadHash: p.BlockHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+		require.Equal(t, &parentHash, fcu.PayloadStatus.LatestValidHash)
+	})
+}
+
 func TestNewPayloadOverBlobLimit(t *testing.T) {
 	t.Parallel()
 
