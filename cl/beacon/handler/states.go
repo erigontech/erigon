@@ -526,14 +526,23 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", blockRoot, *slot))
 		}
 	}
-	next, err := a.nextSyncCommitteeRequested(r, *slot)
+	// Now fetch the data we need
+	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(*slot)
+	queryEpoch, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
 	if err != nil {
 		return nil, err
 	}
-	if next {
-		currentSyncCommittee = nextSyncCommittee
+
+	committee := currentSyncCommittee.GetCommittee()
+	if queryEpoch != nil {
+		requestPeriod := *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
+		if requestPeriod == statePeriod+1 {
+			committee = nextSyncCommittee.GetCommittee()
+		} else if requestPeriod != statePeriod {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+		}
 	}
-	response, err := a.listSyncCommittee(currentSyncCommittee)
+	response, err := a.listSyncCommittee(committee)
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +572,7 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if next {
 		committee = st.NextSyncCommittee()
 	}
-	response, err := a.listSyncCommittee(committee)
+	response, err := a.listSyncCommittee(committee.GetCommittee())
 	if err != nil {
 		return nil, err
 	}
@@ -578,7 +587,7 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 		return false, err
 	}
 	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
-	switch a.beaconChainCfg.SyncCommitteePeriod(*queryEpoch * a.beaconChainCfg.SlotsPerEpoch) {
+	switch *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod {
 	case statePeriod:
 		return false, nil
 	case statePeriod + 1:
@@ -587,8 +596,7 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 }
 
-func (a *ApiHandler) listSyncCommittee(syncCommittee *solid.SyncCommittee) (*syncCommitteesResponse, error) {
-	committee := syncCommittee.GetCommittee()
+func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitteesResponse, error) {
 	// Lastly construct the response
 	validatorsPerSubcommittee := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
 	response := syncCommitteesResponse{

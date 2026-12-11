@@ -441,6 +441,8 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 		{name: "committees of an epoch without a seed", version: clparams.Phase0Version, slot: 8300, endpoint: "/committees?epoch=99999999", status: http.StatusBadRequest},
 		{name: "sync committees before Altair", version: clparams.Phase0Version, slot: 8300, endpoint: "/sync_committees", status: http.StatusNotFound},
 		{name: "sync committees of another period", version: clparams.CapellaVersion, slot: 8352, endpoint: "/sync_committees?epoch=99999999", status: http.StatusBadRequest},
+		// Its first slot wraps to the first slot of the epoch of the state.
+		{name: "sync committees of an epoch whose slot overflows", version: clparams.CapellaVersion, slot: 8352, endpoint: fmt.Sprintf("/sync_committees?epoch=%d", uint64(math.MaxUint64/32+1+8352/32)), status: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEmptySlotFixture(t, tc.version, tc.slot)
