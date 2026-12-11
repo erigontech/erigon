@@ -200,6 +200,9 @@ func mustGenesis(raw []byte, l2 *config.L2Config) *types.Genesis {
 	if err := l2.Validate(); err != nil {
 		panic(fmt.Sprintf("eez genesis: %v", err))
 	}
+	if err := l2.CheckGenesisGasLimit(g.GasLimit); err != nil {
+		panic(fmt.Sprintf("eez genesis: %v", err))
+	}
 	g.Config.L2 = l2
 	return &g
 }

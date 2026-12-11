@@ -480,6 +480,12 @@ func TestInitGenesis(t *testing.T) {
 		"--eez.registry.deployblock=12", "--eez.rollupid=1", "--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s"))
 	require.IsType(t, &config.L2Config{}, g.Config.L2)
 	require.Equal(t, uint64(30_000_000), g.Config.L2.(*config.L2Config).BlockGasLimit)
+
+	// A section carried with another gas limit than the genesis block's.
+	carried := plain()
+	carried.Config.L2 = networks.Devnet.Genesis.Config.L2
+	carried.GasLimit = 29_000_000
+	require.ErrorIs(t, initGenesis(t, carried, "--eez.enabled"), ErrConfig)
 }
 
 func TestApplyGenesis(t *testing.T) {

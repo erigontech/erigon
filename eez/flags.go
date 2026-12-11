@@ -771,8 +771,12 @@ func InitGenesis(cmd *cli.Command, genesis *types.Genesis) error {
 	if err := cfg.L2.ApplyGenesis(genesis.Config, genesis.GasLimit); err != nil {
 		return err
 	}
-	if _, ok := genesis.Config.L2.(*config.L2Config); !ok {
+	l2, ok := genesis.Config.L2.(*config.L2Config)
+	if !ok {
 		return fmt.Errorf("%w: --%s needs a genesis with an EEZ l2 section, or the flags that write one", ErrConfig, EnabledFlag.Name)
+	}
+	if err := l2.CheckGenesisGasLimit(genesis.GasLimit); err != nil {
+		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	return nil
 }
