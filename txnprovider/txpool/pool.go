@@ -2049,7 +2049,9 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 				if reason == txpoolcfg.NotSet {
 					reason = p.prepareCandidate(a.txn, cells)
 				}
-				if a.pooledAtPrecheck {
+				// A remote copy can qualify for just one retry. Keep its conditional
+				// proof result until insertion checks pool membership and eligibility.
+				if a.pooledAtPrecheck || (!a.local && a.conditionalReason != txpoolcfg.NotSet) {
 					a.conditionalReason = reason
 				} else if reason != txpoolcfg.Success {
 					a.reason = reason

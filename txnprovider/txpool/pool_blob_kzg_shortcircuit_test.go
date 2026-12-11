@@ -801,6 +801,50 @@ func TestPooledProofUsesMembershipAtAdmission(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.GasLimitTooHigh, txpoolcfg.Success}, reasons)
 }
 
+func TestPooledProofStaysConditionalAcrossPreparationRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		pool := seedBlobKZGTestPool(t, ctx)
+		require.NoError(t, pool.start(ctx))
+		sender, other := common.Address{1}, common.Address{2}
+		blob := makeBlobSlot(11, false)
+		blob.Txn.(*types.BlobTx).GasLimit = 200_000
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &blob))
+
+		// Osaka requires cell proofs. The matching hash is the only reason to
+		// check the legacy sidecar while the copy exceeds the block gas limit.
+		pool.osakaTime = common.NewUint64(0)
+		gas := blob.GetGas()
+		pool.blockGasLimit.Store(gas - 1)
+		cache := &stateViewProbe{Cache: pool._stateCache}
+		pool._stateCache = cache
+		var beforeView func()
+		beforeView = func() {
+			if cache.views <= 2 {
+				// Keep the original pooled through the precheck and the first admission pass.
+				cache.onView = beforeView
+				return
+			}
+			// After the proof check, evict the original and let the copy fit
+			// for one retry. It exceeds the limit again at insertion.
+			pool.lock.Lock()
+			defer pool.lock.Unlock()
+			require.Equal(t, 1, pool.pending.Len())
+			pool.discardLocked(pool.pending.PopWorst(), txpoolcfg.PendingPoolOverflow)
+			pool.blockGasLimit.Store(gas)
+			cache.onView = func() { pool.blockGasLimit.Store(gas - 1) }
+		}
+		cache.onView = beforeView
+
+		copy := blob
+		var batch TxnSlots
+		batch.Append(&copy, sender[:], false)
+		batch.Append(newTestSenderTxnSlot(t, other, 0), other[:], false)
+		reasons := submitRemoteBatchExpectingKicks(t, pool, batch, 0)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.GasLimitTooHigh, txpoolcfg.Success}, reasons)
+	})
+}
+
 func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
