@@ -28,6 +28,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"math/big"
+	"math/rand/v2"
 	"os"
 	"reflect"
 	"slices"
@@ -36,10 +37,12 @@ import (
 	"testing"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bn254"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -865,4 +868,76 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
 	})
+}
+
+// Repeated calls take the pairing precompile's cached G2 lines; every call must still match a plain pairing check.
+func TestBn254PairingRepeatedG2(t *testing.T) {
+	vectors, err := loadJson("bn254Pairing")
+	require.NoError(t, err)
+	for range 3 {
+		for _, v := range vectors {
+			out, err := runBn254Pairing(common.FromHex(v.Input))
+			require.NoError(t, err, v.Name)
+			require.Equal(t, v.Expected, common.Bytes2Hex(out), v.Name)
+		}
+	}
+
+	_, _, g1, g2 := bn254.Generators()
+	g2Bytes := func(q *bn254.G2Affine) []byte {
+		x1, x0, y1, y0 := q.X.A1.Bytes(), q.X.A0.Bytes(), q.Y.A1.Bytes(), q.Y.A0.Bytes()
+		return slices.Concat(x1[:], x0[:], y1[:], y0[:])
+	}
+	var g1s []bn254.G1Affine
+	var g2s [][]byte
+	for k := range int64(6) {
+		var p bn254.G1Affine
+		var q bn254.G2Affine
+		p.ScalarMultiplication(&g1, big.NewInt(k*1000+7))
+		q.ScalarMultiplication(&g2, big.NewInt(k+3))
+		g1s, g2s = append(g1s, p), append(g2s, g2Bytes(&q))
+	}
+	var negG1 bn254.G1Affine
+	negG1.Neg(&g1s[0])
+	notOnCurve := slices.Clone(g2s[0])
+	notOnCurve[127] ^= 1
+	zero := make([]byte, 128)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 300 {
+		n := 1 + rng.IntN(4)
+		var in []byte
+		var as []bn254.G1Affine
+		var bs []bn254.G2Affine
+		wantErr := false
+		for range n {
+			p := g1s[rng.IntN(len(g1s))]
+			q := g2s[rng.IntN(len(g2s))]
+			switch rng.IntN(10) {
+			case 0:
+				q = zero
+			case 1:
+				p = bn254.G1Affine{}
+			case 2:
+				q, wantErr = notOnCurve, true
+			}
+			in = slices.Concat(in, libbn254.MarshalCurvePointG1(&p), q)
+			var qa bn254.G2Affine
+			_ = libbn254.UnmarshalCurvePointG2(q, &qa)
+			as, bs = append(as, p), append(bs, qa)
+		}
+		if rng.IntN(4) == 0 { // e(P, Q) * e(-P, Q) == 1
+			in = slices.Concat(in, libbn254.MarshalCurvePointG1(&g1s[0]), g2s[1], libbn254.MarshalCurvePointG1(&negG1), g2s[1])
+			var qa bn254.G2Affine
+			_ = libbn254.UnmarshalCurvePointG2(g2s[1], &qa)
+			as, bs = append(as, g1s[0], negG1), append(bs, qa, qa)
+		}
+		out, err := runBn254Pairing(in)
+		if wantErr {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		want, err := bn254.PairingCheck(as, bs)
+		require.NoError(t, err)
+		require.Equal(t, want, bytes.Equal(out, true32Byte), "input %x", in)
+	}
 }

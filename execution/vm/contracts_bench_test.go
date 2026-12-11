@@ -22,11 +22,14 @@ package vm
 import (
 	"bytes"
 	"fmt"
+	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bn254"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -219,5 +222,63 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// BenchmarkBn254PairingRepeatedG2 runs the pairing precompile on inputs shaped like SNARK verifier calls:
+// verifying-key G2 points repeat across calls, proof points do not.
+func BenchmarkBn254PairingRepeatedG2(b *testing.B) {
+	_, _, g1, g2 := bn254.Generators()
+	g2Bytes := func(q *bn254.G2Affine) []byte {
+		x1, x0, y1, y0 := q.X.A1.Bytes(), q.X.A0.Bytes(), q.Y.A1.Bytes(), q.Y.A0.Bytes()
+		return slices.Concat(x1[:], x0[:], y1[:], y0[:])
+	}
+	pair := func(k int64, q []byte) []byte {
+		var p bn254.G1Affine
+		p.ScalarMultiplication(&g1, big.NewInt(k))
+		x, y := p.X.Bytes(), p.Y.Bytes()
+		return slices.Concat(x[:], y[:], q)
+	}
+	fresh := make([][]byte, 4096)
+	for i := range fresh {
+		var q bn254.G2Affine
+		q.ScalarMultiplication(&g2, big.NewInt(int64(1000+i)))
+		fresh[i] = g2Bytes(&q)
+	}
+	fixed := fresh[:3]
+	fresh = fresh[3:]
+	for _, tc := range []struct {
+		name  string
+		input func(i int) []byte
+	}{
+		{"4_pairs_repeated", func(int) []byte {
+			return slices.Concat(pair(1, fixed[0]), pair(2, fixed[1]), pair(3, fixed[2]), pair(4, fresh[0]))
+		}},
+		{"4_pairs_3_fixed_g2", func(i int) []byte {
+			return slices.Concat(pair(1, fixed[0]), pair(2, fixed[1]), pair(3, fixed[2]), pair(4, fresh[i%len(fresh)]))
+		}},
+		{"4_pairs_new_g2", func(i int) []byte {
+			j := 4 * i % (len(fresh) - 3)
+			return slices.Concat(pair(1, fresh[j]), pair(2, fresh[j+1]), pair(3, fresh[j+2]), pair(4, fresh[j+3]))
+		}},
+		{"4_pairs_new_g2_twice", func(i int) []byte {
+			j := 4 * (i / 2) % (len(fresh) - 3)
+			return slices.Concat(pair(1, fresh[j]), pair(2, fresh[j+1]), pair(3, fresh[j+2]), pair(4, fresh[j+3]))
+		}},
+		{"1_pair_new_g2", func(i int) []byte { return pair(1, fresh[i%len(fresh)]) }},
+	} {
+		inputs := make([][]byte, 512)
+		for i := range inputs {
+			inputs[i] = tc.input(i)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			i := 0
+			for b.Loop() {
+				if _, err := runBn254Pairing(inputs[i%len(inputs)]); err != nil {
+					b.Fatal(err)
+				}
+				i++
+			}
+		})
 	}
 }
