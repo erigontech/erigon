@@ -315,14 +315,9 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
 	require.NoError(t, err)
 	engine.hash = head.Hash()
-	forkchoice := func() (execmodule.ForkChoiceResult, error) {
-		result, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
-		m.ExecModule.WaitIdle(t.Context())
-		return result, err
-	}
-
 	engine.err = rules.ErrUnknownAncestor
-	_, err = forkchoice()
+	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+	m.ExecModule.WaitIdle(t.Context())
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
 
 	// Recovery must preserve a canonical head still referenced by accepted forkchoice.
@@ -337,8 +332,7 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
 	}))
 	engine.err = rules.ErrInvalidBlock
-	result, err := forkchoice()
-	require.NoError(t, err)
+	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
 	require.Contains(t, result.ValidationError, engine.err.Error())
@@ -363,8 +357,7 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 		rawdb.WriteHeadBlockHash(tx, head.Hash())
 		return rawdb.WriteHeadHeaderHash(tx, head.Hash())
 	}))
-	result, err = forkchoice()
-	require.NoError(t, err)
+	result = updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, parent.Hash(), result.LatestValidHash)
 	require.Equal(t, parent.Hash(), headBlockHash(t, m))

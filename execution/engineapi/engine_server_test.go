@@ -789,6 +789,11 @@ type failingPurgeDB struct {
 	failNextWrite atomic.Bool
 }
 
+func (db *failingPurgeDB) wrap(store kv.TemporalRwDB) kv.TemporalRwDB {
+	db.DB = store.(*temporal.DB)
+	return db
+}
+
 func (db *failingPurgeDB) UpdateNosync(ctx context.Context, f func(kv.RwTx) error) error {
 	if db.failNextWrite.Swap(false) {
 		return errors.New("bad block cleanup failed")
@@ -800,10 +805,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 	var db failingPurgeDB
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}),
-		execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
-			db.DB = store.(*temporal.DB)
-			return &db
-		}))
+		execmoduletester.WithExecModuleDBWrap(db.wrap))
 	blocks, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
 	valid := blocks.Blocks[0]

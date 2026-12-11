@@ -30,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -78,10 +77,7 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 			engine := &rejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
 			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),
-				execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
-					db.DB = store.(*temporal.DB)
-					return &db
-				}))
+				execmoduletester.WithExecModuleDBWrap(db.wrap))
 			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
 			chain, err := m.GenerateChain(3, nil)
 			require.NoError(t, err)
