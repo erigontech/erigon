@@ -536,6 +536,19 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
+func TestCachedPrecompileAppendsAfterDst(t *testing.T) {
+	p := &countingPrecompile{output: []byte{1, 2, 3}}
+	c := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
+	input := fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1))
+	out, err := c.RunAppend([]byte{8, 9}, input)
+	require.NoError(t, err)
+	require.Equal(t, []byte{8, 9, 1, 2, 3}, out)
+	out, err = c.RunAppend([]byte{7}, input)
+	require.NoError(t, err)
+	require.Equal(t, []byte{7, 1, 2, 3}, out)
+	require.Equal(t, 1, p.calls)
+}
+
 // A cheap call is cached on its second miss, so an input seen once does not pay the insert; a call
 // whose gas is below its normalized key length is not cached.
 func TestCachedPrecompileAdmission(t *testing.T) {
