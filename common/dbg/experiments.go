@@ -147,6 +147,8 @@ var (
 	ReadAheadWait                 = EnvBool("READ_AHEAD_WAIT", false)
 	ReadAheadBALCode              = EnvBool("READ_AHEAD_BAL_CODE", false)
 	ReadAheadTxCode               = EnvBool("READ_AHEAD_TX_CODE", false)
+	ReadAheadPreExec              = EnvBool("READ_AHEAD_PREEXEC", false)
+	ReadAheadPreExecWorkers       = EnvInt("READ_AHEAD_PREEXEC_WORKERS", 16)
 	FilesBlockingAsyncIO          = EnvBool("FILES_BLOCKING_ASYNC_IO", false)
 	FilesBlockingAsyncIOMultiPage = EnvBool("FILES_BLOCKING_ASYNC_IO_MULTI_PAGE", true)
 

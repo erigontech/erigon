@@ -581,7 +581,7 @@ func TestMempoolWarmupRunsFrameOnItsOwnLimits(t *testing.T) {
 			reads.Add(1)
 		}
 	}}
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats), mempoolWarmupWorkers)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, reads.Load(), "the frame must run on its own limits")
 }
@@ -622,7 +622,7 @@ func warmMempoolReads(t *testing.T, db kv.TemporalRoDB, head *types.Header, doma
 		read[string(key)] = struct{}{}
 		mu.Unlock()
 	}}
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, config, nil, child, head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), nil, new(mempoolWarmupStats), mempoolWarmupWorkers)
 	require.NoError(t, err)
 	return read
 }
@@ -713,7 +713,7 @@ func TestMempoolWarmupRetriesAfterStateReadError(t *testing.T) {
 		readErr:      readErr,
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, nil, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, nil, new(mempoolWarmupStats), mempoolWarmupWorkers)
 	require.ErrorIs(t, err, readErr)
 	require.Zero(t, tracked.open.Load())
 	require.False(t, seen.Contains(txn.Hash()), "a read error must leave the transaction eligible for the next round")
@@ -732,7 +732,7 @@ func TestMempoolWarmupKeepsFinishedTransactionsAfterReadError(t *testing.T) {
 		txns = append(txns, txn)
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, nil, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), txns, seen, nil, new(mempoolWarmupStats), mempoolWarmupWorkers)
 	require.ErrorIs(t, err, readErr)
 	require.True(t, seen.Contains(txns[0].Hash()), "a finished transaction must not run again")
 	require.True(t, seen.Contains(txns[1].Hash()), "a finished transaction must not run again")
@@ -840,14 +840,56 @@ func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
 		paths.walked.Add(strconv.Itoa(i))
 	}
 	seen := mapset.NewSet[[32]byte]()
-	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, paths, new(mempoolWarmupStats))
+	err := NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), types.Transactions{txn}, seen, paths, new(mempoolWarmupStats), mempoolWarmupWorkers)
 	require.ErrorIs(t, err, tracked.readErr)
 	require.True(t, seen.Contains(txn.Hash()), "a failed walk must not run the transaction again")
 	require.Equal(t, 1, paths.retry.Cardinality())
 
 	tracked.readErr = nil
 	var stats mempoolWarmupStats
-	require.NoError(t, NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), nil, seen, paths, &stats))
+	require.NoError(t, NewBlockReadAheader().warmMempoolTxns(t.Context(), tracked, nil, chain.TestChainBerlinConfig, nil, child, head.Hash(), nil, seen, paths, &stats, mempoolWarmupWorkers))
 	require.Equal(t, uint64(1), stats.branchPathsWalked, "the next round must walk the failed path, although the cap admits no new path")
 	require.Zero(t, paths.retry.Cardinality())
+}
+
+func TestReadAheadPreExecWarmsBlockSlots(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			oldReadAhead, oldPreExec := dbg.ReadAhead, dbg.ReadAheadPreExec
+			dbg.ReadAhead, dbg.ReadAheadPreExec = true, enabled
+			t.Cleanup(func() { dbg.ReadAhead, dbg.ReadAheadPreExec = oldReadAhead, oldPreExec })
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+			stateCache := newTestStateCache()
+			t.Cleanup(stateCache.Close)
+			head := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}
+			code := []byte{0x60, 5, 0x54, 0x00}
+			contract := accounts.SerialiseV3(&accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(code))})
+			slot := append(mempoolWarmupTo[:], mempoolWarmupSlot(5)...)
+			rwTx, domains := temporaltest.NewTestTxSD(t, db)
+			domains.BindStateCache(stateCache)
+			domains.SetTxNum(10)
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, mempoolWarmupTo[:], contract, 10, nil))
+			require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, mempoolWarmupTo[:], code, 10, nil))
+			require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, slot, []byte{1}, 10, nil))
+			rawdb.WriteHeadBlockHash(rwTx, head.Hash())
+			require.NoError(t, stages.SaveStageProgress(rwTx, stages.Execution, head.Number.Uint64()))
+			require.NoError(t, domains.Commit(t.Context(), rwTx))
+			stateCache.Applier().Clear()
+			block := mempoolWarmupChild(head)
+			config := chain.TestChainBerlinConfig
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			txn, err := types.SignTx(types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), 60_000, new(uint256.Int), nil), *types.MakeSigner(config, block.Number.Uint64(), block.Time), key)
+			require.NoError(t, err)
+			bra := NewBlockReadAheader()
+			bra.SetStateCache(stateCache)
+			bra.SetChain(config, nil, nil)
+
+			bra.warmBody(t.Context(), db, block, &types.Body{Transactions: types.Transactions{txn}}, nil, 1)
+
+			_, warmed := stateCache.View(nil).Get(kv.StorageDomain, slot)
+			require.Equal(t, enabled, warmed, "only the pre-execution reads the slot that the txn loads")
+		})
+	}
 }

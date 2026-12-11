@@ -127,7 +127,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		rounds++
 		txns, err := provide(ctx, headHash, height, gasBudget, remaining, seen)
 		if err == nil {
-			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, v3Paths, &stats)
+			err = bra.warmMempoolTxns(ctx, db, reader, config, engine, child, headHash, txns[:min(remaining, len(txns))], seen, v3Paths, &stats, mempoolWarmupWorkers)
 		}
 		if err != nil {
 			lastErr = err
@@ -165,17 +165,17 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
-	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats,
+	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats, maxWorkers int,
 ) error {
 	var next atomic.Int64
-	var stats [mempoolWarmupWorkers]mempoolWarmupStats
+	stats := make([]mempoolWarmupStats, max(maxWorkers, 0))
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
 	workers := len(txns)
 	if v3Paths != nil && v3Paths.retry.Cardinality() != 0 {
 		workers = max(workers, 1)
 	}
-	for worker := range min(mempoolWarmupWorkers, workers) {
+	for worker := range min(maxWorkers, workers) {
 		group.Go(func() (err error) {
 			// running is the claim of the txn that has not finished; an error releases only it for the next round.
 			var running common.Hash

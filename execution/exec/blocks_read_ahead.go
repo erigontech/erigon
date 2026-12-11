@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/erigontech/secp256k1"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/errgroup"
@@ -23,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -53,6 +55,10 @@ type BlockReadAheader struct {
 	// cursors — disconnected from the cache layer the EVM actually reads.
 	// Mirrors reth's CachedReads / ExecutionCache "same hashmap" property.
 	stateCache *cache.StateCache
+
+	chainConfig     *chain.Config
+	engine          rules.EngineReader
+	canonicalReader dbservices.CanonicalReader
 }
 
 func NewBlockReadAheader() *BlockReadAheader {
@@ -88,6 +94,10 @@ func NewBlockReadAheader() *BlockReadAheader {
 // Idempotent; safe to call before the first AddHeaderAndBody.
 func (bra *BlockReadAheader) SetStateCache(sc *cache.StateCache) {
 	bra.stateCache = sc
+}
+
+func (bra *BlockReadAheader) SetChain(config *chain.Config, engine rules.EngineReader, reader dbservices.CanonicalReader) {
+	bra.chainConfig, bra.engine, bra.canonicalReader = config, engine, reader
 }
 
 // cachePopulatingGetter wraps a TemporalGetter and fills a StateCache
@@ -484,9 +494,34 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
+	var preExec sync.WaitGroup
+	if dbg.ReadAheadPreExec {
+		preExec.Go(func() { bra.preExecTxns(ctx, db, header, body.Transactions) })
+	}
 	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
+	preExec.Wait()
+}
+
+func (bra *BlockReadAheader) preExecTxns(ctx context.Context, db kv.RoDB, header *types.Header, txns types.Transactions) {
+	tdb, ok := db.(kv.TemporalRoDB)
+	if !ok || bra.chainConfig == nil || len(txns) == 0 {
+		return
+	}
+	start := time.Now()
+	seen := mapset.NewSet[[32]byte]()
+	var stats mempoolWarmupStats
+	// Private copies: AsMessage caches the recovered sender in the txn, which exec reads concurrently.
+	raw, err := types.MarshalTransactionsBinary(txns)
+	if err == nil {
+		txns, err = types.DecodeTransactions(raw)
+	}
+	if err == nil {
+		err = bra.warmMempoolTxns(ctx, tdb, bra.canonicalReader, bra.chainConfig, bra.engine, header, header.ParentHash, txns, seen, nil, &stats, dbg.ReadAheadPreExecWorkers)
+	}
+	log.Debug("[warmBody] pre-exec", "blockNum", header.Number.Uint64(), "txs", seen.Cardinality(), "accounts", stats.accounts, "slots", stats.slots,
+		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", err)
 }
 
 var hexWarmupsOffLog sync.Once
