@@ -316,7 +316,9 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	if err != nil {
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
-	if !s.fuluRootAdmissible(seenKey, blockRoot) {
+	// Writers only append roots, so readers can scan the slice after Peek releases the cache lock.
+	roots, _ := s.seenFuluRoots.Peek(seenKey.proposal())
+	if len(roots) >= maxFuluRootsPerProposal && !slices.Contains(roots, common.Hash(blockRoot)) {
 		return ErrIgnore
 	}
 
@@ -464,14 +466,12 @@ func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Has
 	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
 }
 
-// PublishColumns marks eligible unseen sidecars of one block as seen and publishes each on its subnet.
-// The sidecars must be on subnets this node subscribes to.
+// PublishColumns claims eligible columns and publishes them before returning.
 func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
 	s.ClaimColumns(sidecars)(ctx)
 }
 
-// ClaimColumns marks eligible unseen sidecars of one block as seen. For Fulu, it applies the same root limit as gossip.
-// The returned function publishes the claimed ones and releases the mark of each one it fails to publish.
+// ClaimColumns marks eligible columns as seen immediately. The caller runs the returned function when ready to publish.
 func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context)) {
 	if len(sidecars) == 0 {
 		return func(context.Context) {}
@@ -537,7 +537,7 @@ func (s *dataColumnSidecarService) afterFinality(sidecar *cltypes.DataColumnSide
 	return header.Slot, s.forkChoice.Ancestor(header.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root == finalizedCheckpoint.Root
 }
 
-// claimSeen returns a release function for a column admitted for publication.
+// claimSeen uses fuluRoot, computed once for a batch of Fulu columns. Each Gloas sidecar carries its own block root.
 func (s *dataColumnSidecarService) claimSeen(sidecar *cltypes.DataColumnSidecar, fuluRoot common.Hash) (release func(), claimed bool) {
 	if sidecar.Version() >= clparams.GloasVersion {
 		key := seenGloasSidecarKey{beaconBlockRoot: sidecar.BeaconBlockRoot, index: sidecar.Index}
@@ -549,13 +549,6 @@ func (s *dataColumnSidecarService) claimSeen(sidecar *cltypes.DataColumnSidecar,
 		return nil, false
 	}
 	return func() { s.seenSidecar.Remove(key) }, true
-}
-
-func (s *dataColumnSidecarService) fuluRootAdmissible(key seenSidecarKey, root common.Hash) bool {
-	s.fuluMu.Lock()
-	defer s.fuluMu.Unlock()
-	roots, _ := s.seenFuluRoots.Peek(key.proposal())
-	return len(roots) < maxFuluRootsPerProposal || slices.Contains(roots, root)
 }
 
 // A failed write or publish releases the column for retry. Its verified root still counts for the proposal.
