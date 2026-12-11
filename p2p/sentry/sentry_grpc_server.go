@@ -438,7 +438,9 @@ const (
 	// One announcement of 4,096 hashes can produce 16 requests of 256 hashes.
 	pooledTxRequestsBurst            = 16
 	pooledTxRequestsRate  rate.Limit = 4
-	// A full queue drains in 4 s, before go-ethereum stops waiting for the reply (txFetchTimeout, 5 s).
+	// Buffer about four seconds of requests at the forwarding rate to leave time
+	// for a reply before go-ethereum's five-second fetch timeout. The worker may
+	// hold one more request while waiting for credit.
 	pooledTxRequestsQueueSize = 16
 )
 

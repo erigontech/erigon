@@ -1014,17 +1014,22 @@ func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
 func TestPooledTxRequestsForwardBeforePeerTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		var last time.Duration
+		var forwarded int
+		var lastForwarded time.Duration
 		q := pooledTxRequests{
 			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
-			send:    func([]byte) { last = time.Since(start) },
+			send: func([]byte) {
+				forwarded++
+				lastForwarded = time.Since(start)
+			},
 		}
 		for range pooledTxRequestsBurst + 4*pooledTxRequestsQueueSize {
 			q.forward(t.Context(), make([]byte, 8<<10))
 		}
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		require.Less(t, last, 5*time.Second)
+		require.Greater(t, forwarded, pooledTxRequestsBurst, "the worker must forward a queued request")
+		require.Less(t, lastForwarded, 5*time.Second)
 	})
 }
 
