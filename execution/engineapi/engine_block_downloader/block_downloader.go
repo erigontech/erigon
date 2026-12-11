@@ -479,7 +479,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	result, err := e.chainRW.UpdateForkChoiceWithHeaderRejections(ctx, block.Hash(), common.Hash{}, common.Hash{}, e.RecordRejectedHeaders)
+	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, e.RecordRejectedHeaders)
 	if err != nil {
 		return err
 	}

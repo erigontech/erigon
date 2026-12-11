@@ -320,21 +320,14 @@ func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, s
 	return result.Status, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ForkChoiceResult, error) {
-	return c.UpdateForkChoiceWithHeaderRejections(ctx, headHash, safeHash, finalizeHash, nil)
-}
-
-func (c ChainReaderWriterEth1) UpdateForkChoiceWithHeaderRejections(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, reportRejected func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
+func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, reportRejected ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	callCtx := ctx
 	if c.fcuTimeout > 0 {
 		var cancel context.CancelFunc
 		callCtx, cancel = context.WithTimeout(ctx, c.fcuTimeout)
 		defer cancel()
 	}
-	if reportRejected == nil {
-		return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash)
-	}
-	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash, reportRejected)
+	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash, reportRejected...)
 }
 
 func (c ChainReaderWriterEth1) GetForkChoice(ctx context.Context) (headHash, finalizedHash, safeHash common.Hash, err error) {
