@@ -19,6 +19,7 @@ package p2p
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -26,9 +27,11 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -90,39 +93,160 @@ func TestBALFetcherResponse(t *testing.T) {
 		response     []rlp.RawValue
 		expectedHash common.Hash
 		missing      bool
-		wantErr      error
+		bad          bool
 	}{
-		{"malformed committed BAL", []rlp.RawValue{malformed}, crypto.Keccak256Hash(malformed), false, nil},
-		{"invalid committed BAL", []rlp.RawValue{invalid}, crypto.Keccak256Hash(invalid), false, nil},
-		{"unavailable BAL", []rlp.RawValue{{0x80}}, empty.BlockAccessListHash, true, nil},
-		{"commitment mismatch", []rlp.RawValue{{0xc0}}, common.Hash{1}, false, ErrBadBALResponse},
-		{"empty reply leaves availability unknown", nil, empty.BlockAccessListHash, false, nil},
-		{"malformed entry", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, rlp.ErrValueTooLarge},
-		{"excess entry is never read", []rlp.RawValue{{0x80}, {0xc1}}, empty.BlockAccessListHash, false, ErrBadBALResponse},
+		{"malformed committed BAL", []rlp.RawValue{malformed}, crypto.Keccak256Hash(malformed), false, false},
+		{"invalid committed BAL", []rlp.RawValue{invalid}, crypto.Keccak256Hash(invalid), false, false},
+		{"unavailable BAL", []rlp.RawValue{{0x80}}, empty.BlockAccessListHash, true, false},
+		{"commitment mismatch", []rlp.RawValue{{0xc0}}, common.Hash{1}, false, true},
+		{"empty reply leaves availability unknown", nil, empty.BlockAccessListHash, false, false},
+		{"uncommitted entry that is not an RLP item", []rlp.RawValue{{0xc1}}, empty.BlockAccessListHash, false, true},
+		{"committed entry that is not an RLP item", []rlp.RawValue{{0xc1}}, crypto.Keccak256Hash([]byte{0xc1}), false, false},
+		{"excess entry is never read", []rlp.RawValue{{0x80}, {0xc1}}, empty.BlockAccessListHash, false, true},
 	} {
 		runBALFetcherCase(t, tc.name, func(t *testing.T, test *messageListenerTest) {
 			peerId := PeerIdFromUint64(1)
 			var logs bytes.Buffer
-			if tc.wantErr != nil {
-				test.logger = log.New()
-				test.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-				mockExpectPenalizePeer(t, test.sentryClient, peerId)
-			}
+			test.logger = log.New()
+			test.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
 			req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: tc.expectedHash}
 			fetcher := test.mockBALRequest(t, peerId, req.Hash, func(requestId uint64) {
 				test.sendBlockAccessLists(t, peerId, requestId, tc.response)
 			})
-			out, err := fetcher.fetchFromPeer(test.ctx, []BALRequest{req}, peerId, time.Second)
-			require.ErrorIs(t, err, tc.wantErr)
-			if tc.wantErr != nil {
-				require.Contains(t, logs.String(), err.Error())
-			}
+			out, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, peerId, nil, time.Second, time.Second)
 			require.Empty(t, out)
+			if tc.bad {
+				require.Equal(t, []PeerId{*peerId}, badPeers)
+				require.Contains(t, logs.String(), ErrBadBALResponse.Error())
+				mockExpectPenalizePeer(t, test.sentryClient, peerId)
+				fetcher.Penalize(test.ctx, badPeers)
+			} else {
+				require.Empty(t, badPeers)
+				require.NotContains(t, logs.String(), "peer did not serve BALs")
+			}
 			require.Equal(t, !tc.missing, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 100))
 			require.Equal(t, !tc.missing, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 99))
 			require.True(t, fetcher.peerTracker.PeerMayHaveBALNum(peerId, 101))
 		})
 	}
+}
+
+func TestBALFetcherDoesNotReportUnansweredPeer(t *testing.T) {
+	runBALFetcherCase(t, "timeout", func(t *testing.T, test *messageListenerTest) {
+		peerId := PeerIdFromUint64(1)
+		req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{2}}
+		var asked atomic.Bool
+		fetcher := test.mockBALRequest(t, peerId, req.Hash, func(uint64) { asked.Store(true) })
+		_, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, peerId, nil, time.Minute, time.Second)
+		require.True(t, asked.Load())
+		require.Empty(t, badPeers)
+	})
+}
+
+func TestBALFetcherReportsOnlyThePeerWithABadReply(t *testing.T) {
+	runBALFetcherCase(t, "good primary, bad and silent fallbacks", func(t *testing.T, test *messageListenerTest) {
+		req := BALRequest{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash}
+		primary, bad, silent := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				require.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				switch peerId := PeerIdFromH512(r.PeerId); {
+				case peerId.Equal(primary):
+					time.Sleep(time.Millisecond)
+					test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc0}})
+				case peerId.Equal(bad):
+					test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc1, 0x01}})
+				}
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(3)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		start := time.Now()
+		out, badPeers := fetcher.Fetch(test.ctx, []BALRequest{req}, primary, []PeerId{*bad, *silent}, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
+		require.Less(t, time.Since(start), 10*time.Second, "the silent peer must be cancelled, not timed out")
+		require.Equal(t, []PeerId{*bad}, badPeers)
+	})
+}
+
+func TestBALFetcherDoesNotAskAReportedPeerAgain(t *testing.T) {
+	runBALFetcherCase(t, "valid entry and mismatch", func(t *testing.T, test *messageListenerTest) {
+		reqs := []BALRequest{
+			{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash},
+			{Hash: common.Hash{2}, Number: 101, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{0xbb}},
+		}
+		peerId := PeerIdFromUint64(1)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				assert.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				test.sendBlockAccessLists(t, peerId, packet.RequestId, []rlp.RawValue{{0xc0}, {0xc0}})
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(1)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		out, badPeers := fetcher.Fetch(test.ctx, reqs, peerId, nil, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
+		require.Equal(t, []PeerId{*peerId}, badPeers)
+	})
+}
+
+func TestBALFetcherAsksOtherPeersAfterReportingOne(t *testing.T) {
+	runBALFetcherCase(t, "empty primary, bad fallback", func(t *testing.T, test *messageListenerTest) {
+		reqs := []BALRequest{
+			{Hash: common.Hash{1}, Number: 100, GasLimit: 3 * types.BalItemCost, ExpectedHash: empty.BlockAccessListHash},
+			{Hash: common.Hash{2}, Number: 101, GasLimit: 3 * types.BalItemCost, ExpectedHash: common.Hash{0xbb}},
+		}
+		primary, bad := PeerIdFromUint64(1), PeerIdFromUint64(2)
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				assert.NoError(t, rlp.DecodeBytes(r.Data.Data, &packet))
+				peerId := PeerIdFromH512(r.PeerId)
+				var reply []rlp.RawValue
+				if peerId.Equal(bad) {
+					reply = []rlp.RawValue{{0xc0}, {0xc0}}
+				}
+				test.sendBlockAccessLists(t, peerId, packet.RequestId, reply)
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{r.PeerId}}, nil
+			}).
+			Times(3)
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		out, badPeers := fetcher.Fetch(test.ctx, reqs, primary, []PeerId{*bad}, time.Minute, 10*time.Second)
+		require.Len(t, out, 1)
+		require.Equal(t, []PeerId{*bad}, badPeers)
+	})
+}
+
+func TestBALFetcherPenalizeIsNotBlockedByStalledOrFailedKicks(t *testing.T) {
+	runBALFetcherCase(t, "stalled and failed kicks", func(t *testing.T, test *messageListenerTest) {
+		var stalled []PeerId
+		for i := range 16 {
+			stalled = append(stalled, *PeerIdFromUint64(uint64(i + 1)))
+		}
+		failed, other := PeerIdFromUint64(17), PeerIdFromUint64(18)
+		otherKickErr := errors.New("never kicked")
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				switch peerId := PeerIdFromH512(req.PeerId); {
+				case peerId.Equal(failed):
+					return nil, errors.New("sentry unavailable")
+				case peerId.Equal(other):
+					time.Sleep(time.Millisecond)
+					otherKickErr = ctx.Err()
+					return &emptypb.Empty{}, nil
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).
+			Times(len(stalled) + 2)
+		ctx, cancel := context.WithTimeout(test.ctx, time.Second)
+		defer cancel()
+		fetcher := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		fetcher.Penalize(ctx, append(stalled, *failed, *other))
+		require.NoError(t, otherKickErr)
+	})
 }
 
 func runBALFetcherCase(t *testing.T, name string, run func(*testing.T, *messageListenerTest)) {
@@ -176,6 +300,19 @@ func TestDecodeEmptyBlockAccessListsResponseWithStalePooledStream(t *testing.T) 
 		rlp.PutStream(rlp.NewBytesStream([]byte{0x80}))
 		_, err := decodeBlockAccessListsResponse(nil, 1)
 		require.NoError(t, err)
+	}
+}
+
+func TestDecodeBlockAccessListsResponseKeepsUnreadableTail(t *testing.T) {
+	for name, tail := range map[string]rlp.RawValue{
+		"truncated":          {0xc2, 0x01},
+		"non-canonical size": {0xb8, 0x01, 0x05},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entries, err := decodeBlockAccessListsResponse(append([]byte{0x80}, tail...), 2)
+			require.NoError(t, err)
+			require.Equal(t, []rlp.RawValue{{0x80}, tail}, entries)
+		})
 	}
 }
 
