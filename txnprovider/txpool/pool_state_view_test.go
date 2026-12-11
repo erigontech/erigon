@@ -210,7 +210,7 @@ func TestDiscardedQueuedSenderIsNotMarkedForRefresh(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.QueuedPoolOverflow}, reasons)
-	require.NotContains(t, pool.sendersToRecheck, txn.SenderID)
+	require.NotContains(t, pool.sendersToRefreshUntil, txn.SenderID)
 	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
 
@@ -248,10 +248,10 @@ func TestQueuedSenderMarksFollowCommittedTip(t *testing.T) {
 	}
 
 	require.Empty(t, cache.reads)
-	require.Empty(t, pool.sendersToRecheck)
+	require.Empty(t, pool.sendersToRefreshUntil)
 }
 
-func TestPrecommitBlockDoesNotMarkDiscardedSender(t *testing.T) {
+func TestBlockBeforeCommitDoesNotMarkDiscardedSender(t *testing.T) {
 	ctx, pool, _, db := newTestPool(t)
 	sender := common.Address{1}
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
@@ -277,7 +277,7 @@ func TestPrecommitBlockDoesNotMarkDiscardedSender(t *testing.T) {
 	discard.StateVersionId = committedPoolTestVersion(t, ctx, db) + 1
 	require.NoError(t, pool.OnNewBlock(ctx, discard, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	require.Zero(t, pool.queued.Len())
-	require.NotContains(t, pool.sendersToRecheck, txn.SenderID)
+	require.NotContains(t, pool.sendersToRefreshUntil, txn.SenderID)
 	_, err = pool.flushNoFsync(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, pool.senders.senderID2Addr, txn.SenderID)
@@ -288,7 +288,7 @@ func TestPrecommitBlockDoesNotMarkDiscardedSender(t *testing.T) {
 	require.NoError(t, pool.OnNewBlock(ctx, next, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
 
-func TestQueuedSenderPromotesAfterPrecommitRefresh(t *testing.T) {
+func TestQueuedSenderPromotesAfterBlockAnnouncedBeforeCommit(t *testing.T) {
 	for _, mode := range []string{"local", "remote"} {
 		for _, cache := range []string{"coherent", "latest-batch"} {
 			t.Run(mode+"/"+cache, func(t *testing.T) {
@@ -394,7 +394,7 @@ func commitPoolTestStateVersion(t testing.TB, ctx context.Context, db kv.Tempora
 	return version
 }
 
-func TestRestoredFramePromotesAfterPrecommitAdmission(t *testing.T) {
+func TestRestoredFramePromotesAfterAdmissionBeforeCommit(t *testing.T) {
 	for _, cache := range []string{"coherent", "latest-batch"} {
 		t.Run(cache, func(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)

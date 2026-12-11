@@ -46,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -642,23 +641,9 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 // It returns misc.ErrMismatchBlobHashes for a mismatch, or a transaction decoding error.
 // Callers must authenticate the payload's block hash before recording either error as a terminal failure.
 func ValidatePayloadBlobHashes(payload *cltypes.Eth1Block, versionedHashes []common.Hash) error {
-	actualHashes := make([]common.Hash, 0, len(versionedHashes))
-	for _, raw := range payload.Transactions.UnderlyngReference() {
-		// Skip decoding transaction types that cannot contain blob hashes; the EL validates them.
-		if len(raw) > 0 {
-			if raw[0] >= rlp.EmptyListCode {
-				continue
-			}
-			switch raw[0] {
-			case types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType:
-				continue
-			}
-		}
-		transaction, err := types.UnmarshalTransactionFromBinary(raw, false)
-		if err != nil {
-			return err
-		}
-		actualHashes = append(actualHashes, transaction.GetBlobHashes()...)
+	actualHashes, err := types.BlobHashesFromTransactionsBinary(payload.Transactions.UnderlyngReference())
+	if err != nil {
+		return err
 	}
 	if !slices.Equal(actualHashes, versionedHashes) {
 		return misc.ErrMismatchBlobHashes
