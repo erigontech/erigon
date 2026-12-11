@@ -72,6 +72,10 @@ var ErrUnsure = errors.New("posting may have reached L1")
 // ErrBundleRefused reports a bundle the builder answered with an error.
 var ErrBundleRefused = errors.New("eth_sendBundle refused")
 
+// ErrUnderfunded reports a poster whose balance does not cover a posting's
+// gas limit at its fee cap, which L1 does not include (EIP-1559).
+var ErrUnderfunded = errors.New("poster balance below the posting's gas limit at its fee cap")
+
 // L1 is the L1 node a poster reads from and sends to.
 type L1 interface {
 	ChainID(ctx context.Context) (uint64, error)
@@ -152,7 +156,8 @@ func (p *Poster) ChainID() uint64 { return p.chainID.Uint64() }
 // tip. A posting a pool may hold at that nonce, after a base fee rise above
 // its fee cap or from before a restart, is outbid by replaceBump percent,
 // compounding while pools refuse, up to maxBump times the fresh fees: at one
-// nonce, at most one posting lands.
+// nonce, at most one posting lands. A balance short of the posting's gas
+// limit at its fee cap, when read, fails it ErrUnderfunded.
 func (p *Poster) Sign(ctx context.Context, input []byte, gas uint64) (types.Transaction, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.nodeTimeout)
 	defer cancel()
@@ -173,19 +178,25 @@ func (p *Poster) Sign(ctx context.Context, input []byte, gas uint64) (types.Tran
 	}
 	tip := p.priority
 	p.mu.Lock()
-	if last := p.last; last.held && last.nonce == nonce {
-		tip, *feeCap = outbid(&p.priority, feeCap, &last.tip, &last.feeCap)
-		p.logger.Warn("[eez] posting replaces the one a pool may hold at its nonce", "event", "eez.poster.replacement",
-			"nonce", nonce, "tip", &tip, "feeCap", feeCap, "lastTip", &last.tip, "lastFeeCap", &last.feeCap)
-	}
-	p.last = signed{nonce: nonce, tip: tip, feeCap: *feeCap}
+	last := p.last
 	p.mu.Unlock()
-	// Only the gas used is charged; a balance short of the limit may still do.
+	replaces := last.held && last.nonce == nonce
+	if replaces {
+		tip, *feeCap = outbid(&p.priority, feeCap, &last.tip, &last.feeCap)
+	}
 	need, overflow := new(uint256.Int).MulOverflow(feeCap, uint256.NewInt(gas))
 	if balance, err := p.node.Balance(ctx, p.from); err == nil && (overflow || balance.Lt(need)) {
 		p.logger.Error("[eez] poster balance below the posting's gas limit at its fee cap", "event", "eez.composer.postbatch.poster_underfunded",
 			"poster", p.from, "balance", balance, "need", need)
+		return nil, fmt.Errorf("%w: %s, need %s", ErrUnderfunded, balance, need)
 	}
+	if replaces {
+		p.logger.Warn("[eez] posting replaces the one a pool may hold at its nonce", "event", "eez.poster.replacement",
+			"nonce", nonce, "tip", &tip, "feeCap", feeCap, "lastTip", &last.tip, "lastFeeCap", &last.feeCap)
+	}
+	p.mu.Lock()
+	p.last = signed{nonce: nonce, tip: tip, feeCap: *feeCap}
+	p.mu.Unlock()
 	to := p.to
 	tx := &types.DynamicFeeTransaction{
 		CommonTx: types.CommonTx{Nonce: nonce, GasLimit: gas, To: &to, Data: input},
