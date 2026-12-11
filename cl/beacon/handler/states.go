@@ -317,12 +317,14 @@ func (a *ApiHandler) stateRootAtEmptySlot(ctx context.Context, tx kv.Tx, empty *
 	if err != nil {
 		return common.Hash{}, err
 	}
-	// Hashing updates the hash caches of a state.
-	st, err := shared.Copy()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	return st.HashSSZ()
+	return a.emptySlotStates.stateRoot(ctx, shared, func() (common.Hash, error) {
+		// Hashing updates the hash caches of a state.
+		st, err := shared.Copy()
+		if err != nil {
+			return common.Hash{}, err
+		}
+		return st.HashSSZ()
+	})
 }
 
 func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {

@@ -581,7 +581,9 @@ func TestStateRootAtEmptySlotWithoutRecordedRoot(t *testing.T) {
 
 	want, err := f.state.HashSSZ()
 	require.NoError(t, err)
-	requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
+	for range 2 {
+		requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
+	}
 }
 
 func TestStateAtSlotNotProvenEmpty(t *testing.T) {

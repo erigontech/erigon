@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 )
 
 func TestEmptySlotStateCache(t *testing.T) {
@@ -71,6 +72,49 @@ func TestEmptySlotStateCache(t *testing.T) {
 			_, err := c.get(t.Context(), key, counted(&builds))
 			require.NoError(t, err)
 			require.Equal(t, 2, builds)
+		})
+	})
+
+	t.Run("keeps the root of the kept state", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, builds, hashes := newEmptySlotStateCache(), 0, 0
+			hash := func(root common.Hash) func() (common.Hash, error) {
+				return func() (common.Hash, error) {
+					hashes++
+					return root, nil
+				}
+			}
+			first, err := c.get(t.Context(), key, counted(&builds))
+			require.NoError(t, err)
+			for range 2 {
+				root, err := c.stateRoot(t.Context(), first, hash(common.Hash{1}))
+				require.NoError(t, err)
+				require.Equal(t, common.Hash{1}, root)
+			}
+			require.Equal(t, 1, hashes)
+
+			second, err := c.get(t.Context(), other, counted(&builds))
+			require.NoError(t, err)
+			root, err := c.stateRoot(t.Context(), second, hash(common.Hash{2}))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash{2}, root)
+			// The first state is not kept any more, and neither is its root.
+			root, err = c.stateRoot(t.Context(), first, hash(common.Hash{1}))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash{1}, root)
+			root, err = c.stateRoot(t.Context(), second, hash(common.Hash{3}))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash{2}, root)
+			require.Equal(t, 3, hashes)
+
+			failure := errors.New("no root")
+			third, err := c.get(t.Context(), key, counted(&builds))
+			require.NoError(t, err)
+			_, err = c.stateRoot(t.Context(), third, func() (common.Hash, error) { return common.Hash{}, failure })
+			require.ErrorIs(t, err, failure)
+			root, err = c.stateRoot(t.Context(), third, hash(common.Hash{4}))
+			require.NoError(t, err)
+			require.Equal(t, common.Hash{4}, root)
 		})
 	})
 

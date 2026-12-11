@@ -22,25 +22,28 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 )
 
 const emptySlotStateTTL = time.Minute
 
 // emptySlotStateCache keeps the state of the empty slot requested last, until
 // it is not used for emptySlotStateTTL. Requests for one empty slot build its
-// state once, and only one state is built at a time. The kept state is shared
-// between requests, so they must only read it.
+// state once, and only one state is built or hashed at a time. The kept state
+// is shared between requests, so they must only read it.
 type emptySlotStateCache struct {
-	building chan struct{}
+	working chan struct{}
 
-	mu     sync.Mutex
-	key    emptySlot
-	st     *state.CachingBeaconState
-	expiry *time.Timer
+	mu      sync.Mutex
+	key     emptySlot
+	st      *state.CachingBeaconState
+	root    common.Hash
+	hasRoot bool
+	expiry  *time.Timer
 }
 
 func newEmptySlotStateCache() *emptySlotStateCache {
-	return &emptySlotStateCache{building: make(chan struct{}, 1)}
+	return &emptySlotStateCache{working: make(chan struct{}, 1)}
 }
 
 func (c *emptySlotStateCache) get(ctx context.Context, key emptySlot, build func() (*state.CachingBeaconState, error)) (*state.CachingBeaconState, error) {
@@ -48,8 +51,8 @@ func (c *emptySlotStateCache) get(ctx context.Context, key emptySlot, build func
 		return st, nil
 	}
 	select {
-	case c.building <- struct{}{}:
-		defer func() { <-c.building }()
+	case c.working <- struct{}{}:
+		defer func() { <-c.working }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -64,6 +67,32 @@ func (c *emptySlotStateCache) get(ctx context.Context, key emptySlot, build func
 	return st, nil
 }
 
+// stateRoot returns the root of st, and computes it with hash once for a kept state.
+func (c *emptySlotStateCache) stateRoot(ctx context.Context, st *state.CachingBeaconState, hash func() (common.Hash, error)) (common.Hash, error) {
+	if root, ok := c.loadRoot(st); ok {
+		return root, nil
+	}
+	select {
+	case c.working <- struct{}{}:
+		defer func() { <-c.working }()
+	case <-ctx.Done():
+		return common.Hash{}, ctx.Err()
+	}
+	if root, ok := c.loadRoot(st); ok {
+		return root, nil
+	}
+	root, err := hash()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.st == st {
+		c.root, c.hasRoot = root, true
+	}
+	return root, nil
+}
+
 func (c *emptySlotStateCache) load(key emptySlot) *state.CachingBeaconState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -74,10 +103,16 @@ func (c *emptySlotStateCache) load(key emptySlot) *state.CachingBeaconState {
 	return c.st
 }
 
+func (c *emptySlotStateCache) loadRoot(st *state.CachingBeaconState) (common.Hash, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.root, c.hasRoot && c.st == st
+}
+
 func (c *emptySlotStateCache) store(key emptySlot, st *state.CachingBeaconState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.key, c.st = key, st
+	c.key, c.st, c.hasRoot = key, st, false
 	if c.expiry == nil {
 		c.expiry = time.AfterFunc(emptySlotStateTTL, c.drop)
 		return
@@ -88,5 +123,5 @@ func (c *emptySlotStateCache) store(key emptySlot, st *state.CachingBeaconState)
 func (c *emptySlotStateCache) drop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.st = nil
+	c.st, c.hasRoot = nil, false
 }
