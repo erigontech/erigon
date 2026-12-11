@@ -17,6 +17,7 @@
 package kzg
 
 import (
+	"bytes"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -60,7 +61,7 @@ var (
 	gokzgCtx      *goethkzg.Context
 	initCryptoCtx sync.Once
 
-	// setupG1 is the setup's G1 generator; setupG2Lines are the Miller loop lines of the setup's -G2 and [tau]G2.
+	// setupG1 is the G1 generator; setupG2Lines are the Miller loop lines of the setup's -G2 and [tau]G2.
 	setupG1      bls12381.G1Affine
 	setupG2Lines [2][2][len(bls12381.LoopCounter) - 1]bls12381.LineEvaluationAff
 )
@@ -106,22 +107,21 @@ func InitKZGCtx() {
 	})
 }
 
+// initSetupPoints reads the setup like goethkzg.NewContext4096: the canonical G1 generator, G2 points without subgroup checks.
 func initSetupPoints(setup *goethkzg.JSONTrustedSetup) error {
-	var g2, tauG2 bls12381.G2Affine
-	for _, p := range []struct {
-		hex   string
-		point interface{ SetBytes([]byte) (int, error) }
-	}{{setup.SetupG1Monomial[0], &setupG1}, {setup.SetupG2[0], &g2}, {setup.SetupG2[1], &tauG2}} {
-		b, err := hex.DecodeString(strings.TrimPrefix(p.hex, "0x"))
+	_, _, setupG1, _ = bls12381.Generators()
+	var g2 [2]bls12381.G2Affine
+	for i := range g2 {
+		b, err := hex.DecodeString(strings.TrimPrefix(setup.SetupG2[i], "0x"))
 		if err != nil {
 			return err
 		}
-		if _, err = p.point.SetBytes(b); err != nil {
+		if err = bls12381.NewDecoder(bytes.NewReader(b), bls12381.NoSubgroupChecks()).Decode(&g2[i]); err != nil {
 			return err
 		}
 	}
-	g2.Neg(&g2)
-	setupG2Lines = [2][2][len(bls12381.LoopCounter) - 1]bls12381.LineEvaluationAff{bls12381.PrecomputeLines(g2), bls12381.PrecomputeLines(tauG2)}
+	g2[0].Neg(&g2[0])
+	setupG2Lines = [2][2][len(bls12381.LoopCounter) - 1]bls12381.LineEvaluationAff{bls12381.PrecomputeLines(g2[0]), bls12381.PrecomputeLines(g2[1])}
 	return nil
 }
 

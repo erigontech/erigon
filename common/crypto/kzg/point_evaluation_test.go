@@ -17,10 +17,16 @@
 package kzg
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/stretchr/testify/require"
@@ -85,4 +91,62 @@ func TestVerifyKZGProofMatchesGoEthKZG(t *testing.T) {
 		}
 	}
 	require.GreaterOrEqual(t, accepted, len(valid))
+}
+
+func useCustomSetup(t *testing.T, change func(*goethkzg.JSONTrustedSetup)) {
+	t.Helper()
+	var setup goethkzg.JSONTrustedSetup
+	require.NoError(t, json.Unmarshal(mainnetTrustedSetup, &setup))
+	change(&setup)
+	_, err := goethkzg.NewContext4096(&setup)
+	require.NoError(t, err)
+	data, err := json.Marshal(&setup)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "setup.json")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	previous := trustedSetupFile
+	SetTrustedSetupFilePath(path)
+	initCryptoCtx = sync.Once{}
+	t.Cleanup(func() {
+		SetTrustedSetupFilePath(previous)
+		initCryptoCtx = sync.Once{}
+	})
+}
+
+// go-eth-kzg verifies with the canonical G1 generator and parses the setup without subgroup checks.
+func TestVerifyKZGProofCustomSetup(t *testing.T) {
+	_, _, g1, _ := bls12381.Generators()
+	commitment := goethkzg.KZGCommitment(g1.Bytes())
+	var zero, one goethkzg.Scalar
+	one[31] = 1
+	infinity := goethkzg.KZGProof{0xc0}
+	var notInG1 bls12381.G1Affine
+	notInG1.Y.SetUint64(2)
+	require.True(t, notInG1.IsOnCurve())
+	require.False(t, notInG1.IsInSubGroup())
+	notInG2Jac := bls12381.GeneratePointNotInG2(bls12381.E2{A0: fp.NewElement(5)})
+	var notInG2 bls12381.G2Affine
+	notInG2.FromJacobian(&notInG2Jac)
+	require.False(t, notInG2.IsInSubGroup())
+
+	for name, change := range map[string]func(*goethkzg.JSONTrustedSetup){
+		"g1 monomial 0 at infinity": func(s *goethkzg.JSONTrustedSetup) {
+			s.SetupG1Monomial[0] = "0x" + hex.EncodeToString(infinity[:])
+		},
+		"g1 monomial 0 outside the subgroup": func(s *goethkzg.JSONTrustedSetup) {
+			b := notInG1.Bytes()
+			s.SetupG1Monomial[0] = "0x" + hex.EncodeToString(b[:])
+		},
+		"tau g2 outside the subgroup": func(s *goethkzg.JSONTrustedSetup) {
+			b := notInG2.Bytes()
+			s.SetupG2[1] = "0x" + hex.EncodeToString(b[:])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useCustomSetup(t, change)
+			require.NoError(t, Ctx().VerifyKZGProof(commitment, zero, one, infinity))
+			require.NoError(t, verifyKZGProof(commitment, zero, one, infinity))
+			require.Error(t, verifyKZGProof(commitment, zero, zero, infinity))
+		})
+	}
 }
