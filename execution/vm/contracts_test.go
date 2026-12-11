@@ -835,8 +835,16 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(full(n, 0xa7), full(n, 0x9b), full(n, 0xc4))
 		f.Add(full(n, 0xa7), []byte{1, 0, 1}, append([]byte{0x80}, make([]byte, n-1)...))
 	}
-	for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(512, 0xa7), bn254FrInverseExp, bn254FrModulus} {
-		f.Add(base, bn254FrInverseExp, bn254FrModulus)
+	for _, inv := range modExpInversions {
+		for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(512, 0xa7), inv.exp, inv.mod} {
+			f.Add(base, inv.exp, inv.mod)
+		}
+		pad := make([]byte, 32)
+		f.Add(full(32, 0xa7), append(pad, inv.exp...), append(pad, inv.mod...))
+		p, one := new(big.Int).SetBytes(inv.mod), big.NewInt(1)
+		f.Add(full(32, 0xa7), new(big.Int).Sub(p, one).Bytes(), inv.mod)
+		f.Add(full(32, 0xa7), new(big.Int).Sub(p, big.NewInt(3)).Bytes(), inv.mod)
+		f.Add(full(32, 0xa7), inv.exp, new(big.Int).Add(p, big.NewInt(2)).Bytes())
 	}
 	for _, n := range []int{16, 24, 32} {
 		f.Add(full(32, 0xff), []byte{0xa7}, full(n, 0xc4))

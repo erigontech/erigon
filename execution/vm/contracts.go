@@ -35,7 +35,12 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	secp256k1fp "github.com/consensys/gnark-crypto/ecc/secp256k1/fp"
+	secp256k1fr "github.com/consensys/gnark-crypto/ecc/secp256k1/fr"
+	p256fp "github.com/consensys/gnark-crypto/ecc/secp256r1/fp"
+	p256fr "github.com/consensys/gnark-crypto/ecc/secp256r1/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -610,12 +615,62 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
-// PLONK verifiers invert BN254 scalars with MODEXP: base^(p-2) mod p is the inverse of base
-// for a prime p, and 0 for base 0.
-var (
-	bn254FrModulus    = bn254fr.Modulus().Bytes()
-	bn254FrInverseExp = new(big.Int).Sub(bn254fr.Modulus(), big.NewInt(2)).Bytes()
-)
+// modExpInversions are 256-bit primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
+// mod p is the inverse of base for a prime p, and 0 for base 0. PLONK verifiers invert BN254 scalars this way.
+var modExpInversions = []modExpInversion{
+	newModExpInversion[bn254fr.Element](bn254fr.Modulus()),
+	newModExpInversion[bn254fp.Element](bn254fp.Modulus()),
+	newModExpInversion[fr.Element](fr.Modulus()),
+	newModExpInversion[secp256k1fp.Element](secp256k1fp.Modulus()),
+	newModExpInversion[secp256k1fr.Element](secp256k1fr.Modulus()),
+	newModExpInversion[p256fp.Element](p256fp.Modulus()),
+	newModExpInversion[p256fr.Element](p256fr.Modulus()),
+}
+
+type modExpInversion struct {
+	mod, exp []byte
+	inverse  func(dst, base []byte)
+}
+
+type invertible[E any] interface {
+	*E
+	SetBytes([]byte) *E
+	Inverse(*E) *E
+	Bytes() [32]byte
+}
+
+func newModExpInversion[E any, P invertible[E]](p *big.Int) modExpInversion {
+	return modExpInversion{
+		mod: p.Bytes(),
+		exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(),
+		inverse: func(dst, base []byte) {
+			var x E
+			P(&x).SetBytes(base)
+			P(&x).Inverse(&x)
+			out := P(&x).Bytes()
+			copy(dst[len(dst)-len(out):], out[:])
+		},
+	}
+}
+
+// modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
+// ignoring leading zero bytes.
+func modExpInverse(exp, mod []byte) func(dst, base []byte) {
+	mod = bytes.TrimLeft(mod, "\x00")
+	if len(mod) != 32 {
+		return nil
+	}
+	exp = bytes.TrimLeft(exp, "\x00")
+	if len(exp) != 32 {
+		return nil
+	}
+	for i := range modExpInversions {
+		if bytes.Equal(mod, modExpInversions[i].mod) && bytes.Equal(exp, modExpInversions[i].exp) {
+			return modExpInversions[i].inverse
+		}
+	}
+	return nil
+}
 
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
@@ -665,18 +720,15 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// Allocate the result buffer once, zero-filled.
 	result := make([]byte, modLen)
 	smallExp := len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1])
+	inverse := modExpInverse(exp, mod)
 	switch {
 	case !bitutil.TestBytes(mod[:len(mod)-1]) && mod[len(mod)-1] <= 1:
 		// Leave the result as zero for mod 0 (undefined) and 1
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case bytes.Equal(mod, bn254FrModulus) && bytes.Equal(exp, bn254FrInverseExp):
-		var inverse bn254fr.Element
-		inverse.SetBytes(base)
-		inverse.Inverse(&inverse)
-		out := inverse.Bytes()
-		copy(result, out[:])
+	case inverse != nil:
+		inverse(result, base)
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
