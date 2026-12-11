@@ -107,7 +107,8 @@ default_test_timeout      := 20m
 default_test_race_timeout := 60m
 
 GOTEST_PACKAGES = ./...
-GOTEST = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test $(GO_FLAGS) $(GOTEST_PACKAGES)
+GOTEST_CMD = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test
+GOTEST = $(GOTEST_CMD) $(GO_FLAGS) $(GOTEST_PACKAGES)
 
 GOINSTALL = go install -trimpath
 GOLANGCI = $(GO) tool -modfile=golangci-lint.mod golangci-lint
@@ -260,6 +261,7 @@ test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmo
 test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
 test-unwind:
 	$(GOTEST)
+	$(GOTEST_CMD) -run '^TestRecreatedStorageBranchSurvivesNextBlock$$' $(GO_FLAGS) ./execution/tests
 
 .PHONY: test-reorg-schedules
 test-reorg-schedules: override GOTEST_PACKAGES = ./execution/engineapi

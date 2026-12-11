@@ -207,13 +207,15 @@ def run(enclave):
         for node in list(stopped_validators):
             validators(node, True)
 
-    wait("healed chain advances", lambda: converged(int(height, 16) + 6))
+    healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
     after = retry("read healed branches", lambda: [block(node, height) for node in node_ids])
     assert same_block(after) and after[branch_a_node-1]["hash"] == branch_a, "healing lost the restored branch"
     check_state(after)
+    missing_receipts = set()
     for tx_hash in before[branch_b_node-1]["transactions"]:
         receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
         if receipt is None:
+            missing_receipts.add(tx_hash)
             continue
         receipt_hash = receipt.get("transactionHash")
         assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
@@ -226,6 +228,13 @@ def run(enclave):
         assert 0 <= index < len(transactions) and transactions[index] == tx_hash, (
             f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
         )
+
+    if missing_receipts:
+        # A transaction from B can also appear at a different height on A.
+        for number in range(start + 1, int(healed[0]["number"], 16) + 1):
+            canonical = retry(f"canonical block {number}", lambda: block(branch_a_node, hex(number)))
+            for tx_hash in canonical["transactions"]:
+                assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
 
     service = f"el-{witness}-erigon-{clients[witness-1]}"
     cli("service", "stop", enclave, service)

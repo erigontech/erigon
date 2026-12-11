@@ -43,7 +43,7 @@ class ReorgWaitTests(unittest.TestCase):
 
 
 class ReorgRecoveryTests(unittest.TestCase):
-    def run_recovery(self, next_heads, transient_failures=(), *, rpc_overrides=None):
+    def run_recovery(self, next_heads, transient_failures=(), *, rpc_overrides=None, remined_offset=1):
         pending_failures = set(transient_failures)
         branches = ["A"] * 6
         partitioned = healed = restarted = False
@@ -55,7 +55,7 @@ class ReorgRecoveryTests(unittest.TestCase):
         restarted_at = None
         # One transaction from B's split block returns at another height and index on A.
         split_height = 28
-        remined_height = split_height + 1
+        remined_height = split_height + remined_offset
         remined_tx = f"tx-A-{remined_height}-1"
 
         def block_at(node, height):
@@ -203,6 +203,13 @@ class ReorgRecoveryTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, "receipt"):
                 self.run_recovery([114] * 6, rpc_overrides={
                     "eth_getTransactionReceipt": lambda row: dict(row, **fields) if row is not None else None,
+                })
+
+    def test_recovery_requires_receipt_for_remined_transaction(self):
+        for offset in (-1, 1):
+            with self.subTest(offset=offset), self.assertRaisesRegex(AssertionError, "missing receipt for tx-A-"):
+                self.run_recovery([114] * 6, remined_offset=offset, rpc_overrides={
+                    "eth_getTransactionReceipt": lambda row: None,
                 })
 
     def test_recovery_rejects_proofs_that_do_not_match_the_block(self):
