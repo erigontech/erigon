@@ -520,7 +520,7 @@ func (bra *BlockReadAheader) preExecTxns(ctx context.Context, db kv.RoDB, header
 	if err == nil {
 		err = bra.warmMempoolTxns(ctx, tdb, bra.canonicalReader, bra.chainConfig, bra.engine, header, header.ParentHash, txns, seen, nil, &stats, dbg.ReadAheadPreExecWorkers)
 	}
-	log.Debug("[warmBody] pre-exec", "blockNum", header.Number.Uint64(), "txs", seen.Cardinality(), "accounts", stats.accounts, "slots", stats.slots,
+	log.Info("[warmBody] pre-exec", "blockNum", header.Number.Uint64(), "txs", seen.Cardinality(), "accounts", stats.accounts, "slots", stats.slots,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", err)
 }
 
