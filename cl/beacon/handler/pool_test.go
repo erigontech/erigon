@@ -892,6 +892,8 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 	}
 }
 
+// A mainnet batch at its item cap must fit within its byte limit when encoded as compact JSON.
+// Use independent item counts so a missing factor in the handler cannot also lower the expected size.
 func TestPoolBodyLimitElementCounts(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	perSlot := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
