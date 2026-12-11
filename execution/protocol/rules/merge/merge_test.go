@@ -201,7 +201,7 @@ func TestVerifyHeaderBlobGasFields(t *testing.T) {
 	header.BlobGasUsed = &limit
 	header.ExcessBlobGas = new(uint64)
 	err = VerifyHeaderWithParent(config, header, parent)
-	require.ErrorContains(t, err, "invalid excessBlobGas")
+	require.EqualError(t, err, "invalid excessBlobGas: have 0, want 131072")
 	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
 

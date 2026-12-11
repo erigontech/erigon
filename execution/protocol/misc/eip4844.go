@@ -43,6 +43,15 @@ var (
 	ErrInvalidVersionedHash = errors.New("invalid blob versioned hash, must start with VERSIONED_HASH_VERSION_KZG")
 )
 
+// RPC callers see this message verbatim. Forkchoice checks the wrapped error.
+type excessBlobGasMismatchError struct{ have, want uint64 }
+
+func (e excessBlobGasMismatchError) Error() string {
+	return fmt.Sprintf("invalid excessBlobGas: have %d, want %d", e.have, e.want)
+}
+
+func (excessBlobGasMismatchError) Unwrap() error { return rules.ErrInvalidBlock }
+
 var (
 	blobBaseCost = uint256.NewInt(params.BlobBaseCost)
 	gasPerBlob   = uint256.NewInt(params.GasPerBlob)
@@ -111,7 +120,7 @@ func VerifyCancunHeaderFields(config *chain.Config, parent, header *types.Header
 		return fmt.Errorf("%w: blobGasUsed %d must be a multiple of %d", rules.ErrInvalidBlock, blobGasUsed, params.GasPerBlob)
 	}
 	if want := calcExcessBlobGas(config, parent, header.Time, blobConfig); *header.ExcessBlobGas != want {
-		return fmt.Errorf("%w: invalid excessBlobGas: have %d, want %d", rules.ErrInvalidBlock, *header.ExcessBlobGas, want)
+		return excessBlobGasMismatchError{have: *header.ExcessBlobGas, want: want}
 	}
 	return nil
 }
