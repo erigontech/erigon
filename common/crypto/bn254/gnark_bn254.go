@@ -66,7 +66,8 @@ func AddG1(a, b *bn254.G1Affine) (sum bn254.G1Affine) {
 	var slope, dx fp.Element
 	dx.Sub(&b.X, &a.X)
 	slope.Sub(&b.Y, &a.Y)
-	slope.Mul(&slope, dx.Inverse(&dx))
+	inverse(&dx, &dx)
+	slope.Mul(&slope, &dx)
 	sum.X.Square(&slope).Sub(&sum.X, &a.X).Sub(&sum.X, &b.X)
 	sum.Y.Sub(&a.X, &sum.X).Mul(&sum.Y, &slope).Sub(&sum.Y, &a.Y)
 	return sum
