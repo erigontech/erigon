@@ -537,34 +537,59 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
-func TestEcrecoverAppendsItsOutput(t *testing.T) {
+func TestPrecompilesAppendTheirOutput(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	hash := crypto.Keccak256([]byte(t.Name()))
 	sig, err := crypto.Sign(hash, key)
 	require.NoError(t, err)
-	input := make([]byte, 128)
-	copy(input, hash)
-	input[63] = sig[64] + 27
-	copy(input[64:], sig[:64])
-	addr := crypto.PubkeyToAddress(key.PublicKey)
-	want := common.LeftPadBytes(addr[:], 32)
+	ecInput := make([]byte, 128)
+	copy(ecInput, hash)
+	ecInput[63] = sig[64] + 27
+	copy(ecInput[64:], sig[:64])
+	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
 
-	p, ok := PrecompiledContract(&ecrecover{}).(outputAppender)
-	require.True(t, ok)
-	out, err := p.RunAppend([]byte{7}, input)
-	require.NoError(t, err)
-	require.Equal(t, append([]byte{7}, want...), out)
-	invalid := slices.Clone(input)
+	for _, tc := range []struct {
+		name  string
+		p     PrecompiledContract
+		input []byte
+	}{
+		{"ecrecover", &ecrecover{}, ecInput},
+		{"bn254 add", &bn254AddIstanbul{}, slices.Concat(g1, g1)},
+		{"bn254 add byzantium", &bn254AddByzantium{}, slices.Concat(g1, g1)},
+		{"bn254 mul", &bn254ScalarMulIstanbul{}, slices.Concat(g1, common.LeftPadBytes([]byte{3}, 32))},
+		{"bn254 mul byzantium", &bn254ScalarMulByzantium{}, slices.Concat(g1, common.LeftPadBytes([]byte{3}, 32))},
+		{"bn254 mul infinity", &bn254ScalarMulIstanbul{}, make([]byte, 96)},
+		{"bls g1 add", &bls12381G1Add{}, make([]byte, 256)},
+		{"bls g1 msm", &bls12381G1MultiExp{}, make([]byte, 160)},
+		{"bls g2 add", &bls12381G2Add{}, make([]byte, 512)},
+		{"bls g2 msm", &bls12381G2MultiExp{}, make([]byte, 288)},
+		{"bls pairing", &bls12381Pairing{}, make([]byte, 384)},
+		{"bls map fp to g1", &bls12381MapFpToG1{}, make([]byte, 64)},
+		{"bls map fp2 to g2", &bls12381MapFp2ToG2{}, make([]byte, 128)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := tc.p.Run(tc.input)
+			require.NoError(t, err)
+			require.NotEmpty(t, want)
+			p, ok := tc.p.(outputAppender)
+			require.True(t, ok)
+			out, err := p.RunAppend([]byte{7}, tc.input)
+			require.NoError(t, err)
+			require.Equal(t, append([]byte{7}, want...), out)
+
+			buf := make([]byte, 0, 512)
+			appendAllocs := testing.AllocsPerRun(10, func() { _, _ = p.RunAppend(buf[:0], tc.input) })
+			runAllocs := testing.AllocsPerRun(10, func() { _, _ = tc.p.Run(tc.input) })
+			require.Less(t, appendAllocs, runAllocs)
+		})
+	}
+
+	invalid := slices.Clone(ecInput)
 	invalid[63] = 0
-	out, err = p.RunAppend([]byte{7}, invalid)
+	out, err := (&ecrecover{}).RunAppend([]byte{7}, invalid)
 	require.NoError(t, err)
 	require.Equal(t, []byte{7}, out)
-
-	buf := make([]byte, 0, 32)
-	appendAllocs := testing.AllocsPerRun(10, func() { _, _ = p.RunAppend(buf[:0], input) })
-	runAllocs := testing.AllocsPerRun(10, func() { _, _ = (&ecrecover{}).Run(input) })
-	require.Less(t, appendAllocs, runAllocs)
 }
 
 func TestCachedPrecompileAppendsAfterDst(t *testing.T) {
@@ -689,8 +714,8 @@ func TestBLSRepeatedPointScalars(t *testing.T) {
 		p     PrecompiledContract
 		want  []byte
 	}{
-		{"G1", encodePointG1(&g1), &bls12381G1MultiExp{}, encodePointG1(new(bls.G1Affine).ScalarMultiplication(&g1, big.NewInt(136)))},
-		{"G2", encodePointG2(&g2), &bls12381G2MultiExp{}, encodePointG2(new(bls.G2Affine).ScalarMultiplication(&g2, big.NewInt(136)))},
+		{"G1", appendPointG1(nil, &g1), &bls12381G1MultiExp{}, appendPointG1(nil, new(bls.G1Affine).ScalarMultiplication(&g1, big.NewInt(136)))},
+		{"G2", appendPointG2(nil, &g2), &bls12381G2MultiExp{}, appendPointG2(nil, new(bls.G2Affine).ScalarMultiplication(&g2, big.NewInt(136)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := make([]byte, 0, 16*(len(tc.point)+32))

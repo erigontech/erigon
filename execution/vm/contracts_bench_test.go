@@ -205,7 +205,7 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 			name  string
 			point []byte
 			p     PrecompiledContract
-		}{{"G1", encodePointG1(&g1), &bls12381G1MultiExp{}}, {"G2", encodePointG2(&g2), &bls12381G2MultiExp{}}} {
+		}{{"G1", appendPointG1(nil, &g1), &bls12381G1MultiExp{}}, {"G2", appendPointG2(nil, &g2), &bls12381G2MultiExp{}}} {
 			b.Run(fmt.Sprintf("%s/%d", tc.name, size), func(b *testing.B) {
 				pair := make([]byte, len(tc.point)+32)
 				copy(pair, tc.point)

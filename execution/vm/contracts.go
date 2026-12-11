@@ -729,7 +729,7 @@ func (c *bigModExp) Name() string {
 
 // runBn254Add implements the Bn254Add precompile, referenced by both
 // Byzantium and Istanbul operations.
-func runBn254Add(input []byte) ([]byte, error) {
+func runBn254Add(dst, input []byte) ([]byte, error) {
 	x := bn254.G1Affine{}
 	err := libbn254.UnmarshalCurvePointG1(getData(input, 0, 64), &x)
 	if err != nil {
@@ -742,7 +742,7 @@ func runBn254Add(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	sum := libbn254.AddG1(&x, &y)
-	return libbn254.MarshalCurvePointG1(&sum), nil
+	return libbn254.AppendCurvePointG1(dst, &sum), nil
 }
 
 // bn254Add implements a native elliptic curve point addition conforming to
@@ -755,7 +755,11 @@ func (c *bn254AddIstanbul) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254AddIstanbul) Run(input []byte) ([]byte, error) {
-	return runBn254Add(input)
+	return runBn254Add(nil, input)
+}
+
+func (c *bn254AddIstanbul) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254Add(dst, input)
 }
 
 func (c *bn254AddIstanbul) Name() string {
@@ -772,7 +776,11 @@ func (c *bn254AddByzantium) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254AddByzantium) Run(input []byte) ([]byte, error) {
-	return runBn254Add(input)
+	return runBn254Add(nil, input)
+}
+
+func (c *bn254AddByzantium) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254Add(dst, input)
 }
 
 func (c *bn254AddByzantium) Name() string {
@@ -781,16 +789,16 @@ func (c *bn254AddByzantium) Name() string {
 
 // runBn254ScalarMul implements the Bn254ScalarMul precompile, referenced by
 // both Byzantium and Istanbul operations.
-func runBn254ScalarMul(input []byte) ([]byte, error) {
+func runBn254ScalarMul(dst, input []byte) ([]byte, error) {
 	x := bn254.G1Affine{}
 	err := libbn254.UnmarshalCurvePointG1(getData(input, 0, 64), &x)
 	if err != nil {
 		return nil, err
 	}
 	if x.IsInfinity() {
-		return make([]byte, 64), nil
+		return append(dst, make([]byte, 64)...), nil
 	}
-	return libbn254.MarshalCurvePointG1(x.ScalarMultiplication(&x, new(big.Int).SetBytes(getData(input, 64, 32)))), nil
+	return libbn254.AppendCurvePointG1(dst, x.ScalarMultiplication(&x, new(big.Int).SetBytes(getData(input, 64, 32)))), nil
 }
 
 // bn254ScalarMulIstanbul implements a native elliptic curve scalar
@@ -803,7 +811,11 @@ func (c *bn254ScalarMulIstanbul) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254ScalarMulIstanbul) Run(input []byte) ([]byte, error) {
-	return runBn254ScalarMul(input)
+	return runBn254ScalarMul(nil, input)
+}
+
+func (c *bn254ScalarMulIstanbul) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254ScalarMul(dst, input)
 }
 
 func (c *bn254ScalarMulIstanbul) Name() string {
@@ -820,7 +832,11 @@ func (c *bn254ScalarMulByzantium) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254ScalarMulByzantium) Run(input []byte) ([]byte, error) {
-	return runBn254ScalarMul(input)
+	return runBn254ScalarMul(nil, input)
+}
+
+func (c *bn254ScalarMulByzantium) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254ScalarMul(dst, input)
 }
 
 func (c *bn254ScalarMulByzantium) Name() string {
@@ -997,6 +1013,10 @@ func (c *bls12381G1Add) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G1Add) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G1Add precompile.
 	// > G1 addition call expects `256` bytes as an input that is interpreted as byte concatenation of two G1 points (`128` bytes each).
 	// > Output is an encoding of addition operation result - single G1 point (`128` bytes).
@@ -1018,7 +1038,7 @@ func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
 	p0.Add(&p0, &p1)
 
 	// Encode the G1 point result into 128 bytes
-	return encodePointG1(&p0), nil
+	return appendPointG1(dst, &p0), nil
 }
 
 func (c *bls12381G1Add) Name() string {
@@ -1048,6 +1068,10 @@ func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G1MultiExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G1MultiExp precompile.
 	// G1 multiplication call expects `160*k` bytes as an input that is interpreted as byte concatenation of `k` slices each of them being a byte concatenation of encoding of G1 point (`128` bytes) and encoding of a scalar value (`32` bytes).
 	// Output is an encoding of multiexponentiation operation result - single G1 point (`128` bytes).
@@ -1083,7 +1107,7 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 	var r bls12381.G1Affine
 	if k == 1 {
 		scalarMulG1(&r, &points[0], &scalars[0])
-		return encodePointG1(&r), nil
+		return appendPointG1(dst, &r), nil
 	}
 	_, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 	if err != nil {
@@ -1091,7 +1115,7 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 	}
 
 	// Encode the G1 point to 128 bytes
-	return encodePointG1(&r), nil
+	return appendPointG1(dst, &r), nil
 }
 
 func (c *bls12381G1MultiExp) Name() string {
@@ -1107,6 +1131,10 @@ func (c *bls12381G2Add) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G2Add) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G2Add precompile.
 	// > G2 addition call expects `512` bytes as an input that is interpreted as byte concatenation of two G2 points (`256` bytes each).
 	// > Output is an encoding of addition operation result - single G2 point (`256` bytes).
@@ -1129,7 +1157,7 @@ func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
 	r.Add(&p0, &p1)
 
 	// Encode the G2 point into 256 bytes
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381G2Add) Name() string {
@@ -1159,6 +1187,10 @@ func (c *bls12381G2MultiExp) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G2MultiExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G2MultiExp precompile logic
 	// > G2 multiplication call expects `288*k` bytes as an input that is interpreted as byte concatenation of `k` slices each of them being a byte concatenation of encoding of G2 point (`256` bytes) and encoding of a scalar value (`32` bytes).
 	// > Output is an encoding of multiexponentiation operation result - single G2 point (`256` bytes).
@@ -1194,7 +1226,7 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 	var r bls12381.G2Affine
 	if k == 1 {
 		scalarMulG2(&r, &points[0], &scalars[0])
-		return encodePointG2(&r), nil
+		return appendPointG2(dst, &r), nil
 	}
 	_, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 	if err != nil {
@@ -1202,7 +1234,7 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 	}
 
 	// Encode the G2 point to 256 bytes.
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381G2MultiExp) Name() string {
@@ -1218,6 +1250,10 @@ func (c *bls12381Pairing) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381Pairing) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381Pairing) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Pairing precompile logic.
 	// > Pairing call expects `384*k` bytes as an inputs that is interpreted as byte concatenation of `k` slices. Each slice has the following structure:
 	// > - `128` bytes of G1 point encoding
@@ -1259,15 +1295,13 @@ func (c *bls12381Pairing) Run(input []byte) ([]byte, error) {
 		p[i] = p1
 		q[i] = p2
 	}
-	// Prepare 32 byte output
-	out := make([]byte, 32)
-
-	// Compute pairing and set the result
+	// Compute pairing and append the 32-byte result
 	ok, err := bls12381.PairingCheck(p, q)
+	dst = append(dst, make([]byte, 32)...)
 	if err == nil && ok {
-		out[31] = 1
+		dst[len(dst)-1] = 1
 	}
-	return out, nil
+	return dst, nil
 }
 
 func (c *bls12381Pairing) Name() string {
@@ -1357,24 +1391,28 @@ func decodeBLS12381FieldElement(in []byte) (fp.Element, error) {
 	return fp.BigEndian.Element(&res)
 }
 
-// encodePointG1 encodes a point into 128 bytes.
-func encodePointG1(p *bls12381.G1Affine) []byte {
-	out := make([]byte, 128)
+// appendPointG1 appends the 128-byte encoding of a point.
+func appendPointG1(dst []byte, p *bls12381.G1Affine) []byte {
+	n := len(dst)
+	dst = append(dst, make([]byte, 128)...)
+	out := dst[n:]
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[16:]), p.X)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[64+16:]), p.Y)
-	return out
+	return dst
 }
 
-// encodePointG2 encodes a point into 256 bytes.
-func encodePointG2(p *bls12381.G2Affine) []byte {
-	out := make([]byte, 256)
+// appendPointG2 appends the 256-byte encoding of a point.
+func appendPointG2(dst []byte, p *bls12381.G2Affine) []byte {
+	n := len(dst)
+	dst = append(dst, make([]byte, 256)...)
+	out := dst[n:]
 	// encode x
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[16:16+48]), p.X.A0)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[80:80+48]), p.X.A1)
 	// encode y
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[144:144+48]), p.Y.A0)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[208:208+48]), p.Y.A1)
-	return out
+	return dst
 }
 
 // bls12381MapFpToG1 implements EIP-2537 MapG1 precompile.
@@ -1386,6 +1424,10 @@ func (c *bls12381MapFpToG1) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381MapFpToG1) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381MapFpToG1) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Map_To_G1 precompile.
 	// > Field-to-curve call expects `64` bytes as an input that is interpreted as a an element of the base field.
 	// > Output of this call is `128` bytes and is G1 point following respective encoding rules.
@@ -1403,7 +1445,7 @@ func (c *bls12381MapFpToG1) Run(input []byte) ([]byte, error) {
 	r := bls12381.MapToG1(fe)
 
 	// Encode the G1 point to 128 bytes
-	return encodePointG1(&r), nil
+	return appendPointG1(dst, &r), nil
 }
 
 func (c *bls12381MapFpToG1) Name() string {
@@ -1419,6 +1461,10 @@ func (c *bls12381MapFp2ToG2) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381MapFp2ToG2) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381MapFp2ToG2) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Map_FP2_TO_G2 precompile logic.
 	// > Field-to-curve call expects `128` bytes as an input that is interpreted as a an element of the quadratic extension field.
 	// > Output of this call is `256` bytes and is G2 point following respective encoding rules.
@@ -1440,7 +1486,7 @@ func (c *bls12381MapFp2ToG2) Run(input []byte) ([]byte, error) {
 	r := bls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
 
 	// Encode the G2 point to 256 bytes
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381MapFp2ToG2) Name() string {
