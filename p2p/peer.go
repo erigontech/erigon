@@ -117,6 +117,7 @@ type Peer struct {
 	wg       sync.WaitGroup
 	protoErr chan *PeerError
 	closed   chan struct{}
+	dropped  chan struct{} // closed once the Drop event is published
 	pingRecv chan struct{}
 	disc     chan *PeerError
 
@@ -237,6 +238,7 @@ func newPeer(logger log.Logger, conn *conn, protocols []Protocol, pubkey [64]byt
 		disc:           make(chan *PeerError),
 		protoErr:       make(chan *PeerError, len(protomap)+1), // protocols + pingLoop
 		closed:         make(chan struct{}),
+		dropped:        make(chan struct{}),
 		pingRecv:       make(chan struct{}, 16),
 		log:            log,
 		pubkey:         pubkey,
@@ -334,22 +336,22 @@ func (p *Peer) readLoop(errc chan<- error) {
 func (p *Peer) handle(msg Msg) error {
 	switch {
 	case msg.Code == pingMsg:
-		msg.Discard()
+		msg.Release()
 		select {
 		case p.pingRecv <- struct{}{}:
 		case <-p.closed:
 		}
 	case msg.Code == discMsg:
 		// This is the last message.
-		// We don't need to discard because the connection will be closed after it.
-		reason, err := DisconnectMessagePayloadDecode(msg.Payload)
+		reason, err := DisconnectMessagePayloadDecode(msg.Data)
+		msg.Release()
 		if err != nil {
 			p.log.Debug("[p2p] Peer.handle: failed to rlp.Decode msg.Payload", "err", err)
 		}
 		return reason
 	case msg.Code < baseProtocolLength:
 		// ignore other base protocol messages
-		msg.Discard()
+		msg.Release()
 		return nil
 	default:
 		// it's a subprotocol message
@@ -496,9 +498,9 @@ func (rw *protoRW) WriteMsg(msg Msg) (err error) {
 
 		if traceMsg {
 			if err != nil {
-				rw.logger.Trace("Write failed", "cap", rw.cap(), "msg", msg.Code-rw.offset, "size", msg.Size, "err", err)
+				rw.logger.Trace("Write failed", "cap", rw.cap(), "msg", msg.Code-rw.offset, "size", len(msg.Data), "err", err)
 			} else {
-				rw.logger.Trace("Wrote", "cap", rw.cap(), "msg", msg.Code-rw.offset, "size", msg.Size)
+				rw.logger.Trace("Wrote", "cap", rw.cap(), "msg", msg.Code-rw.offset, "size", len(msg.Data))
 			}
 		}
 
@@ -518,7 +520,7 @@ func (rw *protoRW) ReadMsg() (Msg, error) {
 	case msg := <-rw.in:
 		msg.Code -= rw.offset
 		if traceMsg {
-			rw.logger.Trace("Read", "cap", rw.cap(), "msg", msg.Code, "size", msg.Size)
+			rw.logger.Trace("Read", "cap", rw.cap(), "msg", msg.Code, "size", len(msg.Data))
 		}
 		return msg, nil
 	case <-rw.closed:

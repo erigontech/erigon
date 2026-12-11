@@ -61,6 +61,14 @@ jobs:
           cache-namespace: test-all-erigon
           build-cache-extra-key: commitment-${{ matrix.commitment_mode }}
 
+      - name: Cache ssz_specs tarball
+        uses: actions/cache@v6
+        with:
+          path: test-fixtures-cache/ssz_specs.tar.gz
+          key: test-fixtures-ssz-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
+          restore-keys: |
+            test-fixtures-ssz-${{ runner.os }}-
+
       - name: Run all tests on ${{ matrix.os }} (${{ matrix.commitment_mode }} commitment)
         env:
           SKIP_FLAKY_TESTS: 'true'

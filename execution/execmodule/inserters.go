@@ -57,6 +57,14 @@ func (e *ExecModule) flushBlockOverlayToDB(ctx context.Context, sd *execctx.Shar
 }
 
 func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (ExecutionStatus, error) {
+	return e.insertBlocks(ctx, blocks, nil)
+}
+
+func (e *ExecModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (ExecutionStatus, error) {
+	return e.insertBlocks(ctx, []*types.Block{block}, check)
+}
+
+func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, check func() error) (ExecutionStatus, error) {
 	// Serialize behind any in-flight exec-module op, blocking rather than failing fast with Busy.
 	start := time.Now()
 	// Timed across the whole call so the metric includes semaphore wait.
@@ -65,6 +73,12 @@ func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (E
 		return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: semaphore acquire: %w", err)
 	}
 	defer e.semaphore.Release(1)
+	if check != nil {
+		if err := check(); err != nil {
+			return 0, err
+		}
+	}
+	e.stopMempoolWarmup()
 	e.logger.Debug("ethereumExecutionModule.InsertBlocks: semaphore acquired", "wait", time.Since(start))
 	e.forkValidator.ClearWithUnwind()
 	frozenBlocks := e.blockReader.FrozenBlocks()

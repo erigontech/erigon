@@ -80,12 +80,14 @@ func newELBlobsTestPeerDas(t testing.TB, cfg *clparams.BeaconChainConfig, caplin
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	state := peerdasstate.NewPeerDasState(cfg, &networkConfig)
 	state.SetLocalNodeID(newCgcTestLocalNode(t))
-	return &peerdas{
+	d := &peerdas{
 		state:         state,
 		beaconConfig:  cfg,
 		caplinConfig:  caplinConfig,
 		columnStorage: blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, beaconevents.NewEventEmitter()),
 	}
+	d.initBlobBuilds()
+	return d
 }
 
 func TestImportColumnsFromBlobsStoresCustodyColumns(t *testing.T) {
@@ -748,4 +750,33 @@ func TestImportColumnsFromBlobsClaimsExactlyTheStoredColumnsToPublish(t *testing
 			require.Equal(t, tc.expected(custody), claimed)
 		})
 	}
+}
+
+// A Fulu column carries the header, commitments and inclusion proof of its block, so the columns built from it are the
+// ones built from the block.
+func TestImportFuluColumnsFromBlobsOfAColumnBuildsTheBlockColumns(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	initTestBeaconConfig(&cfg)
+	// Both instances return every column they build.
+	allColumns := &clparams.CaplinConfig{SubscribeAllTopics: true}
+	block, root, blobs, proofs := elBlobsFixture(t, &cfg, 2)
+	fromBlock, err := newELBlobsTestPeerDas(t, &cfg, allColumns).ImportColumnsFromBlobs(t.Context(), block, blobs, proofs, nil)
+	require.NoError(t, err)
+	require.Len(t, fromBlock, int(cfg.NumberOfColumns))
+
+	d := newELBlobsTestPeerDas(t, &cfg, allColumns)
+	fromColumn, err := d.ImportFuluColumnsFromBlobs(t.Context(), fromBlock[3], blobs, proofs)
+	require.NoError(t, err)
+
+	require.Len(t, fromColumn, len(fromBlock))
+	for i := range fromBlock {
+		expected, err := fromBlock[i].EncodeSSZ(nil)
+		require.NoError(t, err)
+		actual, err := fromColumn[i].EncodeSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, actual, "column %d", i)
+	}
+	available, err := d.IsDataAvailable(block.Block.Slot, root)
+	require.NoError(t, err)
+	require.True(t, available)
 }

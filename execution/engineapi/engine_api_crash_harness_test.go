@@ -97,10 +97,10 @@ func TestCrashRecoveryRequest(t *testing.T) {
 			request.Point = point
 			require.NoError(t, request.validate())
 		}
-		t.Run("missing_canonical", func(t *testing.T) {
-			invalid := request
-			invalid.Canonical = nil
-			require.ErrorContains(t, invalid.validate(), "require canonical blocks")
+		t.Run("first_forkchoice", func(t *testing.T) {
+			first := request
+			first.Canonical = nil
+			require.NoError(t, first.validate())
 		})
 		t.Run("unexpected_replacement", func(t *testing.T) {
 			invalid := request

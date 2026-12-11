@@ -37,6 +37,7 @@ import (
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
@@ -49,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -90,6 +92,10 @@ func (s *pausingHeadView) ViewHeadState(fn synced_data.ViewHeadStateFn) error {
 
 type statusSentinel struct {
 	sentinelproto.SentinelClient
+}
+
+func (*statusSentinel) SendRequest(context.Context, *sentinelproto.RequestData, ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+	return &sentinelproto.ResponseData{Peer: &sentinelproto.Peer{Pid: "test-peer"}}, nil
 }
 
 func (*statusSentinel) SetStatus(context.Context, *sentinelproto.Status, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
@@ -565,7 +571,7 @@ func requireLockOrderOperationCompletes(t *testing.T, fixture lockOrderFixture, 
 	slashing.Attestation_2.AttestingIndices.Append(0)
 	slashingDone := make(chan error, 1)
 	go func() {
-		slashingDone <- fixture.cfg.forkChoice.OnAttesterSlashing(slashing, true)
+		slashingDone <- fixture.cfg.forkChoice.OnAttesterSlashing(slashing, true, false)
 	}()
 	select {
 	case err := <-slashingDone:
@@ -610,18 +616,18 @@ func TestComputeForkChoiceSendsPreGloasExecutionHeadEveryPass(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.Phase0Version).
-		Return(nil, nil).Times(2)
+	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
+		Return(false, nil).Times(2)
 
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 	require.NoError(t, err)
-	require.Equal(t, executionHash, fixture.cfg.executionHead)
+	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 	fixture.cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(fixture.cfg.ethClock.GenesisTime() + fixture.cfg.beaconCfg.SecondsPerSlot))
 
 	_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 
 	require.NoError(t, err)
-	require.Equal(t, executionHash, fixture.cfg.executionHead)
+	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 }
 
 func TestComputeForkChoiceRecordsExecutionHeadWithoutEngine(t *testing.T) {
@@ -631,7 +637,22 @@ func TestComputeForkChoiceRecordsExecutionHeadWithoutEngine(t *testing.T) {
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 
 	require.NoError(t, err)
-	require.Equal(t, executionHash, fixture.cfg.executionHead)
+	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
+}
+
+func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
+	executionHash := common.Hash{0x41}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, false, nil)
+	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.Phase0Version).
+		Return(false, nil)
+	head, headSlot, err := selectForkChoiceHead(fixture.cfg)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.NoError(t, notifyServicesOfHeadErr(ctx, log.New(), fixture.cfg, head, headSlot))
+	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 }
 
 func newGloasCanonicalForkChoiceFixture(t *testing.T, full bool) (*Cfg, *chainTipBatchForkGraph, common.Hash, *cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope, *testExecutionEngine) {
@@ -648,15 +669,22 @@ func newGloasCanonicalForkChoiceFixture(t *testing.T, full bool) (*Cfg, *chainTi
 	if full {
 		cfg.forkChoice.MarkPayloadStatus(headRoot, envelope.Message.Payload.BlockHash, execution_client.PayloadStatusNotValidated)
 	}
+	setGloasClockAndRPC(t, cfg, headBlock.Block.Slot)
+	return cfg, graph, headRoot, headBlock, envelope, engine
+}
+
+func setGloasClockAndRPC(t *testing.T, cfg *Cfg, currentSlot uint64) {
+	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GenesisTime().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(headBlock.Block.Slot).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(headBlock.Block.Slot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(currentSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(
+		func(slot uint64) uint64 { return slot / cfg.beaconCfg.SlotsPerEpoch }).AnyTimes()
 	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, nil).AnyTimes()
 	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.GloasVersion).AnyTimes()
 	cfg.ethClock = clock
 	cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, cfg.beaconCfg, clock)
-	return cfg, graph, headRoot, headBlock, envelope, engine
 }
 
 func TestComputeForkChoiceSendsGloasFullExecutionHeadWithoutVerification(t *testing.T) {
@@ -670,7 +698,7 @@ func TestComputeForkChoiceSendsGloasFullExecutionHeadWithoutVerification(t *test
 	require.Equal(t, headRoot, returnedRoot)
 	require.Equal(t, headBlock.Block.Slot, headSlot)
 	require.Equal(t, []common.Hash{bid.BlockHash}, engine.forkChoiceHeads)
-	require.Equal(t, bid.BlockHash, cfg.executionHead)
+	require.Equal(t, bid.BlockHash, cfg.forkChoice.LastExecutionHead())
 }
 
 func TestComputeForkChoiceSendsGloasEmptyExecutionHead(t *testing.T) {
@@ -681,21 +709,21 @@ func TestComputeForkChoiceSendsGloasEmptyExecutionHead(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{bid.ParentBlockHash}, engine.forkChoiceHeads)
-	require.Equal(t, bid.ParentBlockHash, cfg.executionHead)
+	require.Equal(t, bid.ParentBlockHash, cfg.forkChoice.LastExecutionHead())
 }
 
 func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	fixture := newLockOrderFixtureWithConfig(t, 0, engine, executionHash, true, nil)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), executionHash, executionHash, executionHash, nil, clparams.GloasVersion).
-		Return(nil, nil)
+	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), executionHash, executionHash, executionHash, clparams.GloasVersion).
+		Return(false, nil)
 
 	_, computedRoot, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), fixture.cfg)
 
 	require.NoError(t, err)
 	require.Equal(t, fixture.headRoot, computedRoot)
-	require.Equal(t, executionHash, fixture.cfg.executionHead)
+	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 }
 
 func TestComputeForkChoiceRecordsGloasExecutionHeadAfterTimeout(t *testing.T) {
@@ -708,20 +736,21 @@ func TestComputeForkChoiceRecordsGloasExecutionHeadAfterTimeout(t *testing.T) {
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 
 	require.NoError(t, err)
-	require.Equal(t, bid.BlockHash, cfg.executionHead)
+	require.Equal(t, bid.BlockHash, cfg.forkChoice.LastExecutionHead())
 	previousWake.executionHead = bid.BlockHash
 	require.Equal(t, previousWake, cfg.sleepForSlotLastWake)
 }
 
-type busyOnceExecutionModule struct {
+type deferredOnceExecutionModule struct {
 	execmodule.ExecutionModule
+	firstResult     execmodule.ForkChoiceResult
 	forkChoiceCalls int
 }
 
-func (m *busyOnceExecutionModule) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+func (m *deferredOnceExecutionModule) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	m.forkChoiceCalls++
 	if m.forkChoiceCalls == 1 {
-		return execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, nil
+		return m.firstResult, nil
 	}
 	return execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, nil
 }
@@ -730,18 +759,18 @@ func TestGloasForkChoiceRejectedAsBusyIsResent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, _, headRoot, headBlock, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 		bid := headBlock.Block.Body.GetSignedExecutionPayloadBid().Message
-		module := &busyOnceExecutionModule{}
+		module := &deferredOnceExecutionModule{firstResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}}
 		direct, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 		require.NoError(t, err)
 		engine.forkChoiceFn = direct.ForkChoiceUpdate
 
 		started := time.Now()
-		previousExecutionHead := cfg.executionHead
+		previousExecutionHead := cfg.forkChoice.LastExecutionHead()
 		cfg.sleepForSlotLastWake = sleepForSlotWake{root: headRoot, executionHead: bid.ParentBlockHash, at: started}
 		_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 		require.NoError(t, err)
 		require.Equal(t, 1, module.forkChoiceCalls)
-		require.Equal(t, previousExecutionHead, cfg.executionHead, "a busy execution module did not apply the head")
+		require.Equal(t, previousExecutionHead, cfg.forkChoice.LastExecutionHead(), "a busy execution module did not apply the head")
 		require.Equal(t, bid.BlockHash, cfg.sleepForSlotLastWake.executionHead)
 		require.Equal(t, started, cfg.sleepForSlotLastWake.at)
 
@@ -749,7 +778,9 @@ func TestGloasForkChoiceRejectedAsBusyIsResent(t *testing.T) {
 			t.Context(), headBlock.Block.Slot+1, cfg.beaconCfg, cfg.forkChoice,
 			sleepForSlotSyncedDataFake{head: headRoot},
 			sleepForSlotClockFake{currentSlot: headBlock.Block.Slot, nextSlot: started.Add(2 * sleepForSlotRewakeInterval)},
-			cfg.sleepForSlotLastWake, cfg.executionHead,
+			cfg.sleepForSlotLastWake,
+			headRoot,
+			cfg.sleepForSlotLastWake.executionHead,
 		)
 		require.NoError(t, err)
 		require.True(t, changed, "the unapplied execution head must wake fork choice before the next slot")
@@ -759,8 +790,42 @@ func TestGloasForkChoiceRejectedAsBusyIsResent(t *testing.T) {
 		_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 		require.NoError(t, err)
 		require.Equal(t, 2, module.forkChoiceCalls)
-		require.Equal(t, bid.BlockHash, cfg.executionHead)
+		require.Equal(t, bid.BlockHash, cfg.forkChoice.LastExecutionHead())
 	})
+}
+
+func TestDirectSafeUpdateRetriesUntilAccepted(t *testing.T) {
+	for _, result := range []execmodule.ForkChoiceResult{
+		{Status: execmodule.ExecutionStatusBusy},
+		{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true},
+		{Status: execmodule.ExecutionStatusMissingSegment},
+		{Status: execmodule.ExecutionStatusTooFarAway},
+	} {
+		t.Run(result.Status.String(), func(t *testing.T) {
+			cfg, _, _, headBlock, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+			module := &deferredOnceExecutionModule{firstResult: result}
+			direct, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+			require.NoError(t, err)
+			direct.EnableFastConfirmation = true
+			engine.forkChoiceFn = direct.ForkChoiceUpdate
+			cfg.forkChoice.RecordExecutionHead(headBlock.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, nil)
+			cfg.safeUpdatePending = true
+
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
+				require.NoError(t, err)
+				require.True(t, cfg.safeUpdatePending, "an unaccepted safe update must retain its retry")
+				require.Zero(t, time.Since(started))
+
+				_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
+				require.NoError(t, err)
+				require.False(t, cfg.safeUpdatePending)
+				require.Equal(t, 2, module.forkChoiceCalls)
+				require.Equal(t, sleepForSlotRewakeInterval, time.Since(started))
+			})
+		})
+	}
 }
 
 func TestComputeForkChoiceKeepsGloasExecutionHeadAfterFatalError(t *testing.T) {
@@ -769,14 +834,14 @@ func TestComputeForkChoiceKeepsGloasExecutionHeadAfterFatalError(t *testing.T) {
 	previousHash := common.Hash{0x42}
 	previousWake := sleepForSlotWake{root: headRoot, executionHead: bid.ParentBlockHash, at: time.Now()}
 	wantErr := errors.New("fork choice failed")
-	cfg.executionHead = previousHash
+	cfg.forkChoice.RecordExecutionHead(previousHash, nil)
 	cfg.sleepForSlotLastWake = previousWake
 	engine.forkChoiceErr = wantErr
 
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 
 	require.ErrorIs(t, err, wantErr)
-	require.Equal(t, previousHash, cfg.executionHead)
+	require.Equal(t, previousHash, cfg.forkChoice.LastExecutionHead())
 	require.Equal(t, previousWake, cfg.sleepForSlotLastWake)
 }
 
@@ -802,17 +867,19 @@ func TestGloasExecutionHeadChangeBypassesThrottleAfterDifferentStageDecision(t *
 				_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 				require.NoError(t, err)
 				require.Equal(t, []common.Hash{stageHead}, engine.forkChoiceHeads)
-				require.Equal(t, stageHead, cfg.executionHead)
+				require.Equal(t, stageHead, cfg.forkChoice.LastExecutionHead())
 				require.Equal(t, headRoot, cfg.sleepForSlotLastWake.root)
 				require.Equal(t, started, cfg.sleepForSlotLastWake.at)
 
 				ready := true
 				wake, changed, err := waitForNextSlotOrHeadChange(
 					t.Context(), headBlock.Block.Slot+1, cfg.beaconCfg,
-					sleepForSlotForkChoiceFake{head: headRoot, executionHead: wakeHead, ready: &ready},
+					sleepForSlotForkChoiceFake{head: headRoot, executionHead: wakeHead, lastExecutionHead: stageHead, ready: &ready},
 					sleepForSlotSyncedDataFake{head: headRoot},
 					sleepForSlotClockFake{currentSlot: headBlock.Block.Slot, nextSlot: started.Add(2 * sleepForSlotRewakeInterval)},
-					cfg.sleepForSlotLastWake, cfg.executionHead,
+					cfg.sleepForSlotLastWake,
+					headRoot,
+					common.Hash{},
 				)
 				require.NoError(t, err)
 				require.True(t, changed)
@@ -829,7 +896,7 @@ func TestGloasExecutionHeadChangeWakesAndSendsFullHash(t *testing.T) {
 
 	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 	require.NoError(t, err)
-	require.Equal(t, bid.ParentBlockHash, cfg.executionHead)
+	require.Equal(t, bid.ParentBlockHash, cfg.forkChoice.LastExecutionHead())
 	require.NoError(t, graph.DumpEnvelopeOnDisk(headRoot, envelope))
 	cfg.forkChoice.MarkPayloadStatus(headRoot, bid.BlockHash, execution_client.PayloadStatusNotValidated)
 
@@ -837,7 +904,9 @@ func TestGloasExecutionHeadChangeWakesAndSendsFullHash(t *testing.T) {
 		t.Context(), headBlock.Block.Slot+1, sleepForSlotConfig(0), cfg.forkChoice,
 		sleepForSlotSyncedDataFake{head: headRoot},
 		sleepForSlotClockFake{currentEpoch: 0, currentSlot: headBlock.Block.Slot, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)},
-		sleepForSlotWake{}, cfg.executionHead,
+		sleepForSlotWake{},
+		headRoot,
+		common.Hash{},
 	)
 	require.NoError(t, err)
 	require.True(t, changed)
@@ -847,7 +916,29 @@ func TestGloasExecutionHeadChangeWakesAndSendsFullHash(t *testing.T) {
 	_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{bid.BlockHash}, engine.forkChoiceHeads)
-	require.Equal(t, bid.BlockHash, cfg.executionHead)
+	require.Equal(t, bid.BlockHash, cfg.forkChoice.LastExecutionHead())
+}
+
+func TestGloasExecutionHeadSentByPublicationWakesStageWhenHeadReturnsToFull(t *testing.T) {
+	cfg, _, headRoot, headBlock, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
+	bid := headBlock.Block.Body.GetSignedExecutionPayloadBid().Message
+
+	_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, bid.BlockHash, cfg.forkChoice.LastExecutionHead())
+	cfg.forkChoice.RecordExecutionHead(bid.ParentBlockHash, nil)
+
+	wake, changed, err := waitForNextSlotOrHeadChange(
+		t.Context(), headBlock.Block.Slot+1, sleepForSlotConfig(0), cfg.forkChoice,
+		sleepForSlotSyncedDataFake{head: headRoot},
+		sleepForSlotClockFake{currentEpoch: 0, currentSlot: headBlock.Block.Slot, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)},
+		sleepForSlotWake{root: headRoot, executionHead: bid.BlockHash, at: time.Now().Add(-sleepForSlotRewakeInterval)},
+		headRoot,
+		bid.BlockHash,
+	)
+	require.NoError(t, err)
+	require.True(t, changed, "an FCU another caller sent for a different head must wake the stage")
+	require.Equal(t, bid.BlockHash, wake.executionHead)
 }
 
 func TestPostForkchoiceOperationsDoesNotInvertSyncedDataLockOrder(t *testing.T) {
@@ -1141,6 +1232,27 @@ func TestForkchoiceRoutineBackfillsTheNewCanonicalBranchAfterCommit(t *testing.T
 	require.Equal(t, []common.Hash{f.branchRoot, {}}, seen.roots, "the backfill must be requested after the new canonical chain is committed")
 }
 
+func TestForkchoiceRoutineSendsAPreGloasChainReorgBeforeTheHeadEvent(t *testing.T) {
+	f, _ := newReorgOntoTwoBlockBranchFixture(t)
+	f.cfg.peerDas = das_mock_services.NewMockPeerDas(gomock.NewController(t))
+	f.cfg.peerDas.(*das_mock_services.MockPeerDas).EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
+	events := make(chan *beaconevents.EventStream, 16)
+	subscription := f.cfg.emitter.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+
+	require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}))
+
+	for len(events) > 0 {
+		evt := <-events
+		require.NotEqual(t, beaconevents.StateHead, evt.Event, "chain_reorg must precede the head event")
+		if evt.Event == beaconevents.StateChainReorg {
+			require.Equal(t, f.branchRoot, evt.Data.(*beaconevents.ChainReorgData).NewHeadBlock)
+			return
+		}
+	}
+	t.Fatal("a committed reorg must send its chain_reorg event")
+}
+
 func TestForkchoiceRoutineBackfillsAReorgWhenTheHeadNotificationFails(t *testing.T) {
 	f, _ := newReorgOntoTwoBlockBranchFixture(t)
 	wantErr := errors.New("execution layer rejected the head")
@@ -1203,7 +1315,7 @@ func TestUpdateCanonicalChainReportsAReorgWhenTheEventCannotBeBuilt(t *testing.T
 
 			require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 				faultyTx := failingStateRootReadTx{RwTx: tx, root: failingRoot, err: errors.New("state root read failed")}
-				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.block.Block.Slot, f.branchRoot, f.cfg)
+				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.block.Block.Slot, forkchoice.ForkChoiceNode{Root: f.branchRoot}, f.cfg)
 				require.NoError(t, err)
 				require.True(t, reorged)
 				require.Equal(t, f.forkSlot, forkSlot)
@@ -1242,6 +1354,7 @@ func TestPayloadAttributesStageOwnershipAtGloas(t *testing.T) {
 			headState.SetVersion(test.headVersion)
 			require.NoError(t, headState.SetSlot(test.headSlot))
 			emitter := beaconevents.NewEventEmitter()
+			defer emitter.TrackPayloadAttributesSubscriber()()
 			events := make(chan *beaconevents.EventStream, 1)
 			subscription := emitter.State().Subscribe(events)
 			defer subscription.Unsubscribe()
@@ -1255,6 +1368,89 @@ func TestPayloadAttributesStageOwnershipAtGloas(t *testing.T) {
 			require.Len(t, events, test.wantEvents)
 		})
 	}
+}
+
+func TestPayloadAttributesReadTheStateAtTheProposalSlot(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	config.AltairForkEpoch = 0
+	config.BellatrixForkEpoch = 0
+	config.CapellaForkEpoch = 0
+	config.DenebForkEpoch = 0
+	config.ElectraForkEpoch = 0
+	config.FuluForkEpoch = 0
+	config.InitializeForkSchedule()
+
+	// Each validator has 0x01 credentials and 1 ETH above its effective balance, so each is
+	// partially withdrawable.
+	headState := state.New(&config)
+	headState.SetVersion(clparams.FuluVersion)
+	for i := range 64 {
+		credentials := common.Hash{0x01}
+		credentials[31] = byte(i + 1)
+		validator := solid.NewValidator()
+		validator.SetPublicKey([48]byte{byte(i + 1)})
+		validator.SetWithdrawalCredentials(credentials)
+		validator.SetActivationEpoch(0)
+		validator.SetExitEpoch(math.MaxUint64)
+		validator.SetWithdrawableEpoch(math.MaxUint64)
+		validator.SetEffectiveBalance(32_000_000_000)
+		require.NoError(t, headState.AddValidator(validator, 33_000_000_000))
+		headState.AddInactivityScore(0)
+		headState.AddCurrentEpochParticipationFlags(0)
+		headState.AddPreviousEpochParticipationFlags(0)
+	}
+	for i := range int(config.EpochsPerHistoricalVector) {
+		require.NoError(t, headState.SetRandaoMixAt(i, common.Hash{0xd4, byte(i), byte(i >> 8)}))
+	}
+	// A pending partial withdrawal becomes withdrawable at epoch 4, the epoch of the proposal slot.
+	pendingPartial := solid.PendingPartialWithdrawal{ValidatorIndex: 5, Amount: 250_000_000, WithdrawableEpoch: 4}
+	headState.AppendPendingPartialWithdrawal(&pendingPartial)
+	// The head is at the last slot of epoch 3, so the proposal slot starts epoch 4.
+	headSlot := 4*config.SlotsPerEpoch - 1
+	require.NoError(t, headState.SetSlot(headSlot))
+
+	advanced, err := headState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, headSlot+1))
+	want, err := state.GetExpectedWithdrawals(advanced, 4)
+	require.NoError(t, err)
+	stale, err := state.GetExpectedWithdrawals(headState, 4)
+	require.NoError(t, err)
+	// Only the state at epoch 4 takes the pending partial withdrawal.
+	require.Equal(t, uint64(1), want.ProcessedPartialWithdrawalsCount)
+	require.Zero(t, stale.ProcessedPartialWithdrawalsCount)
+	require.Equal(t, pendingPartial.ValidatorIndex, want.Withdrawals[0].Validator)
+	require.Equal(t, pendingPartial.Amount, want.Withdrawals[0].Amount)
+	// Epoch processing changes the balances, so the head state alone gives other amounts.
+	require.NotEqual(t, want.Withdrawals[1].Amount, stale.Withdrawals[0].Amount)
+
+	emitter := beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := emitter.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	cfg := &Cfg{
+		beaconCfg: &config,
+		ethClock:  eth_clock.NewEthereumClock(0, common.Hash{}, &config),
+		emitter:   emitter,
+	}
+	// Without a payload_attributes subscriber, nothing is computed or sent.
+	require.NoError(t, emitNextPaylodAttributesEvent(cfg, headSlot, common.Hash{}, headState))
+	require.Empty(t, events)
+
+	defer emitter.TrackPayloadAttributesSubscriber()()
+	require.NoError(t, emitNextPaylodAttributesEvent(cfg, headSlot, common.Hash{}, headState))
+	require.Len(t, events, 1)
+	attributes := (<-events).Data.(*beaconevents.PayloadAttributesData).Data.PayloadAttributes
+
+	require.NotNil(t, attributes.Withdrawals)
+	require.Len(t, *attributes.Withdrawals, len(want.Withdrawals))
+	for i, withdrawal := range *attributes.Withdrawals {
+		require.Equal(t, *want.Withdrawals[i], *withdrawal)
+	}
+	// The randao mix of epoch 4 starts as a copy of the mix of epoch 3.
+	require.Equal(t, common.Hash(headState.GetRandaoMixes(3)), attributes.PrevRandao)
+	// The head state itself is left as it was.
+	require.Equal(t, headSlot, headState.Slot())
 }
 
 func TestUpdateCanonicalChainReorgEvent(t *testing.T) {
@@ -1438,7 +1634,7 @@ func TestUpdateCanonicalChainWaitsForBlockIndices(t *testing.T) {
 			}))
 
 			err := db.Update(t.Context(), func(tx kv.RwTx) error {
-				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, root102b, cfg)
+				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
 				return err
 			})
 			require.ErrorIs(t, err, errBlockIndicesPending, "canonical publication must wait for the pending block write")
@@ -1453,7 +1649,7 @@ func TestUpdateCanonicalChainWaitsForBlockIndices(t *testing.T) {
 				return nil
 			}))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, root102b, cfg)
+				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
 				return err
 			}))
 			requireCanonical(root101b, root102b)
@@ -1472,7 +1668,7 @@ func TestUpdateCanonicalChainFromAnchorWithoutIndices(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			tx := mdbxtest.BeginRw(t, db)
 
-			_, _, err := updateCanonicalChainInTheDatabase(tx, anchorSlot, fixture.headRoot, fixture.cfg)
+			_, _, err := updateCanonicalChainInTheDatabase(tx, anchorSlot, forkchoice.ForkChoiceNode{Root: fixture.headRoot}, fixture.cfg)
 			require.NoError(t, err)
 			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, anchorSlot)
 			require.NoError(t, err)
@@ -1482,7 +1678,7 @@ func TestUpdateCanonicalChainFromAnchorWithoutIndices(t *testing.T) {
 			require.NoError(t, beacon_indicies.MarkRootCanonical(tx, anchorSlot+1, oldRoot))
 			require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, newRoot, anchorSlot+2))
 			require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, newRoot, fixture.headRoot))
-			_, _, err = updateCanonicalChainInTheDatabase(tx, anchorSlot+2, newRoot, fixture.cfg)
+			_, _, err = updateCanonicalChainInTheDatabase(tx, anchorSlot+2, forkchoice.ForkChoiceNode{Root: newRoot}, fixture.cfg)
 			require.NoError(t, err)
 			root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, anchorSlot+1)
 			require.NoError(t, err)
@@ -1525,7 +1721,7 @@ func TestCanonicalRootsLeaveSkippedSlotsEmpty(t *testing.T) {
 					}
 					require.NoError(t, persistAcceptedBlock(ctx, cfg, block))
 					require.NoError(t, cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-						_, _, err := updateCanonicalChainInTheDatabase(tx, block.Block.Slot, root, cfg)
+						_, _, err := updateCanonicalChainInTheDatabase(tx, block.Block.Slot, forkchoice.ForkChoiceNode{Root: root}, cfg)
 						return err
 					}))
 				}
@@ -1568,7 +1764,7 @@ func drainReorgEvent(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.
 	sub := cfg.emitter.State().Subscribe(ch)
 	defer sub.Unsubscribe()
 
-	_, _, err := updateCanonicalChainInTheDatabase(tx, headSlot, headRoot, cfg)
+	_, _, err := updateCanonicalChainInTheDatabase(tx, headSlot, forkchoice.ForkChoiceNode{Root: headRoot}, cfg)
 	require.NoError(t, err)
 
 	for {
@@ -2337,6 +2533,181 @@ func TestPostForkchoiceHighestFinalizedFailureDoesNotPublish(t *testing.T) {
 	require.Equal(t, f.headSlot, f.cfg.blobDownloader.HeadSlot())
 }
 
+type unavailableCheckpointGraph struct {
+	fork_graph.ForkGraph
+	err error
+}
+
+func (g unavailableCheckpointGraph) CurrentStateLocked(common.Hash) *state.CachingBeaconState {
+	return nil
+}
+
+func (g unavailableCheckpointGraph) ReplayState(common.Hash) (*state.CachingBeaconState, error) {
+	return nil, g.err
+}
+
+func TestPendingSafeUpdatePacesHeadSelectionErrors(t *testing.T) {
+	want := errors.New("checkpoint state unavailable")
+	cfg := newLockOrderFixtureWithConfig(t, 0, nil, common.Hash{}, true, func(graph fork_graph.ForkGraph) fork_graph.ForkGraph {
+		return unavailableCheckpointGraph{graph, want}
+	}).cfg
+
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		require.ErrorIs(t, doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}), want)
+		require.Zero(t, time.Since(started))
+
+		cfg.safeUpdatePending = true
+		for range 3 {
+			started := time.Now()
+			require.ErrorIs(t, doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}), want)
+			require.True(t, cfg.safeUpdatePending)
+			require.Equal(t, sleepForSlotRewakeInterval, time.Since(started))
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), sleepForSlotRewakeInterval/4)
+		defer cancel()
+		started = time.Now()
+		require.ErrorIs(t, doForkchoiceRoutine(ctx, log.New(), cfg, Args{}), context.DeadlineExceeded)
+		require.Equal(t, sleepForSlotRewakeInterval/4, time.Since(started))
+		require.True(t, cfg.safeUpdatePending)
+	})
+}
+
+func TestPendingSafeUpdatePacesFatalErrors(t *testing.T) {
+	cfg, _, _, _, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+	want := errors.New("execution unavailable")
+	var calls []time.Time
+	engine.forkChoiceFn = func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+		calls = append(calls, time.Now())
+		return nil, want
+	}
+	cfg.safeUpdatePending = true
+	synctest.Test(t, func(t *testing.T) {
+		for attempt := range 3 {
+			started := time.Now()
+			_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
+			require.ErrorIs(t, err, want)
+			require.True(t, cfg.safeUpdatePending)
+			if attempt == 0 {
+				require.Zero(t, time.Since(started), "first failure must not delay head publication")
+			} else {
+				require.Equal(t, sleepForSlotRewakeInterval, calls[attempt].Sub(calls[attempt-1]))
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, _, err := computeAndNotifyServicesOfNewForkChoice(ctx, log.New(), cfg)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, calls, 3, "canceled retries must not call the engine")
+		require.True(t, cfg.safeUpdatePending)
+	})
+}
+
+func TestPendingSafeUpdateRefreshesFinalityAfterWait(t *testing.T) {
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	cfg := newLockOrderFixtureWithConfig(t, 0, engine, common.Hash{}, false, nil).cfg
+	finalized := cfg.forkChoice.FinalizedCheckpoint()
+	cfg.forkChoice.EnableFastConfirmation(finalized)
+	cfg.safeUpdatePending = true
+	head := forkchoice.ForkChoiceNode{Root: common.Hash{1}}
+	headHash, finalizedHash := common.Hash{2}, common.Hash{3}
+	cfg.forkChoice.MarkPayloadVerified(head.Root, headHash)
+	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), common.Hash{}, common.Hash{}, headHash, gomock.Any()).
+		Return(false, execution_client.ErrForkChoiceUpdateBusy)
+	engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), finalizedHash, finalizedHash, headHash, gomock.Any()).
+		Return(true, nil)
+
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
+		require.True(t, cfg.safeUpdatePending)
+		time.AfterFunc(sleepForSlotRewakeInterval/2, func() {
+			cfg.forkChoice.MarkPayloadVerified(finalized.Root, finalizedHash)
+		})
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
+		require.False(t, cfg.safeUpdatePending)
+	})
+}
+
+func TestPendingSafeUpdateDoesNotDelayNewHead(t *testing.T) {
+	for _, failure := range []error{execution_client.ErrForkChoiceUpdateBusy, execution_client.ErrForkChoiceUpdateTimeout, execution_client.ErrForkChoiceUpdateSyncing} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			cfg, graph, root, block, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+			cfg.safeUpdatePending = true
+			engine.forkChoiceErr = failure
+			head := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.Zero(t, time.Since(started))
+				require.True(t, cfg.safeUpdatePending)
+				time.Sleep(sleepForSlotRewakeInterval / 4)
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.Equal(t, sleepForSlotRewakeInterval, time.Since(started), "wait only the remaining interval")
+
+				newHead := forkchoice.ForkChoiceNode{Root: common.Hash{0x77}, PayloadStatus: head.PayloadStatus}
+				graph.parents[newHead.Root] = block
+				started = time.Now()
+				require.ErrorIs(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, newHead, block.Block.Slot), errHeadSuperseded)
+				require.Zero(t, time.Since(started), "a new beacon head must not wait, even with the same execution head")
+
+				engine.forkChoiceErr = nil
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.False(t, cfg.safeUpdatePending)
+				cfg.safeUpdatePending = true
+				engine.forkChoiceErr = failure
+				started = time.Now()
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.Zero(t, time.Since(started), "success must clear the retry delay")
+			})
+		})
+	}
+}
+
+func TestPendingSafeUpdateRetryWaitDoesNotHoldTheExecutionHeadLock(t *testing.T) {
+	cfg, _, root, block, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+	cfg.safeUpdatePending = true
+	engine.forkChoiceErr = execution_client.ErrForkChoiceUpdateBusy
+	head := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+		done := make(chan error, 1)
+		go func() { done <- notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot) }()
+		synctest.Wait()
+		require.Empty(t, done, "the retry must wait")
+
+		unlock, ok := cfg.forkChoice.TryLockExecutionHead()
+		require.True(t, ok, "the retry wait must not hold the execution head lock")
+		unlock()
+		require.NoError(t, <-done)
+	})
+}
+
+func TestDirectForkChoiceFlagOffExecutionHead(t *testing.T) {
+	for _, result := range []execmodule.ForkChoiceResult{
+		{Status: execmodule.ExecutionStatusMissingSegment},
+		{Status: execmodule.ExecutionStatusTooFarAway},
+		{Status: execmodule.ExecutionStatusReorgTooDeep},
+		{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true},
+	} {
+		t.Run(result.Status.String(), func(t *testing.T) {
+			cfg, _, _, block, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+			direct, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, &deferredOnceExecutionModule{firstResult: result}, time.Second), nil)
+			require.NoError(t, err)
+			engine.forkChoiceFn = direct.ForkChoiceUpdate
+			previousHead := cfg.forkChoice.LastExecutionHead()
+			_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.New(), cfg)
+			if result.Status == execmodule.ExecutionStatusReorgTooDeep {
+				require.ErrorContains(t, err, "forkchoice reorg is too deep")
+				require.Equal(t, previousHead, cfg.forkChoice.LastExecutionHead())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, cfg.forkChoice.LastExecutionHead())
+		})
+	}
+}
+
 // computeAndNotifyServicesOfNewForkChoice calculates the new head of the fork choice and notifies relevant services.
 // It updates the fork choice if possible and sets the status in the RPC. It returns the head slot, head root, and any error encountered.
 func computeAndNotifyServicesOfNewForkChoice(ctx context.Context, logger log.Logger, cfg *Cfg) (headSlot uint64, headRoot common.Hash, err error) {
@@ -2344,5 +2715,52 @@ func computeAndNotifyServicesOfNewForkChoice(ctx context.Context, logger log.Log
 	if err != nil {
 		return 0, common.Hash{}, err
 	}
-	return headSlot, head.Root, notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	return headSlot, head.Root, notifyServicesOfHeadErr(ctx, logger, cfg, head, headSlot)
+}
+
+// A VALID answer to the forkchoice update for an optimistic head means the EL validated it, so the head is no
+// longer optimistic when the head event and the beacon API read it.
+func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
+	for _, headValid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("head valid %t", headValid), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			beaconCfg := anchor.BeaconConfig()
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			gomock.InOrder(
+				engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil),
+				engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil),
+			)
+			clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), beaconCfg)
+			graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(beaconCfg), graph,
+				beaconevents.NewEventEmitter(), synced_data.NewSyncedDataManager(beaconCfg, true), nil,
+				public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+			require.NoError(t, err)
+			for _, block := range blocks[:2] {
+				store.OnTick((anchor.GenesisTime()+block.Block.Slot*beaconCfg.SecondsPerSlot)*1000 + 1)
+				require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+			}
+			head := blocks[1]
+			headRoot, err := head.Block.HashSSZ()
+			require.NoError(t, err)
+			require.True(t, store.IsRootOptimistic(headRoot))
+			engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), gomock.Any(), gomock.Any(), head.Block.Body.ExecutionPayload.BlockHash, gomock.Any()).
+				Return(headValid, nil)
+			cfg := &Cfg{
+				forkChoice: store,
+				beaconCfg:  beaconCfg,
+				rpc:        rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, beaconCfg, clock),
+			}
+
+			require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, forkchoice.ForkChoiceNode{Root: headRoot}, head.Block.Slot))
+
+			require.Equal(t, !headValid, store.IsRootOptimistic(headRoot))
+		})
+	}
+}
+
+func notifyServicesOfHeadErr(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
+	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	return err
 }

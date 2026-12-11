@@ -81,6 +81,10 @@ func (*forkChoiceSpectestEngine) ForkChoiceUpdate(context.Context, common.Hash, 
 	return nil, nil
 }
 
+func (*forkChoiceSpectestEngine) ForkChoiceUpdateHead(context.Context, common.Hash, common.Hash, common.Hash, clparams.StateVersion) (bool, error) {
+	return false, nil
+}
+
 func (*forkChoiceSpectestEngine) SupportInsertion() bool { return false }
 
 func (*forkChoiceSpectestEngine) InsertBlocks(context.Context, []*types.Block) error {
@@ -379,7 +383,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttesterSlashing(data, false)
+			err = forkStore.OnAttesterSlashing(data, false, false)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -424,10 +428,9 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 					column := cltypes.NewDataColumnSidecar()
 					err := spectest.ReadSsz(root, c.Version(), filename+".ssz_snappy", column)
 					require.NoError(t, err, stepstr)
-					if das.VerifyDataColumnSidecar(column) && das.VerifyDataColumnSidecarInclusionProof(column) && das.VerifyDataColumnSidecarKZGProofs(column) {
-						// write to columnStorage
-						blockRoot, err := blk.Block.HashSSZ()
-						require.NoError(t, err)
+					blockRoot, err := blk.Block.HashSSZ()
+					require.NoError(t, err)
+					if das.VerifyDataColumnSidecarForBlock(column, blockRoot) && das.VerifyDataColumnSidecarKZGProofs(column) {
 						err = columnStorage.WriteColumnSidecars(ctx, blockRoot, int64(column.Index), column)
 						require.NoError(t, err)
 					} else {

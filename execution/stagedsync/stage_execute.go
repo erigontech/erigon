@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -81,26 +82,25 @@ type ExecuteBlockCfg struct {
 	syncCfg   ethconfig.Sync
 	genesis   *types.Genesis
 
-	experimentalBAL bool
-	readAheader     *exec.BlockReadAheader
+	readAheader *exec.BlockReadAheader
 	// discardCommitment runs execution without computing/persisting commitment
 	// (exec-only). Initialized from dbg.DiscardCommitment() at the stage boundary;
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
 
-	// balSink, when set, receives the BAL derived from each executed block's
-	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
-	// harness capture the derived BAL for a block whose header carries no BAL
-	// hash (pre-Amsterdam), so the harness can own the pre-seed==post-output
-	// reference instead of the header.
-	balSink func(blockNum uint64, bal types.BlockAccessList)
+	// workers keeps the idle exec workers between calls; see ShareWorkers.
+	workers *atomic.Pointer[[]*exec.WorkerContext]
 }
 
-// SetBALSink registers a callback receiving each executed block's derived BAL.
-// Test-only.
-func (cfg *ExecuteBlockCfg) SetBALSink(sink func(blockNum uint64, bal types.BlockAccessList)) {
-	cfg.balSink = sink
+// ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
+// keeps the db, block reader, engine, chain config, genesis, dirs and logger it was
+// built with, so configs that share c must have the same ones.
+func (cfg ExecuteBlockCfg) ShareWorkers(c *atomic.Pointer[[]*exec.WorkerContext]) ExecuteBlockCfg {
+	if c != nil {
+		cfg.workers = c
+	}
+	return cfg
 }
 
 func StageExecuteBlocksCfg(
@@ -118,7 +118,6 @@ func StageExecuteBlocksCfg(
 	blockReader dbservices.FullBlockReader,
 	genesis *types.Genesis,
 	syncCfg ethconfig.Sync,
-	experimentalBAL bool,
 	readAheader *exec.BlockReadAheader,
 ) ExecuteBlockCfg {
 	if dirs.SnapDomain == "" {
@@ -140,17 +139,14 @@ func StageExecuteBlocksCfg(
 		genesis:           genesis,
 		historyV3:         true,
 		syncCfg:           syncCfg,
-		experimentalBAL:   experimentalBAL,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
+		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
 	}
 }
 
 // ChainConfig returns the chain configuration.
 func (cfg ExecuteBlockCfg) ChainConfig() *chain.Config { return cfg.chainConfig }
-
-// IsExperimentalBAL returns whether experimental BAL is enabled.
-func (cfg ExecuteBlockCfg) IsExperimentalBAL() bool { return cfg.experimentalBAL }
 
 // BlockReader returns the block reader.
 func (cfg ExecuteBlockCfg) BlockReader() dbservices.FullBlockReader { return cfg.blockReader }
@@ -168,34 +164,27 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-// findExecutedDiffsetAtHeight returns the diffset of the block executed at currentBlock.
-// When no canonical hash is recorded at that height (e.g. the block is no longer canonical
-// after a reorg) it falls back to the stored header.
-func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, currentBlock uint64) (diffSet [kv.DomainLen][]kv.DomainEntryDiff, executedHash common.Hash, found bool, err error) {
-	executedHash, ok, err := br.CanonicalHash(ctx, rwTx, currentBlock)
+// topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
+// diffset there.
+func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
+	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	if !ok {
-		// we may have executed blocks which are not in the canonical chain
-		nonCanonicalHeaders, err := rawdb.ReadHeadersByNumber(rwTx, currentBlock)
-		if err != nil {
-			return diffSet, common.Hash{}, false, err
-		}
-		switch {
-		case len(nonCanonicalHeaders) == 0:
-			return diffSet, common.Hash{}, false, fmt.Errorf("can't find diffsets for: %d", currentBlock)
-		case len(nonCanonicalHeaders) == 1:
-			executedHash = nonCanonicalHeaders[0].Hash()
-		default:
-			return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, have %d headers", currentBlock, len(nonCanonicalHeaders))
-		}
+	if ok {
+		return canonical, nil
 	}
-	diffSet, found, err = doms.GetDiffset(rwTx, executedHash, currentBlock)
+	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	return diffSet, executedHash, found, nil
+	switch len(hashes) {
+	case 0:
+		return common.Hash{}, fmt.Errorf("no canonical hash and no diffset at block %d", blockNum)
+	case 1:
+		return hashes[0], nil
+	}
+	return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
 }
 
 func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, accumulator *shards.Accumulator, logger log.Logger) (err error) {
@@ -206,23 +195,29 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	defer mxState3Unwind.ObserveDuration(t)
 
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
-	// collect and merge diffsets of blocks [dropStateFromBlockNum, u.CurrentBlockNumber]
+	// Each executed block in the range needs a changeset, even if it is empty.
+	// Skipping a missing record could leave state changes from an unwound block.
+	executedHash, err := topDiffsetHash(ctx, rwTx, br, doms, u.CurrentBlockNumber)
+	if err != nil {
+		return err
+	}
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
-		currentKeys, executedHash, found, err := findExecutedDiffsetAtHeight(ctx, rwTx, br, doms, currentBlock)
+		if currentBlock < u.CurrentBlockNumber {
+			unwound, err := br.Header(ctx, rwTx, executedHash, currentBlock+1)
+			if err != nil {
+				return err
+			}
+			if unwound == nil {
+				return fmt.Errorf("missing header of executed block %d (%s)", currentBlock+1, executedHash)
+			}
+			executedHash = unwound.ParentHash
+		}
+		currentKeys, found, err := doms.GetDiffset(rwTx, executedHash, currentBlock)
 		if err != nil {
 			return err
 		}
 		if !found {
-			if changeSet == nil {
-				// this handles the edge case where we're traversing backwards from
-				// the current block and we've not found the first diff yet it just
-				// means the current block(s) has not been processed yet so has no
-				// state.  This can only happen at the start of the traversal once
-				// one processed block has been found there should be diffsets for
-				// all previous blocks
-				continue
-			}
-			return fmt.Errorf("domains.GetDiffset(%d, %s): not found", currentBlock, executedHash)
+			return fmt.Errorf("missing diffset for executed block %d (%s)", currentBlock, executedHash)
 		}
 		if changeSet == nil {
 			changeSet = &currentKeys
@@ -505,32 +500,24 @@ func savesExecProgress(execErr error, out execV3Outcome) bool {
 	return execErr == nil && out.verdict == nil
 }
 
-// renderExecOutcome converts the parallel executor's typed outcome back to the
-// stage's error contracts. Precedence is fixed by the order of the checks: an
-// operational failure (execErr) outranks a verdict, which outranks a resumable
-// boundary. A non-initial-cycle wrong trie root binary-searches the bad-block
-// unwind from the implicated block; any other verdict propagates for the caller to
-// unwind. Under badBlockHalt (in-memory fork validation), or on the initial cycle,
-// it unwinds nothing and returns the verdict unchanged.
+// renderExecOutcome gives operational errors priority over block verdicts and
+// block verdicts priority over a resumable batch boundary. Only a wrong trie
+// root outside the initial cycle and fork validation can schedule a binary-search
+// unwind to locate the bad block. For other verdicts, return a RejectedBlockError
+// only when the hash identifies the block for recovery.
 func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s *StageState, u Unwinder, logger log.Logger) error {
 	if execErr != nil {
 		return execErr
 	}
 
 	if v := out.verdict; v != nil {
-		if errors.Is(v.err, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			// During the initial cycle a wrong trie root is fatal: there is no fork to
-			// recover from, and handleIncorrectRootHashError can return nil (hiding the
-			// mismatch) or unwind a canonical block. Propagate it instead.
-			if !s.CurrentSyncCycle.IsInitialCycle {
-				return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
-			}
+		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
+			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, s, logger, u)
 		}
-		// A plain invalid block propagates the error without setting a stage unwind
-		// point — the caller owns the unwind. Setting one here would leave a stale
-		// bad-block verdict that blocks a fresh canonical block at the same height
-		// from being re-executed on the next fork-choice.
-		return v.err
+		if v.Hash == (common.Hash{}) {
+			return v.Err
+		}
+		return v
 	}
 
 	if out.exhausted != nil {
@@ -564,7 +551,9 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	logger.Info(fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlInfo); logger.Enabled(ctx, lvl) {
+		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	}
 
 	// Discard any pending deferred commitment updates from the previous
 	// (failed) execution. If left in place, the next ComputeCommitment
@@ -633,7 +622,7 @@ func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx,
 		// The prune is off, but blocks in state files can not be unwound, and a step goes into files only after its
 		// blocks' changesets are gone.
 		if cfg.blockReader != nil {
-			end, err := keptChangesetsFrom(ctx, tx, cfg.blockReader, s.IrreversibleBlock)
+			end, err := keptChangesetsFrom(ctx, tx, cfg.blockReader, s.RetireToBlock)
 			if err != nil {
 				return err
 			}
@@ -684,14 +673,14 @@ func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx,
 		return remaining
 	}
 
-	blockPruneTo := s.IrreversibleBlock + 1 // the prune is exclusive
+	blockPruneTo := s.RetireToBlock + 1 // the prune is exclusive
 	// Blocks in state files can not be unwound, so their changesets go in every mode, also those an older build
 	// left behind. AlwaysGenerateChangesets keeps changesets for unwinds deeper than MaxReorgDepth (debug /
 	// integration tool / explicit --experimental.always-generate-changesets flag): only the steps about to be
 	// collated lose theirs.
 	var changesetsPruneTo uint64
 	if cfg.syncCfg.AlwaysGenerateChangesets {
-		changesetsPruneTo, err = keptChangesetsFrom(ctx, tx, cfg.blockReader, s.IrreversibleBlock)
+		changesetsPruneTo, err = keptChangesetsFrom(ctx, tx, cfg.blockReader, s.RetireToBlock)
 	} else {
 		changesetsPruneTo, err = blocksInFilesEnd(ctx, tx, cfg.blockReader)
 		changesetsPruneTo = max(changesetsPruneTo, blockPruneTo)
@@ -793,27 +782,27 @@ func blocksInFilesEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservi
 
 // keptChangesetsFrom is the first block that keeps its changeset when changesets are kept for deep unwinds: the
 // blocks in state files, and in the steps about to be collated, lose theirs.
-func keptChangesetsFrom(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, irreversibleBlock uint64) (uint64, error) {
+func keptChangesetsFrom(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, retireToBlock uint64) (uint64, error) {
 	if !producesStateFiles(blockReader) {
 		return blocksInFilesEnd(ctx, tx, blockReader)
 	}
-	return collatableStepsEnd(ctx, tx, blockReader, irreversibleBlock)
+	return collatableStepsEnd(ctx, tx, blockReader, retireToBlock)
 }
 
 // collatableStepsEnd is the block after the visible state files and after the steps not yet in them whose
-// blocks all reach no higher than irreversibleBlock.
-func collatableStepsEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, irreversibleBlock uint64) (uint64, error) {
+// blocks all reach no higher than retireToBlock.
+func collatableStepsEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, retireToBlock uint64) (uint64, error) {
 	end, err := blocksInFilesEnd(ctx, tx, blockReader)
 	if err != nil {
 		return 0, err
 	}
 	txNumsReader := blockReader.TxnumReader()
-	irreversibleTxNum, ok, err := txNumsReader.MaxExact(ctx, tx, nil, irreversibleBlock)
+	collateToTxNum, ok, err := txNumsReader.MaxExact(ctx, tx, nil, retireToBlock)
 	if err != nil || !ok {
 		return end, err
 	}
 	stepSize := tx.Debug().StepSize()
-	stepsEnd := (irreversibleTxNum + 1) / stepSize * stepSize
+	stepsEnd := (collateToTxNum + 1) / stepSize * stepSize
 	if stepsEnd <= tx.Debug().TxNumsInFiles(kv.StateDomains...) {
 		return end, nil
 	}

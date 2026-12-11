@@ -256,21 +256,13 @@ func snapshotCrashTableCountsTx(tx kv.Tx, stepSize uint64) (map[string]uint64, e
 		counts[table] = 0
 		if err := tx.ForEach(table, nil, func(key, value []byte) error {
 			var firstStep bool
+			if len(key) < 8 {
+				return fmt.Errorf("%s: key %x has length %d, want at least 8", table, key, len(key))
+			}
 			switch table {
-			case kv.TblCodeVals:
-				if len(key) < 8 {
-					return fmt.Errorf("%s: key %x has length %d, want at least 8", table, key, len(key))
-				}
-				firstStep = ^binary.BigEndian.Uint64(key[len(key)-8:]) == 0
-			case kv.TblAccountVals, kv.TblStorageVals:
-				if len(value) < 8 {
-					return fmt.Errorf("%s: value for key %x has length %d, want at least 8", table, key, len(value))
-				}
-				firstStep = ^binary.BigEndian.Uint64(value[:8]) == 0
+			case kv.TblAccountVals, kv.TblStorageVals, kv.TblCodeVals:
+				firstStep = ^binary.BigEndian.Uint64(key) == 0
 			default:
-				if len(key) < 8 {
-					return fmt.Errorf("%s: key %x has length %d, want at least 8", table, key, len(key))
-				}
 				firstStep = binary.BigEndian.Uint64(key) < stepSize
 			}
 			if firstStep {

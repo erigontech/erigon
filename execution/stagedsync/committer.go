@@ -86,6 +86,8 @@ type commitmentCalculator struct {
 	logPrefix   string
 	logger      log.Logger
 
+	isForkValidation bool
+
 	// logCommit emits the periodic commit log/gauges for the executor; nil disables
 	// it. Called on this calculator's goroutine, serialized against the exec
 	// goroutine's LogExecution by Progress.logMu.
@@ -163,6 +165,8 @@ type commitmentCalculator struct {
 
 	// hasComputed disambiguates lastComputedBlock=0 (see forcePerBlockCompute).
 	hasComputed bool
+
+	computeErr error
 
 	// in receives the same applyResult stream as the apply loop, plus
 	// commitComputeRequest messages.
@@ -318,7 +322,7 @@ func (cc *commitmentCalculator) Stop() {
 	cc.wg.Wait()
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
-		cc.logger.Debug("["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
+		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
 		if commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)
@@ -612,7 +616,7 @@ func (cc *commitmentCalculator) forgetBlock(n uint64) {
 // execution. Idempotent (computedAhead guard).
 func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64) {
 	pb, ok := cc.pending[n]
-	if !ok || pb.failed || pb.mode != calcModeBALDriven || cc.computedAhead[n] {
+	if !ok || pb.failed || pb.mode != calcModeBALDriven || cc.computedAhead[n] || cc.computeErr != nil {
 		return
 	}
 	// Cap compute-ahead at the batch's coalesce block so commitment cannot outrun
@@ -775,7 +779,6 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 // compute(). Used by BAL compute-ahead, which supplies its own BAL-folded updates
 // buffer rather than compute()'s shared one.
 func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) ([]byte, func() error, error) {
-	cc.finishPrefetch()
 	sdCtx := cc.doms.GetCommitmentContext()
 	if cc.branchPrefetch != nil {
 		sdCtx.SetFeed(&cc.feed.Feed)
@@ -796,7 +799,6 @@ func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t co
 // incremental root. BALShadowCompute only.
 func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockResult) {
 	balRoot := cc.balRoots[r.BlockNum]
-	cc.finishPrefetch()
 	// Recompute block r the raw-view way (emitTouched over the version map) to
 	// cross-check against the BAL-driven root.
 	cc.asOfReader.txNum = r.lastTxNum + 1
@@ -830,6 +832,9 @@ func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockRe
 // fail publishes a calculator error. It does NOT cancel execution: the apply
 // loop is the sole cancellation authority.
 func (cc *commitmentCalculator) fail(ctx context.Context, br *blockResult, err error) {
+	if cc.computeErr == nil && !errors.Is(err, ErrWrongTrieRoot) {
+		cc.computeErr = err
+	}
 	if cc.logger != nil {
 		cc.logger.Error("["+cc.logPrefix+"] commitmentCalculator: reporting failure", "block", br.BlockNum, "err", err)
 	}
@@ -911,20 +916,22 @@ func (cc *commitmentCalculator) prefetchKey(ctx context.Context, plainKey []byte
 	cc.prefetch.WarmKey(commitment.KeyToHexNibbleHash(plainKey), 0, 0)
 }
 
-func (cc *commitmentCalculator) finishPrefetch() {
-	if cc.prefetch == nil {
-		return
-	}
-	_ = cc.prefetch.WaitBufferFree(0)
-	cc.prefetch.CloseAndWait()
-	cc.prefetch = nil
-}
-
 // compute is the shared prologue/compute/footer for every calculator commitment
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
-	cc.finishPrefetch()
+	if cc.computeErr != nil {
+		if m.midBlock {
+			cc.clearFoldedKeys()
+		} else {
+			cc.clearTouched()
+		}
+		cc.publish(ctx, commitmentResult{
+			blockNum: t.blockNum, txNum: t.lastTxNum,
+			err: fmt.Errorf("commitmentCalculator: %scompute skipped after a failed compute: %w", m.label, cc.computeErr),
+		})
+		return
+	}
 	// The version map is the ledger: exec's writes already encode every EIP-161 /
 	// self-destruct removal, so emitTouched folds the block's touched keys straight
 	// from the view with no EIP knowledge. In a cross-block batch the touched union
@@ -940,19 +947,15 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		cc.clearTouched()
 	}
 	if emitErr != nil {
-		cc.publish(ctx, commitmentResult{
-			blockNum: t.blockNum, txNum: t.lastTxNum,
-			err: fmt.Errorf("commitmentCalculator: %sbase read failed: %w", m.label, emitErr),
-		})
+		cc.computeErr = fmt.Errorf("commitmentCalculator: %sbase read failed: %w", m.label, emitErr)
+		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 		return
 	}
 
 	rh, flushOwn, err := cc.computeRootFromUpdates(ctx, t, cc.handOffUpdates(), cc.asOfReader)
 	if err != nil {
-		cc.publish(ctx, commitmentResult{
-			blockNum: t.blockNum, txNum: t.lastTxNum,
-			err: fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err),
-		})
+		cc.computeErr = fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err)
+		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 		return
 	}
 
@@ -961,10 +964,8 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		if mismatch {
 			cc.doms.GetCommitmentContext().ResetPendingUpdates()
 		} else if ferr := flushOwn(); ferr != nil {
-			cc.publish(ctx, commitmentResult{
-				blockNum: t.blockNum, txNum: t.lastTxNum,
-				err: fmt.Errorf("commitmentCalculator: %sflush failed: %w", m.label, ferr),
-			})
+			cc.computeErr = fmt.Errorf("commitmentCalculator: %sflush failed: %w", m.label, ferr)
+			cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 			return
 		}
 	}

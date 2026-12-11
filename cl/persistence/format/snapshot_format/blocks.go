@@ -20,13 +20,17 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/pool"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -95,10 +99,14 @@ func WriteBlockForSnapshot(w io.Writer, block *cltypes.SignedBeaconBlock, reusab
 }
 
 func readMetadataForBlock(r io.Reader, b []byte) (clparams.StateVersion, common.Hash, error) {
-	if _, err := r.Read(b); err != nil {
+	if _, err := io.ReadFull(r, b); err != nil {
 		return 0, common.Hash{}, err
 	}
-	return clparams.StateVersion(b[0]), common.BytesToHash(b[1:]), nil
+	v := clparams.StateVersion(b[0])
+	if v > clparams.HighestStateVersion {
+		return 0, common.Hash{}, fmt.Errorf("unsupported snapshot block version %d", v)
+	}
+	return v, common.BytesToHash(b[1:]), nil
 }
 
 func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNumber, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, error) {
@@ -167,6 +175,21 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
 func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshot(r, nil, cfg, nil, 0)
+	return header, blockNumber, blockHash, err
+}
+
+// ReadBlockHeaderFromSnapshotForIntegrity reads the beacon block header and the body root decoded from the
+// stored body, so the caller can check that the stored body root belongs to the stored body. The stored
+// version must match expectedVersion and the block must consume the whole frame. frame is the compressed
+// word r decodes, and is only inspected to recognize a frame the legacy Flush-only writer left unterminated;
+// nil keeps every truncated frame an error.
+func ReadBlockHeaderFromSnapshotForIntegrity(r io.Reader, frame []byte, cfg *clparams.BeaconChainConfig, slot uint64, expectedVersion clparams.StateVersion) (*cltypes.SignedBeaconBlockHeader, common.Hash, error) {
+	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshot(r, frame, cfg, &expectedVersion, slot)
+	return header, decodedBodyRoot, err
+}
+
+func readBlockHeaderFromSnapshot(r io.Reader, frame []byte, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
 	buffer := pool.GetBuffer()
 	defer pool.PutBuffer(buffer)
 
@@ -174,16 +197,28 @@ func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	metadataSlab := make([]byte, 33)
 	v, bodyRoot, err := readMetadataForBlock(r, metadataSlab)
 	if err != nil {
-		return nil, 0, common.Hash{}, err
+		return nil, 0, common.Hash{}, common.Hash{}, err
+	}
+	if expectedVersion != nil && v != *expectedVersion {
+		return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("slot %d: expected version %d, got %d", slot, *expectedVersion, v)
 	}
 	// Read the length
 	length := make([]byte, 8)
 	if _, err := io.ReadFull(r, length); err != nil {
-		return nil, 0, common.Hash{}, err
+		return nil, 0, common.Hash{}, common.Hash{}, err
 	}
 	// Read the block bytes
 	if _, err := io.CopyN(buffer, r, int64(binary.BigEndian.Uint64(length))); err != nil {
-		return nil, 0, common.Hash{}, err
+		return nil, 0, common.Hash{}, common.Hash{}, err
+	}
+	if expectedVersion != nil {
+		trailing, err := io.Copy(io.Discard, r)
+		if err != nil && !(errors.Is(err, io.ErrUnexpectedEOF) && legacyFlushFrame(frame)) {
+			return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("zstd frame: %w", err)
+		}
+		if trailing != 0 {
+			return nil, 0, common.Hash{}, common.Hash{}, errors.New("zstd frame has trailing data")
+		}
 	}
 
 	// [New in Gloas:EIP7732] GLOAS blocks are stored as full SignedBeaconBlock (no blinding).
@@ -192,7 +227,18 @@ func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	if v >= clparams.GloasVersion {
 		block := cltypes.NewSignedBeaconBlock(cfg, v)
 		if err := block.DecodeSSZ(buffer.Bytes(), int(v)); err != nil {
-			return nil, 0, common.Hash{}, err
+			return nil, 0, common.Hash{}, common.Hash{}, err
+		}
+		var decodedBodyRoot common.Hash
+		if expectedVersion != nil {
+			if err := checkCanonicalBlockEncoding(buffer.Bytes(), block); err != nil {
+				return nil, 0, common.Hash{}, common.Hash{}, err
+			}
+			root, err := block.Block.Body.HashSSZ()
+			if err != nil {
+				return nil, 0, common.Hash{}, common.Hash{}, err
+			}
+			decodedBodyRoot = root
 		}
 		blockHeader := &cltypes.SignedBeaconBlockHeader{
 			Signature: block.Signature,
@@ -204,13 +250,23 @@ func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 				BodyRoot:      bodyRoot,
 			},
 		}
-		return blockHeader, 0, common.Hash{}, nil
+		return blockHeader, 0, common.Hash{}, decodedBodyRoot, nil
 	}
 
 	// Pre-GLOAS: stored as blinded block.
 	blindedBlock := cltypes.NewSignedBlindedBeaconBlock(cfg, v)
 	if err := blindedBlock.DecodeSSZ(buffer.Bytes(), int(v)); err != nil {
-		return nil, 0, common.Hash{}, err
+		return nil, 0, common.Hash{}, common.Hash{}, err
+	}
+	var decodedBodyRoot common.Hash
+	if expectedVersion != nil {
+		if err := checkCanonicalBlockEncoding(buffer.Bytes(), blindedBlock); err != nil {
+			return nil, 0, common.Hash{}, common.Hash{}, err
+		}
+		decodedBodyRoot, err = hashStoredBlindedBody(blindedBlock.Block.Body)
+		if err != nil {
+			return nil, 0, common.Hash{}, common.Hash{}, err
+		}
 	}
 	blockHeader := &cltypes.SignedBeaconBlockHeader{
 		Signature: blindedBlock.Signature,
@@ -224,11 +280,72 @@ func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.Bea
 	}
 	// No execution data for pre-altair blocks
 	if v <= clparams.AltairVersion {
-		return blockHeader, 0, common.Hash{}, nil
+		return blockHeader, 0, common.Hash{}, decodedBodyRoot, nil
 	}
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
-	return blockHeader, blockNumber, blockHash, nil
+	return blockHeader, blockNumber, blockHash, decodedBodyRoot, nil
+}
+
+// Legacy snapshot writers flushed at a block boundary without writing the final block or checksum.
+// That frame is readable up to the boundary but decoding it to EOF reports io.ErrUnexpectedEOF.
+func legacyFlushFrame(frame []byte) bool {
+	var header zstd.Header
+	if err := header.Decode(frame); err != nil || header.Skippable {
+		return false
+	}
+	blocks := frame[header.HeaderSize:]
+	for {
+		if len(blocks) < 3 {
+			return false
+		}
+		blockHeader := uint32(blocks[0]) | uint32(blocks[1])<<8 | uint32(blocks[2])<<16
+		if blockHeader&1 != 0 {
+			return false
+		}
+		size := int(blockHeader >> 3)
+		switch (blockHeader >> 1) & 3 {
+		case 3:
+			return false
+		case 1:
+			size = 1 // an RLE block stores its single byte in place of the declared run
+		}
+		blocks = blocks[3:]
+		if size > len(blocks) {
+			return false
+		}
+		blocks = blocks[size:]
+		if len(blocks) == 0 {
+			return true
+		}
+	}
+}
+
+func checkCanonicalBlockEncoding(encoded []byte, block ssz.Marshaler) error {
+	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
+	buf.Grow(len(encoded))
+	canonical, err := block.EncodeSSZ(buf.AvailableBuffer())
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(canonical, encoded) {
+		return errors.New("beacon snapshot block is not canonically SSZ encoded")
+	}
+	return nil
+}
+
+func hashStoredBlindedBody(body *cltypes.BlindedBeaconBody) (common.Hash, error) {
+	payload := body.ExecutionPayload
+	if payload != nil && payload.BlockHash == (common.Hash{}) && payload.TransactionsRoot == (common.Hash{}) {
+		emptyTransactionsRoot, err := solid.NewTransactionsSSZFromTransactions(nil).HashSSZ()
+		if err != nil {
+			return common.Hash{}, err
+		}
+		payload.TransactionsRoot = emptyTransactionsRoot
+	}
+	root, err := body.HashSSZ()
+	return common.Hash(root), err
 }
 
 // ReadBeaconBlockBodyFromSnapshot reads a beacon block from the snapshot without reconstructing
@@ -298,6 +415,9 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 			return nil, err
 		}
 		if verifyBodyRoot {
+			if err := checkCanonicalBlockEncoding(buffer.Bytes(), block); err != nil {
+				return nil, err
+			}
 			decodedBodyRoot, err := block.Block.Body.HashSSZ()
 			if err != nil {
 				return nil, err
@@ -315,7 +435,10 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 		return nil, err
 	}
 	if verifyBodyRoot {
-		decodedBodyRoot, err := blindedBlock.Block.Body.HashSSZ()
+		if err := checkCanonicalBlockEncoding(buffer.Bytes(), blindedBlock); err != nil {
+			return nil, err
+		}
+		decodedBodyRoot, err := hashStoredBlindedBody(blindedBlock.Block.Body)
 		if err != nil {
 			return nil, err
 		}

@@ -17,8 +17,10 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -26,11 +28,16 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -74,6 +81,112 @@ func (a *ApiHandler) blockRootFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentI
 	}
 }
 
+// emptySlot is a canonical slot that holds no block. Its state is the post-state
+// of the latest canonical block before it, advanced through the empty slots.
+type emptySlot struct {
+	slot       uint64
+	parentRoot common.Hash
+	parentSlot uint64
+}
+
+// emptySlotFromStateId returns nil when stateId does not name an empty slot. The
+// parent link of the next canonical block proves that the slot is empty, so a
+// slot the block index does not cover is not taken for an empty one.
+func emptySlotFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentID) (*emptySlot, error) {
+	slot := stateId.GetSlot()
+	if slot == nil {
+		return nil, nil
+	}
+	var (
+		nextRoot common.Hash
+		nextSlot uint64
+	)
+	if err := beacon_indicies.RangeBlockRoots(tx, *slot, math.MaxUint64, func(s uint64, root common.Hash) bool {
+		nextSlot, nextRoot = s, root
+		return false
+	}); err != nil {
+		return nil, err
+	}
+	if nextRoot == (common.Hash{}) || nextSlot <= *slot {
+		return nil, nil
+	}
+	next, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, nextRoot)
+	if err != nil || next == nil {
+		return nil, err
+	}
+	parent, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, next.Header.ParentRoot)
+	if err != nil || parent == nil || parent.Header.Slot >= *slot {
+		return nil, err
+	}
+	return &emptySlot{slot: *slot, parentRoot: next.Header.ParentRoot, parentSlot: parent.Header.Slot}, nil
+}
+
+// emptySlotState returns the state at an empty slot. Other requests read the
+// same state, so the caller must not change it.
+func (a *ApiHandler) emptySlotState(ctx context.Context, tx kv.Tx, empty *emptySlot) (*state.CachingBeaconState, error) {
+	return a.emptySlotStates.get(ctx, *empty, func() (*state.CachingBeaconState, error) {
+		return a.buildEmptySlotState(ctx, tx, empty)
+	})
+}
+
+func (a *ApiHandler) buildEmptySlotState(ctx context.Context, tx kv.Tx, empty *emptySlot) (*state.CachingBeaconState, error) {
+	st, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(empty.parentRoot, nil)
+	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+		return nil, err
+	}
+	// The fork choice may hold the parent state already advanced past the slot.
+	if st == nil || st.Slot() > empty.slot {
+		if st, err = a.stateReader.ReadHistoricalState(ctx, tx, empty.parentSlot); err != nil {
+			return nil, err
+		}
+		if st == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state at slot %d", empty.slot))
+		}
+		// The reader fills the state fields, not the caches a transition reads.
+		if err := st.InitBeaconState(); err != nil {
+			return nil, err
+		}
+	}
+	if st.Slot() < empty.slot {
+		if err := transition.DefaultMachine.ProcessSlots(st, empty.slot); err != nil {
+			return nil, err
+		}
+	}
+	return st, nil
+}
+
+// stateAtEmptySlot returns a nil state when stateId does not name an empty slot.
+func (a *ApiHandler) stateAtEmptySlot(ctx context.Context, tx kv.Tx, stateId *beaconhttp.SegmentID) (*state.CachingBeaconState, *emptySlot, error) {
+	empty, err := emptySlotFromStateId(tx, stateId)
+	if err != nil || empty == nil {
+		return nil, nil, err
+	}
+	st, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return nil, nil, err
+	}
+	return st, empty, nil
+}
+
+// blockRootOrEmptySlot resolves stateId to an empty slot, or else to a block root.
+func (a *ApiHandler) blockRootOrEmptySlot(tx kv.Tx, stateId *beaconhttp.SegmentID) (common.Hash, *emptySlot, error) {
+	empty, err := emptySlotFromStateId(tx, stateId)
+	if err != nil || empty != nil {
+		return common.Hash{}, empty, err
+	}
+	root, httpStatus, err := a.blockRootFromStateId(tx, stateId)
+	if err != nil {
+		return common.Hash{}, nil, beaconhttp.NewEndpointError(httpStatus, err)
+	}
+	return root, nil, nil
+}
+
+func (a *ApiHandler) emptySlotResponse(data any, empty *emptySlot) *beaconhttp.BeaconResponse {
+	return newBeaconResponse(data).
+		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(empty.parentRoot)).
+		WithFinalized(empty.slot <= a.forkchoiceStore.FinalizedSlot())
+}
+
 type rootResponse struct {
 	Root common.Hash `json:"root"`
 }
@@ -98,6 +211,11 @@ func (a *ApiHandler) getStateFork(w http.ResponseWriter, r *http.Request) (*beac
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		return a.emptySlotResponse(a.forkAtSlot(empty.slot), empty), nil
+	}
 	root, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -116,19 +234,18 @@ func (a *ApiHandler) getStateFork(w http.ResponseWriter, r *http.Request) (*beac
 		return nil, err
 	}
 	finalizedSlot := a.forkchoiceStore.FinalizedCheckpoint().Epoch * a.beaconChainCfg.SlotsPerEpoch
-	epoch := *slot / a.beaconChainCfg.SlotsPerEpoch
 
-	stateVersion := a.beaconChainCfg.GetCurrentStateVersion(epoch)
-	forkEpoch := a.beaconChainCfg.GetForkEpochByVersion(stateVersion)
-	currentVersion := a.beaconChainCfg.GetForkVersionByVersion(stateVersion)
-	previousVersion := a.beaconChainCfg.GetForkVersionByVersion(previousVersion(stateVersion))
-
-	return newBeaconResponse(&cltypes.Fork{
-		PreviousVersion: utils.Uint32ToBytes4(previousVersion),
-		CurrentVersion:  utils.Uint32ToBytes4(currentVersion),
-		Epoch:           forkEpoch,
-	}).WithOptimistic(isOptimistic).
+	return newBeaconResponse(a.forkAtSlot(*slot)).WithOptimistic(isOptimistic).
 		WithFinalized(canonicalRoot == root && *slot <= finalizedSlot), nil
+}
+
+func (a *ApiHandler) forkAtSlot(slot uint64) *cltypes.Fork {
+	stateVersion := a.beaconChainCfg.GetCurrentStateVersion(slot / a.beaconChainCfg.SlotsPerEpoch)
+	return &cltypes.Fork{
+		PreviousVersion: utils.Uint32ToBytes4(a.beaconChainCfg.GetForkVersionByVersion(previousVersion(stateVersion))),
+		CurrentVersion:  utils.Uint32ToBytes4(a.beaconChainCfg.GetForkVersionByVersion(stateVersion)),
+		Epoch:           a.beaconChainCfg.GetForkEpochByVersion(stateVersion),
+	}
 }
 
 func (a *ApiHandler) getStateRoot(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -143,6 +260,15 @@ func (a *ApiHandler) getStateRoot(w http.ResponseWriter, r *http.Request) (*beac
 	blockId, err := beaconhttp.StateIdFromRequest(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		stateRoot, err := a.stateRootAtEmptySlot(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(&rootResponse{Root: stateRoot}, empty), nil
 	}
 	root, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
@@ -175,6 +301,32 @@ func (a *ApiHandler) getStateRoot(w http.ResponseWriter, r *http.Request) (*beac
 		WithFinalized(canonicalRoot == root && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
 }
 
+// stateRootAtEmptySlot reads the root the state history records for every slot,
+// and hashes the advanced state where that history does not reach the slot.
+func (a *ApiHandler) stateRootAtEmptySlot(ctx context.Context, tx kv.Tx, empty *emptySlot) (common.Hash, error) {
+	snRoTx := a.caplinStateSnapshots.View()
+	defer snRoTx.Close()
+	recorded, err := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)(kv.StateRoot, base_encoding.Encode64ToBytes4(empty.slot))
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if len(recorded) == length.Hash {
+		return common.BytesToHash(recorded), nil
+	}
+	shared, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return a.emptySlotStates.stateRoot(ctx, shared, func() (common.Hash, error) {
+		// Hashing updates the hash caches of a state.
+		st, err := shared.Copy()
+		if err != nil {
+			return common.Hash{}, err
+		}
+		return st.HashSSZ()
+	})
+}
+
 func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
 
@@ -187,6 +339,13 @@ func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beac
 	blockId, err := beaconhttp.StateIdFromRequest(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if st, empty, err := a.stateAtEmptySlot(ctx, tx, blockId); err != nil {
+		return nil, err
+	} else if st != nil {
+		return a.emptySlotResponse(st, empty).
+			WithHeader("Eth-Consensus-Version", st.Version().String()).
+			WithVersion(st.Version()), nil
 	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
@@ -261,6 +420,15 @@ func (a *ApiHandler) getFinalityCheckpoints(w http.ResponseWriter, r *http.Reque
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if st, empty, err := a.stateAtEmptySlot(ctx, tx, blockId); err != nil {
+		return nil, err
+	} else if st != nil {
+		return a.emptySlotResponse(finalityCheckpointsResponse{
+			FinalizedCheckpoint:         st.FinalizedCheckpoint(),
+			CurrentJustifiedCheckpoint:  st.CurrentJustifiedCheckpoint(),
+			PreviousJustifiedCheckpoint: st.PreviousJustifiedCheckpoint(),
+		}, empty), nil
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -319,6 +487,11 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		return a.syncCommitteesAtEmptySlot(ctx, tx, r, empty)
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -364,13 +537,68 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 
 	committee := currentSyncCommittee.GetCommittee()
 	if queryEpoch != nil {
-		requestPeriod := a.beaconChainCfg.SyncCommitteePeriod(*queryEpoch * a.beaconChainCfg.SlotsPerEpoch)
+		requestPeriod := *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
 		if requestPeriod == statePeriod+1 {
 			committee = nextSyncCommittee.GetCommittee()
 		} else if requestPeriod != statePeriod {
-			return nil, errors.New("epoch is outside the sync committee period of the state")
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 		}
 	}
+	response, err := a.listSyncCommittee(committee)
+	if err != nil {
+		return nil, err
+	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+	if err != nil {
+		return nil, err
+	}
+
+	return newBeaconResponse(response).
+		WithOptimistic(isOptimistic).
+		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
+}
+
+func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Request, empty *emptySlot) (*beaconhttp.BeaconResponse, error) {
+	if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.AltairVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", empty.parentRoot, empty.slot))
+	}
+	next, err := a.nextSyncCommitteeRequested(r, empty.slot)
+	if err != nil {
+		return nil, err
+	}
+	st, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return nil, err
+	}
+	committee := st.CurrentSyncCommittee()
+	if next {
+		committee = st.NextSyncCommittee()
+	}
+	response, err := a.listSyncCommittee(committee.GetCommittee())
+	if err != nil {
+		return nil, err
+	}
+	return a.emptySlotResponse(response, empty), nil
+}
+
+// nextSyncCommitteeRequested reports whether the epoch of the request is in the
+// sync committee period after the one of a state at stateSlot.
+func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint64) (bool, error) {
+	queryEpoch, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
+	if err != nil || queryEpoch == nil {
+		return false, err
+	}
+	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
+	switch *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod {
+	case statePeriod:
+		return false, nil
+	case statePeriod + 1:
+		return true, nil
+	}
+	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+}
+
+func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitteesResponse, error) {
 	// Lastly construct the response
 	validatorsPerSubcommittee := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
 	response := syncCommitteesResponse{
@@ -392,14 +620,7 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		}
 		response.ValidatorAggregates[subCommitteeIndex][uint64(i)%validatorsPerSubcommittee] = idx
 	}
-	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, err
-	}
-
-	return newBeaconResponse(response).
-		WithOptimistic(isOptimistic).
-		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
+	return &response, nil
 }
 
 type randaoResponse struct {
@@ -419,6 +640,11 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		return a.randaoAtEmptySlot(ctx, tx, r, empty)
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -476,6 +702,26 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 		WithOptimistic(isOptimistic), nil
 }
 
+func (a *ApiHandler) randaoAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Request, empty *emptySlot) (*beaconhttp.BeaconResponse, error) {
+	epochReq, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
+	if err != nil {
+		return nil, err
+	}
+	stateEpoch := empty.slot / a.beaconChainCfg.SlotsPerEpoch
+	epoch := stateEpoch
+	if epochReq != nil {
+		epoch = *epochReq
+	}
+	if !randaoMixAvailable(stateEpoch, epoch, a.beaconChainCfg.EpochsPerHistoricalVector) {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is out of range for the randao_mixes of the state"))
+	}
+	st, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return nil, err
+	}
+	return a.emptySlotResponse(randaoResponse{Randao: st.GetRandaoMixes(epoch)}, empty), nil
+}
+
 func randaoMixAvailable(stateEpoch, epoch, vectorLength uint64) bool {
 	return epoch <= stateEpoch && stateEpoch-epoch < vectorLength
 }
@@ -503,6 +749,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingConsolidations(w http.ResponseWr
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if resp, err := a.electraQueueAtEmptySlot(ctx, tx, blockId, "pending consolidations", func(st *state.CachingBeaconState) any { return st.PendingConsolidations() }); err != nil || resp != nil {
+		return resp, err
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -568,6 +817,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingDeposits(w http.ResponseWriter, 
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if resp, err := a.electraQueueAtEmptySlot(ctx, tx, blockId, "pending deposits", func(st *state.CachingBeaconState) any { return st.PendingDeposits() }); err != nil || resp != nil {
+		return resp, err
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -633,6 +885,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingPartialWithdrawals(w http.Respon
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	if resp, err := a.electraQueueAtEmptySlot(ctx, tx, blockId, "pending partial withdrawals", func(st *state.CachingBeaconState) any { return st.PendingPartialWithdrawals() }); err != nil || resp != nil {
+		return resp, err
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -683,6 +938,26 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingPartialWithdrawals(w http.Respon
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
 }
 
+// electraQueueAtEmptySlot returns a nil response when stateId does not name an
+// empty slot.
+func (a *ApiHandler) electraQueueAtEmptySlot(ctx context.Context, tx kv.Tx, stateId *beaconhttp.SegmentID, name string, queue func(*state.CachingBeaconState) any) (*beaconhttp.BeaconResponse, error) {
+	empty, err := emptySlotFromStateId(tx, stateId)
+	if err != nil || empty == nil {
+		return nil, err
+	}
+	version := a.ethClock.StateVersionByEpoch(empty.slot / a.beaconChainCfg.SlotsPerEpoch)
+	if version < clparams.ElectraVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("%s are not available before Electra: slot %d", name, empty.slot))
+	}
+	st, err := a.emptySlotState(ctx, tx, empty)
+	if err != nil {
+		return nil, err
+	}
+	return a.emptySlotResponse(queue(st), empty).
+		WithHeader("Eth-Consensus-Version", version.String()).
+		WithVersion(version), nil
+}
+
 func (a *ApiHandler) isStateReconstructed(tx kv.Tx, slot uint64) (bool, error) {
 	stateProgress, err := state_accessors.GetStateProcessingProgress(tx)
 	if err != nil {
@@ -713,6 +988,21 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		)
 	}
 	defer tx.Rollback()
+	if empty, err := emptySlotFromStateId(tx, stateId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		version := a.ethClock.StateVersionByEpoch(empty.slot / a.beaconChainCfg.SlotsPerEpoch)
+		if version < clparams.FuluVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer lookahead is not available before Fulu: slot %d", empty.slot))
+		}
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(proposerLookaheadIndices(st.GetProposerLookahead()), empty).
+			WithHeader("Eth-Consensus-Version", version.String()).
+			WithVersion(version), nil
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, stateId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -772,15 +1062,18 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		proposerLookahead = epochData.ProposerLookahead
 	}
 
-	respProposerLookahead := []string{}
-	proposerLookahead.Range(func(i int, v uint64, length int) bool {
-		respProposerLookahead = append(respProposerLookahead, strconv.FormatUint(v, 10))
-		return true
-	})
-
-	return newBeaconResponse(respProposerLookahead).
+	return newBeaconResponse(proposerLookaheadIndices(proposerLookahead)).
 		WithHeader("Eth-Consensus-Version", version.String()).
 		WithVersion(version).
 		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)).
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
+}
+
+func proposerLookaheadIndices(proposerLookahead solid.Uint64VectorSSZ) []string {
+	indices := []string{}
+	proposerLookahead.Range(func(_ int, v uint64, _ int) bool {
+		indices = append(indices, strconv.FormatUint(v, 10))
+		return true
+	})
+	return indices
 }

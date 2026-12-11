@@ -86,7 +86,7 @@ func TestNoPruneSkipsAllPruneStages(t *testing.T) {
 	// zero-value cfg.
 	const forward uint64 = 10_000
 	require.NoError(t, PruneExecutionStage(ctx, &PruneState{ID: stages.Execution, ForwardProgress: forward}, tx, ExecuteBlockCfg{}, 0, logger))
-	require.NoError(t, PruneTxLookup(&PruneState{ID: stages.TxLookup, ForwardProgress: forward}, tx, TxLookupCfg{}, ctx, logger))
+	require.NoError(t, PruneTxLookup(&PruneState{ID: stages.TxLookup, ForwardProgress: forward}, tx, TxLookupCfg{}, ctx))
 	require.NoError(t, SnapshotsPrune(&PruneState{ID: stages.Snapshots, ForwardProgress: forward}, SnapshotsCfg{blockReader: stubFreezingBlockReader{}, blockRetire: &recordingBlockRetire{}}, ctx, tx))
 
 	for _, table := range tracked {
@@ -112,7 +112,7 @@ func TestNoPruneFlagBookkeeping(t *testing.T) {
 
 	const forward uint64 = 12_345
 	require.NoError(t, PruneExecutionStage(ctx, &PruneState{ID: stages.Execution, ForwardProgress: forward}, tx, ExecuteBlockCfg{}, 0, logger))
-	require.NoError(t, PruneTxLookup(&PruneState{ID: stages.TxLookup, ForwardProgress: forward}, tx, TxLookupCfg{}, ctx, logger))
+	require.NoError(t, PruneTxLookup(&PruneState{ID: stages.TxLookup, ForwardProgress: forward}, tx, TxLookupCfg{}, ctx))
 
 	for _, id := range []stages.SyncStage{stages.Execution, stages.TxLookup} {
 		got, err := stages.GetStagePruneProgress(tx, id)
@@ -138,7 +138,7 @@ type recordingBlockRetire struct {
 
 func (r *recordingBlockRetire) SetWorkers(int) {}
 
-func (r *recordingBlockRetire) BuildFilesInBackground(_ context.Context, _ uint64, _ uint64, _ log.Lvl, _ dbservices.SeederClient, onFinishRetire func() error, _ func()) bool {
+func (r *recordingBlockRetire) BuildFilesInBackground(_ context.Context, _ uint64, _ log.Lvl, _ dbservices.SeederClient, onFinishRetire func() error, _ func()) bool {
 	r.builds++
 	r.onFinishRetire = onFinishRetire
 	return true

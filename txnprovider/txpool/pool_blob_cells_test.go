@@ -17,6 +17,7 @@
 package txpool
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -33,11 +35,23 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/execution/tests/testforks"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
+
+func parseWrappedTestSlot(t testing.TB, chainID uint256.Int, raw []byte) *TxnSlot {
+	t.Helper()
+	parser := NewTxnParseContext(chainID)
+	parser.WithSender(false)
+	var slot TxnSlot
+	_, err := parser.ParseTransaction(raw, 0, &slot, nil, false, true, nil)
+	require.NoError(t, err)
+	return &slot
+}
 
 func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *TxnSlot, TxnSlots) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -66,11 +80,8 @@ func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *T
 		}},
 	}, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
-	parseCtx := NewTxnParseContext(*chainConfig.ChainID)
-	parseCtx.WithSender(false)
-	slot := &TxnSlot{}
-	_, err = parseCtx.ParseTransaction(makeWrappedBlobTxnRlpWithCellProofs(t, chainConfig.ChainID, 2), 0, slot, nil, false, true, nil)
-	require.NoError(t, err)
+	raw := makeWrappedBlobTxnRlpWithCellProofs(t, chainConfig.ChainID, 2)
+	slot := parseWrappedTestSlot(t, *chainConfig.ChainID, raw)
 	var txns TxnSlots
 	txns.Append(slot, sender[:], true)
 	return ctx, pool, slot, txns
@@ -103,6 +114,91 @@ func TestValidationCachesNoCellsOnBlobHashMismatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.BlobHashCheckFail}, reasons)
 	require.Zero(t, pool.blobs.cells.Len(), "cells cached for a txn whose blob hash does not match its commitment")
+}
+
+func TestPooledBlobSidecarReuse(t *testing.T) {
+	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks["Amsterdam"])
+	key, keyErr := crypto.GenerateKey()
+	require.NoError(t, keyErr)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	server := NewGrpcServer(ctx, pool, poolDB, nil, pool.chainID, pool.logger)
+	signAndSubmit := func(wrapped *types.BlobTxWrapper) common.Hash {
+		t.Helper()
+		signed, err := types.SignTx(wrapped, *types.LatestSignerForChainID(&pool.chainID), key)
+		require.NoError(t, err)
+		var encoded bytes.Buffer
+		require.NoError(t, signed.(*types.BlobTxWrapper).MarshalBinaryWrapped(&encoded))
+		reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}})
+		require.NoError(t, err)
+		require.Equal(t, []txpoolproto.ImportResult{txpoolproto.ImportResult_SUCCESS}, reply.Imported, "%v", reply.Errors)
+		return signed.Hash()
+	}
+
+	wrapped := types.MakeV1WrappedBlobTxn(&pool.chainID)
+	originalHash := signAndSubmit(wrapped)
+	hashes := wrapped.GetBlobHashes()
+	verified := pool.GetBlobs(hashes)
+	require.Len(t, verified, len(hashes))
+	bumpFactor := uint256.NewInt(2)
+	wrapped.Tx.TipCap.Mul(&wrapped.Tx.TipCap, bumpFactor)
+	wrapped.Tx.FeeCap.Mul(&wrapped.Tx.FeeCap, bumpFactor)
+	wrapped.Tx.MaxFeePerBlobGas.Mul(&wrapped.Tx.MaxFeePerBlobGas, bumpFactor)
+	replacementHash := signAndSubmit(wrapped)
+	require.NotContains(t, pool.byHash, string(originalHash[:]))
+	replacement := pool.byHash[string(replacementHash[:])]
+	require.NotNil(t, replacement)
+	replacementBlobs := pool.GetBlobs(hashes)
+	require.Len(t, replacementBlobs, len(hashes))
+	for i, bundle := range replacementBlobs {
+		require.NotNil(t, verified[i].Cells)
+		require.Same(t, verified[i].Cells, bundle.Cells, "fee bump recomputed cells for blob %d", i)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*PoolBlobBundle)
+		want   txpoolcfg.DiscardReason
+	}{
+		{"blob", func(b *PoolBlobBundle) { b.Blob[31] ^= 1 }, txpoolcfg.UnmatchedBlobTxExt},
+		{"commitment", func(b *PoolBlobBundle) { b.Commitment[0] ^= 1 }, txpoolcfg.BlobHashCheckFail},
+		{"proof", func(b *PoolBlobBundle) { b.Proofs[0][0] ^= 1 }, txpoolcfg.UnmatchedBlobTxExt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replay := parseWrappedTestSlot(t, pool.chainID, replacement.TxnSlot.Rlp)
+			tc.change(&replay.BlobBundles[1])
+			var remote TxnSlots
+			remote.Append(replay, sender[:], false)
+			batch, prepareErr := pool.prepareTxns(ctx, remote, nil)
+			require.NoError(t, prepareErr)
+			require.Equal(t, tc.want, batch.txns[0].reason)
+			require.Empty(t, batch.cellsByHash)
+		})
+	}
+	// Cell eviction drops a derived value. The stored blob and its proofs are still verified.
+	pool.blobs.cells.Purge()
+	var remote TxnSlots
+	remote.Append(replacement.TxnSlot, sender[:], false)
+	batch, err := pool.prepareTxns(ctx, remote, nil)
+	require.NoError(t, err)
+	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
+	require.Zero(t, len(batch.cellsByHash), "replaying a verified sidecar recomputed evicted cells")
+}
+
+func TestPooledLegacySidecarReuseStopsAtOsaka(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender := common.Address{1}
+	pooled := makeBlobSlot(1, false)
+	reasons := submitRemoteTxns(t, pool, sender, &pooled)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	replay := makeBlobSlot(1, false)
+	require.True(t, pool.reusePooledSidecar(&replay, nil), "one proof per blob is valid before Osaka")
+	pool.isPostOsaka.Store(true)
+	reasons = submitRemoteTxns(t, pool, sender, &replay)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 }
 
 func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {
@@ -195,21 +291,15 @@ func TestBlobCellsAddIsBoundedAndReplaces(t *testing.T) {
 }
 
 func TestAmsterdamValidationDoesNotAttachCells(t *testing.T) {
-	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Amsterdam")
-	coreDB, cache := pool.chainDB()
-	coreTx, err := coreDB.BeginTemporalRo(ctx)
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	batch, err := pool.prepareTxns(ctx, txns, nil)
 	require.NoError(t, err)
-	defer coreTx.Rollback()
-	cacheView, err := cache.View(ctx, coreTx)
+	err = pool.withLockedState(ctx, &txns, func(view kvcache.CacheView) error {
+		return pool.validateTxns(&batch, view)
+	})
 	require.NoError(t, err)
-
-	pool.lock.Lock()
-	defer pool.lock.Unlock()
-	require.NoError(t, pool.senders.registerNewSenders(&txns, pool.logger))
-	_, goodTxns, _, err := pool.validateTxns(&txns, cacheView, nil, nil, false)
-	require.NoError(t, err)
-	require.Len(t, goodTxns.Txns, 1)
-	for i, bundle := range goodTxns.Txns[0].BlobBundles {
+	require.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
+	for i, bundle := range slot.BlobBundles {
 		require.Nil(t, bundle.Cells, "validation attached cells for blob %d", i)
 	}
 }

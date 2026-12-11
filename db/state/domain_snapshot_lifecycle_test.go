@@ -48,19 +48,20 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 			require.NoError(t, writer.Flush(t.Context(), tx))
 			writer.Close()
 			view.Close()
-			check := func() {
+			checkDeleted := func(wantRecord bool) {
 				t.Helper()
 				readView := d.beginForTests()
 				defer readView.Close()
-				got, _, _, readErr := readView.GetLatest(key, tx)
+				got, _, found, readErr := readView.GetLatest(key, tx)
 				require.NoError(t, readErr)
+				require.Equal(t, wantRecord, found, "a deletion record hides the older file value until compaction")
 				require.Empty(t, got, "deleted key must not expose the older value")
 			}
 			progress := background.NewProgressSet()
 			require.NoError(t, d.collateBuildIntegrate(t.Context(), 0, tx, progress))
-			check()
+			checkDeleted(true)
 			require.NoError(t, d.collateBuildIntegrate(t.Context(), 1, tx, progress))
-			check()
+			checkDeleted(true)
 			view = d.beginForTests()
 			logEvery := time.NewTicker(time.Minute)
 			defer logEvery.Stop()
@@ -72,7 +73,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, found, "the file-only read must not be shadowed by MDBX")
 			view.Close()
-			check()
+			checkDeleted(true)
 			view = d.beginForTests()
 			r := view.findMergeRange(32, 32, 32)
 			require.True(t, r.values.needMerge)
@@ -81,7 +82,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 			require.NoError(t, err)
 			d.integrateMergedDirtyFiles(merged, mergedIndex, mergedHistory)
 			view.Close()
-			check()
+			checkDeleted(false)
 		})
 	}
 }

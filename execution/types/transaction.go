@@ -91,6 +91,7 @@ type Transaction interface {
 	// not match the signer used in the current call.
 	Sender(Signer) (accounts.Address, error)
 	cachedSender() (accounts.Address, bool)
+	setCachedHash(*common.Hash)
 	GetSender() (accounts.Address, bool)
 	SetSender(accounts.Address)
 	IsContractDeploy() bool
@@ -114,6 +115,11 @@ func (t *TransactionMisc) cachedSender() (sender accounts.Address, ok bool) {
 		return sender, false
 	}
 	return s, true
+}
+
+// setCachedHash stores a hash known to match the transaction, so Hash() skips the keccak.
+func (t *TransactionMisc) setCachedHash(h *common.Hash) {
+	t.hash.Store(h)
 }
 
 func (t *TransactionMisc) GetSender() (accounts.Address, bool) {
@@ -348,6 +354,28 @@ func DecodeTransactions(txs [][]byte) ([]Transaction, error) {
 		}
 	}
 	return result, nil
+}
+
+func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
+	var hashes []common.Hash
+	for _, raw := range txs {
+		// Skip decoding transaction types that cannot contain blob hashes; the EL validates them.
+		if len(raw) > 0 {
+			if raw[0] >= rlp.EmptyListCode {
+				continue
+			}
+			switch raw[0] {
+			case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
+				continue
+			}
+		}
+		tx, err := UnmarshalTransactionFromBinary(raw, false)
+		if err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, tx.GetBlobHashes()...)
+	}
+	return hashes, nil
 }
 
 func TypedTransactionMarshalledAsRlpString(data []byte) bool {

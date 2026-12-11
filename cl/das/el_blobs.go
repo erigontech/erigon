@@ -9,6 +9,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -26,8 +27,51 @@ func (d *peerdas) ImportColumnsFromBlobs(ctx context.Context, block *cltypes.Sig
 	if commitments == nil {
 		return nil, errors.New("block has no blob kzg commitments")
 	}
-	if len(blobs) != commitments.Len() || len(cellProofs) != commitments.Len() {
-		return nil, fmt.Errorf("incomplete blobs: got %d blobs and %d proof sets for %d commitments", len(blobs), len(cellProofs), commitments.Len())
+	cellsAndProofs, err := d.cellsOfBlobs(commitments.Len(), blobs, cellProofs)
+	if err != nil {
+		return nil, err
+	}
+	blockRoot, err := block.Block.HashSSZ()
+	if err != nil {
+		return nil, err
+	}
+	var sidecars []*cltypes.DataColumnSidecar
+	if block.Version() >= clparams.GloasVersion {
+		sidecars, err = peerdasutils.GetDataColumnSidecarsGloas(d.beaconConfig, block.Block.Slot, blockRoot, cellsAndProofs)
+	} else {
+		sidecars, err = fuluDataColumnSidecars(block, commitments, cellsAndProofs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d.storeColumnsFromBlobs(ctx, block.Block.Slot, blockRoot, sidecars, claim)
+}
+
+// ImportFuluColumnsFromBlobs is ImportColumnsFromBlobs without a claim for the Fulu block of a data column sidecar, which
+// carries the block header, commitments and inclusion proof the other columns need.
+func (d *peerdas) ImportFuluColumnsFromBlobs(ctx context.Context, column *cltypes.DataColumnSidecar, blobs [][]byte, cellProofs [][][]byte) ([]*cltypes.DataColumnSidecar, error) {
+	if column.Version() >= clparams.GloasVersion || column.SignedBlockHeader == nil || column.SignedBlockHeader.Header == nil || column.KzgCommitments == nil {
+		return nil, errors.New("not a fulu data column sidecar")
+	}
+	cellsAndProofs, err := d.cellsOfBlobs(column.KzgCommitments.Len(), blobs, cellProofs)
+	if err != nil {
+		return nil, err
+	}
+	header := column.SignedBlockHeader.Header
+	blockRoot, err := header.HashSSZ()
+	if err != nil {
+		return nil, err
+	}
+	sidecars, err := peerdasutils.GetDataColumnSidecars(column.SignedBlockHeader, column.KzgCommitments, column.KzgCommitmentsInclusionProof, cellsAndProofs)
+	if err != nil {
+		return nil, err
+	}
+	return d.storeColumnsFromBlobs(ctx, header.Slot, blockRoot, sidecars, nil)
+}
+
+func (d *peerdas) cellsOfBlobs(commitments int, blobs [][]byte, cellProofs [][][]byte) ([]peerdasutils.CellsAndKZGProofs, error) {
+	if len(blobs) != commitments || len(cellProofs) != commitments {
+		return nil, fmt.Errorf("incomplete blobs: got %d blobs and %d proof sets for %d commitments", len(blobs), len(cellProofs), commitments)
 	}
 	numberOfColumns := int(d.beaconConfig.NumberOfColumns)
 	for i, blob := range blobs {
@@ -51,21 +95,10 @@ func (d *peerdas) ImportColumnsFromBlobs(ctx context.Context, block *cltypes.Sig
 			copy(cellsAndProofs[i].Proofs[j][:], cellProofs[i][j])
 		}
 	}
+	return cellsAndProofs, nil
+}
 
-	blockRoot, err := block.Block.HashSSZ()
-	if err != nil {
-		return nil, err
-	}
-	var sidecars []*cltypes.DataColumnSidecar
-	if block.Version() >= clparams.GloasVersion {
-		sidecars, err = peerdasutils.GetDataColumnSidecarsGloas(d.beaconConfig, block.Block.Slot, blockRoot, cellsAndProofs)
-	} else {
-		sidecars, err = fuluDataColumnSidecars(block, commitments, cellsAndProofs)
-	}
-	if err != nil {
-		return nil, err
-	}
-
+func (d *peerdas) storeColumnsFromBlobs(ctx context.Context, slot uint64, blockRoot common.Hash, sidecars []*cltypes.DataColumnSidecar, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error) {
 	store := ColumnsToStore(d)
 	stored := make([]*cltypes.DataColumnSidecar, 0, len(sidecars))
 	for _, sidecar := range sidecars {
@@ -81,12 +114,12 @@ func (d *peerdas) ImportColumnsFromBlobs(ctx context.Context, block *cltypes.Sig
 			claim(stored)
 		}
 	}
-	_, writeErr := d.writeColumnSidecarsBatched(ctx, block.Block.Slot, blockRoot, stored)
+	_, writeErr := d.writeColumnSidecarsBatched(ctx, slot, blockRoot, stored)
 	if writeErr != nil && claim == nil {
 		return nil, writeErr
 	}
-	if err := d.TryScheduleRecover(block.Block.Slot, blockRoot); err != nil {
-		log.Warn("[peerdas] failed to schedule blob recovery after EL import", "slot", block.Block.Slot, "blockRoot", blockRoot, "err", err)
+	if err := d.TryScheduleRecover(slot, blockRoot); err != nil {
+		log.Warn("[peerdas] failed to schedule blob recovery after EL import", "slot", slot, "blockRoot", blockRoot, "err", err)
 	}
 	if claim == nil {
 		toPublish = d.columnsToPublish(sidecars, stored)

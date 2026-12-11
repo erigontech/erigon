@@ -19,8 +19,7 @@ package stagedsync
 import (
 	"slices"
 
-	keccak "github.com/erigontech/fastkeccak"
-
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
@@ -105,7 +104,7 @@ func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
 		if len(plainKey) > length.Addr {
 			plainKey = plainKey[length.Addr:]
 		}
-		hash := keccak.Sum256(plainKey)
+		hash := crypto.Keccak256Hash(plainKey)
 		return hash[:]
 	}
 	if cc.hashAtFold {
@@ -199,33 +198,25 @@ func (cc *commitmentCalculator) foldView(vm *state.VersionMap, lastTxNum uint64,
 	return vm.View(lastTxNum, base)
 }
 
+// cachedAccountReader serves accounts from a map before its base reader. With fill set it also stores
+// what it reads; only a map that no other reader shares may be filled.
 type cachedAccountReader struct {
 	state.StateReader
 	accounts map[accounts.Address]*accounts.Account
+	fill     bool
+}
+
+// newMemoAccountReader caches every successful read from base, including an absent account.
+func newMemoAccountReader(base state.StateReader) *cachedAccountReader {
+	return &cachedAccountReader{StateReader: base, accounts: map[accounts.Address]*accounts.Account{}, fill: true}
 }
 
 func (r *cachedAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
 	if acc, ok := r.accounts[addr]; ok {
 		return acc, nil
 	}
-	return r.StateReader.ReadAccountData(addr)
-}
-
-type memoAccountReader struct {
-	state.StateReader
-	accounts map[accounts.Address]*accounts.Account
-}
-
-func newMemoAccountReader(base state.StateReader) *memoAccountReader {
-	return &memoAccountReader{StateReader: base, accounts: map[accounts.Address]*accounts.Account{}}
-}
-
-func (r *memoAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
-	if acc, ok := r.accounts[addr]; ok {
-		return acc, nil
-	}
 	acc, err := r.StateReader.ReadAccountData(addr)
-	if err == nil {
+	if err == nil && r.fill {
 		r.accounts[addr] = acc
 	}
 	return acc, err

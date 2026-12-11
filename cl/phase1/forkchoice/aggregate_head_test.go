@@ -97,7 +97,11 @@ func newReorgScenario(t *testing.T) *reorgScenario {
 
 	committeeB, err := headState.GetBeaconCommitee(attB.Data.Slot, attB.Data.CommitteeIndex)
 	require.NoError(t, err)
-	store.ProcessAttestingIndicies(attB, committeeB[:3])
+	attestersB := make([]uint64, 3)
+	for i := range attestersB {
+		attestersB[i] = uint64(committeeB[i])
+	}
+	store.ProcessAttestingIndicies(attB, attestersB)
 
 	head, _, err := store.GetHead(nil)
 	require.NoError(t, err)
@@ -119,7 +123,11 @@ func (s *reorgScenario) slotThreeAggregate(t *testing.T) *services.SignedAggrega
 	const slot = 3
 	committee, err := s.headState.GetBeaconCommitee(slot, 0)
 	require.NoError(t, err)
-	aggregatorIndex := committee[0]
+	members := make([]uint64, len(committee))
+	for i, member := range committee {
+		members[i] = uint64(member)
+	}
+	aggregatorIndex := members[0]
 
 	checkpoint := s.store.JustifiedCheckpoint()
 	bits := make([]byte, len(committee)/8+1)
@@ -142,10 +150,10 @@ func (s *reorgScenario) slotThreeAggregate(t *testing.T) *services.SignedAggrega
 	}
 	signed.SetVersion(clparams.Phase0Version)
 
-	_, attestationRoot, _, err := services.AggregateMessageSignature(s.headState, signed, committee)
+	_, attestationRoot, _, err := services.AggregateMessageSignature(s.headState, signed, members)
 	require.NoError(t, err)
 	memberSignatures := make([][]byte, 0, len(committee))
-	for _, member := range committee {
+	for _, member := range members {
 		memberSignatures = append(memberSignatures, sign(t, member, attestationRoot))
 	}
 	aggregateSignature, err := bls.AggregateSignatures(memberSignatures)
@@ -192,7 +200,11 @@ func TestSlotVotesFromGossipAggregatesKeepHeadOnNodeWithoutValidators(t *testing
 		opPool := pool.NewOperationsPool(cfg)
 		forkChoice := &votesAppliedForkChoice{ForkChoiceStore: scenario.store, applied: make(chan struct{})}
 		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-4*cfg.SecondsPerSlot, common.Hash{}, cfg)
-		service := services.NewAggregateAndProofService(ctx, scenario.syncedData, forkChoice, clock, cfg, opPool, false, verifier)
+		netCfg := &clparams.NetworkConfig{
+			AttestationPropagationSlotRange: 32,
+			MaximumGossipClockDisparity:     clparams.ConfigDurationMSec(500 * time.Millisecond),
+		}
+		service := services.NewAggregateAndProofService(ctx, scenario.syncedData, forkChoice, clock, cfg, netCfg, opPool, false, verifier, false)
 
 		require.NoError(t, service.ProcessMessage(ctx, nil, aggregate))
 		select {

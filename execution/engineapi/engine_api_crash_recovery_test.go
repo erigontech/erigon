@@ -69,7 +69,7 @@ type crashRecoveryRequest struct {
 	ControlAddress string
 	Point          execmodule.StateTransitionPoint
 	Deadline       time.Time
-	Canonical      []*engineapitester.MockClPayload
+	Canonical      []*engineapitester.MockClPayload // Empty when catch-up is the node's first forkchoice.
 	Replacement    []*engineapitester.MockClPayload
 	CatchupCycle   int // One-based FCU catch-up cycle.
 	StartupCycle   int // One-based startup cycle on an existing crashed datadir.
@@ -505,26 +505,28 @@ func runUnwindCrashChild(t *testing.T) {
 		}()
 		return response
 	}
-	t.Log("importing the canonical chain")
-	insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
-	canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
-	canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
-	canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
-	// Force the early response to arrive while persistence is still blocked.
-	// Only this FCU's clear event allows the replacement barrier to be armed.
-	t.Log("waiting for the canonical FCU's early response")
-	select {
-	case err := <-canonicalResponse:
-		require.NoError(t, err, "canonical FCU before overlay publication")
-	case <-ctx.Done():
-		t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+	if len(request.Canonical) > 0 {
+		t.Log("importing the canonical chain")
+		insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
+		canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
+		canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
+		canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
+		// Force the early response to arrive while persistence is still blocked.
+		// Only this FCU's clear event allows the replacement barrier to be armed.
+		t.Log("waiting for the canonical FCU's early response")
+		select {
+		case err := <-canonicalResponse:
+			require.NoError(t, err, "canonical FCU before overlay publication")
+		case <-ctx.Done():
+			t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+		}
+		t.Log("waiting for canonical overlay publication")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
+		canonicalPublished.release()
+		t.Log("waiting for canonical overlay teardown")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
+		canonicalCleared.release()
 	}
-	t.Log("waiting for canonical overlay publication")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
-	canonicalPublished.release()
-	t.Log("waiting for canonical overlay teardown")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
-	canonicalCleared.release()
 
 	t.Log("importing the replacement chain")
 	var boundary *stateTransitionHold
@@ -625,9 +627,6 @@ func (request crashRecoveryRequest) validate() error {
 	if request.CatchupCycle < 0 {
 		return errors.New("catch-up cycle must not be negative")
 	}
-	if len(request.Canonical) == 0 {
-		return errors.New("forkchoice crash requests require canonical blocks")
-	}
 	if request.CatchupCycle > 0 {
 		if request.Point != execmodule.StateTransitionFCUCatchupCommitReady && request.Point != execmodule.StateTransitionFCUCatchupCommitComplete {
 			return fmt.Errorf("catch-up mode requires a catch-up commit boundary, got %d", request.Point)
@@ -648,6 +647,9 @@ func (request crashRecoveryRequest) validate() error {
 	}
 	if len(request.Downloaded) > 0 {
 		return errors.New("tip-mode crash requests must not include downloaded blocks")
+	}
+	if len(request.Canonical) == 0 {
+		return errors.New("tip-mode crash requests require canonical blocks")
 	}
 	if len(request.Replacement) == 0 {
 		return errors.New("tip-mode crash requests require replacement blocks")

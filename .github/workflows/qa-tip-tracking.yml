@@ -48,7 +48,12 @@ jobs:
           MAJOR="${VERSION%.*}"
           MINOR="${VERSION##*.}"
           PREV_VERSION="${MAJOR}.$((MINOR - 1))"
-          echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir" >> $GITHUB_ENV
+          REF_DIR="/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir"
+          if [ ! -d "$REF_DIR" ]; then
+            echo "Warning: $REF_DIR not found; using default reference data dir."
+            REF_DIR="/opt/erigon-versions/reference-version/datadir"
+          fi
+          echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
         else
           echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version/datadir" >> $GITHUB_ENV
         fi

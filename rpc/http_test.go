@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -160,7 +161,7 @@ func TestHTTPRespBodyUnlimited(t *testing.T) {
 	}
 
 	logger := log.New()
-	const respLength = MaxRequestContentLength * 3
+	const respLength = MaxRequestContentLength + 1
 
 	s := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, logger, 100)
 	defer s.Stop()
@@ -340,6 +341,65 @@ func TestOverloadedRequestGets503(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code, "body: %s", rec.Body.String())
 			require.Contains(t, rec.Body.String(), ErrMsgServerOverloaded)
 		})
+	}
+}
+
+type batchOverloadService struct{ both sync.WaitGroup }
+
+func (s *batchOverloadService) Reject(context.Context) (string, error) {
+	s.both.Done()
+	s.both.Wait()
+	return "", kv.ErrReadTxLimitExceeded
+}
+
+func TestParallelBatchOverloadFlag(t *testing.T) {
+	srv := NewServer(50, false, false, false, log.Root(), 100)
+	defer srv.Stop()
+	svc := &batchOverloadService{}
+	svc.both.Add(2)
+	require.NoError(t, srv.RegisterName("test", svc))
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]},` +
+		`{"jsonrpc":"2.0","id":2,"method":"test_reject","params":[]}]`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	require.Equal(t, 2, strings.Count(rec.Body.String(), ErrMsgServerOverloaded), "body: %s", rec.Body.String())
+}
+
+func TestOverloadedBatchSetsNoStatusAfterBody(t *testing.T) {
+	srv := NewServer(50, false, false, false, log.Root(), 100)
+	defer srv.Stop()
+	require.NoError(t, srv.RegisterName("test", new(overloadService)))
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]}]`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), ErrMsgServerOverloaded)
+	require.Empty(t, rec.Header().Get("Retry-After"))
+}
+
+func TestOverloadedNotificationGets503(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"test_reject","params":[]}`,
+		`[{"jsonrpc":"2.0","method":"test_reject","params":[]}]`,
+	} {
+		srv := NewServer(50, false, false, false, log.Root(), 100)
+		require.NoError(t, srv.RegisterName("test", new(overloadService)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		srv.Stop()
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, body)
+		require.Equal(t, "1", rec.Header().Get("Retry-After"), body)
 	}
 }
 
@@ -542,6 +602,127 @@ func TestReadAllBody(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, got, "size %d hint %d", size, hint)
 		}
+	}
+}
+
+// TestHTTPLargeBodyAllocations checks that a body above smallBodyLimit with a true
+// Content-Length is read without growing the buffer in many small steps.
+func TestHTTPLargeBodyAllocations(t *testing.T) {
+	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
+	body := `{"jsonrpc":"2.0","id":1,"method":"test_echo","params":["` + param + `"]}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	codec := newHTTPServerConn(req, io.Discard, req.Body)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	msgs, _, err := codec.ReadBatch(0)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(3*len(body)), "bytes allocated for a %d-byte body", len(body))
+}
+
+// TestReadAllBodyLyingSize checks that a declared size larger than the body does not
+// drive an allocation before the bytes arrive.
+func TestReadAllBodyLyingSize(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := readAllBody(strings.NewReader("{}"), MaxRequestContentLength)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(got))
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*smallBodyLimit))
+}
+
+// chunkReader returns at most chunk bytes per Read, and EOF with the last bytes when eofWithData.
+type chunkReader struct {
+	data        []byte
+	chunk       int
+	eofWithData bool
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), r.chunk)], r.data)
+	r.data = r.data[n:]
+	if r.eofWithData && len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// TestReadAllBodyLarge checks bodies around and above smallBodyLimit with true, missing and
+// lying sizes, and the final buffer bound for a true size.
+func TestReadAllBodyLarge(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 1 << 25} {
+		want := make([]byte, n)
+		for i := range want {
+			want[i] = byte(i * 7)
+		}
+		for _, size := range []int{n, 0, n / 2, n * 2, lim} {
+			for _, chunk := range []int{1 << 15, 4093, 1 << 20} {
+				for _, eof := range []bool{false, true} {
+					got, err := readAllBody(&chunkReader{data: want, chunk: chunk, eofWithData: eof}, size)
+					require.NoError(t, err)
+					require.True(t, bytes.Equal(want, got), "n %d size %d chunk %d: content differs", n, size, chunk)
+					if size == n {
+						require.Equal(t, max(n+1, 512), cap(got), "n %d true size", n)
+					}
+				}
+			}
+		}
+	}
+}
+
+// capReader sees each buffer readAllBody offers: its capacity is the bytes read so far plus len(p).
+type capReader struct {
+	data     []byte
+	read     int
+	maxRatio float64
+	lastCap  int
+	grows    int
+}
+
+func (r *capReader) Read(p []byte) (int, error) {
+	if c := r.read + len(p); c != r.lastCap {
+		if r.lastCap != 0 {
+			r.grows++
+		}
+		r.lastCap = c
+	}
+	if r.read >= int(smallBodyLimit) {
+		r.maxRatio = max(r.maxRatio, float64(r.read+len(p))/float64(r.read))
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), 1<<15)], r.data)
+	r.data, r.read = r.data[n:], r.read+n
+	return n, nil
+}
+
+// TestReadAllBodyGrowthBound checks that past smallBodyLimit the buffer stays within 2.5x of
+// the bytes read, with and without a declared size.
+func TestReadAllBodyGrowthBound(t *testing.T) {
+	n := 5*int(smallBodyLimit) + 300_000
+	for _, size := range []int{n, 0, 1 << 25} {
+		r := &capReader{data: make([]byte, n)}
+		_, err := readAllBody(r, size)
+		require.NoError(t, err)
+		require.LessOrEqual(t, r.maxRatio, 2.5, "size %d", size)
+	}
+}
+
+// TestReadAllBodyTrueSizeGrows checks that a body with a true size grows no more often than it must.
+func TestReadAllBodyTrueSizeGrows(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, tc := range []struct{ n, grows int }{{lim, 0}, {lim + 1, 0}, {2*lim + 10, 1}, {5*lim + 300_000, 3}} {
+		r := &capReader{data: make([]byte, tc.n)}
+		_, err := readAllBody(r, tc.n)
+		require.NoError(t, err)
+		require.Equal(t, tc.grows, r.grows, "n %d", tc.n)
 	}
 }
 

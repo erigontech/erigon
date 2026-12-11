@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,8 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -315,7 +318,7 @@ type downloaderTest struct {
 
 // newDownloaderTest creates a Downloader with proper cleanup handling.
 // All resources (cfg.TorrentLogFile and downloader) are automatically cleaned up via t.Cleanup.
-func newDownloaderTest(t *testing.T) *downloaderTest {
+func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *downloaderTest {
 	require := require.New(t)
 
 	dirs := datadir.New(t.TempDir())
@@ -340,6 +343,9 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		// on UDP bind).
 		cfg.ClientConfig.DisableUTP = true
 	}
+	for _, f := range configure {
+		f(cfg)
+	}
 
 	d, err := New(t.Context(), cfg, log.New())
 	require.NoError(err)
@@ -358,6 +364,17 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		cfg:        cfg,
 		downloader: d,
 	}
+}
+
+func TestNewWaitsForPublicIpBeforeTorrentClient(t *testing.T) {
+	var waited bool
+	newDownloaderTest(t, func(cfg *downloadercfg.Cfg) {
+		cfg.WaitPublicIp = func() {
+			require.Nil(t, cfg.ClientConfig.DefaultStorage, "torrent client created before the public IP is final")
+			waited = true
+		}
+	})
+	require.True(t, waited, "New did not wait for the public IP")
 }
 
 func TestDownloaderCompletedAndResetProgress(t *testing.T) {
@@ -1133,7 +1150,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name)
+			return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{})
 		})
 	}
 
@@ -1243,7 +1260,7 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1286,7 +1303,7 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	done := make(chan error, 1)
@@ -1342,6 +1359,48 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 	require.True(registered, "an info-less .torrent left the kept snapshot unseedable")
 	require.NotNil(tor.Info(), "the kept snapshot is registered against an info-less torrent")
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
+}
+
+func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
+	setHybridTorrents(t, false)
+	setPieceSize(t, 16<<20)
+	for _, tc := range []struct {
+		name            string
+		publishedPieces int64
+		wantPieceLength int64
+	}{
+		{"published with 2 MiB pieces", 2 << 20, 2 << 20},
+		{"published with the configured pieces", 16 << 20, 16 << 20},
+		{"local data differs from the published file", 0, 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			d, _, name, path := newLocalSnapshotTest(t)
+			markInitialDownloadComplete(t, d)
+			preverified := snaptype.Hex2InfoHash("aa")
+			if tc.publishedPieces != 0 {
+				published, err := newMetaInfoFromFile(path, name, false, tc.publishedPieces)
+				require.NoError(err)
+				preverified = published.HashInfoBytes()
+			}
+
+			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), preverified, name))
+
+			mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
+			require.NoError(err)
+			info, err := mi.UnmarshalInfo()
+			require.NoError(err)
+			require.EqualValues(tc.wantPieceLength, info.PieceLength)
+			d.lock.RLock()
+			tor, registered := d.torrentsByName[name]
+			d.lock.RUnlock()
+			require.True(registered)
+			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
+			if tc.publishedPieces != 0 {
+				require.Equal(preverified, mi.HashInfoBytes())
+			}
+		})
+	}
 }
 
 // metainfoFilePathForName appends .torrent unconditionally, AtomicTorrentFS.Delete only when it is
@@ -1470,4 +1529,108 @@ func TestDownloadRequestsCountIsReadUnderLock(t *testing.T) {
 	}
 	wg.Wait()
 	require.Zero(t, d.activeDownloadRequests)
+}
+
+func TestSeedableFilesPreserveSnapshotKeys(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+
+	rootNames := []string{
+		snaptype.BeaconBlocks.FileName(snaptype.Version{}, 0, 50_000),
+		snaptype.BlobSidecars.FileName(snaptype.Version{}, 0, 50_000),
+		snaptype.BlobSidecars.IdxFileNames(0, 50_000)[0],
+		"salt-blocks.txt",
+		state.ERIGONDB_SETTINGS_FILE,
+	}
+	for _, name := range rootNames {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
+	}
+
+	stateName := snaptype.PendingDepositsDump.FileName(snaptype.Version{}, 0, 50_000)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, stateName), nil, 0o644))
+
+	got, err := SeedableFiles(dirs, "", true)
+	require.NoError(t, err)
+	require.ElementsMatch(t, append(rootNames, filepath.ToSlash(filepath.Join("caplin", stateName))), got)
+}
+
+func TestSeedableFilesSkipsUnknownRootFileInCaplinDatadir(t *testing.T) {
+	dirs := datadir.New(filepath.Join(t.TempDir(), "caplin-node"))
+	const name = "v1.1-000000-000100-BlockProposers.seg"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
+
+	var got []string
+	var err error
+	require.NotPanics(t, func() { got, err = SeedableFiles(dirs, "mainnet", false) })
+	require.NoError(t, err)
+	require.NotContains(t, got, name)
+}
+
+func TestAddNewSeedableFileKeepsUnknownFileBehavior(t *testing.T) {
+	for _, name := range []string{
+		filepath.Join("caplin", snaptype.PendingDepositsDump.FileName(snaptype.Version{}, 0, 50_000)),
+		"salt-blocks.txt",
+		filepath.Join("caplin", "v1.1-000000-000050-BlockProposers.seg"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), []byte("data"), 0o644))
+			key := filepath.ToSlash(name)
+			require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), key))
+			require.Contains(t, test.downloader.torrentsByName, key)
+		})
+	}
+}
+
+func checkSeedableFile(t *testing.T, dir, name string, all bool, want []string) {
+	t.Helper()
+	dirs := datadir.New(filepath.Join(t.TempDir(), dir))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte(name), 0o644))
+	keys, err := SeedableFiles(dirs, "mainnet", all)
+	require.NoError(t, err)
+	if !slices.Equal(keys, want) {
+		t.Errorf("SeedableFiles(all=%t) = %q, want %q", all, keys, want)
+	}
+}
+
+func TestSeedableNestedFileKeys(t *testing.T) {
+	names := []string{"salt-blocks.txt", "salt-state.txt", "erigondb.toml"}
+	for _, typ := range slices.Concat(snaptype2.BlockSnapshotTypes, snaptype.CaplinSnapshotTypes) {
+		names = append(names, typ.FileName(snaptype.Version{}, 0, 50_000))
+		names = append(names, typ.IdxFileNames(0, 50_000)...)
+	}
+	for _, name := range names {
+		key := "caplin/" + name
+		t.Run(name, func(t *testing.T) {
+			checkSeedableFile(t, "caplin-node", key, true, []string{key})
+			if filepath.Ext(name) == ".seg" {
+				checkSeedableFile(t, "caplin-node", key, false, []string{key})
+			}
+		})
+	}
+}
+
+func TestSeedableBareCaplinStateRange(t *testing.T) {
+	for _, typ := range snaptype.CaplinStateSnapshotTypes {
+		name := typ.FileName(snaptype.Version{}, 0, 50_000)
+		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "caplin-node", name, false, nil) })
+	}
+}
+
+func TestSeedableAllRootFiles(t *testing.T) {
+	for _, name := range []string{"v1.0-accounts.0-32.seg", "oops-000000-000100-headers.seg", "v1.0-000000-000100-nosuchtype.seg"} {
+		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "el", name, true, []string{name}) })
+	}
+}
+
+func TestSeedRPCUnknownELFile(t *testing.T) {
+	const name = "v1.0-000000-000100-nosuchtype.seg"
+	d := newDownloaderTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(d.dirs.Snap, name), []byte(name), 0o644))
+	server, err := NewGrpcServer(d.downloader)
+	require.NoError(t, err)
+	_, err = server.Seed(t.Context(), &downloaderproto.SeedRequest{Paths: []string{name}})
+	if err != nil {
+		t.Fatalf("Seed(%q) = %v, want success", name, err)
+	}
+	require.Contains(t, d.downloader.torrentsByName, name)
 }

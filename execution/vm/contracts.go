@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"math/bits"
@@ -34,6 +35,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -48,20 +50,29 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 
 	//lint:ignore SA1019 Needed for precompile
 	"golang.org/x/crypto/ripemd160"
 )
 
-// PrecompiledContract is the basic interface for native Go contracts. The implementation
-// requires a deterministic gas count based on the input size of the Run method of the
-// contract.
+// PrecompiledContract is the input-dependent part of a native Go contract.
+// RequiredGas is charged before Run. State-dependent work belongs to
+// StatefulPrecompiledContract and is performed by RunPrecompiledContract.
 type PrecompiledContract interface {
-	RequiredGas(input []byte) uint64  // RequiredPrice calculates the contract gas use
-	Run(input []byte) ([]byte, error) // Run runs the precompiled contract
+	RequiredGas(input []byte) uint64
+	Run(input []byte) ([]byte, error)
 	Name() string
+}
+
+// StatefulPrecompiledContract adds a state-dependent step after a successful Run.
+// RunState receives Run's output and remaining gas. This step also runs on cache
+// hits; its result must not be cached because the state can change between calls.
+type StatefulPrecompiledContract interface {
+	RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -84,6 +95,7 @@ const (
 	forkCancun
 	forkPrague
 	forkOsaka
+	forkBogota
 	forkTierCount
 )
 
@@ -96,6 +108,8 @@ var forkSets [forkTierCount]mergedPrecompileSet
 
 func forkTierFor(chainRules *chain.Rules) forkTier {
 	switch {
+	case chainRules.IsBogota:
+		return forkBogota
 	case chainRules.IsOsaka:
 		return forkOsaka
 	case chainRules.IsPrague:
@@ -222,6 +236,12 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	accounts.InternAddress(common.BytesToAddress([]byte{0x01, 0x00})): &p256Verify{eip7951: true},
 }
 
+var PrecompiledContractsBogota = func() PrecompiledContracts {
+	contracts := maps.Clone(PrecompiledContractsOsaka)
+	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x01}))] = &ecrecoverAccountCode{}
+	return contracts
+}()
+
 var (
 	PrecompiledAddressesHomestead []accounts.Address
 	PrecompiledAddressesByzantium []accounts.Address
@@ -244,12 +264,15 @@ func init() {
 		forkCancun:    {PrecompiledContractsCancun, &PrecompiledAddressesCancun},
 		forkPrague:    {PrecompiledContractsPrague, &PrecompiledAddressesPrague},
 		forkOsaka:     {PrecompiledContractsOsaka, &PrecompiledAddressesOsaka},
+		forkBogota:    {PrecompiledContractsBogota, nil},
 	} {
 		for address, p := range tierSet.contracts {
 			tierSet.contracts[address] = cachePrecompile(p, forkTier(tier), address.Value())
 		}
 		forkSets[tier] = mergedPrecompileSet{tierSet.contracts, slices.Collect(maps.Keys(tierSet.contracts))}
-		*tierSet.addresses = forkSets[tier].addresses
+		if tierSet.addresses != nil {
+			*tierSet.addresses = forkSets[tier].addresses
+		}
 	}
 }
 
@@ -259,12 +282,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 	return forkSets[forkTierFor(rules)].addresses
 }
 
-// RunPrecompiledContract runs and evaluates the output of a precompiled contract.
-// It returns
-// - the returned bytes,
-// - the _remaining_ gas,
-// - any error that occurred
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+// RunPrecompiledContract charges the input-dependent gas, runs the precompile,
+// then performs its optional state-dependent step. That step requires a non-nil ts.
+// It returns the output, remaining gas, and any error. Paid charges are deducted
+// even on error; the caller burns any remaining execution gas on exceptional halt.
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -276,7 +298,13 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		tracer.EmitGasChange(suppliedGas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
 	output, err := p.Run(input)
-	return output, remaining, err
+	if err != nil {
+		return output, remaining, err
+	}
+	if stateful, ok := p.(StatefulPrecompiledContract); ok {
+		return stateful.RunState(ts, output, remaining, tracer)
+	}
+	return output, remaining, nil
 }
 
 // ECRECOVER implemented as a native contract.
@@ -319,6 +347,52 @@ func (c *ecrecover) Run(input []byte) ([]byte, error) {
 
 func (c *ecrecover) Name() string {
 	return "ECREC"
+}
+
+type ecrecoverAccountCode struct {
+	ecrecover
+}
+
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+	if len(output) == 0 {
+		return nil, gas, nil
+	}
+	signer := accounts.InternAddress(common.BytesToAddress(output))
+	accessGas := codeAccessGas(ts, signer, tracer)
+	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
+	if !ok {
+		return nil, gas, ErrOutOfGas
+	}
+	recordCodeAccess(ts, signer, tracer)
+	code, err := ts.GetCode(signer)
+	if err != nil {
+		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	if !types.EcrecoverCodeAllowed(code) {
+		return nil, remaining, nil
+	}
+	return output, remaining, nil
+}
+
+func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+	if tracer != nil && tracer.OnAccountAccess != nil {
+		tracer.OnAccountAccess(address)
+	}
+	gasCost := params.ExtCodeWarmAccessGasEIP8038
+	if !ts.AddressInAccessList(address) {
+		gasCost += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
+	}
+	return gasCost
+}
+
+func recordCodeAccess(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
+	// A frame revert restores the address's previous warmth. The paid read
+	// remains in the block access list.
+	ts.AddAddressToAccessList(address)
+	ts.MarkAddressAccess(address, false)
+	if tracer != nil && tracer.OnAccountRead != nil {
+		tracer.OnAccountRead(address)
+	}
 }
 
 // SHA256 implemented as a native contract.
@@ -536,6 +610,13 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
+// PLONK verifiers invert BN254 scalars with MODEXP: base^(p-2) mod p is the inverse of base
+// for a prime p, and 0 for base 0.
+var (
+	bn254FrModulus    = bn254fr.Modulus().Bytes()
+	bn254FrInverseExp = new(big.Int).Sub(bn254fr.Modulus(), big.NewInt(2)).Bytes()
+)
+
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
 	header := getData(input, 0, 3*32)
@@ -590,88 +671,32 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp:
-		// For small exponents (≤255) with large moduli (>256 bits), use Go's math/big
-		// directly. evmone uses Montgomery multiplication whose O(n²) setup (converting
-		// to Montgomery form) doesn't pay off when the exponent only needs a few squarings.
+	case bytes.Equal(mod, bn254FrModulus) && bytes.Equal(exp, bn254FrInverseExp):
+		var inverse bn254fr.Element
+		inverse.SetBytes(base)
+		inverse.Inverse(&inverse)
+		out := inverse.Bytes()
+		copy(result, out[:])
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
+		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
+		// which pay the least gas; larger exponents pay enough gas for math/big too.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
 		baseBig.Exp(baseBig, expBig, modBig).FillBytes(result)
-	case smallExp && modexpU256Applicable(base, mod):
-		// A fixed-width uint256 square-and-multiply avoids evmone's fixed cost (the cgo
-		// call and the Montgomery conversions) but costs more per exponent bit.
-		modexpU256(result, base, exp, mod)
+	case smallExp && baseLen <= 32 && modLen <= 32:
+		// uint256 avoids evmone's fixed cost (the cgo call and the Montgomery conversions)
+		// but costs more per exponent bit.
+		var b, e, m uint256.Int
+		b.SetBytes(base)
+		e.SetUint64(uint64(exp[len(exp)-1]))
+		m.SetBytes(mod)
+		b.ExpMod(&b, &e, &m).WriteToSlice(result)
 	default:
 		evmone.ModExp(result, base, exp, mod)
 	}
 	return result, nil
-}
-
-// modexpU256Applicable reports whether modexpU256 may be used for these operands,
-// and whether it is worth using. The base must fit in 256 bits — uint256.SetBytes
-// silently truncates above that — and the modulus must lie in [2^192, 2^256):
-// below 2^192 uint256.Reciprocal yields no reciprocal, every modular multiply
-// degrades into a full division, and evmone wins by around 3x.
-func modexpU256Applicable(base, mod []byte) bool {
-	if len(base) > 32 || len(mod) > 32 || len(mod) <= 24 {
-		return false
-	}
-	return bitutil.TestBytes(mod[:len(mod)-24])
-}
-
-// modexpU256 computes base^exp mod modulus and writes the big-endian result into
-// dst, which must be len(modulus) zero bytes. Operands must satisfy
-// modexpU256Applicable; the exponent may be any length.
-//
-// It is a fixed-width uint256 left-to-right square-and-multiply using a
-// precomputed reciprocal, so each modular multiply is a multiply+reduce with no
-// division and no heap allocation.
-func modexpU256(dst, base, exp, mod []byte) {
-	// Operands are padded to their declared field widths, which EIP-7823 caps at
-	// 1024 bytes. The loops below cost the field width, not the value, so the
-	// two degenerate results are taken before entering them.
-	for len(exp) >= 8 && binary.BigEndian.Uint64(exp) == 0 {
-		exp = exp[8:]
-	}
-	for len(exp) > 0 && exp[0] == 0 {
-		exp = exp[1:]
-	}
-	if len(exp) == 0 {
-		dst[len(dst)-1] = 1 // exponent 0 and m > 1, so the result is 1 — including 0^0
-		return
-	}
-
-	var m, b uint256.Int
-	m.SetBytes(mod)
-	b.SetBytes(base)
-	b.Mod(&b, &m)
-	if b.IsZero() {
-		return // 0^exp with exp > 0; dst is already zero
-	}
-	mu := uint256.Reciprocal(&m)
-
-	// started stays false until the first set exponent bit, so leading zero bits
-	// of the top byte cost no squarings. It is always set by the end: exp[0] != 0.
-	var result uint256.Int
-	started := false
-	for _, by := range exp {
-		for bit := 7; bit >= 0; bit-- {
-			if started {
-				result.MulModWithReciprocal(&result, &result, &m, &mu) // square
-			}
-			if (by>>uint(bit))&1 == 1 {
-				if !started {
-					started = true
-					result.Set(&b) // result was 1, so 1*b = b
-				} else {
-					result.MulModWithReciprocal(&result, &b, &m, &mu) // multiply
-				}
-			}
-		}
-	}
-	b32 := result.Bytes32()
-	copy(dst, b32[32-len(dst):])
 }
 
 func (c *bigModExp) Name() string {
@@ -692,7 +717,8 @@ func runBn254Add(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return libbn254.MarshalCurvePointG1(x.Add(&x, &y)), nil
+	sum := libbn254.AddG1(&x, &y)
+	return libbn254.MarshalCurvePointG1(&sum), nil
 }
 
 // bn254Add implements a native elliptic curve point addition conforming to
