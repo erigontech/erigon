@@ -40,7 +40,7 @@ var ErrMultiCall = errors.New("an outbound transaction makes one L1 call")
 // held transactions run on, the posting's gas, and the held transactions
 // popped for it.
 type composition struct {
-	c     *Settlement
+	c     *Composer
 	ctx   context.Context
 	fx    *effects
 	src   *Source

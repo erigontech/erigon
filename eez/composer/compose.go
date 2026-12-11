@@ -27,6 +27,8 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/internal/stateless"
@@ -77,18 +79,34 @@ type CrossChain struct {
 	// Escrow returns the rollup's ether held by the manager at an L1 block,
 	// what its outbound calls can carry.
 	Escrow func(ctx context.Context, block common.Hash) (*uint256.Int, error)
-	// MaxTxs bounds the held transactions one Sync block takes.
-	MaxTxs int
 }
 
-// CrossChain has steady slots carry the held transactions' effects.
-func (c *Settlement) CrossChain(x *CrossChain) {
-	if x.MaxTxs <= 0 {
-		x.MaxTxs = defaultMaxTxs
-	}
-	c.x = x
-	c.hold(x.Pool)
+// Composer composes the cross-chain effects of held transactions into rich
+// Sync blocks on a settlement's tickets, and applies its outcomes and
+// dispositions to the held pool.
+type Composer struct {
+	batcher *Batcher
+	chain   Chain
+	// finalized is derivation's last final block.
+	finalized func() uint64
+	x         *CrossChain
+	local     *Local
+	logger    log.Logger
 }
+
+var _ compose.Composer = (*Composer)(nil)
+
+// NewComposer returns the composer of x's held transactions on chain;
+// batcher prices the postings of the windows it composes for.
+func NewComposer(batcher *Batcher, chain Chain, finalized func() uint64, x *CrossChain, logger log.Logger) *Composer {
+	return &Composer{batcher: batcher, chain: chain, finalized: finalized, x: x, local: NewLocal(x.Pool, logger), logger: logger}
+}
+
+// Outcome applies o to the held transactions of the block it names.
+func (c *Composer) Outcome(o *composepb.Outcome) { c.local.Outcome(o) }
+
+// Dispose applies d to the held transactions of staged batches.
+func (c *Composer) Dispose(d *composepb.Dispose) { c.local.Dispose(d) }
 
 // effects is a Sync block's composition: the held transactions it settles,
 // their deliveries and its transactions.
@@ -124,7 +142,7 @@ type effects struct {
 // next slot, in the count. The drain charges against budget, the slot's
 // batch's. Nil when none composes, or when the L1 node's best block is not
 // l1Parent, the block the bundle is built on.
-func (c *Settlement) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
+func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
 	if !c.onL1Parent(ctx, l1Parent) {
 		return nil
 	}
@@ -141,7 +159,9 @@ func (c *Settlement) compose(ctx context.Context, cursor uint64, parent *types.H
 	err := func() error {
 		// Read ahead of the state views, which hold the chain's read
 		// transactions.
-		window, err := c.blocks(ctx, cursor, parent.Number.Uint64())
+		window, err := blockRange(ctx, cursor, parent.Number.Uint64(), func(ctx context.Context, n uint64) (*types.Block, error) {
+			return canonical(ctx, c.chain, n)
+		})
 		if err != nil {
 			return err
 		}
@@ -170,11 +190,11 @@ func (c *Settlement) compose(ctx context.Context, cursor uint64, parent *types.H
 					return fmt.Errorf("posting gas limit %d over the L1 block's %d", maxGas, block)
 				}
 				sync := types.NewBlockWithHeader(header, nil)
-				if k.gas, err = windowBudget(c.cfg.Batcher, attesters, maxGas, block, append(window, sync)); err != nil {
+				if k.gas, err = windowBudget(c.batcher, attesters, maxGas, block, append(window, sync)); err != nil {
 					return err
 				}
 				// The lightest window a posting of effects settles.
-				if k.alone, err = windowBudget(c.cfg.Batcher, attesters, maxGas, block, []*types.Block{sync}); err != nil {
+				if k.alone, err = windowBudget(c.batcher, attesters, maxGas, block, []*types.Block{sync}); err != nil {
 					return err
 				}
 				return k.drain()
@@ -275,7 +295,7 @@ func blockRef(n uint64, hash common.Hash) *composepb.BlockRef {
 
 // onL1Parent reports whether the L1 node's best block is p: composed on
 // another, the bundle would not land on its target.
-func (c *Settlement) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	head, err := c.x.L1Head(ctx)
 	if err == nil && head.Number == p.Number && head.Hash == p.Hash {
 		return true
@@ -288,6 +308,77 @@ func (c *Settlement) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	}
 	c.logger.Warn("[eez] L1 parent is not the L1 node's best block, nothing drained", args...)
 	return false
+}
+
+// Ticket answers t, a rich Sync ticket, within its time left: the Sync block
+// of the held transactions that compose, sealed and answered rich; nothing
+// when none does, a transaction's effect failing at assembly evicting it;
+// failed when the block fails to assemble, its transactions waiting
+// uncharged.
+func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	id := t.GetId()
+	a := &composepb.Answer{TicketId: &id}
+	fail := func(err error) *composepb.Answer {
+		a.Kind = &composepb.Answer_Failed{Failed: err.Error()}
+		return a
+	}
+	nothing := func() *composepb.Answer {
+		a.Kind = &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}
+		return a
+	}
+	s := t.GetSync()
+	if s == nil {
+		return fail(errors.New("only rich Sync tickets are composed"))
+	}
+	parent, err := canonicalHeader(ctx, c.chain, t.GetParent().GetNumber())
+	if err != nil {
+		return fail(err)
+	}
+	if want := common.BytesToHash(t.GetParent().GetHash()); parent.Hash() != want {
+		return fail(fmt.Errorf("block %d is %x, not the parent %x", parent.Number.Uint64(), parent.Hash(), want))
+	}
+	l1 := s.GetL1Parent()
+	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
+	fx := c.compose(cctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
+	cancel()
+	if fx == nil {
+		return nothing()
+	}
+	built, err := c.x.Assemble(ctx, parent, fx.txs)
+	var rich *composepb.RichSyncBlock
+	if err == nil {
+		if culprit, failed := fx.failedEffect(built.Receipts); failed {
+			c.evictFailed(parent.Number.Uint64()+1, fx, culprit)
+			return nothing()
+		}
+		rich, err = fx.richBlock(built.Block, c.batcher.RollupID)
+	}
+	if err != nil {
+		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
+			"sync", parent.Number.Uint64()+1, "held", len(fx.held), "err", err)
+		c.x.Pool.PushFront(fx.held)
+		return fail(err)
+	}
+	c.local.answer(built.Block, fx.held)
+	a.Kind = &composepb.Answer_Rich{Rich: rich}
+	return a
+}
+
+// evictFailed evicts culprit, the held transaction whose effect failed in
+// the Sync block sync assembled of fx, with the rest of its nonce chain,
+// and returns fx's others to the pool uncharged; all are charged when the
+// failed transaction carries none of them.
+func (c *Composer) evictFailed(sync uint64, fx *effects, culprit *Held) {
+	c.logger.Error("[eez] composed Sync block has a failed effect, not answered", "event", "eez.composer.sync.effect_failed",
+		"sync", sync, "held", len(fx.held), "culprit", culprit != nil)
+	rest := slices.Clone(fx.held)
+	if culprit != nil {
+		rest = eject(c.x.Pool, c.logger, rest, culprit)
+	} else {
+		rest = charge(c.x.Pool, c.logger, rest)
+	}
+	c.x.Pool.PushFront(rest)
 }
 
 // unbuildable is a composition the settlement cannot build a batch of,
@@ -428,7 +519,7 @@ func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 	if block.Hash() != re.block.Hash() {
 		return fmt.Errorf("block %d is not the imported one", e.sync)
 	}
-	candidates, err := Candidates(s.x.L2Config, s.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
+	candidates, err := Candidates(s.cfg.L2Config, s.cfg.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
 	if errors.Is(err, ErrFailedEffect) {
 		return &unbuildable{err}
 	}

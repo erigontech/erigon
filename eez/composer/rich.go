@@ -23,6 +23,7 @@ import (
 	"math/big"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
@@ -124,6 +125,20 @@ type richEffects struct {
 	l1Parent  common.Hash
 	l1Time    uint64
 	targetGas uint64
+}
+
+// richHash returns the hash of r's block, the keccak of its header's
+// encoding, the block's first item; zero when the block holds no item.
+func richHash(r *composepb.RichSyncBlock) common.Hash {
+	content, _, err := rlp.SplitList(r.GetBlock())
+	if err != nil {
+		return common.Hash{}
+	}
+	_, _, rest, err := rlp.Split(content)
+	if err != nil {
+		return common.Hash{}
+	}
+	return crypto.Keccak256Hash(content[:len(content)-len(rest)])
 }
 
 // readRich reads r, a rich Sync block of rollupID.

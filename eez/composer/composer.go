@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
@@ -39,6 +40,8 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -48,8 +51,8 @@ var errOverBudget = errors.New("posting over the gas limit")
 // DefaultL1Read is the default of Config.L1Read.
 const DefaultL1Read = 2 * time.Second
 
-// Chain is the local chain a settlement posts; a height without a canonical
-// block reads as nil.
+// Chain is the local chain; a height without a canonical block reads as
+// nil.
 type Chain interface {
 	BlockByNumber(ctx context.Context, number uint64) (*types.Block, error)
 	HeaderByNumber(ctx context.Context, number uint64) (*types.Header, error)
@@ -97,11 +100,18 @@ type Config struct {
 	// reports settlements from other posters as expected, not as errors.
 	Poster         common.Address
 	ExpectExternal bool
+	// MaxTxs bounds the held transactions a rich Sync block takes; zero is
+	// defaultMaxTxs.
+	MaxTxs int
+	// L2Config and Engine are the rollup's rules, under which a rich Sync
+	// block's deliveries are read.
+	L2Config *chain.Config
+	Engine   rules.Engine
 }
 
-// Settlement settles the sequencer's blocks on L1 with anchor-only batches:
-// one batch in flight at a time, from derivation's cursor to an empty Sync
-// block, or to an empty grid block when the backlog exceeds MaxBlocks.
+// Settlement settles the sequencer's blocks on L1: one batch in flight at a
+// time, from derivation's cursor to a Sync block, rich when its composer
+// answers one, or to an empty grid block when the backlog exceeds MaxBlocks.
 type Settlement struct {
 	cfg       Config
 	chain     Chain
@@ -114,23 +124,20 @@ type Settlement struct {
 	cursor, finalized, l1Finalized func() uint64
 	// headTo moves the head back to a block.
 	headTo func(ctx context.Context, hash common.Hash) error
-	// local applies outcomes and dispositions to the held transactions;
+	// composer, when set, answers rich Sync tickets in steady slots and
+	// takes the outcomes and dispositions of their held transactions;
 	// substitute replaces a failed Sync block with an empty one.
-	local      *Local
+	composer   compose.Composer
 	substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)
-	// x, when set, composes cross-chain effects in steady slots.
-	x      *CrossChain
-	logger log.Logger
+	logger     log.Logger
 	// now times a composition against its slot's proof start.
 	now func() time.Time
 
 	ledger *Ledger[BatchTx]
 	// pending is the posting ComposeSyncSlot decided for SyncCommitted.
 	pending emission
-	// tickets counts the tickets issued; answered is the hash of the block
-	// the last rich answer carries, which outcomes name.
-	tickets  uint64
-	answered common.Hash
+	// tickets counts the tickets issued.
+	tickets uint64
 	// importBlock imports a rich Sync block and records its witness without
 	// committing it; importing is the block being proven, which reads of
 	// its height serve.
@@ -164,6 +171,9 @@ func NewSettlement(cfg Config, chain Chain, witnesses Witnesses, prover Prover, 
 	if cfg.L1Read == 0 {
 		cfg.L1Read = DefaultL1Read
 	}
+	if cfg.MaxTxs <= 0 {
+		cfg.MaxTxs = defaultMaxTxs
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Settlement{
 		cfg: cfg, chain: chain, witnesses: witnesses, prover: prover, poster: poster, observer: observer,
@@ -172,19 +182,16 @@ func NewSettlement(cfg Config, chain Chain, witnesses Witnesses, prover Prover, 
 	}
 }
 
-// Recover sets what a failed batch carrying held transactions is recovered
-// with: the pool that holds them, and the sequencer's substitution of its
-// Sync block.
-func (s *Settlement) Recover(pool *HeldPool, substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)) {
-	s.hold(pool)
-	s.substitute = substitute
+// ComposeWith has steady slots carry the effects of the held transactions
+// c composes.
+func (s *Settlement) ComposeWith(c compose.Composer) {
+	s.composer = c
 }
 
-// hold has the held transactions of pool answered and disposed of.
-func (c *Settlement) hold(pool *HeldPool) {
-	if pool != nil && (c.local == nil || c.local.pool != pool) {
-		c.local = NewLocal(pool, c.logger)
-	}
+// Recover sets the sequencer's substitution of the Sync block of a failed
+// batch carrying held transactions.
+func (s *Settlement) Recover(substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)) {
+	s.substitute = substitute
 }
 
 // Settlements sets derivation's index of settlements, which returns those
@@ -306,8 +313,8 @@ func (s *Settlement) ComposeSyncSlot(ctx context.Context, parent *types.Header, 
 			"sync", sync, "cursor", cursor, "inFlight", at)
 	}
 	s.pending = s.decide(cursor, sync, ts, target, mode, inFlight)
-	if e := &s.pending; s.x != nil && e.kind == emitAnchor && e.target.Time != 0 {
-		if rich := s.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent)).GetRich(); rich != nil {
+	if e := &s.pending; s.composer != nil && e.kind == emitAnchor && e.target.Time != 0 {
+		if rich := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent)).GetRich(); rich != nil {
 			return s.takeAnswer(ctx, e, rich, ts)
 		}
 	}
@@ -332,68 +339,17 @@ func (s *Settlement) syncTicket(e *emission, parent *types.Header, ts uint64, l1
 	}
 }
 
-// budget is the batch budget of a rich Sync ticket: the held transactions a
-// Sync block takes, the posting's gas limit, the proof systems that may
-// attest it, its data in calldata.
+// budget is the batch budget of a rich Sync ticket.
 func (s *Settlement) budget() *composepb.BatchBudget {
-	maxTxs, maxGas, attesters := uint64(s.x.MaxTxs), s.cfg.MaxGas, uint64(len(s.cfg.Batcher.ProofSystems))
-	return &composepb.BatchBudget{MaxUserTxs: &maxTxs, MaxGas: &maxGas, Attesters: &attesters, Blob: &composepb.BatchBudget_Calldata{Calldata: &composepb.Unit{}}}
+	return syncBudget(s.cfg.MaxTxs, s.cfg.MaxGas, len(s.cfg.Batcher.ProofSystems))
 }
 
-// Ticket answers t, a rich Sync ticket, within its time left: the Sync block
-// of the held transactions that compose, sealed and answered rich; nothing
-// when none does, a transaction's effect failing at assembly evicting it;
-// failed when the block fails to assemble, its transactions waiting
-// uncharged.
-func (c *Settlement) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
-	id := t.GetId()
-	a := &composepb.Answer{TicketId: &id}
-	fail := func(err error) *composepb.Answer {
-		a.Kind = &composepb.Answer_Failed{Failed: err.Error()}
-		return a
-	}
-	nothing := func() *composepb.Answer {
-		a.Kind = &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}
-		return a
-	}
-	s := t.GetSync()
-	if s == nil {
-		return fail(errors.New("only rich Sync tickets are composed"))
-	}
-	parent, err := c.header(ctx, t.GetParent().GetNumber())
-	if err != nil {
-		return fail(err)
-	}
-	if want := common.BytesToHash(t.GetParent().GetHash()); parent.Hash() != want {
-		return fail(fmt.Errorf("block %d is %x, not the parent %x", parent.Number.Uint64(), parent.Hash(), want))
-	}
-	l1 := s.GetL1Parent()
-	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
-	fx := c.compose(cctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
-	cancel()
-	if fx == nil {
-		return nothing()
-	}
-	built, err := c.x.Assemble(ctx, parent, fx.txs)
-	var rich *composepb.RichSyncBlock
-	if err == nil {
-		if culprit, failed := fx.failedEffect(built.Receipts); failed {
-			c.evictFailed(parent.Number.Uint64()+1, fx, culprit)
-			return nothing()
-		}
-		rich, err = fx.richBlock(built.Block, c.cfg.Batcher.RollupID)
-	}
-	if err != nil {
-		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
-			"sync", parent.Number.Uint64()+1, "held", len(fx.held), "err", err)
-		c.x.Pool.PushFront(fx.held)
-		return fail(err)
-	}
-	c.local.answer(built.Block, fx.held)
-	c.answered = built.Block.Hash()
-	a.Kind = &composepb.Answer_Rich{Rich: rich}
-	return a
+// syncBudget is the batch budget of a rich Sync ticket: maxTxs held
+// transactions, a posting of maxGas, attesters proof systems that may
+// attest it, its data in calldata.
+func syncBudget(maxTxs int, maxGas uint64, attesters int) *composepb.BatchBudget {
+	txs, proofSystems := uint64(maxTxs), uint64(attesters)
+	return &composepb.BatchBudget{MaxUserTxs: &txs, MaxGas: &maxGas, Attesters: &proofSystems, Blob: &composepb.BatchBudget_Calldata{Calldata: &composepb.Unit{}}}
 }
 
 // takeAnswer takes rich, the answer to e's rich Sync ticket, for the slot
@@ -401,8 +357,7 @@ func (c *Settlement) Ticket(ctx context.Context, t *composepb.Ticket) *composepb
 // staged, e becomes its emission. One the settlement refuses or cannot
 // post is told so at once and answered by an empty Sync block.
 func (s *Settlement) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
-	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: s.answered}
-	s.answered = common.Hash{}
+	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: richHash(rich)}
 	if err := s.stage(ctx, &answered, rich, ts); err != nil {
 		s.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
 			"sync", e.sync, "held", len(rich.GetTxs()), "err", err)
@@ -437,22 +392,6 @@ func (s *Settlement) stage(ctx context.Context, e *emission, rich *composepb.Ric
 // records its witness, before the sequencer commits it.
 func (s *Settlement) ImportWith(f func(ctx context.Context, block *types.Block) error) {
 	s.importBlock = f
-}
-
-// evictFailed evicts culprit, the held transaction whose effect failed in
-// the Sync block sync assembled of fx, with the rest of its nonce chain,
-// and returns fx's others to the pool uncharged; all are charged when the
-// failed transaction carries none of them.
-func (c *Settlement) evictFailed(sync uint64, fx *effects, culprit *Held) {
-	c.logger.Error("[eez] composed Sync block has a failed effect, not answered", "event", "eez.composer.sync.effect_failed",
-		"sync", sync, "held", len(fx.held), "culprit", culprit != nil)
-	rest := slices.Clone(fx.held)
-	if culprit != nil {
-		rest = eject(c.x.Pool, c.logger, rest, culprit)
-	} else {
-		rest = charge(c.x.Pool, c.logger, rest)
-	}
-	c.x.Pool.PushFront(rest)
 }
 
 // SyncCommitted posts what ComposeSyncSlot decided for sync.
@@ -526,7 +465,7 @@ func (s *Settlement) abandon() {
 // outcome sends o, what became of e's Sync block.
 func (s *Settlement) outcome(e emission, o *composepb.Outcome) {
 	o.Block = blockRef(e.sync, e.block)
-	s.local.Outcome(o)
+	s.composer.Outcome(o)
 }
 
 // missingWitness reports a block whose witness the store lacks.
@@ -587,9 +526,14 @@ func (s *Settlement) fits(blocks []*types.Block) (bool, error) {
 
 // blocks returns the blocks cursor+1..to.
 func (s *Settlement) blocks(ctx context.Context, cursor, to uint64) ([]*types.Block, error) {
+	return blockRange(ctx, cursor, to, s.block)
+}
+
+// blockRange returns blocks cursor+1..to, each read by block.
+func blockRange(ctx context.Context, cursor, to uint64, block func(context.Context, uint64) (*types.Block, error)) ([]*types.Block, error) {
 	blocks := make([]*types.Block, 0, to-cursor)
 	for n := cursor + 1; n <= to; n++ {
-		b, err := s.block(ctx, n)
+		b, err := block(ctx, n)
 		if err != nil {
 			return nil, err
 		}
@@ -744,16 +688,27 @@ func (s *Settlement) block(ctx context.Context, n uint64) (*types.Block, error) 
 	if b := s.importing.Load(); b != nil && b.NumberU64() == n {
 		return b, nil
 	}
-	b, err := s.chain.BlockByNumber(ctx, n)
+	return canonical(ctx, s.chain, n)
+}
+
+// header returns the header of block n, failing as block does.
+func (s *Settlement) header(ctx context.Context, n uint64) (*types.Header, error) {
+	return canonicalHeader(ctx, s.chain, n)
+}
+
+// canonical returns block n of chain, failing when it is not canonical.
+func canonical(ctx context.Context, chain Chain, n uint64) (*types.Block, error) {
+	b, err := chain.BlockByNumber(ctx, n)
 	if err == nil && b == nil {
 		err = fmt.Errorf("no canonical block %d", n)
 	}
 	return b, err
 }
 
-// header returns the header of block n, failing as block does.
-func (s *Settlement) header(ctx context.Context, n uint64) (*types.Header, error) {
-	h, err := s.chain.HeaderByNumber(ctx, n)
+// canonicalHeader returns the header of block n of chain, failing as
+// canonical does.
+func canonicalHeader(ctx context.Context, chain Chain, n uint64) (*types.Header, error) {
+	h, err := chain.HeaderByNumber(ctx, n)
 	if err == nil && h == nil {
 		err = fmt.Errorf("no canonical block %d", n)
 	}
@@ -873,7 +828,7 @@ func (s *Settlement) recoverHeld(ctx context.Context, p Posted[BatchTx]) {
 // keepReleased keeps the bodies of those released, which the ledger still
 // holds.
 func (s *Settlement) dispose(p Posted[BatchTx], keepReleased bool, how func(BatchTx) composepb.TxDisposition) {
-	if s.local == nil || len(p.Txs) == 0 || p.Post == (common.Hash{}) {
+	if s.composer == nil || len(p.Txs) == 0 || p.Post == (common.Hash{}) {
 		return
 	}
 	d := &composepb.BatchDisposition{BatchId: p.Post[:], KeepReleased: &keepReleased}
@@ -882,7 +837,7 @@ func (s *Settlement) dispose(p Posted[BatchTx], keepReleased bool, how func(Batc
 			d.Txs = append(d.Txs, &composepb.DisposedTx{Hash: tx.Hash[:], Disposition: disposition})
 		}
 	}
-	s.local.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{d}})
+	s.composer.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{d}})
 }
 
 // release has the transactions of each of ps, batches derivation settled,
@@ -1104,7 +1059,7 @@ func (s *Settlement) audit(p Posted[BatchTx], l1Final uint64) {
 			return
 		}
 	}
-	if s.local == nil || len(p.Txs) == 0 {
+	if s.composer == nil || len(p.Txs) == 0 {
 		return
 	}
 	at, _, err := s.ranAt(ctx, p.Txs, p.Height)

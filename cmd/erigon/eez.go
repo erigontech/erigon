@@ -387,9 +387,10 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 	timing := sequencerTiming(l2, cfg)
 	k := timing.K()
 	observer := &composer.Observer{Node: node, RollupID: l2.RollupID, EEZ: l2.Registry, Every: 500 * time.Millisecond, Logger: logger}
+	batcher := &composer.Batcher{RollupID: l2.RollupID, ProofSystems: proofSystems, Signer: types.LatestSignerForChainID(chainConfig.ChainID)}
+	var engine rules.Engine
 	if c.L1Front != "" || c.L2Front != "" {
-		engine, err := eezrules.New(chainConfig)
-		if err != nil {
+		if engine, err = eezrules.New(chainConfig); err != nil {
 			return nil, nil, nil, nil, err
 		}
 		pool = composer.NewHeldPool()
@@ -400,11 +401,11 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 			return batches, err
 		}
 		cross = func(seq *sequencer.Sequencer) ([]front, error) {
-			return crossChain(ctx, comp, seq, f, pool, c, chainConfig, engine, chain, node, logger)
+			return crossChain(ctx, comp, batcher, seq, f, pool, c, chainConfig, engine, chain, node, logger)
 		}
 	}
 	comp = composer.NewSettlement(composer.Config{
-		Batcher:   &composer.Batcher{RollupID: l2.RollupID, ProofSystems: proofSystems, Signer: types.LatestSignerForChainID(chainConfig.ChainID)},
+		Batcher:   batcher,
 		K:         k,
 		MaxBlocks: composer.GridCap(c.MaxBlocks, k),
 		MaxGas:    c.MaxGas,
@@ -413,6 +414,9 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 
 		Poster:         poster.From(),
 		ExpectExternal: c.ExpectExternal,
+		MaxTxs:         c.MaxTxs,
+		L2Config:       chainConfig,
+		Engine:         engine,
 	}, chain, witnesses, prover, poster, observer,
 		f.Settled, func() uint64 { return f.Status().Finalized }, func() uint64 { return f.Status().L1Finalized }, f.HeadTo, logger)
 	comp.Settlements(f.Deriver().Settling)
@@ -425,15 +429,16 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 	}, cross, pool, nil
 }
 
-// crossChain has comp compose the transactions pool holds on the Sync
-// blocks of seq, and returns the fronts holding them: the L1 front, whose
-// transactions call into the chain, and the L2 front, whose call L1.
-func crossChain(ctx context.Context, comp *composer.Settlement, seq *sequencer.Sequencer, f *follower.Follower, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
+// crossChain has comp settle the transactions pool holds, composed by a
+// composer on the Sync blocks of seq, and returns the fronts holding them:
+// the L1 front, whose transactions call into the chain, and the L2 front,
+// whose call L1. batcher prices the postings.
+func crossChain(ctx context.Context, comp *composer.Settlement, batcher *composer.Batcher, seq *sequencer.Sequencer, f *follower.Follower, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
 	l2chain *deriver.ExecChain, node *l1.RPC, logger log.Logger,
 ) ([]front, error) {
 	l2 := chainConfig.L2.(*config.L2Config)
 	l1Config := l1.ChainConfig(l2.L1ChainID)
-	comp.CrossChain(&composer.CrossChain{
+	comp.ComposeWith(composer.NewComposer(batcher, l2chain, func() uint64 { return f.Status().Finalized }, &composer.CrossChain{
 		Pool: pool, L1: node, L1Config: l1Config, Manager: l2.Registry,
 		L1Head: node.Head,
 		L1Hash: func(ctx context.Context, n uint64) (common.Hash, error) {
@@ -459,9 +464,8 @@ func crossChain(ctx context.Context, comp *composer.Settlement, seq *sequencer.S
 		Escrow: func(ctx context.Context, block common.Hash) (*uint256.Int, error) {
 			return l1.Escrow(ctx, node, l2.Registry, l2.RollupID, block)
 		},
-		MaxTxs: c.MaxTxs,
-	})
-	comp.Recover(pool, seq.Substitute)
+	}, logger))
+	comp.Recover(seq.Substitute)
 	info, err := ingress.Info(l2.Registry, protocol.EEZL2Address, l2.L1ChainID, chainConfig.ChainID.Uint64(), version.VersionWithCommit(version.GitCommit))
 	if err != nil {
 		return nil, err

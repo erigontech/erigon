@@ -308,6 +308,9 @@ type harness struct {
 	cursor atomic.Uint64
 	final  atomic.Uint64
 	c      *Settlement
+	// local holds the transactions of the batches begun, once recover set
+	// their pool.
+	local *Local
 	// l1Final is L1's last finalized block.
 	l1Final atomic.Uint64
 	// rewound are the blocks headTo moved the head back to.
@@ -336,10 +339,28 @@ func newHarness(t *testing.T, chain *testChain, maxBlocks uint64, node Receipts)
 	return h
 }
 
+// recover has the settlement dispose of the held transactions of pool,
+// through a composer answering no ticket, and replace a failed Sync block
+// with substitute.
+func (h *harness) recover(pool *HeldPool, substitute func(context.Context, *types.Header) (*types.Header, error)) {
+	h.local = NewLocal(pool, h.c.logger)
+	h.c.ComposeWith(disposer{h.local})
+	h.c.Recover(substitute)
+}
+
+// disposer is a composer of no transaction: it only takes outcomes and
+// dispositions.
+type disposer struct{ *Local }
+
+func (disposer) Ticket(_ context.Context, t *composepb.Ticket) *composepb.Answer {
+	id := t.GetId()
+	return &composepb.Answer{TicketId: &id, Kind: &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}}
+}
+
 // begin records p in the ledger as the batch of a rich Sync block the
 // composer answered, staged when p has a posting.
 func (h *harness) begin(p Posted[*Held]) uint64 {
-	if l := h.c.local; l != nil && len(p.Txs) > 0 {
+	if l := h.local; l != nil && len(p.Txs) > 0 {
 		a := &answer{txs: slices.Clone(p.Txs)}
 		if p.Terminal != nil {
 			a.block = p.Terminal.Hash()
@@ -797,7 +818,7 @@ func TestComposerOutlivesAHungL1(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 8), 8, hung{})
 		h.c.cfg.L1Read = 50 * time.Millisecond
 		pool := NewHeldPool()
-		h.c.Recover(pool, nil)
+		h.recover(pool, nil)
 		require.NoError(t, pool.Push(held(addr(0xa), 0, Inbound, 1), 0))
 		h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: h.chain.header(8), Txs: pool.PopN(1)})
 		h.c.ledger.MarkSettledPartial(8, common.Hash{0xf})
@@ -968,7 +989,7 @@ func TestComposerRolledOutTransactionsStayReleased(t *testing.T) {
 	node.has.Store(true)
 	h := newHarness(t, newTestChain(t, 8), 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	sender := addr(0xa)
 	tx := held(sender, 0, Inbound, 1)
 	require.NoError(t, pool.Push(tx, 0))
@@ -992,7 +1013,7 @@ func TestComposerRolledOutTransactionsStayReleased(t *testing.T) {
 func TestComposerReleasesSettledTransactions(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 8), 8, nil)
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	tx := held(addr(0xa), 0, Inbound, 1)
 	require.NoError(t, pool.Push(tx, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Txs: pool.PopN(1)})
@@ -1025,7 +1046,7 @@ func TestComposerRequeuesRolledOutTransactions(t *testing.T) {
 			node.head.Store(1)
 			h := newHarness(t, newTestChain(t, 8), 8, node)
 			pool := NewHeldPool()
-			h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+			h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 			in, out := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Outbound, 2)
 			require.NoError(t, pool.Push(in, 0))
 			require.NoError(t, pool.Push(out, 0))
@@ -1099,7 +1120,7 @@ func TestComposerDisposesOfPartialTransactions(t *testing.T) {
 				h.c.Settlements(settlements(deriver.Record{TxHash: c.settler, LastL2Block: 8}))
 			}
 			pool := NewHeldPool()
-			h.c.Recover(pool, nil)
+			h.recover(pool, nil)
 			// a's outbound transaction ran: it is in the block derivation rebuilt.
 			ran := held(addr(0xa), 0, Outbound, 1)
 			ran.Hash = chain.blocks[8].Transactions()[0].Hash()
@@ -1181,7 +1202,7 @@ func TestComposerRestartsADisposalDerivationMoved(t *testing.T) {
 			settlement.Store(&deriver.Record{TxHash: common.Hash{0xf}, LastL2Block: 8})
 			h.c.Settlements(func(from, to uint64) []deriver.Record { return settlements(*settlement.Load())(from, to) })
 			pool := NewHeldPool()
-			h.c.Recover(pool, nil)
+			h.recover(pool, nil)
 			ran, cut := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
 			node.landed[ran.Hash] = true
 			require.NoError(t, pool.Push(ran, 0))
@@ -1210,7 +1231,7 @@ func TestComposerDisposesOfAPartialBatchLedByOutbound(t *testing.T) {
 	h := newHarness(t, chain, 8, &triggers{landed: map[common.Hash]bool{}})
 	h.c.Settlements(settlements(deriver.Record{TxHash: common.Hash{0xf}, LastL2Block: 8}))
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	out, cut := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2)
 	out.Hash = chain.blocks[8].Transactions()[0].Hash()
 	for _, tx := range []*Held{out, cut} {
@@ -1420,7 +1441,7 @@ func TestComposerSettlementLeftL1IsFree(t *testing.T) {
 	node.head.Store(1)
 	h := newHarness(t, chain, 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 	tx := held(addr(0xa), 0, Inbound, 1)
 	require.NoError(t, pool.Push(tx, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: pool.PopN(1)})
@@ -1457,7 +1478,7 @@ func TestComposerReleasesABatchSettledDuringItsDisposal(t *testing.T) {
 	node := &triggers{landed: map[common.Hash]bool{post: true, trigger.Hash: true}}
 	h := newHarness(t, newTestChain(t, 8), 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	require.NoError(t, pool.Push(trigger, 0))
 	watch := h.begin(Posted[*Held]{Height: 8, Post: post, Txs: pool.PopN(1)})
 	var once sync.Once
@@ -1482,7 +1503,7 @@ func TestComposerAuditsFinality(t *testing.T) {
 			node := newLanding(t, chain.blocks[8].Hash())
 			h := newHarness(t, chain, 8, node)
 			pool := NewHeldPool()
-			h.c.Recover(pool, nil)
+			h.recover(pool, nil)
 			out := held(addr(0xa), 0, Outbound, 1)
 			out.Hash = chain.blocks[8].Transactions()[0].Hash()
 			require.NoError(t, pool.Push(out, 0))
@@ -1511,7 +1532,7 @@ func TestComposerForgetsAFinalizedBatchThatNeverLanded(t *testing.T) {
 	chain := newTestChain(t, 8, 8)
 	h := newHarness(t, chain, 8, &triggers{landed: map[common.Hash]bool{}})
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	out := held(addr(0xa), 0, Outbound, 1)
 	out.Hash = chain.blocks[8].Transactions()[0].Hash()
 	require.NoError(t, pool.Push(out, 0))
@@ -1592,7 +1613,7 @@ func TestComposerReadsReceiptsWithinL1Read(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 8), 8, node)
 		h.c.cfg.L1Read = 100 * time.Millisecond
 		pool := NewHeldPool()
-		h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+		h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 		for i := byte(1); i <= n; i++ {
 			require.NoError(t, pool.Push(held(addr(i), 0, Inbound, i), 0))
 		}
@@ -1629,7 +1650,7 @@ func TestComposerReadsReceiptsWithinL1Read(t *testing.T) {
 func TestComposerChargeEvictsTheChain(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 8), 8, &triggers{landed: map[common.Hash]bool{}})
 	pool := NewHeldPool()
-	h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 	root := held(addr(0xa), 0, Inbound, 1)
 	root.Attempts = 2
 	require.NoError(t, pool.Push(root, 0))
@@ -1648,7 +1669,7 @@ func TestComposerRecoversOutboundTransactions(t *testing.T) {
 	node := &triggers{landed: map[common.Hash]bool{out.Hash: true}}
 	h := newHarness(t, newTestChain(t, 8), 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 	require.NoError(t, pool.Push(out, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: h.chain.header(8), Txs: pool.PopN(1)})
 	h.c.ledger.MarkFailed(8, common.Hash{0xf}, false)
@@ -1687,7 +1708,7 @@ func TestComposerRecoversHeldTransactions(t *testing.T) {
 			h := newHarness(t, newTestChain(t, 8), 8, node)
 			pool := NewHeldPool()
 			var replaced []common.Hash
-			h.c.Recover(pool, func(_ context.Context, failed *types.Header) (*types.Header, error) {
+			h.recover(pool, func(_ context.Context, failed *types.Header) (*types.Header, error) {
 				replaced = append(replaced, failed.Hash())
 				return nil, c.substitute
 			})
@@ -1733,7 +1754,7 @@ func TestComposerDisposesOfAFailedBatchL1Settled(t *testing.T) {
 	node := &triggers{landed: map[common.Hash]bool{}}
 	h := newHarness(t, newTestChain(t, 8), 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrBelowSafe })
+	h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrBelowSafe })
 	ran, cut := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
 	node.landed[ran.Hash] = true
 	require.NoError(t, pool.Push(ran, 0))
@@ -1774,7 +1795,7 @@ func TestComposerDisposesOfAFailedOutboundBatchL1Settled(t *testing.T) {
 			h := newHarness(t, chain, 8, &triggers{landed: map[common.Hash]bool{}})
 			h.c.Settlements(settlements(deriver.Record{TxHash: c.settler, LastL2Block: 8}))
 			pool := NewHeldPool()
-			h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrBelowSafe })
+			h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrBelowSafe })
 			out := held(addr(0xa), 0, Outbound, 1)
 			require.NoError(t, pool.Push(out, 0))
 			h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: pool.PopN(1)})
@@ -1828,11 +1849,11 @@ func (l *logLines) String() string {
 	return l.buf.String()
 }
 
-func captureLogs(c *Settlement) *logLines {
+func captureLogs(to *log.Logger) *logLines {
 	lines := &logLines{}
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(lines, log.TerminalFormatNoColor()))
-	c.logger = logger
+	*to = logger
 	return lines
 }
 
@@ -1869,7 +1890,7 @@ func TestComposerAttributesSettlements(t *testing.T) {
 				deriver.Record{TxHash: common.Hash{0xe}, LastL2Block: 8},
 				deriver.Record{TxHash: common.Hash{0xd}, LastL2Block: 12},
 			))
-			lines := captureLogs(h.c)
+			lines := captureLogs(&h.c.logger)
 			h.c.RecoverFailed(t.Context())
 			h.begin(Posted[*Held]{Height: 4, Post: common.Hash{0xf}})
 			h.c.ledger.MarkSettled(4, common.Hash{0xf})
@@ -1898,13 +1919,13 @@ func TestComposerAuditsASupersededPosting(t *testing.T) {
 	h := newHarness(t, chain, 8, node)
 	h.c.Settlements(settlements(deriver.Record{TxHash: common.Hash{0xe}, LastL2Block: 8}))
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	// The rival's block carries the outbound transaction.
 	out := held(addr(0xa), 0, Outbound, 1)
 	out.Hash = chain.blocks[8].Transactions()[0].Hash()
 	require.NoError(t, pool.Push(out, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: pool.PopN(1)})
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(8)
 	h.final.Store(8)
 	h.c.RecoverFailed(t.Context())
@@ -1958,7 +1979,7 @@ func TestComposerAuditsASettlementReplaced(t *testing.T) {
 			settlement.Store(&deriver.Record{TxHash: first, LastL2Block: 8})
 			h.c.Settlements(func(from, to uint64) []deriver.Record { return settlements(*settlement.Load())(from, to) })
 			pool := NewHeldPool()
-			h.c.Recover(pool, nil)
+			h.recover(pool, nil)
 			kept := held(addr(0xa), 0, Outbound, 1)
 			kept.Hash = chain.blocks[8].Transactions()[0].Hash()
 			omitted := held(addr(0xb), 0, Outbound, 2)
@@ -2029,12 +2050,12 @@ func TestComposerAuditsAPostingSupersededAndPruned(t *testing.T) {
 		return rival(from, to)
 	})
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	out := held(addr(0xa), 0, Outbound, 1)
 	out.Hash = chain.blocks[8].Transactions()[0].Hash()
 	require.NoError(t, pool.Push(out, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: pool.PopN(1)})
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(8)
 	h.c.RecoverFailed(t.Context())
 	pruned.Store(true)
@@ -2059,7 +2080,7 @@ func TestComposerAttributesPastPrunedSettlements(t *testing.T) {
 	)
 	h.c.Settlements(x.Settling)
 	h.begin(Posted[*Held]{Height: 12, Post: common.Hash{0xc}})
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(4)
 	h.c.RecoverFailed(t.Context())
 	x.Prune(3)
@@ -2081,12 +2102,12 @@ func TestComposerReleasesItsOwnSettlementQuietly(t *testing.T) {
 	h := newHarness(t, chain, 8, &triggers{landed: map[common.Hash]bool{}})
 	h.c.Settlements(settlements(deriver.Record{TxHash: common.Hash{0xf}, LastL2Block: 8}))
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	out := held(addr(0xa), 0, Outbound, 1)
 	out.Hash = chain.blocks[8].Transactions()[0].Hash()
 	require.NoError(t, pool.Push(out, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: pool.PopN(1)})
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(8)
 	h.c.RecoverFailed(t.Context())
 	h.c.Close()
@@ -2103,7 +2124,7 @@ func TestComposerEvents(t *testing.T) {
 	t.Run("anchor", func(t *testing.T) {
 		chain := newTestChain(t, 8)
 		h := newHarness(t, chain, 8, newLanding(t, chain.blocks[8].Hash()))
-		lines := captureLogs(h.c)
+		lines := captureLogs(&h.c.logger)
 		h.slot(t, 8, 50, sequencer.ModeSteady)
 		require.Eventually(t, func() bool { r, _ := h.resolution(8); return r == Settled }, 5*time.Second, time.Millisecond)
 		h.c.Close()
@@ -2114,15 +2135,15 @@ func TestComposerEvents(t *testing.T) {
 	})
 	t.Run("refused", func(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 8), 8, &triggers{landed: map[common.Hash]bool{}})
-		lines := captureLogs(h.c)
+		lines := captureLogs(&h.c.logger)
 		pool := NewHeldPool()
-		h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+		h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 		for n := range uint64(3) {
 			require.NoError(t, pool.Push(held(addr(0xa), n, Inbound, byte(n+1)), 0))
 		}
 		inBatch := pool.PopN(2)
-		h.c.local.answer(h.chain.blocks[8], inBatch)
-		h.c.local.Outcome(refusedFor(h.chain.header(8), inBatch[0]))
+		h.local.answer(h.chain.blocks[8], inBatch)
+		h.local.Outcome(refusedFor(h.chain.header(8), inBatch[0]))
 		out := lines.String()
 		require.Regexp(t, `EROR.*event=eez.composer.prover.poison_ejected .*nonce=0`, out)
 		require.Regexp(t, `EROR.*event=eez.composer.prover.poison_in_flight_evicted .*nonce=1`, out)
@@ -2131,7 +2152,7 @@ func TestComposerEvents(t *testing.T) {
 	})
 	t.Run("chunk", func(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 12, 2, 8), 8, nil)
-		lines := captureLogs(h.c)
+		lines := captureLogs(&h.c.logger)
 		h.slot(t, 12, 50, sequencer.ModeSteady)
 		h.targets(t)
 		h.c.Close()
@@ -2153,7 +2174,7 @@ func TestComposerRollsOutADisposedPartialBatch(t *testing.T) {
 	node.head.Store(1)
 	h := newHarness(t, chain, 8, node)
 	pool := NewHeldPool()
-	h.c.Recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
 	for _, tx := range []*Held{ran, cut, landed, dropped} {
 		require.NoError(t, pool.Push(tx, 0))
 	}
@@ -2198,7 +2219,7 @@ func (r *reorged) Receipt(_ context.Context, h common.Hash) (*l1.Receipt, error)
 func TestComposerKeepsAPartialBatchItCannotRead(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 8), 8, &triggers{landed: map[common.Hash]bool{}})
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	require.NoError(t, pool.Push(held(addr(0xa), 0, Outbound, 1), 0))
 	h.begin(Posted[*Held]{Height: 9, Post: common.Hash{0xf}, Txs: pool.PopN(1)})
 	h.c.ledger.MarkSettledPartial(9, common.Hash{0xf})
@@ -2219,7 +2240,7 @@ func auditing(t *testing.T, at ...uint64) (*harness, *triggers, *HeldPool, []*He
 	h := newHarness(t, newTestChain(t, 8), 8, node)
 	h.l1Final.Store(100)
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	var txs []*Held
 	for i, b := range at {
 		tx := held(addr(0xa), uint64(i), Inbound, byte(i+1))
@@ -2338,7 +2359,7 @@ func TestComposerAuditAwaitsTheLatestTrigger(t *testing.T) {
 func TestComposerAuditFailureRequeues(t *testing.T) {
 	h := newHarness(t, newTestChain(t, 8), 8, &triggers{failed: errors.New("node down")})
 	pool := NewHeldPool()
-	h.c.Recover(pool, nil)
+	h.recover(pool, nil)
 	out := held(addr(0xa), 0, Outbound, 1)
 	require.NoError(t, pool.Push(out, 0))
 	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Txs: pool.PopN(1)})
@@ -2380,7 +2401,7 @@ func TestComposerAttributesEachSettlementOnce(t *testing.T) {
 	for _, height := range []uint64{4, 8, 12} {
 		h.begin(Posted[*Held]{Height: height, Post: common.Hash{byte(height)}})
 	}
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	for _, cursor := range []uint64{4, 6, 12, 12} {
 		h.cursor.Store(cursor)
 		h.c.RecoverFailed(t.Context())
@@ -2405,7 +2426,7 @@ func TestComposerAttributesPastAPrunedPrefix(t *testing.T) {
 		return x.Settling(from, to)
 	})
 	h.begin(Posted[*Held]{Height: 100_004, Post: common.Hash{0xd}})
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(4)
 	h.c.RecoverFailed(t.Context())
 	x.Append(deriver.Record{L1Block: 2, TxHash: common.Hash{0x2}, LastL2Block: 100_000})
@@ -2438,7 +2459,7 @@ func TestComposerAttributesReplacedSettlements(t *testing.T) {
 	for _, r := range ours[1:] {
 		h.begin(Posted[*Held]{Height: r.LastL2Block, Post: r.TxHash})
 	}
-	lines := captureLogs(h.c)
+	lines := captureLogs(&h.c.logger)
 	h.cursor.Store(4)
 	h.c.RecoverFailed(t.Context())
 	h.cursor.Store(12)
