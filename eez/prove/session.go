@@ -205,6 +205,10 @@ func (c *Client) exchange(ctx context.Context, a *attachment, id []byte, epoch u
 			}
 			p, err := next(lctx, i)
 			if err != nil {
+				// A recv awaiting an earlier reply fails with err, not a
+				// charged DeadlineExceeded.
+				err = &buildError{err}
+				a.end(err)
 				failed <- err
 				return
 			}
@@ -256,6 +260,12 @@ func (c *Client) exchange(ctx context.Context, a *attachment, id []byte, epoch u
 	}
 	return out, nil
 }
+
+// buildError is the client's failure to build a request, not the stream's.
+type buildError struct{ err error }
+
+func (e *buildError) Error() string { return e.err.Error() }
+func (e *buildError) Unwrap() error { return e.err }
 
 // ended is the cause of a stream ended by its request's end.
 func ended(ctx context.Context) error {
@@ -573,6 +583,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 			out, err = c.prove(ctx, a, w, from, settlement, start)
 		}
 		retry := tries < 3
+		_, unbuilt := errors.AsType[*buildError](err)
 		switch {
 		case errors.Is(err, errFallback) && !began && retry:
 			c.discard()
@@ -583,7 +594,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 			return nil, 0, err
 		// The stream the session kept had ended at the prover's end: the
 		// session resumes on a new one.
-		case err != nil && kept && a.replies == replies && ctx.Err() == nil && retry:
+		case err != nil && !unbuilt && kept && a.replies == replies && ctx.Err() == nil && retry:
 			c.drop(a)
 			continue
 		case err != nil:

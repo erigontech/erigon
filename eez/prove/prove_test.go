@@ -715,6 +715,59 @@ func TestProveRefusesABrokenWindow(t *testing.T) {
 	}
 }
 
+// TestProveByCutoffBehindAReply: blocks ready past the start while a
+// block's reply is awaited end the request ErrTooLate at once, uncharged.
+func TestProveByCutoffBehindAReply(t *testing.T) {
+	defer func(d time.Duration) { exchange = d }(exchange)
+	exchange = 2 * time.Second
+	f := anchor402(t)
+	p := &prover{answer: f.proves, reply: func(_ int, fr *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+		if fr.GetBlock() != nil {
+			return nil, nil
+		}
+		return r, nil
+	}}
+	w := f.long(2)
+	start := time.Now().Add(200 * time.Millisecond)
+	load := w.Block
+	w.Block = func(ctx context.Context, n uint64) (*types.Block, *Witness, error) {
+		if n == w.To {
+			time.Sleep(time.Until(start) + 50*time.Millisecond)
+		}
+		return load(ctx, n)
+	}
+	begin := time.Now()
+	_, err := dial(t, serve(t, p), f).ProveBy(t.Context(), w, start, 5*time.Second)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Less(t, time.Since(begin), exchange)
+	require.Nil(t, p.finalized())
+}
+
+// TestProveByCutoffOnAKeptStream: a cutoff met on the stream a
+// prevalidation kept ends the request there, on no other stream.
+func TestProveByCutoffOnAKeptStream(t *testing.T) {
+	f := anchor402(t)
+	p := &prover{answer: f.proves}
+	cl := dial(t, serve(t, p), f)
+	ok, err := cl.Prevalidate(t.Context(), f.RollupID, f.anchor, f.blocks[f.From], f.wit[f.From])
+	require.NoError(t, err)
+	require.True(t, ok)
+	w := f.long(3)
+	start := time.Now().Add(200 * time.Millisecond)
+	load := w.Block
+	w.Block = func(ctx context.Context, n uint64) (*types.Block, *Witness, error) {
+		if n == w.From+1 {
+			time.Sleep(time.Until(start) + 50*time.Millisecond)
+		}
+		return load(ctx, n)
+	}
+	_, err = cl.ProveBy(t.Context(), w, start, 5*time.Second)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Equal(t, 1, p.streams)
+}
+
 // TestProveByRetries: a retry after a transient refusal finalizes again on
 // the session the first attempt filled, sending no block again.
 func TestProveByRetries(t *testing.T) {
