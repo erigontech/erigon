@@ -17,12 +17,14 @@
 package prune_test
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 )
 
@@ -50,4 +52,56 @@ func BenchmarkTableScanningPrune(b *testing.B) {
 		)
 		cur.Close()
 	}
+}
+
+// BenchmarkTableScanningPrune_DupSortValues prunes a DupSort table that keeps
+// the txNum at the start of the value. One key in three goes whole, one loses
+// its older value and one stays. Each run rolls its txn back, so every run sees
+// the same table.
+func BenchmarkTableScanningPrune_DupSortValues(b *testing.B) {
+	const keys, txTo = 300_000, 5
+	db := openTestDupSortDB(b)
+	defer db.Close()
+	require.NoError(b, db.Update(b.Context(), func(tx kv.RwTx) error {
+		kinds := [][]uint64{{1, 3}, {2, 8}, {7, 9}}
+		for i := range uint64(keys) {
+			for _, txNum := range kinds[i%3] {
+				if err := tx.Put(testDupSortTable, userKey(i), binary.BigEndian.AppendUint64(nil, txNum)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}))
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	logger := log.New()
+
+	pruneOnce := func(b *testing.B, wrap func(kv.RwCursorDupSort) kv.PseudoDupSortRwCursor) {
+		b.Helper()
+		tx, err := db.BeginRw(b.Context())
+		require.NoError(b, err)
+		defer tx.Rollback()
+		c, err := tx.RwCursorDupSort(testDupSortTable)
+		require.NoError(b, err)
+		defer c.Close()
+		stat, err := prune.TableScanningPrune(
+			b.Context(), "bench", "dup",
+			0, txTo, logEvery, logger,
+			nil, wrap(c), &prune.Stat{}, prune.DefaultStorageMode,
+		)
+		require.NoError(b, err)
+		require.EqualValues(b, keys, stat.PruneCountValues)
+	}
+
+	b.Run("go_loop", func(b *testing.B) {
+		for b.Loop() {
+			pruneOnce(b, func(c kv.RwCursorDupSort) kv.PseudoDupSortRwCursor { return &goLoopOnly{c} })
+		}
+	})
+	b.Run("native", func(b *testing.B) {
+		for b.Loop() {
+			pruneOnce(b, func(c kv.RwCursorDupSort) kv.PseudoDupSortRwCursor { return c })
+		}
+	})
 }

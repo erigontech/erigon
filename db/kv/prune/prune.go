@@ -8,6 +8,8 @@ import (
 	"math"
 	"time"
 
+	"github.com/erigontech/mdbx-go/mdbx"
+
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
@@ -181,6 +183,50 @@ func HashSeekingPrune(
 
 // TableScanningPrune prunes values by scanning their whole table. pruneKeys (optional) runs before it
 // and deletes the rows of the keys table; done is false when ctx stopped it.
+// nativeDupsPruner is a cursor that runs the values prune loop in native code.
+// One call handles many keys, where the Go loop costs several cgo calls per
+// key. A native loop cannot sleep between keys, so a throttled prune takes the
+// Go loop.
+type nativeDupsPruner interface {
+	PruneDups(from, to []byte, maxKeys uint64) (mdbx.PruneDupsResult, error)
+	Current() ([]byte, []byte, error)
+}
+
+// nativePruneBatch is the number of keys per native call. It bounds the time
+// between two cancellation checks.
+const nativePruneBatch = 4096
+
+// pruneDupsNative deletes the values that start with a txNum in [txFrom, txTo),
+// starting at the key the cursor rests on. It returns the key to resume from
+// when ctx stops it, and nil when it finished.
+//
+// The native loop does not report which txNums it deleted, so MinTxNum and
+// MaxTxNum of stat take the bounds of the prune range.
+func pruneDupsNative(ctx context.Context, cursor nativeDupsPruner, txFrom, txTo uint64, stat *Stat, logProgress func()) ([]byte, error) {
+	var from, to [8]byte
+	binary.BigEndian.PutUint64(from[:], txFrom)
+	binary.BigEndian.PutUint64(to[:], txTo)
+	for ctx.Err() == nil {
+		r, err := cursor.PruneDups(from[:], to[:], nativePruneBatch)
+		if err != nil {
+			return nil, err
+		}
+		stat.ScanCountKeys += r.ScannedKeys
+		stat.PruneCountValues += r.DeletedVals
+		stat.DupsDeleted += r.DeletedDups
+		if r.DeletedVals > 0 {
+			stat.MinTxNum = min(stat.MinTxNum, txFrom)
+			stat.MaxTxNum = max(stat.MaxTxNum, txTo-1)
+		}
+		if r.Done {
+			return nil, nil
+		}
+		logProgress()
+	}
+	k, _, err := cursor.Current()
+	return bytes.Clone(k), err
+}
+
 func TableScanningPrune(
 	ctx context.Context,
 	name, filenameBase string,
@@ -251,7 +297,8 @@ func TableScanningPrune(
 		}
 	}
 
-	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, valDelCursor, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
+	txNumStartsValue := mode == PrefixValStorageMode || mode == DefaultStorageMode
+	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, txNumStartsValue, valDelCursor, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
 	if err != nil {
 		return nil, err
 	}
@@ -273,6 +320,7 @@ func tableScanningPrune(
 	filenameBase string,
 	txFrom, txTo uint64,
 	txNumGetter func(key, val []byte) uint64,
+	txNumStartsValue bool,
 	valDelCursor kv.PseudoDupSortRwCursor,
 	throttling *time.Duration,
 	logEvery *time.Ticker,
@@ -292,6 +340,27 @@ func tableScanningPrune(
 	if err != nil {
 		return nil, fmt.Errorf("cursor position %s: %w", filenameBase, err)
 	}
+	logProgress := func() {
+		select {
+		case <-logEvery.C:
+			args := []any{"name", filenameBase, "scanned keys", stat.ScanCountKeys, "pruned values", stat.PruneCountValues}
+			if stat.PruneCountTx > 0 {
+				args = append(args, "pruned key rows", stat.PruneCountTx)
+			}
+			args = append(args, "val status", stat.ValueProgress.String())
+			logger.Info("[snapshots] prune index", args...)
+		default:
+		}
+	}
+
+	if native, ok := valDelCursor.(nativeDupsPruner); ok && txNumStartsValue && throttling == nil && val != nil {
+		resumeKey, err := pruneDupsNative(ctx, native, txFrom, txTo, stat, logProgress)
+		if err != nil {
+			return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
+		}
+		return resumeKey, nil
+	}
+
 	var polls int
 	var walkKey []byte
 	for ; val != nil; val, txNumBytes, err = valDelCursor.NextNoDup() {
@@ -383,16 +452,7 @@ func tableScanningPrune(
 
 		polls++
 		if polls%logPollEvery == 0 {
-			select {
-			case <-logEvery.C:
-				args := []any{"name", filenameBase, "scanned keys", stat.ScanCountKeys, "pruned values", stat.PruneCountValues}
-				if stat.PruneCountTx > 0 {
-					args = append(args, "pruned key rows", stat.PruneCountTx)
-				}
-				args = append(args, "val status", stat.ValueProgress.String())
-				logger.Info("[snapshots] prune index", args...)
-			default:
-			}
+			logProgress()
 		}
 	}
 

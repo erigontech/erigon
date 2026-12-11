@@ -2004,6 +2004,15 @@ type MdbxDupSortCursor struct {
 	*MdbxCursor
 }
 
+// PruneDups runs a whole prune loop in one cgo call. See mdbx.Cursor.PruneDups.
+func (c *MdbxDupSortCursor) PruneDups(from, to []byte, maxKeys uint64) (mdbx.PruneDupsResult, error) {
+	r, err := c.c.PruneDups(from, to, maxKeys)
+	if err != nil {
+		return r, fmt.Errorf("in PruneDups, table=%s: %w", c.bucketName, err)
+	}
+	return r, nil
+}
+
 // DeleteExact - does delete
 func (c *MdbxDupSortCursor) DeleteExact(k1, k2 []byte) error {
 	_, _, err := c.c.Get(k1, k2, mdbx.GetBoth)
