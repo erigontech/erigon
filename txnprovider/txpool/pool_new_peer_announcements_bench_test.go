@@ -39,12 +39,9 @@ func BenchmarkAppendNewPeerAnnouncementsFullBaseFee(b *testing.B) {
 			p.baseFee.Add(mt, "bench", log.New())
 		}
 		b.Run(fmt.Sprintf("limit=%d", limit), func(b *testing.B) {
-			var types []byte
-			var sizes []uint32
-			var hashes []byte
 			b.ReportAllocs()
 			for b.Loop() {
-				types, sizes, hashes = p.AppendNewPeerAnnouncements(types[:0], sizes[:0], hashes[:0])
+				p.AppendNewPeerAnnouncements(nil, nil, nil)
 			}
 		})
 	}

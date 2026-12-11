@@ -133,8 +133,8 @@ Flags:
       --txpool.globalbasefeeslots int      Maximum number of non-executable transactions where only not enough baseFee (default 30000)
       --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 10000)
       --txpool.globalslots int             Maximum number of executable transaction slots for all accounts (default 10000)
-      --txpool.newpeer.announcements uint  Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit) (default 4096)
       --txpool.gossip.disable              Disabling p2p gossip of txs. Any txs received by p2p - will be dropped. Some networks like 'Optimism execution engine'/'Optimistic Rollup' - using it to protect against MEV attacks
+      --txpool.newpeer.announcements uint  Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit) (default 4096)
       --txpool.pricebump uint              Price bump percentage to replace an already existing transaction (default 10)
       --txpool.pricelimit uint             Minimum gas price (fee cap) limit to enforce for acceptance into the pool (default 1)
       --txpool.totalblobpoollimit uint     Total limit of number of all blobs in txs within the txpool (default 480)
