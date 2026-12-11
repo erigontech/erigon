@@ -245,10 +245,10 @@ type emission struct {
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
 	// fx, with emitEffects, is the Sync block's composition, block its hash
-	// and rich the block as the settlement reads it.
+	// and re the rich Sync block as the settlement read it.
 	fx    *effects
 	block common.Hash
-	rich  *composepb.RichSyncBlock
+	re    *richEffects
 }
 
 // decide returns the posting of the Sync slot at sync on cursor: none while
@@ -311,7 +311,14 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 			}
 			if err == nil {
 				c.local.answer(block, fx.held)
-				e.kind, e.fx, e.block, e.rich = emitEffects, fx, block.Hash(), rich
+				answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: fx, block: block.Hash()}
+				if answered.re, err = c.take(answered, rich, ts); err != nil {
+					c.logger.Warn("[eez] composed Sync block refused before its commit", "event", "eez.composer.sync.refused",
+						"sync", sync, "held", len(fx.held), "err", err)
+					c.outcome(answered, failed(err))
+					return sequencer.Composed{Empty: true}
+				}
+				*e = answered
 				return sequencer.Composed{Block: block}
 			}
 			c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",

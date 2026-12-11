@@ -421,14 +421,26 @@ func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffec
 	return &refusal{culprit: culprit, err: err}
 }
 
-func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
-	re, err := readRich(e.rich, c.cfg.Batcher.RollupID)
+// take checks the rich Sync block answered as e, ts its slot's time, before
+// the sequencer commits it, and returns it as the settlement reads it: one
+// ready past the proof start, malformed or carrying a trigger the poster
+// sent is refused.
+func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*richEffects, error) {
+	if start := time.Unix(int64(ts), 0).Add(-c.cfg.Slack - c.cfg.Proof); !c.now().Before(start) {
+		return nil, fmt.Errorf("%w: Sync block %d ready past the proof start", prove.ErrTooLate, e.sync)
+	}
+	re, err := readRich(rich, c.cfg.Batcher.RollupID)
 	if err != nil {
-		return &unbuildable{err}
+		return nil, &unbuildable{err}
 	}
 	if err := c.postersTrigger(re, e); err != nil {
-		return err
+		return nil, err
 	}
+	return re, nil
+}
+
+func (c *Composer) settleEffects(ctx context.Context, e emission, sync *types.Header) error {
+	re := e.re
 	block, err := c.block(ctx, e.sync)
 	if err != nil {
 		return err

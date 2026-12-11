@@ -120,6 +120,8 @@ type crossFixture struct {
 	assembleErr error
 	// failAt, when set, fails the assembled Sync block's receipt at it.
 	failAt *int
+	// onAssemble, when set, runs as the Sync block is assembled.
+	onAssemble func()
 }
 
 func newCrossFixture(t *testing.T) *crossFixture {
@@ -196,6 +198,9 @@ func newCrossFixture(t *testing.T) *crossFixture {
 		Assemble: func(_ context.Context, _ *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 			if f.assembleErr != nil {
 				return nil, f.assembleErr
+			}
+			if f.onAssemble != nil {
+				f.onAssemble()
 			}
 			block, receipts := f.assembled(t, txs)
 			if f.failAt != nil {
@@ -1830,7 +1835,9 @@ func TestComposedSyncBlockMismatch(t *testing.T) {
 	c, prover, _, _ := f.poster(t, f.w.sync)
 	rich, err := fx.richBlock(f.sealed(t, fx.txs), 1)
 	require.NoError(t, err)
-	c.pending = emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: f.w.sync.Time()}, fx: fx, rich: rich}
+	re, err := readRich(rich, 1)
+	require.NoError(t, err)
+	c.pending = emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: f.w.sync.Time()}, fx: fx, re: re}
 	c.SyncCommitted(t.Context(), f.w.sync.Header())
 	require.Empty(t, prover.proven)
 	failed, ok := c.ledger.TakeFailed(0)
@@ -1917,26 +1924,41 @@ func TestComposedSyncBlockDroppedIsExcluded(t *testing.T) {
 }
 
 // TestComposedSyncBlockWithThePostersTrigger: a trigger the poster sent
-// never runs behind the posting, which takes the poster's nonce; the batch
-// is refused for it unproven.
+// never runs behind the posting, which takes the poster's nonce: the Sync
+// block is refused before its commit, the trigger evicted, the rest
+// requeued uncharged, and the slot posts its anchor.
 func TestComposedSyncBlockWithThePostersTrigger(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-	f.holdOutbound(t, 0)
-	f.holdOutbound(t, 1)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
 	c, prover, _, chain := f.poster(t, nil)
 	c.cfg.Poster = trigger.Sender
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Block.Transactions(), 5)
-	sync := composed.Block
-	chain[sync.NumberU64()] = sync
-	require.ErrorIs(t, c.settleEffects(t.Context(), c.pending, sync.Header()), errPostersTrigger)
-	c.SyncCommitted(t.Context(), sync.Header())
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Equal(t, []*Held{first, second}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, first.Attempts+second.Attempts)
+	require.False(t, f.pool.Holds(trigger.Hash), "evicted")
+	require.Equal(t, emitAnchor, c.pending.kind)
 	require.Empty(t, prover.proven)
-	p, ok := c.ledger.TakeFailed(0)
-	require.True(t, ok)
-	require.True(t, p.SlotSkipped)
-	require.Equal(t, trigger.Hash[:], p.Outcome.GetRejected().GetCulprit())
+}
+
+// TestComposeRefusesALateSyncBlock: a Sync block assembled past the slot's
+// proof start is refused before its commit, its transactions requeued
+// uncharged, and the slot posts its anchor.
+func TestComposeRefusesALateSyncBlock(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	f.onAssemble = func() { c.now = func() time.Time { return time.Unix(int64(ts), 0) } }
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
+	require.Equal(t, emitAnchor, c.pending.kind)
+	c.local.mu.Lock()
+	defer c.local.mu.Unlock()
+	require.Empty(t, c.local.answered)
 }
 
 // TestComposedSyncBlockWithAFailedDelivery: a committed Sync block whose
@@ -1959,7 +1981,9 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	chain[sync.NumberU64()] = sync
 	rich, err := c.pending.fx.richBlock(sync, c.cfg.Batcher.RollupID)
 	require.NoError(t, err)
-	c.pending.rich, c.pending.block = rich, sync.Hash()
+	c.pending.re, err = readRich(rich, c.cfg.Batcher.RollupID)
+	require.NoError(t, err)
+	c.pending.block = sync.Hash()
 	c.local.answer(sync, c.pending.fx.held)
 	require.ErrorIs(t, c.settleEffects(t.Context(), c.pending, sync.Header()), ErrFailedEffect)
 	c.SyncCommitted(t.Context(), sync.Header())
