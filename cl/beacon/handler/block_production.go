@@ -3309,10 +3309,16 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion {
+	if blk.Version() < clparams.FuluVersion && len(blobsSidecarsBytes) > 0 {
+		// Blob topics exist only on pre-Fulu digests, so a late pre-Fulu block's sidecars go to its own digest.
+		blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
 		for idx, blob := range blobsSidecarsBytes {
-			if err := a.publishGossip(ctx, gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
-				return err
+			topic := gossip.TopicNameBlobSidecar(uint64(idx))
+			if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, blob); err != nil {
+				return fmt.Errorf("publish %s: %w", topic, err)
 			}
 		}
 	}

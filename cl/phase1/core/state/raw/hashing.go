@@ -85,7 +85,7 @@ var hezeStateActiveFields = func() []bool {
 // progressiveSchema returns the active-fields mask and the leaves of the active fields.
 func (b *BeaconState) progressiveSchema() ([]bool, []any) {
 	activeFields := gloasStateActiveFields
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		activeFields = hezeStateActiveFields
 	}
 	if !b.version.HasSyncCommittee() {
