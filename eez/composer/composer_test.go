@@ -364,7 +364,11 @@ func (h *harness) slot(t *testing.T, sync, target uint64, mode sequencer.Mode) {
 	ctx := t.Context()
 	h.c.RecoverFailed(ctx)
 	ts := h.chain.header(sync).Time
-	require.Equal(t, sequencer.Composed{Empty: true}, h.c.ComposeSyncSlot(ctx, h.chain.header(sync-1), ts, target, mode))
+	var l1Parent sequencer.L1Ref
+	if target > 0 {
+		l1Parent.Number = target - 1
+	}
+	require.Equal(t, sequencer.Composed{Empty: true}, h.c.ComposeSyncSlot(ctx, h.chain.header(sync-1), ts, l1Parent, mode))
 	h.c.SyncCommitted(ctx, h.chain.header(sync))
 }
 
@@ -505,7 +509,7 @@ func TestComposerPostsNothingItCannotProve(t *testing.T) {
 	t.Run("another block committed", func(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 8), 8, nil)
 		ctx := t.Context()
-		h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, 50, sequencer.ModeSteady)
+		h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, sequencer.L1Ref{Number: 49}, sequencer.ModeSteady)
 		h.c.SyncCommitted(ctx, h.chain.header(7))
 		require.Empty(t, h.prover.proven)
 	})
@@ -517,7 +521,7 @@ func TestComposerRewoundUnder(t *testing.T) {
 	t.Run("before the posting", func(t *testing.T) {
 		h := newHarness(t, newTestChain(t, 8), 8, nil)
 		ctx := t.Context()
-		h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, 50, sequencer.ModeSteady)
+		h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, sequencer.L1Ref{Number: 49}, sequencer.ModeSteady)
 		h.chain.head = 2
 		h.c.SyncCommitted(ctx, h.chain.header(8))
 		require.Empty(t, h.prover.proven)
@@ -763,7 +767,7 @@ func TestComposerOutlivesAHungL1(t *testing.T) {
 		ctx := t.Context()
 		within(t, func() {
 			h.c.RecoverFailed(ctx)
-			h.c.ComposeSyncSlot(ctx, h.chain.header(11), h.chain.header(12).Time, 52, sequencer.ModeSteady)
+			h.c.ComposeSyncSlot(ctx, h.chain.header(11), h.chain.header(12).Time, sequencer.L1Ref{Number: 51}, sequencer.ModeSteady)
 		})
 		r, _ := h.resolution(8)
 		require.Equal(t, Settled, r, "an unanswered read changes nothing")
@@ -774,7 +778,7 @@ func TestComposerOutlivesAHungL1(t *testing.T) {
 		h.poster.hang = true
 		ctx := t.Context()
 		within(t, func() {
-			h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, 50, sequencer.ModeSteady)
+			h.c.ComposeSyncSlot(ctx, h.chain.header(7), h.chain.header(8).Time, sequencer.L1Ref{Number: 49}, sequencer.ModeSteady)
 			h.c.SyncCommitted(ctx, h.chain.header(8))
 		})
 		_, ok := h.c.ledger.Blocking(0)
@@ -887,7 +891,7 @@ func TestComposerFallsBackFromAFreshCursor(t *testing.T) {
 	h.prover.err = errors.New("prover down")
 	ctx := t.Context()
 	h.c.RecoverFailed(ctx)
-	h.c.ComposeSyncSlot(ctx, h.chain.header(11), h.chain.header(12).Time, 50, sequencer.ModeSteady)
+	h.c.ComposeSyncSlot(ctx, h.chain.header(11), h.chain.header(12).Time, sequencer.L1Ref{Number: 49}, sequencer.ModeSteady)
 	h.cursor.Store(4)
 	h.c.SyncCommitted(ctx, h.chain.header(12))
 	require.Len(t, h.prover.proven, 2)
@@ -1329,7 +1333,7 @@ func TestComposerSettlementLeftL1(t *testing.T) {
 				_, ok := h.resolution(8)
 				return !ok
 			}, 5*time.Second, time.Millisecond, "dropped")
-			h.c.ComposeSyncSlot(t.Context(), h.chain.header(11), h.chain.header(12).Time, 52, sequencer.ModeSteady)
+			h.c.ComposeSyncSlot(t.Context(), h.chain.header(11), h.chain.header(12).Time, sequencer.L1Ref{Number: 51}, sequencer.ModeSteady)
 			h.c.SyncCommitted(t.Context(), h.chain.header(12))
 			require.Len(t, h.targets(t), 2)
 			h.requireWindow(t, 1, 1, 12, post.Target{Block: 52, Time: h.chain.header(12).Time})

@@ -435,6 +435,7 @@ func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Seq
 	l1Config := l1.ChainConfig(l2.L1ChainID)
 	comp.CrossChain(&composer.CrossChain{
 		Pool: pool, L1: node, L1Config: l1Config, Manager: l2.Registry,
+		L1Head: node.Head,
 		L1Hash: func(ctx context.Context, n uint64) (common.Hash, error) {
 			h, err := node.HeaderByNumber(ctx, n)
 			if err != nil {

@@ -275,7 +275,11 @@ func (c *Composer) decide(cursor, sync, ts, target uint64, mode sequencer.Mode, 
 // composes held transactions, else an empty Sync block: an anchor-only
 // batch carries no actions, from which derivation would rebuild its
 // transactions. A composition whose block fails to assemble waits, uncharged.
-func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, target uint64, mode sequencer.Mode) sequencer.Composed {
+func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref, mode sequencer.Mode) sequencer.Composed {
+	target := l1Parent.Number + 1
+	if mode == sequencer.ModeEmpty {
+		target = 0
+	}
 	c.abandon()
 	c.logger.Info("[eez] Sync slot", "event", "eez.composer.sync_slot.invoked", "timestamp", ts, "mode", mode, "target", target)
 	cursor := c.settle(ctx)
@@ -293,7 +297,7 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 	if e := &c.pending; c.x != nil && e.kind == emitAnchor && e.target.Time != 0 {
 		// Its L1 reads end when the slot's proof must start.
 		cctx, cancel := context.WithTimeout(ctx, time.Unix(int64(ts), 0).Add(-c.cfg.Slack-c.cfg.Proof).Sub(c.now()))
-		fx := c.compose(cctx, cursor, parent, target, ts)
+		fx := c.compose(cctx, cursor, parent, l1Parent, ts)
 		cancel()
 		if fx != nil {
 			return c.seal(ctx, e, parent, fx, ts)

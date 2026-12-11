@@ -179,7 +179,7 @@ type composer struct {
 	built    []common.Hash
 }
 
-func (c *composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, _ uint64, _ sequencer.Mode) sequencer.Composed {
+func (c *composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts uint64, _ sequencer.L1Ref, _ sequencer.Mode) sequencer.Composed {
 	var blocks []*types.Block
 	for n := uint64(1); n <= parent.Number.Uint64(); n++ {
 		b, err := c.chain.BlockByNumber(ctx, n)
@@ -288,7 +288,7 @@ func TestRecord(t *testing.T) {
 	comp := &composer{t: t, chain: n.chain, mirror: mirror}
 	spy := &insertSpy{Follower: n.follower, store: n.store}
 	s := n.sequencer(sequencer.Config{Composer: comp, Announcements: signer}, spy)
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	head := n.head()
 	require.Equal(t, []common.Hash{head.Hash()}, comp.built, "the Sync block is the composer's")
 	require.Equal(t, uint64(6), head.Number.Uint64())
@@ -328,7 +328,7 @@ func TestRecordComposedBlockAlone(t *testing.T) {
 	comp := &composer{t: t, chain: n.chain, mirror: mirror}
 	spy := &insertSpy{Follower: n.follower, store: n.store}
 	s := n.sequencer(sequencer.Config{Composer: comp, Announcements: n.signer()}, spy)
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Equal(t, uint64(6), n.head().Number.Uint64())
 	require.Equal(t, []bool{true}, spy.announced, "the composer's block is announced before it is the head")
 	require.Equal(t, [][]uint64{nil}, spy.below, "and none below it")
@@ -346,7 +346,7 @@ func TestRecordSubstitute(t *testing.T) {
 	// sibling, so the two differ.
 	comp := &composer{t: t, chain: n.chain, mirror: mirror, coinbase: common.Address{9}}
 	s := n.sequencer(sequencer.Config{Composer: comp, Announcements: n.signer()}, n.follower)
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: n.genesis.Time + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	failed := n.head()
 	require.Equal(t, n.signed(6), n.announced(6))
 

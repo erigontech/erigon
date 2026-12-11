@@ -100,9 +100,9 @@ type Composed struct {
 // SyncSlotComposer composes the Sync blocks of a sequencer's slots.
 type SyncSlotComposer interface {
 	// ComposeSyncSlot answers for the Sync block on parent with timestamp
-	// ts, its batch aimed at L1 block target, zero for the next one
-	// available.
-	ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, target uint64, mode Mode) Composed
+	// ts, its batch built on L1 block l1Parent and aimed at the next one,
+	// or in ModeEmpty at the next one available.
+	ComposeSyncSlot(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) Composed
 	// SyncCommitted takes the Sync block committed for the slot composed
 	// last, on the sequencer's goroutine before its next trigger and outside
 	// the follower's loop; the composer posts its batch here. The block's
@@ -317,7 +317,7 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 	}
 	c := s.cfg.Timing.Compose(head.Number.Uint64(), slot.Height, MaxCatchup)
 	s.logger.Info("[eez] Sync slot", "event", "eez.sequencer.sync_slot.composition", "head", head.Number.Uint64(), "height", slot.Height,
-		"time", slot.Time, "l1Head", slot.L1Head, "shape", c.Shape, "live", c.Live, "future", c.Future)
+		"time", slot.Time, "l1Head", slot.L1Head.Number, "shape", c.Shape, "live", c.Live, "future", c.Future)
 	s.statusMu.Lock()
 	s.status.SyncHeight = slot.Height
 	s.statusMu.Unlock()
@@ -328,7 +328,7 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 		if head, err = s.catchup(ctx, head, c.Live); err != nil {
 			return err
 		}
-		return s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head+1, ModeCatchup)
+		return s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head, ModeCatchup)
 	case Slot:
 		if head, err = s.produceN(ctx, Live, head, c.Live, true); err != nil || head == nil {
 			return err
@@ -345,13 +345,13 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 			s.offGridSkip("parent + L2 block time is not the slot's timestamp", "head", head.Number.Uint64(), "expected", next, "time", slot.Time)
 			return nil
 		}
-		mode, target := ModeSteady, slot.L1Head+1
+		mode := ModeSteady
 		if s.late(slot.Time) {
-			mode, target = ModeEmpty, 0
+			mode = ModeEmpty
 			s.logger.Warn("[eez] Sync slot too late for the next L1 block", "event", "eez.sequencer.sync_slot.deferred_late",
-				"height", slot.Height, "time", slot.Time, "l1Head", slot.L1Head)
+				"height", slot.Height, "time", slot.Time, "l1Head", slot.L1Head.Number)
 		}
-		return s.syncBlock(ctx, head, slot.Time, target, mode)
+		return s.syncBlock(ctx, head, slot.Time, slot.L1Head, mode)
 	}
 	return nil
 }
@@ -434,11 +434,11 @@ func (s *Sequencer) late(ts uint64) bool {
 // syncBlock commits the Sync block on parent: the composer's, else one from
 // the pool, empty when the composer asks or for a slot too late, and hands it
 // to the composer.
-func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts, target uint64, mode Mode) error {
+func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) error {
 	var answer Composed
 	c := s.cfg.Composer
 	if c != nil {
-		answer = c.ComposeSyncSlot(ctx, parent, ts, target, mode)
+		answer = c.ComposeSyncSlot(ctx, parent, ts, l1Parent, mode)
 	}
 	var (
 		sync *types.Header

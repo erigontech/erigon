@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
+	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -54,7 +55,9 @@ var errNoRoom = errors.New("no room behind the window")
 type CrossChain struct {
 	Pool *HeldPool
 	// L1 reads L1's state at a block, L1Config is its chain configuration,
-	// L1Hash returns its canonical block hashes, Manager is EEZ on it.
+	// L1Head returns the L1 node's best block, L1Hash its canonical block
+	// hashes; Manager is EEZ on it.
+	L1Head   func(ctx context.Context) (*l1.Header, error)
 	L1       l1.States
 	L1Config *chain.Config
 	L1Hash   func(ctx context.Context, number uint64) (common.Hash, error)
@@ -117,8 +120,12 @@ type effects struct {
 // with the rest of its chain, out of the drain's count, and so does one only
 // a lighter window has room for, in the count, while others behind it
 // compose. An outbound transaction popped after a trigger ran waits for the
-// next slot, in the count. Nil when none composes.
-func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, target, ts uint64) *effects {
+// next slot, in the count. Nil when none composes, or when the L1 node's
+// best block is not l1Parent, the block the bundle is built on.
+func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64) *effects {
+	if !c.onL1Parent(ctx, l1Parent) {
+		return nil
+	}
 	k := &composition{c: c, ctx: ctx, fx: &effects{}}
 	queued := c.x.Pool.Len()
 	k.pop(c.x.MaxTxs)
@@ -135,9 +142,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		if err != nil {
 			return err
 		}
-		if fx.anchor, err = c.x.L1Hash(ctx, target-1); err != nil {
-			return err
-		}
+		fx.anchor = l1Parent.Hash
 		return c.x.L1.ViewState(ctx, fx.anchor, func(anchor *types.Header, reader state.StateReader) error {
 			blockHash := func(n uint64) (common.Hash, error) { return c.x.L1Hash(ctx, n) }
 			k.src = NewSource(c.x.L1Config, child(c.x.L1Config, anchor, ts), reader, blockHash, c.x.Manager, protocol.MainnetRollupID)
@@ -295,6 +300,23 @@ func failed(err error) *composepb.Outcome {
 // blockRef names Sync block hash at height n.
 func blockRef(n uint64, hash common.Hash) *composepb.BlockRef {
 	return &composepb.BlockRef{Number: &n, Hash: hash[:]}
+}
+
+// onL1Parent reports whether the L1 node's best block is p: composed on
+// another, the bundle would not land on its target.
+func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+	head, err := c.x.L1Head(ctx)
+	if err == nil && head.Number == p.Number && head.Hash == p.Hash {
+		return true
+	}
+	args := []any{"event", "eez.composer.l1_parent.unavailable", "number", p.Number, "hash", p.Hash}
+	if err != nil {
+		args = append(args, "err", err)
+	} else {
+		args = append(args, "head", head.Number, "headHash", head.Hash)
+	}
+	c.logger.Warn("[eez] L1 parent is not the L1 node's best block, nothing drained", args...)
+	return false
 }
 
 // unbuildable is a composition the settlement cannot build a batch of,
