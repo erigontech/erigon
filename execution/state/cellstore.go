@@ -18,46 +18,29 @@ package state
 
 import (
 	"sync/atomic"
-
-	"github.com/erigontech/erigon/common/dbg"
-	"github.com/tidwall/btree"
 )
-
-// cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a flat
-// sorted slice. A flat slice is the fastest representation for the floor-read hot path at every
-// realistic size (contiguous binary search beats btree pointer-chasing, and a plain atomic load
-// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so production — where a
-// per-block path holds only a handful of versions — stays on it, lock-free. The threshold only
-// keeps a pathologically long path O(log n) by promoting it to a btree; that never fires in
-// production. Tunable (CELL_LINEAR_MAX).
-var cellLinearMax = dbg.EnvInt("CELL_LINEAR_MAX", 256)
 
 const cellInitCap = 4
 
 // cellSnap is the published state of one account path's cells, ordered by TxIndex ascending. It
 // is the cellStore's only representation — the store is just an atomic pointer to it. idx/cells
 // are a shared backing array sized to capacity; n is the live length, so the live cells are
-// idx[:n]/cells[:n]. Above cellLinearMax a btree replaces the flat slice. Readers load the snap
-// and then its length with no lock.
+// idx[:n]/cells[:n]. Readers load the snap and then its length with no lock.
 //
-// The common mutation, appending a higher-txIdx cell, extends the snap in place: it writes the
-// next backing slot and then releases n (n.Store). A reader that has not yet observed the new n
-// cannot read the slot — it is invisible until the length moves — so the append needs no copy and
-// no new snap. Every other mutation (grow past capacity, middle insert, same-txIdx replace,
-// delete, promote) publishes a fresh snap, leaving the one older readers hold untouched.
+// Appending a higher-txIdx cell writes the next backing slot and then releases n (n.Store): a
+// reader that has not yet observed the new n cannot read the slot. Replacing the cell at a live
+// txIdx stores into its slot: a reader sees the old cell or the new one, as if it read just before
+// or just after the write. Only a middle insert, a delete and growing past capacity publish a
+// fresh snap, leaving the one older readers hold untouched.
 type cellSnap[T any] struct {
 	idx   []int
-	cells []*WriteCell[T]
+	cells []atomic.Pointer[WriteCell[T]]
 	n     atomic.Int64
-	tree  *btree.Map[int, *WriteCell[T]]
 }
 
 func (s *cellSnap[T]) length() int {
 	if s == nil {
 		return 0
-	}
-	if s.tree != nil {
-		return s.tree.Len()
 	}
 	return int(s.n.Load())
 }
@@ -119,208 +102,118 @@ func (s *cellStore[T]) Get(txIdx int) (*WriteCell[T], bool) {
 	if snap == nil {
 		return nil, false
 	}
-	if snap.tree != nil {
-		return snap.tree.Get(txIdx)
-	}
 	n := int(snap.n.Load())
 	if i, ok := linearAt(snap.idx[:n], txIdx); ok {
-		return snap.cells[i], true
+		return snap.cells[i].Load(), true
 	}
 	return nil, false
 }
 
 // Scan walks every cell in ascending index order, calling iter until it returns false.
-// Matches btree.Map[int,*WriteCell[T]].Scan.
 func (s *cellStore[T]) Scan(iter func(k int, v *WriteCell[T]) bool) {
 	snap := s.pub.Load()
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Scan(iter)
-		return
-	}
 	n := int(snap.n.Load())
 	for i := range n {
-		if !iter(snap.idx[i], snap.cells[i]) {
+		if !iter(snap.idx[i], snap.cells[i].Load()) {
 			return
 		}
 	}
 }
 
 // Descend walks every cell with index <= pivot in descending index order, calling iter until it
-// returns false. Matches btree.Map[int,*WriteCell[T]].Descend.
+// returns false.
 func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool) {
 	snap := s.pub.Load()
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Descend(pivot, iter)
-		return
-	}
 	n := int(snap.n.Load())
 	for i := linearFloor(snap.idx[:n], pivot); i >= 0; i-- {
-		if !iter(snap.idx[i], snap.cells[i]) {
+		if !iter(snap.idx[i], snap.cells[i].Load()) {
 			return
 		}
 	}
 }
 
 // Set inserts or replaces the cell at txIdx. Caller holds the account write lock. When a
-// higher-incarnation cell replaces one at the same txIdx the old cell is orphaned (readers holding
-// an earlier snapshot keep seeing it), so it is marked superseded — the signal mark() uses to
-// still reject a stale mark the old in-place incarnation bump used to catch.
+// higher-incarnation cell replaces one at the same txIdx the old cell is orphaned (a reader that
+// loaded it keeps it), so it is marked superseded — the signal mark() uses to still reject a stale
+// mark the old in-place incarnation bump used to catch.
 func (s *cellStore[T]) Set(txIdx int, c *WriteCell[T]) {
 	cur := s.pub.Load()
-	if cur != nil && cur.tree != nil {
-		if old, ok := cur.tree.Get(txIdx); ok && c.loadInc() > old.loadInc() {
-			old.state.Or(supersededCell)
-		}
-		nt := cur.tree.Copy()
-		nt.Set(txIdx, c)
-		s.pub.Store(&cellSnap[T]{tree: nt})
-		return
-	}
-
+	n := cur.length()
 	var idx []int
-	var cells []*WriteCell[T]
-	n := 0
 	if cur != nil {
-		idx, cells, n = cur.idx, cur.cells, int(cur.n.Load())
+		idx = cur.idx
 	}
 
 	i, found := linearAt(idx[:n], txIdx)
 	if found {
-		// Replace a live position: readers scan index i, so copy rather than mutate in place.
-		if c.loadInc() > cells[i].loadInc() {
-			cells[i].state.Or(supersededCell)
+		if old := cur.cells[i].Load(); c.loadInc() > old.loadInc() {
+			old.state.Or(supersededCell)
 		}
-		ncells := make([]*WriteCell[T], len(cells))
-		copy(ncells, cells)
-		ncells[i] = c
-		s.publish(idx, ncells, n)
+		cur.cells[i].Store(c)
 		return
 	}
-
+	if i == n && cur != nil && n < len(idx) {
+		idx[n] = txIdx
+		cur.cells[n].Store(c)
+		cur.n.Store(int64(n + 1))
+		return
+	}
+	// Grow past capacity or insert in the middle: copy into a fresh backing with txIdx at i.
+	ncap := max(len(idx), n+1)
 	if i == n {
-		if n+1 > cellLinearMax {
-			s.promoteAppend(idx[:n], cells[:n], txIdx, c)
-			return
-		}
-		if cur != nil && n < len(idx) {
-			// Append in place: write the slot, then release n. The new cell is invisible to a
-			// reader until it observes the moved length, and no reader scans a slot past n, so no
-			// copy and no new snap are needed.
-			idx[n] = txIdx
-			cells[n] = c
-			cur.n.Store(int64(n + 1))
-			return
-		}
-		// Grow the backing (or allocate the first one), copying the live prefix.
-		ncap := growCap(len(idx), n+1)
-		nidx := make([]int, ncap)
-		ncells := make([]*WriteCell[T], ncap)
-		copy(nidx, idx[:n])
-		copy(ncells, cells[:n])
-		nidx[n] = txIdx
-		ncells[n] = c
-		s.publish(nidx, ncells, n+1)
-		return
+		ncap = max(len(idx)*2, cellInitCap)
 	}
-
-	// Middle insert: shift the live tail up, into a fresh backing.
-	if n+1 > cellLinearMax {
-		nidx := make([]int, n+1)
-		ncells := make([]*WriteCell[T], n+1)
-		copy(nidx, idx[:i])
-		copy(ncells, cells[:i])
-		nidx[i], ncells[i] = txIdx, c
-		copy(nidx[i+1:], idx[i:n])
-		copy(ncells[i+1:], cells[i:n])
-		s.promote(nidx, ncells)
-		return
+	ns := &cellSnap[T]{idx: make([]int, ncap), cells: make([]atomic.Pointer[WriteCell[T]], ncap)}
+	copy(ns.idx, idx[:i])
+	copy(ns.idx[i+1:], idx[i:n])
+	ns.idx[i] = txIdx
+	for j := range i {
+		ns.cells[j].Store(cur.cells[j].Load())
 	}
-	ncap := growCap(len(idx), n+1)
-	nidx := make([]int, ncap)
-	ncells := make([]*WriteCell[T], ncap)
-	copy(nidx, idx[:i])
-	copy(ncells, cells[:i])
-	nidx[i], ncells[i] = txIdx, c
-	copy(nidx[i+1:], idx[i:n])
-	copy(ncells[i+1:], cells[i:n])
-	s.publish(nidx, ncells, n+1)
-}
-
-// publish stores a fresh linear snap over backing idx/cells with live length n.
-func (s *cellStore[T]) publish(idx []int, cells []*WriteCell[T], n int) {
-	ns := &cellSnap[T]{idx: idx, cells: cells}
-	ns.n.Store(int64(n))
+	ns.cells[i].Store(c)
+	for j := i; j < n; j++ {
+		ns.cells[j+1].Store(cur.cells[j].Load())
+	}
+	ns.n.Store(int64(n + 1))
 	s.pub.Store(ns)
-}
-
-// growCap doubles the backing capacity (from a small floor), clamped to need and cellLinearMax.
-func growCap(old, need int) int {
-	return max(min(max(old*2, cellInitCap), cellLinearMax), need)
-}
-
-// promote moves the store from the flat slice to a btree once the path grows past cellLinearMax.
-// Caller holds the write lock. Never fires in production.
-func (s *cellStore[T]) promote(idx []int, cells []*WriteCell[T]) {
-	tree := &btree.Map[int, *WriteCell[T]]{}
-	for i := range idx {
-		tree.Set(idx[i], cells[i])
-	}
-	s.pub.Store(&cellSnap[T]{tree: tree})
-}
-
-// promoteAppend promotes with one extra highest cell appended. Never fires in production.
-func (s *cellStore[T]) promoteAppend(idx []int, cells []*WriteCell[T], txIdx int, c *WriteCell[T]) {
-	nidx := make([]int, len(idx)+1)
-	ncells := make([]*WriteCell[T], len(cells)+1)
-	copy(nidx, idx)
-	copy(ncells, cells)
-	nidx[len(idx)], ncells[len(cells)] = txIdx, c
-	s.promote(nidx, ncells)
 }
 
 // Delete removes the cell at txIdx if present. Caller holds the account write lock.
 func (s *cellStore[T]) Delete(txIdx int) {
 	cur := s.pub.Load()
-	if cur == nil {
+	n := cur.length()
+	if n == 0 {
 		return
 	}
-	if cur.tree != nil {
-		nt := cur.tree.Copy()
-		nt.Delete(txIdx)
-		s.pub.Store(&cellSnap[T]{tree: nt})
-		return
-	}
-	n := int(cur.n.Load())
 	i, found := linearAt(cur.idx[:n], txIdx)
 	if !found {
 		return
 	}
-	nidx := make([]int, n-1)
-	ncells := make([]*WriteCell[T], n-1)
-	copy(nidx, cur.idx[:i])
-	copy(ncells, cur.cells[:i])
-	copy(nidx[i:], cur.idx[i+1:n])
-	copy(ncells[i:], cur.cells[i+1:n])
-	s.publish(nidx, ncells, n-1)
+	ns := &cellSnap[T]{idx: make([]int, n-1), cells: make([]atomic.Pointer[WriteCell[T]], n-1)}
+	copy(ns.idx, cur.idx[:i])
+	copy(ns.idx[i:], cur.idx[i+1:n])
+	for j := range i {
+		ns.cells[j].Store(cur.cells[j].Load())
+	}
+	for j := i + 1; j < n; j++ {
+		ns.cells[j-1].Store(cur.cells[j].Load())
+	}
+	ns.n.Store(int64(n - 1))
+	s.pub.Store(ns)
 }
 
 // reset returns the store to empty so its AccountEntry can back a different address next block.
-// The flat backing is kept (length 0, capacity reused); a btree snapshot is dropped. Called at
-// block end (both applied and committed), so no reader holds the snapshot and setting the live
-// length to zero in place is safe.
+// The backing is kept (length 0, capacity reused). Called at block end (both applied and
+// committed), so no reader holds the snapshot and setting the live length to zero in place is safe.
 func (s *cellStore[T]) reset() {
 	cur := s.pub.Load()
 	if cur == nil {
-		return
-	}
-	if cur.tree != nil {
-		s.pub.Store(nil)
 		return
 	}
 	// Harvest the live cells into the free-list for reuse and nil the backing slots so the dead
@@ -328,9 +221,9 @@ func (s *cellStore[T]) reset() {
 	// recycles the write-sets, clearing every VersionedWrite.cell, at the block seam).
 	n := int(cur.n.Load())
 	for i := range n {
-		*cur.cells[i] = WriteCell[T]{}
-		s.free = append(s.free, cur.cells[i])
-		cur.cells[i] = nil
+		c := cur.cells[i].Swap(nil)
+		*c = WriteCell[T]{}
+		s.free = append(s.free, c)
 	}
 	cur.n.Store(0)
 }

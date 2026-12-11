@@ -71,15 +71,18 @@ func TestCellStoreBasic(t *testing.T) {
 	require.Equal(t, 1, s.Len())
 }
 
-func TestCellStorePromotesPastBackstop(t *testing.T) {
+// longPath is a path written by most txs of a large block, such as a busy sender.
+const longPath = 1000
+
+func TestCellStoreLongPath(t *testing.T) {
 	var s cellStore[int]
-	for i := range cellLinearMax + 10 {
+	for i := range longPath + 10 {
 		s.Set(i, cell(0, i))
 	}
-	require.Equal(t, cellLinearMax+10, s.Len())
-	c, ok := s.Get(cellLinearMax + 5)
+	require.Equal(t, longPath+10, s.Len())
+	c, ok := s.Get(longPath + 5)
 	require.True(t, ok)
-	require.Equal(t, cellLinearMax+5, c.Value)
+	require.Equal(t, longPath+5, c.Value)
 }
 
 // After the backing has grown, reset keeps it (length 0, capacity retained) and re-appending the
@@ -88,7 +91,7 @@ func TestCellStorePromotesPastBackstop(t *testing.T) {
 // allocation is measured.
 func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 	var s cellStore[int]
-	cells := make([]*WriteCell[int], cellLinearMax)
+	cells := make([]*WriteCell[int], longPath)
 	for i := range cells {
 		cells[i] = cell(0, i)
 	}
@@ -103,7 +106,7 @@ func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs, "re-appending within retained capacity must not allocate")
-	require.Equal(t, cellLinearMax, s.Len())
+	require.Equal(t, longPath, s.Len())
 }
 
 // With WriteCells pooled, a full write cycle — draw a cell from the store, fill it, append —
@@ -111,7 +114,7 @@ func TestCellStoreAppendInPlaceZeroAlloc(t *testing.T) {
 // draws them back, and the append stays in place.
 func TestCellStoreWriteCellPooledZeroAlloc(t *testing.T) {
 	var s cellStore[int]
-	for i := range cellLinearMax {
+	for i := range longPath {
 		c := s.newCell()
 		c.Value = i
 		s.Set(i, c)
@@ -120,17 +123,17 @@ func TestCellStoreWriteCellPooledZeroAlloc(t *testing.T) {
 
 	allocs := testing.AllocsPerRun(50, func() {
 		s.reset()
-		for i := range cellLinearMax {
+		for i := range longPath {
 			c := s.newCell()
 			c.Value = i
 			s.Set(i, c)
 		}
 	})
 	require.Zero(t, allocs, "pooled cells plus in-place append must not allocate")
-	require.Equal(t, cellLinearMax, s.Len())
+	require.Equal(t, longPath, s.Len())
 }
 
-// A lock-free reader scanning the store while a writer appends and promotes must never
+// A lock-free reader scanning the store while a writer appends and replaces must never
 // race or tear. Run under -race.
 func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {
 	var s cellStore[int]
@@ -139,8 +142,9 @@ func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 1; i < cellLinearMax*2; i++ {
+		for i := 1; i < longPath*2; i++ {
 			s.Set(i, cell(0, i))
+			s.Set(i/2, cell(1, i))
 		}
 	}()
 
@@ -157,4 +161,21 @@ func TestCellStoreLockFreeReadUnderWrite(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Re-running a tx replaces its cell in place: no new snap, no copy of the path.
+func TestCellStoreReplaceInPlaceZeroAlloc(t *testing.T) {
+	var s cellStore[int]
+	for i := range longPath {
+		s.Set(i, cell(0, i))
+	}
+	snap := s.pub.Load()
+	next := cell(1, -1)
+	allocs := testing.AllocsPerRun(50, func() { s.Set(longPath/2, next) })
+	require.Zero(t, allocs)
+	require.Same(t, snap, s.pub.Load())
+	c, ok := s.Get(longPath / 2)
+	require.True(t, ok)
+	require.Equal(t, -1, c.Value)
+	require.Equal(t, longPath, s.Len())
 }
