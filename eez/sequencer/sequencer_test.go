@@ -1242,7 +1242,7 @@ func TestFullCatchupSettlesInChunks(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	prover := &chunkProver{}
-	c := composer.New(composer.Config{
+	c := composer.NewSettlement(composer.Config{
 		Batcher: &composer.Batcher{RollupID: cc.L2.(*config.L2Config).RollupID, ProofSystems: []common.Address{{0xab}}, Signer: types.LatestSignerForChainID(cc.ChainID)},
 		K:       k, MaxBlocks: composer.GridCap(300, k), MaxGas: composer.MaxPostBatchGas, Proof: time.Second,
 	}, h.chain, noWitnesses{}, prover, &chunkPoster{key: key},

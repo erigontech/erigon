@@ -51,7 +51,7 @@ import (
 )
 
 func TestDecide(t *testing.T) {
-	c := &Composer{cfg: Config{K: 4, MaxBlocks: 8}}
+	c := &Settlement{cfg: Config{K: 4, MaxBlocks: 8}}
 	const ts, target = 1000, 50
 	for _, r := range []struct {
 		name         string
@@ -307,7 +307,7 @@ type harness struct {
 	poster *testPoster
 	cursor atomic.Uint64
 	final  atomic.Uint64
-	c      *Composer
+	c      *Settlement
 	// l1Final is L1's last finalized block.
 	l1Final atomic.Uint64
 	// rewound are the blocks headTo moved the head back to.
@@ -331,7 +331,7 @@ func newHarness(t *testing.T, chain *testChain, maxBlocks uint64, node Receipts)
 		h.rewound = append(h.rewound, hash)
 		return nil
 	}
-	h.c = New(cfg, chain, witnessStore{}, h.prover, h.poster, obs, h.cursor.Load, h.final.Load, h.l1Final.Load, headTo, log.New())
+	h.c = NewSettlement(cfg, chain, witnessStore{}, h.prover, h.poster, obs, h.cursor.Load, h.final.Load, h.l1Final.Load, headTo, log.New())
 	t.Cleanup(h.c.Close)
 	return h
 }
@@ -1828,7 +1828,7 @@ func (l *logLines) String() string {
 	return l.buf.String()
 }
 
-func captureLogs(c *Composer) *logLines {
+func captureLogs(c *Settlement) *logLines {
 	lines := &logLines{}
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(lines, log.TerminalFormatNoColor()))

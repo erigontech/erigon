@@ -334,7 +334,7 @@ const registrationTimeout = 5 * time.Second
 // newComposer returns the composer settling the blocks of chain, whose
 // witnesses are in witnesses, from the derivation state of f; stop releases
 // it once the sequencer has stopped.
-func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.SequencerConfig, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (comp *composer.Composer, stop func(), cross func(*sequencer.Sequencer) ([]front, error), pool *composer.HeldPool, err error) {
+func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.SequencerConfig, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (comp *composer.Settlement, stop func(), cross func(*sequencer.Sequencer) ([]front, error), pool *composer.HeldPool, err error) {
 	c := cfg.Composer
 	l2 := chainConfig.L2.(*config.L2Config)
 	node, err := l1.DialRPC(ctx, c.L1, logger)
@@ -403,7 +403,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 			return crossChain(ctx, comp, seq, f, pool, c, chainConfig, engine, chain, node, logger)
 		}
 	}
-	comp = composer.New(composer.Config{
+	comp = composer.NewSettlement(composer.Config{
 		Batcher:   &composer.Batcher{RollupID: l2.RollupID, ProofSystems: proofSystems, Signer: types.LatestSignerForChainID(chainConfig.ChainID)},
 		K:         k,
 		MaxBlocks: composer.GridCap(c.MaxBlocks, k),
@@ -428,7 +428,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 // crossChain has comp compose the transactions pool holds on the Sync
 // blocks of seq, and returns the fronts holding them: the L1 front, whose
 // transactions call into the chain, and the L2 front, whose call L1.
-func crossChain(ctx context.Context, comp *composer.Composer, seq *sequencer.Sequencer, f *follower.Follower, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
+func crossChain(ctx context.Context, comp *composer.Settlement, seq *sequencer.Sequencer, f *follower.Follower, pool *composer.HeldPool, c *eez.ComposerConfig, chainConfig *chain.Config, engine rules.Engine,
 	l2chain *deriver.ExecChain, node *l1.RPC, logger log.Logger,
 ) ([]front, error) {
 	l2 := chainConfig.L2.(*config.L2Config)
@@ -739,7 +739,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		var cross func(*sequencer.Sequencer) ([]front, error)
 		var held func(common.Hash) bool
 		if cfg.Sequencer.Composer != nil {
-			var c *composer.Composer
+			var c *composer.Settlement
 			var pool *composer.HeldPool
 			if c, stopComposer, cross, pool, err = newComposer(ctx, chainConfig, cfg.Sequencer, chain, witnesses, f, logger); err != nil {
 				closeStores()

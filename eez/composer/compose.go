@@ -82,7 +82,7 @@ type CrossChain struct {
 }
 
 // CrossChain has steady slots carry the held transactions' effects.
-func (c *Composer) CrossChain(x *CrossChain) {
+func (c *Settlement) CrossChain(x *CrossChain) {
 	if x.MaxTxs <= 0 {
 		x.MaxTxs = defaultMaxTxs
 	}
@@ -124,7 +124,7 @@ type effects struct {
 // next slot, in the count. The drain charges against budget, the slot's
 // batch's. Nil when none composes, or when the L1 node's best block is not
 // l1Parent, the block the bundle is built on.
-func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
+func (c *Settlement) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
 	if !c.onL1Parent(ctx, l1Parent) {
 		return nil
 	}
@@ -275,7 +275,7 @@ func blockRef(n uint64, hash common.Hash) *composepb.BlockRef {
 
 // onL1Parent reports whether the L1 node's best block is p: composed on
 // another, the bundle would not land on its target.
-func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+func (c *Settlement) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	head, err := c.x.L1Head(ctx)
 	if err == nil && head.Number == p.Number && head.Hash == p.Hash {
 		return true
@@ -331,9 +331,9 @@ var errPostersTrigger = errors.New("held transaction sent by the poster")
 
 // postersTrigger refuses re's batch for a trigger the poster sent: the
 // posting takes the poster's next nonce, so the bundle never runs both.
-func (c *Composer) postersTrigger(re *richEffects) error {
+func (s *Settlement) postersTrigger(re *richEffects) error {
 	for _, tx := range re.txs {
-		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND && bytes.Equal(tx.GetSender(), c.cfg.Poster[:]) {
+		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND && bytes.Equal(tx.GetSender(), s.cfg.Poster[:]) {
 			hash := common.BytesToHash(tx.GetHash())
 			return &refusal{culprit: hash, err: fmt.Errorf("%w: %x", errPostersTrigger, hash)}
 		}
@@ -383,15 +383,15 @@ func (re *richEffects) culprit(r prove.Refused, batch *protocol.ProofSystemBatch
 // refused returns err, the provers' refusal of e's window naming r, as a
 // refusal for the held transaction r names, or as it is when r does not
 // match the request.
-func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffects, batch *protocol.ProofSystemBatch) error {
+func (s *Settlement) refused(err error, r prove.Refused, e emission, re *richEffects, batch *protocol.ProofSystemBatch) error {
 	culprit, cerr := re.culprit(r, batch)
 	switch {
 	case errors.Is(cerr, errUnresolved):
-		c.logger.Error("[eez] refused effect matches no held transaction, all are charged", "event", "eez.composer.prover.actionable_unresolved",
+		s.logger.Error("[eez] refused effect matches no held transaction, all are charged", "event", "eez.composer.prover.actionable_unresolved",
 			"sync", e.sync, "refused", r)
 		return err
 	case cerr != nil:
-		c.logger.Error("[eez] refused effect does not match the request, all are charged", "event", "eez.composer.prover.actionable_invalid",
+		s.logger.Error("[eez] refused effect does not match the request, all are charged", "event", "eez.composer.prover.actionable_invalid",
 			"sync", e.sync, "refused", r, "err", cerr)
 		return err
 	}
@@ -402,15 +402,15 @@ func (c *Composer) refused(err error, r prove.Refused, e emission, re *richEffec
 // the sequencer commits it, and returns it as the settlement reads it: one
 // ready past the proof start, malformed or carrying a trigger the poster
 // sent is refused.
-func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*richEffects, error) {
-	if start := time.Unix(int64(ts), 0).Add(-c.cfg.Slack - c.cfg.Proof); !c.now().Before(start) {
+func (s *Settlement) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*richEffects, error) {
+	if start := time.Unix(int64(ts), 0).Add(-s.cfg.Slack - s.cfg.Proof); !s.now().Before(start) {
 		return nil, fmt.Errorf("%w: Sync block %d ready past the proof start", prove.ErrTooLate, e.sync)
 	}
-	re, err := readRich(rich, c.cfg.Batcher.RollupID)
+	re, err := readRich(rich, s.cfg.Batcher.RollupID)
 	if err != nil {
 		return nil, &unbuildable{err}
 	}
-	if err := c.postersTrigger(re); err != nil {
+	if err := s.postersTrigger(re); err != nil {
 		return nil, err
 	}
 	return re, nil
@@ -419,27 +419,27 @@ func (c *Composer) take(e emission, rich *composepb.RichSyncBlock, ts uint64) (*
 // stageEffects builds, proves and signs the batch of e, whose rich Sync
 // block is imported and not yet committed: e then carries the bundle
 // SyncCommitted sends once the block commits.
-func (c *Composer) stageEffects(ctx context.Context, e *emission) error {
+func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 	re := e.re
-	block, w, err := c.windowBlock(ctx, e.sync)
+	block, w, err := s.windowBlock(ctx, e.sync)
 	if err != nil {
 		return err
 	}
 	if block.Hash() != re.block.Hash() {
 		return fmt.Errorf("block %d is not the imported one", e.sync)
 	}
-	candidates, err := Candidates(c.x.L2Config, c.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
+	candidates, err := Candidates(s.x.L2Config, s.x.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
 	if errors.Is(err, ErrFailedEffect) {
 		return &unbuildable{err}
 	}
 	if err != nil {
 		return err
 	}
-	blocks, err := c.blocks(ctx, e.cursor, e.sync)
+	blocks, err := s.blocks(ctx, e.cursor, e.sync)
 	if err != nil {
 		return err
 	}
-	batch, err := c.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
+	batch, err := s.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
 	if err != nil {
 		return &unbuildable{err}
 	}
@@ -447,24 +447,24 @@ func (c *Composer) stageEffects(ctx context.Context, e *emission) error {
 	if err != nil {
 		return &unbuildable{err}
 	}
-	if gas > c.cfg.MaxGas {
-		return &unbuildable{fmt.Errorf("%w: %d over %d", errOverBudget, gas, c.cfg.MaxGas)}
+	if gas > s.cfg.MaxGas {
+		return &unbuildable{fmt.Errorf("%w: %d over %d", errOverBudget, gas, s.cfg.MaxGas)}
 	}
-	anchor, err := c.anchor(ctx, blocks[0])
+	anchor, err := s.anchor(ctx, blocks[0])
 	if err != nil {
 		return err
 	}
-	start := time.Unix(int64(e.target.Time), 0).Add(-c.cfg.Slack - c.cfg.Proof)
+	start := time.Unix(int64(e.target.Time), 0).Add(-s.cfg.Slack - s.cfg.Proof)
 	w2 := &prove.Window{
-		RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: e.cursor + 1, To: e.sync, Hashes: blockHashes(blocks), Block: c.windowBlock,
+		RollupID: s.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: e.cursor + 1, To: e.sync, Hashes: blockHashes(blocks), Block: s.windowBlock,
 		L1Parent: re.l1Parent, Time: re.l1Time,
 	}
-	atts, err := c.prover.ProveBy(ctx, w2, start, c.cfg.Proof)
+	atts, err := s.prover.ProveBy(ctx, w2, start, s.cfg.Proof)
 	if err != nil {
 		switch charged := prove.Charged(err); {
 		case charged:
 			if r, ok := prove.Refusal(err); ok {
-				err = c.refused(err, r, *e, re, batch)
+				err = s.refused(err, r, *e, re, batch)
 			}
 			err = &proverFailure{err: err, charged: true}
 		case !errors.Is(err, prove.ErrTooLate):
@@ -478,8 +478,8 @@ func (c *Composer) stageEffects(ctx context.Context, e *emission) error {
 	if err != nil {
 		return &unbuildable{err}
 	}
-	sctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
-	tx, err := c.poster.Sign(sctx, input, c.cfg.MaxGas)
+	sctx, cancel := context.WithTimeout(ctx, s.cfg.L1Read)
+	tx, err := s.poster.Sign(sctx, input, s.cfg.MaxGas)
 	cancel()
 	if err != nil {
 		return err

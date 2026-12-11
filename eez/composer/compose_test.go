@@ -106,7 +106,7 @@ type crossFixture struct {
 	l1     *memL1
 	key    *ecdsa.PrivateKey
 	pool   *HeldPool
-	c      *Composer
+	c      *Settlement
 	// witnesses, when set, replaces the window's store; rewound records
 	// the heads the composer moves back to.
 	witnesses Witnesses
@@ -193,7 +193,7 @@ func newCrossFixture(t *testing.T) *crossFixture {
 	require.NoError(t, err)
 	poster := &testPoster{key: posterKey}
 	none := func() uint64 { return 0 }
-	f.c = New(Config{MaxGas: MaxPostBatchGas, Batcher: devnetBatcher(w.batch.ProofSystems[0])}, nil, nil, nil, poster, nil, none, none, none, nil, log.New())
+	f.c = NewSettlement(Config{MaxGas: MaxPostBatchGas, Batcher: devnetBatcher(w.batch.ProofSystems[0])}, nil, nil, nil, poster, nil, none, none, none, nil, log.New())
 	t.Cleanup(f.c.Close)
 	f.c.CrossChain(&CrossChain{
 		Pool: f.pool, L1: f.l1, L1Config: chain.TestChainOsakaConfig, Manager: protocol.EEZL2Address,
@@ -1701,9 +1701,9 @@ func (f *crossFixture) assembled(t *testing.T, txs []types.Transaction) (*types.
 	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil), receipts
 }
 
-// poster returns a composer of the window's chain, cursor at its first
+// poster returns a settlement of the window's chain, cursor at its first
 // block's parent, with sync as its Sync block when set.
-func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *testProver, *testPoster, windowChain) {
+func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Settlement, *testProver, *testPoster, windowChain) {
 	t.Helper()
 	fw, err := testfixtures.LoadWindow("captured-devnet-window-468")
 	require.NoError(t, err)
@@ -1738,7 +1738,7 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *test
 		f.rewound = append(f.rewound, hash)
 		return nil
 	}
-	c := New(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, func() uint64 { return 0 }, headTo, log.New())
+	c := NewSettlement(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, func() uint64 { return 0 }, headTo, log.New())
 	t.Cleanup(c.Close)
 	// The window's slot is a minute away.
 	c.now = func() time.Time { return time.Unix(int64(f.w.sync.Time())-60, 0) }
