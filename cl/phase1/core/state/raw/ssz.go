@@ -210,6 +210,7 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		return fmt.Errorf("unknown state version %d", version)
 	}
 	b.version = clparams.StateVersion(version)
+	b.invalidateTargetBalances()
 	if length < int(b.baseOffsetSSZ()) {
 		return fmt.Errorf("[BeaconState] err: %w", ssz.ErrLowBufferSize)
 	}
