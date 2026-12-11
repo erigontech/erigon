@@ -415,8 +415,6 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	})
 }
 
-// executionHashMarkedInvalid checks retained and in-flight verdicts as well as the
-// status cache, which can evict a hash while its INVALID verdict still applies.
 func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.Hash) bool {
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		return true
