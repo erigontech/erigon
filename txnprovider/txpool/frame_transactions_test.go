@@ -1077,7 +1077,9 @@ func TestFramePoolBatchReplacements(t *testing.T) {
 				replacement = encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, tc.feePerGas, 21_000))
 				next = framePoolSlot(t, sender, 1, 2, uint256.Int{1})
 			}
-			wantCalls = append(wantCalls, common.Hash(next.IDHash))
+			if tc.wantNext != txpoolcfg.InvalidFrame {
+				wantCalls = append(wantCalls, common.Hash(next.IDHash))
+			}
 
 			// Give each simulation a different payer so a reservation kept from the wrong input is visible.
 			firstBatchPayer := common.Address{2}
@@ -1131,8 +1133,10 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		{"remote SetCode above gas limit", false, newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, false},
 		{"local dynamic fee above gas limit", true, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, false},
 		{"remote dynamic fee above gas limit", false, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, false},
+		{"dynamic fee below the replacement price", true, newTestTxnSlot, 21_000, 2, txpoolcfg.NotReplaced, false},
 		{"underfunded dynamic fee", true, newTestTxnSlot, 21_000, common.Ether, txpoolcfg.InsufficientFunds, false},
 		{"dynamic fee above the new head's gas limit", true, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, true},
+		{"SetCode above the new head's gas limit", true, newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1216,6 +1220,43 @@ func TestFramePoolDeferredReplacementFreesSenderSlot(t *testing.T) {
 			require.Equal(t, []common.Hash{independent.IDHash, next.IDHash}, backend.calls)
 		})
 	}
+}
+
+func TestFramePoolRechecksReplacementTipAfterSenderCountDrops(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	original := framePoolSlot(t, sender, 10, 20)
+	successor := newTestSenderTxnSlot(t, sender, 1)
+	var seed TxnSlots
+	seed.Append(original, sender[:], true)
+	seed.Append(successor, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, seed)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	// The higher transfer value makes this tip sufficient only after the successor leaves.
+	replacement := newTestTxnSlot(original.Nonce, 0, 12, 30, 21_000)
+	replacement.Txn.GetValue().SetUint64(1)
+	blocked := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	other := common.Address{2}
+	independent := framePoolSlot(t, other, 1, 2, uint256.Int{1})
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.calls = nil
+	backend.onValidate = func() {
+		backend.onValidate = nil
+		pool.lock.Lock()
+		defer pool.lock.Unlock()
+		entry := pool.byHash[string(successor.IDHash[:])]
+		pool.removeFromSubPool(entry, "test removal")
+		pool.discardLocked(entry, txpoolcfg.Mined)
+	}
+	var batch TxnSlots
+	batch.Append(encodeRemoteTxn(t, replacement), sender[:], true)
+	batch.Append(blocked, sender[:], true)
+	batch.Append(independent, other[:], true)
+	reasons, err = pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, []common.Hash{independent.IDHash, blocked.IDHash}, backend.calls)
 }
 
 func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
@@ -3811,7 +3852,7 @@ func TestMixedBlobReplacement(t *testing.T) {
 		{"frame to blob", frame, blob(22, 1_000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			decision := pool.checkReplacement(newMetaTxn(tc.replacement, true, 0), newMetaTxn(tc.previous, true, 0))
+			decision := pool.checkReplacement(tc.replacement, true, newMetaTxn(tc.previous, true, 0))
 			require.Equal(t, txpoolcfg.BlobReplacementTypeMismatch, decision.reason)
 			require.Equal(t, txpoolproto.ImportResult_INVALID, mapDiscardReasonToProto(decision.reason))
 		})

@@ -313,8 +313,15 @@ func (a *txnAdmission) mayFreeFrameSlot(pooled *metaTxn) bool {
 	return mayReplace || mayEvict
 }
 
-// SetCode and type-3 blob inputs already have a preparation result. For the
-// other types, NotSet can also mean that ordinary validation has not run yet.
+func (p *TxPool) canReplaceFrame(a *txnAdmission, pooled *metaTxn) bool {
+	if pooled == nil || pooled.keyedNonce || pooled.TxnSlot.Nonce != a.txn.Nonce {
+		return false
+	}
+	return p.checkReplacement(a.txn, a.local, pooled).reason == txpoolcfg.NotSet
+}
+
+// Check replacement eligibility at the head used for frame simulation, including
+// inputs whose authorizations or sidecars have already been prepared.
 func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kvcache.CacheView) (needsState bool) {
 	if len(txns) < 2 || len(p.all.senderIDFrameTxn) == 0 {
 		return false
@@ -325,28 +332,37 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 		if a.fixedReason != txpoolcfg.NotSet {
 			continue
 		}
-		switch a.txn.TxType() {
-		case FrameTxnType:
+		if a.txn.TxType() == FrameTxnType {
 			senderID, _ := p.senders.getID(a.sender)
 			if pooled := p.all.senderIDFrameTxn[senderID]; pooled != nil {
 				laterFrames[a.sender] = pooled
 			}
-		case SetCodeTxnType, BlobTxnType:
 			continue
-		default:
-			pooled := laterFrames[a.sender]
-			a.rejectedForFrame = false
-			if !a.mayFreeFrameSlot(pooled) {
-				continue
-			}
-			if state == nil {
-				return true
-			}
-			replacement := *a.txn
-			replacement.SenderID = pooled.TxnSlot.SenderID
-			reason, err := p.validateOrdinaryTxn(&replacement, a.local, &admissionView{state: state}, false)
+		}
+		pooled := laterFrames[a.sender]
+		a.rejectedForFrame = false
+		if !a.mayFreeFrameSlot(pooled) {
+			// Admission checks a deferred input's replacement price when it becomes eligible.
+			a.rejectedForFrame = pooled != nil && a.needsPreparation
+			continue
+		}
+		if state == nil {
+			return true
+		}
+		replacement := *a.txn
+		replacement.SenderID = pooled.TxnSlot.SenderID
+		reason, err := p.validateOrdinaryTxn(&replacement, a.local, &admissionView{state: state}, false)
+		if err != nil {
 			// A failed state read leaves eligibility undecided until admission.
-			a.rejectedForFrame = err == nil && reason != txpoolcfg.Success && !(reason == txpoolcfg.Spammer && pooled.subPool&IsLocal == 0)
+			continue
+		}
+		switch reason {
+		case txpoolcfg.Success:
+			a.rejectedForFrame = !p.canReplaceFrame(a, pooled)
+		case txpoolcfg.Spammer:
+			a.rejectedForFrame = pooled.subPool&IsLocal != 0
+		default:
+			a.rejectedForFrame = true
 		}
 	}
 	return false

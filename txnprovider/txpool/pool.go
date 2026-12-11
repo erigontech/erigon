@@ -1875,7 +1875,7 @@ type txnAdmission struct {
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
-	rejectedForFrame     bool // the ordinary input failed the eligibility check used to schedule a later frame
+	rejectedForFrame     bool // a later frame kept its blocker because this ordinary input could not yet free the slot
 }
 
 type admissionBatch struct {
@@ -2104,9 +2104,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				if batch.hasFrames || (!a.local && a.txn.TxType() == BlobTxnType) {
 					view.partial = true
 				}
-				continue
-			}
-			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
+			} else if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
 				return err
 			}
 		}
@@ -2115,8 +2113,14 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
-		if a.rejectedForFrame && (a.reason == txpoolcfg.NotSet || len(a.evictions) != 0) {
-			// This input can now free a slot that blocked a later frame's simulation.
+		if !a.rejectedForFrame {
+			continue
+		}
+		// Retry blocked frames only if this input can now replace their blocker
+		// or its planned penalty will remove that entry.
+		pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
+		canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceFrame(a, pooled)
+		if canReplace || slices.Contains(a.evictions, pooled) {
 			a.rejectedForFrame = false
 			retryBlockedFrames = true
 		}
@@ -2589,7 +2593,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 	if found != nil {
-		decision := p.checkReplacement(mt, found)
+		decision := p.checkReplacement(mt.TxnSlot, mt.subPool&IsLocal != 0, found)
 		if decision.rebroadcast {
 			// A local replacement attempt can help the existing transaction propagate.
 			announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
