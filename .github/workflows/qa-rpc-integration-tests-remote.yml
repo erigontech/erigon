@@ -29,6 +29,7 @@ jobs:
     runs-on: [ self-hosted, qa, Ethereum, rpc-integration-commitment ]
     env:
       ERIGON_TESTBED_AREA: /opt/erigon-testbed
+      ERIGON_TESTBED_DATA_DIR: /opt/erigon-testbed/datadir
       ERIGON_QA_PATH: /home/qarunner/erigon-qa
       ERIGON_ASSERT: true
       RPC_PAST_TEST_DIR: /opt/rpc-past-tests/remote
@@ -58,7 +59,12 @@ jobs:
           fi
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
-            echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version-${VERSION}/datadir" >> $GITHUB_ENV
+            REF_DIR="/opt/erigon-versions/reference-version-${VERSION}/datadir"
+            if [ ! -d "$REF_DIR" ]; then
+              echo "Warning: $REF_DIR not found; using default reference data dir."
+              REF_DIR="/opt/erigon-versions/reference-version/datadir"
+            fi
+            echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
           else
             echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version/datadir" >> $GITHUB_ENV
           fi
@@ -76,25 +82,28 @@ jobs:
         run: |
           python3 $ERIGON_QA_PATH/test_system/db-producer/pause_production.py || true
 
-      - name: Save Erigon Chaindata Directory
-        id: save_chaindata_step
+      - name: Save Erigon datadir Directory
         run: |
-          rm -rf $ERIGON_TESTBED_AREA/chaindata-prev || true
-          echo "Backup chaindata"
-          cp -r $ERIGON_REFERENCE_DATA_DIR/chaindata $ERIGON_TESTBED_AREA/chaindata-prev
+          rm -rf $ERIGON_TESTBED_DATA_DIR || true
+
+          echo "Mirror datadir"
+          if ! "$GITHUB_WORKSPACE/cmd/scripts/mirror-datadir.sh" "$ERIGON_REFERENCE_DATA_DIR" "$ERIGON_TESTBED_DATA_DIR" > /dev/null 2>&1; then
+            echo "::error::Failed to mirror datadir from $ERIGON_REFERENCE_DATA_DIR to $ERIGON_TESTBED_DATA_DIR"
+            exit 1
+          fi
 
       - name: Run Migrations
         working-directory: ${{ github.workspace }}/build/bin
         run: |
           echo "Running migrations on datadir..."
-          ./integration run_migrations --datadir $ERIGON_REFERENCE_DATA_DIR --chain $CHAIN
+          ./integration run_migrations --datadir $ERIGON_TESTBED_DATA_DIR --chain $CHAIN
 
       - name: Run Erigon
         working-directory: ${{ github.workspace }}/build/bin
         run: |
           echo "Starting Erigon..."
           
-          ./erigon --datadir $ERIGON_REFERENCE_DATA_DIR --prune.include-receipts --prune.experimental.include-commitment-history --nodiscover --maxpeers 0 --no-downloader --prune.mode=archive --http=false > erigon.log 2>&1 &
+          ./erigon --datadir $ERIGON_TESTBED_DATA_DIR --prune.include-receipts --prune.experimental.include-commitment-history --nodiscover --maxpeers 0 --no-downloader --prune.mode=archive --http=false > erigon.log 2>&1 &
 
           ERIGON_PID=$!          
           echo "ERIGON_PID=$ERIGON_PID" >> $GITHUB_ENV
@@ -219,16 +228,10 @@ jobs:
             echo "Erigon has already terminated"
           fi
 
-      - name: Restore Erigon Chaindata Directory
+      - name: Delete Erigon Testbed Data Directory
         if: always()
-        env:
-          SAVE_CHAINDATA_OUTCOME: ${{ steps.save_chaindata_step.outcome }}
         run: |
-          if [ -d "$ERIGON_TESTBED_AREA/chaindata-prev" ] && [ "$SAVE_CHAINDATA_OUTCOME" == "success" ]; then
-          rm -rf $ERIGON_REFERENCE_DATA_DIR/chaindata
-          echo "Restore chaindata"
-          mv $ERIGON_TESTBED_AREA/chaindata-prev $ERIGON_REFERENCE_DATA_DIR/chaindata
-          fi
+          rm -rf $ERIGON_TESTBED_DATA_DIR
 
       - name: Resume the Erigon instance dedicated to db maintenance
         if: always()

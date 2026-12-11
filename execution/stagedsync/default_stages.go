@@ -148,7 +148,7 @@ func DefaultStages(
 				return UnwindTxLookup(u, s, tx, txLookup, ctx, logger)
 			},
 			Prune: func(ctx context.Context, p *PruneState, tx kv.RwTx, timeout time.Duration, logger log.Logger) error {
-				return PruneTxLookup(p, tx, txLookup, ctx, logger)
+				return PruneTxLookup(p, tx, txLookup, ctx)
 			},
 		},
 		{
@@ -234,7 +234,7 @@ func PipelineStages(ctx context.Context, snapshots SnapshotsCfg, senders Senders
 				return UnwindTxLookup(u, s, tx, txLookup, ctx, logger)
 			},
 			Prune: func(ctx context.Context, p *PruneState, tx kv.RwTx, timeout time.Duration, logger log.Logger) error {
-				return PruneTxLookup(p, tx, txLookup, ctx, logger)
+				return PruneTxLookup(p, tx, txLookup, ctx)
 			},
 		},
 		{

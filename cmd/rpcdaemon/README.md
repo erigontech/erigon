@@ -89,7 +89,13 @@ Configuration of the health check is sent as POST body of the method.
 }
 ```
 
-Not adding a check disables that.
+Not adding a check disables it. For example, `{}` can return HTTP 200 with both checks
+marked `DISABLED`; this only confirms that the handler is reachable. Configure at
+least one check when using the endpoint as a readiness probe.
+
+If any `X-ERIGON-HEALTHCHECK` header is present, the handler uses the header checks
+and ignores the JSON body, regardless of the request method. Choose one input
+format per probe so that a body check is not silently left out.
 
 **`min_peer_count`** -- checks for minimum of healthy node peers. Requires
 `net` namespace to be listed in `http.api`.
@@ -372,11 +378,13 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_getRawTransaction                    | Yes     |                                                       |
 | debug_storageRangeAt                       | Yes     | see https://github.com/erigontech/erigon/issues/14186 |
 | debug_setHead                              | Yes     |                                                       |
+| debug_traceBlock                           | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByHash                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByNumber                   | Yes     | Streaming (can handle huge results)                   |
 | debug_traceTransaction                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
+| debug_intermediateRoots                    | Yes     | Needs `--prune.include-commitment-history`            |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
 | debug_setMemoryLimit                       | Yes     |                                                       |

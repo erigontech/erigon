@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // helpers
@@ -77,6 +78,8 @@ func TestOverride_RejectsBeaconRoot(t *testing.T) {
 	err := o.Override(&evmtypes.BlockContext{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "beaconRoot")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
 
 func TestOverride_RejectsWithdrawals(t *testing.T) {
@@ -85,6 +88,31 @@ func TestOverride_RejectsWithdrawals(t *testing.T) {
 	err := o.Override(&evmtypes.BlockContext{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "withdrawals")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
+}
+
+func TestOverride_RejectsNumberAbove64Bits(t *testing.T) {
+	number := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	number.AddUint64(number, 5)
+	o := BlockOverrides{Number: (*hexutil.U256)(number)}
+	ctx := evmtypes.BlockContext{BlockNumber: 99}
+	err := o.Override(&ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "number")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, uint64(99), ctx.BlockNumber)
+}
+
+func TestOverride_RejectsBlockHash(t *testing.T) {
+	hashes := map[uint64]common.Hash{1: {0x01}}
+	o := BlockOverrides{BlockHash: &hashes}
+	err := o.Override(&evmtypes.BlockContext{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blockHash")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
 
 func TestOverride_PartialOverrideDoesNotTouchOtherFields(t *testing.T) {
@@ -242,7 +270,7 @@ func TestOverrideBlockContext_NilReceiver(t *testing.T) {
 	var o *BlockOverrides
 	ctx := evmtypes.BlockContext{GasLimit: 1}
 	overrides := BlockHashOverrides{}
-	require.NotPanics(t, func() { o.OverrideBlockContext(&ctx, overrides) })
+	require.NotPanics(t, func() { require.NoError(t, o.OverrideBlockContext(&ctx, overrides)) })
 	assert.Equal(t, uint64(1), ctx.GasLimit, "nil receiver must be a no-op")
 }
 
@@ -262,7 +290,7 @@ func TestOverrideBlockContext_AllFields(t *testing.T) {
 	}
 
 	ctx := evmtypes.BlockContext{}
-	o.OverrideBlockContext(&ctx, BlockHashOverrides{})
+	require.NoError(t, o.OverrideBlockContext(&ctx, BlockHashOverrides{}))
 
 	assert.Equal(t, uint64(10), ctx.BlockNumber)
 	assert.Equal(t, *uint256.NewInt(20), ctx.Difficulty)
@@ -280,7 +308,7 @@ func TestOverrideBlockContext_NilFieldsAreNoOp(t *testing.T) {
 		Time:        88,
 		GasLimit:    99,
 	}
-	(&BlockOverrides{}).OverrideBlockContext(&ctx, BlockHashOverrides{})
+	require.NoError(t, (&BlockOverrides{}).OverrideBlockContext(&ctx, BlockHashOverrides{}))
 	assert.Equal(t, uint64(77), ctx.BlockNumber)
 	assert.Equal(t, uint64(88), ctx.Time)
 	assert.Equal(t, uint64(99), ctx.GasLimit)
@@ -292,7 +320,7 @@ func TestOverrideBlockContext_BlockHash(t *testing.T) {
 	blockHashes := map[uint64]common.Hash{100: h1}
 	o := BlockOverrides{BlockHash: &map[uint64]common.Hash{101: h2}}
 
-	o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides(blockHashes))
+	require.NoError(t, o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides(blockHashes)))
 
 	assert.Equal(t, h1, blockHashes[100], "existing entry must be preserved")
 	assert.Equal(t, h2, blockHashes[101], "new entry from override must be present")
@@ -304,7 +332,7 @@ func TestOverrideBlockContext_BlockHashOverwritesExisting(t *testing.T) {
 	blockHashes := map[uint64]common.Hash{200: orig}
 	o := BlockOverrides{BlockHash: &map[uint64]common.Hash{200: replacement}}
 
-	o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides(blockHashes))
+	require.NoError(t, o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides(blockHashes)))
 
 	assert.Equal(t, replacement, blockHashes[200], "override must replace existing entry")
 }
@@ -318,7 +346,7 @@ func TestOverrideBlockContext_BeaconRootAndWithdrawalsDoNotPanic(t *testing.T) {
 		Withdrawals: &ws,
 	}
 	require.NotPanics(t, func() {
-		o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides{})
+		require.NoError(t, o.OverrideBlockContext(&evmtypes.BlockContext{}, BlockHashOverrides{}))
 	})
 }
 
@@ -329,7 +357,7 @@ func TestOverrideBlockContext_PartialOverrideDoesNotTouchOtherFields(t *testing.
 		GasLimit:    555,
 	}
 	o := BlockOverrides{Time: u64Hex(999)}
-	o.OverrideBlockContext(&ctx, BlockHashOverrides{})
+	require.NoError(t, o.OverrideBlockContext(&ctx, BlockHashOverrides{}))
 	assert.Equal(t, uint64(5), ctx.BlockNumber, "BlockNumber must be unchanged")
 	assert.Equal(t, uint64(999), ctx.Time)
 	assert.Equal(t, uint64(555), ctx.GasLimit, "GasLimit must be unchanged")

@@ -23,21 +23,22 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// BenchmarkIntraBlockStateReset measures the touch-then-Reset cycle the executor
+// BenchmarkTransactionStateReset measures the touch-then-Reset cycle the executor
 // runs per tx, at a few realistic touched-account counts. The touch phase stays
 // inside the timer on purpose: reusing a map's buckets saves the regrow cost on
 // the next fill, which timing Reset alone would hide.
-func BenchmarkIntraBlockStateReset(b *testing.B) {
+func BenchmarkTransactionStateReset(b *testing.B) {
 	for _, n := range []int{8, 64, 512} {
 		b.Run(fmt.Sprintf("accounts=%d", n), func(b *testing.B) {
 			addrs := make([]accounts.Address, n)
 			for i := range addrs {
 				addrs[i] = accounts.InternAddress(common.BytesToAddress([]byte{byte(i), byte(i >> 8), 0x5a}))
 			}
-			ibs := New(nil)
+			ts := New(NewNoopReader())
 			var one uint256.Int
 			one.SetUint64(1)
 
@@ -45,12 +46,10 @@ func BenchmarkIntraBlockStateReset(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				for _, a := range addrs {
-					ibs.nilAccounts[a] = struct{}{}
-					ibs.stateObjectsDirty[a] = struct{}{}
-					ibs.balanceInc[a] = nil
-					ibs.transientStorage.Set(ibs.journal, a, &TransientKey{}, &one)
+					_ = ts.AddBalance(a, one, tracing.BalanceChangeUnspecified)
+					ts.transientStorage.Set(ts.journal, a, &TransientKey{}, &one)
 				}
-				ibs.Reset()
+				ts.Reset()
 			}
 		})
 	}

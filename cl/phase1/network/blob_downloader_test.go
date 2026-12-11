@@ -496,8 +496,11 @@ func TestBlobHistoryDownloaderFinalDurabilityCheckUsesFreshContextPerCandidate(t
 	reads := make(map[common.Hash]int)
 	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
 	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, root common.Hash) (uint32, error) {
+		func(ctx context.Context, root common.Hash) (uint32, error) {
 			reads[root]++
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if root == completeRoot && reads[root] >= 3 {
 				return 1, nil
 			}
@@ -1193,6 +1196,7 @@ func validDenebRecoverySidecars(t *testing.T, slot uint64, count int) (*cltypes.
 	require.NoError(t, err)
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	block.Block.Slot = slot
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
 	for range count {
 		block.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitment))
 	}

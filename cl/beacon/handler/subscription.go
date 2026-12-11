@@ -18,7 +18,6 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -44,7 +43,7 @@ type ValidatorSyncCommitteeSubscriptionsRequest struct {
 
 func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.ResponseWriter, r *http.Request) {
 	var req []ValidatorSyncCommitteeSubscriptionsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -73,8 +72,11 @@ func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.Respons
 		}
 		syncnets[i] = sn
 	}
+	registryLength, _ := a.validatorRegistryLength()
 	for _, subRequest := range req {
-		a.validatorParams.AddAttachedValidator(subRequest.ValidatorIndex)
+		if subRequest.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(subRequest.ValidatorIndex)
+		}
 	}
 
 	for i, subRequest := range req {
@@ -112,8 +114,8 @@ func (a *ApiHandler) syncCommitteeSubnets(indices []string) ([]uint64, error) {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.ResponseWriter, r *http.Request) {
-	req := []*cltypes.BeaconCommitteeSubscription{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r, maxValidatorObjectListRequestSize)
+	if err != nil {
 		log.Error("failed to decode request", "err", err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -123,7 +125,16 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 		return
 	}
 	for _, sub := range req {
-		a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)
+		if sub.CommitteesAtSlot == 0 || sub.CommitteesAtSlot > a.beaconChainCfg.MaxCommitteesPerSlot || sub.CommitteeIndex >= sub.CommitteesAtSlot {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid committee_index %d or committees_at_slot %d", sub.CommitteeIndex, sub.CommitteesAtSlot)).WriteTo(w)
+			return
+		}
+	}
+	registryLength, _ := a.validatorRegistryLength()
+	for _, sub := range req {
+		if sub.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)
+		}
 	}
 	for _, sub := range req {
 		if err := a.committeeSub.AddAttestationSubscription(context.Background(), sub); err != nil {

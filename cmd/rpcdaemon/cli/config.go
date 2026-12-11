@@ -192,6 +192,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	}
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return err
+		}
 		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
 		if err != nil {
 			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
@@ -261,7 +264,7 @@ func subscribeToStateChanges(ctx context.Context, client StateChangesClient, cac
 	}
 }
 
-func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
+func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
 	// DB schema version compatibility check
 	var compatErr error
 	var compatTx kv.Tx
@@ -292,8 +295,8 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
 		log.Info("DB schemas compatible", "reader", fmt.Sprintf("%d.%d.%d", dbSchemaVersion.Major, dbSchemaVersion.Minor, dbSchemaVersion.Patch),
 			"database", fmt.Sprintf("%d.%d.%d", major, minor, patch))
 	}
-
-	return nil
+	compatTx.Rollback()
+	return dbstate.CheckChaindataTrie(ctx, db, dirs)
 }
 
 func EmbeddedServices(ctx context.Context,
@@ -313,11 +316,11 @@ func EmbeddedServices(ctx context.Context,
 	case stateCacheCfg.CacheSize > 0:
 		// Remote RPCDaemon: use coherent cache fed by StateChanges stream.
 		stateCache = kvcache.New(stateCacheCfg)
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	default:
-		stateCache = kvcache.NewLatestBatchCache()
+		stateCache = kvcache.NewSnapshotBatchCache()
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	}
-
-	subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 
 	directClient := direct.NewEthBackendClientDirect(ethBackendServer)
 
@@ -328,6 +331,21 @@ func EmbeddedServices(ctx context.Context,
 	ff = rpchelper.New(ctx, rpcFiltersConfig, eth, txPool, mining, func() {}, logger, events)
 
 	return
+}
+
+func checkDatadirCompatibility(dirs datadir.Dirs) error {
+	// using salt files as proxy for empty directory or not
+	ok, err := dbstate.CheckSaltFilesExist(dirs)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return dbstate.ErrCannotStartWithoutSaltFiles
+	}
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
+	return dbstate.CheckSnapshotsCompatibility(dirs)
 }
 
 // RemoteServices - use when RPCDaemon run as independent process. Still it can use --datadir flag to enable
@@ -375,13 +393,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		// using salt files as proxy for empty directory or not
-		ok, err := dbstate.CheckSaltFilesExist(cfg.Dirs)
-		if err != nil {
+		if err := checkDatadirCompatibility(cfg.Dirs); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
-		}
-		if !ok {
-			return nil, nil, nil, nil, nil, nil, nil, ff, dbstate.ErrCannotStartWithoutSaltFiles
 		}
 
 		logger.Warn("Opening chain db", "path", cfg.Dirs.Chaindata)
@@ -390,7 +403,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
-		if compatErr := checkDbCompatibility(ctx, rawDB); compatErr != nil {
+		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
+			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 
@@ -413,10 +427,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 		blockReader = freezeblocks.NewBlockReader(allSnapshots)
 		txNumsReader := blockReader.TxnumReader()
-
-		if err := dbstate.CheckSnapshotsCompatibility(cfg.Dirs); err != nil {
-			return nil, nil, nil, nil, nil, nil, nil, nil, err
-		}
 
 		erigonDBSettings, err := dbstate.ResolveErigonDBSettings(cfg.Dirs, logger, false)
 		if err != nil {
@@ -472,26 +482,15 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		wg := errgroup.Group{}
 		wg.SetLimit(1)
 		onNewSnapshot = func() {
-			wg.Go(func() (err error) {
+			wg.Go(func() error {
 				// don't block events processing by network communication
-				logger.Info("on new snapshots triggered...")
-				if err := allSnapshots.OpenFolder(); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					allSnapshots.LogStat("reopen")
-				}
-
-				if err = temporalDB.OpenStateSnapshots(ctx); err != nil {
-					logger.Error("[snapshots] reopen", "err", err)
-				} else {
-					logSnapshotStats()
-				}
+				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB, logSnapshotStats, logger, rootCancel)
 				return nil
 			})
 		}
 		onNewSnapshot()
 
-		stateCache = kvcache.NewLatestBatchCache()
+		stateCache = kvcache.NewSnapshotBatchCache()
 	}
 	// If DB can't be configured - used PrivateApiAddr as remote DB
 	if db == nil {
@@ -502,7 +501,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if cfg.StateCache.CacheSize > 0 {
 			stateCache = kvcache.New(cfg.StateCache)
 		} else {
-			stateCache = kvcache.NewLatestBatchCache()
+			stateCache = kvcache.NewSnapshotBatchCache()
 		}
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
@@ -584,6 +583,26 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 	ff = rpchelper.New(ctx, cfg.RpcFiltersConfig, eth, txPool, mining, onNewSnapshot, logger, nil)
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
+}
+
+func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
+	logger.Info("on new snapshots triggered...")
+	if err := blocks.OpenFolder(); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		blocks.LogStat("reopen")
+	}
+
+	if err := dbstate.CheckSnapshotsCompatibility(dirs); err != nil {
+		logger.Error("[snapshots] new state files are incompatible with this rpcdaemon; stopping", "err", err)
+		stop()
+		return
+	}
+	if err := state.OpenStateSnapshots(ctx); err != nil {
+		logger.Error("[snapshots] reopen", "err", err)
+	} else {
+		logStats()
+	}
 }
 
 func StartRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
@@ -1092,7 +1111,7 @@ func (e *remoteRulesEngine) Close() error {
 	return e.engine.Close()
 }
 
-func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
 	if err := e.validateEngineReady(); err != nil {
 		return err
 	}
@@ -1137,14 +1156,14 @@ func (e *remoteRulesEngine) Prepare(_ rules.ChainHeaderReader, _ *types.Header) 
 	panic("remoteRulesEngine.Prepare not supported")
 }
 
-func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger) (types.FlatRequests, error) {
+func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger) (types.FlatRequests, error) {
 	if err := e.validateEngineReady(); err != nil {
 		return nil, err
 	}
 	return e.engine.Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
 }
 
-func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.IntraBlockState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
+func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.TransactionState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
 	panic("remoteRulesEngine.FinalizeAndAssemble not supported")
 }
 

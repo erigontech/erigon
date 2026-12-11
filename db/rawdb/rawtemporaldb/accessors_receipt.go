@@ -18,6 +18,17 @@ var (
 	LogIndexAfterTxKey              = []byte{0x2}
 )
 
+// CumulativeGasUsedAsOf reads the block's cumulative gas usage before txNum.
+// Callers that need an exact total must check that receipt history covers txNum.
+// A read below the retention floor can return a later total without an error.
+func CumulativeGasUsedAsOf(tx kv.TemporalTx, txNum uint64) (uint64, error) {
+	v, ok, err := tx.GetAsOf(kv.ReceiptDomain, CumulativeGasUsedInBlockKey, txNum)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return uvarint(v), nil
+}
+
 /**
 logIndexAfterTx- log index to be used by next transaction's first log.
 
@@ -32,18 +43,12 @@ rationale:
 **/
 
 func ReceiptAsOf(tx kv.TemporalTx, txNum uint64) (cumGasUsed uint64, cumBlobGasused uint64, logIndexAfterTx uint32, err error) {
-	var v []byte
-	var ok bool
-
-	v, ok, err = tx.GetAsOf(kv.ReceiptDomain, CumulativeGasUsedInBlockKey, txNum)
+	cumGasUsed, err = CumulativeGasUsedAsOf(tx, txNum)
 	if err != nil {
 		return
 	}
-	if ok && v != nil {
-		cumGasUsed = uvarint(v)
-	}
 
-	v, ok, err = tx.GetAsOf(kv.ReceiptDomain, CumulativeBlobGasUsedInBlockKey, txNum)
+	v, ok, err := tx.GetAsOf(kv.ReceiptDomain, CumulativeBlobGasUsedInBlockKey, txNum)
 	if err != nil {
 		return
 	}
@@ -105,7 +110,7 @@ func (w *ReceiptWriter) Append(tx kv.TemporalPutDel, receipt *types.Receipt, txN
 
 		storageReceipt := (*types.ReceiptForStorage)(receipt)
 		w.rlpEncodeBuf.Reset()
-		if err := rlp.Encode(&w.rlpEncodeBuf, storageReceipt); err != nil {
+		if err := storageReceipt.EncodeRLP(&w.rlpEncodeBuf); err != nil {
 			return fmt.Errorf("ReceiptWriter.Append: encode: %w", err)
 		}
 		toWrite = w.rlpEncodeBuf.Bytes()

@@ -49,50 +49,25 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 	if db == nil {
 		return fmt.Errorf("blob snapshot integrity: canonical database is unavailable")
 	}
-	var missingIndexErr error
-	snapshots.WalkDirtySegments(snaptype.BlobSidecars.Enum(), func(segment *snapshotsync.DirtySegment) bool {
-		if segment.IsIndexed() {
-			return true
-		}
-		from, to := segment.GetRange()
-		missingIndexErr = fmt.Errorf("blob snapshot segment %d-%d: index is missing", from, to)
-		return false
-	})
-	if missingIndexErr != nil {
-		logger.Error("[integrity] CaplinBlobSidecars", "err", missingIndexErr)
-		return missingIndexErr
+	var firstErr error
+	report := caplinIntegrityReporter("CaplinBlobSidecars", logger, failFast, &firstErr)
+	if err := checkCaplinSnapshotFiles(snapshots, snapshots.Dir(), snaptype.BlobSidecars.Enum(), "blob", report); err != nil {
+		return err
+	}
+	if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BlobSidecars.Enum(), "blob", 0, report, logger); err != nil {
+		return err
 	}
 	if beaconCfg.DenebForkEpoch != math.MaxUint64 && beaconCfg.SlotsPerEpoch != 0 && beaconCfg.DenebForkEpoch <= math.MaxUint64/beaconCfg.SlotsPerEpoch {
 		denebSlot := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
 		expectedFrom := denebSlot / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
-		snapshots.WalkDirtySegments(snaptype.BeaconBlocks.Enum(), func(segment *snapshotsync.DirtySegment) bool {
-			from, to := segment.GetRange()
-			if segment.IsIndexed() || to <= expectedFrom {
-				return true
-			}
-			missingIndexErr = fmt.Errorf("beacon snapshot segment %d-%d: index is missing", from, to)
-			return false
-		})
-		if missingIndexErr != nil {
-			logger.Error("[integrity] CaplinBlobSidecars", "err", missingIndexErr)
-			return missingIndexErr
+		if err := checkCaplinSnapshotIndexes(snapshots, snapshots.Dir(), snaptype.BeaconBlocks.Enum(), "beacon", expectedFrom, report, logger); err != nil {
+			return err
 		}
 	}
 	view := snapshots.View()
 	defer view.Close()
 
-	var firstErr error
-	report := func(err error) error {
-		logger.Error("[integrity] CaplinBlobSidecars", "err", err)
-		if failFast {
-			return err
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-		return nil
-	}
-	if visibleErr := checkCaplinBlobSnapshotsVisible(snapshots, view); visibleErr != nil {
+	for _, visibleErr := range checkCaplinSnapshotsVisible(snapshots, view.BlobSidecars(), snaptype.BlobSidecars.Enum(), "blob", logger) {
 		if reportErr := report(visibleErr); reportErr != nil {
 			return reportErr
 		}
@@ -102,13 +77,14 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 			return reportErr
 		}
 	}
-	if err := checkCaplinBlobSnapshotLayout(ctx, view); err != nil {
+	if err := checkCaplinBlobSnapshotLayout(ctx, view, failFast); err != nil {
 		logger.Error("[integrity] CaplinBlobSidecars", "err", err)
 		return err
 	}
 	type blobRange struct {
 		from, to uint64
 		fps      []fileFingerprint
+		src      *snapshotsync.DirtySegment
 	}
 	var ranges []blobRange
 	if err := db.View(ctx, func(tx kv.Tx) error {
@@ -125,7 +101,7 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 					continue
 				}
 			}
-			ranges = append(ranges, blobRange{from, to, fps})
+			ranges = append(ranges, blobRange{from, to, fps, segment.Src()})
 		}
 		return nil
 	}); err != nil {
@@ -139,6 +115,7 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 	g.SetLimit(estimate.AlmostAllCPUs())
 	for i, r := range ranges {
 		g.Go(func() error {
+			defer r.src.MadvSequential().DisableReadAhead()
 			return db.View(gctx, func(tx kv.Tx) error {
 				var dependsOnChild bool
 				for slot := r.from; slot < r.to; slot++ {
@@ -196,10 +173,10 @@ func caplinBlobFingerprints(tx kv.Tx, blob *snapshotsync.VisibleSegment, beacon 
 	return append(fps, fileFingerprint{basename: "canonical-roots", hash: [20]byte(roots.Sum(nil))}), nil
 }
 
-func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView) error {
+func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView, failFast bool) error {
 	blobSegments := view.BlobSidecars()
 	for _, segment := range blobSegments {
-		if err := checkCaplinSnapshotSegment(ctx, "blob", segment); err != nil {
+		if err := checkCaplinSnapshotSegment(ctx, "blob", segment.Src(), failFast, nil); err != nil {
 			return err
 		}
 	}
@@ -218,7 +195,7 @@ func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.Capli
 				return fmt.Errorf("beacon snapshot coverage missing %d-%d for blob range %d-%d", next, beaconFrom, from, to)
 			}
 			if !walked[beaconSegment] {
-				if err := checkCaplinSnapshotSegment(ctx, "beacon", beaconSegment); err != nil {
+				if err := checkCaplinSnapshotSegment(ctx, "beacon", beaconSegment.Src(), failFast, nil); err != nil {
 					return err
 				}
 				walked[beaconSegment] = true
@@ -231,56 +208,6 @@ func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.Capli
 		if next < to {
 			return fmt.Errorf("beacon snapshot coverage missing %d-%d for blob range %d-%d", next, to, from, to)
 		}
-	}
-	return nil
-}
-
-func checkCaplinSnapshotSegment(ctx context.Context, name string, segment *snapshotsync.VisibleSegment) (err error) {
-	from, to := segment.Src().GetRange()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%s snapshot segment %d-%d: corrupt index/segment traversal: %v", name, from, to, recovered)
-		}
-	}()
-	if to <= from {
-		return fmt.Errorf("%s snapshot segment %d-%d: invalid range", name, from, to)
-	}
-	expected := to - from
-	if count := uint64(segment.Src().Count()); count != expected {
-		return fmt.Errorf("%s snapshot segment %d-%d: expected %d words, got %d", name, from, to, expected, count)
-	}
-	index := segment.Src().Index()
-	if index == nil {
-		return fmt.Errorf("%s snapshot segment %d-%d: index is missing", name, from, to)
-	}
-	if keyCount := index.KeyCount(); keyCount != expected {
-		return fmt.Errorf("%s snapshot segment %d-%d: expected %d index keys, got %d", name, from, to, expected, keyCount)
-	}
-	if base := index.BaseDataID(); base != from {
-		return fmt.Errorf("%s snapshot segment %d-%d: expected index base %d, got %d", name, from, to, from, base)
-	}
-	getter := segment.Src().MakeGetter()
-	getterSize := uint64(getter.DataLen())
-	var wordOffset uint64
-	for ordinal := range expected {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		indexedOffset := index.OrdinalLookup(ordinal)
-		if indexedOffset != wordOffset {
-			return fmt.Errorf("%s snapshot segment %d-%d: index ordinal %d points to offset %d, word starts at %d", name, from, to, ordinal, indexedOffset, wordOffset)
-		}
-		if !getter.HasNext() {
-			return fmt.Errorf("%s snapshot segment %d-%d: word %d is missing", name, from, to, ordinal)
-		}
-		nextOffset, _ := getter.Skip()
-		if nextOffset > getterSize {
-			return fmt.Errorf("%s snapshot segment %d-%d: word %d ends at offset %d beyond data size %d", name, from, to, ordinal, nextOffset, getterSize)
-		}
-		wordOffset = nextOffset
-	}
-	if wordOffset != getterSize {
-		return fmt.Errorf("%s snapshot segment %d-%d: final word ends at offset %d, data size is %d", name, from, to, wordOffset, getterSize)
 	}
 	return nil
 }
@@ -380,25 +307,6 @@ func checkCaplinBlobSnapshotSlot(ctx context.Context, tx kv.Tx, snapshots *freez
 		return false, fmt.Errorf("blob snapshot slot %d: KZG/proof verification failed: %w", slot, err)
 	}
 	return skippedPayload, nil
-}
-
-func checkCaplinBlobSnapshotsVisible(snapshots *freezeblocks.CaplinSnapshots, view *freezeblocks.CaplinView) error {
-	visible := view.BlobSidecars()
-	var visibleFrom, visibleTo uint64
-	if len(visible) > 0 {
-		visibleFrom, _ = visible[0].Src().GetRange()
-		_, visibleTo = visible[len(visible)-1].Src().GetRange()
-	}
-	var err error
-	snapshots.WalkDirtySegments(snaptype.BlobSidecars.Enum(), func(segment *snapshotsync.DirtySegment) bool {
-		from, to := segment.GetRange()
-		if from >= visibleFrom && to <= visibleTo {
-			return true
-		}
-		err = fmt.Errorf("blob snapshot segment %d-%d is not visible; visible blob snapshots cover %d-%d", from, to, visibleFrom, visibleTo)
-		return false
-	})
-	return err
 }
 
 func checkCaplinBlobSnapshotCoverage(view *freezeblocks.CaplinView, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64) error {

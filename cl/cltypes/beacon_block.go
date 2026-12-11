@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -198,9 +199,9 @@ func (b *BeaconBlock) EncodeSSZ(buf []byte) (dst []byte, err error) {
 
 func (b *BeaconBlock) EncodingSizeSSZ() int {
 	if b.Body == nil {
-		return 80
+		return 84
 	}
-	return 80 + b.Body.EncodingSizeSSZ()
+	return 84 + b.Body.EncodingSizeSSZ()
 }
 
 func (b *BeaconBlock) DecodeSSZ(buf []byte, version int) error {
@@ -408,11 +409,7 @@ func (b *BeaconBody) ensureNilFields() {
 		b.Eth1Data = &Eth1Data{}
 	}
 	if b.SyncAggregate == nil {
-		bitsSize := defaultSyncCommitteeBitsSize
-		if b.beaconCfg != nil {
-			bitsSize = int(b.beaconCfg.SyncCommitteeSize) / 8
-		}
-		b.SyncAggregate = NewSyncAggregateWithSize(bitsSize)
+		b.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	if b.ProposerSlashings == nil {
 		if b.Version >= clparams.GloasVersion {
@@ -497,38 +494,27 @@ func (b *BeaconBody) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, b.getSchema(false)...)
 }
 
-func (b *BeaconBody) EncodingSizeSSZ() (size int) {
-	b.ensureNilFields()
+func (b *BeaconBody) EncodingSizeSSZ() int {
+	return b.sszSize(true)
+}
 
-	size += b.ProposerSlashings.EncodingSizeSSZ()
-	size += b.AttesterSlashings.EncodingSizeSSZ()
-	size += b.Attestations.EncodingSizeSSZ()
-	size += b.Deposits.EncodingSizeSSZ()
-	size += b.VoluntaryExits.EncodingSizeSSZ()
-	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
-	if b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion {
-		size += b.ExecutionPayload.EncodingSizeSSZ()
-	}
-	if b.Version >= clparams.CapellaVersion {
-		size += b.ExecutionChanges.EncodingSizeSSZ()
-	}
-	// [Modified in Gloas:EIP7732] BlobKzgCommitments removed in GLOAS
-	if b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion {
-		size += b.BlobKzgCommitments.EncodingSizeSSZ()
-	}
-	// [Modified in Gloas:EIP7732] ExecutionRequests removed in GLOAS
-	if b.Version >= clparams.ElectraVersion && b.Version < clparams.GloasVersion {
-		if b.ExecutionRequests != nil {
-			size += b.ExecutionRequests.EncodingSizeSSZ()
+func (b *BeaconBody) sszSize(withDynamic bool) (size int) {
+	b.ensureNilFields()
+	for _, field := range b.getSchema(false) {
+		switch f := field.(type) {
+		case []byte:
+			size += len(f)
+		case ssz2.SizedObjectSSZ:
+			if f.Static() {
+				size += f.EncodingSizeSSZ()
+			} else {
+				size += 4
+				if withDynamic {
+					size += f.EncodingSizeSSZ()
+				}
+			}
 		}
 	}
-	// [New in Gloas:EIP7732] SignedExecutionPayloadBid, PayloadAttestations, and ParentExecutionRequests
-	if b.Version >= clparams.GloasVersion {
-		size += b.SignedExecutionPayloadBid.EncodingSizeSSZ()
-		size += b.PayloadAttestations.EncodingSizeSSZ()
-		size += b.ParentExecutionRequests.EncodingSizeSSZ()
-	}
-
 	return
 }
 
@@ -541,13 +527,17 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
+	previousVersion := b.Version
 	b.Version = clparams.StateVersion(version)
+	if len(buf) < b.sszSize(false) {
+		b.Version = previousVersion
+		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
+	}
 	if b.Version >= clparams.GloasVersion {
 		b.resetGloasProgressiveLists()
 	}
-
-	if len(buf) < b.EncodingSizeSSZ() {
-		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
+	if b.Version.IsHezeLineage() {
+		b.Eth1Data = &Eth1Data{}
 	}
 
 	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
@@ -596,6 +586,15 @@ func (b *BeaconBody) Blinded() (*BlindedBeaconBody, error) {
 	header, err := b.ExecutionPayload.PayloadHeader()
 	if err != nil {
 		return nil, err
+	}
+	return b.BlindedWithHeader(header)
+}
+
+// BlindedWithHeader returns the blinded body with header in place of the execution payload, so the body's own
+// payload is not read.
+func (b *BeaconBody) BlindedWithHeader(header *Eth1Header) (*BlindedBeaconBody, error) {
+	if b.Version >= clparams.GloasVersion {
+		return nil, ErrGloasCannotBlind
 	}
 	return &BlindedBeaconBody{
 		RandaoReveal:       b.RandaoReveal,
@@ -650,7 +649,23 @@ func (b *BeaconBody) hashSSZGloas() ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return merkle_tree.ProgressiveContainerRootAll(schema...)
+	return merkle_tree.ProgressiveContainerRoot(b.activeFields(), schema...)
+}
+
+var gloasBodyActiveFields = slices.Repeat([]bool{true}, 13)
+
+// hezeBodyActiveFields marks the eth1_data and deposits slots removed in Heze as gaps.
+var hezeBodyActiveFields = func() []bool {
+	active := slices.Clone(gloasBodyActiveFields)
+	active[1], active[6] = false, false
+	return active
+}()
+
+func (b *BeaconBody) activeFields() []bool {
+	if b.Version.IsHezeLineage() {
+		return hezeBodyActiveFields
+	}
+	return gloasBodyActiveFields
 }
 
 func (b *BeaconBody) gloasHashSchema() ([]any, error) {
@@ -686,25 +701,22 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []any{
-		b.RandaoReveal[:],
-		b.Eth1Data,
-		b.Graffiti[:],
-		proposerSlashings[:],
-		attesterSlashings[:],
-		attestations[:],
-		deposits[:],
-		voluntaryExits[:],
-		b.SyncAggregate,
-		executionChanges[:],
-		b.SignedExecutionPayloadBid,
-		payloadAttestations[:],
-		b.ParentExecutionRequests,
-	}, nil
+	s := make([]any, 0, len(gloasBodyActiveFields))
+	if b.Version.IsHezeLineage() {
+		s = append(s, b.RandaoReveal[:], b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], voluntaryExits[:])
+	} else {
+		s = append(s, b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], deposits[:], voluntaryExits[:])
+	}
+	return append(s, b.SyncAggregate, executionChanges[:], b.SignedExecutionPayloadBid, payloadAttestations[:], b.ParentExecutionRequests), nil
 }
 
 func (b *BeaconBody) getSchema(storage bool) []any {
-	s := []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
+	var s []any
+	if b.Version.IsHezeLineage() {
+		s = []any{b.RandaoReveal[:], b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.VoluntaryExits}
+	} else {
+		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
+	}
 	if b.Version >= clparams.AltairVersion {
 		s = append(s, b.SyncAggregate)
 	}
@@ -759,7 +771,7 @@ func (b *BeaconBody) ExecutionBlockHashMerkleProof() ([][32]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	bodyProof, err := merkle_tree.ProgressiveContainerProofAll(10, schema...)
+	bodyProof, err := merkle_tree.ProgressiveContainerProof(b.activeFields(), 10, schema...)
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +802,36 @@ func (b *BeaconBody) KzgCommitmentsInclusionProof() ([][32]byte, error) {
 	return merkle_tree.MerkleProof(4, 11, b.getSchema(false)...)
 }
 
+type requiredBodyField struct {
+	name   string
+	isNull bool
+}
+
+// rejectNullBodyFields expects decoding targets to preallocate every required
+// field, so a nil field after decoding means an explicit JSON null, while an
+// omitted key keeps its preallocated value.
+func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
+	for _, field := range fields {
+		if field.isNull {
+			return fmt.Errorf("%s contains null %s", body, field.name)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON omits the eth1_data and deposits fields removed in Heze.
+func (b *BeaconBody) MarshalJSON() ([]byte, error) {
+	type plain BeaconBody
+	if !b.Version.IsHezeLineage() {
+		return json.Marshal((*plain)(b))
+	}
+	return json.Marshal(struct {
+		*plain
+		Eth1Data *Eth1Data                `json:"eth1_data,omitempty"`
+		Deposits *solid.ListSSZ[*Deposit] `json:"deposits,omitempty"`
+	}{plain: (*plain)(b)})
+}
+
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
@@ -815,6 +857,10 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		SignedExecutionPayloadBid *SignedExecutionPayloadBid          `json:"signed_execution_payload_bid,omitempty"`
 		PayloadAttestations       *solid.ListSSZ[*PayloadAttestation] `json:"payload_attestations,omitempty"`
 		ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
+	}
+	tmp.Eth1Data = &Eth1Data{}
+	if b.Version >= clparams.AltairVersion {
+		tmp.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	tmp.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
 	tmp.AttesterSlashings = solid.NewDynamicListSSZ[*AttesterSlashing](limits.attesterSlashings)
@@ -845,7 +891,37 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 
+	isHeze := b.Version.IsHezeLineage()
+	if isHeze {
+		// A presence check, because a null value would leave a typed field unchanged.
+		var removed struct {
+			Eth1Data json.RawMessage `json:"eth1_data"`
+			Deposits json.RawMessage `json:"deposits"`
+		}
+		if err := json.Unmarshal(buf, &removed); err != nil {
+			return err
+		}
+		if removed.Eth1Data != nil || removed.Deposits != nil {
+			return errors.New("heze beacon body contains removed field eth1_data or deposits")
+		}
+	}
+
 	if err := json.Unmarshal(buf, &tmp); err != nil {
+		return err
+	}
+	if err := rejectNullBodyFields("beacon body",
+		requiredBodyField{"eth1 data", !isHeze && tmp.Eth1Data == nil},
+		requiredBodyField{"proposer slashings", tmp.ProposerSlashings == nil},
+		requiredBodyField{"attester slashings", tmp.AttesterSlashings == nil},
+		requiredBodyField{"attestations", tmp.Attestations == nil},
+		requiredBodyField{"deposits", !isHeze && tmp.Deposits == nil},
+		requiredBodyField{"voluntary exits", tmp.VoluntaryExits == nil},
+		requiredBodyField{"sync aggregate", b.Version >= clparams.AltairVersion && tmp.SyncAggregate == nil},
+		requiredBodyField{"execution payload", b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion && tmp.ExecutionPayload == nil},
+		requiredBodyField{"bls to execution changes", b.Version >= clparams.CapellaVersion && tmp.ExecutionChanges == nil},
+		requiredBodyField{"blob kzg commitments", b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion && tmp.BlobKzgCommitments == nil},
+		requiredBodyField{"execution requests", b.Version >= clparams.ElectraVersion && b.Version < clparams.GloasVersion && tmp.ExecutionRequests == nil},
+	); err != nil {
 		return err
 	}
 	if b.Version >= clparams.GloasVersion {
@@ -878,18 +954,15 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 			return errors.New("gloas beacon body contains null parent execution requests")
 		}
 	}
-	if tmp.AttesterSlashings == nil {
-		return errors.New("beacon body contains null attester slashings")
-	}
-	tmp.AttesterSlashings.Range(func(_ int, value *AttesterSlashing, _ int) bool {
-		// Set version with config for preset-aware limits
-		value.SetVersionWithConfig(b.Version, b.beaconCfg)
-		return true
-	})
-	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
-		if tmp.Attestations == nil {
-			return errors.New("beacon body contains null attestations")
+	if err := solid.RangeErr(tmp.AttesterSlashings, func(i int, slashing *AttesterSlashing, _ int) error {
+		if err := slashing.setVersionAndValidate(b.Version, b.beaconCfg); err != nil {
+			return fmt.Errorf("attester slashing %d: %w", i, err)
 		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
 		if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
 			return att.ValidateForConfig(b.beaconCfg, b.Version)
 		}); err != nil {
@@ -898,11 +971,11 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	b.RandaoReveal = tmp.RandaoReveal
-	b.Eth1Data = tmp.Eth1Data
 	b.Graffiti = tmp.Graffiti
 	b.ProposerSlashings = tmp.ProposerSlashings
 	b.AttesterSlashings = tmp.AttesterSlashings
 	b.Attestations = tmp.Attestations
+	b.Eth1Data = tmp.Eth1Data
 	b.Deposits = tmp.Deposits
 	b.VoluntaryExits = tmp.VoluntaryExits
 	b.SyncAggregate = tmp.SyncAggregate

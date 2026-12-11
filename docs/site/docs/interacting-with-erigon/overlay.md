@@ -94,7 +94,7 @@ Replays the transaction that deployed a contract using replacement initcode at t
 { "code": "0x<runtime_bytecode>" }
 ```
 
-A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. A failed `POST_TX` assertion also returns `null` for deployments it rolls back in the transaction body. Deployments from the payment-approval frame survive that rollback.
+A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. If an `ASSERT` frame fails, the method returns `null` for deployments rolled back with the transaction body. Deployments from the payment-approval frame survive that rollback.
 
 If an accepted transaction never reaches the target creation during replay, the RPC returns `null`. For example, the factory may run out of gas before it executes `CREATE` or `CREATE2`.
 
@@ -102,7 +102,7 @@ If the factory retries a rolled-back creation, the RPC returns the retry's resul
 
 **Gas**
 
-Ordinary transactions use the RPC gas allowance for the top-level replay. Frame transactions keep their signed gas budgets. A factory deployment uses the gas forwarded by `CREATE` or `CREATE2`. Under EIP-150, the factory keeps 1/64 of its remaining execution gas after creation costs, rounded down. A factory called with an explicit gas limit can run out of gas storing a larger runtime even when the RPC gas cap is higher.
+Ordinary transactions use the RPC gas allowance for the top-level replay. The sender still pays the original transaction's upfront fee, its gas limit times its effective gas price plus any blob fee, so the replacement sees the sender's balance as the original deployment did. Frame transactions keep their signed gas budgets. A factory deployment uses the gas forwarded by `CREATE` or `CREATE2`. Under EIP-150, the factory keeps 1/64 of its remaining execution gas after creation costs, rounded down. A factory called with an explicit gas limit can run out of gas storing a larger runtime even when the RPC gas cap is higher.
 
 From Shanghai onward, both the factory's input to `CREATE` or `CREATE2` and the replacement must fit the fork's initcode size limit. An oversized factory input fails before the VM applies the replacement. The per-word analysis charge uses the replacement size. Memory expansion uses the original memory range, and `CREATE2` uses the original input for its address and hashing charge.
 

@@ -24,19 +24,38 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // A state that runs several transactions keeps their logs, so the event table
 // must start at the frame transaction's first log.
 func TestTransactionTraceEventsExcludeEarlierTransactions(t *testing.T) {
-	ibs := New(NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := New(NewNoopReader())
+	t.Cleanup(ts.Close)
 	earlier, own := common.HexToAddress("0x1000"), common.HexToAddress("0x2000")
-	ibs.AddLog(&types.Log{Address: earlier})
-	ctx := ibs.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FramePostTx}}}, uint256.Int{})
-	ibs.AddLog(&types.Log{Address: own})
-	trace, err := ctx.TransactionTrace(ibs)
+	ts.AddLog(&types.Log{Address: earlier})
+	ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
+	ts.AddLog(&types.Log{Address: own})
+	trace, err := ctx.TransactionTrace(ts)
 	require.NoError(t, err)
 	require.Len(t, trace.Events, 1)
 	require.Equal(t, own, trace.Events[0].Address)
+}
+
+func TestTransactionTraceNonceIncludesEarlierTransactions(t *testing.T) {
+	address := accounts.InternAddress(common.HexToAddress("0x1000"))
+	account := accounts.NewAccount()
+	versions := NewVersionMap(nil)
+	versions.WriteNonce(address, Version{TxIndex: 0}, 1, true)
+	ts := NewWithVersionMap(&fieldReader{addr: address, account: &account}, versions)
+	t.Cleanup(ts.Close)
+	ts.WithTxContext(1, 1)
+	ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
+	require.NoError(t, ts.SetNonce(address, 2, 0))
+	trace, err := ctx.TransactionTrace(ts)
+	require.NoError(t, err)
+	require.Equal(t, []NonceChange{{Address: address, Before: 1, After: 2}}, trace.Nonces)
+	read, ok := ts.reads.GetNonce(address)
+	require.True(t, ok)
+	require.Equal(t, Version{TxIndex: 0}, read.Version)
 }

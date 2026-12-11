@@ -19,12 +19,16 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 
@@ -93,16 +97,133 @@ func (b *blockingResponseBody) Close() error {
 var _ io.ReadCloser = (*blockingResponseBody)(nil)
 
 type peerRequestBackendStub struct {
-	handler http.Handler
+	handler       http.Handler
+	useful        *[]peer.ID
+	banned        *[]peer.ID
+	dropped       *[]peer.ID
+	active        int
+	lostDuplicate *atomic.Bool
 }
 
-func (p peerRequestBackendStub) GetPeersCount() (int, int, int) { return 0, 0, 0 }
+func (p peerRequestBackendStub) BanPeer(pid peer.ID) {
+	if p.banned != nil {
+		*p.banned = append(*p.banned, pid)
+	}
+}
+
+func (p peerRequestBackendStub) DropPeer(pid peer.ID) {
+	if p.dropped != nil {
+		*p.dropped = append(*p.dropped, pid)
+	}
+}
+
+func (p peerRequestBackendStub) MarkPeerUseful(pid peer.ID) {
+	if p.useful != nil {
+		*p.useful = append(*p.useful, pid)
+	}
+}
+
+func (p peerRequestBackendStub) GetPeersCount() (int, int, int) { return p.active, 0, 0 }
+func (p peerRequestBackendStub) ConsumeDuplicateLoss(peer.ID) bool {
+	return p.lostDuplicate != nil && p.lostDuplicate.CompareAndSwap(true, false)
+}
+
 func (p peerRequestBackendStub) Config() *sentinel.SentinelConfig {
 	config := &sentinel.SentinelConfig{}
 	config.MaxPeerCount = 1
 	return config
 }
 func (p peerRequestBackendStub) ReqRespHandler() http.Handler { return p.handler }
+
+// The server cannot tell valid data from junk, so it credits nothing itself; the caller reports a
+// decoded data answer through RewardPeer.
+func TestRewardPeerMarksThePeerUseful(t *testing.T) {
+	var useful []peer.ID
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("REQRESP-RESPONSE-CODE", "0")
+			_, _ = w.Write([]byte("answer"))
+		}),
+		useful: &useful,
+	}}
+	_, err := server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Topic: communication.BeaconBlocksByRangeProtocolV2, Data: []byte("request")})
+	require.NoError(t, err)
+	require.Empty(t, useful, "a raw answer is not credited")
+
+	key, _, err := crypto.GenerateEd25519Key(nil)
+	require.NoError(t, err)
+	pid, err := peer.IDFromPrivateKey(key)
+	require.NoError(t, err)
+	_, err = server.RewardPeer(t.Context(), &sentinelproto.Peer{Pid: pid.String()})
+	require.NoError(t, err)
+	require.Equal(t, []peer.ID{pid}, useful)
+
+	_, err = server.RewardPeer(t.Context(), &sentinelproto.Peer{Pid: "not a peer id"})
+	require.Error(t, err)
+}
+
+// A request cut by a duplicate connection closing is not the peer's fault, and dropping the peer
+// would close the connection it still has.
+func TestFailedRequestKeepsAPeerThatJustLostADuplicateConnection(t *testing.T) {
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{active: 1}}
+	require.True(t, server.dropOnFailure(peer.ID("peer"), nil))
+	lost := &atomic.Bool{}
+	lost.Store(true)
+	server.peerRequestBackend = peerRequestBackendStub{active: 0, lostDuplicate: lost}
+	require.False(t, server.dropOnFailure(peer.ID("peer"), nil), "below the peer limit failures never drop")
+	require.True(t, lost.Load(), "a failure that drops nothing leaves the loss for the next one")
+	server.peerRequestBackend = peerRequestBackendStub{active: 1, lostDuplicate: lost}
+	require.False(t, server.dropOnFailure(peer.ID("peer"), nil))
+	require.True(t, server.dropOnFailure(peer.ID("peer"), nil), "one loss excuses one failure")
+}
+
+func TestOverCapResponseIsNotExcusedByADuplicateLoss(t *testing.T) {
+	lost := &atomic.Bool{}
+	lost.Store(true)
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{active: 1, lostDuplicate: lost}}
+	require.True(t, server.dropOnFailure(peer.ID("peer"), fmt.Errorf("read body: %w", httpreqresp.ErrResponseTooLarge)))
+	require.True(t, lost.Load(), "the loss stays for a failure it can excuse")
+}
+
+// A cut stream cannot send an error code, so a peer-sent error code drops the peer at the limit
+// without using up a duplicate loss.
+func TestPeerErrorCodeIsNotExcusedByADuplicateLoss(t *testing.T) {
+	lost := &atomic.Bool{}
+	lost.Store(true)
+	var dropped []peer.ID
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{
+		active:        1,
+		lostDuplicate: lost,
+		dropped:       &dropped,
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("REQRESP-RESPONSE-CODE", strconv.Itoa(int(httpreqresp.ResponseCodeServerError)))
+			_, _ = w.Write([]byte{0})
+		}),
+	}}
+	_, _ = server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
+	require.Equal(t, []peer.ID{"peer"}, dropped)
+	require.True(t, lost.Load(), "the loss stays for a failure it can excuse")
+}
+
+// The duplicate can close while the request runs, so the drop decision is taken when the request
+// fails.
+func TestRequestCutByADuplicateCloseKeepsThePeer(t *testing.T) {
+	lost := &atomic.Bool{}
+	var dropped []peer.ID
+	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{
+		active:        1,
+		lostDuplicate: lost,
+		dropped:       &dropped,
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			lost.Store(true)
+			w.WriteHeader(http.StatusBadRequest)
+		}),
+	}}
+	_, err := server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
+	var httpErr *HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Empty(t, dropped)
+}
 
 func receivePeerRequestTestValue[T any](t *testing.T, values <-chan T) T {
 	t.Helper()

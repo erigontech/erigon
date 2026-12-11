@@ -17,6 +17,7 @@
 package types
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -24,10 +25,36 @@ import (
 )
 
 func BenchmarkReceiptForStorageEncode(b *testing.B) {
+	for _, copies := range []int{1, 16, 1024} {
+		r := storageReceiptFixture()
+		base := r.Logs
+		r.Logs = nil
+		for range copies {
+			r.Logs = append(r.Logs, base...)
+		}
+		b.Run(fmt.Sprintf("logs%04d", len(r.Logs)), func(b *testing.B) {
+			var buf bytes.Buffer
+			b.ReportAllocs()
+			for b.Loop() {
+				buf.Reset()
+				if err := r.EncodeRLP(&buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFrameReceiptForStorageEncode(b *testing.B) {
 	r := storageReceiptFixture()
+	payer := r.ContractAddress
+	frames := []FrameReceipt{{Status: 1, Logs: r.Logs}, {Status: 1, Logs: r.Logs}}
+	f := &ReceiptForStorage{Type: FrameTxType, CumulativeGasUsed: r.CumulativeGasUsed, Payer: &payer, FrameReceipts: frames, GasUsed: r.GasUsed}
+	var buf bytes.Buffer
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := rlp.EncodeToBytes(r); err != nil {
+		buf.Reset()
+		if err := f.EncodeRLP(&buf); err != nil {
 			b.Fatal(err)
 		}
 	}

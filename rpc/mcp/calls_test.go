@@ -362,9 +362,11 @@ func TestTracerAllowlist(t *testing.T) {
 		require.Contains(t, got, "unsupported tracer")
 	}
 
-	caller.method = ""
-	callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": "prestateTracer"})
-	require.Equal(t, "debug_traceTransaction", caller.method, "built-in tracer must be accepted")
+	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer"} {
+		caller.method = ""
+		callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": tracer})
+		require.Equal(t, "debug_traceTransaction", caller.method, "%s: built-in tracer must be accepted", tracer)
+	}
 }
 
 // Trace tools return the node's JSON as-is; re-indenting a large trace wastes

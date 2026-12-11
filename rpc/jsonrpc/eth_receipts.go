@@ -82,8 +82,14 @@ func (api *BaseAPI) getReceipt(ctx context.Context, cc *chain.Config, tx kv.Temp
 	return api.receiptsGenerator.GetReceipt(ctx, cc, tx, header, txn, index, txNum, postState)
 }
 
-func (api *BaseAPI) getReceiptsGasUsed(ctx context.Context, tx kv.TemporalTx, block *types.Block) (types.Receipts, error) {
-	return api.receiptsGenerator.GetReceiptsGasUsed(ctx, tx, block, api._txNumReader)
+func (api *BaseAPI) canonicalReceiptsGasUsed(ctx context.Context, tx kv.TemporalTx, block *types.Block) (types.Receipts, error) {
+	// Receipt metadata is indexed by canonical transaction number, so it
+	// cannot supply gas used for another block at the same height.
+	hash, ok, err := (canonicalViewReader{api._blockReader}).CanonicalHash(ctx, tx, block.NumberU64())
+	if err != nil || !ok || hash != block.Hash() {
+		return nil, err
+	}
+	return api.receiptsGenerator.GetReceiptsGasUsed(ctx, tx, block)
 }
 
 func (api *BaseAPI) getCachedReceipts(ctx context.Context, hash common.Hash) (types.Receipts, bool) {
@@ -124,31 +130,24 @@ var errBlockHashNotFound = errors.New("block not found")
 // told; elsewhere a missing body is what it says it is, and answering with an empty log
 // array would hide it.
 func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash common.Hash) (uint64, error) {
-	number, err := api._blockReader.HeaderNumber(ctx, tx, hash)
+	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api._blockReader)
 	if err != nil {
 		return 0, err
 	}
-	if number == nil {
+	if !canonical {
 		return 0, fmt.Errorf("%w: %x", errBlockHashNotFound, hash)
 	}
-	canonicalHash, ok, err := api._blockReader.CanonicalHash(ctx, tx, *number)
-	if err != nil {
-		return 0, err
-	}
-	if !ok || canonicalHash != hash {
-		return 0, fmt.Errorf("%w: %x", errBlockHashNotFound, hash)
-	}
-	body, err := api._blockReader.CanonicalBodyForStorage(ctx, tx, *number)
+	body, err := api._blockReader.CanonicalBodyForStorage(ctx, tx, number)
 	if err != nil {
 		return 0, err
 	}
 	if body == nil {
-		if err := api.checkPruneBlocks(ctx, tx, *number); err != nil {
+		if err := api.checkPruneBlocks(ctx, tx, number); err != nil {
 			return 0, err
 		}
 		return 0, fmt.Errorf("%w: %x", errBlockHashNotFound, hash)
 	}
-	return *number, nil
+	return number, nil
 }
 
 // resolveLogsRange resolves a filter's block range. A BlockHash pins the range to that
@@ -211,42 +210,42 @@ func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters
 }
 
 // GetLogs implements eth_getLogs. Returns an array of logs matching a given filter object.
-func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error) {
+func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (LogsResult, error) {
 	if err := crit.ValidateTopicPositions(); err != nil {
-		return nil, err
+		return LogsResult{}, err
 	}
 
 	tx, beginErr := api.db.BeginTemporalRo(ctx)
 	if beginErr != nil {
-		return nil, beginErr
+		return LogsResult{}, beginErr
 	}
 	defer tx.Rollback()
 	// Committed view only: GetReceipt must not wrap this tx in a newer overlay.
 	tx = rpchelper.PinToOverlay(tx, nil)
 
 	if exceedsLogQueryLimit(crit, api.logQueryLimit) {
-		return nil, &rpc.CustomError{Message: fmt.Sprintf(errExceedLogQueryLimit, api.logQueryLimit), Code: rpc.ErrCodeInvalidParams}
+		return LogsResult{}, &rpc.CustomError{Message: fmt.Sprintf(errExceedLogQueryLimit, api.logQueryLimit), Code: rpc.ErrCodeInvalidParams}
 	}
 
 	if crit.BlockHash != nil && (crit.FromBlock != nil || crit.ToBlock != nil) {
-		return nil, &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
+		return LogsResult{}, &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
 	}
 
 	begin, end, err := api.resolveLogsRange(ctx, tx, crit, true)
 	if err != nil {
-		return nil, err
+		return LogsResult{}, err
 	}
 
 	if end < begin {
-		return nil, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
+		return LogsResult{}, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
 	}
 	if end > roaring.MaxUint32 {
 		latest, err := rpchelper.GetLatestBlockNumber(tx)
 		if err != nil {
-			return nil, err
+			return LogsResult{}, err
 		}
 		if begin > latest {
-			return nil, fmt.Errorf("begin (%d) > latest (%d)", begin, latest)
+			return LogsResult{}, fmt.Errorf("begin (%d) > latest (%d)", begin, latest)
 		}
 		end = latest
 	}
@@ -255,20 +254,93 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (t
 	// This prevents returning empty results when blocks exist but haven't been executed yet.
 	latestExecuted, err := rpchelper.GetLatestExecutedBlockNumber(tx)
 	if err != nil {
-		return nil, err
+		return LogsResult{}, err
 	}
 	if begin > latestExecuted || end > latestExecuted {
-		return nil, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
+		return LogsResult{}, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
 	}
 	if begin == 0 && end == 0 && latestExecuted == 0 {
-		return nil, fmt.Errorf("node is still initializing")
+		return LogsResult{}, fmt.Errorf("node is still initializing")
 	}
 
 	if err := api.BaseAPI.checkLogsAvailable(ctx, tx, begin, end, crit); err != nil {
-		return nil, err
+		return LogsResult{}, err
 	}
 
-	return api.getLogsV3(ctx, tx, begin, end, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
+	if begin == latestExecuted && end == latestExecuted {
+		return api.headLogsResult(ctx, tx, begin, crit)
+	}
+	logs, err := api.getLogsV3(ctx, tx, begin, end, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
+	if err != nil {
+		return LogsResult{}, err
+	}
+	return LogsResult{Logs: logs}, nil
+}
+
+// headLogsResult answers a query on the latest executed block from the cached logs of that block,
+// keyed by its canonical hash: the logs of a block hash never change, and clients polling the head
+// repeat queries on it.
+func (api *APIImpl) headLogsResult(ctx context.Context, tx kv.TemporalTx, blockNum uint64, crit filters.FilterCriteria) (LogsResult, error) {
+	hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, blockNum)
+	if err != nil {
+		return LogsResult{}, err
+	}
+	var head *headBlockLogs
+	if ok {
+		if head, err = api.loadHeadLogs(ctx, tx, blockNum, hash); err != nil {
+			return LogsResult{}, err
+		}
+	}
+	if head == nil || head.tooMany {
+		logs, err := api.getLogsV3(ctx, tx, blockNum, blockNum, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
+		return LogsResult{Logs: logs}, err
+	}
+	// A cached block has at most rpc.logs.maxresults logs, so its matches are within the cap.
+	return head.filter(types.NewLogFilter(crit.Addresses, crit.Topics)), nil
+}
+
+// loadHeadLogs returns the cached logs of the head block, filling the cache once for all the
+// concurrent callers. A block with more logs than rpc.logs.maxresults is cached as a tooMany marker,
+// so the cap still bounds the work of a query and the block is read in full only once.
+func (api *APIImpl) loadHeadLogs(ctx context.Context, tx kv.TemporalTx, blockNum uint64, hash common.Hash) (*headBlockLogs, error) {
+	if head := api.headLogs.Load(); head != nil && head.hash == hash {
+		return head, nil
+	}
+	v, err, _ := api.headLogsFill.Do(hash.String(), func() (any, error) {
+		if prev := api.headLogs.Load(); prev != nil && prev.hash == hash {
+			return prev, nil
+		}
+		// Callers that share the fill must not fail because the first one was cancelled.
+		logs, err := api.getLogsV3(context.WithoutCancel(ctx), tx, blockNum, blockNum, filters.FilterCriteria{}, 0, api.BaseAPI.getLogsMaxResults)
+		var head *headBlockLogs
+		if _, tooMany := errors.AsType[*rpc.InvalidParamsError](err); tooMany {
+			head = &headBlockLogs{hash: hash, num: blockNum, tooMany: true}
+		} else if err != nil {
+			return nil, err
+		} else if head, err = newHeadBlockLogs(hash, blockNum, logs); err != nil {
+			return nil, err
+		}
+		api.publishHeadLogs(head)
+		return head, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*headBlockLogs), nil
+}
+
+// publishHeadLogs caches head unless a newer block is already cached: a query whose transaction
+// still sees an older head must not replace it.
+func (api *APIImpl) publishHeadLogs(head *headBlockLogs) {
+	for {
+		prev := api.headLogs.Load()
+		if prev != nil && prev.num > head.num {
+			return
+		}
+		if api.headLogs.CompareAndSwap(prev, head) {
+			return
+		}
+	}
 }
 
 func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, asc order.By) (out stream.U64, err error) {
@@ -528,7 +600,7 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 	// Pending block receipts are only available if the miner has a pending block
 	// with executed transactions. Erigon receives only header+txs from the miner
 	// and cannot compute receipts on-the-fly.
-	if numberOrHash.BlockNumber != nil && *numberOrHash.BlockNumber == rpc.PendingBlockNumber {
+	if numberOrHash.IsPending() {
 		return nil, errors.New("pending receipts are not available")
 	}
 
@@ -559,7 +631,7 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 		defer prefetch.Close()
 	}
 
-	block, err := api.blockWithSenders(ctx, tx, blockHash, blockNum)
+	block, err := api.readBlock(ctx, tx, blockHash, blockNum, true)
 	if err != nil {
 		return nil, err
 	}

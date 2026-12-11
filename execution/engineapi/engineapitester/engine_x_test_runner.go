@@ -51,11 +51,12 @@ import (
 	"github.com/erigontech/erigon/rpc/requests"
 )
 
-// NewEngineXTestRunner builds a runner that lazily creates engine-api testers
-// per (fork, preAllocHash) tuple. The supplied ctx is forwarded to each tester
-// at construction time. Options may be passed to customise the runner's
-// behaviour (see EngineXTestRunnerOption). The caller must call Close on the
-// returned runner to release the underlying testers and temp directories.
+// NewEngineXTestRunner creates a runner that shares a node among fixtures with
+// the same fork and pre-allocation hash (preHash). Before submitting a fixture's
+// payloads, the runner resets the node's canonical head to genesis.
+//
+// Nodes start on demand with the supplied context and options. Call Close to
+// release the cached nodes and their temporary directories.
 func NewEngineXTestRunner(ctx context.Context, logger log.Logger, preAllocsDir string, opts ...EngineXTestRunnerOption) (*EngineXTestRunner, error) {
 	preAllocs := make(map[PreAllocHash]*PreAlloc)
 	err := filepath.WalkDir(preAllocsDir, func(path string, info os.DirEntry, err error) error {
@@ -84,7 +85,7 @@ func NewEngineXTestRunner(ctx context.Context, logger log.Logger, preAllocsDir s
 		ctx:       ctx,
 		logger:    logger,
 		preAllocs: preAllocs,
-		testers:   make(map[Fork]map[PreAllocHash]testerEntry),
+		testers:   make(map[testerGroupKey]testerEntry),
 	}
 	for _, opt := range opts {
 		opt(runner)
@@ -114,7 +115,7 @@ type EngineXTestRunner struct {
 	logger             log.Logger
 	preAllocs          map[PreAllocHash]*PreAlloc
 	mu                 sync.Mutex
-	testers            map[Fork]map[PreAllocHash]testerEntry
+	testers            map[testerGroupKey]testerEntry
 	profileHook        RequestProfileHook
 	warmupKzgCtxOnInit bool
 }
@@ -135,71 +136,41 @@ type testerEntry struct {
 	dataDir string
 }
 
-// Close releases all cached testers and removes any temp directories created
-// for them. Errors are joined so a single late failure does not skip earlier
-// cleanups. The map is snapshotted under the lock and then drained without
-// it, so the slow tester.Close + dir.RemoveAll work runs in parallel rather
-// than serialised behind extr.mu.
+func (entry testerEntry) close() error {
+	return errors.Join(entry.tester.Close(), dir.RemoveAll(entry.dataDir))
+}
+
+type testerGroupKey struct {
+	fork         Fork
+	preAllocHash PreAllocHash
+}
+
+// Close releases all cached testers and their temp directories.
 func (extr *EngineXTestRunner) Close() error {
 	extr.mu.Lock()
-	var entries []testerEntry
-	for _, perAlloc := range extr.testers {
-		for i := range perAlloc {
-			entries = append(entries, perAlloc[i])
-		}
-	}
+	entries := extr.testers
 	extr.testers = nil
 	extr.mu.Unlock()
-	var errs []error
-	for i := range entries {
-		err := extr.evict(entries[i])
-		if err != nil {
-			errs = append(errs, err)
-		}
+
+	errs := make([]error, 0, len(entries))
+	for key := range entries {
+		errs = append(errs, entries[key].close())
 	}
 	return errors.Join(errs...)
 }
 
-// Evict closes the tester for (fork, preAllocHash) and removes its temp dir.
-// Safe to call when no such tester exists. Use this to free a tester after a
-// group of tests has finished, so a worker slot can host another (fork,
-// preAllocHash) combination. The lock is held only long enough to remove the
-// entry from the map; the slow tester.Close and dir.RemoveAll run unlocked
-// so other workers can concurrently enter getOrCreateTester / Evict.
+// Evict releases a finished fixture group. Closing its tester outside the lock
+// lets other workers continue using the cache.
 func (extr *EngineXTestRunner) Evict(fork Fork, preAllocHash PreAllocHash) error {
+	key := testerGroupKey{fork, preAllocHash}
 	extr.mu.Lock()
-	perAlloc, ok := extr.testers[fork]
-	if !ok {
-		extr.mu.Unlock()
-		return nil
-	}
-	entry, ok := perAlloc[preAllocHash]
-	if !ok {
-		extr.mu.Unlock()
-		return nil
-	}
-	delete(perAlloc, preAllocHash)
-	if len(perAlloc) == 0 {
-		delete(extr.testers, fork)
-	}
+	entry, ok := extr.testers[key]
+	delete(extr.testers, key)
 	extr.mu.Unlock()
-	return extr.evict(entry)
-}
-
-// evict performs the slow close-and-remove for a single tester. It does NOT
-// touch extr.mu or extr.testers — callers are responsible for removing the
-// entry from the map first. Shared by Evict (single-key) and Close (drain).
-func (extr *EngineXTestRunner) evict(entry testerEntry) error {
-	var errs []error
-	err := entry.tester.Close()
-	if err != nil {
-		errs = append(errs, err)
+	if !ok {
+		return nil
 	}
-	err = dir.RemoveAll(entry.dataDir)
-	if err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return entry.close()
 }
 
 // testNameKey is the unexported context key callers use to attach a test name
@@ -232,8 +203,8 @@ func (extr *EngineXTestRunner) Run(ctx context.Context, test EngineXTestDefiniti
 	return extr.execute(ctx, tester, test)
 }
 
-// EnsureTester pre-creates the tester for the given test's fork+preAllocHash.
-// Call before benchmark timing to exclude setup costs.
+// EnsureTester starts the fixture's node on a cache miss. Call it before
+// benchmark timing to exclude setup costs.
 func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
 	_, err := extr.getOrCreateTester(test.Fork, test.PreAllocHash)
 	return err
@@ -241,7 +212,6 @@ func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
 
 func (extr *EngineXTestRunner) execute(ctx context.Context, tester EngineApiTester, test EngineXTestDefinition) error {
 	name := testNameFromContext(ctx)
-	// reset back to genesis before test new payloads
 	var fcuVersion string
 	if len(test.NewPayloads) > 0 {
 		fcuVersion = test.NewPayloads[0].FcuVersion
@@ -366,49 +336,35 @@ func engineXStorageRoot(storage map[common.Hash]common.Hash) common.Hash {
 	return storageTrie.Hash()
 }
 
-// getOrCreateTester returns a cached tester for (fork, preAllocHash) if one
-// exists, otherwise it creates a new one. The slow InitialiseEngineApiTester
-// path runs WITHOUT extr.mu held so other workers can hit the cache or start
-// their own creates concurrently. If two callers race to create for the same
-// key, the second one's tester is closed and the first one's cached tester is
-// returned (rare in practice — workers in the CLI handle distinct keys).
+// Nodes start outside the cache lock so different fixture groups can start in
+// parallel. If two callers create the same tester, both use the first one cached.
 func (extr *EngineXTestRunner) getOrCreateTester(fork Fork, preAllocHash PreAllocHash) (EngineApiTester, error) {
+	key := testerGroupKey{fork, preAllocHash}
 	extr.mu.Lock()
-	if perAlloc, ok := extr.testers[fork]; ok {
-		if entry, ok := perAlloc[preAllocHash]; ok {
-			extr.mu.Unlock()
-			return entry.tester, nil
-		}
+	if entry, ok := extr.testers[key]; ok {
+		extr.mu.Unlock()
+		return entry.tester, nil
 	}
 	extr.mu.Unlock()
-	// Slow path: build the genesis + data dir + node *without* holding the
-	// lock so concurrent getOrCreateTester / Evict calls for other keys can
-	// proceed.
+
 	entry, err := extr.createTester(fork, preAllocHash)
 	if err != nil {
 		return EngineApiTester{}, err
 	}
-	// Re-acquire the lock to publish the entry. If a concurrent caller for
-	// the same (fork, preAllocHash) pair already published one, discard ours.
+
 	extr.mu.Lock()
-	perAlloc, ok := extr.testers[fork]
-	if !ok {
-		perAlloc = make(map[PreAllocHash]testerEntry)
-		extr.testers[fork] = perAlloc
-	} else if existing, ok := perAlloc[preAllocHash]; ok {
+	if existing, ok := extr.testers[key]; ok {
 		extr.mu.Unlock()
-		// Lost the race; close our duplicate. evict acquires no locks and is
-		// safe to call here.
-		_ = extr.evict(entry)
+		_ = entry.close()
 		return existing.tester, nil
 	}
-	perAlloc[preAllocHash] = entry
+	extr.testers[key] = entry
 	extr.mu.Unlock()
 	return entry.tester, nil
 }
 
-// createTester builds a fresh EngineApiTester for (fork, preAllocHash). The
-// caller is responsible for caching/publishing the result. No locks are taken.
+// createTester starts a tester in its own temporary directory. The caller
+// must either cache the returned entry or close it.
 func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash) (testerEntry, error) {
 	forkConfig, ok := testforks.Forks[fork.String()]
 	if !ok {
@@ -418,14 +374,10 @@ func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash
 	if !ok {
 		return testerEntry{}, fmt.Errorf("pre_alloc %s not found", preAllocHash)
 	}
-	forkConfig = forkConfig.Copy()
-	var genesis types.Genesis
-	if alloc.Environment.GasLimit != 0 {
+	genesis := alloc.Genesis
+	if env := alloc.Environment; env.GasLimit != 0 {
 		// Earlier builder format stores genesis inputs as environment fields.
-		env := alloc.Environment
 		genesis = types.Genesis{
-			Config:     forkConfig,
-			Alloc:      alloc.Alloc,
 			ExtraData:  []byte{0},
 			Coinbase:   env.Coinbase,
 			GasLimit:   uint64(env.GasLimit),
@@ -447,12 +399,9 @@ func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash
 			v := uint64(*env.SlotNumber)
 			genesis.SlotNumber = &v
 		}
-	} else {
-		// Final pre-allocation groups contain the genesis header directly.
-		genesis = alloc.Genesis
-		genesis.Alloc = alloc.Alloc
-		genesis.Config = forkConfig
 	}
+	genesis.Config = forkConfig.Copy()
+	genesis.Alloc = alloc.Alloc
 	dataDir, err := os.MkdirTemp("", "enginex-tester-*")
 	if err != nil {
 		return testerEntry{}, fmt.Errorf("create temp data dir: %w", err)

@@ -27,7 +27,6 @@ type AssemblerCfg struct {
 	ChainConfig            *chain.Config
 	Engine                 rules.Engine
 	BlockReader            dbservices.FullBlockReader
-	ExperimentalBAL        bool
 	RequireAllTransactions bool
 }
 
@@ -136,7 +135,7 @@ func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler 
 
 // HasBAL reports whether the assembled block carries a block access list.
 func (ba *BlockAssembler) HasBAL() bool {
-	return ba.cfg.ChainConfig.IsAmsterdam(ba.Header.Time) || ba.cfg.ExperimentalBAL
+	return ba.cfg.ChainConfig.IsAmsterdam(ba.Header.Time)
 }
 
 func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
@@ -144,27 +143,27 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 }
 
 // recordPhase keeps a finished phase's writes for the builder and, for a block with an access list, its I/O.
-func (ba *BlockAssembler) recordPhase(ibs *state.IntraBlockState, writes *state.WriteSet) {
+func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
 	if ba.balIO != nil {
-		ibs.MergeTxIOInto(ba.balIO, writes)
+		ts.MergeTxIOInto(ba.balIO, writes)
 	}
 }
 
-func (ba *BlockAssembler) Initialize(ibs *state.IntraBlockState, tx kv.TemporalTx, logger log.Logger) error {
+func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) error {
+	cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), ba.Header.Number.Uint64(), -1)
+	defer state.ReleaseExec(cur)
 	if err := protocol.InitializeBlockExecution(ba.cfg.Engine,
-		NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger), ba.Header, ba.cfg.ChainConfig, ibs, state.NewNoopWriter(), logger, nil); err != nil {
+		NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger), ba.Header, ba.cfg.ChainConfig, cur, logger, nil); err != nil {
 		return err
 	}
-	writes, err := ibs.FinalizedWrites(ba.blockRules)
+	writes, err := cur.FinalizedWrites(ba.blockRules)
 	if err != nil {
 		return err
 	}
-	ba.recordPhase(ibs, writes)
-	// Publish block-init writes (EIP-4788, etc.) to the versionMap so the
-	// first tx observes them across the ResetVersionedIO below.
-	ibs.FlushWritesToVersionMap(writes)
-	ibs.ResetVersionedIO()
+	ba.recordPhase(cur, writes)
+	// Publish block-init writes (EIP-4788, etc.) to the versionMap so the first tx observes them.
+	cur.FlushWritesToVersionMap(writes)
 	return nil
 }
 
@@ -174,19 +173,14 @@ func (ba *BlockAssembler) AddTransactions(
 	txns types.Transactions,
 	coinbase accounts.Address,
 	vmConfig *vm.Config,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	interrupt *atomic.Bool,
 	logPrefix string,
 	logger log.Logger,
 ) (types.Logs, bool, error) {
-	// Use len(ba.Txns) instead of ibs.TxnIndex()+1 to avoid gaps in the
-	// BAL access index sequence. When a batch ends with a failed tx,
-	// ibs.TxnIndex() reflects the failed tx's index (set by SetTxContext
-	// before execution). Since failed txs don't increment txnIdx, the
-	// next batch would start at failedIdx+1, skipping one index. Using
-	// the actual included tx count ensures gap-free numbering that
-	// matches the validator's parallel executor (which assigns txIndex
-	// based on position in the block's transaction list).
+	// Number transactions by their included-count position so the BAL access index
+	// is gap-free (a rejected tx advances nothing), matching the validator's parallel
+	// executor, which assigns txIndex from position in the block's transaction list.
 	txnIdx := len(ba.Txns)
 	inclusionError := func(txn types.Transaction, err error) error {
 		return fmt.Errorf("transaction %d (%s): %w", txnIdx, txn.Hash(), err)
@@ -209,27 +203,20 @@ func (ba *BlockAssembler) AddTransactions(
 	signer := types.MakeSigner(ba.cfg.ChainConfig, header.Number.Uint64(), header.Time)
 
 	var coalescedLogs types.Logs
-	writer := state.NewNoopWriter() // the builder applies the recorded write sets
-	recordTxIO := func() error {
-		writes, err := ibs.FinalizedWrites(ba.blockRules)
+	recordTxIO := func(cur *state.TransactionState) error {
+		writes, err := cur.FinalizedWrites(ba.blockRules)
 		if err != nil {
 			return err
 		}
-		ba.recordPhase(ibs, writes)
-		// Publish this tx's writes to the versionMap so the next tx observes them;
-		// ResetVersionedIO below clears the per-tx write set used for BAL recording.
-		ibs.FlushWritesToVersionMap(writes)
-		ibs.ResetVersionedIO()
+		ba.recordPhase(cur, writes)
+		// Publish this tx's writes to the versionMap so the next tx observes them.
+		cur.FlushWritesToVersionMap(writes)
 		return nil
-	}
-	clearTxIO := func() {
-		ibs.ResetVersionedIO()
 	}
 
 	gasUsed := &ba.gasUsed
 
-	commitTx := func(txn types.Transaction, coinbase accounts.Address, vmConfig *vm.Config, chainConfig *chain.Config, ibs *state.IntraBlockState, current *AssembledBlock) ([]*types.Log, error) {
-		ibs.SetTxContext(current.Header.Number.Uint64(), txnIdx)
+	commitTx := func(txn types.Transaction, coinbase accounts.Address, vmConfig *vm.Config, chainConfig *chain.Config, cur *state.TransactionState, current *AssembledBlock) ([]*types.Log, error) {
 		// EIP-8037: execution and state gas pool dimensions can deplete
 		// independently — execution-time state-gas (e.g. CREATE code deposit)
 		// is not visible to the txpool's intrinsic-state-gas filter and may
@@ -238,18 +225,16 @@ func (ba *BlockAssembler) AddTransactions(
 		executionGasSnap := gasPool.ExecutionGasAvailable()
 		stateGasSnap := gasPool.StateGasAvailable()
 		blobGasSnap := gasPool.BlobGas()
-		snap := ibs.PushSnapshot()
-		defer ibs.PopSnapshot(snap)
 
 		// Snapshot cumulative gas so we can restore on tx failure.
 		gasSnapshot := *gasUsed
 
 		receipt, err := protocol.ApplyTransaction(chainConfig, protocol.GetHashFn(header, getHeader),
-			ba.cfg.Engine, coinbase, gasPool, ibs, writer, header, txn, gasUsed, *vmConfig)
+			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, gasUsed, *vmConfig)
 		if err != nil {
-			// Restore cumulative gas to pre-tx values.
+			// Restore cumulative gas to pre-tx values; the rejected tx's state
+			// changes are dropped with its per-transaction state.
 			*gasUsed = gasSnapshot
-			ibs.RevertToSnapshot(snap, err)
 			gasPool = protocol.NewBlockGasPool(executionGasSnap, stateGasSnap, blobGasSnap)
 			return nil, err
 		}
@@ -340,18 +325,20 @@ LOOP:
 			continue
 		}
 
-		// Start executing the transaction
-		logs, err := commitTx(txn, coinbase, vmConfig, ba.cfg.ChainConfig, ibs, ba.AssembledBlock)
+		// Execute the transaction on its own per-transaction state over the shared
+		// block store; a rejected tx is dropped simply by releasing it.
+		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), txnIdx)
+		logs, err := commitTx(txn, coinbase, vmConfig, ba.cfg.ChainConfig, cur, ba.AssembledBlock)
 		if err == nil {
-			if ioErr := recordTxIO(); ioErr != nil {
+			if ioErr := recordTxIO(cur); ioErr != nil {
+				state.ReleaseExec(cur)
 				return coalescedLogs, true, ioErr
 			}
-		} else {
-			clearTxIO()
-			if ba.cfg.RequireAllTransactions {
-				return coalescedLogs, true, inclusionError(txn, err)
-			}
+		} else if ba.cfg.RequireAllTransactions {
+			state.ReleaseExec(cur)
+			return coalescedLogs, true, inclusionError(txn, err)
 		}
+		state.ReleaseExec(cur)
 		switch {
 		case errors.Is(err, protocol.ErrGasLimitReached):
 			logger.Debug(fmt.Sprintf("[%s] Gas limit exceeded for env block", logPrefix), "hash", txn.Hash(), "sender", from)
@@ -371,7 +358,7 @@ LOOP:
 	return coalescedLogs, done, nil
 }
 
-func (ba *BlockAssembler) AssembleBlock(ibs *state.IntraBlockState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
+func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
 	chainReader := NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger)
 
 	if err := ba.cfg.Engine.Prepare(chainReader, ba.Header); err != nil {
@@ -380,11 +367,11 @@ func (ba *BlockAssembler) AssembleBlock(ibs *state.IntraBlockState, tx kv.Tempor
 
 	// Set block-end tx context so that system-call I/O (withdrawals, EIP-7002,
 	// EIP-7251, etc.) is recorded at TxIndex = len(userTxns), matching the
-	// validator path (exec3_parallel.go: ibs.SetTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
-	ibs.SetTxContext(ba.Header.Number.Uint64(), len(ba.Txns))
-	ibs.ResetVersionedIO()
+	// validator path (exec3_parallel.go: ts.WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
+	cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), ba.Header.Number.Uint64(), len(ba.Txns))
+	defer state.ReleaseExec(cur)
 	block, ba.Requests, err = protocol.FinalizeBlockExecution(ba.cfg.Engine, ba.Header, ba.Txns, ba.Uncles,
-		ba.cfg.ChainConfig, ibs, ba.Receipts, ba.Withdrawals, chainReader, true, logger)
+		ba.cfg.ChainConfig, cur, ba.Receipts, ba.Withdrawals, chainReader, true, logger)
 	if err != nil {
 		return nil, fmt.Errorf("cannot finalize block execution: %w", err)
 	}
@@ -392,27 +379,20 @@ func (ba *BlockAssembler) AssembleBlock(ibs *state.IntraBlockState, tx kv.Tempor
 	// Note: NewBlock (called by FinalizeBlockExecution) copies the header,
 	// so we must modify the block's header directly, not ba.Header.
 	header := block.HeaderNoCopy()
-	writes, err := ibs.FinalizedWrites(ba.blockRules)
+	writes, err := cur.FinalizedWrites(ba.blockRules)
 	if err != nil {
 		return nil, err
 	}
 	// Record finalize system call I/O (EIP-7002, EIP-7251, etc.)
-	ba.recordPhase(ibs, writes)
+	ba.recordPhase(cur, writes)
 	// Publish finalize-phase writes to the versionMap, mirroring the init and
 	// per-tx phases: the versioned commit loop normalizes each phase against the
 	// map and prefers the map value, so a finalize update to an address already
 	// written earlier in the block (fee recipient, withdrawal target) must be
 	// visible there or the commit reuses the stale pre-finalize value.
-	ibs.FlushWritesToVersionMap(writes)
-	ibs.ResetVersionedIO()
+	cur.FlushWritesToVersionMap(writes)
 	if ba.HasBAL() {
 		ba.BlockAccessList = ba.balIO.AsBlockAccessList()
-		// Only embed the BAL hash in the header for Amsterdam+ chains.
-		// For pre-Amsterdam chains with ExperimentalBAL, the BAL is computed
-		// and validated but NOT included in the block header, because the
-		// header RLP encoding is positional and skipping intermediate nil
-		// fields (BlobGasUsed, ExcessBlobGas, etc.) would cause a
-		// marshaling mismatch on decode.
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {
 			balHash := ba.BlockAccessList.Hash()
 			header.BlockAccessListHash = &balHash

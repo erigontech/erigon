@@ -644,16 +644,10 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 }
 
 // SameTimestampForks reports whether every time-based fork is scheduled identically.
-// When they are, no head time can produce a timestamp conflict, so the caller need not
-// establish one.
 func (c *Config) SameTimestampForks(newcfg *Config) bool {
-	newTimes := newcfg.forkTimestamps()
-	for i, f := range c.forkTimestamps() {
-		if !numEqual(f.timestamp, newTimes[i].timestamp) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(c.forkTimestamps(), newcfg.forkTimestamps(), func(a, b forkTimestamp) bool {
+		return numEqual(a.timestamp, b.timestamp)
+	})
 }
 
 // CheckConfigForkOrder rejects missing predecessors and reversed activation schedules.
@@ -877,18 +871,18 @@ func uint64PtrStr(p *uint64) string {
 }
 
 func (err *ConfigCompatError) Error() string {
-	blocks := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
+	blockMessage := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
 		err.What, uint64PtrStr(err.StoredConfig), uint64PtrStr(err.NewConfig), err.RewindTo)
-	times := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
-		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
-	switch {
-	case !err.HasTimestampConflict():
-		return blocks
-	case !err.HasBlockConflict():
-		return times
-	default:
-		return blocks + "; " + times
+	if !err.HasTimestampConflict() {
+		return blockMessage
 	}
+
+	timeMessage := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
+		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
+	if err.HasBlockConflict() {
+		return blockMessage + "; " + timeMessage
+	}
+	return timeMessage
 }
 
 // HasBlockConflict reports whether a block-based fork conflicts.

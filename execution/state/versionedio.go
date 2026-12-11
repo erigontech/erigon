@@ -71,10 +71,12 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	accSource AccountSource
+	Source     ReadSource
+	Version    Version
+	internal   bool // conflict-detection only; excluded from the block access list
+	fromRecord bool // a field read the account record served, as the field had no cell
+	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
+	accSource  AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -127,7 +129,7 @@ type ReadSet struct {
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
-	// travels with the read-set rather than as a separate IntraBlockState cache.
+	// travels with the read-set rather than as a separate TransactionState cache.
 	access AccessSet
 }
 
@@ -296,7 +298,7 @@ func (s *ReadSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (Ve
 }
 
 // getHeader probes the read set for path and returns the type-agnostic
-// header only.  This is the single read-set probe versionedReadCore uses —
+// header only.  This is the single read-set probe readCore uses —
 // uniform return type, so the runtime path switch works without the value
 // type leaking into the probe.
 func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey) (ReadHeader, bool) {
@@ -370,14 +372,12 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	if _, ok := s.storage[addr]; ok {
-		return true
-	}
-	return false
+	// A reused read set keeps empty slot maps; only a slot in one is a read.
+	return len(s.storage[addr]) > 0
 }
 
 // setHeader records a header-only read (zero value) at (addr, path, key).
-// Used on the dependency-conflict paths where versionedReadCore records the
+// Used on the dependency-conflict paths where readCore records the
 // read purely for ValidateVersion's version check — the value is never
 // consulted there (it was zero in the legacy VersionedRead path too).
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
@@ -468,8 +468,7 @@ func (s *ReadSet) hasAddr(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	_, ok := s.storage[addr]
-	return ok
+	return len(s.storage[addr]) > 0
 }
 
 // Delete removes every path entry for addr.
@@ -693,17 +692,14 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 	}
 }
 
-// WriteHeader is the type-agnostic part of a versioned write: address,
-// path, optional storage key, tx-version and balance-change reason.
-// Shared across every per-path write via embedding in VersionedWrite[T].
+// WriteHeader holds the metadata shared by all types of versioned write.
 type WriteHeader struct {
-	Address     accounts.Address
-	Key         accounts.StorageKey
-	Version     Version
-	Path        AccountPath
-	Reason      tracing.BalanceChangeReason
-	NonceReason tracing.NonceChangeReason
-	valStatus   valueStatus
+	Address    accounts.Address
+	Key        accounts.StorageKey
+	Version    Version
+	Path       AccountPath
+	CodeReason tracing.CodeChangeReason // For CodePath, determines how the BAL represents the write.
+	valStatus  valueStatus
 }
 
 func (h WriteHeader) String() string {
@@ -997,7 +993,7 @@ func (ws *WriteSet) newVWStorage() *VersionedWrite[uint256.Int] {
 	return getVWStorage()
 }
 
-// WriteSet is the cell-pipeline target shape for versionedWrites.
+// WriteSet is the cell-pipeline target shape for writes.
 // Symmetric with ReadSet — see that type for rationale.
 type WriteSet struct {
 	address        map[accounts.Address]*VersionedWrite[*accounts.Account]
@@ -1201,6 +1197,31 @@ func (ws *WriteSet) IsEmpty() bool {
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
 }
 
+func (ws *WriteSet) hasPath(path AccountPath) bool {
+	if ws == nil {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return len(ws.balance) > 0
+	case NoncePath:
+		return len(ws.nonce) > 0
+	case IncarnationPath:
+		return len(ws.incarnation) > 0
+	case CodeHashPath:
+		return len(ws.codeHash) > 0
+	case CodePath:
+		return len(ws.code) > 0
+	case SelfDestructPath:
+		return len(ws.selfDestruct) > 0
+	case CreateContractPath:
+		return len(ws.createContract) > 0
+	case StoragePath:
+		return len(ws.storage) > 0
+	}
+	return true
+}
+
 // Has reports whether a write exists at h's (Address, Path, Key).
 func (ws *WriteSet) Has(h WriteHeader) bool {
 	return ws.hasHeader(h)
@@ -1271,7 +1292,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 
 // Finalize produces the committable write-set for a tx from the raw recorded
 // writes: it applies the EIP-6780 net-zero storage wipe, then returns the
-// filtered Snapshot. It operates on the write-set alone — no IntraBlockState —
+// filtered Snapshot. It operates on the write-set alone — no TransactionState —
 // so the parallel finalize can be driven straight from the recorded IO.
 func (ws *WriteSet) Finalize() *WriteSet {
 	ws.zeroSameTxCreateDestructStorage()
@@ -1329,7 +1350,7 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			}
 		}
 		// CreateContract survives self-destruct: fee finalization and the BAL need
-		// the creation marker. ApplyVersionedWrites skips applying it under
+		// the creation marker. ApplyWrites skips applying it under
 		// self-destruct, so keeping it here does not resurrect the account.
 		if vw, ok := ws.createContract[addr]; ok {
 			out.SetCreateContract(addr, cloneVW(vw))
@@ -1940,24 +1961,6 @@ func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
 	}
 }
 
-func (ws *WriteSet) updateCode(addr accounts.Address, val accounts.Code) {
-	if vw, ok := ws.code[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeHash(addr accounts.Address, val accounts.CodeHash) {
-	if vw, ok := ws.codeHash[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeSize(addr accounts.Address, val int) {
-	if vw, ok := ws.codeSize[addr]; ok {
-		vw.Val = val
-	}
-}
-
 func valueString(path AccountPath, value any) string {
 	if value == nil {
 		return "<nil>"
@@ -2344,24 +2347,6 @@ func (ws *WriteSet) TouchUpdates(updates *commitment.Updates) {
 			updates.TouchPlainKeyDirect(string(composite), &u)
 		}
 	}
-}
-
-// sortWriteHeaders sorts headers by (Address, Path, Key) for deterministic
-// processing order; WriteSet map iteration is non-deterministic in Go.
-// The sort relies on the AccountPath enum ordering defined in versionmap.go.
-func sortWriteHeaders(headers []WriteHeader) {
-	slices.SortFunc(headers, func(a, b WriteHeader) int {
-		if c := a.Address.Cmp(b.Address); c != 0 {
-			return c
-		}
-		if a.Path != b.Path {
-			if a.Path < b.Path {
-				return -1
-			}
-			return 1
-		}
-		return a.Key.Cmp(b.Key)
-	})
 }
 
 // hasHeader reports whether a write exists at h's (Address, Path, Key).
@@ -2816,7 +2801,11 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			if tr, ok := rs.address[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
-			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
+			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
+			if w.CodeReason == tracing.CodeChangeAdoption {
+				change.Bytecode, change.CodeHash = nil, w.Val.Hash
+			}
+			account.code.recordWrite(change.Index, change)
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
@@ -2932,7 +2921,7 @@ type accountState struct {
 	changes             types.AccountChanges
 	balance             fieldTracker[uint256.Int]
 	nonce               fieldTracker[uint64]
-	code                fieldTracker[accounts.Code]
+	code                fieldTracker[types.CodeChange]
 	balanceValue        g.Option[uint256.Int]               // tracks latest seen balance
 	initialBalanceValue g.Option[uint256.Int]               // tracks pre-block balance for net-zero detection
 	storageReadValues   map[accounts.StorageKey]uint256.Int // original read values for net-zero detection
@@ -3035,28 +3024,25 @@ func applyToNonce(nt *fieldTracker[uint64], ac *types.AccountChanges) {
 	})
 }
 
-func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, initialCodeEmpty bool) {
+func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, initialCodeEmpty bool) {
 	// A first code change back to empty when pre-block code was already empty
 	// (e.g. an EIP-7702 delegation set then cleared in the same tx) is a net-zero
 	// change and is omitted, matching EELS's post-vs-pre code-hash diff.
 	firstFiltered := false
-	ct.changes.apply(func(idx uint32, value accounts.Code) {
+	ct.changes.apply(func(_ uint32, value types.CodeChange) {
 		if !firstFiltered {
 			firstFiltered = true
-			if initialCodeEmpty && len(value.Bytes) == 0 {
+			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
 				return
 			}
 		}
-		ac.CodeChanges = append(ac.CodeChanges, &types.CodeChange{
-			Index:    idx,
-			Bytecode: bytes.Clone(value.Bytes),
-		})
+		value.Bytecode = bytes.Clone(value.Bytecode)
+		ac.CodeChanges = append(ac.CodeChanges, &value)
 	})
 }
 
-// changeTracker stores the latest written value per access index. For CodePath
-// the entry borrows the canonical bytecode owned by cache.StateCache; applyToCode
-// clones it into the BAL CodeChange so the consensus-visible output owns its bytes.
+// changeTracker keeps the last write at each block access index. Inline bytecode
+// is borrowed here and copied by applyToCode so the block access list owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
 }
@@ -3120,10 +3106,6 @@ func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint
 
 func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
-}
-
-func (account *accountState) applyWriteCode(val accounts.Code, accessIndex uint32) {
-	account.code.recordWrite(accessIndex, val)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {

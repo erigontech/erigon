@@ -248,6 +248,51 @@ func TestValidateChainWithLastTxNumOfBlockAtStepBoundary(t *testing.T) {
 	require.Equal(t, chainPack.Headers[0].Root, common.BytesToHash(root))
 }
 
+func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
+	ctx := t.Context()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	head := blocks.TopBlock
+	header := head.Header()
+	header.BlobGasUsed = common.NewUint64(params.GasPerBlob)
+	copied := head.WithSeal(header)
+	header.BlobGasUsed = common.NewUint64(2 * params.GasPerBlob)
+	diskOnly := head.WithSeal(header)
+
+	status, err := m.InsertBlocks(ctx, []*types.Block{head, copied})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, copied); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, diskOnly)
+	}))
+	requireValid(t, m, head)
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash())
+
+	m.ExecModule.ScheduleBadBlockPurge(diskOnly.Hash(), diskOnly.NumberU64())
+	m.ExecModule.Drain()
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash(), "a disk-only sibling cannot be restored by the overlay")
+
+	m.ExecModule.ScheduleBadBlockPurge(copied.Hash(), copied.NumberU64())
+	m.ExecModule.Drain()
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{copied.Hash(), diskOnly.Hash()})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil, nil}, bodies)
+
+	fcu, err := m.UpdateForkChoice(ctx, head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.Drain()
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		body, err := rawdb.ReadRawBody(tx, copied.Hash(), copied.NumberU64())
+		require.Nil(t, body, "adopting the validated head must keep its purged sibling off disk")
+		return err
+	}))
+}
+
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
 	forEachFlushingMode(t, func(t *testing.T, parallel bool) {
 		for _, field := range []string{"safe", "finalized"} {
@@ -817,7 +862,7 @@ func newStateAheadOfTxNums(t *testing.T, invalidExecutionProgress, keepChangeset
 	return m, chainPack, truncateTxNumsBelowCommitment(t, m, invalidExecutionProgress, keepChangesets)
 }
 
-func newExecutedTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func newExecutedTransferChain(t *testing.T, opts ...execmoduletester.Option) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	privKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -828,7 +873,7 @@ func newExecutedTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester,
 			senderAddr: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 		},
 	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey))
+	m := execmoduletester.New(t, append(opts, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(privKey))...)
 	chainPack, err := m.GenerateChain(10, func(i int, b *blockgen.BlockGen) {
 		tx, err := types.SignTx(
 			types.NewTransaction(uint64(i), senderAddr, uint256.NewInt(1_000), 50000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil),
@@ -1416,7 +1461,6 @@ func txPoolBehindParentFixture(t *testing.T) (
 	require.NoError(t, m.InsertChain(chainPack))
 
 	parent = chainPack.TopBlock
-	// A synctest bubble would fast-forward this wait past the txpool catching up in real time.
 	require.NoError(t, m.WaitForTxPool(t.Context(), parent.Hash()))
 	addTwoTxnsToPool(t.Context(), 0, t, m, m.TxPoolGrpcServer, parent.BaseFee().Uint64())
 	provider = &rewindingTxnProvider{
@@ -1501,8 +1545,8 @@ func TestGetAssembledBlockDoesNotWaitForTxPoolBehindParent(t *testing.T) {
 }
 
 func TestGetAssembledBlockIncludesTxnsOnceTxPoolCatchesUpSoonAfterStop(t *testing.T) {
-	m, parent, params, provider := txPoolBehindParentFixture(t)
 	synctest.Test(t, func(t *testing.T) {
+		m, parent, params, provider := txPoolBehindParentFixture(t)
 		payloadID, err := m.AssembleBlock(t.Context(), params)
 		require.NoError(t, err)
 		<-provider.ready
@@ -2088,7 +2132,6 @@ func TestAssembleBlockAmsterdamForkTransition(t *testing.T) {
 		t,
 		execmoduletester.WithTxPool(),
 		execmoduletester.WithChainConfig(cfg),
-		execmoduletester.WithExperimentalBAL(),
 	)
 	txpool := m.TxPoolGrpcServer
 
@@ -3600,7 +3643,6 @@ func TestBALDrivenComputeAheadRemovesTouchedEmptyAccount(t *testing.T) {
 						empty:      tc.account,
 					},
 				}),
-				execmoduletester.WithExperimentalBAL(),
 				execmoduletester.WithAlwaysGenerateChangesets(false),
 				// Blocks 1 and 2 are compute-ahead candidates; block 2 touches the empty account.
 				execmoduletester.WithMaxReorgDepth(1),
@@ -3659,7 +3701,6 @@ func TestBALDrivenComputeAheadWipesStorageOfCreatedAccount(t *testing.T) {
 				target:     {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x09")}},
 			},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		// Blocks 1 and 2 are compute-ahead candidates; block 2 creates the target.
 		execmoduletester.WithMaxReorgDepth(1),
@@ -3727,7 +3768,6 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 			Config: chain.AllProtocolChanges, // Amsterdam-at-0 → every block carries a BAL
 			Alloc:  types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1 * common.Ether)}},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		execmoduletester.WithMaxReorgDepth(maxReorgDepth),
 	)
@@ -3830,7 +3870,12 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 // corrupted number) must be rejected, not treated as a genesis reset.
 func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	ctx := t.Context()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges}))
+	m, blocks := execmoduletester.NewWithExecLag(t, 1, 0)
+	executed, pending := blocks.Blocks[0], blocks.TopBlock
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, pending.Hash())
+		return nil
+	}))
 	fakeHeader := m.Genesis.Header()
 	fakeHeader.Extra = []byte("not the genesis")
 	fakeBlock := types.NewBlockWithHeader(fakeHeader, nil)
@@ -3841,6 +3886,7 @@ func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	fcu, err := m.UpdateForkChoice(ctx, fakeBlock.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
+	require.Equal(t, executed.Hash(), fcu.LatestValidHash)
 }
 
 // TestPreCancunMetamorphicSelfDestructSequence guards the pre-EIP-6780

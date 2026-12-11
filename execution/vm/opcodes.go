@@ -111,7 +111,10 @@ const (
 	SLOTNUM     OpCode = 0x4b
 )
 
-const APPROVE OpCode = 0xaa
+const (
+	SETCODEFROM OpCode = 0xa7
+	APPROVE     OpCode = 0xaa
+)
 
 const (
 	TXPARAM OpCode = 0xb0 + iota
@@ -121,7 +124,6 @@ const (
 	SIGPARAM
 	SIGDATACOPY
 	TXTRACE
-	TXDIFF
 	EVENTDATACOPY
 )
 
@@ -310,6 +312,7 @@ var opCodeToString = map[OpCode]string{
 	BLOBHASH:      "BLOBHASH",
 	BLOBBASEFEE:   "BLOBBASEFEE",
 	SLOTNUM:       "SLOTNUM",
+	SETCODEFROM:   "SETCODEFROM",
 	APPROVE:       "APPROVE",
 	TXPARAM:       "TXPARAM",
 	FRAMEDATALOAD: "FRAMEDATALOAD",
@@ -318,7 +321,6 @@ var opCodeToString = map[OpCode]string{
 	SIGPARAM:      "SIGPARAM",
 	SIGDATACOPY:   "SIGDATACOPY",
 	TXTRACE:       "TXTRACE",
-	TXDIFF:        "TXDIFF",
 	EVENTDATACOPY: "EVENTDATACOPY",
 
 	// 0x50 range - 'storage' and execution.
@@ -483,6 +485,7 @@ var stringToOp = map[string]OpCode{
 	"BLOBHASH":       BLOBHASH,
 	"BLOBBASEFEE":    BLOBBASEFEE,
 	"SLOTNUM":        SLOTNUM,
+	"SETCODEFROM":    SETCODEFROM,
 	"APPROVE":        APPROVE,
 	"TXPARAM":        TXPARAM,
 	"FRAMEDATALOAD":  FRAMEDATALOAD,
@@ -491,7 +494,6 @@ var stringToOp = map[string]OpCode{
 	"SIGPARAM":       SIGPARAM,
 	"SIGDATACOPY":    SIGDATACOPY,
 	"TXTRACE":        TXTRACE,
-	"TXDIFF":         TXDIFF,
 	"EVENTDATACOPY":  EVENTDATACOPY,
 	"DELEGATECALL":   DELEGATECALL,
 	"STATICCALL":     STATICCALL,
@@ -608,7 +610,8 @@ var stringToOp = map[string]OpCode{
 	"SELFDESTRUCT":   SELFDESTRUCT,
 }
 
-// StringToOp finds the opcode whose name is stored in `str`.
+// StringToOp returns the opcode for an uppercase mnemonic.
+// Unknown mnemonics return zero (STOP).
 func StringToOp(str string) OpCode {
 	return stringToOp[str]
 }

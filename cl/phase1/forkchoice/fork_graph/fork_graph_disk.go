@@ -61,6 +61,7 @@ var ErrStateNotFound = errors.New("state not found")
 var (
 	nextEpochStateOutcomes          = metrics.GetOrCreateCounterVec("caplin_next_epoch_state_outcomes_total", []string{"outcome"})
 	replaySyncedHeadFallbackCounter = metrics.GetOrCreateCounter("caplin_forkchoice_replay_synced_head_total")
+	sharedValidatorChunksCounter    = metrics.GetOrCreateCounter("caplin_forkchoice_decoded_state_shared_validator_chunks_total")
 )
 
 type ChainSegmentInsertionResult uint
@@ -182,9 +183,8 @@ type forkGraphDisk struct {
 	invalidEnvelopes  sync.Map // common.Hash -> struct{}
 	rejectedEnvelopes sync.Map // common.Hash -> struct{}
 
-	// stateDumpLock guards the reusable state buffer and the key of the last state dump
+	// stateDumpLock serializes state file reads and writes and guards the key of the last state dump
 	stateDumpLock  sync.Mutex
-	sszBuffer      []byte
 	lastDumpedRoot common.Hash
 	lastDumpedSlot uint64
 
@@ -249,11 +249,9 @@ func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_d
 	}
 	f.lowestAvailableBlock.Store(anchorState.Slot())
 	f.headers.Store(common.Hash(anchorRoot), &anchorHeader)
-	f.sszBuffer = make([]byte, 0, (anchorState.EncodingSizeSSZ()*3)/2)
 	if err := f.DumpBeaconStateOnDisk(anchorRoot, anchorState, true); err != nil {
 		return nil, err
 	}
-	// preallocate buffer
 	return f, nil
 }
 
@@ -274,6 +272,15 @@ func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.C
 	}
 	f.nextEpochParentRoot = parentRoot
 	f.nextEpochState = state
+}
+
+func (f *forkGraphDisk) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	f.addPruneMu.Lock()
+	defer f.addPruneMu.Unlock()
+	if f.nextEpochState == nil || f.nextEpochParentRoot != parentRoot || f.nextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.nextEpochState)
 }
 
 func recordNextEpochStateOutcome(outcome string, slot uint64) {
@@ -343,6 +350,17 @@ func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBl
 		return nil, false
 	}
 	return block, true
+}
+
+func (f *forkGraphDisk) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
+	lowest := f.lowestAvailableBlock.Load()
+	f.blocks.Range(func(_, value any) bool {
+		block := value.(*cltypes.SignedBeaconBlock).Block
+		if !isBelowPrunedBoundary(block.Slot, lowest) {
+			visit(block)
+		}
+		return true
+	})
 }
 
 func (f *forkGraphDisk) HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool {

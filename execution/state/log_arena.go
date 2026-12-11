@@ -58,11 +58,12 @@ type logArena struct {
 	pool         []*types.Log // entries taken back at reset, for any transaction to reuse
 	poolBytes    int          // Data the pool holds
 	indexInBlock uint
+	folded       int // entries[:folded] are already in the block aggregate
 }
 
 // alloc returns txIndex's next entry sized for numTopics/dataSize. The caller must write every topic and data
 // byte; what it leaves unwritten is the previous transaction's. The arena owns
-// the entry, so it must never be handed out without copying.
+// the entry; callers must copy it before retaining it across a reset or truncate.
 func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) *types.Log {
 	logIdx := len(a.entries)
 	entries := slices.Grow(a.entries, 1)[:logIdx+1]
@@ -115,6 +116,7 @@ func (a *logArena) put(lp *types.Log) {
 // block goes empty. It walks only what the caller wrote, not the block's width.
 func (a *logArena) reset() {
 	a.indexInBlock = 0
+	a.folded = 0
 	entries := a.entries
 	for i, lp := range entries {
 		if lp == nil {
@@ -143,6 +145,7 @@ func (a *logArena) truncate(n int) {
 	if n < len(entries) {
 		a.entries = entries[:n]
 	}
+	a.folded = min(a.folded, n)
 }
 
 // forTx returns the entries txIndex emitted, owned by the arena. They are held

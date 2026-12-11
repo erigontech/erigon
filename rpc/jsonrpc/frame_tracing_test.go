@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/transactions"
@@ -58,17 +59,17 @@ func frameTraceTestEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
 	t.Helper()
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(0)
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 0)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	ts.WithTxContext(1, 0)
 	sender, target := common.HexToAddress("0x1000"), common.HexToAddress("0x2000")
-	require.NoError(t, ibs.SetBalance(accounts.InternAddress(sender), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(sender), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(sender), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(sender), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(target), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000, BlockNumber: 1}
-	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, cfg, vm.Config{NoBaseFee: true})
+	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, cfg, vm.Config{NoBaseFee: true})
 	tx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: sender,
+		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 10_000}},
@@ -83,7 +84,7 @@ func traceFrameRPC(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, name s
 	require.NoError(t, err)
 	traceConfig := &config.TraceConfig{Tracer: &name, TracerConfig: &cfg}
 	var out bytes.Buffer
-	_, err = transactions.TraceTx(context.Background(), nil, tx, msg, evm.Context, protocol.NewEVMTxContext(msg), uint256.NewInt(1), common.Hash{}, 0, evm.IntraBlockState(), traceConfig, evm.ChainConfig(), jsonstream.New(&out), time.Second*10, nil)
+	_, err = transactions.TraceTx(context.Background(), nil, tx, msg, evm.Context, protocol.NewEVMTxContext(msg), uint256.NewInt(1), common.Hash{}, 0, evm.TransactionState(), traceConfig, evm.ChainConfig(), jsonstream.New(&out), time.Second*10, nil, nil)
 	require.NoError(t, err)
 	return out.Bytes()
 }
@@ -107,14 +108,15 @@ func TestFrameTraceBlockAfterTracerError(t *testing.T) {
 		// even when producing the earlier transaction's trace fails.
 		for nonce, value := range []uint64{1, 0} {
 			data := common.BigToHash(new(big.Int).SetUint64(value))
-			b.AddTx(&types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, Nonce: uint64(nonce), SenderAddress: sender,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+			tx := &types.FrameTransaction{
+				ChainID: *cfg.ChainID, NonceKeys: nil, Nonce: uint64(nonce), SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 					{Mode: types.FrameSender, Target: &target, Data: data[:], Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}},
 				},
-			})
+			}
+			tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
+			b.AddTx(tx)
 		}
 	})
 	require.NoError(t, err)
@@ -190,8 +192,8 @@ func TestFrameCallTracerDefaultVerification(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
-	require.NoError(t, evm.IntraBlockState().SetBalance(accounts.InternAddress(tx.SenderAddress), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
-	tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1}}
+	require.NoError(t, evm.TransactionState().SetBalance(accounts.InternAddress(tx.SenderAddress), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
+	tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
@@ -221,12 +223,12 @@ func TestFrameCallTracerOnlyTopCall(t *testing.T) {
 			tx.Frames[1].Limits.Execution = 20_000
 			target := accounts.InternAddress(*tx.Frames[1].Target)
 			child := common.HexToAddress("0x3000")
-			require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(child), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(child), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 			code := program.New().Call(uint256.NewInt(1_000), child, 0, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
 			if tc.op == vm.SELFDESTRUCT {
 				code = program.New().Push(child).Op(vm.SELFDESTRUCT).Bytes()
 			}
-			require.NoError(t, evm.IntraBlockState().SetCode(target, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(target, code, tracing.CodeChangeUnspecified))
 			cfg, err := json.Marshal(map[string]bool{"onlyTopCall": tc.onlyTop})
 			require.NoError(t, err)
 			var trace frameCallTrace
@@ -260,7 +262,7 @@ func TestFrameCallTracerPrecompileFrame(t *testing.T) {
 func TestFrameCallTracerStateGas(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := accounts.InternAddress(*tx.Frames[1].Target)
-	require.NoError(t, evm.IntraBlockState().SetCode(target, program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(target, program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}
 	var trace frameCallTrace
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
@@ -280,8 +282,8 @@ func TestFrameCallTracerAtomicBatch(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := *tx.Frames[1].Target
 	failure := common.HexToAddress("0x3000")
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(target), program.New().Push0().Push0().Op(vm.LOG0, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(failure), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(target), program.New().Push0().Push0().Op(vm.LOG0, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(failure), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames[1].Flags = types.FrameAtomicBatch
 	tx.Frames = append(tx.Frames,
 		types.Frame{Mode: types.FrameSender, Target: &failure, Flags: types.FrameAtomicBatch, Limits: mdgas.MdGas{Execution: 10_000}},
@@ -305,8 +307,8 @@ func TestFrameCallTracerAtomicBatch(t *testing.T) {
 func TestFramePrestateTracer(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := *tx.Frames[1].Target
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(target), program.New().Push0().Op(vm.SLOAD, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, evm.IntraBlockState().SetState(accounts.InternAddress(target), accounts.InternKey(common.Hash{}), uint256.Int{1}))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(target), program.New().Push0().Op(vm.SLOAD, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetState(accounts.InternAddress(target), accounts.InternKey(common.Hash{}), uint256.Int{1}))
 	var trace map[common.Address]struct {
 		Storage map[common.Hash]common.Hash `json:"storage"`
 	}
@@ -326,8 +328,8 @@ func TestFramePrestateTracerKeyedNonce(t *testing.T) {
 	tx.Nonce = 1
 	manager := accounts.InternAddress(types.FrameNonceManager)
 	slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
-	require.NoError(t, evm.IntraBlockState().SetNonce(manager, 1, tracing.NonceChangeUnspecified))
-	require.NoError(t, evm.IntraBlockState().SetState(manager, accounts.InternKey(slot), uint256.Int{1}))
+	require.NoError(t, evm.TransactionState().SetNonce(manager, 1, tracing.NonceChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetState(manager, accounts.InternKey(slot), uint256.Int{1}))
 	var trace map[common.Address]struct {
 		Storage map[common.Hash]common.Hash `json:"storage"`
 	}
@@ -336,106 +338,120 @@ func TestFramePrestateTracerKeyedNonce(t *testing.T) {
 	require.Equal(t, common.HexToHash("0x1"), trace[types.FrameNonceManager].Storage[slot])
 }
 
+type framePrestateDiff struct {
+	Pre  map[common.Address]struct{} `json:"pre"`
+	Post map[common.Address]struct {
+		Balance hexutil.U256                `json:"balance"`
+		Code    hexutil.Bytes               `json:"code"`
+		Nonce   uint64                      `json:"nonce"`
+		Storage map[common.Hash]common.Hash `json:"storage"`
+	} `json:"post"`
+}
+
+func prepareFactoryFrame(t *testing.T, ts *state.TransactionState, frame *types.Frame, childRuntime []byte, endowment uint64) {
+	t.Helper()
+	initCode := program.New().ReturnData(childRuntime).Bytes()
+	factoryCode := program.New().Mstore(initCode, 0).
+		Push(len(initCode)).Push0().Push(endowment).Op(vm.CREATE, vm.POP, vm.STOP).Bytes()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(*frame.Target), factoryCode, tracing.CodeChangeUnspecified))
+	frame.Limits = mdgas.MdGas{Execution: 100_000, State: 1_000_000}
+}
+
 func TestFramePrestateTracerRollback(t *testing.T) {
+	const childEndowment = 7
 	factory := common.HexToAddress("0x2000")
 	child := types.CreateAddress(factory, 0)
 	failure := common.HexToAddress("0x3000")
-	nestedFailure := common.HexToAddress("0x4000")
-	revertedDestruction := common.HexToAddress("0x5000")
-	destroy := types.Frame{Mode: types.FrameSender, Target: &child, Limits: mdgas.MdGas{Execution: 20_000}}
+	revertCatcher := common.HexToAddress("0x4000")
+	revertingCaller := common.HexToAddress("0x5000")
+	selfdestruct := types.Frame{Mode: types.FrameSender, Target: &child, Limits: mdgas.MdGas{Execution: 20_000}}
 	fail := types.Frame{Mode: types.FrameSender, Target: &failure, Limits: mdgas.MdGas{Execution: 10_000}}
-	batchDestroy := destroy
-	batchDestroy.Flags = types.FrameAtomicBatch
+	batchSelfdestruct := selfdestruct
+	batchSelfdestruct.Flags = types.FrameAtomicBatch
+	revertCode := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
+	catchInnerRevert := program.New().Call(uint256.NewInt(5_000), failure, 0, 0, 0, 0, 0).
+		Op(vm.POP, vm.STOP).Bytes()
+	callChildThenRevert := program.New().Call(uint256.NewInt(20_000), child, 0, 0, 0, 0, 0).
+		Op(vm.POP).Append(revertCode).Bytes()
+
 	for _, tc := range []struct {
-		name          string
-		frames        []types.Frame
-		wantDestroyed bool
+		name             string
+		frames           []types.Frame
+		wantChildBalance uint64
+		wantChildDeleted bool
 	}{
-		{name: "no revert", frames: []types.Frame{destroy}, wantDestroyed: true},
-		{name: "revert before destruction", frames: []types.Frame{fail, destroy}, wantDestroyed: true},
-		{name: "revert after destruction", frames: []types.Frame{destroy, fail}, wantDestroyed: true},
+		{name: "no revert", frames: []types.Frame{selfdestruct}, wantChildDeleted: true},
+		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}, wantChildDeleted: true},
+		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}, wantChildDeleted: true},
 		{
-			name: "nested revert",
+			name: "earlier frame catches an inner revert",
 			frames: []types.Frame{
-				{Mode: types.FrameSender, Target: &nestedFailure, Limits: mdgas.MdGas{Execution: 20_000}},
-				destroy,
+				{Mode: types.FrameSender, Target: &revertCatcher, Limits: mdgas.MdGas{Execution: 20_000}},
+				selfdestruct,
 			},
-			wantDestroyed: true,
+			wantChildDeleted: true,
 		},
 		{
-			name: "reverted destruction",
+			name: "enclosing call reverts selfdestruct",
 			frames: []types.Frame{
-				{Mode: types.FrameSender, Target: &revertedDestruction, Limits: mdgas.MdGas{Execution: 40_000}},
+				{Mode: types.FrameSender, Target: &revertingCaller, Limits: mdgas.MdGas{Execution: 40_000}},
 			},
+			wantChildBalance: childEndowment,
 		},
-		{name: "atomic batch rollback", frames: []types.Frame{batchDestroy, fail}},
+		{name: "atomic batch rollback", frames: []types.Frame{batchSelfdestruct, fail}, wantChildBalance: childEndowment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTraceTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ts := evm.TransactionState()
 			runtime := program.New().Push(tx.SenderAddress).Op(vm.SELFDESTRUCT).Bytes()
-			initCode := program.New().ReturnData(runtime).Bytes()
-			factoryCode := program.New().Mstore(initCode, 0).Push(len(initCode)).Push0().Push0().Op(vm.CREATE, vm.POP, vm.STOP).Bytes()
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(factory), factoryCode, tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(failure), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(nestedFailure), program.New().Call(uint256.NewInt(5_000), failure, 0, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(revertedDestruction), program.New().Call(uint256.NewInt(20_000), child, 0, 0, 0, 0, 0).Op(vm.POP).Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
-			tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: 1_000_000}
+			require.NoError(t, ts.SetBalance(accounts.InternAddress(factory), uint256.Int{childEndowment}, tracing.BalanceChangeUnspecified))
+			prepareFactoryFrame(t, ts, &tx.Frames[1], runtime, childEndowment)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(failure), revertCode, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(revertCatcher), catchInnerRevert, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(revertingCaller), callChildThenRevert, tracing.CodeChangeUnspecified))
 			tx.Frames = append(tx.Frames, tc.frames...)
-			var diff struct {
-				Pre  map[common.Address]json.RawMessage `json:"pre"`
-				Post map[common.Address]json.RawMessage `json:"post"`
-			}
+			var diff framePrestateDiff
 			require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "prestateTracer", json.RawMessage(`{"diffMode":true}`)), &diff))
-			destroyed, err := ibs.HasSelfdestructed(accounts.InternAddress(child))
+			balance, err := ts.GetBalance(accounts.InternAddress(child))
 			require.NoError(t, err)
-			require.Equal(t, tc.wantDestroyed, destroyed)
+			require.Equal(t, uint256.Int{tc.wantChildBalance}, balance)
 			require.NotContains(t, diff.Pre, child)
-			if tc.wantDestroyed {
+			if tc.wantChildDeleted {
 				require.NotContains(t, diff.Post, child)
-			} else {
-				require.Contains(t, diff.Post, child)
-				var account struct {
-					Code  hexutil.Bytes `json:"code"`
-					Nonce uint64        `json:"nonce"`
-				}
-				require.NoError(t, json.Unmarshal(diff.Post[child], &account))
-				require.Equal(t, hexutil.Bytes(runtime), account.Code)
-				require.EqualValues(t, 1, account.Nonce)
+				return
 			}
+			require.Contains(t, diff.Post, child)
+			account := diff.Post[child]
+			require.Equal(t, uint256.Int{tc.wantChildBalance}, uint256.Int(account.Balance))
+			require.Equal(t, hexutil.Bytes(runtime), account.Code)
+			require.EqualValues(t, 1, account.Nonce)
 		})
 	}
 }
 
-func TestFramePrestateTracerRetainedBalance(t *testing.T) {
+func TestFramePrestateTracerSelfdestructToSelf(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
-	ibs := evm.IntraBlockState()
-	factory := common.HexToAddress("0x2000")
-	child := types.CreateAddress(factory, 0)
-	runtime := program.New().Push(1).Push0().Op(vm.SSTORE, vm.ADDRESS, vm.SELFDESTRUCT).Bytes()
-	initCode := program.New().ReturnData(runtime).Bytes()
-	factoryCode := program.New().Mstore(initCode, 0).Push(len(initCode)).Push0().Push0().Op(vm.CREATE, vm.POP, vm.STOP).Bytes()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(factory), factoryCode, tracing.CodeChangeUnspecified))
-	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: 1_000_000}
+	ts := evm.TransactionState()
+	child := types.CreateAddress(*tx.Frames[1].Target, 0)
+	runtime := program.New().Sstore(0, 1).Op(vm.ADDRESS, vm.SELFDESTRUCT).Bytes()
+	prepareFactoryFrame(t, ts, &tx.Frames[1], runtime, 0)
 	tx.Frames = append(tx.Frames, types.Frame{
 		Mode: types.FrameSender, Target: &child, Value: uint256.Int{7},
 		Limits: mdgas.MdGas{Execution: 30_000, State: 100_000},
 	})
-	var diff struct {
-		Pre  map[common.Address]json.RawMessage `json:"pre"`
-		Post map[common.Address]json.RawMessage `json:"post"`
-	}
+	var diff framePrestateDiff
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "prestateTracer", json.RawMessage(`{"diffMode":true}`)), &diff))
-	destroyed, err := ibs.HasSelfdestructed(accounts.InternAddress(child))
-	require.NoError(t, err)
-	require.True(t, destroyed)
-	require.NoError(t, ibs.FinalizeTx(evm.ChainRules(), state.NewNoopWriter()))
-	balance, err := ibs.GetBalance(accounts.InternAddress(child))
+	require.NoError(t, ethapi.EndCallTx(ts, evm.ChainRules(), nil))
+	balance, err := ts.GetBalance(accounts.InternAddress(child))
 	require.NoError(t, err)
 	require.Equal(t, uint256.Int{7}, balance)
 	require.NotContains(t, diff.Pre, child)
 	require.Contains(t, diff.Post, child)
-	require.JSONEq(t, `{"balance":"0x7"}`, string(diff.Post[child]))
+	account := diff.Post[child]
+	require.Equal(t, uint256.Int{7}, uint256.Int(account.Balance))
+	require.Empty(t, account.Code)
+	require.Zero(t, account.Nonce)
+	require.Empty(t, account.Storage)
 }
 
 func traceParityFrame(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, traceVM bool) (*TraceCallResult, *types.Receipt) {
@@ -447,13 +463,13 @@ func traceParityFrame(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, tra
 	tracer := (&OeTracer{r: result}).Tracer()
 	vmConfig := evm.Config()
 	vmConfig.Tracer = tracer.Hooks
-	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.IntraBlockState(), vmConfig, evm.ChainRules())
+	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), vmConfig, evm.ChainRules())
 	msg, err := tx.AsMessage(types.Signer{}, nil, evm.ChainRules())
 	require.NoError(t, err)
 	tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
 	executed, err := protocol.ApplyMessage(evm, msg, protocol.NewGasPool(30_000_000, 0), true, false, nil)
 	require.NoError(t, err)
-	receipt := protocol.MakeReceipt(uint256.NewInt(1), common.Hash{}, tx, executed.ReceiptGasUsed, executed, evm.IntraBlockState(), evm)
+	receipt := protocol.MakeReceipt(uint256.NewInt(1), common.Hash{}, tx, executed.ReceiptGasUsed, executed, evm.TransactionState(), evm)
 	tracer.EmitTxEnd(receipt, executed.TxnGasUsage, nil)
 	return result, receipt
 }
@@ -498,13 +514,13 @@ func newFrameTraceChain(t *testing.T) (*execmoduletester.ExecModuleTester, *type
 		},
 	}))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: sender,
-		Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 10_000}},
 		},
 	}
+	frameTx.Fees.MaxFee.SetUint64(frameTx.GetGasLimit())
 	return m, frameTx
 }
 
@@ -526,6 +542,7 @@ func TestFrameRawTransactionGasCap(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn.Frames[1].Limits = mdgas.MdGas{Execution: tc.execution, State: tc.state}
+			txn.Fees.MaxFee.SetUint64(txn.GetGasLimit())
 			var encoded bytes.Buffer
 			require.NoError(t, txn.MarshalBinary(&encoded))
 			api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: tc.cap})
@@ -611,7 +628,7 @@ func TestFrameParityTracerStackResults(t *testing.T) {
 			tx.Frames[1].Data = []byte{0xaa, 0xbb, 0xcc}
 			tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureArbitrary, Signature: []byte{0xdd, 0xee, 0xff}}}
 			target := accounts.InternAddress(*tx.Frames[1].Target)
-			require.NoError(t, evm.IntraBlockState().SetCode(target, tc.code, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(target, tc.code, tracing.CodeChangeUnspecified))
 			result, receipt := traceParityFrame(t, evm, tx, true)
 			require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
 			ops := result.VmTrace.Ops[1].Sub.Ops
@@ -640,7 +657,7 @@ func TestFrameParityTracerMemoryCopies(t *testing.T) {
 			}
 			code := program.New().Push(1).Push(4).Push(1).Push(32).Op(tc.op, vm.STOP).Bytes()
 			target := accounts.InternAddress(*tx.Frames[1].Target)
-			require.NoError(t, evm.IntraBlockState().SetCode(target, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(target, code, tracing.CodeChangeUnspecified))
 			result, receipt := traceParityFrame(t, evm, tx, true)
 			require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
 			ops := result.VmTrace.Ops[1].Sub.Ops
@@ -655,13 +672,17 @@ func TestFrameParityTracerMemoryCopies(t *testing.T) {
 func TestFrameParityTracerStateGas(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := accounts.InternAddress(*tx.Frames[1].Target)
-	require.NoError(t, evm.IntraBlockState().SetCode(target, program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}
+	require.NoError(t, evm.TransactionState().SetCode(target, program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	const verifyStateLimit, senderStateLimit = 1_000, params.StateGasPerStorageSet
+	tx.Frames[0].Limits.State = verifyStateLimit
+	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: senderStateLimit}
 	result, receipt := traceParityFrame(t, evm, tx, true)
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.GetGasLimit())), result.Trace[0].Action.(*CallTraceAction).Gas)
 	require.Equal(t, (*hexutil.U256)(uint256.NewInt(receipt.GasUsed)), result.Trace[0].Result.(*TraceResult).GasUsed)
+	require.Equal(t, new(hexutil.Uint64(verifyStateLimit+senderStateLimit)), result.Trace[0].Action.(*CallTraceAction).StateGas)
 	child := result.Trace[2]
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.Frames[1].Limits.Execution)), child.Action.(*CallTraceAction).Gas)
+	require.Equal(t, new(hexutil.Uint64(tx.Frames[1].Limits.State)), child.Action.(*CallTraceAction).StateGas)
 	require.Equal(t, (*hexutil.U256)(uint256.NewInt(receipt.FrameReceipts[1].GasUsed.Execution)), child.Result.(*TraceResult).GasUsed)
 	require.NotNil(t, child.Result.(*TraceResult).StateGasUsed)
 	require.EqualValues(t, params.StateGasPerStorageSet, *child.Result.(*TraceResult).StateGasUsed)
@@ -684,7 +705,7 @@ func TestFrameParityTracerFailedFrame(t *testing.T) {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
 				evm, tx := frameTraceTestEnv(t)
 				target := accounts.InternAddress(*tx.Frames[1].Target)
-				require.NoError(t, evm.IntraBlockState().SetCode(target, tc.code, tracing.CodeChangeUnspecified))
+				require.NoError(t, evm.TransactionState().SetCode(target, tc.code, tracing.CodeChangeUnspecified))
 				tx.Frames[1].Value.SetUint64(tc.value)
 				result, receipt := traceParityFrame(t, evm, tx, traceVM)
 				require.EqualValues(t, types.ReceiptStatusFailed, receipt.Status)
@@ -739,7 +760,7 @@ func TestFrameFlatCallTracerPrecompileFrame(t *testing.T) {
 func TestFrameFlatCallTracerFailedFrame(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := accounts.InternAddress(*tx.Frames[1].Target)
-	require.NoError(t, evm.IntraBlockState().SetCode(target, []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(target, []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified))
 	var result []struct {
 		Error  string `json:"error"`
 		Result *struct {
@@ -754,17 +775,16 @@ func TestFrameFlatCallTracerFailedFrame(t *testing.T) {
 	require.Nil(t, result[2].Result)
 }
 
-func TestPostTxParityTracer(t *testing.T) {
+func TestAssertParityTracer(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	body := accounts.InternAddress(*tx.Frames[1].Target)
 	code := program.New().Push(0xaabbccdd).Push0().Op(vm.MSTORE).Push(4).Push(28).Op(vm.LOG0).Bytes()
-	require.NoError(t, evm.IntraBlockState().SetCode(body, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(body, code, tracing.CodeChangeUnspecified))
 	assertion := common.HexToAddress("0x3000")
 	code = program.New().Push0().Push0().Op(vm.TXTRACE, vm.POP).
-		Push0().Push(tx.SenderAddress).Push(0x0a).Op(vm.TXDIFF, vm.POP).
 		Push(4).Push0().Push(32).Push0().Op(vm.EVENTDATACOPY, vm.STOP).Bytes()
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(assertion), code, tracing.CodeChangeUnspecified))
-	tx.Frames = append(tx.Frames, types.Frame{Mode: types.FramePostTx, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}})
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(assertion), code, tracing.CodeChangeUnspecified))
+	tx.Frames = append(tx.Frames, types.Frame{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}})
 	result, receipt := traceParityFrame(t, evm, tx, true)
 	require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
 	seen := 0
@@ -773,85 +793,23 @@ func TestPostTxParityTracer(t *testing.T) {
 		case "TXTRACE":
 			require.Equal(t, []string{"0x0"}, op.Ex.Push)
 			seen++
-		case "TXDIFF":
-			require.Equal(t, []string{"0x1"}, op.Ex.Push)
-			seen++
 		case "EVENTDATACOPY":
 			require.Equal(t, &VmTraceMem{Off: 32, Data: "0xaabbccdd"}, op.Ex.Mem)
 			seen++
 		}
 	}
-	require.Equal(t, 3, seen)
-}
-
-func TestPostTxPrestateTracer(t *testing.T) {
-	evm, tx := frameTraceTestEnv(t)
-	queried := common.HexToAddress("0x3000")
-	key := common.HexToHash("0x07")
-	ibs := evm.IntraBlockState()
-	require.NoError(t, ibs.SetBalance(accounts.InternAddress(queried), uint256.Int{1}, tracing.BalanceChangeUnspecified))
-	require.NoError(t, ibs.SetState(accounts.InternAddress(queried), accounts.InternKey(key), uint256.Int{42}))
-	code := program.New().Push(key).Push(queried).Push0().Op(vm.TXDIFF, vm.POP, vm.STOP).Bytes()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(*tx.Frames[1].Target), code, tracing.CodeChangeUnspecified))
-	tx.Frames[1].Mode = types.FramePostTx
-	var trace map[common.Address]struct {
-		Storage map[common.Hash]common.Hash `json:"storage"`
-	}
-	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "prestateTracer", json.RawMessage(`{}`)), &trace))
-	require.Contains(t, trace, queried)
-	require.Equal(t, common.HexToHash("0x2a"), trace[queried].Storage[key])
-}
-
-func TestPrestateTracerNestedTxDiff(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		mode       uint8
-		param      uint64
-		operand    uint64
-		wantAccess bool
-	}{
-		{name: "valid POST_TX storage read", mode: types.FramePostTx, param: 0, operand: 7, wantAccess: true},
-		{name: "outside POST_TX", mode: types.FrameSender, param: 0, operand: 7},
-		{name: "reserved balance before operand", mode: types.FramePostTx, param: 2, operand: 1},
-		{name: "reserved balance after operand", mode: types.FramePostTx, param: 3, operand: 1},
-		{name: "reserved code hash before operand", mode: types.FramePostTx, param: 4, operand: 1},
-		{name: "reserved code hash after operand", mode: types.FramePostTx, param: 5, operand: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			evm, tx := frameTraceTestEnv(t)
-			ibs := evm.IntraBlockState()
-			child, queried := common.HexToAddress("0x4000"), common.HexToAddress("0x5000")
-			require.NoError(t, ibs.SetBalance(accounts.InternAddress(queried), uint256.Int{1}, tracing.BalanceChangeUnspecified))
-			require.NoError(t, ibs.SetState(accounts.InternAddress(queried), accounts.InternKey(common.HexToHash("0x07")), uint256.Int{42}))
-			code := program.New().Push(tc.operand).Push(queried).Push(tc.param).Op(vm.TXDIFF, vm.POP, vm.STOP).Bytes()
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(child), code, tracing.CodeChangeUnspecified))
-			code = program.New().StaticCall(uint256.NewInt(10_000), child, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(*tx.Frames[1].Target), code, tracing.CodeChangeUnspecified))
-			tx.Frames[1].Mode = tc.mode
-			tx.Frames[1].Limits.Execution = 30_000
-
-			var trace map[common.Address]struct {
-				Storage map[common.Hash]common.Hash `json:"storage"`
-			}
-			require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "prestateTracer", json.RawMessage(`{}`)), &trace))
-			_, recorded := trace[queried]
-			require.Equal(t, tc.wantAccess, recorded, "only valid TXDIFF reads belong in the prestate")
-			if tc.wantAccess {
-				require.Equal(t, common.HexToHash("0x2a"), trace[queried].Storage[common.HexToHash("0x07")])
-			}
-		})
-	}
+	require.Equal(t, 2, seen)
 }
 
 func TestFrameCallTracerFailedAssertion(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	body := *tx.Frames[1].Target
 	assertion := common.HexToAddress("0x3000")
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(body), program.New().Push0().Push0().Op(vm.LOG0, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(body), program.New().Push0().Push0().Op(vm.LOG0, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames = append(tx.Frames,
-		types.Frame{Mode: types.FramePostTx, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
-		types.Frame{Mode: types.FramePostTx, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
+		types.Frame{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
+		types.Frame{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
 	)
 	var trace frameCallTrace
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{"withLog":true}`)), &trace))

@@ -17,12 +17,26 @@
 package validator_params
 
 import (
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 )
+
+func TestValidatorParamsZeroValue(t *testing.T) {
+	params := new(ValidatorParams)
+
+	require.Empty(t, params.GetValidators())
+
+	params.AddAttachedValidator(7)
+
+	require.True(t, params.HasAttachedValidator(7))
+	require.ElementsMatch(t, []uint64{7}, params.GetValidators())
+}
 
 func TestAttachedValidatorsAreIndependentFromFeeRecipients(t *testing.T) {
 	params := NewValidatorParams()
@@ -44,4 +58,81 @@ func TestAttachedValidatorsAreIndependentFromFeeRecipients(t *testing.T) {
 		require.True(t, params.HasAttachedValidator(index))
 	}
 	require.False(t, params.HasAttachedValidator(10))
+}
+
+func TestAttachedValidatorExpiresWithoutRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		params := NewValidatorParams()
+		params.AddAttachedValidator(7)
+		params.SetFeeRecipient(8, common.Address{0x12})
+
+		time.Sleep(attachmentTTL - time.Nanosecond)
+		require.True(t, params.HasAttachedValidator(7))
+		require.ElementsMatch(t, []uint64{7, 8}, params.GetValidators())
+
+		time.Sleep(time.Nanosecond)
+		require.False(t, params.HasAttachedValidator(7))
+		require.False(t, params.HasAttachedValidator(8))
+		require.Empty(t, params.GetValidators())
+		_, kept := params.attachedValidators.Load(uint64(7))
+		require.False(t, kept, "GetValidators drops expired entries")
+		feeRecipient, found := params.GetFeeRecipient(8)
+		require.True(t, found, "fee recipients do not expire")
+		require.Equal(t, common.Address{0x12}, feeRecipient)
+	})
+}
+
+func TestRefreshedValidatorStaysAttached(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		params := NewValidatorParams()
+		params.AddAttachedValidator(7)
+		params.SetFeeRecipient(8, common.Address{0x12})
+
+		time.Sleep(attachmentTTL - time.Minute)
+		params.AddAttachedValidator(7)
+		params.SetFeeRecipient(8, common.Address{0x12})
+		time.Sleep(attachmentTTL - time.Minute)
+
+		require.True(t, params.HasAttachedValidator(7))
+		require.True(t, params.HasAttachedValidator(8))
+		require.ElementsMatch(t, []uint64{7, 8}, params.GetValidators())
+	})
+}
+
+func TestExpiredValidatorIsAttachedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		params := NewValidatorParams()
+		params.AddAttachedValidator(7)
+		time.Sleep(attachmentTTL)
+		require.Empty(t, params.GetValidators())
+
+		params.AddAttachedValidator(7)
+
+		require.True(t, params.HasAttachedValidator(7))
+		require.ElementsMatch(t, []uint64{7}, params.GetValidators())
+	})
+}
+
+func TestRefreshDuringCleanupKeepsValidatorAttached(t *testing.T) {
+	const validators = 2000
+	synctest.Test(t, func(t *testing.T) {
+		for range 200 {
+			params := NewValidatorParams()
+			for index := range uint64(validators) {
+				params.AddAttachedValidator(index)
+			}
+			time.Sleep(attachmentTTL)
+
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for index := range uint64(validators) {
+					params.AddAttachedValidator(index)
+				}
+			})
+			wg.Go(func() { params.GetValidators() })
+			wg.Wait()
+
+			require.Equal(t, validators, len(params.GetValidators()))
+		}
+	})
 }

@@ -81,16 +81,20 @@ func (b *BySenderAndNonce) ascend(senderID uint64, f func(*metaTxn) bool) {
 	})
 }
 
-func (b *BySenderAndNonce) descend(senderID uint64, f func(*metaTxn) bool) {
-	s := b.search
-	s.TxnSlot.SenderID = senderID
-	s.TxnSlot.Nonce = math.MaxUint64
-	s.keyedNonce = true
-	b.tree.DescendLessOrEqual(s, func(mt *metaTxn) bool {
+// descendBelow starts at the sender's highest entry or resumes below a previous entry.
+func (b *BySenderAndNonce) descendBelow(senderID uint64, previous *metaTxn, f func(*metaTxn) bool) {
+	start := previous
+	if start == nil {
+		start = b.search
+		start.TxnSlot.SenderID = senderID
+		start.TxnSlot.Nonce = math.MaxUint64
+		start.keyedNonce = true
+	}
+	b.tree.DescendLessOrEqual(start, func(mt *metaTxn) bool {
 		if mt.TxnSlot.SenderID != senderID {
 			return false
 		}
-		return f(mt)
+		return mt == previous || f(mt)
 	})
 }
 

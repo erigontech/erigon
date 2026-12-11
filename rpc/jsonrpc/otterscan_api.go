@@ -28,8 +28,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	"github.com/erigontech/erigon/execution/types"
@@ -173,21 +173,21 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
+	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
-	defer ibs.Close()
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
+	defer ts.Close()
+	ts.SetNoConflictDetection()
+	api.shareCodeByHash(ts)
 
-	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, int(txIndex))
+	msg, txCtx, err := transactions.ComputeTxContext(ts, rules, signer, block, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
 
 	if tracer != nil {
-		ibs.SetHooks(tracer.Hooks)
+		ts.SetHooks(tracer.Hooks)
 	}
 	var vmConfig vm.Config
 	if tracer == nil {
@@ -195,12 +195,12 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	} else {
 		vmConfig = vm.Config{Tracer: tracer.Hooks}
 	}
-	vmenv := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vmConfig)
+	vmenv := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vmConfig)
 
 	if tracer != nil && tracer.Hooks.OnTxStart != nil {
 		tracer.Hooks.OnTxStart(vmenv.GetVMContext(), txn, msg.From())
 	}
-	result, err := protocol.ApplyMessage(vmenv, msg, new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas()), true, false /* gasBailout */, engine)
+	result, err := transactions.ApplyCallMessage(vmenv, msg, engine)
 	if err != nil {
 		if tracer != nil {
 			tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
@@ -350,22 +350,24 @@ func delegateIssuance(block *types.Block, chainConfig *chain.Config, engine rule
 }
 
 func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts types.Receipts) (uint256.Int, error) {
-	var fee, gasUsed, totalFees uint256.Int
-	isLondon := chainConfig.IsLondon(block.NumberU64())
+	var totalFees, blobBaseFee uint256.Int
 	baseFee := block.BaseFee()
-
+	if !chainConfig.IsLondon(block.NumberU64()) {
+		baseFee = nil
+	}
+	if excess := block.HeaderNoCopy().ExcessBlobGas; excess != nil {
+		var err error
+		blobBaseFee, err = misc.GetBlobGasPrice(chainConfig, *excess, block.Time())
+		if err != nil {
+			return totalFees, err
+		}
+	}
 	for _, receipt := range receipts {
 		txn := block.Transactions()[receipt.TransactionIndex]
-		if !isLondon {
-			fee.Set(txn.GetTipCap())
-		} else {
-			effectiveTip := txn.GetEffectiveGasTip(baseFee)
-			fee.Add(baseFee, &effectiveTip)
+		fee, err := ethutils.GasFeePaid(txn, receipt.GasUsed, baseFee, &blobBaseFee)
+		if err != nil {
+			return totalFees, err
 		}
-
-		gasUsed.SetUint64(receipt.GasUsed)
-		fee.Mul(&fee, &gasUsed)
-
 		totalFees.Add(&totalFees, &fee)
 	}
 
@@ -436,13 +438,17 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 		return nil, fmt.Errorf("receipts count mismatch: got %d, need %d", len(receipts), pageEnd)
 	}
 
+	blobFee, err := api.frameBlobBaseFee(ctx, tx, b.HeaderNoCopy(), b.Transactions()[pageStart:pageEnd]...)
+	if err != nil {
+		return nil, err
+	}
 	blockHash, baseFee := b.Hash(), b.BaseFee()
 	txs := make([]*ethapi.RPCTransaction, 0, pageEnd-pageStart)
 	result := make([]*ethutils.RPCReceipt, 0, pageEnd-pageStart)
 	for _, receipt := range receipts[pageStart:pageEnd] {
 		txn := b.Transactions()[receipt.TransactionIndex]
 
-		rpcTx := ethapi.NewRPCTransaction(txn, blockHash, b.Time(), b.NumberU64(), uint64(receipt.TransactionIndex), baseFee)
+		rpcTx := ethapi.NewRPCTransaction(txn, blockHash, b.Time(), b.NumberU64(), uint64(receipt.TransactionIndex), baseFee, blobFee, receipt.GasUsed)
 		if len(rpcTx.Input) >= 4 {
 			rpcTx.Input = rpcTx.Input[:4]
 		}

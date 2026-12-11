@@ -174,3 +174,46 @@ func TestCustomTraceIndexesBlockRewardRecipients(t *testing.T) {
 
 	require.Equal(byExec, coinbaseIndexed())
 }
+
+func TestCustomTraceIndexesMatchExec(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	require := require.New(t)
+	ctx := context.Background()
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+
+	tables := []string{
+		kv.TblLogAddressKeys, kv.TblLogAddressIdx, kv.TblLogTopicsKeys, kv.TblLogTopicsIdx,
+		kv.TblTracesFromKeys, kv.TblTracesFromIdx, kv.TblTracesToKeys, kv.TblTracesToIdx,
+	}
+	rows := func() map[string][]string {
+		rows := make(map[string][]string)
+		require.NoError(m.DB.View(ctx, func(tx kv.Tx) error {
+			for _, table := range tables {
+				if err := tx.ForEach(table, nil, func(k, v []byte) error {
+					rows[table] = append(rows[table], string(k)+"/"+string(v))
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		return rows
+	}
+
+	byExec := rows()
+	require.NotEmpty(byExec[kv.TblLogAddressKeys])
+	require.NotEmpty(byExec[kv.TblLogTopicsKeys])
+
+	stageCfg := stagedsync.StageCustomTraceCfg([]string{
+		kv.LogAddrIdx.String(), kv.LogTopicIdx.String(), kv.TracesFromIdx.String(), kv.TracesToIdx.String(),
+	}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(stagedsync.StageCustomTraceReset(ctx, m.DB, stageCfg.Produce))
+	require.Empty(rows()[kv.TblLogAddressKeys])
+	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
+
+	require.Equal(byExec, rows())
+}

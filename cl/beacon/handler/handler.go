@@ -248,6 +248,7 @@ type ApiHandler struct {
 	validatorParams *validator_params.ValidatorParams
 	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
 	unregisteredProposers     *lru.Cache[uint64, struct{}]
+	stallProposerDuties       *lru.Cache[stallDutiesKey, []proposerDuties]
 	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
 	engine                    execution_client.ExecutionEngine
 	elClientVersion           atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
@@ -258,8 +259,10 @@ type ApiHandler struct {
 	syncMessagePool           sync_contribution_pool.SyncContributionPool
 	committeeSub              committee_subscription.CommitteeSubscribe
 	attestationProducer       attestation_producer.AttestationDataProducer
-	attestationDataImportWait time.Duration
+	importWait                time.Duration
+	// Each endpoint that waits for an import has its own per-slot budget, so a caller of one does not cut the wait of the other.
 	attestationDataWaitedSlot atomic.Uint64
+	headRootWaitedSlot        atomic.Uint64
 	aggregatePool             aggregation.AggregationPool
 
 	// services
@@ -348,6 +351,10 @@ func NewApiHandler(
 	if err != nil {
 		panic(err)
 	}
+	stallProposerDuties, err := lru.New[stallDutiesKey, []proposerDuties]("stallProposerDuties", stallProposerDutiesCacheSize)
+	if err != nil {
+		panic(err)
+	}
 	var blobSnapshots caplinBlobSnapshotReader
 	if caplinSnapshots != nil {
 		blobSnapshots = caplinSnapshots
@@ -403,8 +410,9 @@ func NewApiHandler(
 		columnStorage:                      columnStorage,
 		caplinSnapshots:                    blobSnapshots,
 		attestationProducer:                attestationProducer,
-		attestationDataImportWait:          defaultAttestationDataImportWait,
+		importWait:                         defaultImportWait,
 		blobBundles:                        blobBundles,
+		stallProposerDuties:                stallProposerDuties,
 		engine:                             engine,
 		syncMessagePool:                    syncMessagePool,
 		committeeSub:                       committeeSub,

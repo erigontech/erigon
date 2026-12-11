@@ -25,7 +25,7 @@ import (
 )
 
 // FrameContext shares transaction-wide approvals and gas accounting across frames
-// and nested calls. State rollback, including POST_TX body rollback, restores
+// and nested calls. State rollback, including ASSERT body rollback, restores
 // journaled approvals and state-gas charges to the chosen snapshot. Execution gas
 // remains charged.
 type FrameContext struct {
@@ -55,11 +55,11 @@ type frameStorageSlot struct {
 	key     accounts.StorageKey
 }
 
-func (ibs *IntraBlockState) NewFrameContext(tx *types.FrameTransaction, maxCost uint256.Int) *FrameContext {
-	ctx := &FrameContext{Transaction: tx, Receipts: make([]types.FrameReceipt, len(tx.Frames)), MaxCost: maxCost, journal: ibs.journal}
+func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost uint256.Int) *FrameContext {
+	ctx := &FrameContext{Transaction: tx, Receipts: make([]types.FrameReceipt, len(tx.Frames)), MaxCost: maxCost, journal: ts.journal}
 	ctx.undo.frame = ctx
 	ctx.storageOwners = make(map[frameStorageSlot]uint8)
-	ctx.journalStart, ctx.logStart = len(ibs.journal.entries), ibs.LogCount()
+	ctx.journalStart, ctx.logStart = len(ts.journal.entries), ts.LogCount()
 	return ctx
 }
 
@@ -81,12 +81,12 @@ func (ctx *FrameContext) NonceKeysHash() common.Hash {
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.
 // The reset is journaled so an enclosing batch or transaction rollback can undo it.
-func (ibs *IntraBlockState) ResetFrameTransientStorage() {
-	if len(ibs.transientStorage) == 0 {
+func (ts *TransactionState) ResetFrameTransientStorage() {
+	if len(ts.transientStorage) == 0 {
 		return
 	}
-	ibs.journal.push(journalEntry{kind: kindFrameTransient, extra: &journalExtra{prevTransient: ibs.transientStorage}})
-	ibs.transientStorage = newTransientStorage()
+	ts.journal.push(journalEntry{kind: kindFrameTransient, extra: &journalExtra{prevTransient: ts.transientStorage}})
+	ts.transientStorage = newTransientStorage()
 }
 
 func (ctx *FrameContext) StateGasLeft() uint64 {

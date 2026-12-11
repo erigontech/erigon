@@ -1034,6 +1034,7 @@ func TestDecodeAccessListEmptyStaysNil(t *testing.T) {
 func TestTransactionHashFromEncoding(t *testing.T) {
 	t.Parallel()
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	key, _ := defaultTestKey()
 	dynFee := func() DynamicFeeTransaction { // a fresh value each time: the hash cache must not be copied
 		return DynamicFeeTransaction{
 			CommonTx: CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("abc")},
@@ -1044,6 +1045,7 @@ func TestTransactionHashFromEncoding(t *testing.T) {
 	}
 	for _, txn := range []Transaction{
 		rightvrsTx,
+		MustSignNewTx(key, *LatestSignerForChainID(&u256.Num1), emptyTx),
 		signedEip2718Tx,
 		signedDynFeeTx,
 		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
@@ -1060,8 +1062,72 @@ func TestTransactionHashFromEncoding(t *testing.T) {
 			bin, err := BinaryFromStoredTxn(enc)
 			require.NoError(t, err)
 			require.Equal(t, binary.Bytes(), bin, "type %d, encoding %x", txn.Type(), enc[:1])
+			prefix := []byte{0xde, 0xad}
+			gotRlp, err := AppendRlpFromStoredTxn(slices.Grow(prefix, len(wrapped)), enc)
+			require.NoError(t, err)
+			require.Equal(t, append(prefix, wrapped...), gotRlp, "type %d, encoding %x", txn.Type(), enc[:1])
 		}
 	}
+}
+
+func TestAppendRlpFromStoredTxnAllocations(t *testing.T) {
+	var binary bytes.Buffer
+	require.NoError(t, signedDynFeeTx.MarshalBinary(&binary))
+	want, err := rlp.EncodeToBytes(signedDynFeeTx)
+	require.NoError(t, err)
+	for _, stored := range [][]byte{binary.Bytes(), want} {
+		dst := make([]byte, 0, len(want))
+		allocs := testing.AllocsPerRun(100, func() {
+			got, err := AppendRlpFromStoredTxn(dst[:0], stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("got %d bytes, want %d", len(got), len(want))
+			}
+		})
+		require.Zero(t, allocs)
+	}
+}
+
+func (t *TransactionMisc) cachedHash() *common.Hash { return t.hash.Load() }
+
+func TestTxnEncodingsCacheHashes(t *testing.T) {
+	t.Parallel()
+	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	dynFee := func() DynamicFeeTransaction { // a fresh value each time: the hash cache must not be copied
+		return DynamicFeeTransaction{
+			CommonTx: CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: bytes.Repeat([]byte("abc"), 100)},
+			ChainID:  u256.Num1,
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		}
+	}
+	txns := []Transaction{
+		rightvrsTx,
+		signedEip2718Tx,
+		signedDynFeeTx,
+		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
+		&SetCodeTransaction{DynamicFeeTransaction: dynFee(), Authorizations: []Authorization{{ChainID: u256.Num1, Address: to, Nonce: 2}}},
+	}
+	forEachTxnHashPath(t, func(t *testing.T, batch bool) {
+		encodings := newTxnEncodings(len(txns), batch)
+		defer encodings.Release()
+		decoded := make([]Transaction, len(txns))
+		for i, txn := range txns {
+			stored, err := rlp.EncodeToBytes(txn)
+			require.NoError(t, err)
+			decoded[i], err = DecodeTransaction(stored)
+			require.NoError(t, err)
+			require.NoError(t, encodings.Add(stored))
+		}
+		encodings.CacheHashes(decoded)
+		for i, txn := range txns {
+			cached := decoded[i].(interface{ cachedHash() *common.Hash }).cachedHash()
+			require.NotNil(t, cached, "type %d", txn.Type())
+			require.Equal(t, txn.Hash(), *cached, "type %d", txn.Type())
+		}
+	})
 }
 
 // A stored record whose framing is not one transaction's is rejected, not handed out as one.
@@ -1080,6 +1146,7 @@ func TestBinaryFromStoredTxnRejectsMalformed(t *testing.T) {
 	// The trailing-byte cases must be a valid encoding plus one byte: anything shorter
 	// is already rejected on the field count, leaving the trailing checks untested.
 	withTrailing := func(b []byte) []byte { return append(bytes.Clone(b), 0x80) }
+	dst := []byte{0xde, 0xad}
 
 	for name, stored := range map[string][]byte{
 		"empty":                  {},
@@ -1100,7 +1167,10 @@ func TestBinaryFromStoredTxnRejectsMalformed(t *testing.T) {
 		"zero type byte":         append([]byte{0x00}, legacyBinary...),
 		"wrapped legacy list":    wrap(legacyBinary),
 	} {
-		_, err := BinaryFromStoredTxn(stored)
+		got, err := AppendRlpFromStoredTxn(dst, stored)
+		require.Error(t, err, name)
+		require.Equal(t, dst, got, name)
+		_, err = BinaryFromStoredTxn(stored)
 		require.Error(t, err, name)
 	}
 }

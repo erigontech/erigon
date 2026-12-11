@@ -105,6 +105,7 @@ func validateAndFillMaxStack(jt *JumpTable) {
 
 func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
+	instructionSet[SETCODEFROM] = operation{execute: opSetCodeFrom, dynamicGas: gasSetCodeFrom, numPop: 1, numPush: 1}
 	instructionSet[APPROVE] = operation{execute: opApprove, dynamicGas: gasReturn, memorySize: memoryReturn, numPop: 3}
 	instructionSet[TXPARAM] = operation{execute: opTxParam, constantGas: 2, numPop: 1, numPush: 1}
 	instructionSet[FRAMEDATALOAD] = operation{execute: opFrameDataLoad, constantGas: 3, numPop: 2, numPush: 1}
@@ -113,7 +114,6 @@ func newBogotaInstructionSet() JumpTable {
 	instructionSet[SIGPARAM] = operation{execute: opSigParam, constantGas: 2, numPop: 2, numPush: 1}
 	instructionSet[SIGDATACOPY] = operation{execute: opSigDataCopy, constantGas: 3, dynamicGas: gasCallDataCopy, memorySize: memoryCallDataCopy, numPop: 4}
 	instructionSet[TXTRACE] = operation{execute: opTxTrace, constantGas: params.WarmStorageReadCostEIP2929, numPop: 2, numPush: 1}
-	instructionSet[TXDIFF] = operation{execute: opTxDiff, constantGas: params.WarmStorageReadCostEIP2929, dynamicGas: gasTxDiff, numPop: 3, numPush: 1}
 	instructionSet[EVENTDATACOPY] = operation{execute: opEventDataCopy, constantGas: 3, dynamicGas: gasExtCodeCopy, memorySize: memoryExtCodeCopy, numPop: 4}
 	validateAndFillMaxStack(&instructionSet)
 	return instructionSet

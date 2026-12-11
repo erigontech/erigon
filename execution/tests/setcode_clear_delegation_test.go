@@ -29,10 +29,12 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 // TestSetCodeClearDelegationPurgesCodeDomain verifies the account/code invariant
@@ -179,4 +181,74 @@ func TestSetCodeDelegateAndClearInOneTx(t *testing.T) {
 		require.Equal(t, accounts.EmptyCodeHash.Value(), common.BytesToHash(slot0))
 		return nil
 	}))
+}
+
+func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
+	senderKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	authorityKey, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
+	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
+	delegate := common.HexToAddress("0xd0d0")
+	template := common.HexToAddress("0x2020")
+	beneficiary := common.HexToAddress("0xb0b0")
+	adoptedCode := program.New().Push(42).Op(vm.POP, vm.STOP).Bytes()
+	delegateCode := program.New().Sstore(0, 1).Push(template).Op(vm.SETCODEFROM, vm.POP).
+		Push(beneficiary).Op(vm.SELFDESTRUCT).Bytes()
+
+	for _, tc := range []struct {
+		name           string
+		initialBalance uint64
+	}{
+		{name: "new authority"},
+		{name: "existing authority", initialBalance: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := chain.TestChainOsakaConfig.Copy()
+			config.AmsterdamTime, config.BogotaTime = common.NewUint64(0), common.NewUint64(0)
+			auth, err := types.SignAuthorization(authorityKey, *config.ChainID, delegate, 0)
+			require.NoError(t, err)
+			alloc := types.GenesisAlloc{
+				sender:      {Balance: big.NewInt(1_000_000_000_000_000_000)},
+				delegate:    {Code: delegateCode},
+				template:    {Code: adoptedCode},
+				beneficiary: {Code: []byte{byte(vm.STOP)}},
+			}
+			if tc.initialBalance != 0 {
+				alloc[authority] = types.GenesisAccount{Balance: new(big.Int).SetUint64(tc.initialBalance)}
+			}
+			genesis := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(senderKey))
+			txn := &types.SetCodeTransaction{
+				DynamicFeeTransaction: types.DynamicFeeTransaction{
+					CommonTx: types.CommonTx{GasLimit: 1_000_000, To: &authority},
+					ChainID:  *config.ChainID,
+					FeeCap:   *uint256.NewInt(10_000_000_000),
+				},
+				Authorizations: []types.Authorization{auth},
+			}
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(config.ChainID), senderKey)
+			require.NoError(t, err)
+			chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(signed) })
+			require.NoError(t, err)
+			require.Equal(t, uint64(types.ReceiptStatusSuccessful), chainPack.Receipts[0][0].Status)
+			importInParallel(t, genesis, senderKey, chainPack, func(t *testing.T, st *state.TransactionState) {
+				addr := accounts.InternAddress(authority)
+				nonce, err := st.GetNonce(addr)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, nonce)
+				code, err := st.GetCode(addr)
+				require.NoError(t, err)
+				require.Equal(t, adoptedCode, code)
+				require.Equal(t, uint256.Int{1}, storageAt(t, st, authority, 0))
+				balance, err := st.GetBalance(addr)
+				require.NoError(t, err)
+				require.Equal(t, uint256.Int{}, balance)
+				balance, err = st.GetBalance(accounts.InternAddress(beneficiary))
+				require.NoError(t, err)
+				require.Equal(t, uint256.Int{tc.initialBalance}, balance)
+			})
+		})
+	}
 }

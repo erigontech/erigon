@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common"
@@ -713,6 +714,10 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 	require.NoError(t, tx.Commit())
 
 	vt := state_accessors.NewStaticValidatorTable()
+	genesisState.ForEachValidator(func(validator solid.ValidatorView, index, _ int) bool {
+		require.NoError(t, vt.AddValidator(validator, uint64(index), genesisState.Slot()))
+		return true
+	})
 	vt.SetSlot(slot)
 
 	sn := synced_data.NewSyncedDataManager(cfg, true)
@@ -736,6 +741,9 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 // written at the fork slot.
 func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 49
 	cfg.GloasForkEpoch = 49
 	slot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
 	fixture := seedGloasHistoricalState(t, &cfg, slot)
@@ -778,6 +786,9 @@ func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 // dump slot is after the fork slot while the Gloas queue dumps are missing.
 func TestReadHistoricalState_GloasQueuesMissingDumpAfterFork(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
 	cfg.GloasForkEpoch = 1
 	slot := uint64(clparams.SlotsPerDump)
 	fixture := seedGloasHistoricalState(t, &cfg, slot)
@@ -794,9 +805,13 @@ func TestReadHistoricalState_GloasQueuesMissingDumpAfterFork(t *testing.T) {
 // minimal data needed for ReadHistoricalState() to succeed at a GLOAS-version
 // slot, then verifies that all 9 GLOAS fields are correctly reconstructed.
 func TestReadHistoricalState_GloasFieldsReconstruction(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
+	cfg.GloasForkEpoch = 0
 	slot := cfg.SlotsPerEpoch
-	fixture := seedGloasHistoricalState(t, cfg, slot)
+	fixture := seedGloasHistoricalState(t, &cfg, slot)
 
 	expectedLatestBlockHash := fixture.expectedLatestBlockHash
 	expectedNextWithdrawalBuilderIndex := fixture.expectedNextWithdrawalBuilderIndex
@@ -900,4 +915,39 @@ func TestReadHistoricalState_GloasFieldsReconstruction(t *testing.T) {
 	require.Equal(t, int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), gotPtcWindow.Length())
 	require.Equal(t, uint64(42), gotPtcWindow.Get(2).Get(5), "PtcWindow[2][5] should be 42")
 	require.Equal(t, uint64(0), gotPtcWindow.Get(0).Get(0), "PtcWindow[0][0] should be zero")
+}
+
+func TestReadHistoricalState_GloasValidatorRootUsesProgressiveLayout(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	slot := cfg.SlotsPerEpoch
+	fixture := seedGloasHistoricalState(t, cfg, slot)
+	tx, err := fixture.db.BeginRo(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	reconstructed, err := fixture.reader.ReadHistoricalState(context.Background(), tx, slot)
+	require.NoError(t, err)
+	require.NotNil(t, reconstructed)
+	require.Equal(t, clparams.GloasVersion, reconstructed.Version())
+
+	got, err := reconstructed.Validators().HashSSZProgressive()
+	require.NoError(t, err)
+	_, err = reconstructed.Validators().HashSSZ()
+	require.Error(t, err)
+	want, err := merkle_tree.ProgressiveListRoot(validatorLeafRoots(t, reconstructed.Validators()), uint64(reconstructed.ValidatorLength()))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	_, err = reconstructed.HashSSZ()
+	require.NoError(t, err)
+}
+
+func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte {
+	t.Helper()
+	roots := make([][32]byte, validators.Length())
+	for i := range roots {
+		root, err := validators.Get(i).HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+	}
+	return roots
 }
