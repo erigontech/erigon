@@ -534,10 +534,12 @@ func (c *Composer) send(kind emitKind, cursor uint64, terminal *types.Header, ba
 	watch := c.ledger.Begin(Posted[*Held]{Height: to, Post: hash, Terminal: terminal, Batch: &judged, Txs: held})
 	c.wg.Go(func() {
 		sent, err := c.poster.Send(c.ctx, bundle, target)
+		unsure := errors.Is(err, post.ErrUnsure)
 		switch {
-		case errors.Is(err, post.ErrUnsure):
+		case unsure:
 			// Failing it would have the next posting take the following nonce
-			// from the same cursor while this one may still land.
+			// from the same cursor while this one may still land; no builder
+			// accepted it, so its failure is not charged.
 			c.logger.Warn("[eez] batch may have been sent, watching it", "event", "eez.composer.batch.unsure", "to", to, "post", hash,
 				"l1Block", sent.Block, "err", err)
 		case err != nil:
@@ -549,7 +551,7 @@ func (c *Composer) send(kind emitKind, cursor uint64, terminal *types.Header, ba
 			c.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
 				"l1Block", sent.Block, "pinned", sent.Time != 0, "triggers", len(bundle)-1)
 		}
-		c.observe(to, hash, watch, batch, terminal, sent, false)
+		c.observe(to, hash, watch, batch, terminal, sent, unsure)
 	})
 }
 

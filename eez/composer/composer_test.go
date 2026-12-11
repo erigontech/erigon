@@ -930,6 +930,7 @@ func TestComposerChargesOnlyItsOwnFailures(t *testing.T) {
 		{name: "a slot that cannot be read", read: errors.New("node down"), skipped: true},
 		{name: "a refused bundle", send: fmt.Errorf("%w: simulation reverted (-32000)", post.ErrBundleRefused)},
 		{name: "a transport failure", send: errors.New("connection refused"), skipped: true},
+		{name: "a send no builder answered", send: fmt.Errorf("%w: eth_sendBundle: connection refused", post.ErrUnsure), skipped: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			chain := newTestChain(t, 8)
