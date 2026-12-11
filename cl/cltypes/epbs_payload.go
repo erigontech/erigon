@@ -975,6 +975,9 @@ func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, bloc
 	if envelope.ExecutionRequests == nil {
 		return errors.New("nil execution requests")
 	}
+	if want := beaconCfg.GetCurrentStateVersion(bid.Slot / beaconCfg.SlotsPerEpoch); envelope.ExecutionRequests.Version() != want {
+		return fmt.Errorf("execution requests version %d does not match bid fork version %d", envelope.ExecutionRequests.Version(), want)
+	}
 	requestsRoot, err := envelope.ExecutionRequests.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("execution requests root: %w", err)

@@ -18,58 +18,49 @@ package eth2
 
 import (
 	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
 func BenchmarkValidatorPQRegistrationBatch(b *testing.B) {
-	const existing, batch = 1_000_000, 1024
+	const existing = 1_000_000
 	cfg := clparams.MainnetBeaconConfig
 	far := cfg.FarFutureEpoch
-	vals := make([]solid.Validator, batch)
-	requests := newPQRequests(&cfg)
+	const maxBatch = 1024
+	vals := make([]solid.Validator, maxBatch)
+	reqs := make([]*solid.ValidatorPQRegistrationRequest, maxBatch)
 	for i := range vals {
 		var pubkey [48]byte
 		binary.LittleEndian.PutUint32(pubkey[:], uint32(i))
 		vals[i] = solid.NewValidatorFromParameters(pubkey, compoundingCredentials(&cfg, 0xaa), 32_000_000_000, false, 0, 0, far, far)
-		req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: pubkey}
-		req.SourceAddress[0] = 0xaa
-		binary.LittleEndian.PutUint32(req.PQData[:], uint32(existing+i))
-		requests.ValidatorPQRegistrations.Append(req)
+		reqs[i] = &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: pubkey}
+		reqs[i].SourceAddress[0] = 0xaa
+		binary.LittleEndian.PutUint32(reqs[i].PQData[:], uint32(existing+i))
 	}
 	base := hezeStateWith(b, &cfg, vals...)
 	registrations := base.GetValidatorPQRegistrations()
 	for i := range existing {
-		registration := &solid.ValidatorPQRegistration{ValidatorIndex: uint64(batch + i)}
+		registration := &solid.ValidatorPQRegistration{ValidatorIndex: uint64(maxBatch + i)}
 		binary.LittleEndian.PutUint32(registration.PQData[:], uint32(i))
 		registrations.Append(registration)
 	}
 	base.SetValidatorPQRegistrations(registrations)
 
-	run := func(b *testing.B, apply func(*state.CachingBeaconState) error) {
-		for b.Loop() {
-			b.StopTimer()
-			s, err := base.Copy()
-			require.NoError(b, err)
-			b.StartTimer()
-			require.NoError(b, apply(s))
-		}
+	for _, batch := range []int{0, 2, maxBatch} {
+		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
+			requests := validatorPQBatch(&cfg, reqs[:batch]...)
+			for b.Loop() {
+				b.StopTimer()
+				s, err := base.Copy()
+				require.NoError(b, err)
+				b.StartTimer()
+				require.NoError(b, processValidatorPQRegistrations(s, requests))
+			}
+		})
 	}
-	b.Run("one by one", func(b *testing.B) {
-		run(b, func(s *state.CachingBeaconState) error {
-			return solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests.ValidatorPQRegistrations, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
-				return (&impl{}).ProcessValidatorPQRegistrationRequest(s, req)
-			})
-		})
-	})
-	b.Run("batch", func(b *testing.B) {
-		run(b, func(s *state.CachingBeaconState) error {
-			return processValidatorPQRegistrations(s, requests.ValidatorPQRegistrations)
-		})
-	})
 }

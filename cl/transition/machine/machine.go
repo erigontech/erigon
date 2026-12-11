@@ -76,8 +76,6 @@ type BlockOperationProcessor interface {
 	ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error
 	ProcessBuilderDepositRequest(s abstract.BeaconState, builderDepositRequest *solid.BuilderDepositRequest) error
 	ProcessBuilderExitRequest(s abstract.BeaconState, builderExitRequest *solid.BuilderExitRequest) error
-	ProcessValidatorPQRegistrationRequest(s abstract.BeaconState, request *solid.ValidatorPQRegistrationRequest) error
-	ProcessBuilderPQRegistrationRequest(s abstract.BeaconState, request *solid.BuilderPQRegistrationRequest) error
 	// ProcessPayloadAttestation leaves signature verification to the ProcessBlock batch.
 	ProcessPayloadAttestation(s abstract.BeaconState, payloadAttestation *cltypes.PayloadAttestation) error
 	FullValidate() bool

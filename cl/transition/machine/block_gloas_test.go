@@ -126,14 +126,6 @@ func (noopBlockOperationProcessor) ProcessBuilderExitRequest(abstract.BeaconStat
 	return nil
 }
 
-func (noopBlockOperationProcessor) ProcessValidatorPQRegistrationRequest(abstract.BeaconState, *solid.ValidatorPQRegistrationRequest) error {
-	return nil
-}
-
-func (noopBlockOperationProcessor) ProcessBuilderPQRegistrationRequest(abstract.BeaconState, *solid.BuilderPQRegistrationRequest) error {
-	return nil
-}
-
 func (noopBlockOperationProcessor) ProcessPayloadAttestation(abstract.BeaconState, *cltypes.PayloadAttestation) error {
 	return nil
 }

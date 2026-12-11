@@ -82,3 +82,38 @@ func TestRemovePQRegistrationKeepsOrderAndLeavesCopiesUntouched(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, rootBefore, removedRoot)
 }
+
+func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		remove func(*CachingBeaconState)
+	}{
+		{"validator", func(s *CachingBeaconState) { RemoveValidatorPQRegistration(s, 2) }},
+		{"builder", func(s *CachingBeaconState) { RemoveBuilderPQRegistration(s, common.Bytes48{2}) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			s := New(cfg)
+			s.SetVersion(clparams.HezeVersion)
+			for i := uint64(1); i <= 4; i++ {
+				s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
+				s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
+			}
+			rootBefore, err := s.HashSSZ()
+			require.NoError(t, err)
+
+			test.remove(s)
+
+			rootAfter, err := s.HashSSZ()
+			require.NoError(t, err)
+			require.NotEqual(t, rootBefore, rootAfter)
+			encoded, err := s.EncodeSSZ(nil)
+			require.NoError(t, err)
+			decoded := New(cfg)
+			require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.HezeVersion)))
+			decodedRoot, err := decoded.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, decodedRoot, rootAfter)
+		})
+	}
+}

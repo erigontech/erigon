@@ -76,11 +76,6 @@ func TestProcessValidatorPQRegistrationRequest(t *testing.T) {
 	validator := func(pubkey byte, wc common.Hash, exitEpoch uint64) solid.Validator {
 		return solid.NewValidatorFromParameters([48]byte{pubkey}, wc, 32_000_000_000, false, 0, 0, exitEpoch, far)
 	}
-	request := func(pubkey, addr byte, data common.Bytes64) *solid.ValidatorPQRegistrationRequest {
-		req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}, PQData: data}
-		req.SourceAddress[0] = addr
-		return req
-	}
 	existing := []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData64(7, 1)}}
 
 	tests := []struct {
@@ -93,22 +88,22 @@ func TestProcessValidatorPQRegistrationRequest(t *testing.T) {
 		{
 			name:       "unknown pubkey",
 			validators: []solid.Validator{validator(1, compoundingCredentials(&cfg, 0xaa), far)},
-			request:    request(9, 0xaa, pqData64(1, 1)),
+			request:    validatorPQRequest(9, 0xaa, 1, 1),
 		},
 		{
 			name:       "exit initiated",
 			validators: []solid.Validator{validator(1, compoundingCredentials(&cfg, 0xaa), 100)},
-			request:    request(1, 0xaa, pqData64(1, 1)),
+			request:    validatorPQRequest(1, 0xaa, 1, 1),
 		},
 		{
 			name:       "not compounding credentials",
 			validators: []solid.Validator{validator(1, eth1Credentials(&cfg, 0xaa), far)},
-			request:    request(1, 0xaa, pqData64(1, 1)),
+			request:    validatorPQRequest(1, 0xaa, 1, 1),
 		},
 		{
 			name:       "source address is not the withdrawal address",
 			validators: []solid.Validator{validator(1, compoundingCredentials(&cfg, 0xaa), far)},
-			request:    request(1, 0xbb, pqData64(1, 1)),
+			request:    validatorPQRequest(1, 0xbb, 1, 1),
 		},
 		{
 			name: "first 32 bytes registered by another validator",
@@ -117,35 +112,35 @@ func TestProcessValidatorPQRegistrationRequest(t *testing.T) {
 				validator(1, compoundingCredentials(&cfg, 0xaa), far),
 			},
 			existing: []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData64(1, 1)}},
-			request:  request(1, 0xaa, pqData64(1, 2)),
+			request:  validatorPQRequest(1, 0xaa, 1, 2),
 			want:     []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData64(1, 1)}},
 		},
 		{
 			name:       "first 32 bytes registered by another validator listed after the own registration",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData64(7, 1)}, {ValidatorIndex: 0, PQData: pqData64(9, 1)}},
-			request:    request(1, 0xaa, pqData64(9, 2)),
+			request:    validatorPQRequest(1, 0xaa, 9, 2),
 			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData64(7, 1)}, {ValidatorIndex: 0, PQData: pqData64(9, 1)}},
 		},
 		{
 			name:       "same validator updates the second half of its PQ data",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   existing,
-			request:    request(1, 0xaa, pqData64(7, 2)),
+			request:    validatorPQRequest(1, 0xaa, 7, 2),
 			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData64(7, 2)}},
 		},
 		{
 			name:       "overwrite the registration of the validator",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   existing,
-			request:    request(1, 0xaa, pqData64(8, 2)),
+			request:    validatorPQRequest(1, 0xaa, 8, 2),
 			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData64(8, 2)}},
 		},
 		{
 			name:       "append",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData64(3, 3)}},
-			request:    request(1, 0xaa, pqData64(8, 2)),
+			request:    validatorPQRequest(1, 0xaa, 8, 2),
 			want: []solid.ValidatorPQRegistration{
 				{ValidatorIndex: 0, PQData: pqData64(3, 3)},
 				{ValidatorIndex: 1, PQData: pqData64(8, 2)},
@@ -162,7 +157,7 @@ func TestProcessValidatorPQRegistrationRequest(t *testing.T) {
 			before, err := s.Copy()
 			require.NoError(t, err)
 
-			require.NoError(t, (&impl{}).ProcessValidatorPQRegistrationRequest(s, tt.request))
+			require.NoError(t, processValidatorPQRegistrations(s, validatorPQBatch(&cfg, tt.request)))
 			require.Equal(t, tt.want, validatorRegistrations(s))
 			require.Equal(t, validatorRegistrations(before), tt.existing, "the pre-state copy must not observe the update")
 		})
@@ -190,11 +185,6 @@ func TestProcessBuilderPQRegistrationRequest(t *testing.T) {
 		b.ExecutionAddress[0] = addr
 		return b
 	}
-	request := func(pubkey, addr byte, data common.Hash) *solid.BuilderPQRegistrationRequest {
-		req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: data}
-		req.SourceAddress[0] = addr
-		return req
-	}
 	existing := []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{1}, PQData: pqData32(7)}}
 
 	tests := []struct {
@@ -207,44 +197,44 @@ func TestProcessBuilderPQRegistrationRequest(t *testing.T) {
 		{
 			name:     "unknown pubkey",
 			builders: []*cltypes.Builder{builder(1, 0xaa, far)},
-			request:  request(9, 0xaa, pqData32(1)),
+			request:  builderPQRequest(9, 0xaa, 1),
 		},
 		{
 			name:     "exit initiated",
 			builders: []*cltypes.Builder{builder(1, 0xaa, 100)},
-			request:  request(1, 0xaa, pqData32(1)),
+			request:  builderPQRequest(1, 0xaa, 1),
 		},
 		{
 			name:     "source address is not the execution address",
 			builders: []*cltypes.Builder{builder(1, 0xaa, far)},
-			request:  request(1, 0xbb, pqData32(1)),
+			request:  builderPQRequest(1, 0xbb, 1),
 		},
 		{
 			name:     "pq data registered by another builder",
 			builders: []*cltypes.Builder{builder(0, 0xcc, far), builder(1, 0xaa, far)},
 			existing: []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData32(1)}},
-			request:  request(1, 0xaa, pqData32(1)),
+			request:  builderPQRequest(1, 0xaa, 1),
 			want:     []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData32(1)}},
 		},
 		{
 			name:     "pq data already registered by the same builder",
 			builders: []*cltypes.Builder{builder(1, 0xaa, far)},
 			existing: existing,
-			request:  request(1, 0xaa, pqData32(7)),
+			request:  builderPQRequest(1, 0xaa, 7),
 			want:     existing,
 		},
 		{
 			name:     "overwrite the registration of the builder",
 			builders: []*cltypes.Builder{builder(1, 0xaa, far)},
 			existing: existing,
-			request:  request(1, 0xaa, pqData32(8)),
+			request:  builderPQRequest(1, 0xaa, 8),
 			want:     []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{1}, PQData: pqData32(8)}},
 		},
 		{
 			name:     "append",
 			builders: []*cltypes.Builder{builder(0, 0xcc, far), builder(1, 0xaa, far)},
 			existing: []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData32(1)}},
-			request:  request(1, 0xaa, pqData32(2)),
+			request:  builderPQRequest(1, 0xaa, 2),
 			want: []solid.BuilderPQRegistration{
 				{BuilderPubkey: common.Bytes48{0}, PQData: pqData32(1)},
 				{BuilderPubkey: common.Bytes48{1}, PQData: pqData32(2)},
@@ -261,7 +251,7 @@ func TestProcessBuilderPQRegistrationRequest(t *testing.T) {
 			before, err := s.Copy()
 			require.NoError(t, err)
 
-			require.NoError(t, (&impl{}).ProcessBuilderPQRegistrationRequest(s, tt.request))
+			require.NoError(t, processBuilderPQRegistrations(s, builderPQBatch(&cfg, tt.request)))
 			require.Equal(t, tt.want, builderRegistrations(s))
 			require.Equal(t, builderRegistrations(before), tt.existing, "the pre-state copy must not observe the update")
 		})
@@ -269,9 +259,10 @@ func TestProcessBuilderPQRegistrationRequest(t *testing.T) {
 }
 
 func TestPQRegistrationRequestsRejectNil(t *testing.T) {
-	s := state.New(&clparams.MainnetBeaconConfig)
-	require.Error(t, (&impl{}).ProcessValidatorPQRegistrationRequest(s, nil))
-	require.Error(t, (&impl{}).ProcessBuilderPQRegistrationRequest(s, nil))
+	cfg := clparams.MainnetBeaconConfig
+	s := state.New(&cfg)
+	require.Error(t, processValidatorPQRegistrations(s, validatorPQBatch(&cfg, nil)))
+	require.Error(t, processBuilderPQRegistrations(s, builderPQBatch(&cfg, nil)))
 }
 
 func TestValidatorExitRemovesPQRegistration(t *testing.T) {

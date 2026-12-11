@@ -17,6 +17,7 @@
 package eth2
 
 import (
+	"bytes"
 	"math/rand"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -42,6 +44,22 @@ func builderPQRequest(pubkey, addr, data byte) *solid.BuilderPQRegistrationReque
 	req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: pqData32(data)}
 	req.SourceAddress[0] = addr
 	return req
+}
+
+func validatorPQBatch(cfg *clparams.BeaconChainConfig, reqs ...*solid.ValidatorPQRegistrationRequest) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
+	list := newPQRequests(cfg).ValidatorPQRegistrations
+	for _, req := range reqs {
+		list.Append(req)
+	}
+	return list
+}
+
+func builderPQBatch(cfg *clparams.BeaconChainConfig, reqs ...*solid.BuilderPQRegistrationRequest) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
+	list := newPQRequests(cfg).BuilderPQRegistrations
+	for _, req := range reqs {
+		list.Append(req)
+	}
+	return list
 }
 
 func pqBatchValidators(cfg *clparams.BeaconChainConfig) []solid.Validator {
@@ -102,11 +120,88 @@ func TestBuilderPQRegistrationBatchFreesTheOverwrittenData(t *testing.T) {
 	}, builderRegistrations(s))
 }
 
-// The batch result must equal processing the requests one by one with the plain scan, starting
-// from a list that earlier requests built (so it keeps the one-entry-per-key invariant).
-func TestPQRegistrationBatchMatchesOneByOne(t *testing.T) {
+// referenceValidatorPQRegistration is the spec's per-request processing: a full scan of the list.
+func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState, req *solid.ValidatorPQRegistrationRequest) {
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	if !exist {
+		return
+	}
+	validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
+	require.NoError(t, err)
+	cfg := s.BeaconConfig()
+	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasCompoundingWithdrawalCredential(validator, cfg) {
+		return
+	}
+	withdrawalCredentials := validator.WithdrawalCredentials()
+	if !bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]) {
+		return
+	}
+	registrations := s.GetValidatorPQRegistrations()
+	overwrite := -1
+	duplicate := false
+	registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
+		if registration.ValidatorIndex == validatorIndex {
+			overwrite = i
+			return true
+		}
+		if bytes.Equal(registration.PQData[:32], req.PQData[:32]) {
+			duplicate = true
+			return false
+		}
+		return true
+	})
+	if duplicate {
+		return
+	}
+	registration := &solid.ValidatorPQRegistration{ValidatorIndex: validatorIndex, PQData: req.PQData}
+	if overwrite >= 0 {
+		registrations.Set(overwrite, registration)
+	} else {
+		registrations.Append(registration)
+	}
+	s.SetValidatorPQRegistrations(registrations)
+}
+
+func referenceBuilderPQRegistration(s *state.CachingBeaconState, req *solid.BuilderPQRegistrationRequest) {
+	builderIndex, ok := state.BuilderIndexByPubkey(s, req.BuilderPubkey)
+	if !ok {
+		return
+	}
+	builder := s.GetBuilders().Get(builderIndex)
+	if builder.WithdrawableEpoch != s.BeaconConfig().FarFutureEpoch || builder.ExecutionAddress != req.SourceAddress {
+		return
+	}
+	registrations := s.GetBuilderPQRegistrations()
+	overwrite := -1
+	duplicate := false
+	registrations.Range(func(i int, registration *solid.BuilderPQRegistration, _ int) bool {
+		if registration.PQData == req.PQData {
+			duplicate = true
+			return false
+		}
+		if registration.BuilderPubkey == req.BuilderPubkey {
+			overwrite = i
+		}
+		return true
+	})
+	if duplicate {
+		return
+	}
+	registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData}
+	if overwrite >= 0 {
+		registrations.Set(overwrite, registration)
+	} else {
+		registrations.Append(registration)
+	}
+	s.SetBuilderPQRegistrations(registrations)
+}
+
+// The batch path must equal the spec's per-request list scan, starting from a list that earlier
+// requests built (so it keeps the one-entry-per-key invariant). Small key spaces force overwrites,
+// prefix/data duplicates, repeated keys in one batch and ignored requests.
+func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	for seed := range int64(200) {
+	for seed := range int64(300) {
 		rng := rand.New(rand.NewSource(seed))
 		address := func() byte {
 			if rng.Intn(8) == 0 {
@@ -115,38 +210,50 @@ func TestPQRegistrationBatchMatchesOneByOne(t *testing.T) {
 			return 0xaa
 		}
 		validatorRequest := func() *solid.ValidatorPQRegistrationRequest {
-			return validatorPQRequest(byte(rng.Intn(10)), address(), byte(rng.Intn(8)), byte(rng.Intn(3)))
+			return validatorPQRequest(byte(rng.Intn(8)), address(), byte(rng.Intn(5)), byte(rng.Intn(2)))
 		}
 		builderRequest := func() *solid.BuilderPQRegistrationRequest {
-			return builderPQRequest(byte(rng.Intn(8)), address(), byte(rng.Intn(8)))
+			return builderPQRequest(byte(rng.Intn(7)), address(), byte(rng.Intn(5)))
 		}
 
-		validators := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
-		builders := hezeStateWithBuilder(t, &cfg, pqBatchBuilders(&cfg)...)
-		for range rng.Intn(12) {
-			require.NoError(t, (&impl{}).ProcessValidatorPQRegistrationRequest(validators, validatorRequest()))
-			require.NoError(t, (&impl{}).ProcessBuilderPQRegistrationRequest(builders, builderRequest()))
+		reference := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
+		referenceBuilders := hezeStateWithBuilder(t, &cfg, pqBatchBuilders(&cfg)...)
+		for range rng.Intn(10) {
+			referenceValidatorPQRegistration(t, reference, validatorRequest())
+			referenceBuilderPQRegistration(referenceBuilders, builderRequest())
 		}
-		batched, err := validators.Copy()
+		batched, err := reference.Copy()
 		require.NoError(t, err)
-		batchedBuilders, err := builders.Copy()
+		batchedBuilders, err := referenceBuilders.Copy()
 		require.NoError(t, err)
 
 		requests := newPQRequests(&cfg)
-		for range 2 + rng.Intn(30) {
+		for range 2 + rng.Intn(20) {
 			requests.ValidatorPQRegistrations.Append(validatorRequest())
 			requests.BuilderPQRegistrations.Append(builderRequest())
 		}
-		require.NoError(t, solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests.ValidatorPQRegistrations, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
-			return (&impl{}).ProcessValidatorPQRegistrationRequest(validators, req)
-		}))
-		require.NoError(t, solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests.BuilderPQRegistrations, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
-			return (&impl{}).ProcessBuilderPQRegistrationRequest(builders, req)
-		}))
+		requests.ValidatorPQRegistrations.Range(func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) bool {
+			referenceValidatorPQRegistration(t, reference, req)
+			return true
+		})
+		requests.BuilderPQRegistrations.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
+			referenceBuilderPQRegistration(referenceBuilders, req)
+			return true
+		})
 		require.NoError(t, processValidatorPQRegistrations(batched, requests.ValidatorPQRegistrations))
 		require.NoError(t, processBuilderPQRegistrations(batchedBuilders, requests.BuilderPQRegistrations))
 
-		require.Equal(t, validatorRegistrations(validators), validatorRegistrations(batched), "seed %d", seed)
-		require.Equal(t, builderRegistrations(builders), builderRegistrations(batchedBuilders), "seed %d", seed)
+		require.Equal(t, validatorRegistrations(reference), validatorRegistrations(batched), "seed %d", seed)
+		require.Equal(t, builderRegistrations(referenceBuilders), builderRegistrations(batchedBuilders), "seed %d", seed)
+		refRoot, err := reference.HashSSZ()
+		require.NoError(t, err)
+		batchedRoot, err := batched.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, refRoot, batchedRoot, "seed %d", seed)
+		refRoot, err = referenceBuilders.HashSSZ()
+		require.NoError(t, err)
+		batchedRoot, err = batchedBuilders.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, refRoot, batchedRoot, "seed %d", seed)
 	}
 }
