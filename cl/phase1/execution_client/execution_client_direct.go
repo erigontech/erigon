@@ -223,7 +223,10 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 			} else {
 				latest, err = cc.chainRW.KnownValidHash(ctx, parent)
 			}
-			return result, invalidPayloadError(version, latest, errors.Join(errors.New(result.ValidationError), err))
+			if err != nil {
+				return result, err
+			}
+			return result, invalidPayloadError(version, latest, errors.New(result.ValidationError))
 		}
 		return result, errors.New("bad block as forkchoice")
 	case execmodule.ExecutionStatusReorgTooDeep:

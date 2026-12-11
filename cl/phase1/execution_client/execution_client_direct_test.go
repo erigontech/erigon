@@ -125,8 +125,19 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 				m.ExecModule.WaitIdle(ctx)
 				validateParent()
 			}
+
+			readErr := errors.New("parent header read failed")
+			failingModule := headerErrorExecutionModule{ExecutionModule: m.ExecModule, err: readErr}
+			client.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, failingModule, 0)
+			err = update(ctx, head.Hash())
+			require.ErrorIs(t, err, readErr)
+			require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			var invalid *InvalidPayloadError
+			require.NotErrorAs(t, err, &invalid)
+			m.ExecModule.WaitIdle(ctx)
+
+			client.chainRW = reader
 			for _, hash := range branch {
-				var invalid *InvalidPayloadError
 				require.ErrorAs(t, update(ctx, hash), &invalid)
 				require.Equal(t, wantLatest, invalid.LatestValidHash)
 				m.ExecModule.WaitIdle(ctx)
