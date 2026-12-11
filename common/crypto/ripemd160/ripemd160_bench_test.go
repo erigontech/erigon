@@ -33,7 +33,7 @@ func BenchmarkSum(b *testing.B) {
 				_ = h.Sum(make([]byte, 12, 32))
 			}
 		})
-		b.Run(fmt.Sprintf("unrolled/%d", n), func(b *testing.B) {
+		b.Run(fmt.Sprintf("sum/%d", n), func(b *testing.B) {
 			for b.Loop() {
 				_ = Sum(data)
 			}
