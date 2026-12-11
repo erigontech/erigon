@@ -307,7 +307,8 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 	return output, remaining, nil
 }
 
-// outputAppender is a precompile that can append its output to a reused buffer.
+// outputAppender is a precompile that can append its output to a reused buffer. With a non-nil dst the
+// result is memory the caller may write; with a nil dst it may be a shared slice the caller must not write.
 type outputAppender interface {
 	RunAppend(dst, input []byte) ([]byte, error)
 }

@@ -17,6 +17,9 @@
 package vm
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"math"
 	"slices"
 	"testing"
@@ -234,6 +237,34 @@ func TestIdentityReusesOutputBufferUnderPrecompileGasCap(t *testing.T) {
 		require.NoError(t, err)
 	})
 	require.Less(t, allocs, float64(calls))
+}
+
+func TestCachedPrecompileSharedResultIsNotTheOutputBuffer(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	hash := make([]byte, 32)
+	_, err = rand.Read(hash)
+	require.NoError(t, err)
+	r, s, err := ecdsa.Sign(rand.Reader, key, hash)
+	require.NoError(t, err)
+	input := slices.Concat(hash, r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32)),
+		key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32)), slices.Repeat([]byte{0xaa}, 32))
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	code := []byte{
+		byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY),
+		// STATICCALL(gas, 0x100, 0, 160, 0, 0): a valid P256VERIFY returns a shared 32-byte result
+		byte(PUSH0), byte(PUSH0), byte(PUSH1), 160, byte(PUSH0), byte(PUSH2), 1, 0, byte(GAS), byte(STATICCALL), byte(POP),
+		// STATICCALL(gas, 0x04, 160, 32, 0, 0) at the same depth
+		byte(PUSH0), byte(PUSH0), byte(PUSH1), 32, byte(PUSH1), 160, byte(PUSH1), 4, byte(GAS), byte(STATICCALL), byte(POP),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	_, _, _, err = evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, common.LeftPadBytes([]byte{1}, 32), true32Byte)
 }
 
 func TestBlake2FWritesIntoTheOutputBuffer(t *testing.T) {
