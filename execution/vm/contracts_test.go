@@ -842,8 +842,10 @@ func modExpInput(base, exp, mod []byte) []byte {
 }
 
 func TestModExpInverseKnownPrimes(t *testing.T) {
-	for _, p := range []*big.Int{bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), secp256k1fp.Modulus(),
-		secp256k1fr.Modulus(), p256fp.Modulus(), p256fr.Modulus()} {
+	for _, p := range []*big.Int{
+		bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), secp256k1fp.Modulus(),
+		secp256k1fr.Modulus(), p256fp.Modulus(), p256fr.Modulus(),
+	} {
 		exp := new(big.Int).Sub(p, big.NewInt(2)).Bytes()
 		for _, pad := range []int{0, 1, 32, 992} {
 			require.NotNil(t, modExpInverse(append(make([]byte, pad), exp...), append(make([]byte, pad), p.Bytes()...)), "p %x pad %d", p, pad)
@@ -864,8 +866,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(1024, 0xa7), inv.exp, inv.mod} {
 			f.Add(base, inv.exp, inv.mod)
 		}
-		pad := make([]byte, 32)
-		f.Add(full(32, 0xa7), append(pad, inv.exp...), append(pad, inv.mod...))
+		f.Add(full(32, 0xa7), append(full(32, 0), inv.exp...), append(full(32, 0), inv.mod...))
 		p, one := new(big.Int).SetBytes(inv.mod), big.NewInt(1)
 		f.Add(full(32, 0xa7), new(big.Int).Sub(p, one).Bytes(), inv.mod)
 		f.Add(full(32, 0xa7), new(big.Int).Sub(p, big.NewInt(3)).Bytes(), inv.mod)
