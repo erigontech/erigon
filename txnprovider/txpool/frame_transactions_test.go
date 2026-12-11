@@ -1132,6 +1132,7 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		pooledAuthorization
 		claimAuthorizationInBatch
 		localSuccessor
+		earlierSenderInputs
 	)
 	for _, tc := range []struct {
 		name        string
@@ -1146,6 +1147,7 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		{"local dynamic fee above gas limit", true, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
 		{"remote dynamic fee above gas limit", false, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
 		{"dynamic fee below the replacement price", true, newTestTxnSlot, 21_000, 2, txpoolcfg.NotReplaced, unchanged},
+		{"earlier inputs raise the replacement tip", true, newTestTxnSlot, 21_000, 4, txpoolcfg.NotReplaced, earlierSenderInputs},
 		{"underfunded dynamic fee", true, newTestTxnSlot, 21_000, common.Ether, txpoolcfg.InsufficientFunds, unchanged},
 		{"sender penalty stops at local successor", false, newTestTxnSlot, 21_000, 4, txpoolcfg.Spammer, localSuccessor},
 		{"SetCode with a bad self-authorization nonce", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.InvalidAuthorizationNonce, badSelfAuthorization},
@@ -1184,6 +1186,13 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 				case localSuccessor:
 					pool.cfg.AccountSlots = 1
 					requireLocalTxnResult(t, ctx, pool, sender, newTestSenderTxnSlot(t, sender, original.Nonce+1), txpoolcfg.Success)
+				case earlierSenderInputs:
+					// With a higher transfer value, a tip of 2 is enough for one pooled entry but too low for three.
+					rejected.Txn.GetValue().SetUint64(1)
+					rejected = encodeRemoteTxn(t, rejected)
+					batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], true)
+					batch.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], true)
+					want = append(want, txpoolcfg.Success, txpoolcfg.Success)
 				case pooledAuthorization:
 					requireLocalTxnResult(t, ctx, pool, sender, holder, txpoolcfg.Success)
 				case claimAuthorizationInBatch:
@@ -1347,6 +1356,30 @@ func TestFramePoolRechecksReplacementTipAfterSenderCountDrops(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 	require.Equal(t, []common.Hash{independent.IDHash, blocked.IDHash}, backend.calls)
+}
+
+func TestFramePoolReplacementTipAfterSenderPenalty(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	pool.cfg.AccountSlots = 1
+	original := framePoolSlot(t, sender, 10, 20)
+	requireLocalFrameResult(t, ctx, pool, original, txpoolcfg.Success)
+	successor := newTestSenderTxnSlot(t, sender, 1)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, successor))
+
+	// Removing the successor lowers the required tip for a higher-value replacement from 22 to 11.
+	replacement := newTestTxnSlot(original.Nonce, 0, 12, 30, 21_000)
+	replacement.Txn.GetValue().SetUint64(1)
+	next := framePoolSlotWithNonce(t, sender, 1, 1, 2)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.calls = nil
+	var batch TxnSlots
+	batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+	batch.Append(encodeRemoteTxn(t, replacement), sender[:], false)
+	batch.Append(next, sender[:], false)
+	reasons, err := pool.addNewTxns(ctx, batch, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, []common.Hash{next.IDHash}, backend.calls)
 }
 
 func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
@@ -3937,7 +3970,7 @@ func TestMixedBlobReplacement(t *testing.T) {
 		{"frame to blob", frame, blob(22, 1_000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			decision := pool.checkReplacement(tc.replacement, true, newMetaTxn(tc.previous, true, 0))
+			decision := pool.checkReplacement(tc.replacement, true, newMetaTxn(tc.previous, true, 0), 0)
 			require.Equal(t, txpoolcfg.BlobReplacementTypeMismatch, decision.reason)
 			require.Equal(t, txpoolproto.ImportResult_INVALID, mapDiscardReasonToProto(decision.reason))
 		})

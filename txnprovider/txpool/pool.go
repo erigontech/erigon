@@ -2148,14 +2148,14 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			// Retry blocked frames only if this input can now replace their blocker
 			// or its planned penalty will remove that entry.
 			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
-			canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceFrame(a, pooled, released)
+			canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceAtAccountNonce(a, pooled, -view.bySender[a.txn.SenderID].count, released)
 			if canReplace || slices.Contains(a.evictions, pooled) {
 				a.rejectedForFrame = false
 				retryBlockedFrames = true
 			}
 		}
 		if released != nil {
-			p.recordPossibleAuthorizationReleases(a, released)
+			p.recordPossibleAuthorizationReleases(a, -view.bySender[a.txn.SenderID].count, released)
 		}
 	}
 	if retryBlockedFrames {
@@ -2626,7 +2626,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 	if found != nil {
-		decision := p.checkReplacement(mt.TxnSlot, mt.subPool&IsLocal != 0, found)
+		decision := p.checkReplacement(mt.TxnSlot, mt.subPool&IsLocal != 0, found, 0)
 		if decision.rebroadcast {
 			// A local replacement attempt can help the existing transaction propagate.
 			announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
