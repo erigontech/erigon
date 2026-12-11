@@ -1,4 +1,7 @@
+// Copyright 2026 The go-ethereum Authors
+// (original work)
 // Copyright 2026 The Erigon Authors
+// (modifications)
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -18,36 +21,73 @@ package leansphincs
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestEthLibKnownAnswer(t *testing.T) {
-	// The vector stores the public key, message and signature in verification order.
-	input, err := os.ReadFile("testdata/ethlib-known-answer.bin")
+// The test vectors come from ethereum/lean-sphincs at commit 164608f, whose
+// scheme is unchanged at e03316d: python_vectors.json are the test_python_*
+// cases of evm/test/LeanSphincs.t.sol, and python_known_answer.json is
+// evm/sphincs.py's key of the zero seed with the standard profile signing the
+// message 0x00..0x23.
+
+func loadJSON(t testing.TB, file string, v any) {
+	t.Helper()
+	data, err := os.ReadFile("testdata/" + file)
 	require.NoError(t, err)
-	require.Len(t, input, PublicKeySize+MessageSize+SignatureSize)
-	key, message, signature := input[:32], input[32:64], input[64:]
-	require.True(t, Verify(key, message, signature))
-	require.False(t, Verify(message, message, signature))
-	require.False(t, Verify(key, key, signature))
-	require.False(t, Verify(key, message, signature[:len(signature)-1]))
-	for _, offset := range []int{0, sigForsOffset, sigLayersOffset, len(signature) - 1} {
-		changed := bytes.Clone(signature)
-		changed[offset] ^= 1
-		require.False(t, Verify(key, message, changed), "signature byte %d", offset)
+	require.NoError(t, json.Unmarshal(data, v))
+}
+
+func unhex(t testing.TB, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	return b
+}
+
+func knownAnswer(t testing.TB) (pub, msg, sig []byte) {
+	var kat struct{ Pk, Msg, Sig string }
+	loadJSON(t, "python_known_answer.json", &kat)
+	return unhex(t, kat.Pk), unhex(t, kat.Msg), unhex(t, kat.Sig)
+}
+
+func TestPythonVectors(t *testing.T) {
+	var vectors []struct {
+		Name, Pub, Msg, Sig string
+		Valid               bool
+	}
+	loadJSON(t, "python_vectors.json", &vectors)
+	for _, v := range vectors {
+		require.Equal(t, v.Valid, Verify(unhex(t, v.Pub), unhex(t, v.Msg), unhex(t, v.Sig)), v.Name)
 	}
 }
 
-func TestWotsCodewordDigitSum(t *testing.T) {
-	var h hasher
-	digits, valid := h.encode(0, 0, 0, node{}, make([]byte, counterLen))
-	var sum int
-	for _, d := range digits {
-		sum += int(d)
+func TestKnownAnswer(t *testing.T) {
+	pub, msg, sig := knownAnswer(t)
+	require.True(t, Verify(pub, msg, sig))
+	for _, offset := range []int{0, n, n + forsSigSize, len(sig) - 1} {
+		changed := bytes.Clone(sig)
+		changed[offset] ^= 1
+		require.False(t, Verify(pub, msg, changed), "signature byte %d", offset)
 	}
-	require.Equal(t, 89, sum)
-	require.False(t, valid)
+	for name, in := range map[string][3][]byte{
+		"short key":       {pub[1:], msg, sig},
+		"long message":    {pub, append(bytes.Clone(msg), 0), sig},
+		"short signature": {pub, msg, sig[1:]},
+		"long signature":  {pub, msg, append(bytes.Clone(sig), 0)},
+	} {
+		require.False(t, Verify(in[0], in[1], in[2]), name)
+	}
+	require.LessOrEqual(t, testing.AllocsPerRun(10, func() { Verify(pub, msg, sig) }), 1.0)
+}
+
+func BenchmarkVerify(b *testing.B) {
+	pub, msg, sig := knownAnswer(b)
+	for b.Loop() {
+		Verify(pub, msg, sig)
+	}
 }

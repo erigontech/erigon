@@ -157,7 +157,17 @@ func (claim FrameClaim) verify(proof []byte) bool {
 		}
 		return secp256r1.Verify(claim.Message[:], r, s, new(big.Int).SetBytes(proof[64:96]), new(big.Int).SetBytes(proof[96:]))
 	case FrameLeanSphincsVerifier:
-		return leansphincs.Verify(claim.Key[:], claim.Message[:], proof)
+		// The proof is pk || signature, and the claim key is keccak256(pk).
+		if len(proof) != leansphincs.PublicKeySize+leansphincs.SignatureSize {
+			return false
+		}
+		pub := proof[:leansphincs.PublicKeySize]
+		if claim.Key != crypto.Keccak256Hash(pub) {
+			return false
+		}
+		var msg [leansphincs.MessageSize]byte
+		copy(msg[:], claim.Message[:])
+		return leansphincs.Verify(pub, msg[:], proof[leansphincs.PublicKeySize:])
 	default:
 		panic("not a protocol verifier")
 	}

@@ -208,7 +208,7 @@ const (
 	// The warm account access at frame entry is charged separately.
 	Secp256k1VerifyGasEIP8141 uint64 = 3_000
 	P256VerifyGasEIP8141      uint64 = 6_900
-	LeanSphincsVerifyGas      uint64 = 13_200
+	LeanSphincsVerifyGas      uint64 = 21_200
 
 	// EIP-2935: Historical block hashes in state
 	BlockHashOldWindow uint64 = 256
