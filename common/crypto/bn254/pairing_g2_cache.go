@@ -42,6 +42,10 @@ var g2Cache = struct {
 // verifiers send the same verifying-key points in every call. From the second call with a point it also returns
 // its lines, computed once; the caller must copy them before bn254.MillerLoopFixedQ, which overwrites them.
 func UnmarshalPairingG2(input []byte) (bn254.G2Affine, *G2Lines, error) {
+	if len(input) != 128 {
+		var p bn254.G2Affine
+		return p, nil, UnmarshalCurvePointG2(input, &p)
+	}
 	key := [128]byte(input)
 	g2Cache.Lock()
 	e := g2Cache.m[key]

@@ -842,6 +842,9 @@ func runBn254Pairing(input []byte) ([]byte, error) {
 			return nil, err
 		}
 		if lines != nil {
+			if fixedLines == nil {
+				fixedLines = make([]libbn254.G2Lines, 0, (len(input)-i)/192)
+			}
 			fixedAs = append(fixedAs, ai)
 			fixedLines = append(fixedLines, *lines)
 		} else {
