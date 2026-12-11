@@ -111,7 +111,7 @@ func VerifyCancunHeaderFields(config *chain.Config, parent, header *types.Header
 		return fmt.Errorf("%w: blobGasUsed %d must be a multiple of %d", rules.ErrInvalidBlock, blobGasUsed, params.GasPerBlob)
 	}
 	if want := calcExcessBlobGas(config, parent, header.Time, blobConfig); *header.ExcessBlobGas != want {
-		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, want)
+		return fmt.Errorf("%w: invalid excessBlobGas: have %d, want %d", rules.ErrInvalidBlock, *header.ExcessBlobGas, want)
 	}
 	return nil
 }
