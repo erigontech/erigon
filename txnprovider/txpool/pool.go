@@ -196,6 +196,7 @@ type TxPool struct {
 	frameProxyUsers         map[common.Address]uint64
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
+	frameNonces             frameNonceChanges
 
 	// A sender's first accepted submission starts the dormancy timer. The pool
 	// resets it when it restores one of the sender's transactions or processes
@@ -589,7 +590,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 
 func (p *TxPool) partitionByNonceState(txns TxnSlots, view kvcache.CacheView) (consumed, unconsumed TxnSlots, err error) {
 	for i, txn := range txns.Txns {
-		used, err := p.nonceConsumed(txn, view)
+		used, err := p.nonceConsumed(txn, view, nil)
 		if err != nil {
 			return consumed, unconsumed, err
 		}
@@ -602,7 +603,9 @@ func (p *TxPool) partitionByNonceState(txns TxnSlots, view kvcache.CacheView) (c
 	return consumed, unconsumed, nil
 }
 
-func (p *TxPool) nonceConsumed(txn *TxnSlot, view kvcache.CacheView) (bool, error) {
+// Recovery passes nil because its snapshot already matches the announced head.
+// Admission supplies its snapshot version because the database can be ahead of or behind that head.
+func (p *TxPool) nonceConsumed(txn *TxnSlot, view kvcache.CacheView, snapshotVersion *uint64) (bool, error) {
 	if !txn.hasKeyedNonce() {
 		nonce, _, _, err := p.senders.info(view, txn.SenderID)
 		return nonce > txn.Nonce, err
@@ -612,17 +615,29 @@ func (p *TxPool) nonceConsumed(txn *TxnSlot, view kvcache.CacheView) (bool, erro
 	if frame.UsesSingleUseNonce() {
 		maxUnconsumedSequence = 0
 	}
+	var announced map[common.Hash]uint256.Int
+	readUnchanged := true
+	if snapshotVersion != nil && (p.lastAnnouncedVersion == 0 || *snapshotVersion != p.lastAnnouncedVersion) {
+		announced = p.frameNonces.slots
+		// A zero version does not identify a committed snapshot.
+		readUnchanged = p.frameNonces.baseVersion != 0 && *snapshotVersion == p.frameNonces.baseVersion
+	}
 	var storageKey [length.Addr + length.Hash]byte
 	copy(storageKey[:length.Addr], types.FrameNonceManager[:])
 	for _, key := range frame.NonceKeys {
 		slot := types.FrameNonceSlot(frame.SenderAddress, key)
-		copy(storageKey[length.Addr:], slot[:])
-		value, err := view.Get(storageKey[:])
-		if err != nil {
-			return false, err
+		sequence, ok := announced[slot]
+		if !ok {
+			if !readUnchanged {
+				continue
+			}
+			copy(storageKey[length.Addr:], slot[:])
+			value, err := view.Get(storageKey[:])
+			if err != nil {
+				return false, err
+			}
+			sequence.SetBytes(value)
 		}
-		var sequence uint256.Int
-		sequence.SetBytes(value)
 		if sequence.GtUint64(maxUnconsumedSequence) {
 			return true, nil
 		}
@@ -1824,6 +1839,10 @@ var (
 )
 
 func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kvcache.CacheView) error) error {
+	return p.withLockedStateTx(ctx, txns, func(view kvcache.CacheView, _ kv.Tx) error { return f(view) })
+}
+
+func (p *TxPool) withLockedStateTx(ctx context.Context, txns *TxnSlots, f func(kvcache.CacheView, kv.Tx) error) error {
 	for {
 		p.lock.Lock()
 		coreDB, cache, generation := p._chainDB, p._stateCache, p.stateGeneration
@@ -1852,7 +1871,7 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kvc
 				}
 				defer p.forgetUnusedSenders(senderIDsOf(txns))
 			}
-			return f(view)
+			return f(view, coreTx)
 		})
 		if err != nil || !retry {
 			return err
@@ -2326,9 +2345,9 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			}
 		}
 		var reasons []txpoolcfg.DiscardReason
-		err = p.withLockedState(ctx, &newTxns, func(cacheView kvcache.CacheView) error {
+		err = p.withLockedStateTx(ctx, &newTxns, func(cacheView kvcache.CacheView, snapshot kv.Tx) error {
 			if batch.hasFrames {
-				if err := p.applyFrameValidation(simulationCtx, batch.txns, frameGeneration, cacheView); err != nil {
+				if err := p.applyFrameValidation(simulationCtx, batch.txns, frameGeneration, cacheView, snapshot); err != nil {
 					return err
 				}
 			}
@@ -2480,11 +2499,18 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 		}
 		sendersWithActivity[mt.TxnSlot.SenderID] = struct{}{}
 	}
+	p.frameNonces = frameNonceChanges{}
+	if !stateChanges.StateChangesIncomplete {
+		p.frameNonces.baseVersion = p.lastAnnouncedVersion
+	}
 	for _, changesList := range stateChanges.ChangeBatch {
 		for _, change := range changesList.Changes {
+			addr := gointerfaces.ConvertH160toAddress(change.Address)
+			if addr == types.FrameNonceManager && !stateChanges.StateChangesIncomplete {
+				p.frameNonces.apply(change)
+			}
 			switch change.Action {
 			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE, remoteproto.Action_REMOVE:
-				addr := gointerfaces.ConvertH160toAddress(change.Address)
 				id, ok := p.senders.getID(addr)
 				if !ok {
 					continue
