@@ -729,33 +729,14 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		}
 	}
 
-	entry, bad := e.blockDownloader.BadHeader(blockHash)
 	if newPayload && parent != nil && blockNumber != parent.Number.Uint64()+1 {
 		e.logger.Warn(fmt.Sprintf("[%s] Invalid block number", prefix), "headerNumber", blockNumber, "parentNumber", parent.Number.Uint64())
+		entry, _ := e.blockDownloader.BadHeader(blockHash)
 		ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
 		return e.recordBadBlock(blockHash, parentHash, "invalid block number", ancestor, lookupErr)
 	}
-	cachedReason := entry.ValidationErr
-	// parentHash can fill in a missing parent only for the block's own cache entry.
-	var fallbackParentHash common.Hash
-	if bad {
-		fallbackParentHash = parentHash
-		e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash)
-	} else if newPayload {
-		entry, bad = e.blockDownloader.BadHeader(parentHash)
-		if bad {
-			e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash, "parentHash", parentHash)
-			cachedReason = ancestorRejected(parentHash, entry.ValidationErr)
-		}
-	}
-	if bad {
-		if cachedReason != "" {
-			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, fallbackParentHash)
-			return e.recordBadBlock(blockHash, parentHash, cachedReason, ancestor, lookupErr)
-		}
-		// Callers use the rejection reason to classify the failure.
-		// Continue processing so validation can recover the specific error.
-		e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
+	if err := e.checkCachedRejection(prefix, blockHash, parentHash, newPayload); err != nil {
+		return e.payloadStatusFromError(ctx, blockHash, parentHash, err)
 	}
 
 	// Only newPayload can return VALID here. A pending commit can still change the stored
@@ -798,6 +779,53 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 	}
 
 	return nil, nil
+}
+
+type cachedBlockRejection struct {
+	entry              engine_block_downloader.BadHeaderEntry
+	fallbackParentHash common.Hash
+	reason             string
+}
+
+func (r *cachedBlockRejection) Error() string { return r.reason }
+
+// checkCachedRejection takes a copy of the cache entry. When called during insertion,
+// the caller can resolve latestValidHash after releasing the execution semaphore.
+func (e *EngineServer) checkCachedRejection(prefix string, blockHash, parentHash common.Hash, checkParent bool) error {
+	entry, bad := e.blockDownloader.BadHeader(blockHash)
+	var fallbackParentHash common.Hash
+	reason := entry.ValidationErr
+	if bad {
+		// Only the block's own entry can use its payload to fill in a missing parent.
+		fallbackParentHash = parentHash
+		e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash)
+	} else if checkParent {
+		entry, bad = e.blockDownloader.BadHeader(parentHash)
+		if bad {
+			reason = ancestorRejected(parentHash, entry.ValidationErr)
+			e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash, "parentHash", parentHash)
+		}
+	}
+	if !bad {
+		return nil
+	}
+	if reason == "" {
+		// Callers use the rejection reason to classify the failure. Validate again to recover it.
+		e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
+		return nil
+	}
+	return &cachedBlockRejection{entry: entry, fallbackParentHash: fallbackParentHash, reason: reason}
+}
+
+func (e *EngineServer) payloadStatusFromError(ctx context.Context, hash, parent common.Hash, err error) (*engine_types.PayloadStatus, error) {
+	if rejection, ok := errors.AsType[*cachedBlockRejection](err); ok {
+		ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, rejection.entry, rejection.fallbackParentHash)
+		return e.recordBadBlock(hash, parent, rejection.reason, ancestor, lookupErr)
+	}
+	if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) || errors.Is(err, types.ErrInvalidBlockAccessList) {
+		return invalidPayloadStatus(err), nil
+	}
+	return nil, err
 }
 
 // EngineGetPayload retrieves previously assembled payload (Validators only)
@@ -1130,7 +1158,13 @@ func (e *EngineServer) HandleNewPayload(
 		*currentHeadNumber = currentHeader.Number.Uint64()
 	}
 	parent := e.chainRW.GetHeader(ctx, header.ParentHash, headerNumber-1)
+	checkRejection := func() error {
+		return e.checkCachedRejection(logPrefix, headerHash, header.ParentHash, true)
+	}
 	if parent == nil {
+		if err := checkRejection(); err != nil {
+			return e.payloadStatusFromError(ctx, headerHash, header.ParentHash, err)
+		}
 		e.logger.Debug(fmt.Sprintf("[%s] New payload: need to download parent", logPrefix), "height", headerNumber, "hash", headerHash, "parentHash", header.ParentHash)
 		if e.test {
 			return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
@@ -1181,11 +1215,8 @@ func (e *EngineServer) HandleNewPayload(
 		}
 	}
 
-	if err := e.chainRW.InsertBlocks(ctx, []*types.Block{block}); err != nil {
-		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) || errors.Is(err, types.ErrInvalidBlockAccessList) {
-			return invalidPayloadStatus(err), nil
-		}
-		return nil, err
+	if err := e.chainRW.InsertBlockWithCheck(ctx, block, checkRejection); err != nil {
+		return e.payloadStatusFromError(ctx, headerHash, header.ParentHash, err)
 	}
 
 	if math.AbsoluteDifference(*currentHeadNumber, headerNumber) >= e.maxReorgDepth {

@@ -67,6 +67,7 @@ type stubExecutionModule struct {
 	getAssembledBlockFunc  func(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error)
 	getForkChoiceFunc      func(ctx context.Context) (execmodule.ForkChoiceState, error)
 	currentHeaderFunc      func(ctx context.Context) (*types.Header, error)
+	beforeInsert           func()
 	insertBlocksFunc       func(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error)
 	validateChainBlockFunc func(ctx context.Context, block *types.Block) (execmodule.ValidationResult, error)
 	validateChainFunc      func(ctx context.Context, blockHash common.Hash, blockNumber uint64) (execmodule.ValidationResult, error)
@@ -122,6 +123,16 @@ func (s *stubExecutionModule) AddSendersRecovery(blockHash common.Hash, recovery
 	if s.addSendersRecoveryFunc != nil {
 		s.addSendersRecoveryFunc(blockHash, recovery)
 	}
+}
+
+func (s *stubExecutionModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (execmodule.ExecutionStatus, error) {
+	if s.beforeInsert != nil {
+		s.beforeInsert()
+	}
+	if err := check(); err != nil {
+		return 0, err
+	}
+	return s.InsertBlocks(ctx, []*types.Block{block})
 }
 
 func (s *stubExecutionModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error) {

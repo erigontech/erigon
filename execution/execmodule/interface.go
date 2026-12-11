@@ -148,6 +148,10 @@ type ExecutionModule interface {
 	// rejection (e.g. ExecutionStatusTooFarAway).
 	InsertBlocks(ctx context.Context, blocks []*types.Block) (ExecutionStatus, error)
 
+	// InsertBlockWithCheck runs check under the execution semaphore before any state changes.
+	// If check returns an error, the block is left untouched and the caller receives that error.
+	InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (ExecutionStatus, error)
+
 	AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery)
 
 	// --- Chain validation -------------------------------------------------

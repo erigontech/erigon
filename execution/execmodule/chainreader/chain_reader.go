@@ -271,7 +271,14 @@ func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) 
 }
 
 func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types.Block) error {
-	status, err := c.executionModule.InsertBlocks(ctx, blocks)
+	return checkInsertionResult(c.executionModule.InsertBlocks(ctx, blocks))
+}
+
+func (c ChainReaderWriterEth1) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) error {
+	return checkInsertionResult(c.executionModule.InsertBlockWithCheck(ctx, block, check))
+}
+
+func checkInsertionResult(status execmodule.ExecutionStatus, err error) error {
 	if err != nil {
 		return err
 	}
