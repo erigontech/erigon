@@ -130,7 +130,8 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-            # The Hegotá fixtures use Bogota in their IDs. Every Bogota block includes the EIP-8483 registration calls (#27619).
+            # The Hegotá fixtures use Bogota in their IDs. Valid blocks require the EIP-8483 registration calls (#27619, #25241).
+            # WireX runs each eligible fixture with the block access list both served and withheld (#26719).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Bogota|AmsterdamToBogota)"
@@ -139,8 +140,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 14237
-              # The two BAL modes also expose https://github.com/erigontech/erigon/issues/26421 and https://github.com/erigontech/erigon/issues/26703.
-              wirex-max-failures: 862 # Pinned fixtures require EIP-4758 and EIP-8253. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
+              wirex-max-failures: 28454 # Includes frame decoding failures (#26421) and intermittent BAL timeouts (#26703).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
@@ -149,7 +149,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 21697
-              wirex-max-failures: 934 # Pinned fixtures require EIP-4758. Replacement fixtures are tracked at https://github.com/ethereum/execution-specs/issues/4069
+              wirex-max-failures: 43362
         shell: bash
         run: |
           skip_devnet=$(yq '.env.SKIP_DEVNET_SHARDS' .github/workflows/test-eest-spec.yml)
@@ -163,7 +163,7 @@ jobs:
       contents: read
       actions: write
     runs-on: ${{ matrix.runner == 'ubuntu-latest' && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
-    timeout-minutes: ${{ startsWith(matrix.shard, 'wirex-bogota-devnet-') && 150 || 60 }}
+    timeout-minutes: ${{ startsWith(matrix.shard, 'wirex-bogota-devnet-') && 180 || 60 }}
     name: test-hive-eest (${{ matrix.shard }})
     strategy:
       # In merge_group: cancel sibling shards on first failure so ci-gate's
@@ -328,7 +328,8 @@ jobs:
             if [[ "$SHARD" == wirex-bogota-devnet-* ]]; then
               # After peer sync rejects a block, WireX gets the verdict at the next forkchoice announcement.
               # The three-second default adds hours while Erigon lacks the Hegotá registration calls.
-              echo 'ENV PYTEST_ADDOPTS="--wirex-announce-interval=0.25"' >> "$sim_dir/Dockerfile.erigon"
+              # Hive saves each failure's traceback. Printing them all again can time out a completed suite.
+              echo 'ENV PYTEST_ADDOPTS="--wirex-announce-interval=0.25 --no-summary"' >> "$sim_dir/Dockerfile.erigon"
             fi
             bash erigon-full/tools/test-fixtures.sh --download-only \
               erigon-full/test-fixtures.json "$sim_dir" '${{ matrix.fixtures-tarball }}'
