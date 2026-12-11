@@ -497,12 +497,12 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.pendingBlockWrite != nil {
 						return ChainTipSync
 					}
+					if cfg.safeUpdatePending {
+						return ForkChoice
+					}
 					if cfg.forwardSyncForChainTipGap {
 						cfg.forwardSyncForChainTipGap = false
 						return ForwardSync
-					}
-					if cfg.safeUpdatePending {
-						return ForkChoice
 					}
 					if x := catchUpPublishingHead(args); x != "" {
 						return x

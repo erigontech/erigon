@@ -2862,3 +2862,18 @@ func TestChainTipAncestorLookupHandsAGapToForwardSyncOncePerEpoch(t *testing.T) 
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
 }
+
+// Only ForkChoice publishes a pending safe-block update, so the gap waits for the next ChainTipSync pass.
+func TestChainTipGapHandoverWaitsForAPendingSafeUpdate(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+
+	f.cfg.safeUpdatePending = true
+	require.Equal(t, ForkChoice, transition(f.cfg, Args{}, nil))
+
+	f.cfg.safeUpdatePending = false
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+}
