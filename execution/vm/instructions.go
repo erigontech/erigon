@@ -154,38 +154,59 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	case base.LtUint64(2): // base == 1
 		// 1 ^ y == 1
 		exponent.SetOne()
-	case base.LtUint64(3): // base == 2
-		if exponent.LtUint64(256) {
-			n := uint(exponent.Uint64())
-			exponent.SetOne()
-			exponent.Lsh(exponent, n)
-		} else {
-			exponent.Clear()
-		}
+	case base[0]&1 == 0:
+		expEven(exponent, base, exponent)
 	case base[0]&base[1]&base[2]&base[3] == math.MaxUint64:
 		if exponent[0]&1 == 0 {
 			exponent.SetOne()
 		} else {
 			exponent.SetAllOne()
 		}
-	case base[0]&1 != 0 && !exponent.IsUint64():
+	case !exponent.IsUint64():
 		expOdd(exponent, base, exponent)
 	default:
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
-			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
-		}
+		expSmall(exponent, base, exponent)
 	}
 	return pc, nil, nil
+}
+
+// expEven sets z = b**e mod 2**256 for even b = 2**k * m with odd m, and e >= 2: zero once k*e reaches 256,
+// a shift when m is 1.
+func expEven(z, b, e *uint256.Int) {
+	if !e.LtUint64(256) {
+		z.Clear()
+		return
+	}
+	i := 0
+	for b[i] == 0 {
+		i++
+	}
+	k := uint64(i*64 + bits.TrailingZeros64(b[i]))
+	switch n := k * e.Uint64(); {
+	case n >= 256:
+		z.Clear()
+	case b.BitLen() == int(k)+1:
+		z.SetOne().Lsh(z, uint(n))
+	default:
+		expSmall(z, b, e)
+	}
+}
+
+// expSmall sets z = b**e mod 2**256, in uint64 arithmetic when the result fits 64 bits.
+func expSmall(z, b, e *uint256.Int) {
+	if b.IsUint64() && e.LtUint64(64) && uint64(b.BitLen())*e.Uint64() <= 64 {
+		result, factor, power := uint64(1), b.Uint64(), e.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
+			}
+			factor *= factor
+			power >>= 1
+		}
+		z.SetUint64(result)
+	} else {
+		z.Exp(b, e)
+	}
 }
 
 // expOdd sets z = b**e mod 2**256 for odd b. Then p = b**(2**62) = 1 + u with u = 0 mod 2**64,

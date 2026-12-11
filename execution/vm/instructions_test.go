@@ -1257,8 +1257,9 @@ func TestExpMatchesBigInt(t *testing.T) {
 		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
 		return *x.Rsh(&x, uint(rng.IntN(256)))
 	}
-	bases := append([]uint256.Int{{3}, {5}, {0x081f7721}, {1 << 32}, {^uint64(0) - 2, ^uint64(0), ^uint64(0), ^uint64(0)}}, edges...)
-	exponents := append([]uint256.Int(nil), edges...)
+	bases := append([]uint256.Int{{3}, {5}, {0x081f7721}, {1 << 32}, {^uint64(0) - 2, ^uint64(0), ^uint64(0), ^uint64(0)},
+		{4}, {6}, {10}, {12}, {0x100}, {0, 6}, {0, 0, 0, 1 << 62}}, edges...)
+	exponents := append([]uint256.Int{{8}, {31}, {64}, {85}, {86}, {127}, {128}, {255}, {256}}, edges...)
 	for range 200 {
 		bases = append(bases, random())
 		exponents = append(exponents, random())
