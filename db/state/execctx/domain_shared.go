@@ -2032,7 +2032,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
-	sd.wipedStorage = map[string]uint64{}
+	if sd.wipedStorage == nil {
+		sd.wipedStorage = map[string]uint64{}
+	}
 	return nil
 }
 

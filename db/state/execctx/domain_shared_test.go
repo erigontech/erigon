@@ -2782,6 +2782,7 @@ func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenAfter, []byte{3}, 4, nil))
 	_, _, inMem := domains.GetMemBatch().GetLatest(kv.StorageDomain, stored)
 	require.False(t, inMem, "the wipe wrote a delete for a stored slot")
+	require.NoError(t, domains.EnableInMemStorageWipes())
 
 	for _, tc := range []struct {
 		key  []byte
