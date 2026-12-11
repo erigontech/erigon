@@ -218,10 +218,10 @@ func TestFrameContractProofTracing(t *testing.T) {
 	verifier := common.HexToAddress("0x4141")
 	identity := common.HexToAddress("0x04")
 	wantOutput := hexutil.Bytes{0x2a}
-	proofEnv := func(t *testing.T, exit vm.OpCode) (*vm.EVM, *types.FrameTransaction) {
+	proofEnv := func(t *testing.T, target common.Address, exit vm.OpCode) (*vm.EVM, *types.FrameTransaction) {
 		t.Helper()
 		evm, tx := frameTraceTestEnv(t)
-		code := program.New().StaticCall(uint256.NewInt(1000), identity, 0, 0, 0, 0).Op(vm.POP).
+		code := program.New().StaticCall(uint256.NewInt(1000), target, 0, 0, 0, 0).Op(vm.POP).
 			Mstore(wantOutput, 0).Push(len(wantOutput)).Push0().Op(exit).Bytes()
 		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
 		proof := (types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 8000)
@@ -230,7 +230,7 @@ func TestFrameContractProofTracing(t *testing.T) {
 	}
 
 	t.Run("callTracer return data", func(t *testing.T) {
-		evm, tx := proofEnv(t, vm.RETURN)
+		evm, tx := proofEnv(t, identity, vm.RETURN)
 		var trace frameCallTrace
 		require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
 		require.Len(t, trace.Calls, 3)
@@ -242,7 +242,7 @@ func TestFrameContractProofTracing(t *testing.T) {
 		require.Equal(t, identity, proof.Calls[0].To)
 	})
 	t.Run("Parity return data", func(t *testing.T) {
-		evm, tx := proofEnv(t, vm.RETURN)
+		evm, tx := proofEnv(t, identity, vm.RETURN)
 		result, _ := traceParityFrame(t, evm, tx, false)
 		require.Greater(t, len(result.Trace), 1, "missing proof frame trace")
 		proof := result.Trace[1]
@@ -251,7 +251,7 @@ func TestFrameContractProofTracing(t *testing.T) {
 		require.Equal(t, wantOutput, proof.Result.(*TraceResult).Output)
 	})
 	t.Run("revert data at frame exit", func(t *testing.T) {
-		evm, tx := proofEnv(t, vm.REVERT)
+		evm, tx := proofEnv(t, identity, vm.REVERT)
 		// A reverted proof invalidates the transaction before RPC can return a trace.
 		var revertData hexutil.Bytes
 		cfg := evm.Config()
@@ -267,6 +267,27 @@ func TestFrameContractProofTracing(t *testing.T) {
 		require.ErrorIs(t, err, vm.ErrExecutionReverted)
 		require.Equal(t, wantOutput, revertData)
 	})
+	for name, target := range map[string]common.Address{
+		"ordinary contract":  verifier,
+		"stateful ECRECOVER": common.HexToAddress("0x01"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			evm, tx := proofEnv(t, target, vm.RETURN)
+			result := new(TraceCallResult)
+			tracer := (&OeTracer{r: result}).Tracer()
+			cfg := evm.Config()
+			cfg.Tracer = tracer.Hooks
+			evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), cfg, evm.ChainRules())
+			msg, err := tx.AsMessage(types.Signer{}, nil, evm.ChainRules())
+			require.NoError(t, err)
+			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
+			_, err = protocol.ApplyMessage(evm, msg, protocol.NewGasPool(30_000_000, 0), true, false, nil)
+			require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
+			require.NotErrorIs(t, err, vm.ErrOutOfGas)
+			require.Len(t, result.Trace, 2)
+			require.Equal(t, "proof STATICCALL requires an active stateless precompile", result.Trace[1].Error)
+		})
+	}
 }
 
 func TestFrameCallTracerOnlyTopCall(t *testing.T) {
