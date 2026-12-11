@@ -37,9 +37,11 @@ type tailLRU struct {
 	cur    atomic.Pointer[freelru.ShardedLRU[uint64, *branchCacheEntry]]
 	maxCap uint32
 
-	resizeMu sync.RWMutex
-	curCap   atomic.Uint32
-	reserved int64
+	checkMu      sync.Mutex
+	checkPending atomic.Bool
+	resizeMu     sync.RWMutex
+	curCap       atomic.Uint32
+	reserved     int64
 }
 
 func newTailLRU(maxCapacity uint32) *tailLRU {
@@ -67,33 +69,61 @@ func (t *tailLRU) Get(key uint64) (*branchCacheEntry, bool) {
 }
 
 func (t *tailLRU) Add(key uint64, entry *branchCacheEntry) {
-	curCap := t.curCap.Load()
 	// Avoid lru.Len() locks once fully grown.
-	if curCap == t.maxCap {
+	if t.curCap.Load() == t.maxCap {
 		t.cur.Load().Add(key, entry)
 		return
 	}
-	if t.cur.Load().Len() >= int(curCap) {
+	t.resizeMu.RLock()
+	evicted := t.cur.Load().Add(key, entry)
+	t.resizeMu.RUnlock()
+	if evicted {
 		t.maybeGrow()
 	}
-	t.resizeMu.RLock()
-	defer t.resizeMu.RUnlock()
-	t.cur.Load().Add(key, entry)
 }
 
 func (t *tailLRU) maybeGrow() {
+	t.checkPending.Store(true)
+	for {
+		if !t.checkMu.TryLock() {
+			return
+		}
+		stop := false
+		for !stop && t.checkPending.Swap(false) {
+			old := t.cur.Load()
+			curCap := t.curCap.Load()
+			if curCap >= t.maxCap {
+				stop = true
+				break
+			}
+			if old.Len() < int(curCap) {
+				continue
+			}
+			stop = t.growLocked()
+		}
+		t.checkMu.Unlock()
+		if stop || !t.checkPending.Load() {
+			return
+		}
+	}
+}
+
+func (t *tailLRU) growLocked() bool {
 	t.resizeMu.Lock()
 	defer t.resizeMu.Unlock()
 
 	old := t.cur.Load()
 	curCap := t.curCap.Load()
-	if curCap >= t.maxCap || old.Len() < int(curCap) {
-		return
+	if curCap >= t.maxCap {
+		return true
+	}
+	if old.Len() < int(curCap) {
+		return false
 	}
 	newCap := min(curCap*tailGrowFactor, t.maxCap)
 	delta := int64(newCap-curCap) * tailEntryBytes
 	if !cachebudget.Global.Reserve(delta) {
-		return
+		return false
 	}
 	next := newTailShards(newCap)
 	for _, k := range old.Keys() {
@@ -104,6 +134,7 @@ func (t *tailLRU) maybeGrow() {
 	t.cur.Store(next)
 	t.curCap.Store(newCap)
 	t.reserved += delta
+	return newCap >= t.maxCap
 }
 
 func (t *tailLRU) Remove(key uint64) {
