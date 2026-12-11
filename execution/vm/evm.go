@@ -43,12 +43,14 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
-// runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
+// runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
+// callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
+	appender, ok := p.(outputAppender)
+	if _, stateful := p.(StatefulPrecompiledContract); !ok || stateful || len(input) == 0 {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
@@ -64,8 +66,14 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	*buf = append((*buf)[:0], input...)
-	return slices.Clip(*buf), remaining, nil
+	out, err := appender.RunAppend((*buf)[:0], input)
+	if err != nil {
+		return nil, remaining, err
+	}
+	if uint64(cap(out)) <= maxKeptCallOutput {
+		*buf = out
+	}
+	return slices.Clip(out), remaining, nil
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides

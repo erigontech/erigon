@@ -236,6 +236,27 @@ func TestIdentityReusesOutputBufferUnderPrecompileGasCap(t *testing.T) {
 	require.Less(t, allocs, float64(calls))
 }
 
+func TestBlake2FWritesIntoTheOutputBuffer(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	const calls = 100
+	// rounds = 1 at bytes 0..3, final flag at byte 212
+	code := []byte{byte(PUSH1), 1, byte(PUSH1), 3, byte(MSTORE8), byte(PUSH1), 1, byte(PUSH1), 212, byte(MSTORE8)}
+	for range calls {
+		// STATICCALL(gas, 0x09, 0, 213, 256, 64): the output must not overwrite the input
+		code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH1), 213, byte(PUSH1), 0, byte(PUSH1), 0x09, byte(GAS), byte(STATICCALL), byte(POP))
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+
+	allocs := testing.AllocsPerRun(3, func() {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	})
+	require.Less(t, allocs, float64(calls))
+}
+
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 

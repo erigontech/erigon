@@ -88,24 +88,45 @@ func newCachedPrecompile(p PrecompiledContract, normalize func([]byte) ([]byte, 
 }
 
 func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
 	in, ok := c.normalize(input)
 	if !ok || len(in) > maxCachedPrecompileInput {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input)
 	}
 	gas := c.RequiredGas(input)
 	// Below its key length a call costs less than the insert a miss pays.
 	if gas < uint64(len(in)) {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input)
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
 	if r, ok := precompileResults.Get(key); ok && r.domain == c.domain && r.check == check {
-		return bytes.Clone(r.output), nil
+		if dst == nil {
+			return bytes.Clone(r.output), nil
+		}
+		return append(dst, r.output...), nil
 	}
-	output, err := c.PrecompiledContract.Run(input)
-	if err == nil && len(output) <= 1024 && admit(key, gas) {
+	out, err := c.run(dst, input)
+	if err != nil {
+		return out, err
+	}
+	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
 		precompileResults.Add(key, precompileResult{domain: c.domain, check: check, output: bytes.Clone(output)})
 	}
-	return output, err
+	return out, nil
+}
+
+func (c *cachedPrecompile) run(dst, input []byte) ([]byte, error) {
+	if appender, ok := c.PrecompiledContract.(outputAppender); ok {
+		return appender.RunAppend(dst, input)
+	}
+	out, err := c.PrecompiledContract.Run(input)
+	if dst == nil || err != nil {
+		return out, err
+	}
+	return append(dst, out...), nil
 }
 
 func admit(key, gas uint64) bool {

@@ -307,6 +307,11 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 	return output, remaining, nil
 }
 
+// outputAppender is a precompile that can append its output to a reused buffer.
+type outputAppender interface {
+	RunAppend(dst, input []byte) ([]byte, error)
+}
+
 // ECRECOVER implemented as a native contract.
 type ecrecover struct{}
 
@@ -451,6 +456,10 @@ func (c *dataCopy) RequiredGas(input []byte) uint64 {
 
 func (c *dataCopy) Run(in []byte) ([]byte, error) {
 	return bytes.Clone(in), nil
+}
+
+func (c *dataCopy) RunAppend(dst, in []byte) ([]byte, error) {
+	return append(dst, in...), nil
 }
 
 func (c *dataCopy) Name() string {
@@ -912,6 +921,10 @@ var (
 )
 
 func (c *blake2F) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *blake2F) RunAppend(dst, input []byte) ([]byte, error) {
 	// Make sure the input is valid (correct length and final flag)
 	if len(input) != blake2FInputLength {
 		return nil, errBlake2FInvalidInputLength
@@ -942,12 +955,11 @@ func (c *blake2F) Run(input []byte) ([]byte, error) {
 	// Execute the compression function, extract and return the result
 	blake2b.F(&h, m, t, final, rounds)
 
-	output := make([]byte, 64)
+	dst = slices.Grow(dst, 64)
 	for i := range 8 {
-		offset := i * 8
-		binary.LittleEndian.PutUint64(output[offset:offset+8], h[i])
+		dst = binary.LittleEndian.AppendUint64(dst, h[i])
 	}
-	return output, nil
+	return dst, nil
 }
 
 func (c *blake2F) Name() string {
