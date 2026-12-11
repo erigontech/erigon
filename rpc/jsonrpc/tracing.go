@@ -130,7 +130,8 @@ func (api *DebugAPIImpl) traceStoredBlock(ctx context.Context, tx kv.TemporalTx,
 // TraceBlock implements debug_traceBlock. It traces an RLP-encoded block on the state at the end of its parent,
 // which must be a canonical, executed block whose state history is kept. The block itself need not be known; one
 // that is stored and canonical is traced as debug_traceBlockByHash traces it.
-func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.Bytes, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.Bytes, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) (err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	block := new(types.Block)
 	if err := rlp.DecodeBytes(encodedBlock, block); err != nil {
 		return fmt.Errorf("could not decode block: %w", err)

@@ -334,11 +334,12 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		if err != nil {
 			return nil, err
 		}
-		header := &types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1}
+		header := &types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1, Difficulty: parent.Difficulty}
 		// The parent is before London, so the header has no base fee, but past the merge height it must pass the
-		// proof-of-stake header rules, which want one.
+		// proof-of-stake header rules, which want one and difficulty 0.
 		if chainConfig.IsPostMerge(ref.num+1, header.Time) {
 			header.BaseFee = uint256.NewInt(params.InitialBaseFee)
+			header.Difficulty.Clear()
 		}
 		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(header, nil))
 		if err != nil {
