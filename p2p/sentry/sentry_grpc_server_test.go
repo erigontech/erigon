@@ -936,8 +936,8 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		peer, id := newTestPeerInfoWithEth(t)
 		rw := peer.rw.(*RLPReadWriter)
 		const (
-			requests = 40
-			burst    = 16
+			burst    = pooledTxRequestsBurst
+			requests = burst + pooledTxRequestsQueueSize
 			interval = 250 * time.Millisecond
 		)
 		rw.readCh = make(chan p2p.Msg, requests+1)
@@ -1008,6 +1008,23 @@ func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, [][]byte{{1, 2}, {5}, {6, 7, 8}}, forwarded)
 		require.Equal(t, reservedBytes, q.bytes.Load())
+	})
+}
+
+func TestPooledTxRequestsForwardBeforePeerTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var last time.Duration
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send:    func([]byte) { last = time.Since(start) },
+		}
+		for range pooledTxRequestsBurst + 4*pooledTxRequestsQueueSize {
+			q.forward(t.Context(), make([]byte, 8<<10))
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.Less(t, last, 5*time.Second)
 	})
 }
 

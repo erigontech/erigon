@@ -331,7 +331,7 @@ func (pi *PeerInfo) removeTaskLocked(i int) peerTask {
 
 // nextTask normally takes the oldest task. While a pooled reply waits for
 // bandwidth, other message types can pass it. Keeping pooled replies in order
-// prevents smaller replies from starving a larger one.
+// keeps smaller replies from always passing a larger one.
 //
 // With no ready task, retryAfter is the wait for credit, or zero for an empty
 // queue. The writer is done once the peer context is canceled and the queue
@@ -436,9 +436,10 @@ const (
 	headerRequestsRate  rate.Limit = 10
 
 	// One announcement of 4,096 hashes can produce 16 requests of 256 hashes.
-	pooledTxRequestsBurst                = 16
-	pooledTxRequestsRate      rate.Limit = 4
-	pooledTxRequestsQueueSize            = 512
+	pooledTxRequestsBurst            = 16
+	pooledTxRequestsRate  rate.Limit = 4
+	// A full queue drains in 4 s, before go-ethereum stops waiting for the reply (txFetchTimeout, 5 s).
+	pooledTxRequestsQueueSize = 16
 )
 
 // newBlockHashesExceedsCap reports whether the RLP NewBlockHashes payload holds more than maxBlockHashesPerMsg entries; malformed RLP returns false and is left to the decoding subscriber.
