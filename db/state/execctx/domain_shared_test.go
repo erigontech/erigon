@@ -2754,7 +2754,7 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 }
 
 // With storage wiped in memory, DomainDelPrefix hides the account's stored slots without deleting each one.
-func TestSharedDomain_WipeStorageInMemory(t *testing.T) {
+func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
 	other := common.HexToAddress("0x0000000000000000000000000000000000000006")
@@ -2776,7 +2776,7 @@ func TestSharedDomain_WipeStorageInMemory(t *testing.T) {
 	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 	require.NoError(t, err)
 	defer domains.Close()
-	require.NoError(t, domains.WipeStorageInMemory())
+	require.NoError(t, domains.EnableInMemStorageWipes())
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenBefore, []byte{2}, 2, nil))
 	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenAfter, []byte{3}, 4, nil))
@@ -2821,7 +2821,7 @@ func TestSharedDomain_WipeStorageInMemory(t *testing.T) {
 	require.Equal(t, []byte{1}, v)
 }
 
-func TestSharedDomain_WipeStorageInMemoryRootAfterUnwind(t *testing.T) {
+func TestSharedDomain_InMemStorageWipesRootAfterUnwind(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
 	slot := common.Hash{31: 1}
@@ -2847,7 +2847,7 @@ func TestSharedDomain_WipeStorageInMemoryRootAfterUnwind(t *testing.T) {
 		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 		require.NoError(t, err)
 		defer domains.Close()
-		require.NoError(t, domains.WipeStorageInMemory())
+		require.NoError(t, domains.EnableInMemStorageWipes())
 		require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
 		if unwindTo > 0 {
 			domains.Unwind(unwindTo, nil)

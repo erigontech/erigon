@@ -240,7 +240,7 @@ type SharedDomains struct {
 	// and feeds touches via TouchPlainKeyDirect from the fan-out channel.
 	disableInlineTouchKey bool
 	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its first wipe;
-	// nil unless WipeStorageInMemory was called.
+	// nil unless EnableInMemStorageWipes was called.
 	wipedStorage map[string]uint64
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
@@ -2023,13 +2023,13 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.mem.DomainDel(domain, ks, txNum, prevVal)
 }
 
-// WipeStorageInMemory makes a storage removal cost the slots written in memory, not all stored slots: reads of the
+// EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: reads of the
 // account then see only the slots written in memory since, and commitment drops its storage subtree. Such
 // SharedDomains cannot be flushed or merged, so this is only for state that is thrown away, and it needs commitment
 // that collects updates.
-func (sd *SharedDomains) WipeStorageInMemory() error {
+func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
-		return errors.New("WipeStorageInMemory: commitment does not drop storage subtrees")
+		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
 	}
 	sd.wipedStorage = map[string]uint64{}
 	return nil

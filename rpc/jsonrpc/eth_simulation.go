@@ -273,8 +273,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	// SimulateV1 owns this SharedDomains on a single goroutine.
 	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
 	sharedDomains.SetDeferCommitmentUpdates(false)
-	if dropsStorageSubtrees(sharedDomains) {
-		if err := sharedDomains.WipeStorageInMemory(); err != nil {
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
 			return nil, err
 		}
 	}
@@ -1446,7 +1446,7 @@ func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 }
 
 // DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
-// WipeStorageInMemory. The legacy trie needs a tombstone
+// EnableInMemStorageWipes. The legacy trie needs a tombstone
 // for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
 func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
@@ -1455,7 +1455,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || dropsStorageSubtrees(p.view.sd) {
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
 		return err
 	}
 	to, _ := kv.NextSubtree(prefix)
@@ -1484,9 +1484,9 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	return nil
 }
 
-// dropsStorageSubtrees reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// inMemStorageWipesSupported reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
 // collects the updates that carry this flag.
-func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
+func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
 	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
 }
 
@@ -1617,7 +1617,7 @@ func (s *simulator) computeCommitmentFromStateHistory(
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
 			}
 		}
-		if dropsStorageSubtrees(tsd) {
+		if inMemStorageWipesSupported(tsd) {
 			// The replay starts from the base block, so every storage the request removed is removed again.
 			for address := range s.sweptStorage {
 				addr := address.Value()
