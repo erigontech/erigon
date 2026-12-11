@@ -685,7 +685,7 @@ type TemporalMemBatch interface {
 	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
-	// IteratePrefix with a nil roTx visits only the keys held in memory; only the storage domain supports it.
+	// IteratePrefix with a nil roTx visits only the keys held in memory, restored-by-unwind ones included; only the storage domain supports it.
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
 	SizeEstimate() uint64
 	Flush(ctx context.Context, tx RwTx, opts ...FlushOption) error

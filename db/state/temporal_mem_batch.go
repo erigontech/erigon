@@ -585,9 +585,18 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		if domain != kv.StorageDomain {
 			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
 		}
+		inMem := map[string][]byte{}
 		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
 			vals := ramIter.Value()
-			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+			inMem[ramIter.Key()] = vals[len(vals)-1].data
+		}
+		for k, entry := range values {
+			if _, ok := inMem[k]; !ok && strings.HasPrefix(k, string(prefix)) {
+				inMem[k] = entry.Value
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(inMem)) {
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(k), inMem[k]); err != nil || !cont {
 				return err
 			}
 		}
