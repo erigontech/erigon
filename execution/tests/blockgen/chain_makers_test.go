@@ -263,7 +263,7 @@ func TestBogotaPQRegistrationAddressOverrides(t *testing.T) {
 	require.NoError(t, err)
 	// Each record contains the sender address, BLS public key, and PQ data.
 	want := types.FlatRequests{
-		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+68)},
+		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+72)},
 		{Type: types.BuilderPQRegistrationRequestType, RequestData: make([]byte, 20+48+36)},
 	}
 	require.Equal(t, want.Hash(), blocks.TopBlock.RequestsHash())
