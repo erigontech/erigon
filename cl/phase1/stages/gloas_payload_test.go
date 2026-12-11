@@ -1056,6 +1056,7 @@ func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
 func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
+	signTestBlock(t, graph.parentState, testProposerKey(t), child)
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
 	delete(graph.parents, anchorRoot)
@@ -1538,7 +1539,8 @@ func TestFetchParentEnvelopesKeepsValidEnvelopesWhenAnotherRootStaysInvalid(t *t
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	envelopes, _ := fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	envelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, envelopes, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 		block, ok := blocks[root]
 		return block, ok
 	}))

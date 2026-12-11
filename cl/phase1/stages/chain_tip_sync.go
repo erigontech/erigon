@@ -16,6 +16,8 @@ import (
 	network "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -50,6 +52,94 @@ func gloasEnvelopePayloadHash(envelope *cltypes.SignedExecutionPayloadEnvelope) 
 
 func canValidateGloasPayloads(cfg *Cfg) bool {
 	return cfg.executionClient != nil
+}
+
+var errUnexpectedProposerSignature = errors.New("block is not signed by its slot's proposer")
+
+// childProposerSignature reports whether child is signed by the proposer that the branch state s
+// expects; ok is false when s cannot tell.
+func childProposerSignature(beaconCfg *clparams.BeaconChainConfig, s *state.CachingBeaconState, child *cltypes.SignedBeaconBlock) (err error, ok bool) {
+	if beaconCfg.GetCurrentStateVersion(child.Block.Slot/beaconCfg.SlotsPerEpoch) != s.Version() {
+		return nil, false
+	}
+	expected, found := s.ProposerIndexFromLookahead(child.Block.Slot)
+	if !found {
+		return nil, false
+	}
+	if child.Block.ProposerIndex != expected {
+		return errUnexpectedProposerSignature, true
+	}
+	valid, err := eth2.VerifyBlockSignature(s, child)
+	if errors.Is(err, bls.ErrDeserializeSignature) || errors.Is(err, bls.ErrNotGroupSignature) {
+		return errUnexpectedProposerSignature, true
+	}
+	if err != nil {
+		return nil, false
+	}
+	if !valid {
+		return errUnexpectedProposerSignature, true
+	}
+	return nil, true
+}
+
+// uncheckedEnvelopeFetchBudget bounds a fetch that no checked child asked for.
+func uncheckedEnvelopeFetchBudget(cfg *Cfg) time.Duration {
+	return time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second / 2
+}
+
+// checkChildProposerSignature checks child against the fork graph's current state at the first
+// ancestor of child that is outside the batch.
+func checkChildProposerSignature(cfg *Cfg, batchBlockByRoot map[common.Hash]*cltypes.SignedBeaconBlock, child *cltypes.SignedBeaconBlock) (err error, ok bool) {
+	root := common.Hash(child.Block.ParentRoot)
+	for range len(batchBlockByRoot) + 1 {
+		parent, inBatch := batchBlockByRoot[root]
+		if !inBatch {
+			_ = cfg.forkChoice.ViewCurrentStateAtBlockRoot(root, func(s *state.CachingBeaconState) error {
+				err, ok = childProposerSignature(cfg.beaconCfg, s, child)
+				return nil
+			})
+			return err, ok
+		}
+		root = common.Hash(parent.Block.ParentRoot)
+	}
+	return nil, false
+}
+
+// admitParentEnvelopeFetches splits roots into those with a child whose proposer signature passed
+// (checked) and those with a child that could not be checked (unchecked). Roots whose children all
+// fail the check are dropped, and the failing children are returned in invalid.
+func admitParentEnvelopeFetches(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, roots [][32]byte, batchBlockByRoot map[common.Hash]*cltypes.SignedBeaconBlock) (checked, unchecked [][32]byte, invalid map[*cltypes.SignedBeaconBlock]error) {
+	invalid = make(map[*cltypes.SignedBeaconBlock]error)
+	for _, root := range roots {
+		parent, ok := cfg.forkChoice.GetBlock(common.Hash(root))
+		if !ok {
+			parent = batchBlockByRoot[common.Hash(root)]
+		}
+		var passed, unknown bool
+		for _, child := range blocks {
+			if child == nil || child.Block == nil || child.Block.ParentRoot != root || !parentEnvelopeRequired(child, parent) {
+				continue
+			}
+			err, ok := checkChildProposerSignature(cfg, batchBlockByRoot, child)
+			switch {
+			case !ok:
+				unknown = true
+			case err != nil:
+				invalid[child] = err
+			default:
+				passed = true
+			}
+			if passed {
+				break
+			}
+		}
+		if passed {
+			checked = append(checked, root)
+		} else if unknown {
+			unchecked = append(unchecked, root)
+		}
+	}
+	return checked, unchecked, invalid
 }
 
 func rememberBlockAfterProcess(err error) bool {
@@ -415,7 +505,22 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		block := parentBlockByRoot(root)
 		return block, block != nil
 	})
-	envelopes, storedEnvelopeRoots := fetchParentEnvelopes(fetchCtx, cfg, envelopeRoots, validateEnvelope)
+	envelopes, storedEnvelopeRoots := storedParentEnvelopes(envelopeRoots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
+	var invalid map[*cltypes.SignedBeaconBlock]error
+	if remaining := missingEnvelopeRoots(envelopeRoots, envelopes); len(remaining) > 0 {
+		var checked, unchecked [][32]byte
+		checked, unchecked, invalid = admitParentEnvelopeFetches(cfg, blocks, remaining, batchBlockByRoot)
+		budgetCtx, cancel := context.WithTimeout(fetchCtx, 30*time.Second)
+		if len(unchecked) == 0 {
+			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
+		} else {
+			shortCtx, cancelShort := context.WithTimeout(budgetCtx, uncheckedEnvelopeFetchBudget(cfg))
+			fetchParentEnvelopes(shortCtx, cfg, append(checked, unchecked...), envelopes, validateEnvelope)
+			cancelShort()
+			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
+		}
+		cancel()
+	}
 	storedReplayRoots := storedParentReplayRoots(
 		blocks,
 		args.targetSlot,
@@ -441,10 +546,16 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 
 	for _, block := range blocks {
 		blockRoot, _ := block.Block.HashSSZ() // Ignoring error as block would not process if HashSSZ failed
+		var anchorErr error
 		if !ensureAnchorEnvelopeForChild(fetchCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
-			return ensureAnchorEnvelopeOnce(recoveryCtx, cfg)
+			anchorErr = ensureAnchorEnvelope(recoveryCtx, cfg, block)
+			return anchorErr
 		}, block) {
-			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, errAnchorEnvelopeUnavailable.Error(), errAnchorEnvelopeUnavailable)
+			cause := errAnchorEnvelopeUnavailable
+			if errors.Is(anchorErr, errUnexpectedProposerSignature) {
+				cause = anchorErr
+			}
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, cause.Error(), cause)
 			continue
 		}
 		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
@@ -461,6 +572,11 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		}
 
 		if _, ok := seenBlockRoots[blockRoot]; ok {
+			continue
+		}
+
+		if err := invalid[block]; err != nil {
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "invalid proposer signature", err)
 			continue
 		}
 
@@ -622,28 +738,25 @@ func parentEnvelopeNeedsRecovery(child, parent *cltypes.SignedBeaconBlock, store
 	return !stored || !statusFound || status == execution_client.PayloadStatusNone
 }
 
-// fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots.
-// It retries until all envelopes are obtained or the context is cancelled.
-func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, validate network.EnvelopeValidator) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]struct{}) {
-	envelopes, storedRoots := storedParentEnvelopes(roots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
-	if len(roots) == 0 {
-		return envelopes, storedRoots
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	remaining := make([][32]byte, 0, len(roots))
+func missingEnvelopeRoots(roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {
+	var missing [][32]byte
 	for _, root := range roots {
 		if _, ok := envelopes[common.Hash(root)]; !ok {
-			remaining = append(remaining, root)
+			missing = append(missing, root)
 		}
 	}
+	return missing
+}
+
+// fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots into envelopes.
+// It retries until all envelopes are obtained or the context is cancelled.
+func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, validate network.EnvelopeValidator) {
+	remaining := missingEnvelopeRoots(roots, envelopes)
 
 	const maxAttempts = 10
 	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
 		if ctx.Err() != nil {
-			return envelopes, storedRoots
+			return
 		}
 		result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
 		for root, envelope := range result {
@@ -654,19 +767,11 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, valid
 		if err != nil {
 			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
 		}
-		// Recalculate remaining
-		var stillMissing [][32]byte
-		for _, root := range remaining {
-			if _, ok := envelopes[common.Hash(root)]; !ok {
-				stillMissing = append(stillMissing, root)
-			}
-		}
-		remaining = stillMissing
+		remaining = missingEnvelopeRoots(remaining, envelopes)
 	}
 	if len(remaining) > 0 {
 		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
 	}
-	return envelopes, storedRoots
 }
 
 func storedParentEnvelopes(

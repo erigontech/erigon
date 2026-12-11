@@ -3,6 +3,7 @@ package stages
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -86,6 +87,8 @@ type chainTipBatchForkGraph struct {
 	envReads    map[common.Hash]int
 	anchorSlot  *uint64
 	dumpErr     error
+	current     common.Hash
+	envReadErr  error
 }
 
 type chainTipBatchEnvelopeSentinel struct {
@@ -93,10 +96,23 @@ type chainTipBatchEnvelopeSentinel struct {
 	response  []byte
 	calls     int
 	onRequest func(context.Context) error
+	banned    []string
+	deadlines []time.Duration
+	requests  []chainTipBatchEnvelopeRequest
 }
 
-func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, _ *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+type chainTipBatchEnvelopeRequest struct {
+	roots int
+	at    time.Time
+}
+
+func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, req *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	s.calls++
+	size, _ := binary.Uvarint(req.Data)
+	s.requests = append(s.requests, chainTipBatchEnvelopeRequest{roots: int(size) / 32, at: time.Now()})
+	if deadline, ok := ctx.Deadline(); ok {
+		s.deadlines = append(s.deadlines, time.Until(deadline))
+	}
 	if s.onRequest != nil {
 		if err := s.onRequest(ctx); err != nil {
 			return nil, err
@@ -109,11 +125,13 @@ func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.
 	return &sentinelproto.PeersInfoResponse{}, nil
 }
 
-func (*chainTipBatchEnvelopeSentinel) BanPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *chainTipBatchEnvelopeSentinel) BanPeer(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.banned = append(s.banned, peer.Pid)
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (*chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.banned = append(s.banned, peer.Pid)
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
@@ -128,6 +146,13 @@ func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 		return g.parentState, fork_graph.Success, nil
 	}
 	return nil, fork_graph.PreValidated, nil
+}
+
+func (g *chainTipBatchForkGraph) CurrentStateLocked(root common.Hash) *state2.CachingBeaconState {
+	if g.current != (common.Hash{}) && root == g.current {
+		return g.parentState
+	}
+	return g.ForkGraph.CurrentStateLocked(root)
 }
 
 func (g *chainTipBatchForkGraph) AnchorSlot() uint64 {
@@ -203,6 +228,9 @@ func (g *chainTipBatchForkGraph) ReadEnvelopeFromDisk(root common.Hash) (*cltype
 		g.envReads = map[common.Hash]int{}
 	}
 	g.envReads[root]++
+	if g.envReadErr != nil {
+		return nil, g.envReadErr
+	}
 	if envelope, ok := g.envelopes[root]; ok {
 		return envelope, nil
 	}
@@ -953,6 +981,7 @@ func TestChainTipBatchRejectsFullChildOfRejectedAnchor(t *testing.T) {
 			store := newAnchorForkChoiceStore(t, cfg.beaconCfg, anchor, engine)
 			anchorRoot := store.AnchorRoot()
 			child.Block.ParentRoot = anchorRoot
+			signTestBlock(t, anchor, testProposerKey(t), child)
 			store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
 			if test.alreadyRejected {
 				store.RejectEnvelope(anchorRoot)
@@ -1602,6 +1631,7 @@ func TestChainTipBatchImportsChildOfBatchParentWithPeerEnvelope(t *testing.T) {
 	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, graph.envelopes[parentRoot])
 	cfg.rpc = peerRPC
 	delete(graph.envelopes, parentRoot)
+	signTestBlock(t, graph.parentState, testProposerKey(t), fullChild)
 	fullRoot, err := fullChild.Block.HashSSZ()
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -2356,6 +2386,7 @@ func TestChainTipAncestorLookupFetchesTheEnvelopeOfAFullAncestor(t *testing.T) {
 	require.NoError(t, err)
 	fullChildRoot, err := f.fullChild.Block.HashSSZ()
 	require.NoError(t, err)
+	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.fullChild)
 	tip, tipRoot := f.child(f.fullChild, 66)
 	f.sentinel.response = encodeEnvelopeResponse(t, f.cfg.beaconCfg, f.graph.envelopes[parentRoot])
 	delete(f.graph.envelopes, parentRoot)
@@ -2771,6 +2802,7 @@ func TestChainTipSlowEnvelopesUseFetchDeadline(t *testing.T) {
 					cfg.forkChoice = newAnchorForkChoiceStore(t, cfg.beaconCfg, graph.parentState, engine)
 					child.Block.ParentRoot = cfg.forkChoice.AnchorRoot()
 					cfg.caplinConfig.DisabledCheckpointSync = true
+					signTestBlock(t, graph.parentState, testProposerKey(t), child)
 				}
 				importCtx, cancelImport := context.WithTimeout(t.Context(), 25*time.Second)
 				defer cancelImport()
