@@ -579,8 +579,8 @@ func (s *ValidatorSafeContract) signalEpochEnd(firstInEpoch bool, header *types.
 		}
 		return nil, nil
 	}
-	if len(r) > 0 && r[0].Bloom.IsEmpty() {
-		for _, receipt := range r {
+	for _, receipt := range r {
+		if receipt.Bloom.IsEmpty() && len(receipt.Logs) > 0 {
 			receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 		}
 	}

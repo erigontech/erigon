@@ -2682,7 +2682,7 @@ func (be *blockExecutor) operationalBlockResult(err error) *blockResult {
 // queueing for publish. stateReader is the loop-shared reader, lazily created here
 // when nil. Returns a non-nil *blockResult (or error) when the block must be
 // rejected; (nil, nil) on success.
-func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.TemporalTx, tx int, txTask *exec.TxTask, txResult *execResult, txVersion state.Version, stateReader *state.StateReader) (*blockResult, error) {
+func (be *blockExecutor) finalizeValidatedTx(ctx context.Context, pe *parallelExecutor, applyTx kv.TemporalTx, tx int, txTask *exec.TxTask, txResult *execResult, txVersion state.Version, stateReader *state.StateReader) (*blockResult, error) {
 	be.finalizedResults[tx] = txResult
 
 	// Chaos injection fires here, at the in-order finalize of the last valid
@@ -2720,6 +2720,18 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 			cumulativeGasUsed = cumGasUsed
 			firstLogIndex = logIndexAfterTx
 			be.blobGasUsed = cumBlobGasUsed
+			// A legacy receipt domain holds the previous tx's first log index, not the index after its logs.
+			if rawtemporaldb.ReceiptStoresFirstLogIdx(applyTx) {
+				prior, err := pe.reconstructPriorReceipts(ctx, applyTx, txTask.Header, txTask.Txs, txVersion.TxIndex, txTask.BlockStartTxNum()+1)
+				if err != nil {
+					pe.logger.Warn("["+pe.logPrefix+"] failed to reconstruct prior receipts for the first log index", "block", be.blockNum, "txIndex", txVersion.TxIndex, "err", err)
+				} else {
+					firstLogIndex = 0
+					for _, r := range prior {
+						firstLogIndex += uint32(len(r.Logs))
+					}
+				}
+			}
 		}
 	}
 
@@ -2803,7 +2815,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 // (flushing the tip and advancing coinbaseFlushedUpTo, which coinbase readers gate
 // on), then runs the finalize tail. Both need the contiguous validated prefix:
 // calcFees needs FeeTipped final, the finalize tail needs the predecessor's receipt.
-func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
+func (be *blockExecutor) advanceCoinbaseAndFinalize(ctx context.Context, pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	maxValidated := be.validateTasks.maxComplete()
 	for tx := be.coinbaseFlushedUpTo + 1; tx <= maxValidated; tx++ {
 		// Use the validated snapshot, not be.results[tx]: a concurrent worker may
@@ -2895,7 +2907,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			be.blockState.Seal(txVersion.TxIndex, be.blockIO.WriteSet(txVersion.TxIndex))
 		}
 
-		if r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
+		if r, ferr := be.finalizeValidatedTx(ctx, pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
 		be.signalCommitted(tx)
@@ -3131,14 +3143,14 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 // failure. It does NOT use the contiguous VersionTooEarly gate (inherently in-order,
 // would block every out-of-order tx); read stability for base reads is instead
 // enforced by the write-change re-validation in nextResult.
-func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
+func (be *blockExecutor) runDepOrderValidation(ctx context.Context, pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	// Run to a fixpoint: advancing the frontier at the end of a pass can unblock more
 	// txs, which would otherwise wait for a worker result that may never arrive once
 	// the pipeline drains (the dep-order hang). Loop until a pass validates nothing
 	// and the frontier is stable.
 	for {
 		beforeCb := be.coinbaseFlushedUpTo
-		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
+		if r, ferr := be.advanceCoinbaseAndFinalize(ctx, pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
 
@@ -3192,7 +3204,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			be.signalSelfLoopReexec(tx, blocker)
 		}
 
-		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
+		if r, ferr := be.advanceCoinbaseAndFinalize(ctx, pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
 		// Fixpoint reached: this pass validated nothing and the frontier did not
@@ -3279,7 +3291,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	// do validations ...
 	var stateReader state.StateReader
 
-	if r, derr := be.runDepOrderValidation(pe, applyTx, &stateReader); derr != nil || r != nil {
+	if r, derr := be.runDepOrderValidation(ctx, pe, applyTx, &stateReader); derr != nil || r != nil {
 		return r, derr
 	}
 
@@ -3321,7 +3333,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Per-tx contribution for progress / uncommittedGas tracking.
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
-				applyResult.receipt = result.Receipt.Copy()
+				// A published receipt and its logs are read-only: every field is set before publish.
+				applyResult.receipt = result.Receipt
 				applyResult.logs = applyResult.receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
@@ -3398,13 +3411,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					pe.logger.Warn("["+pe.logPrefix+"] failed to reconstruct prior receipts for partial block",
 						"block", be.blockNum, "startTxIndex", startTxIndex, "err", err)
 				} else {
+					receipts.DeriveFields(priorReceipts, be.blockHash)
 					blockReceipts = append(priorReceipts, blockReceipts...)
 					receiptsComplete = true
 				}
 			}
-			// The post-exec validator fills receipt blooms for full blocks but skips
-			// partial ones — do it here (the suffix receipts still need blooms).
-			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
 				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)

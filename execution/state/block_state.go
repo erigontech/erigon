@@ -54,51 +54,44 @@ func (bs *BlockState) Receipts() *ReceiptState { return &bs.receipts }
 // tx-local values; ReceiptState contextualizes them into the block in commit order.
 // Advanced on a single goroutine (the finalize/commit path), so it holds no lock.
 type ReceiptState struct {
-	logs                  logArena // block-wide ordered logs, indexed as transactions commit
+	logs                  types.Logs // the block's committed logs, owned by their receipts
+	logIndex              uint32     // block-wide index of the next committed log
 	cumulativeGasUsed     uint64
 	cumulativeBlobGasUsed uint64
 }
 
-// CommitLogs folds a transaction's logs into the block aggregate in commit order,
-// assigning each its block-wide index, and returns the index the first log takes (the
-// receipt's FirstLogIndexWithinBlock). txLogs carry transaction-local indices and are
-// owned by the transaction's own arena, so the aggregate copies them; the caller may
-// then reset that arena for the next transaction.
+// CommitLogs numbers a transaction's logs with their block-wide indices and adds them to
+// the block aggregate in commit order, without copying them. It returns the index the first
+// log takes (the receipt's FirstLogIndexWithinBlock). The caller hands the logs over here:
+// nobody writes them after.
 func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
-	first := uint32(r.logs.indexInBlock)
-	for _, src := range txLogs {
-		dst := r.logs.alloc(src.Address, int(src.TxIndex), len(src.Topics), len(src.Data))
-		index := dst.Index
-		src.CopyTo(dst)
-		dst.Index = index
-	}
+	first := r.logIndex
+	txLogs.Reindex(first)
+	r.logIndex += uint32(len(txLogs))
+	r.logs = append(r.logs, txLogs...)
 	return first
 }
 
 // LogIndex is the block-wide count of logs committed so far — the index the next
 // transaction's first log will take.
-func (r *ReceiptState) LogIndex() uint32 { return uint32(r.logs.indexInBlock) }
+func (r *ReceiptState) LogIndex() uint32 { return r.logIndex }
 
-// StampReceipt gives a per-transaction receipt its place in the block: it numbers the
-// receipt's logs from the block-wide index reached so far and records that as the
-// receipt's FirstLogIndexWithinBlock. Call before the transaction's logs are folded in
-// (via CommitLogs), so the index is the count of logs earlier transactions committed.
-func (r *ReceiptState) StampReceipt(receipt *types.Receipt) {
-	first := r.LogIndex()
-	types.Logs(receipt.Logs).Reindex(first)
-	receipt.FirstLogIndexWithinBlock = first
-}
-
-// Logs returns the block's aggregated logs in order. The entries are owned by the
-// aggregate; a caller that holds them past the next reset must copy.
-func (r *ReceiptState) Logs() types.Logs { return r.logs.entries }
+// Logs returns the block's aggregated logs in order: the receipts' own logs, read-only.
+// The slice is reused after the next reset.
+func (r *ReceiptState) Logs() types.Logs { return r.logs }
 
 // LogsRlpHash is the RLP hash of the block's aggregated logs.
-func (r *ReceiptState) LogsRlpHash() common.Hash { return types.RlpHashLogs(r.logs.entries) }
+func (r *ReceiptState) LogsRlpHash() common.Hash { return types.RlpHashLogs(r.logs) }
 
 // Reset empties the aggregate and the accumulators, taking numbering back to zero.
 func (r *ReceiptState) Reset() {
-	r.logs.reset()
+	clear(r.logs)
+	if cap(r.logs) > maxRetainedLogSlots {
+		r.logs = nil
+	} else {
+		r.logs = r.logs[:0]
+	}
+	r.logIndex = 0
 	r.cumulativeGasUsed = 0
 	r.cumulativeBlobGasUsed = 0
 }
@@ -106,7 +99,7 @@ func (r *ReceiptState) Reset() {
 // ResumeLogIndexAt starts the block-wide log numbering at idx, for a caller that
 // replays a transaction in isolation and hands in the count the earlier, un-replayed
 // transactions left — so this block context numbers logs as if they had run.
-func (r *ReceiptState) ResumeLogIndexAt(idx uint32) { r.logs.indexInBlock = uint(idx) }
+func (r *ReceiptState) ResumeLogIndexAt(idx uint32) { r.logIndex = idx }
 
 // Validate reports whether the transaction at txIdx is still valid against the current
 // store: every value it read matches the version that now holds that cell. It is a pure
