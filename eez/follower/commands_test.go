@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
@@ -270,6 +272,45 @@ func TestOnL2Head(t *testing.T) {
 	_, err = n.follower.HeadBefore(ctx, b5.Block.Header())
 	require.NoError(t, err)
 	requireHanded(b4.Block.Hash())
+}
+
+// TestImport: Import executes a block on the head without making it the
+// head, its view reading the executed block; Insert then makes it the head.
+// A block execution refuses, or one off the head, fails.
+func TestImport(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	n := newNode(t, c.L1)
+	n.run(t)
+	ctx := t.Context()
+	genesis, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	txs := provide(t, c.Transfer(bob, 1)).txs
+	built, err := n.follower.Assemble(ctx, inputs(genesis), txs)
+	require.NoError(t, err)
+	b1 := built.Block
+
+	bad := types.CopyHeader(b1.Header())
+	bad.Root = common.Hash{0xba, 0xd}
+	err = n.follower.Import(ctx, b1.WithSeal(bad), func(kv.TemporalTx, kv.TemporalGetter) error { return nil })
+	require.ErrorIs(t, err, deriver.ErrRejected)
+
+	var viewed bool
+	require.NoError(t, n.follower.Import(ctx, b1, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
+		h, err := rawdb.ReadHeaderByHash(blockTx, b1.Hash())
+		viewed = err == nil && h != nil
+		return err
+	}))
+	require.True(t, viewed, "the view reads the executed block")
+	head, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, genesis.Hash(), head.Hash(), "not the head")
+
+	require.NoError(t, n.follower.Insert(ctx, []*types.Block{b1}, nil))
+	head, err = n.chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, b1.Hash(), head.Hash())
+	err = n.follower.Import(ctx, b1, func(kv.TemporalTx, kv.TemporalGetter) error { return nil })
+	require.ErrorIs(t, err, follower.ErrStaleParent)
 }
 
 // TestAssemble: Assemble builds on the head a block of exactly the

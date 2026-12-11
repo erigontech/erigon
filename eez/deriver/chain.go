@@ -90,6 +90,10 @@ type Chain interface {
 	Build(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider, safe, finalized common.Hash) (*types.BlockWithReceipts, error)
 	// Insert stores blocks for a later fork choice to execute.
 	Insert(ctx context.Context, blocks []*types.Block) error
+	// Import stores block, a child of the head, and executes it without
+	// making it the head, view reading its executed state; ErrRejected
+	// reports a block execution refuses.
+	Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error
 	// ForkChoice sets the head, safe and finalized blocks.
 	ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error
 	// Finalized returns the finalized block of the last fork choice, the
@@ -507,6 +511,38 @@ func (c *ExecChain) Insert(ctx context.Context, blocks []*types.Block) error {
 		return fmt.Errorf("insert %d blocks: %s", len(blocks), status)
 	}
 	return nil
+}
+
+// validateWait bounds the wait for an execution module busy with work of
+// its own before a validation reports it busy.
+const validateWait = time.Second
+
+func (c *ExecChain) Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error {
+	if err := c.Insert(ctx, []*types.Block{block}); err != nil {
+		return err
+	}
+	type validated struct {
+		r    execmodule.ValidationResult
+		view func() error
+	}
+	v, err := retryBusy(ctx, func() (validated, bool, error) {
+		r, view, err := c.exec.ValidateChainAndView(ctx, block, validateWait, view)
+		return validated{r, view}, r.ValidationStatus == execmodule.ExecutionStatusBusy, err
+	})
+	if err != nil {
+		return fmt.Errorf("validate block %d: %w", block.NumberU64(), err)
+	}
+	switch v.r.ValidationStatus {
+	case execmodule.ExecutionStatusSuccess:
+	case execmodule.ExecutionStatusBadBlock:
+		return fmt.Errorf("%w: block %d: %s", ErrRejected, block.NumberU64(), v.r.ValidationError)
+	default:
+		return fmt.Errorf("validate block %d: %s %s", block.NumberU64(), v.r.ValidationStatus, v.r.ValidationError)
+	}
+	if v.view == nil {
+		return fmt.Errorf("validate block %d: no view of its state", block.NumberU64())
+	}
+	return v.view()
 }
 
 func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error {

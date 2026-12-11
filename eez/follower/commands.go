@@ -23,6 +23,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider"
 )
@@ -107,6 +108,19 @@ func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []
 		return err
 	})
 	return built, err
+}
+
+// Import stores block, a child of the head, and executes it without making
+// it the head, view reading its executed state. A block execution refuses
+// fails it with deriver.ErrRejected; a head other than its parent with
+// ErrStaleParent.
+func (f *Follower) Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error {
+	return f.do(ctx, func(ctx context.Context) error {
+		if err := f.requireHead(ctx, block.ParentHash()); err != nil {
+			return err
+		}
+		return f.chain.Import(ctx, block, view)
+	})
 }
 
 // Insert stores blocks, the first a child of the head, and makes the last
