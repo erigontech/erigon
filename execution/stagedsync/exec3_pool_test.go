@@ -21,6 +21,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -420,10 +421,10 @@ func TestPoolRoTxOpenFailureIsOperational(t *testing.T) {
 func TestPoolStepPanicIsOperational(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
-	pt.next = psRecheck
+	pt.next = psRun
 
-	pt.step(pe.pool, nil)
-	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1)")
+	pt.step(pe.pool, &poolWorker{tx: &accountReadsTx{}})
+	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1): self-loop: tx 1 run at incarnation 0 <= last-run 0")
 }
 
 func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
@@ -435,9 +436,10 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 	t.Setenv("EPHEMERAL_WORKERS", "4")
 	r, closeFn := setupEphemeralReplay(t, fx)
 	t.Cleanup(closeFn)
-	r.cfg.experimentalBAL = true
 	var captured types.BlockAccessList
-	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
+	r.cfg.vmConfig.Tracer = &tracing.Hooks{
+		OnBlockAccessList: func(_ uint64, bal types.BlockAccessList) { captured = bal },
+	}
 
 	derive := func(seed types.BlockAccessList) types.BlockAccessList {
 		captured = nil

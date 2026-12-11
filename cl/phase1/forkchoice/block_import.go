@@ -150,7 +150,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	delete(f.headSet, block.ParentRoot)
 	f.headSet[blockRoot] = struct{}{}
 	// update_proposer_boost_root: only a timely block gets the boost, and a timely block's call time is in its
-	// slot. While the store time is still in that slot, onBlock has already run the boost reset of the slot.
+	// slot. While the store time is still in that slot, admission has already run the slot start.
 	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, block.Slot)
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)

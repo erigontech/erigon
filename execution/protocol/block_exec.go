@@ -304,6 +304,13 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 		// so system calls keep their pre-EIP-8037 execution margin.
 		mdGas.State = params.StateGasSystemMaxSstores
 	}
+	// A system call starts with empty transient storage, like a transaction, so it never
+	// sees values left by a transaction or by another system call.
+	if constCall {
+		defer ts.IsolateTransientStorage()()
+	} else {
+		ts.ClearTransientStorage()
+	}
 	ret, _, _, err := evm.Call(
 		msg.From(),
 		msg.To(),
