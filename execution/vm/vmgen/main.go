@@ -141,6 +141,7 @@ func coldOps() []fastOp {
 		forked(op("CHAINID", "opChainID")),
 		forked(op("BASEFEE", "opBaseFee")),
 		forked(op("BLOBBASEFEE", "opBlobBaseFee")),
+		forked(op("SLOTNUM", "opSlotNum")),
 		op("PC", "opPc"),
 		op("MSIZE", "opMsize"),
 		{name: "MSTORE8", execute: "opMstore8", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore8", dynamicGas: "gasMStore8", allocated: "stack.peek().LtUint64(uint64(len(callContext.Memory.store)))"},
