@@ -238,6 +238,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		parentHash common.Hash
 		checkpoint *types.Header
 		validated  *types.Header
+		validLater *types.Header
 		rejected   *types.Header
 		purged     bool
 		lookupErr  error
@@ -249,6 +250,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, purged: true, wantLatest: new(older.Hash())},
+		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, purged: true, validLater: older},
 		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
@@ -289,6 +291,13 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
 				require.NoError(t, err)
 				require.Equal(t, tc.wantLatest, ancestor.latestValidHash(), hash)
+			}
+			if parent := tc.validLater; parent != nil {
+				exec.validated = parent
+				head, _ := e.BadHeader(block.Hash())
+				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), head, common.Hash{})
+				require.NoError(t, err)
+				require.Equal(t, new(parent.Hash()), ancestor.latestValidHash())
 			}
 		})
 	}
