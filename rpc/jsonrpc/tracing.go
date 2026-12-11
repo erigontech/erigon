@@ -174,7 +174,9 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	}
 	// From the merge on, and on a proof-of-stake parent, the header must pass the proof-of-stake header rules on
 	// its parent, as in newPayload; before it the proof-of-work header rules except the clock, difficulty and seal.
-	// The engine's own check also reads the parent's total difficulty, which nodes prune.
+	// The engine's own check also reads the parent's total difficulty, which nodes prune. A header with difficulty 0
+	// starts the block as proof-of-stake, so on a proof-of-work parent before the merge it must also reach the
+	// terminal total difficulty.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -182,9 +184,17 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parent == nil {
 		return fmt.Errorf("parent header %d not found", parentNum)
 	}
-	if parent.Difficulty.IsZero() || chainConfig.IsPostMerge(parentNum+1, header.Time) {
+	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, nil)
+	postMerge := parent.Difficulty.IsZero() || chainConfig.IsPostMerge(parentNum+1, header.Time)
+	if postMerge || header.Difficulty.IsZero() {
 		err = merge.VerifyHeaderWithParent(chainConfig, header, parent)
-	} else if err = ethash.VerifyHeaderBasics(consensuschain.NewReader(chainConfig, tx, api._blockReader, nil), header, parent, false); err == nil {
+		if err == nil && !postMerge {
+			var reached bool
+			if reached, err = merge.IsTTDReached(chainReader, parentHash, parentNum); err == nil && !reached {
+				err = errors.New("terminal total difficulty not reached")
+			}
+		}
+	} else if err = ethash.VerifyHeaderBasics(chainReader, header, parent, false); err == nil {
 		err = misc.VerifyParentGasLimit(chainConfig, parent, header)
 	}
 	if err != nil {

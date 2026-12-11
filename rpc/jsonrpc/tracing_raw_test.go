@@ -44,8 +44,11 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -176,6 +179,43 @@ func traceOutput(t *testing.T, trace func(*jsonstream.Stream) error) string {
 	return string(out.([]byte))
 }
 
+// transferChain generates three blocks on cfg, one transfer each, for two testers that store none of them.
+func transferChain(t *testing.T, cfg *chain.Config) (m, stored *execmoduletester.ExecModuleTester, pack *blockgen.ChainPack) {
+	t.Helper()
+	genesis := &types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(common.Ether)}}, Difficulty: uint256.NewInt(1)}
+	m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
+	stored = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
+	signer := types.LatestSignerForChainID(nil)
+	pack, err := m.GenerateChain(3, func(_ int, b *blockgen.BlockGen) {
+		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), common.Address{1}, uint256.NewInt(1), params.TxGas, uint256.NewInt(2*params.InitialBaseFee), nil), *signer, testKey)
+		require.NoError(t, err)
+		b.AddTx(txn)
+	})
+	require.NoError(t, err)
+	return m, stored, pack
+}
+
+func withHeader(t *testing.T, block *types.Block, change func(*types.Header)) hexutil.Bytes {
+	t.Helper()
+	header := types.CopyHeader(block.HeaderNoCopy())
+	change(header)
+	return rawBlock(t, block.WithSeal(header))
+}
+
+// requireInvalidParams checks that trace is refused as invalid params and writes nothing to the stream.
+func requireInvalidParams(t *testing.T, trace func(*jsonstream.Stream) error, want string) {
+	t.Helper()
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	err := trace(stream)
+	require.ErrorContains(t, err, want)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.Bytes())
+}
+
 // TestTraceBlockMatchesTraceBlockByHash pins that a stored block traced from its RLP gives the bytes of
 // debug_traceBlockByHash.
 func TestTraceBlockMatchesTraceBlockByHash(t *testing.T) {
@@ -274,11 +314,6 @@ func TestTraceBlockErrors(t *testing.T) {
 	api := newDebugApiForTest(m)
 	top := pack.TopBlock
 	raw := rawBlock(t, top)
-	withHeader := func(change func(*types.Header)) hexutil.Bytes {
-		header := types.CopyHeader(top.HeaderNoCopy())
-		change(header)
-		return rawBlock(t, top.WithSeal(header))
-	}
 	parent := pack.Blocks[1].HeaderNoCopy()
 
 	for _, tc := range []struct {
@@ -291,17 +326,17 @@ func TestTraceBlockErrors(t *testing.T) {
 		{"truncated", raw[:len(raw)-1], rpc.ErrCodeDefault, "could not decode block: rlp: value size exceeds available input length"},
 		{"trailing byte", append(append(hexutil.Bytes{}, raw...), 0x80), rpc.ErrCodeDefault, "could not decode block: rlp: input contains more than one value"},
 		{"genesis", rawBlock(t, m.Genesis), rpc.ErrCodeDefault, "block not found: 0x0000000000000000000000000000000000000000000000000000000000000000"},
-		{"unknown parent", withHeader(func(h *types.Header) { h.ParentHash = common.Hash{0xaa} }), rpc.ErrCodeDefault, "block not found: 0xaa00000000000000000000000000000000000000000000000000000000000000"},
-		{"number below parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(2) }), rpc.ErrCodeInvalidParams, "invalid block number"},
-		{"number above parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(4) }), rpc.ErrCodeInvalidParams, "invalid block number"},
+		{"unknown parent", withHeader(t, top, func(h *types.Header) { h.ParentHash = common.Hash{0xaa} }), rpc.ErrCodeDefault, "block not found: 0xaa00000000000000000000000000000000000000000000000000000000000000"},
+		{"number below parent+1", withHeader(t, top, func(h *types.Header) { h.Number.SetUint64(2) }), rpc.ErrCodeInvalidParams, "invalid block number"},
+		{"number above parent+1", withHeader(t, top, func(h *types.Header) { h.Number.SetUint64(4) }), rpc.ErrCodeInvalidParams, "invalid block number"},
 		// 2^64 + 3: its low 64 bits are parent+1.
-		{"number above 2^64", withHeader(func(h *types.Header) { h.Number.Add(new(uint256.Int).Lsh(uint256.NewInt(1), 64), uint256.NewInt(3)) }), rpc.ErrCodeInvalidParams, "invalid block number"},
-		{"gas limit off the parent's", withHeader(func(h *types.Header) { h.GasLimit = 2 * parent.GasLimit }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parent.GasLimit, parent.GasLimit, parent.GasLimit/1024-1)},
-		{"excess blob gas off the parent's", withHeader(func(h *types.Header) { h.ExcessBlobGas = new(uint64(math.MaxUint64)) }), rpc.ErrCodeInvalidParams, "invalid excessBlobGas: have 18446744073709551615, want 0"},
-		{"baseFee zero", withHeader(func(h *types.Header) { h.BaseFee = new(uint256.Int) }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid baseFee: have 0, want %s, parentBaseFee %s, parentGasUsed %d", top.BaseFee(), parent.BaseFee, parent.GasUsed)},
-		{"time of the parent", withHeader(func(h *types.Header) { h.Time = parent.Time }), rpc.ErrCodeInvalidParams, "timestamp older than parent"},
+		{"number above 2^64", withHeader(t, top, func(h *types.Header) { h.Number.Add(new(uint256.Int).Lsh(uint256.NewInt(1), 64), uint256.NewInt(3)) }), rpc.ErrCodeInvalidParams, "invalid block number"},
+		{"gas limit off the parent's", withHeader(t, top, func(h *types.Header) { h.GasLimit = 2 * parent.GasLimit }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parent.GasLimit, parent.GasLimit, parent.GasLimit/1024-1)},
+		{"excess blob gas off the parent's", withHeader(t, top, func(h *types.Header) { h.ExcessBlobGas = new(uint64(math.MaxUint64)) }), rpc.ErrCodeInvalidParams, "invalid excessBlobGas: have 18446744073709551615, want 0"},
+		{"baseFee zero", withHeader(t, top, func(h *types.Header) { h.BaseFee = new(uint256.Int) }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid baseFee: have 0, want %s, parentBaseFee %s, parentGasUsed %d", top.BaseFee(), parent.BaseFee, parent.GasUsed)},
+		{"time of the parent", withHeader(t, top, func(h *types.Header) { h.Time = parent.Time }), rpc.ErrCodeInvalidParams, "timestamp older than parent"},
 		// It would start as a proof-of-work block, without the beacon root and block hash system calls.
-		{"difficulty after the merge", withHeader(func(h *types.Header) { h.Difficulty.SetUint64(1) }), rpc.ErrCodeInvalidParams, "invalid difficulty"},
+		{"difficulty after the merge", withHeader(t, top, func(h *types.Header) { h.Difficulty.SetUint64(1) }), rpc.ErrCodeInvalidParams, "invalid difficulty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -327,7 +362,7 @@ func TestTraceBlockErrors(t *testing.T) {
 		// The stored block is no longer canonical: the history at its height is the sibling's, whose transfer
 		// leaves the sender another balance.
 		require.Equal(t, canonical, traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, prestate(), s) }))
-		child := withHeader(func(h *types.Header) { h.ParentHash = top.Hash(); h.Number.SetUint64(4) })
+		child := withHeader(t, top, func(h *types.Header) { h.ParentHash = top.Hash(); h.Number.SetUint64(4) })
 		err := api.TraceBlock(m.Ctx, child, nil, jsonstream.New(&bytes.Buffer{}))
 		require.EqualError(t, err, fmt.Sprintf("hash %x is not currently canonical", top.Hash()))
 		var rpcErr rpc.Error
@@ -344,16 +379,7 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 	cfg := mergeHeightChainConfig(3)
 	cfg.LondonBlock = common.NewUint64(0)
 	cfg.ShanghaiTime = common.NewUint64(1 << 40)
-	genesis := &types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(common.Ether)}}, Difficulty: uint256.NewInt(1)}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
-	stored := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
-	signer := types.LatestSignerForChainID(nil)
-	pack, err := m.GenerateChain(3, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), common.Address{1}, uint256.NewInt(1), params.TxGas, uint256.NewInt(2*params.InitialBaseFee), nil), *signer, testKey)
-		require.NoError(t, err)
-		b.AddTx(txn)
-	})
-	require.NoError(t, err)
+	m, stored, pack := transferChain(t, cfg)
 	require.NoError(t, m.InsertChain(pack.Slice(0, 1)))
 	require.NoError(t, stored.InsertChain(pack.Slice(0, 2)))
 	block := pack.Blocks[1]
@@ -364,16 +390,11 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 	api := newDebugApiForTest(m)
 	require.Equal(t, want, traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, rawBlock(t, block), nil, s) }))
 	// Before Prague a transaction uses at least its 21,000 gas less the most it gets back, a fifth.
-	requireTransactionCountLimit(t, api, block, signer, withLogCallTracer(), params.TxGas-params.TxGas/params.RefundQuotientEIP3529)
+	requireTransactionCountLimit(t, api, block, types.LatestSignerForChainID(nil), withLogCallTracer(), params.TxGas-params.TxGas/params.RefundQuotientEIP3529)
 
-	withHeader := func(change func(*types.Header)) hexutil.Bytes {
-		header := types.CopyHeader(block.HeaderNoCopy())
-		change(header)
-		return rawBlock(t, block.WithSeal(header))
-	}
 	// A time past the node's clock is not refused: the block is not one to import.
-	_, err = streamedResult(func(s *jsonstream.Stream) error {
-		return api.TraceBlock(m.Ctx, withHeader(func(h *types.Header) { h.Time = uint64(time.Now().Add(time.Hour).Unix()) }), nil, s)
+	_, err := streamedResult(func(s *jsonstream.Stream) error {
+		return api.TraceBlock(m.Ctx, withHeader(t, block, func(h *types.Header) { h.Time = uint64(time.Now().Add(time.Hour).Unix()) }), nil, s)
 	})
 	require.NoError(t, err)
 	parentGas := pack.Blocks[0].GasLimit()
@@ -383,28 +404,20 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 		encodedBlock hexutil.Bytes
 		want         string
 	}{
-		{"number above parent+1", api, withHeader(func(h *types.Header) { h.Number.SetUint64(3) }), "invalid block number"},
+		{"number above parent+1", api, withHeader(t, block, func(h *types.Header) { h.Number.SetUint64(3) }), "invalid block number"},
 		// The block context would panic on its blob gas price. The fields before it in the encoding come with it.
-		{"blob gas fields", api, withHeader(func(h *types.Header) {
+		{"blob gas fields", api, withHeader(t, block, func(h *types.Header) {
 			h.WithdrawalsHash, h.BlobGasUsed, h.ExcessBlobGas = &empty.RootHash, new(uint64), new(uint64(math.MaxUint64))
 		}), "invalid blobGasUsed before fork"},
-		{"gas limit off the parent's", api, withHeader(func(h *types.Header) { h.GasLimit = 2 * parentGas }), fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parentGas, parentGas, parentGas/1024-1)},
-		{"baseFee missing", api, withHeader(func(h *types.Header) { h.BaseFee = nil }), "header is missing baseFee"},
-		{"baseFee zero", api, withHeader(func(h *types.Header) { h.BaseFee = new(uint256.Int) }), fmt.Sprintf("invalid baseFee: have 0, want %s", block.BaseFee())},
-		{"time of the parent", api, withHeader(func(h *types.Header) { h.Time = pack.Blocks[0].Time() }), "timestamp older than parent"},
-		{"time of the merge", api, withHeader(func(h *types.Header) { h.Time = 1 << 40 }), "invalid difficulty"},
+		{"gas limit off the parent's", api, withHeader(t, block, func(h *types.Header) { h.GasLimit = 2 * parentGas }), fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parentGas, parentGas, parentGas/1024-1)},
+		{"baseFee missing", api, withHeader(t, block, func(h *types.Header) { h.BaseFee = nil }), "header is missing baseFee"},
+		{"baseFee zero", api, withHeader(t, block, func(h *types.Header) { h.BaseFee = new(uint256.Int) }), fmt.Sprintf("invalid baseFee: have 0, want %s", block.BaseFee())},
+		{"time of the parent", api, withHeader(t, block, func(h *types.Header) { h.Time = pack.Blocks[0].Time() }), "timestamp older than parent"},
+		{"time of the merge", api, withHeader(t, block, func(h *types.Header) { h.Time = 1 << 40 }), "invalid difficulty"},
 		{"block of the merge", newDebugApiForTest(stored), rawBlock(t, pack.Blocks[2]), "invalid difficulty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			stream := jsonstream.New(&buf)
-			err := tc.api.TraceBlock(m.Ctx, tc.encodedBlock, nil, stream)
-			require.ErrorContains(t, err, tc.want)
-			var rpcErr rpc.Error
-			require.ErrorAs(t, err, &rpcErr)
-			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
-			require.NoError(t, stream.Flush())
-			require.Empty(t, buf.Bytes())
+			requireInvalidParams(t, func(s *jsonstream.Stream) error { return tc.api.TraceBlock(m.Ctx, tc.encodedBlock, nil, s) }, tc.want)
 		})
 	}
 }
@@ -418,16 +431,7 @@ func TestTraceBlockAfterTerminalDifficulty(t *testing.T) {
 	cfg.LondonBlock = common.NewUint64(0)
 	cfg.TerminalTotalDifficulty, cfg.TerminalTotalDifficultyPassed = uint256.NewInt(1), true
 	cfg.ShanghaiTime = common.NewUint64(25)
-	genesis := &types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(common.Ether)}}, Difficulty: uint256.NewInt(1)}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
-	stored := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
-	signer := types.LatestSignerForChainID(nil)
-	pack, err := m.GenerateChain(3, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), common.Address{1}, uint256.NewInt(1), params.TxGas, uint256.NewInt(2*params.InitialBaseFee), nil), *signer, testKey)
-		require.NoError(t, err)
-		b.AddTx(txn)
-	})
-	require.NoError(t, err)
+	m, stored, pack := transferChain(t, cfg)
 	require.NoError(t, stored.InsertChain(pack))
 	storedAPI, api := newDebugApiForTest(stored), newDebugApiForTest(m)
 	for i, block := range pack.Blocks {
@@ -438,32 +442,58 @@ func TestTraceBlockAfterTerminalDifficulty(t *testing.T) {
 		require.NoError(t, m.InsertChain(pack.Slice(i, i+1)))
 	}
 
-	withHeader := func(block *types.Block, change func(*types.Header)) hexutil.Bytes {
-		header := types.CopyHeader(block.HeaderNoCopy())
-		change(header)
-		return rawBlock(t, block.WithSeal(header))
-	}
 	for _, tc := range []struct {
 		name         string
 		encodedBlock hexutil.Bytes
 		want         string
 	}{
-		{"difficulty before Shanghai", withHeader(pack.Blocks[1], func(h *types.Header) { h.Difficulty.SetUint64(1) }), "invalid difficulty"},
+		{"difficulty before Shanghai", withHeader(t, pack.Blocks[1], func(h *types.Header) { h.Difficulty.SetUint64(1) }), "invalid difficulty"},
 		// Without the check it is traced with the rules before Shanghai on the state after it.
-		{"time before the parent's", withHeader(pack.Blocks[2], func(h *types.Header) { h.Time = 1 }), "timestamp older than parent"},
+		{"time before the parent's", withHeader(t, pack.Blocks[2], func(h *types.Header) { h.Time = 1 }), "timestamp older than parent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			stream := jsonstream.New(&buf)
-			err := api.TraceBlock(m.Ctx, tc.encodedBlock, nil, stream)
-			require.EqualError(t, err, tc.want)
-			var rpcErr rpc.Error
-			require.ErrorAs(t, err, &rpcErr)
-			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
-			require.NoError(t, stream.Flush())
-			require.Empty(t, buf.Bytes())
+			requireInvalidParams(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, tc.encodedBlock, nil, s) }, tc.want)
 		})
 	}
+}
+
+// TestTraceBlockZeroDifficultyBeforeTerminalDifficulty pins that a header with difficulty 0 on a proof-of-work
+// parent before the merge is refused: the merge engine would start the block as proof-of-stake and skip the DAO
+// fork balance move.
+func TestTraceBlockZeroDifficultyBeforeTerminalDifficulty(t *testing.T) {
+	cfg := mergeHeightChainConfig(3)
+	cfg.LondonBlock = common.NewUint64(0)
+	cfg.DAOForkBlock = common.NewUint64(2)
+	refund := misc.DAORefundContract.Value()
+	genesis := &types.Genesis{Config: cfg, Difficulty: uint256.NewInt(1), Alloc: types.GenesisAlloc{
+		testAddr:                       {Balance: big.NewInt(common.Ether)},
+		misc.DAODrainList()[0].Value(): {Balance: big.NewInt(common.Ether)},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey), execmoduletester.WithEngine(merge.New(ethash.NewFaker())))
+	signer := types.LatestSignerForChainID(nil)
+	pack, err := m.GenerateChain(2, func(_ int, b *blockgen.BlockGen) {
+		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), refund, uint256.NewInt(1), params.TxGas, uint256.NewInt(2*params.InitialBaseFee), nil), *signer, testKey)
+		require.NoError(t, err)
+		b.AddTx(txn)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack.Slice(0, 1)))
+	api := newDebugApiForTest(m)
+	block := pack.Blocks[1]
+	out := traceOutput(t, func(s *jsonstream.Stream) error {
+		return api.TraceBlock(m.Ctx, rawBlock(t, block), rawTraceConfigs()["prestateTracer"](), s)
+	})
+	var entries []struct {
+		Result map[common.Address]struct {
+			Balance string `json:"balance"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &entries))
+	require.Equal(t, "0xde0b6b3a7640001", entries[0].Result[refund].Balance, "the DAO fork moves the drained balance")
+
+	requireInvalidParams(t, func(s *jsonstream.Stream) error {
+		return api.TraceBlock(m.Ctx, withHeader(t, block, func(h *types.Header) { h.Difficulty.Clear() }), nil, s)
+	}, "terminal total difficulty not reached")
 }
 
 // TestTraceBlockTransactionError pins that a transaction that cannot run is answered in its own entry and the
@@ -571,15 +601,8 @@ func requireTransactionCountLimit(t *testing.T, api *DebugAPIImpl, top *types.Bl
 		return api.TraceBlock(t.Context(), withTxns(txns[:limit]), config, s)
 	})
 	require.Equal(t, int(limit), strings.Count(out, `"txHash"`))
-	var buf bytes.Buffer
-	stream := jsonstream.New(&buf)
-	err = api.TraceBlock(t.Context(), withTxns(txns), config, stream)
-	require.EqualError(t, err, fmt.Sprintf("gas limit reached: %d transactions use at least %d gas each", limit+1, minTxBlockGas))
-	var rpcErr rpc.Error
-	require.ErrorAs(t, err, &rpcErr)
-	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
-	require.NoError(t, stream.Flush())
-	require.Empty(t, buf.Bytes())
+	requireInvalidParams(t, func(s *jsonstream.Stream) error { return api.TraceBlock(t.Context(), withTxns(txns), config, s) },
+		fmt.Sprintf("gas limit reached: %d transactions use at least %d gas each", limit+1, minTxBlockGas))
 }
 
 // Block 1 of Chiado and of Gnosis, as debug_getRawBlock gives them on the two chains.
@@ -608,11 +631,8 @@ func TestTraceBlockAuRaBlock1(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(tc.genesis), execmoduletester.WithEngine(engine))
 			api := newDebugApiForTest(m)
 
-			err = api.TraceBlock(m.Ctx, tc.raw, nil, jsonstream.New(&bytes.Buffer{}))
-			require.EqualError(t, err, "block 1 of an AuRa chain is traceable only as the stored canonical block")
-			var rpcErr rpc.Error
-			require.ErrorAs(t, err, &rpcErr)
-			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+			requireInvalidParams(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, tc.raw, nil, s) },
+				"block 1 of an AuRa chain is traceable only as the stored canonical block")
 			require.NoError(t, consensusDB.View(m.Ctx, func(tx kv.Tx) error {
 				epoch, err := rawdb.ReadEpoch(tx, 0, m.Genesis.Hash())
 				require.Empty(t, epoch)
@@ -661,11 +681,8 @@ func TestTraceBlockNoRefundsOverriddenFork(t *testing.T) {
 	requireGasEntries(t, traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, withLogCallTracer(), s) }), []uint64{params.TxGas, params.TxGas, 0})
 	config := withLogCallTracer()
 	config.NoRefunds = new(true)
-	err = api.TraceBlock(m.Ctx, raw, config, jsonstream.New(&bytes.Buffer{}))
-	require.EqualError(t, err, "NoRefunds is not supported before Amsterdam for a block traced on its parent")
-	var rpcErr rpc.Error
-	require.ErrorAs(t, err, &rpcErr)
-	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	requireInvalidParams(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, config, s) },
+		"NoRefunds is not supported before Amsterdam for a block traced on its parent")
 	config.BlockOverrides = &ethapi.BlockOverrides{Time: new(hexutil.Uint64(amsterdam))}
 	refunds := withLogCallTracer()
 	refunds.BlockOverrides = config.BlockOverrides
