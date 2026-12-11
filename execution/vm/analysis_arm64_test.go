@@ -16,9 +16,9 @@
 
 package vm
 
-func simdImpls() map[string]func([]byte) bitvec {
+func simdImpls() map[string]func([]byte, bitvec) bitvec {
 	if !hasNEON {
 		return nil
 	}
-	return map[string]func([]byte) bitvec{"neon": codeBitmapNEON}
+	return map[string]func([]byte, bitvec) bitvec{"neon": codeBitmapNEON}
 }

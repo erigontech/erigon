@@ -18,6 +18,6 @@
 
 package vm
 
-func simdImpls() map[string]func([]byte) bitvec {
+func simdImpls() map[string]func([]byte, bitvec) bitvec {
 	return nil
 }

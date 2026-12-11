@@ -16,9 +16,9 @@
 
 package vm
 
-func simdImpls() map[string]func([]byte) bitvec {
+func simdImpls() map[string]func([]byte, bitvec) bitvec {
 	if !hasSSE4 {
 		return nil
 	}
-	return map[string]func([]byte) bitvec{"sse4": codeBitmapSSE4}
+	return map[string]func([]byte, bitvec) bitvec{"sse4": codeBitmapSSE4}
 }

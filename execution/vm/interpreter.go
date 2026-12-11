@@ -247,8 +247,12 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	ctx.newAccountCharged = false
 	ctx.addressWordsSet = [addressWordCount]bool{}
 	ctx.input = input
-	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
+	prevHash, prevAnalysis, spare := ctx.Contract.CodeHash, ctx.Contract.analysis, ctx.Contract.spare
+	if prevHash.IsZero() && prevAnalysis != nil {
+		spare = prevAnalysis
+	}
 	ctx.Contract = *contract
+	ctx.Contract.spare = spare
 	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
 		ctx.Contract.analysis = prevAnalysis
 	}
@@ -280,7 +284,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
 	// Keep the code hash and its JUMPDEST analysis: a frame that calls the same code again reuses them.
-	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
+	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis, spare: ctx.Contract.spare}
 	if evm.depth > 1 && evm.spareFrame == nil {
 		evm.spareFrame = ctx
 		return

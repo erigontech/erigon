@@ -22,15 +22,15 @@ var hasNEON = cpu.ARM64.HasASIMD
 
 // codeBitmap collects valid jump destinations in code: JUMPDEST opcodes outside of push data.
 // It is an accelerated implementation if the CPU supports one, selected at startup.
-var codeBitmap = func() func([]byte) bitvec {
+var codeBitmap = func() func([]byte, bitvec) bitvec {
 	if hasNEON {
 		return codeBitmapNEON
 	}
 	return codeBitmapGeneric
 }()
 
-func codeBitmapNEON(code []byte) bitvec {
-	bits := make(bitvec, (len(code)+63)/64)
+func codeBitmapNEON(code []byte, spare bitvec) bitvec {
+	bits := newBitvec(len(code), spare)
 	pc := 0
 	if steps := len(code) / 32; steps > 0 {
 		var tab [224]byte

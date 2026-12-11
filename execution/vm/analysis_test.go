@@ -49,7 +49,7 @@ func TestJumpDestAnalysis(t *testing.T) {
 		{append(append(bytes.Repeat([]byte{J}, 20), P32), bytes.Repeat([]byte{J}, 44)...), 0xffe0_0000_000f_ffff, 0},
 	}
 	for _, test := range tests {
-		ret := codeBitmap(test.code)
+		ret := codeBitmap(test.code, nil)
 		if ret[test.which] != test.exp {
 			t.Fatalf("code %x: expected %x, got %x", test.code, test.exp, ret[test.which])
 		}
@@ -119,7 +119,7 @@ func TestValidJumpdestMatchesBitmap(t *testing.T) {
 		codes = append(codes, code)
 	}
 	for _, code := range codes {
-		bits := codeBitmapGeneric(code)
+		bits := codeBitmapGeneric(code, nil)
 		// One frame with a jump to every dest crosses the switch to the full analysis.
 		frame := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		frame.Code = code

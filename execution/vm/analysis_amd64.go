@@ -22,15 +22,15 @@ var hasSSE4 = cpu.X86.HasSSSE3 && cpu.X86.HasSSE41
 
 // codeBitmap collects valid jump destinations in code: JUMPDEST opcodes outside of push data.
 // It is an accelerated implementation if the CPU supports one, selected at startup.
-var codeBitmap = func() func([]byte) bitvec {
+var codeBitmap = func() func([]byte, bitvec) bitvec {
 	if hasSSE4 {
 		return codeBitmapSSE4
 	}
 	return codeBitmapGeneric
 }()
 
-func codeBitmapSSE4(code []byte) bitvec {
-	bits := make(bitvec, (len(code)+63)/64)
+func codeBitmapSSE4(code []byte, spare bitvec) bitvec {
+	bits := newBitvec(len(code), spare)
 	pc := 0
 	if steps := len(code) / 32; steps > 0 {
 		tab := sse4TabInit

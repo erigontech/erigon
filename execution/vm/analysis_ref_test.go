@@ -53,8 +53,8 @@ func equalBitvec(a, b bitvec) bool {
 	return true
 }
 
-func codeBitmapImpls() map[string]func([]byte) bitvec {
-	impls := map[string]func([]byte) bitvec{"generic": codeBitmapGeneric}
+func codeBitmapImpls() map[string]func([]byte, bitvec) bitvec {
+	impls := map[string]func([]byte, bitvec) bitvec{"generic": codeBitmapGeneric}
 	maps.Copy(impls, simdImpls())
 	return impls
 }
@@ -65,6 +65,15 @@ func TestCodeBitmapEquivalence(t *testing.T) {
 	impls := codeBitmapImpls()
 	impls["dispatched"] = codeBitmap
 	r := rand.New(rand.NewSource(1))
+	dirty := make(bitvec, 8)
+	// match checks impl without a spare and with a spare left dirty by earlier code.
+	match := func(impl func([]byte, bitvec) bitvec, code []byte) bool {
+		for i := range dirty {
+			dirty[i] = ^uint64(0)
+		}
+		want := codeBitmapRef(code)
+		return equalBitvec(impl(code, nil), want) && equalBitvec(impl(code, dirty), want)
+	}
 	gen := func(n, mode int) []byte {
 		c := make([]byte, n)
 		for i := range c {
@@ -90,7 +99,7 @@ func TestCodeBitmapEquivalence(t *testing.T) {
 	for iter := range 20000 {
 		code := gen(r.Intn(260), iter%3)
 		for name, impl := range impls {
-			if !equalBitvec(impl(code), codeBitmapRef(code)) {
+			if !match(impl, code) {
 				t.Fatalf("%s: mismatch (len=%d) code=%x", name, len(code), code)
 			}
 		}
@@ -106,7 +115,7 @@ func TestCodeBitmapEquivalence(t *testing.T) {
 	}
 	for _, code := range edges {
 		for name, impl := range impls {
-			if !equalBitvec(impl(code), codeBitmapRef(code)) {
+			if !match(impl, code) {
 				t.Fatalf("%s: edge mismatch code=%x", name, code)
 			}
 		}

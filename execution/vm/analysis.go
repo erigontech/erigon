@@ -20,8 +20,8 @@
 package vm
 
 // codeBitmapGeneric collects valid jump destinations in code: JUMPDEST opcodes outside of push data.
-func codeBitmapGeneric(code []byte) bitvec {
-	bits := make(bitvec, (len(code)+63)/64)
+func codeBitmapGeneric(code []byte, spare bitvec) bitvec {
+	bits := newBitvec(len(code), spare)
 	for pc := 0; pc < len(code); {
 		// Collect the bits of a 64-byte chunk in a register: updating the bitmap in memory
 		// for every opcode makes each iteration wait for the previous store.
@@ -56,6 +56,17 @@ func markJumpdestsTail(code []byte, bits bitvec, pc int) bitvec {
 			bits[pc/64] |= 1 << (uint(pc) % 64)
 		}
 	}
+	return bits
+}
+
+// newBitvec returns a zeroed bitvec for code of n bytes, in spare when spare is large enough.
+func newBitvec(n int, spare bitvec) bitvec {
+	w := (n + 63) / 64
+	if cap(spare) < w {
+		return make(bitvec, w)
+	}
+	bits := spare[:w]
+	clear(bits)
 	return bits
 }
 
