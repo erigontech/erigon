@@ -562,7 +562,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 
 	switch contentType {
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
+		octets, err := io.ReadAll(limitedRequestBody(w, r, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return

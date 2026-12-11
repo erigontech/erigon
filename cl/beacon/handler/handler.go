@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -513,8 +514,41 @@ func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnve
 	a.executionPayloadEnvelopeRetries.Remove(key)
 }
 
+const defaultRequestBodyLimit = 32 << 20
+
+type defaultLimitedBody struct {
+	io.ReadCloser
+	original io.ReadCloser
+}
+
+func withDefaultBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = defaultLimitedBody{
+				ReadCloser: http.MaxBytesReader(w, r.Body, defaultRequestBodyLimit),
+				original:   r.Body,
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bodyForExplicitLimit unwraps only the router's default body reader, preserving any limit set by an outer server.
+// Wrapping r.Body directly keeps the router limit in force even when an endpoint allows a larger body.
+func bodyForExplicitLimit(r *http.Request) io.ReadCloser {
+	if body, ok := r.Body.(defaultLimitedBody); ok {
+		return body.original
+	}
+	return r.Body
+}
+
+func limitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) io.ReadCloser {
+	return http.MaxBytesReader(w, bodyForExplicitLimit(r), limit)
+}
+
 func (a *ApiHandler) init() {
 	r := chi.NewRouter()
+	r.Use(withDefaultBodyLimit)
 	a.mux = r
 
 	r.Get("/", a.GetEthV1NodeHealth)

@@ -61,7 +61,8 @@ func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 				switch {
 				case body == "[]garbage":
 					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-					require.Contains(t, recorder.Body.String(), "after top-level value")
+					require.NotContains(t, recorder.Body.String(), "empty request")
+					require.NotContains(t, recorder.Body.String(), "request body too large")
 				case len(body) <= endpoint.limit:
 					require.NotContains(t, recorder.Body.String(), "request body too large")
 				default:

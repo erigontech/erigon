@@ -65,7 +65,7 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 	}
 	switch contentType {
 	case "application/json":
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		decoder := json.NewDecoder(limitedRequestBody(w, r, maxBuilderPreferencesRequestSize))
 		token, err := decoder.Token()
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -111,7 +111,7 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			return
 		}
 	case "application/octet-stream":
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		body, err := io.ReadAll(limitedRequestBody(w, r, maxBuilderPreferencesRequestSize))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
