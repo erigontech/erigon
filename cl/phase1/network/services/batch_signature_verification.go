@@ -36,6 +36,8 @@ type BatchSignatureVerifier struct {
 	voluntaryExitVerify        chan *AggregateVerificationData
 	payloadAttestationVerify   chan *AggregateVerificationData
 	peerBanQueue               chan *sentinelproto.Peer
+	pendingPeerBansMu          sync.Mutex
+	pendingPeerBans            map[string]struct{}
 	fallbackVerificationBudget int64
 	fallbackVerificationLimit  *semaphore.Weighted
 	ctx                        context.Context
@@ -44,6 +46,7 @@ type BatchSignatureVerifier struct {
 var ErrInvalidBlsSignature = errors.New("invalid bls signature")
 
 type AggregateVerificationData struct {
+	barrier     chan struct{}
 	Signatures  [][]byte
 	SignRoots   [][]byte
 	Pks         [][]byte
@@ -80,6 +83,7 @@ func NewBatchSignatureVerifier(ctx context.Context, sentinel sentinelproto.Senti
 	}
 	if sentinel != nil {
 		verifier.peerBanQueue = make(chan *sentinelproto.Peer, peerBanQueueSize)
+		verifier.pendingPeerBans = make(map[string]struct{})
 	}
 	return verifier
 }
@@ -144,6 +148,20 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	return err
 }
 
+// immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
+// returns ErrIgnore when store reports that nothing was stored, so the caller does not publish it.
+func (b *BatchSignatureVerifier) immediateVerificationAndStore(data *AggregateVerificationData, store func() bool) error {
+	stored := false
+	data.F = func() { stored = store() }
+	if err := b.ImmediateVerification(data); err != nil {
+		return err
+	}
+	if !stored {
+		return ErrIgnore
+	}
+	return nil
+}
+
 func (b *BatchSignatureVerifier) Start() {
 	if b.peerBanQueue != nil {
 		go b.runPeerBans()
@@ -166,6 +184,9 @@ func (b *BatchSignatureVerifier) runPeerBans() {
 			if _, err := b.sentinel.BanPeer(b.ctx, peerToBan); err != nil {
 				log.Debug("[BatchVerifier] failed to ban peer", "peer", peerToBan.Pid, "err", err)
 			}
+			b.pendingPeerBansMu.Lock()
+			delete(b.pendingPeerBans, peerToBan.Pid)
+			b.pendingPeerBansMu.Unlock()
 		}
 	}
 }
@@ -187,6 +208,18 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 		case <-b.ctx.Done():
 			return
 		case verification := <-incoming:
+			if verification.barrier != nil {
+				if len(aggregateVerificationData) > 0 && !b.processBatch(aggregateVerificationData, callbacks) {
+					return
+				}
+				aggregateVerificationData = make([]*AggregateVerificationData, 0, reservedSize)
+				select {
+				case callbacks <- func() { close(verification.barrier) }:
+				case <-b.ctx.Done():
+					return
+				}
+				continue
+			}
 			aggregateVerificationData = append(aggregateVerificationData, verification)
 			if len(aggregateVerificationData) >= batchSignatureVerificationThreshold {
 				if !b.processBatch(aggregateVerificationData, callbacks) {
@@ -307,14 +340,25 @@ func (b *BatchSignatureVerifier) handleIncorrectSignatures(aggregateVerification
 		v.report(nil)
 		callbacks = append(callbacks, v.F)
 	}
-	if b.peerBanQueue != nil && peerToBan != nil {
-		select {
-		case b.peerBanQueue <- peerToBan:
-		default:
-			log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
-		}
-	}
+	b.banPeer(peerToBan)
 	return callbacks
+}
+
+func (b *BatchSignatureVerifier) banPeer(peerToBan *sentinelproto.Peer) {
+	if b.peerBanQueue == nil || peerToBan == nil {
+		return
+	}
+	b.pendingPeerBansMu.Lock()
+	defer b.pendingPeerBansMu.Unlock()
+	if _, pending := b.pendingPeerBans[peerToBan.Pid]; pending {
+		return
+	}
+	select {
+	case b.peerBanQueue <- peerToBan:
+		b.pendingPeerBans[peerToBan.Pid] = struct{}{}
+	default:
+		log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
+	}
 }
 
 func (v *AggregateVerificationData) report(err error) bool {
@@ -342,4 +386,30 @@ func (b *BatchSignatureVerifier) runBatchVerification(signatures, signRoots, pks
 	}
 
 	return verified, nil
+}
+
+func (b *BatchSignatureVerifier) FlushAttestations(ctx context.Context) error {
+	if err := b.flush(ctx, b.attVerifyAndExecute); err != nil {
+		return err
+	}
+	return b.flush(ctx, b.aggregateProofVerify)
+}
+
+func (b *BatchSignatureVerifier) flush(ctx context.Context, queue chan<- *AggregateVerificationData) error {
+	done := make(chan struct{})
+	select {
+	case queue <- &AggregateVerificationData{barrier: done}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	}
 }

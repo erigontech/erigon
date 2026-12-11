@@ -29,8 +29,8 @@ func inAssert(evm *EVM) bool {
 // Assertion read errors must survive call rollback and reach the transaction
 // executor even when a parent catches the failed EVM call.
 func (evm *EVM) assertionReadError(err error) error {
-	err = fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
-	evm.IntraBlockState().RecordStateReadError(err)
+	err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	evm.TransactionState().RecordStateReadError(err)
 	return err
 }
 
@@ -56,7 +56,7 @@ func opTxTrace(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 		index.SetBytes(address[:])
 		return pc, nil, nil
 	}
-	trace, err := ctx.TransactionTrace(evm.IntraBlockState())
+	trace, err := ctx.TransactionTrace(evm.TransactionState())
 	if err != nil {
 		return pc, nil, evm.assertionReadError(err)
 	}
@@ -161,7 +161,7 @@ func opEventDataCopy(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, er
 	}
 	eventIndex, memoryOffset := call.Stack.pop2()
 	dataOffset, length := call.Stack.pop2()
-	trace, err := evm.FrameContext.TransactionTrace(evm.IntraBlockState())
+	trace, err := evm.FrameContext.TransactionTrace(evm.TransactionState())
 	if err != nil {
 		return pc, nil, evm.assertionReadError(err)
 	}

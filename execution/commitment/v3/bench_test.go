@@ -24,8 +24,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/trie"
@@ -33,6 +35,91 @@ import (
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/runner"
 )
+
+func leafRefsRecord(tb testing.TB, plane byte, leaves int) (key, data []byte) {
+	path := []byte{1}
+	n := newNode(plane, path...)
+	for nib := range leaves {
+		value := bytes.Repeat([]byte{byte(nib + 1)}, 32)
+		if plane == PlaneAccount {
+			update := commitment.Update{Nonce: uint64(nib + 1), Balance: *uint256.NewInt(uint64(nib + 1)), CodeHash: common.Hash{2}}
+			storageRoot := common.Hash{1}
+			value = EncodeAccountLeaf(&update, storageRoot[:], nil)
+		}
+		n.addLeaf(nib, byte(nib+1)&0x0f, value...)
+	}
+	if leaves == 1 {
+		n.setStoredChild(1, bytes.Repeat([]byte{1}, 32), nil)
+	}
+	data = encodeRecord(n, len(path), nil)
+	if err := Validate(data, len(path)); err != nil {
+		tb.Fatal(err)
+	}
+	key = AccountNodeKey(path, nil)
+	if plane == PlaneStorage {
+		key = StorageNodeKey([32]byte{1}, path, nil)
+	}
+	return key, data
+}
+
+func BenchmarkComputeLeafRefs(b *testing.B) {
+	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
+		for _, leaves := range []int{1, 2, 3, 4, 16} {
+			key, data := leafRefsRecord(b, plane, leaves)
+			b.Run(fmt.Sprintf("%s/%d", fmtPlane(plane), leaves), func(b *testing.B) {
+				b.ReportAllocs()
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						if _, err := ComputeLeafRefs(key, data); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// BenchmarkLeafRefsPath hashes the leaf refs of a prefetch path of 8 records with one or two long leaves each
+// (the most common records): one ComputeLeafRefs call per record, or one LeafRefBatch for the path.
+func BenchmarkLeafRefsPath(b *testing.B) {
+	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
+		var keys, records [][]byte
+		for i := range 8 {
+			key, data := leafRefsRecord(b, plane, 1+i%2)
+			keys, records = append(keys, key), append(records, data)
+		}
+		b.Run(fmtPlane(plane)+"/record", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					for i := range records {
+						if _, err := ComputeLeafRefs(keys[i], records[i]); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				}
+			})
+		})
+		b.Run(fmtPlane(plane)+"/batch", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				var batch LeafRefBatch
+				for pb.Next() {
+					for i := range records {
+						if _, err := batch.Add(keys[i], records[i]); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+					batch.Hash()
+				}
+			})
+		})
+	}
+}
 
 func BenchmarkFoldV3VsHPH(b *testing.B) {
 	ctxb := context.Background()
@@ -160,7 +247,7 @@ func BenchmarkWitness(b *testing.B) {
 		keys.plain = append(keys.plain, bed.accounts[rng.Intn(len(bed.accounts))], bed.slots[rng.Intn(len(bed.slots))])
 	}
 	for range 20 {
-		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil, accountNibbles))
+		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil))
 	}
 	var batch []commitmenttest.Op
 	for i := range 1200 {
@@ -171,7 +258,7 @@ func BenchmarkWitness(b *testing.B) {
 			batch = append(batch, commitmenttest.DeleteAt(bed.slots[rng.Intn(len(bed.slots))]))
 		default:
 			addr := bed.accounts[rng.Intn(len(bed.accounts))]
-			batch = append(batch, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, nil, slotNibbles(addr))...), Storage: commitmenttest.RandomStorage(rng)})
+			batch = append(batch, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, nil)...), Storage: commitmenttest.RandomStorage(rng)})
 		}
 	}
 	ctx := context.Background()

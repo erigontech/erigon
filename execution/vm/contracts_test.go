@@ -829,10 +829,22 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
 func FuzzModExpMatchesBigInt(f *testing.F) {
 	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
-	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 256} {
+	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 192, 193, 256} {
+		f.Add(full(n, 0xa7), []byte{1}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), []byte{3}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), full(n, 0x9b), full(n, 0xc4))
 		f.Add(full(n, 0xa7), []byte{1, 0, 1}, append([]byte{0x80}, make([]byte, n-1)...))
+	}
+	for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(512, 0xa7), bn254FrInverseExp, bn254FrModulus} {
+		f.Add(base, bn254FrInverseExp, bn254FrModulus)
+	}
+	for _, n := range []int{16, 24, 32} {
+		f.Add(full(32, 0xff), []byte{0xa7}, full(n, 0xc4))
+		f.Add(full(32, 0xff), []byte{3}, append([]byte{0x80}, make([]byte, n-1)...))
+	}
+	for _, base := range [][]byte{nil, full(32, 0), full(32, 0xc5), full(33, 0xa7)} {
+		f.Add(base, []byte{3}, full(32, 0xc5))
+		f.Add(base, make([]byte, 40), full(32, 0xc5))
 	}
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {

@@ -188,6 +188,11 @@ type HasDiff interface {
 func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, header *types.Header, body *types.Body, revalidate bool, ensureReadAheadSuspended func() error, logger log.Logger) (status engine_types.EngineStatus, latestValidHash common.Hash, validationError error, criticalError error) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
+	defer func() {
+		if sd != nil {
+			sd.Close()
+		}
+	}()
 	if fv.executor == nil {
 		status = engine_types.AcceptedStatus
 		return
@@ -231,7 +236,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		return
 	}
 
-	logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
+	logger.Trace("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
 
 	var bodiesChain []*types.Body
 	var headersChain []*types.Header
@@ -267,7 +272,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		if criticalError != nil {
 			return
 		}
-		logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
+		logger.Trace("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
 	}
 	// Do not set an unwind point if we are already there.
 	if unwindPoint == fv.currentHeight {
@@ -282,6 +287,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		fv.sharedDom.Close()
 	}
 	fv.sharedDom = sd
+	sd = nil
 	// Use the validation pipeline's own notifications object so that state
 	// changes accumulated by exec3 during ValidateBlock are visible here.
 	// Reset accumulator and receipts to match main's behaviour of creating
@@ -300,9 +306,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 	return
 }
 
-// clear wipes out current extending fork data, this method is called after fcu is called,
-// because fcu decides what the head is and after the call is done all the non-chosen forks are
-// to be considered obsolete.
+// clear releases the retained fork state. The caller must hold fv.lock.
 func (fv *ForkValidator) clear() {
 	fv.extendingForkHeadHash = common.Hash{}
 	fv.extendingForkNumber = 0
@@ -317,6 +321,26 @@ func (fv *ForkValidator) ClearWithUnwind() {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
 	fv.clear()
+}
+
+func (fv *ForkValidator) discardForkContainingBlock(hash common.Hash) error {
+	fv.lock.Lock()
+	defer fv.lock.Unlock()
+	if fv.sharedDom == nil {
+		return nil
+	}
+	overlay := fv.sharedDom.BlockOverlay()
+	if overlay == nil {
+		return nil
+	}
+	// Forkchoice can write any copied block back to disk. Read the overlay without
+	// a database fallback so a block held only on disk keeps the validated fork reusable.
+	copied, err := overlay.NewReadView(nil).Has(kv.HeaderNumber, hash[:])
+	if err != nil || !copied {
+		return err
+	}
+	fv.clear()
+	return nil
 }
 
 // validateAndStorePayload validate and store a payload fork chain if such chain results valid.

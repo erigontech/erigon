@@ -21,6 +21,7 @@ package vm
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/holiman/uint256"
 )
@@ -47,14 +48,18 @@ func NewMemory() *Memory {
 // Set sets offset + size to value
 func (m *Memory) Set(offset, size uint64, value []byte) {
 	// It's possible the offset is greater than 0 and size equals 0. This is because
-	// the calcMemSize (common.go) could potentially return 0 when size is zero (NO-OP)
+	// calcMemSize64WithUint (common.go) could potentially return 0 when size is zero (NO-OP)
 	if size > 0 {
 		// length of store may never be less than offset + size.
 		// The store should be resized PRIOR to setting the memory
 		if offset+size > uint64(len(m.store)) {
 			panic("invalid memory: store empty")
 		}
-		copy(m.store[offset:offset+size], value)
+		if min(size, uint64(len(value))) < memmoveThreshold {
+			copy(m.store[offset:offset+size], value)
+			return
+		}
+		copyChunked(m.store[offset:offset+size], value)
 	}
 }
 
@@ -158,6 +163,24 @@ func (m *Memory) allocated32(off *uint256.Int) bool {
 	return off.IsUint64() && off.Uint64() < uint64(len(m.store)) && uint64(len(m.store))-off.Uint64() >= 32
 }
 
+// expand32 grows memory to cover the 32 bytes at off when *gas holds the expansion gas plus reserve, and takes the
+// expansion gas from *gas. Otherwise it leaves memory and *gas as they are.
+func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
+	if !off.IsUint64() || off.Uint64() > maxMemoryGasSize-32 {
+		return false
+	}
+	words := ToWordSize(off.Uint64() + 32)
+	fee := totalMemoryGas(words)
+	cost := fee - m.lastGasCost
+	if cost > *gas || *gas-cost < reserve {
+		return false
+	}
+	m.lastGasCost = fee
+	*gas -= cost
+	m.Resize(words * 32)
+	return true
+}
+
 // allocatedCopy reports whether a copy of length bytes between dst and src
 // stays in allocated memory, so it costs no expansion gas.
 func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {
@@ -184,5 +207,36 @@ func (m *Memory) Copy(dst, src, len uint64) {
 	if len == 0 {
 		return
 	}
-	copy(m.store[dst:], m.store[src:src+len])
+	if len < memmoveThreshold {
+		copy(m.store[dst:], m.store[src:src+len])
+		return
+	}
+	copyChunked(m.store[dst:], m.store[src:src+len])
+}
+
+// Keep each copy below Go's amd64 non-temporal store threshold.
+// https://github.com/golang/go/issues/49058
+const (
+	memmoveThreshold = 1024 * 1024
+	memmoveChunk     = memmoveThreshold / 2
+)
+
+func copyChunked(dst, src []byte) {
+	n := min(len(dst), len(src))
+	// Copy an overlapping range to a higher address from the end to preserve unread bytes.
+	if d, s := uintptr(unsafe.Pointer(unsafe.SliceData(dst))), uintptr(unsafe.Pointer(unsafe.SliceData(src))); d > s && d-s < uintptr(n) {
+		for n > memmoveChunk {
+			start := n - memmoveChunk
+			copy(dst[start:n], src[start:n])
+			n = start
+		}
+		copy(dst[:n], src[:n])
+		return
+	}
+	for n > memmoveChunk {
+		copy(dst, src[:memmoveChunk])
+		dst, src = dst[memmoveChunk:], src[memmoveChunk:]
+		n -= memmoveChunk
+	}
+	copy(dst, src)
 }

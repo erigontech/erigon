@@ -71,8 +71,6 @@ var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c5
 
 var FrameNonceManager = common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7")
 
-var FrameRecentRootVerifier = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
-
 // Frame is a call with its own caller mode, approval scope and gas budgets.
 // A nil target denotes the transaction sender; creation happens inside a frame call.
 type Frame struct {
@@ -209,10 +207,6 @@ func (frame *Frame) IsExpiryVerifier() bool {
 	return frame.Mode == FrameVerify && frame.Target != nil && *frame.Target == FrameExpiryVerifier
 }
 
-func (frame *Frame) IsRecentRootVerifier() bool {
-	return frame.Mode == FrameVerify && frame.Flags == 0 && frame.Target != nil && *frame.Target == FrameRecentRootVerifier
-}
-
 func (sig *FrameSignature) VerificationGas() uint64 {
 	switch sig.Scheme {
 	case FrameSignatureArbitrary:
@@ -291,7 +285,7 @@ func (sig *FrameSignature) validate(sender common.Address, hash common.Hash) err
 // Validate checks structure, gas limits and cryptographic signatures without state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
-	if err := tx.validateNonceKeys(); err != nil {
+	if err := tx.ValidateNonceKeys(); err != nil {
 		return err
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
@@ -585,13 +579,10 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
-		return err
-	}
-	return tx.validateNonceKeys()
+	return s.Decode((*frameTransactionRLP)(tx))
 }
 
-func (tx *FrameTransaction) validateNonceKeys() error {
+func (tx *FrameTransaction) ValidateNonceKeys() error {
 	if len(tx.NonceKeys) > FrameMaxNonceKeys {
 		return errors.New("invalid nonce key count")
 	}

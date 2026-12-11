@@ -326,6 +326,10 @@ func (s *getPayloadStubModule) ValidateChain(_ context.Context, _ *types.Block) 
 	panic("not implemented")
 }
 
+func (s *getPayloadStubModule) ScheduleBadBlockPurge(common.Hash, uint64) {
+	panic("not implemented")
+}
+
 func (s *getPayloadStubModule) UpdateForkChoice(_ context.Context, _, _, _ common.Hash) (execmodule.ForkChoiceResult, error) {
 	panic("not implemented")
 }

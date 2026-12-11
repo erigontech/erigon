@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	commonerrors "github.com/erigontech/erigon/common/errors"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -55,6 +56,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/app/workerpool"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -189,8 +191,11 @@ func (c *CacheView) Get(k []byte) ([]byte, error) {
 	return v, err
 }
 
-func (c *CacheView) GetCode(k []byte) ([]byte, error) {
-	v, _, err := c.getter.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+func (c *CacheView) GetCode(address []byte) ([]byte, error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	v, _, err := c.getter.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
 	return v, err
 }
 
@@ -220,6 +225,12 @@ type ExecModule struct {
 	semaphore        *semaphore.Weighted
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
+
+	badBlockPurges struct {
+		mu      sync.Mutex
+		pending map[common.Hash]struct{}
+		pool    *workerpool.WorkerPool
+	}
 
 	logger log.Logger
 	// Block building
@@ -256,8 +267,6 @@ type ExecModule struct {
 	readAheader   *exec.BlockReadAheader
 	mempoolWarmup *mempoolWarmup
 
-	stateTransitionObserver StateTransitionObserver
-
 	stopNode func() error
 }
 
@@ -270,7 +279,7 @@ type ExecModuleOption func(*ExecModule)
 // for integration tests.
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
-		module.stateTransitionObserver = observer
+		module.pipelineExecutor.stateTransitionObserver = observer
 	}
 }
 
@@ -354,6 +363,14 @@ func (e *ExecModule) WaitIdle(ctx context.Context) {
 // Callers must stop producers first because backing resources are unsafe to
 // close while execution still holds a transaction.
 func (e *ExecModule) Drain() {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	pool := q.pool
+	q.pool = nil
+	q.mu.Unlock()
+	if pool != nil {
+		pool.StopWait()
+	}
 	e.WaitIdle(context.Background())
 	e.resetMempoolWarmup()
 }
@@ -373,9 +390,10 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 	return cache.NewDefaultStateCache()
 }
 
-// Close releases the domain state cache's reservation in the shared memory
-// envelope.
+// Close closes and clears the module's execution context and releases the
+// domain state cache's reservation in the shared memory envelope.
 func (e *ExecModule) Close() {
+	e.closeModuleContext()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}
@@ -569,7 +587,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
-	e.logger.Debug("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
+	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
 		currentBlockNumber *uint64
@@ -668,8 +686,8 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		return ValidationResult{}, err
 	}
-	// Do not defer doms.Close(): on the success path ownership transfers to
-	// forkValidator.sharedDom inside ValidatePayload and later phases close it,
+	// Do not defer doms.Close(): ValidatePayload takes ownership and either keeps
+	// it as forkValidator.sharedDom for later phases to close or closes it itself,
 	// so we Close explicitly only on the early-return error paths below.
 	if err := doms.InitBlockOverlay(roTx); err != nil {
 		doms.Close()
@@ -734,31 +752,18 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		validationStatus = ExecutionStatusMissingSegment
 	}
 	isInvalidChain := status == engine_types.InvalidStatus || status == engine_types.InvalidBlockHashStatus || validationError != nil
-	// Only open a second tx when we actually need to write (bad-chain purge).
-	// On the valid-chain path (the common case at tip) opening + empty-committing
-	// a second RwTx just produces no-op commits with openTxs>=2, pinning freelist
-	// pages against concurrent readers.
 	if isInvalidChain {
-		purgeTx, err := e.db.BeginTemporalRwNosync(ctx)
-		if err != nil {
-			return ValidationResult{}, err
-		}
-		defer purgeTx.Rollback()
-		if (lvh != common.Hash{}) && lvh != blockHash {
-			if err := e.purgeBadChain(ctx, purgeTx, lvh, blockHash); err != nil {
+		// Open a write transaction only for a segment we need to purge. Even an empty
+		// MDBX commit can delay reuse of freed pages while read transactions are open.
+		if lvh != (common.Hash{}) && lvh != blockHash {
+			if err := e.purgeBlockData(ctx, roTx, func(tx kv.RwTx) error {
+				return e.purgeBadChain(ctx, tx, lvh, blockHash, blockNumber)
+			}); err != nil {
 				return ValidationResult{}, err
-			}
-			if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
-				if err := e.purgeBadChain(ctx, e.currentContext.BlockOverlay(), lvh, blockHash); err != nil {
-					return ValidationResult{}, err
-				}
 			}
 		}
 		e.logger.Warn("ethereumExecutionModule.ValidateChain: chain is invalid", "hash", blockHash)
 		validationStatus = ExecutionStatusBadBlock
-		if err := purgeTx.Commit(); err != nil {
-			return ValidationResult{}, err
-		}
 	}
 	if !e.nextForkActivated && validationStatus == ExecutionStatusSuccess && e.config.IsAmsterdam(header.Time) {
 		e.nextForkActivated = true
@@ -961,30 +966,92 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 	}, nil
 }
 
-func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, latestValidHash, headHash common.Hash) error {
-	tip, err := e.blockReader.HeaderNumber(ctx, tx, headHash)
-	if err != nil {
+const maxPendingBadBlockPurges = 128
+
+func (e *ExecModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	q := &e.badBlockPurges
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ctx := e.backgroundCtx
+	if _, pending := q.pending[hash]; pending || ctx.Err() != nil {
+		return
+	}
+	if len(q.pending) == maxPendingBadBlockPurges {
+		e.logger.Debug("Bad block purge queue full", "hash", hash, "number", number)
+		return
+	}
+	if q.pool == nil {
+		q.pool = workerpool.New(1)
+		q.pending = make(map[common.Hash]struct{})
+	}
+	q.pending[hash] = struct{}{}
+	q.pool.Submit(func() {
+		if err := e.semaphore.Acquire(ctx, 1); err == nil {
+			defer e.semaphore.Release(1)
+			if err := e.purgeBadBlock(ctx, hash, number); err != nil && ctx.Err() == nil {
+				e.logger.Warn("Failed to purge bad block", "hash", hash, "number", number, "err", err)
+			}
+		}
+		// Forget the hash before the next insertion can acquire the semaphore and store it again.
+		q.mu.Lock()
+		delete(q.pending, hash)
+		q.mu.Unlock()
+	})
+}
+
+// Check for the header under the execution semaphore. An insertion can hold it
+// before the header is visible to readers.
+func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
+	header, err := e.GetHeader(ctx, &hash, &number)
+	if err != nil || header == nil {
 		return err
 	}
-	if tip == nil {
-		// Block is not in tx — nothing to purge.
-		return nil
-	}
-
-	dbHeadHash := rawdb.ReadHeadBlockHash(tx)
-
-	currentHash := headHash
-	currentNumber := *tip
-	for currentHash != latestValidHash {
-		currentHeader, err := e.getHeader(ctx, tx, currentHash, currentNumber)
-		if err != nil {
+	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		// Catch-up can commit a canonical hash before execution reaches the block.
+		// Keep its data while the canonical index still points to it.
+		canonical, err := e.canonicalHash(ctx, tx, number)
+		if err != nil || canonical == hash {
 			return err
 		}
+		if err := e.forkValidator.discardForkContainingBlock(hash); err != nil {
+			return err
+		}
+		return e.purgeBlockData(ctx, tx, func(store kv.RwTx) error {
+			if rawdb.ReadHeadBlockHash(store) == hash {
+				return nil
+			}
+			return rawdb.DeleteBadBlock(store, hash, number)
+		})
+	})
+}
 
-		// TODO: find a better way to handle this
-		if currentHash == dbHeadHash {
-			// We can't delete the head block stored in the database as that is our canonical reconnection point.
-			return nil
+// Callers hold the execution semaphore to keep the insertion overlay in place through both purges.
+func (e *ExecModule) purgeBlockData(ctx context.Context, baseTx kv.TemporalTx, purge func(kv.RwTx) error) error {
+	// Commit the disk purge before changing the insertion overlay so a failed disk write can be retried.
+	if err := e.db.UpdateNosync(ctx, purge); err != nil {
+		return err
+	}
+	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
+		// The overlay may rely on disk for parent headers and the transaction ID range in each body.
+		// Use the pre-purge snapshot for those reads, then restore the overlay's backing transaction
+		// before the caller closes baseTx.
+		overlay := e.currentContext.BlockOverlay()
+		originalTx := overlay.UnderlyingTx()
+		defer overlay.UpdateTxn(originalTx)
+		overlay.UpdateTxn(baseTx)
+		return purge(overlay)
+	}
+	return nil
+}
+
+func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, latestValidHash, headHash common.Hash, currentNumber uint64) error {
+	// Preserve the database head so forkchoice can reconnect to the canonical chain.
+	dbHeadHash := rawdb.ReadHeadBlockHash(tx)
+	currentHash := headHash
+	for currentHash != latestValidHash && currentHash != dbHeadHash {
+		currentHeader, err := e.getHeader(ctx, tx, currentHash, currentNumber)
+		if err != nil || currentHeader == nil {
+			return err
 		}
 
 		if err := rawdb.DeleteBadBlock(tx, currentHash, currentNumber); err != nil {
