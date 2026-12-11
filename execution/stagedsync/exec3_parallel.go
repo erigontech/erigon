@@ -2617,10 +2617,13 @@ type blockExecutor struct {
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
 	// Fan-out: each worker waits for its actual dependency target, not the linear
 	// predecessor. wakeAt maps a frontier value to its waiters; finalizing task F
-	// re-queues exactly wakeAt[F] on the pool (directed, no broadcast).
+	// re-queues wakeAt[F] and wakeValidated[F] on the pool (directed, no broadcast).
 	committedFrontier atomic.Int64
 	wakeMu            sync.Mutex
 	wakeAt            map[int][]*poolTask
+	// wakeValidated maps a task to the named re-runs waiting for it to validate; a waiter
+	// added after that validation waits for the commit, which also drains this queue.
+	wakeValidated map[int][]*poolTask
 	// poolTasks[i] is task i's pool state. After sending its result a task is parked
 	// (no goroutine); the committed-dependent re-check re-queues it to re-execute.
 	poolTasks []*poolTask
@@ -2917,7 +2920,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 						panic(fmt.Sprintf("revalidate oracle: clean tx %d failed finalize re-validation", tx))
 					}
 					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx)
+					be.signalSelfLoopReexec(tx, tx-1)
 					break
 				}
 				delete(be.revalidate, tx)
@@ -2951,7 +2954,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 				if senderWrites == nil {
 					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx)
+					be.signalSelfLoopReexec(tx, tx-1)
 					break
 				}
 				// Serial execution reads the sender before charging it; the block access list
@@ -3008,7 +3011,21 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	be.wakeMu.Lock()
 	be.committedFrontier.Store(int64(tx))
 	waiters := be.wakeAt[tx]
+	waiters = append(waiters, be.wakeValidated[tx]...)
 	delete(be.wakeAt, tx)
+	delete(be.wakeValidated, tx)
+	be.wakeMu.Unlock()
+	for _, pt := range waiters {
+		be.pool.push(pt)
+	}
+}
+
+// signalValidated wakes the named re-runs waiting for tx: its writes are now
+// Validated, which a reader continues on.
+func (be *blockExecutor) signalValidated(tx int) {
+	be.wakeMu.Lock()
+	waiters := be.wakeValidated[tx]
+	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
 	for _, pt := range waiters {
 		be.pool.push(pt)
@@ -3017,7 +3034,7 @@ func (be *blockExecutor) signalCommitted(tx int) {
 
 // signalSelfLoopReexec re-queues the parked task of an already-sent tx to
 // re-execute, or latches the request when the task is still running.
-func (be *blockExecutor) signalSelfLoopReexec(tx int) {
+func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 	pt := be.poolTasks[tx]
 	if pt == nil {
 		return
@@ -3029,11 +3046,15 @@ func (be *blockExecutor) signalSelfLoopReexec(tx int) {
 	}
 	if pt.parked {
 		pt.parked = false
+		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
-		if !be.requeueAt(tx, tx-1, pt) {
+		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pool.push(pt)
 		}
 		return
+	}
+	if !pt.pending || target > pt.pendingTarget {
+		pt.pendingTarget = target
 	}
 	pt.pending = true
 	pt.mu.Unlock()
@@ -3059,9 +3080,9 @@ func (be *blockExecutor) dispatchLimit(workers int) int {
 	return min(len(be.tasks)-1, be.frontier()+dispatchWindow(workers))
 }
 
-// requeueAt registers pt to be re-queued when the frontier reaches target. Returns
+// requeueAt registers pt in queue (wakeAt or wakeValidated) under target. Returns
 // false when the frontier is already there; the caller then continues in place.
-func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask) bool {
+func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask, queue map[int][]*poolTask) bool {
 	// A target beyond the last task can never be signalled — the worker would park
 	// forever. That means a versionMap (block-TxIndex) dependency reached here
 	// without a taskIndexOf translation; fail loud at the exact site.
@@ -3081,7 +3102,7 @@ func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask) bool {
 	if int(be.committedFrontier.Load()) >= target {
 		return false
 	}
-	be.wakeAt[target] = append(be.wakeAt[target], pt)
+	queue[target] = append(queue[target], pt)
 	return true
 }
 
@@ -3118,7 +3139,8 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 			continue
 		}
 		txVersion := txResult.TxTask.Version()
-		if be.validateNow(txVersion.TxIndex) {
+		valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+		if valid {
 			continue
 		}
 		be.cntValidationFail++
@@ -3126,7 +3148,7 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 		be.validateTasks.clearComplete(tx)
 		// Signal the parked worker to re-execute in place; leave execTasks complete so
 		// the re-sent result re-validates without going through the dispatch path.
-		be.signalSelfLoopReexec(tx)
+		be.signalSelfLoopReexec(tx, blocker)
 	}
 }
 
@@ -3159,6 +3181,38 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 	add(newWrites, be.blockState.HasBAL)
 	add(oldWrites, false)
 	return slices.Sorted(maps.Keys(set))
+}
+
+// validateWithBlocker validates txIdx's read set and names the task its re-run waits
+// for: the highest stale writer, or the predecessor when no writer is named.
+func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
+	tx := be.taskIndexOf(txIdx)
+	rs := be.slotReads(txIdx)
+	if rs == nil {
+		return true, tx - 1
+	}
+	blocker := -1
+	v := be.blockState.ValidateReadSet(txIdx, *rs,
+		func(rv, wv state.Version) state.VersionValidity {
+			if rv == wv {
+				return state.VersionValid
+			}
+			// A same-writer re-publication (same TxIndex, new incarnation) names no
+			// blocker: the new value is already published. Only a version moved by a
+			// different writer names a blocker: the higher of the two writers.
+			if b := max(be.taskIndexOf(rv.TxIndex), be.taskIndexOf(wv.TxIndex)); (rv.TxIndex != wv.TxIndex || wv.Incarnation == -1) && b > blocker {
+				if b >= tx {
+					panic(fmt.Sprintf("[self-loop] block %d: task %d (TxIndex %d) invalidated by HIGHER task %d (writer TxIndex %d) — forward validation dependency",
+						be.blockNum, tx, txIdx, b, wv.TxIndex))
+				}
+				blocker = b
+			}
+			return state.VersionStale
+		}, false, "")
+	if v != state.VersionStale || blocker < 0 {
+		blocker = tx - 1
+	}
+	return v == state.VersionValid, blocker
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
@@ -3202,7 +3256,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid := be.validateNow(txVersion.TxIndex)
+			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3215,6 +3269,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 					be.blockState.MarkWritesValidated(be.slotWrites(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
+				be.signalValidated(tx)
 				// Validated against current state; only a later write to one of its
 				// read cells (markReadersDirty) re-flags it for finalize re-validation.
 				delete(be.revalidate, tx)
@@ -3238,7 +3293,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			// Signal the parked worker whose stale verdict we rejected to re-exec in
 			// place; leave execTasks complete so the re-sent result re-validates
 			// without going through the dispatch path.
-			be.signalSelfLoopReexec(tx)
+			be.signalSelfLoopReexec(tx, blocker)
 		}
 
 		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
@@ -3631,6 +3686,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			be.runInc[i].Store(-1)
 		}
 		be.wakeAt = map[int][]*poolTask{}
+		be.wakeValidated = map[int][]*poolTask{}
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
