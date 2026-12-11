@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -160,7 +159,7 @@ func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM,
 // task, which may run without a Reset. PostApplyMessage deferral and the Dep verdict
 // are carried inside TxTask.Execute.
 func (rw *WorkerContext) runWithDepCancel(txTask *TxTask, ts *state.TransactionState) *TxResult {
-	if txTask.DeferFinalization {
+	if txTask.BlockState != nil {
 		ts.SetCancel(rw.evm.Cancel)
 		defer func() {
 			ts.SetCancel(nil)
@@ -477,12 +476,6 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 
 	txIndex := task.Version().TxIndex
 
-	var callTracer *calltracer.CallTracer
-
-	if txIndex != -1 && !task.IsBlockEnd() {
-		callTracer = calltracer.NewCallTracer(task.TracingHooks())
-	}
-
 	rw.resetTxNum(task.Version().TxNum)
 
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
@@ -494,7 +487,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 		state.ReleaseExec(ts)
 	}()
 
-	if err := txTask.Reset(rw.evm, ts, callTracer); err != nil {
+	if err := txTask.Reset(rw.evm, ts); err != nil {
 		return &TxResult{
 			TxTask: task,
 			Err:    err,
@@ -523,9 +516,8 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	}
 	result.Duration = execDuration
 
-	if callTracer != nil {
-		result.TraceFroms = callTracer.Froms()
-		result.TraceTos = callTracer.Tos()
+	if txIndex != -1 && !task.IsBlockEnd() {
+		result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 	}
 
 	return result

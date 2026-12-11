@@ -607,3 +607,77 @@ func TestCallManyBundleCrossingForkUsesItsPrecompiles(t *testing.T) {
 		})
 	}
 }
+
+// eth_callMany and debug_traceCallMany price each call as eth_call does: a call without fee fields skips the fee checks
+// and sees no base fee, and a call naming blob hashes without a blob fee sees no blob base fee, without changing the
+// fees the next call of the bundle sees.
+func TestCallManyPricesCallsAsEthCall(t *testing.T) {
+	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.TestChainOsakaConfig)
+	api, debugApi := newCallManyApisForTest(m)
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
+	unfunded := common.HexToAddress("0x0000000000000000000000000000000000077777")
+	oneWei, priced := (*hexutil.U256)(uint256.NewInt(1)), (*hexutil.U256)(uint256.NewInt(1e12))
+	callTracer := "callTracer"
+	unpricedBlobCall := ethapi.CallArgs{From: &unfunded, To: &contractAddr, BlobVersionedHashes: []common.Hash{{1}}}
+	for _, op := range []vm.OpCode{vm.BASEFEE, vm.BLOBBASEFEE} {
+		code := hexutil.Bytes(runtimeReturningOpcode(byte(op)))
+		overrides := ethapi.StateOverrides{accounts.InternAddress(contractAddr): {Code: &code}}
+		for name, args := range map[string]ethapi.CallArgs{
+			"no fee fields, unfunded sender": {From: &unfunded, To: &contractAddr},
+			"priced":                         {From: &bankAddr, To: &contractAddr, MaxFeePerGas: priced},
+			"priced below the base fee":      {From: &bankAddr, To: &contractAddr, MaxFeePerGas: oneWei},
+			"blob hashes without a blob fee": unpricedBlobCall,
+		} {
+			t.Run(fmt.Sprintf("%s/%s", op, name), func(t *testing.T) {
+				want, wantErr := ethCall(api, m.Ctx, args, nil, &overrides, nil)
+				bundles := []Bundle{{Transactions: []ethapi.CallArgs{unpricedBlobCall, args}}}
+				results, err := api.CallMany(m.Ctx, bundles, stateCtx, &overrides, nil)
+				traceCallMany := func(stream *jsonstream.Stream) error {
+					return debugApi.TraceCallMany(m.Ctx, bundles, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer, StateOverrides: &overrides}, stream)
+				}
+				if wantErr != nil {
+					require.ErrorContains(t, err, wantErr.Error())
+					require.ErrorContains(t, traceCallMany(jsonstream.New(io.Discard)), wantErr.Error())
+					return
+				}
+				require.NoError(t, err)
+				value, ok := results[0][1]["value"].(string)
+				require.True(t, ok, "%v", results[0][1])
+				require.Equal(t, want.String(), "0x"+value)
+				var traces [][]struct{ Output hexutil.Bytes }
+				readGasTrace(t, &traces, traceCallMany)
+				require.Equal(t, want, traces[0][1].Output)
+			})
+		}
+	}
+}
+
+func TestCallManyRejectsBlockNumberOverrideAbove64Bits(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, debugApi := newCallManyApisForTest(m)
+	ctx := context.Background()
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	to := common.HexToAddress("0x00000000000000000000000000000000000000af")
+	above := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	above.AddUint64(above, 5)
+	override := ethapi.BlockOverrides{Number: (*hexutil.U256)(above)}
+	calls := []ethapi.CallArgs{{To: &to}}
+	withOverride := []Bundle{{Transactions: calls, BlockOverride: override}}
+	var invalid *rpc.InvalidParamsError
+
+	_, err := api.CallMany(ctx, withOverride, stateCtx, nil, nil)
+	require.ErrorAs(t, err, &invalid, "eth_callMany bundle override")
+
+	err = debugApi.TraceCallMany(ctx, withOverride, stateCtx, nil, jsonstream.New(io.Discard))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany bundle override")
+
+	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}}, stateCtx, &tracersConfig.TraceConfig{BlockOverrides: &override}, jsonstream.New(io.Discard))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany global override")
+
+	callTracer := "callTracer"
+	w := &countingWriter{}
+	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}, withOverride[0]}, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer}, jsonstream.New(w))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany later bundle override")
+	require.Zero(t, w.writes, "debug_traceCallMany later bundle override")
+}

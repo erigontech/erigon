@@ -1610,6 +1610,9 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				defer w.close()
 				w.prefetcher = newInvertedIndexPrefetcher(prefetchDB, ii.ValuesTable, workers)
 				w.prefetchBatchSize = batchSize
+				if spill {
+					w.groupRAM = 0
+				}
 				for i, e := range entries {
 					require.NoError(t, w.Add([]byte(e.key), e.txNum))
 					if spill && i%2 == 1 {
@@ -1853,7 +1856,10 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 			want = append(want, fmt.Sprintf("%x:%016x", k, n))
 		}
 	}
-	require.ElementsMatch(t, want, iiValuePairs(t, tx, table))
+	got := iiValuePairs(t, tx, table)
+	slices.Sort(want)
+	slices.Sort(got)
+	require.Equal(t, want, got)
 
 	var prevKey []byte
 	var prevMax uint64

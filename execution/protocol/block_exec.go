@@ -168,7 +168,6 @@ func ExecuteBlockEphemerally(
 				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
-			cur.ResetIO()
 			rejectedTxs = append(rejectedTxs, &RejectedTx{i, err.Error()})
 		} else {
 			if err := endPhase(cur); err != nil {
@@ -304,6 +303,13 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 		// EIP-8037: extra state-gas reservoir on top of the 30M execution budget
 		// so system calls keep their pre-EIP-8037 execution margin.
 		mdGas.State = params.StateGasSystemMaxSstores
+	}
+	// A system call starts with empty transient storage, like a transaction, so it never
+	// sees values left by a transaction or by another system call.
+	if constCall {
+		defer ts.IsolateTransientStorage()()
+	} else {
+		ts.ClearTransientStorage()
 	}
 	ret, _, _, err := evm.Call(
 		msg.From(),

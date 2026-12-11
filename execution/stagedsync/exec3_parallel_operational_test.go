@@ -122,7 +122,6 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 
 	txTask.Index = 0
 	txTask.BlockState = be.blockState
-	txTask.DeferFinalization = true
 	return be, txTask
 }
 
@@ -144,11 +143,11 @@ func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {
 	engine := rulesEngineWithInitError{Engine: ethash.NewFaker(), initializeErr: engineErr}
 	task := &exec.TxTask{
 		BlockContext: &exec.BlockContext{
-			Header:            &types.Header{Number: *uint256.NewInt(1)},
-			Config:            config,
-			Logger:            log.New(),
-			EvmBlockContext:   evmtypes.BlockContext{BlockNumber: 1},
-			DeferFinalization: true,
+			Header:          &types.Header{Number: *uint256.NewInt(1)},
+			Config:          config,
+			Logger:          log.New(),
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+			BlockState:      state.NewBlockState(nil),
 		},
 		TxIndex: -1,
 	}
@@ -241,7 +240,7 @@ func TestParallelStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 	ts := state.New(failingAccountStateReader{NoopReader: state.NewNoopReader(), err: cause})
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.Zero(t, result.TxIn.Len())
@@ -280,7 +279,7 @@ func TestParallelBlockhashHeaderReadErrorUsesOperationalBlockResult(t *testing.T
 	ts := state.New(state.NewNoopReader())
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)
@@ -308,7 +307,7 @@ func TestParallelTransitionPanicUsesOperationalBlockResult(t *testing.T) {
 	ts := state.New(panickingAccountStateReader{NoopReader: state.NewNoopReader(), panicValue: panicValue})
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)

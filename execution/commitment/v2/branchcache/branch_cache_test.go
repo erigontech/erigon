@@ -690,29 +690,35 @@ func TestBranchCache_FillDropsViewsOlderThanCommitted(t *testing.T) {
 	require.Equal(t, []byte("commit-view"), got)
 }
 
+// startFillers runs four goroutines that fill key with value until stop is called.
+func startFillers(c *BranchCache, key, value []byte) (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					c.Fill(key, value, 1, 1)
+					runtime.Gosched() // with few CPUs, busy fillers starve the goroutine under test
+				}
+			}
+		})
+	}
+	return func() { close(done); wg.Wait() }
+}
+
 func TestBranchCache_FillRacingCommittedDeletion(t *testing.T) {
 	key := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
 	for range 2000 {
 		c := NewBranchCache(100)
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						c.Fill(key, []byte("replaced"), 1, 1)
-					}
-				}
-			})
-		}
+		stop := startFillers(c, key, []byte("replaced"))
 		runtime.Gosched()
 		c.Committed(2)
 		c.Invalidate(key)
-		close(stop)
-		wg.Wait()
+		stop()
 		got, _, ok := c.Get(key)
 		c.Close()
 		require.False(t, ok, "served %q after the deletion committed", got)
@@ -722,29 +728,18 @@ func TestBranchCache_FillRacingCommittedDeletion(t *testing.T) {
 func TestBranchCache_FillRacingUnwindCommitted(t *testing.T) {
 	key := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
 	for range 2000 {
-		c := NewBranchCache(100)
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						c.Fill(key, []byte("dead"), 1, 1)
-					}
-				}
-			})
-		}
-		runtime.Gosched()
-		c.UnwindCommitted(10, 2)
-		for range 100 {
-			got, _, ok := c.Get(key)
-			require.False(t, ok, "served %q after the unwind committed", got)
-		}
-		close(stop)
-		wg.Wait()
+		func() {
+			c := NewBranchCache(100)
+			defer c.Close()
+			stop := startFillers(c, key, []byte("dead"))
+			defer stop()
+			runtime.Gosched()
+			c.UnwindCommitted(10, 2)
+			for range 100 {
+				got, _, ok := c.Get(key)
+				require.False(t, ok, "served %q after the unwind committed", got)
+			}
+		}()
 	}
 }
 

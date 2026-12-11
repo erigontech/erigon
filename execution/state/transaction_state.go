@@ -346,7 +346,7 @@ func (ts *TransactionState) Reset() {
 	ts.txIndex = 0
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.setVersionMap(NewVersionMap(nil))
 	ts.noConflictDetection = false
 	ts.noOrigins = false
@@ -413,8 +413,9 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	return ts
 }
 
-// ReleasePooled hands ts to the next NewPooled, or closes it when it grew too
-// large to keep.
+// ReleasePooled hands ts to the next NewPooled or AcquireExec, keeping its read-set
+// maps, or closes it when it grew too large to keep. Use it only when ts.reads never
+// escapes the state.
 func ReleasePooled(ts *TransactionState) {
 	if ts.journal == nil { // closed
 		return
@@ -430,7 +431,7 @@ func ReleasePooled(ts *TransactionState) {
 // parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
 // store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
-// extracted.
+// extracted, or with ReleasePooled when its reads never escape.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
 	ts, ok := tsPool.Get().(*TransactionState)
 	if !ok {
@@ -439,7 +440,7 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ts.stateReader = stateReader
 		ts.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
-	ts.blockNum, ts.txIndex = blockNum, txIndex
+	ts.WithTxContext(blockNum, txIndex)
 	if bs != nil {
 		ts.blockState = bs
 	}
@@ -477,7 +478,11 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	// instead of the empty set Reset installs. An executor run's reads escape into
 	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
 	if reuseReads {
-		reads.clearForReuse()
+		// Skipped after ResetCallIO, which already cleared and pruned the maps.
+		if reads.entries() > 0 {
+			reads.clearForReuse()
+		}
+		reads.access = nil
 		ts.reads = reads
 	}
 	// Reset only bumps the probe epoch; a pooled ts would collect every
@@ -699,10 +704,12 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		// read anchored on the destruct so a later funding write invalidates this
 		// reader. The destruct records a balance-clear write at this version (real
 		// SELFDESTRUCT and EIP-161 removal alike), so the read matches the cell and
-		// only a funding write bumps it. It is conflict-detection only — Empty on an
-		// absent account is not a real EVM balance access, so it stays out of the
-		// block access list.
-		if destructed, sdRes, ok := ts.readSelfDestructMemo(addr); ok && sdRes.resolved() && destructed {
+		// only a funding write bumps it. A balance read the tx already made is kept:
+		// it can be of a live balance a run of the destruct's tx left there. It is
+		// conflict-detection only — Empty on an absent account is not a real EVM
+		// balance access, so it stays out of the block access list.
+		_, seen := ts.reads.GetBalance(addr)
+		if destructed, sdRes, ok := ts.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
 			ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{
 				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true},
 			})
@@ -1748,10 +1755,10 @@ func (ts *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error
 	return incarnation, err
 }
 
-// Selfdestruct marks the given account as suicided. When preserveBalance is
-// false the account balance is burned (pre-EIP-6780/6780 behaviour); when true
-// the balance is left untouched (EIP-8246) and only cleared at finalization if
-// the account ends up empty.
+// Selfdestruct marks the account's code, storage and nonce for removal at
+// transaction finalization. If preserveBalance is false, it also clears the
+// balance immediately. Otherwise, the balance is preserved (EIP-8246), and
+// finalization removes the account only if it is empty.
 func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
@@ -1822,35 +1829,11 @@ func (ts *TransactionState) selfdestruct(addr accounts.Address, preserveBalance 
 var zeroBalance uint256.Int
 
 // ContractCreatedInTx reports whether the current transaction created a contract at addr.
+// Creating an account through a transfer or authorization does not set this marker.
 // The marker survives SELFDESTRUCT and is cleared if the creation is rolled back.
 func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ts.ownCreateContract(addr)
 	return created
-}
-
-// Used for EIP-6780
-func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
-	if !ts.createdThisTx(addr) {
-		return false, nil
-	}
-	code, err := ts.GetCode(addr)
-	if err != nil {
-		return false, err
-	}
-	_, delegated := types.ParseDelegation(code)
-	return !delegated, nil
-}
-
-// createdThisTx reports whether this transaction created the account: create
-// is the only writer of an AddressPath cell, and reverting a creation drops or
-// restores that write, so an own address write under a journal-dirty address is
-// exactly the newly-created signal.
-func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
-	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
-		return false
-	}
-	_, ok := ts.writes.GetAddress(addr)
-	return ok
 }
 
 // SetTransientState sets transient storage for a given account. It
@@ -1863,6 +1846,19 @@ func (ts *TransactionState) SetTransientState(addr accounts.Address, key *Transi
 // GetTransientState gets transient storage for a given account.
 func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
+}
+
+// ClearTransientStorage empties transient storage, as at the start of a transaction.
+func (ts *TransactionState) ClearTransientStorage() {
+	clear(ts.transientStorage)
+}
+
+// IsolateTransientStorage gives ts an empty transient storage and returns a function
+// that puts the previous one back, so a read-only call cannot change it.
+func (ts *TransactionState) IsolateTransientStorage() (restore func()) {
+	prev := ts.transientStorage
+	ts.transientStorage = newTransientStorage()
+	return func() { ts.transientStorage = prev }
 }
 
 // create records the creation of addr into the version map and journal.
@@ -2404,9 +2400,8 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 }
 
 // WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
-// returns it, so a per-tx state is created already positioned. Chain it onto a
-// constructor at the call site; it is the only way to set the context, which a state
-// otherwise carries unchanged from construction.
+// returns it. Chained onto a constructor it creates a per-tx state already positioned;
+// called on a live state it re-points that state to another transaction.
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction
@@ -2489,8 +2484,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.reads.access = nil
 	ts.recordAccess = true
 
@@ -2952,6 +2946,17 @@ func (ts *TransactionState) ResetIO() {
 	ts.dep = UnknownDep
 	ts.recordAccess = false
 	ts.stateReadErr = nil
+}
+
+// ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
+// replay: the read set keeps its maps for the next tx or for ReleasePooled.
+func (ts *TransactionState) ResetCallIO() {
+	reads := ts.reads
+	ts.ResetIO()
+	if reads.entries() <= maxPooledEntries {
+		reads.clearForReuse()
+		ts.reads = reads
+	}
 }
 
 // ResetReads clears tracked reads without affecting writes.

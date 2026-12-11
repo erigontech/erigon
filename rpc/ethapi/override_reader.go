@@ -82,7 +82,9 @@ func NewOverrideReader(base state.StateReader, overrides *StateOverrides) (*Over
 		if account.StateDiff != nil && len(*account.StateDiff) > 0 {
 			o.diff = internStorageOverride(*account.StateDiff)
 		}
-		resolved[addr] = o
+		if o.touchesAccount() {
+			resolved[addr] = o
+		}
 	}
 	return &OverrideReader{StateReader: base, accounts: resolved}, nil
 }
@@ -103,7 +105,7 @@ func (r *OverrideReader) ReadAccountData(address accounts.Address) (*accounts.Ac
 		return nil, err
 	}
 	o, ok := r.accounts[address]
-	if !ok || !o.touchesAccount() {
+	if !ok {
 		return base, nil
 	}
 	var account accounts.Account
@@ -133,7 +135,7 @@ func (r *OverrideReader) ReadAccountDataForDebug(address accounts.Address) (*acc
 }
 
 func (r *OverrideReader) HasAccount(address common.Address) (bool, error) {
-	if o, ok := r.accounts[accounts.InternAddress(address)]; ok && o.touchesAccount() {
+	if _, ok := r.accounts[accounts.InternAddress(address)]; ok {
 		return true, nil
 	}
 	return r.StateReader.HasAccount(address)

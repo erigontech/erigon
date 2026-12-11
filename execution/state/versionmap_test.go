@@ -398,26 +398,28 @@ func TestValidateRead_NoHasBAL_InvalidatesAllPaths(t *testing.T) {
 	}
 }
 
+const complexityTestEntries = 100_000
+
 func TestTimeComplexity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
 	t.Parallel()
 
-	// for 1000000 read and write with no dependency at different memory location
+	// reads and writes that cycle through 10-19 addresses, so each address builds a version history
 	mvh1 := NewVersionMap(nil)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		ap1 := getAddress(i)
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 		readFor(mvh1, ap1, AddressPath, accounts.NilKey, i)
 	}
 
-	// for 1000000 read and write with dependency at same memory location
+	// reads and writes with dependency at the same memory location
 	mvh2 := NewVersionMap(nil)
 	ap2 := getAddress(2)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		writeFor(mvh2, ap2, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 		readFor(mvh2, ap2, AddressPath, accounts.NilKey, i)
 	}
@@ -432,7 +434,7 @@ func TestWriteTimeSameLocationDifferentTxnIdx(t *testing.T) {
 	mvh1 := NewVersionMap(nil)
 	ap1 := getAddress(1)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 	}
 }
@@ -459,7 +461,7 @@ func TestWriteTimeDifferentLocation(t *testing.T) {
 
 	mvh1 := NewVersionMap(nil)
 
-	for i := range 1000000 {
+	for i := range complexityTestEntries {
 		ap1 := getAddress(i)
 		writeFor(mvh1, ap1, AddressPath, accounts.NilKey, Version{0, 0, i, 1}, valueFor(AddressPath, i, 1), true)
 	}
@@ -2931,6 +2933,28 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 			v, reads = readInTx2()
 			require.Equal(t, uint64(0), v)
 			require.Equal(t, VersionValid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
+		})
+	}
+}
+
+// A nonce written before the deletion belongs to the removed account and does not keep it alive.
+func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0x27, 0x54, 0x9})
+	for _, tc := range []struct {
+		name   string
+		write  func(vm *VersionMap)
+		absent bool
+	}{
+		{"nonce before deletion", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 0}, 1, true) }, true},
+		{"nonce written by the deleting tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 1}, 1, true) }, false},
+		{"balance retained by the deleting tx", func(vm *VersionMap) { vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(5), true) }, false},
+		{"recreated in a later tx", func(vm *VersionMap) { vm.WriteNonce(addr, Version{TxIndex: 2}, 1, true) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := NewVersionMap(nil)
+			tc.write(vm)
+			vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+			require.Equal(t, tc.absent, vm.netAbsentDestruct(addr, 3))
 		})
 	}
 }

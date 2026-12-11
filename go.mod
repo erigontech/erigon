@@ -1,17 +1,10 @@
 module github.com/erigontech/erigon
 
-go 1.26.8
+go 1.27.4
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
-replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261119062000-9d96f54458a3
-
-require (
-	github.com/erigontech/evmone_precompiles v0.26.0
-	github.com/erigontech/fastkeccak v1.1.1
-	github.com/erigontech/mdbx-go v0.43.1
-	github.com/erigontech/secp256k1 v1.4.1
-)
+replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261211015146-93dca474fced
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -25,11 +18,11 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/envpprof v1.5.0
-	github.com/anacrolix/generics v0.2.0
+	github.com/anacrolix/generics v0.3.0
 	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
-	github.com/anacrolix/missinggo/v2 v2.12.0
+	github.com/anacrolix/missinggo/v2 v2.13.0
 	github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1
-	github.com/anacrolix/torrent v1.63.0
+	github.com/anacrolix/torrent v1.65.1-0.20261209063452-0712c22f84a1
 	github.com/benesch/cgosymbolizer v0.0.0-20190515212042-bec6fe6e597b
 	github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
 	github.com/cenkalti/backoff/v4 v4.3.0
@@ -44,6 +37,10 @@ require (
 	github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
+	github.com/erigontech/evmone_precompiles v0.26.0
+	github.com/erigontech/fastkeccak v1.1.1
+	github.com/erigontech/mdbx-go v0.43.2
+	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
 	github.com/go-chi/chi/v5 v5.5.0
@@ -138,7 +135,7 @@ require (
 	github.com/anacrolix/missinggo v1.3.0 // indirect
 	github.com/anacrolix/missinggo/perf v1.0.0 // indirect
 	github.com/anacrolix/mmsg v1.0.1 // indirect
-	github.com/anacrolix/multiless v0.4.0 // indirect
+	github.com/anacrolix/multiless v0.5.0 // indirect
 	github.com/anacrolix/stm v0.5.0 // indirect
 	github.com/anacrolix/upnp v0.1.4 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect

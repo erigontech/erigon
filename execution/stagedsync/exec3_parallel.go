@@ -767,7 +767,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					h, txIO, blockBAL := lastHeader, applyResult.TxIO, applyResult.BAL
 					go func() {
 						defer close(balDone)
-						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.experimentalBAL, pe.cfg.dirs.DataDir, pe.logger)
+						computedBAL, balErr = bal.Process(blockBAL, h, built, txIO, isAmsterdam, pe.cfg.dirs.DataDir, pe.logger)
 					}()
 
 					// StartChange + NotifyAccumulator both run in the apply goroutine to
@@ -818,8 +818,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						failInfra(balErr)
 						continue
 					}
-					if (isAmsterdam || pe.cfg.experimentalBAL) && pe.cfg.balSink != nil {
-						pe.cfg.balSink(applyResult.BlockNum, computedBAL)
+					if tracer := pe.cfg.vmConfig.Tracer; tracer != nil && tracer.OnBlockAccessList != nil {
+						// Amsterdam already built and validated the BAL; otherwise build it
+						// from the execution so the tracer can observe it on any fork.
+						balForHook := computedBAL
+						if balForHook == nil {
+							balForHook = bal.Create(applyResult.BlockNum, built, txIO, pe.cfg.dirs.DataDir, pe.logger)
+						}
+						tracer.OnBlockAccessList(applyResult.BlockNum, balForHook)
 					}
 
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
@@ -3331,7 +3337,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 			// The final task's sets are recorded again at block end, so it is left to the block result.
 			finalIndex := be.tasks[len(be.tasks)-1].TxIndex
-			if (task.Rules().IsAmsterdam || pe.cfg.experimentalBAL) && be.tasks[0].TxIndex == -1 {
+			if task.Rules().IsAmsterdam && be.tasks[0].TxIndex == -1 {
 				applyResult.txIO = be.blockIO
 				applyResult.balSealed = min(task.Version().TxIndex+2, finalIndex+1)
 			}
@@ -3414,7 +3420,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					vio, err = bal.RederiveFromHistory(ctx, pe.cfg.chainConfig, pe.cfg.engine, pe.cfg.blockReader, applyTx, block, blockStartTxNum, pe.logger)
 				}
 				if err == nil {
-					_, err = bal.Process(be.balSidecar, header, nil, vio, true, false, pe.cfg.dirs.DataDir, pe.logger)
+					_, err = bal.Process(be.balSidecar, header, nil, vio, true, pe.cfg.dirs.DataDir, pe.logger)
 				}
 				if errors.Is(err, rules.ErrInvalidBlock) {
 					return be.invalidBlockResult(fmt.Errorf("block %d resumed mid-block: %w", be.blockNum, err)), nil
@@ -3449,65 +3455,62 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ts.SetVersion(finalVersion.Incarnation)
 			ts.StartAccessRecording()
 
-			if tt := finalTask; tt != nil {
-				// Syscalls share the main ts so their writes land in
-				// ts.VersionedWrites and reach finalizeWrites. A separate syscallIBS
-				// would strand those writes and never feed them to the commitment
-				// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
-				// changes a previously-untouched slot.
-				syscallIBS := ts
-				var chainTx kv.Tx = applyTx
-				if overlay := pe.doms.BlockOverlay(); overlay != nil {
-					chainTx = overlay.NewReadView(applyTx)
-				}
-				chainReader := consensuschain.NewReader(pe.cfg.chainConfig, chainTx, pe.cfg.blockReader, pe.logger)
-				getHash := protocol.GetHashFnFromChain(tt.Header, chainReader)
-
-				syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-					ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, syscallIBS, tt.Header, pe.cfg.engine, false, *pe.cfg.vmConfig, getHash)
-					if err != nil {
-						return nil, err
-					}
-					lastResult.Logs = append(lastResult.Logs, syscallIBS.GetRawLogs(tt.TxIndex)...)
-					return ret, err
-				}
-
-				_, finErr := pe.cfg.engine.Finalize(
-					pe.cfg.chainConfig, types.CopyHeader(tt.Header), ts, tt.Uncles, blockReceipts,
-					tt.Withdrawals, chainReader, syscall, false, pe.logger,
-				)
-				// A system-contract read can fail during Finalize and be applied as a
-				// zero value without surfacing through finErr; treat it as an
-				// infrastructure failure, not an invalid block.
-				if stateErr := ts.StateReadError(); stateErr != nil {
-					return be.operationalBlockResult(fmt.Errorf("can't finalize block %d: state read: %w", be.blockNum, stateErr)), nil
-				}
-				if finErr != nil {
-					return be.invalidBlockResult(fmt.Errorf("%w: can't finalize block %d: %w", rules.ErrInvalidBlock, be.blockNum, finErr)), nil
-				}
-
-				// Block-end logs belong to no receipt, so the per-tx publish loop,
-				// which indexes receipt logs only, never sees them. Carry them on the
-				// finalize result so the apply loop — now the sole sd.mem writer —
-				// indexes them; doing it here on the exec loop would race the apply
-				// loop on the NotThreadSafe inverted-index writer.
-				blockEndLogs = syscallIBS.GetRawLogs(tt.TxIndex)
-
-				be.blockIO.RecordReads(finalVersion, ts.Reads())
-
-				ivw, err := finalizedBlockWrites(ts, tt.Rules(), be.blockNum)
-				if err != nil {
-					return be.operationalBlockResult(err), nil
-				}
-				if !ivw.IsEmpty() {
-					be.blockIO.RecordWrites(finalVersion, ivw)
-					be.blockState.FlushWrites(ivw, true)
-				}
-
-				// A read-only versionMap-slice view over the finalize write-set.
-				finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
-				be.applyCount += finalizeWrites.Count()
+			// Syscalls share the main ts so their writes land in its write
+			// set and reach finalizedBlockWrites. A separate state
+			// would strand those writes and never feed them to the commitment
+			// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
+			// changes a previously-untouched slot.
+			var chainTx kv.Tx = applyTx
+			if overlay := pe.doms.BlockOverlay(); overlay != nil {
+				chainTx = overlay.NewReadView(applyTx)
 			}
+			chainReader := consensuschain.NewReader(pe.cfg.chainConfig, chainTx, pe.cfg.blockReader, pe.logger)
+			getHash := protocol.GetHashFnFromChain(finalTask.Header, chainReader)
+
+			syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
+				ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, ts, finalTask.Header, pe.cfg.engine, false, *pe.cfg.vmConfig, getHash)
+				if err != nil {
+					return nil, err
+				}
+				lastResult.Logs = append(lastResult.Logs, ts.GetRawLogs(finalTask.TxIndex)...)
+				return ret, err
+			}
+
+			_, finErr := pe.cfg.engine.Finalize(
+				pe.cfg.chainConfig, types.CopyHeader(finalTask.Header), ts, finalTask.Uncles, blockReceipts,
+				finalTask.Withdrawals, chainReader, syscall, false, pe.logger,
+			)
+			// A system-contract read can fail during Finalize and be applied as a
+			// zero value without surfacing through finErr; treat it as an
+			// infrastructure failure, not an invalid block.
+			if stateErr := ts.StateReadError(); stateErr != nil {
+				return be.operationalBlockResult(fmt.Errorf("can't finalize block %d: state read: %w", be.blockNum, stateErr)), nil
+			}
+			if finErr != nil {
+				return be.invalidBlockResult(fmt.Errorf("%w: can't finalize block %d: %w", rules.ErrInvalidBlock, be.blockNum, finErr)), nil
+			}
+
+			// Block-end logs belong to no receipt, so the per-tx publish loop,
+			// which indexes receipt logs only, never sees them. Carry them on the
+			// finalize result so the apply loop — now the sole sd.mem writer —
+			// indexes them; doing it here on the exec loop would race the apply
+			// loop on the NotThreadSafe inverted-index writer.
+			blockEndLogs = ts.GetRawLogs(finalTask.TxIndex)
+
+			be.blockIO.RecordReads(finalVersion, ts.Reads())
+
+			ivw, err := finalizedBlockWrites(ts, finalTask.Rules(), be.blockNum)
+			if err != nil {
+				return be.operationalBlockResult(err), nil
+			}
+			if !ivw.IsEmpty() {
+				be.blockIO.RecordWrites(finalVersion, ivw)
+				be.blockState.FlushWrites(ivw, true)
+			}
+
+			// A read-only versionMap-slice view over the finalize write-set.
+			finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
+			be.applyCount += finalizeWrites.Count()
 		}
 
 		// Send the finalize txResult; the apply loop folds its state writes and
@@ -3608,7 +3611,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			}
 			be.selfLoopDispatched[nextTx] = true
 			// The task is already fully configured at build (Index set; the shared
-			// BlockContext carries BlockState and DeferFinalization).
+			// BlockContext carries BlockState).
 			pe.dispatchPoolTask(be, be.tasks[nextTx])
 			budget--
 

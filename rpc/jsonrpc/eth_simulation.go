@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
@@ -39,15 +40,18 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -128,41 +132,67 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// checkOverrideKeys returns an error for a key of the JSON object that does not
-// name a field of t, or that names a field another key already names. Names
-// match case-insensitively, as in encoding/json. Repeated identical keys cannot
-// be seen here; encoding/json keeps the last one.
+// checkOverrideKeys runs checkKeys on the keys of a JSON object.
 func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(input, &keys); err != nil || keys == nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
 		return nil
 	}
-	seen := make(map[int]string)
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		field := -1
-		for i := range t.NumField() {
-			f := t.Field(i)
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if !f.IsExported() || name == "-" {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			if strings.EqualFold(key, name) {
-				field = i
-				break
-			}
+	return checkKeys(maps.Keys(members), t, what)
+}
+
+// checkKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
+	names := jsonFieldNames(t)
+	seen := make(map[string]string)
+	for _, key := range slices.Sorted(keys) {
+		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
+		if i < 0 {
+			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
 		}
-		if field < 0 {
-			return fmt.Errorf("unknown field %q in %s", key, what)
+		if prev, ok := seen[names[i]]; ok {
+			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
 		}
-		if prev, ok := seen[field]; ok {
-			return fmt.Errorf("keys %q and %q in %s name the same field", prev, key, what)
-		}
-		seen[field] = key
+		seen[names[i]] = key
 	}
 	return nil
+}
+
+func jsonFieldNames(t reflect.Type) []string {
+	var names []string
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			names = append(names, jsonFieldNames(ft)...)
+			continue
+		}
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// truncateKey bounds a client-supplied key quoted in an error, which is sent
+// back in the response.
+func truncateKey(key string) string {
+	const maxKeyLen = 64
+	if len(key) <= maxKeyLen {
+		return key
+	}
+	return key[:maxKeyLen] + "…"
 }
 
 // SimulatedBlockResult represents the result of the simulated calls for a single block (i.e. one SimulatedBlock).
@@ -322,6 +352,10 @@ func newSimulator(
 	evmCallTimeout time.Duration,
 	commitmentHistory bool,
 ) *simulator {
+	// A zero cap means no cap. Raising it here lets a zero budget mean only that it is used up.
+	if gasCap == 0 {
+		gasCap = math.MaxUint64 / 2
+	}
 	// The gas budget is intentionally shared across all simulated blocks (similar to eth_call's
 	// gas cap). Each call takes its receipt gas off it. Per-block gas limits are enforced
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
@@ -494,28 +528,36 @@ func (s *simulator) sanitizeCall(
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
-	// Determine the effective per-call gas cap: use globalGasCap if set, otherwise a large safety bound.
-	effectiveCap := globalGasCap
-	if effectiveCap == 0 {
-		effectiveCap = uint64(math.MaxUint64 / 2)
-	}
-
 	isAmsterdam := s.chainConfig.IsAmsterdam(blockContext.Time)
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam. With validation
+	// a call above the cap cannot be included in a block.
+	capped := s.validation && !isAmsterdam && s.chainConfig.IsOsaka(blockContext.Time)
 	if args.Gas == nil {
-		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
-		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
+		// Default to the largest gas the block can still include, capped by the request's gas cap.
+		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
+		if capped {
+			remaining = min(remaining, params.MaxTxnGasLimit)
+		}
 		args.Gas = (*hexutil.Uint64)(&remaining)
-	} else if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
-		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
-		args.Gas = (*hexutil.Uint64)(&globalGasCap)
+	} else if capped && uint64(*args.Gas) > params.MaxTxnGasLimit {
+		return &rpc.CustomError{
+			Message: fmt.Sprintf("%v: gas limit %d, cap %d", protocol.ErrGasLimitTooHigh, uint64(*args.Gas), params.MaxTxnGasLimit),
+			Code:    rpc.ErrCodeInvalidParams,
+		}
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
 	if err := protocol.CheckBlockGasInclusion(blockGas, executionContribution, stateContribution, 0); err != nil {
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
+	}
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards,
+	// to zero once the cap is used up (ToMessage reads a zero cap as no cap).
+	if globalGasCap < uint64(*args.Gas) {
+		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
+		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
 
 	if err := ethapi.ChainIDMismatch(args.ChainID, s.chainConfig.ChainID); err != nil {
@@ -560,6 +602,51 @@ type (
 	storageKeys   []accounts.StorageKey
 	keysByAccount map[accounts.Address]storageKeys
 )
+
+// writtenSlot returns the simulation's write of storage key k, empty if there is none: once a removal swept an
+// account's storage, only these writes hold values.
+func writtenSlot(sd *execctx.SharedDomains, k []byte) []byte {
+	enc, _, _ := sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
+	if enc == nil {
+		return []byte{}
+	}
+	return enc
+}
+
+// isSwept reports whether storage key k belongs to an account whose storage a removal swept.
+func isSwept(swept map[accounts.Address]struct{}, k []byte) bool {
+	if len(swept) == 0 {
+		return false
+	}
+	_, ok := swept[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]
+	return ok
+}
+
+// sweptStorageReader reads the storage of an account whose storage a removal swept from the simulation's writes only.
+type sweptStorageReader struct {
+	state.StateReader
+	swept map[accounts.Address]struct{}
+	sd    *execctx.SharedDomains
+}
+
+func (r sweptStorageReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+	if _, swept := r.swept[address]; !swept {
+		return r.StateReader.ReadAccountStorage(address, key)
+	}
+	enc := writtenSlot(r.sd, dbutils.GenerateStoragePlainKey(address.Value(), key.Value()))
+	var v uint256.Int
+	v.SetBytes(enc)
+	return v, len(enc) > 0, nil
+}
+
+func (r sweptStorageReader) ReadAccountCodeSegmentTo(address accounts.Address, from uint64, dst []byte) (bool, error) {
+	if segmentReader, ok := r.StateReader.(interface {
+		ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error)
+	}); ok {
+		return segmentReader.ReadAccountCodeSegmentTo(address, from, dst)
+	}
+	return false, nil
+}
 
 var _ state.StateWriter = (*diffTrackingWriter)(nil)
 
@@ -641,14 +728,24 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 			replaced[string(key)] = struct{}{}
 			return len(replaced) <= budget
 		}
-		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
-			return add(k), ctx.Err()
-		}); err != nil {
-			return err
-		}
-		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
-			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
+		_, swept := s.sweptStorage[addr]
+		if swept && dropsStorageSubtrees(sd) {
+			// The head slots are already hidden; the removal deletes only the slots written since that hold a value.
+			for _, loc := range s.touchedKeys[addr] {
+				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 && !add(k) {
+					break
+				}
+			}
+		} else {
+			if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
+				return add(k), ctx.Err()
+			}); err != nil {
 				return err
+			}
+			if !latest && !swept && len(replaced) <= budget {
+				if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
+					return err
+				}
 			}
 		}
 		if len(replaced) > budget {
@@ -744,17 +841,24 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
+	stateReader = sweptStorageReader{StateReader: stateReader, swept: s.sweptStorage, sd: sharedDomains}
 	// Create a custom block context and apply any custom block overrides
-	blockCtx := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
+	blockCtx, err := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
+	if err != nil {
+		return nil, nil, err
+	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
 	activePrecompiles := vm.ActivePrecompiledContracts(rules)
 
-	putDel := sharedDomains.AsPutDel(tx)
-	if !latest {
-		putDel = &historicalPutDel{TemporalPutDel: putDel, view: newSimulationTransactionStateReader(tx, sharedDomains, firstMinTxNum), touched: s.touchedKeys, sweptStorage: s.sweptStorage}
+	putDel := &simulationPutDel{
+		TemporalPutDel: sharedDomains.AsPutDel(tx),
+		view:           newSimulationTransactionStateReader(tx, sharedDomains, firstMinTxNum),
+		latest:         latest,
+		touched:        s.touchedKeys,
+		sweptStorage:   s.sweptStorage,
 	}
 	stateWriter := newDiffTrackingWriter(putDel, minTxNum, s.touchedKeys)
 	balMode := s.chainConfig.IsEIPEnabled(7928, header.Time)
@@ -790,7 +894,11 @@ func (s *simulator) simulateBlock(
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		cur.ResetIO()
+		if balMode {
+			cur.ResetIO() // balIO keeps the read set
+		} else {
+			cur.ResetCallIO()
+		}
 		return nil
 	}
 
@@ -819,17 +927,17 @@ func (s *simulator) simulateBlock(
 	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
 	// Logs of the pre-execution system calls are not returned and must not take a log index.
 	startState.ResetLogs()
 	startState.EndTransaction()
 	if err := recordPhase(startState); err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	state.ReleaseExec(startState)
+	state.ReleasePooled(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
@@ -841,7 +949,7 @@ func (s *simulator) simulateBlock(
 		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
@@ -849,10 +957,10 @@ func (s *simulator) simulateBlock(
 		callResults = append(callResults, *callResult)
 		callCur.EndTransaction()
 		if err := recordPhase(callCur); err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
-		state.ReleaseExec(callCur)
+		state.ReleasePooled(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -867,7 +975,7 @@ func (s *simulator) simulateBlock(
 		}
 	}
 	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
-	defer state.ReleaseExec(endState)
+	defer state.ReleasePooled(endState)
 	if s.traceTransfers {
 		endState.SetHooks(vmConfig.Tracer)
 	}
@@ -997,7 +1105,7 @@ func (s *simulator) computeSimulatedStateRoot(
 			// - commitmentAsOfTxNum = firstMinTxNum+1: trie branches from the base-parent commitment.
 			// - plainStateAsOfTxNum = firstMinTxNum: clean sibling accounts from the base-parent state.
 			sharedDomains.GetCommitmentContext().SetStateReader(
-				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum),
+				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum, s.sweptStorage),
 			)
 		}
 		stateRoot, err := sharedDomains.ComputeCommitment(ctx, tx, false, block.NumberU64(), commitTxNum, "eth_simulateV1", nil)
@@ -1037,10 +1145,6 @@ func (s *simulator) simulateCall(
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, s.evmCallTimeout)
 	defer cleanup()
 
-	// A zero budget would read as no cap below.
-	if s.gasBudget == 0 {
-		return nil, nil, nil, txValidationError(protocol.ErrGasLimitReached)
-	}
 	globalGasCap := s.gasBudget
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
@@ -1067,7 +1171,7 @@ func (s *simulator) simulateCall(
 		return nil, nil, nil, err
 	}
 	msg.SetDynamicFeeArgs(dynamicFeeArgs)
-	msg.SetCheckGas(false) // EIP-7825 gas cap does not apply to simulated calls (matches Geth SkipTransactionChecks)
+	msg.SetCheckGas(false) // sanitizeCall applies the EIP-7825 gas cap when validation is on
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
@@ -1227,7 +1331,7 @@ func txValidationError(err error) error {
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeInsufficientFunds}
 	case errors.Is(err, protocol.ErrIntrinsicGas):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeIntrinsicGas}
-	case errors.Is(err, protocol.ErrMaxInitCodeSizeExceeded):
+	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeMaxInitCodeSizeExceeded}
 	}
 	return &rpc.CustomError{
@@ -1252,7 +1356,7 @@ func clientLimitExceededError(message string) error {
 	return &rpc.CustomError{Message: message, Code: rpc.ErrCodeClientLimitExceeded}
 }
 
-// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1.
+// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1 and debug_intermediateRoots.
 //
 // WithHistory()=false enables PutBranch to write modified trie branches to sd.mem.
 // This is critical for multi-block simulations: after block N's ComputeCommitment,
@@ -1264,12 +1368,14 @@ func clientLimitExceededError(message string) error {
 // Read routing:
 //   - sd.GetMemBatch() hit (any domain): post-simulation value from previous or current block.
 //   - CommitmentDomain miss: GetAsOf at commitmentAsOfTxNum = base-parent commitment.
-//   - Other domains miss: GetAsOf at plainStateAsOfTxNum = base-parent account state.
+//   - Storage miss of a swept account: removed.
+//   - Other misses: GetAsOf at plainStateAsOfTxNum = base-parent account state.
 type simulationStateReader struct {
 	sd                  *execctx.SharedDomains
 	roTx                kv.TemporalTx
 	commitmentAsOfTxNum uint64
 	plainStateAsOfTxNum uint64
+	sweptStorage        map[accounts.Address]struct{}
 }
 
 func (r *simulationStateReader) WithHistory() bool { return false }
@@ -1281,6 +1387,9 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
+	if d == kv.StorageDomain && isSwept(r.sweptStorage, plainKey) {
+		return nil, kv.Step(asOf / stepSize), nil
+	}
 	if d == kv.CommitmentDomain {
 		asOf = r.commitmentAsOfTxNum
 	}
@@ -1292,19 +1401,19 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 }
 
 func (r *simulationStateReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
 }
 
-// CloneForWorker mirrors Clone. eth_simulation runs commitment single-threaded
+// CloneForWorker mirrors Clone. Both callers run commitment single-threaded
 // (no concurrent warmup), so worker metering isn't needed here.
 func (r *simulationStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
 }
 
 func (r *simulationStateReader) BindsWorkerTx() bool { return true }
 
-func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64) commitmentdb.StateReader {
-	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum}
+func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
+	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum, sweptStorage: sweptStorage}
 }
 
 // simulationTransactionStateReader is a state.StateReader for the 2nd+ block of an eth_simulateV1
@@ -1336,19 +1445,24 @@ func newSimulationTransactionStateReader(roTx kv.TemporalTx, sd *execctx.SharedD
 	}
 }
 
-// historicalPutDel writes a simulation on a historical block. SharedDomains resolves the previous
-// value of a write from the head state, so a write equal to head is dropped and a delete of a key
-// gone at head writes no tombstone: in both cases the next simulated block reads the base value.
-// It resolves the previous value from the simulation's own view instead.
-type historicalPutDel struct {
+// simulationPutDel writes a simulation. Once a removal swept an account's storage, its slots read as removed unless
+// the simulation wrote them later.
+// On a historical base, SharedDomains resolves the previous value of a write from the head state, so a write equal
+// to head is dropped and a delete of a key gone at head writes no tombstone: in both cases the next simulated block
+// reads the base value. It resolves the previous value from the simulation's own view instead.
+type simulationPutDel struct {
 	kv.TemporalPutDel
 	view         *simulationTransactionStateReader
+	latest       bool
 	touched      keysByAccount
 	sweptStorage map[accounts.Address]struct{}
 }
 
-func (p *historicalPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if prevVal != nil {
+func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
+	if domain == kv.StorageDomain && isSwept(p.sweptStorage, k) {
+		return writtenSlot(p.view.sd, k), nil
+	}
+	if prevVal != nil || p.latest {
 		return prevVal, nil
 	}
 	enc, err := p.view.getEncoded(domain, k)
@@ -1358,7 +1472,7 @@ func (p *historicalPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, er
 	return enc, err
 }
 
-func (p *historicalPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
+func (p *simulationPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
 	prevVal, err := p.prev(domain, k, prevVal)
 	if err != nil {
 		return err
@@ -1366,7 +1480,7 @@ func (p *historicalPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64
 	return p.TemporalPutDel.DomainPut(domain, k, v, txNum, prevVal)
 }
 
-func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
+func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
 	if domain == kv.AccountsDomain {
 		if err := p.DomainDel(kv.CodeDomain, k, txNum, nil); err != nil {
 			return err
@@ -1379,20 +1493,40 @@ func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	if err != nil {
 		return err
 	}
+	if domain == kv.AccountsDomain {
+		// The code and storage are removed above. SharedDomains would walk the stored slots again.
+		return p.view.sd.DeleteAccountNoCascade(p.view.roTx, k, txNum, prevVal)
+	}
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix also deletes the base block's slots: SharedDomains walks head storage only.
-func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil {
-		return err
-	}
+// DomainDelPrefix removes all of an account's storage. With commitment v3 only the slots the simulation wrote need a
+// tombstone: the trie drops the storage subtree and the readers see no other slot. The legacy trie needs a tombstone
+// for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
+func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
-		return nil
+		return p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
+	if dropsStorageSubtrees(p.view.sd) {
+		wipeStorageInCommitment(p.view.sd, address)
+		addr := address.Value()
+		for _, loc := range p.touched[address] {
+			k := dbutils.GenerateStoragePlainKey(addr, loc.Value())
+			if len(writtenSlot(p.view.sd, k)) == 0 {
+				continue
+			}
+			if err := p.DomainDel(kv.StorageDomain, k, txNum, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest {
+		return err
+	}
 	to, _ := kv.NextSubtree(prefix)
 	it, err := p.view.roTx.RangeAsOf(kv.StorageDomain, prefix, to, p.view.firstMinTxNum, order.Asc, kv.Unlim)
 	if err != nil {
@@ -1417,6 +1551,18 @@ func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 		}
 	}
 	return nil
+}
+
+// dropsStorageSubtrees reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// collects the updates that carry this flag.
+func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
+	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
+}
+
+// wipeStorageInCommitment makes the next commitment drop address's storage subtree.
+func wipeStorageInCommitment(sd *execctx.SharedDomains, address accounts.Address) {
+	addr := address.Value()
+	sd.GetCommitmentContext().GetUpdates().TouchPlainKey(string(addr[:]), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 }
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
@@ -1495,7 +1641,7 @@ func (r *simulationTransactionStateReader) SetTrace(_ bool, _ string) {}
 func (r *simulationTransactionStateReader) Trace() bool               { return false }
 func (r *simulationTransactionStateReader) TracePrefix() string       { return "" }
 
-func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64) commitmentdb.StateReader {
+func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
 	// Commitment is read from the temporary SharedDomains, account/storage/code values from the simulation's view.
 	// We use CommitmentReplayStateReader (not a plain SplitStateReader) so that Clone() only propagates the new tx to
 	// the commitment (temp DB) reader, keeping the plain state (main DB) reader pointing at the original outer-DB tx.
@@ -1504,7 +1650,7 @@ func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomain
 	return &commitmentdb.CommitmentReplayStateReader{
 		SplitStateReader: commitmentdb.NewCommitmentSplitStateReader(
 			commitmentdb.NewLatestStateReader(ttx, tsd, commitmentdb.LatestStateReaderOptions{}),
-			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum),
+			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum, sweptStorage),
 			false,
 		),
 	}
@@ -1526,7 +1672,7 @@ func (s *simulator) computeCommitmentFromStateHistory(
 	// - use a custom state reader which uses both the primary db (tx, sd) and temporary commitment db (ttx, tsd)
 	// - touch the keys registered by diffTrackingWriter during TransactionState flush
 	simBlockComputeCommitment := func(ctx context.Context, ttx kv.TemporalTx, tsd *execctx.SharedDomains) ([]byte, error) {
-		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum))
+		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum, s.sweptStorage))
 		storageFullKey := make([]byte, length.Addr+length.Hash)
 		for address, locations := range touched {
 			addrValue := address.Value()
@@ -1544,6 +1690,12 @@ func (s *simulator) computeCommitmentFromStateHistory(
 					return nil, err
 				}
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
+			}
+		}
+		if dropsStorageSubtrees(tsd) {
+			// The replay starts from the base block, so every storage the request removed is removed again.
+			for address := range s.sweptStorage {
+				wipeStorageInCommitment(tsd, address)
 			}
 		}
 

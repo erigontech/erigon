@@ -20,9 +20,9 @@
 package misc
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -163,25 +163,77 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
-func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions *[]types.Transaction) error {
+// ValidateBlobs checks the version and count of transaction blob hashes and compares them with
+// the expected hashes in commitment order. Pass a non-nil empty slice when there are no commitments.
+func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
 	if expectedBlobHashes == nil {
 		return ErrNilBlobHashes
 	}
-	actualBlobHashes := make([]common.Hash, 0, min(len(expectedBlobHashes), int(maxBlobsPerBlock)))
-	for _, txn := range *transactions {
-		for _, h := range txn.GetBlobHashes() {
-			if h[0] != kzg.BlobCommitmentVersionKZG {
-				return ErrInvalidVersionedHash
-			}
-			actualBlobHashes = append(actualBlobHashes, h)
+	hashErr, blockErr := validateBlobs(maxBlobsPerBlock, nil, expectedBlobHashes, transactions)
+	return cmp.Or(hashErr, blockErr)
+}
+
+// ValidatePayloadBlobs checks blob versions, the count limit and declared blob gas.
+// It compares expected hashes in transaction order. A nil list skips the comparison.
+// An empty, non-nil list requires zero blobs.
+//
+// hashErr means the lists differ and requires a null latestValidHash. blockErr
+// means the block itself is invalid and can be marked bad regardless of hashErr.
+func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
+	return validateBlobs(config.GetMaxBlobsPerBlock(headerTime), &blobGasUsed, expectedBlobHashes, transactions)
+}
+
+func ValidateBlobHashes(maxBlobsPerBlock uint64, expected, actual []common.Hash) error {
+	if expected == nil {
+		return ErrNilBlobHashes
+	}
+	v := blobHashValidator{expected: expected}
+	v.add(actual)
+	hashErr, blockErr := v.finish(maxBlobsPerBlock, nil)
+	return cmp.Or(hashErr, blockErr)
+}
+
+func validateBlobs(maxBlobsPerBlock uint64, blobGasUsed *uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) (hashErr, blockErr error) {
+	v := blobHashValidator{expected: expectedBlobHashes}
+	for _, txn := range transactions {
+		v.add(txn.GetBlobHashes())
+	}
+	return v.finish(maxBlobsPerBlock, blobGasUsed)
+}
+
+type blobHashValidator struct {
+	expected []common.Hash
+	count    int
+	hashErr  error
+	blockErr error
+}
+
+func (v *blobHashValidator) add(hashes []common.Hash) {
+	for _, h := range hashes {
+		if h[0] != kzg.BlobCommitmentVersionKZG {
+			v.blockErr = ErrInvalidVersionedHash
 		}
+		if v.count < len(v.expected) && h != v.expected[v.count] {
+			v.hashErr = ErrMismatchBlobHashes
+		}
+		v.count++
 	}
-	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
-		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
-		return ErrMaxBlobGasUsed
+}
+
+func (v *blobHashValidator) finish(maxBlobsPerBlock uint64, blobGasUsed *uint64) (hashErr, blockErr error) {
+	hashErr, blockErr = v.hashErr, v.blockErr
+	if v.expected != nil && v.count != len(v.expected) {
+		hashErr = ErrMismatchBlobHashes
 	}
-	if !reflect.DeepEqual(actualBlobHashes, expectedBlobHashes) {
-		return ErrMismatchBlobHashes
+	if blockErr != nil {
+		return hashErr, blockErr
 	}
-	return nil
+	if uint64(v.count) > maxBlobsPerBlock {
+		log.Debug("Block exceeds blob count limit", "blobs", v.count, "maxBlobsPerBlock", maxBlobsPerBlock)
+		return hashErr, ErrMaxBlobGasUsed
+	}
+	if want := GetBlobGasUsed(v.count); blobGasUsed != nil && *blobGasUsed != want {
+		return hashErr, fmt.Errorf("blobGasUsed by execution: %d, in header: %d", want, *blobGasUsed)
+	}
+	return hashErr, nil
 }

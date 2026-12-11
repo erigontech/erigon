@@ -636,11 +636,10 @@ func executeParallelWithCheck(tb testing.TB, pe *parallelExecutor, tasks []*test
 			Number:   *uint256.NewInt(1),
 			GasLimit: 30_000_000,
 		},
-		Txs:               txs,
-		Config:            pe.cfg.chainConfig,
-		Engine:            pe.cfg.engine,
-		Logger:            pe.logger,
-		DeferFinalization: true,
+		Txs:    txs,
+		Config: pe.cfg.chainConfig,
+		Engine: pe.cfg.engine,
+		Logger: pe.logger,
 	}
 
 	installReplay(pe, tasks)

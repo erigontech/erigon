@@ -156,17 +156,12 @@ func generateByteArrayLenDouble(buffer []byte, pos int, l int) int {
 type RlpSerializable interface {
 	ToDoubleRLP(io.Writer, []byte) error
 	DoubleRLPLen() int
-	RawBytes() []byte
 }
 
 type RlpSerializableBytes []byte
 
 func (b RlpSerializableBytes) ToDoubleRLP(w io.Writer, prefixBuf []byte) error {
 	return encodeBytesAsRlpToWriter(b, w, prefixBuf)
-}
-
-func (b RlpSerializableBytes) RawBytes() []byte {
-	return b
 }
 
 func (b RlpSerializableBytes) DoubleRLPLen() int {
@@ -180,10 +175,6 @@ type RlpEncodedBytes []byte
 
 func (b RlpEncodedBytes) ToDoubleRLP(w io.Writer, prefixBuf []byte) error {
 	return EncodeString(b, w, prefixBuf)
-}
-
-func (b RlpEncodedBytes) RawBytes() []byte {
-	return b
 }
 
 func (b RlpEncodedBytes) DoubleRLPLen() int {

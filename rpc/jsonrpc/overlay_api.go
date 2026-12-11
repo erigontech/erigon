@@ -195,9 +195,6 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, err
 	}
 
-	statedb := state.NewVersionedBlock(stateReader)
-	defer statedb.Close()
-
 	header := block.HeaderNoCopy()
 	if header == nil {
 		return nil, fmt.Errorf("block %d(%x) not found", blockNum, block.Hash())
@@ -209,9 +206,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	rules := blockCtx.Rules(chainConfig)
 
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
-	bs, reader := statedb.BlockState(), statedb.StateReader()
-	cur := state.AcquireExec(reader, bs, blockNum, transactionIndex)
-	defer state.ReleaseExec(cur)
+	cur := state.AcquireExec(stateReader, nil, blockNum, transactionIndex)
+	defer state.ReleasePooled(cur)
 
 	msg, err := creationTx.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
@@ -517,44 +513,42 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			// Unlimited per-transaction allowances must not exhaust the block pool.
 			gp.Reset(math.MaxUint64, math.MaxUint64)
 		}
-		cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
-		// Each tx's logs take their block-wide index from the running block count the
-		// finished transactions left in the shared store.
-		firstLogIndex := bs.Receipts().LogIndex()
-		txCtx = protocol.NewEVMTxContext(msg)
-		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
-		evm.SetPrecompiles(precompiles)
-		storeEVM(evm)
+		txLogs, err := func() (types.Logs, error) {
+			cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
+			defer state.ReleasePooled(cur)
+			// Each tx's logs take their block-wide index from the running block count the
+			// finished transactions left in the shared store.
+			firstLogIndex := bs.Receipts().LogIndex()
+			txCtx = protocol.NewEVMTxContext(msg)
+			evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
+			evm.SetPrecompiles(precompiles)
+			storeEVM(evm)
 
-		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, relaxedReplay /* gasBailout */, api.engine())
+			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, relaxedReplay /* gasBailout */, api.engine()); err != nil {
+				return nil, err
+			}
+			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+				return nil, err
+			}
+			if evm.Cancelled() {
+				return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
+			}
+
+			// Execution has already removed reverted logs. Collect the surviving logs
+			// independently of transaction status, as receipt construction does.
+			txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
+			txLogs.Reindex(firstLogIndex)
+			return txLogs, nil
+		}()
 		if err != nil {
-			state.ReleaseExec(cur)
 			log.Error(err.Error())
 			return nil, err
 		}
-
-		if err = ethapi.FinalizeCallTx(cur, rules); err != nil {
-			state.ReleaseExec(cur)
-			log.Error(err.Error())
-			return nil, err
-		}
-
-		if evm.Cancelled() {
-			state.ReleaseExec(cur)
-			log.Error("EVM cancelled")
-			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
-		}
-
-		// Execution has already removed reverted logs. Collect the surviving logs
-		// independently of transaction status, as receipt construction does.
-		txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
-		txLogs.Reindex(firstLogIndex)
 		for _, l := range txLogs {
 			l.TxIndex = hexutil.Uint(idx)
 		}
 		log.Debug("[replayBlock]", "len(txLogs)", len(txLogs), "transactionHash", txn.Hash())
 		blockLogs = append(blockLogs, txLogs...)
-		state.ReleaseExec(cur)
 	}
 	return blockLogs, nil
 }

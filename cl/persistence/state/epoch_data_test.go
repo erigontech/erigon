@@ -122,7 +122,7 @@ func TestValidateEpochDataWordRejectsMalformedFrames(t *testing.T) {
 		require.Error(t, ValidateEpochDataWord(encode(t), clparams.FuluVersion, nil))
 	})
 	t.Run("unsupported version", func(t *testing.T) {
-		require.Error(t, ValidateEpochDataWord(encode(t), clparams.HezeVersion+1, &cfg))
+		require.Error(t, ValidateEpochDataWord(encode(t), clparams.HighestStateVersion+1, &cfg))
 	})
 }
 
@@ -143,6 +143,8 @@ func TestEpochDataDeserializeAcceptsFuluLookahead(t *testing.T) {
 
 	got := &EpochData{Version: clparams.FuluVersion, BeaconConfig: &cfg}
 	require.NoError(t, got.Deserialize(&buf))
+	require.Equal(t, want.ProposerLookahead.Bytes(), got.ProposerLookahead.Bytes())
+	want.ProposerLookahead, got.ProposerLookahead = nil, nil
 	require.Equal(t, want, got)
 }
 

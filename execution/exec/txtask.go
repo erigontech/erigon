@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -179,12 +178,10 @@ type BlockContext struct {
 	Engine rules.Engine
 	Logger log.Logger
 
-	// DeferFinalization selects the parallel execution mode: fee calculation and
-	// PostApplyMessage are deferred to the apply loop and the read-dependency verdict
-	// is carried out of Execute.
-	DeferFinalization bool
 	// BlockState is the block's shared store the per-run state is constructed over,
-	// or nil for a standalone run that uses a private store.
+	// or nil for a standalone run that uses a private store. A non-nil BlockState
+	// selects the parallel execution mode: fee calculation and PostApplyMessage are
+	// deferred to the apply loop and the read-dependency verdict is carried out of Execute.
 	BlockState *state.BlockState
 
 	rules *chain.Rules
@@ -196,8 +193,7 @@ type TxTask struct {
 	TxNum   uint64
 	TxIndex int // -1 for block initialisation
 
-	Tracer *calltracer.CallTracer
-	Trace  bool
+	Trace bool
 
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
@@ -393,7 +389,7 @@ func (t *TxTask) Version() state.Version {
 // BlockStartTxNum reads only the task's stable identity, so the coordinator can
 // call it on an in-flight task without racing the worker's Incarnation bumps.
 func (t *TxTask) BlockStartTxNum() uint64 {
-	return t.TxNum - uint64(t.TxIndex+1)
+	return state.Version{TxNum: t.TxNum, TxIndex: t.TxIndex}.BlockStartTxNum()
 }
 
 func (t *TxTask) Dependencies() []int {
@@ -426,15 +422,12 @@ func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
 
 // Reset configures evm/ts for this task. The per-run state is acquired already bound to
 // this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
-func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *calltracer.CallTracer) error {
+func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState) error {
 	if t.TxIndex == -1 {
 		evm.Context.GetHash = t.EvmBlockContext.GetHash
 	}
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
-		var vmCfg vm.Config
-		if callTracer != nil {
-			vmCfg.Tracer = callTracer.Tracer().Hooks
-		}
+		vmCfg := vm.Config{Tracer: t.TracingHooks()}
 		msg, err := t.TxMessage()
 		if err != nil {
 			return err
@@ -445,6 +438,7 @@ func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *call
 			txContext = protocol.NewEVMTxContext(msg)
 		}
 		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ts, vmCfg, t.Rules())
+		evm.RecordTraceAddresses()
 	}
 
 	if t.BlockState != nil {
@@ -475,7 +469,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 ) *TxResult {
 	var result TxResult
 
-	if t.DeferFinalization {
+	if t.BlockState != nil {
 		// Don't run PostApplyMessage during the state transition; the apply loop
 		// handles it in finalize.
 		postApplyMessage := evm.Context.PostApplyMessage
@@ -551,9 +545,9 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			var applyErr error
 
 			switch {
-			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
+			case t.BlockState != nil && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
-			case t.DeferFinalization:
+			case t.BlockState != nil:
 				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
@@ -601,7 +595,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}
 	}
 
-	if t.DeferFinalization {
+	if t.BlockState != nil {
 		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
 		// mid-execution-changed value and must re-execute once that predecessor commits
 		// — a scheduler verdict, not an execution error.
