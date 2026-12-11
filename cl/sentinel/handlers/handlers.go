@@ -237,6 +237,15 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 	}
 }
 
+// replyInvalidRequestOnDecodeErr answers a request that failed to decode with InvalidRequest. Any other error, such as a
+// reset stream, is returned so that the stream is reset.
+func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
+	if errors.Is(err, ssz_snappy.ErrDecode) {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+	}
+	return err
+}
+
 // consumeRateLimit consumes additional rate-limit tokens for a batch request.
 // Handlers estimate cost from the request before reading or building responses,
 // excluding the admission token already consumed by the stream wrapper.

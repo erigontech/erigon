@@ -52,10 +52,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, version); err != nil {
-		if errors.Is(err, ssz_snappy.ErrDecode) {
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		}
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	maxPayloads := c.beaconConfig.MaxRequestPayloadsLimit()
@@ -303,10 +300,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	// Decode request: List[Root, MAX_REQUEST_PAYLOADS]
 	var req solid.HashListSSZ = solid.NewHashList(int(maxPayloads))
 	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, clparams.Phase0Version, maxPayloads*length.Hash); err != nil {
-		if errors.Is(err, ssz_snappy.ErrDecode) {
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		}
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	if req.Length() == 0 {
