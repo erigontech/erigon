@@ -17,10 +17,13 @@
 package stagedsync
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,6 +160,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	// 2. Require stage_exec > 0: means has enough state-history
 	var execProgress uint64
 	var startBlock, endBlock uint64
+	var pending map[string][]byte
 	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
 		execProgress, err = stages.GetStageProgress(tx, stages.Execution)
 		if err != nil {
@@ -175,7 +179,15 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		if !ok {
 			panic(ok)
 		}
-		return nil
+		lastTxNum, err := txNumsReader.Max(ctx, tx, startBlock)
+		if err != nil {
+			return err
+		}
+		if fromTxNum >= lastTxNum {
+			startBlock++
+		}
+		pending, err = pendingBackfills(tx, cfg.Produce.names())
+		return err
 	}); err != nil {
 		return err
 	}
@@ -186,7 +198,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 
 	log.Info("SpawnCustomTrace", "startBlock", startBlock, "endBlock", endBlock)
 	batchSize := uint64(50_000)
-	for startBlock < endBlock {
+	for startBlock <= endBlock {
 		to := min(endBlock+1, startBlock+batchSize)
 		if err := customTraceBatchProduce(ctx, cfg.Produce, cfg.ExecArgs, cfg.db, cfg.maxReorgDepth, startBlock, to, "custom_trace", logger); err != nil {
 			return err
@@ -234,7 +246,21 @@ Loop:
 		}
 	}
 
-	return nil
+	return cfg.db.Update(ctx, func(tx kv.RwTx) error {
+		for name, gen := range pending {
+			cur, err := tx.GetOne(kv.DatabaseInfo, backfillKey(name))
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(cur, gen) {
+				continue // reset again since this run started
+			}
+			if err := tx.Delete(kv.DatabaseInfo, backfillKey(name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // stage_custom_trace input range is block based, and not txNum based.
@@ -526,6 +552,12 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 			return err
 		}
 	}
+	gen := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano()))
+	for _, name := range produce.names() {
+		if err := tx.Put(kv.DatabaseInfo, backfillKey(name), gen); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -536,4 +568,56 @@ func newCustomTraceSharedDomains(ctx context.Context, db kv.TemporalRwDB, tx kv.
 	}
 	doms.EnableParaTrieDB(db)
 	return doms, nil
+}
+
+// customTraceBackfill prefixes the kv.DatabaseInfo key of each domain that `stage_custom_trace --reset` cleared,
+// until `stage_custom_trace` reaches the end for it: until then its DB rows start below a gap in its files, which
+// build and prune do not handle. The value is the reset's generation, so a run clears only the reset it rebuilt.
+var customTraceBackfill = []byte("custom_trace.backfill.")
+
+func backfillKey(domain string) []byte { return append(slices.Clone(customTraceBackfill), domain...) }
+
+// pendingBackfills returns the reset generation of each of names whose backfill has not reached the end.
+func pendingBackfills(tx kv.Getter, names []string) (map[string][]byte, error) {
+	pending := map[string][]byte{}
+	for _, name := range names {
+		gen, err := tx.GetOne(kv.DatabaseInfo, backfillKey(name))
+		if err != nil {
+			return nil, err
+		}
+		if len(gen) > 0 {
+			pending[name] = slices.Clone(gen)
+		}
+	}
+	return pending, nil
+}
+
+// CheckCustomTraceFinished refuses to start while a backfill after `stage_custom_trace --reset` has not reached the end.
+func CheckCustomTraceFinished(tx kv.Getter) error {
+	all := Produce{ReceiptDomain: true, RCacheDomain: true, LogAddr: true, LogTopic: true, TraceFrom: true, TraceTo: true}.names()
+	pending, err := pendingBackfills(tx, all)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	var names []string
+	for _, name := range all {
+		if _, ok := pending[name]; ok {
+			names = append(names, name)
+		}
+	}
+	domains := strings.Join(names, ",")
+	return fmt.Errorf("%s backfill not finished: run integration stage_custom_trace --domain=%s", domains, domains)
+}
+
+func (p Produce) names() []string {
+	var names []string
+	for _, d := range []struct {
+		on   bool
+		name fmt.Stringer
+	}{{p.ReceiptDomain, kv.ReceiptDomain}, {p.RCacheDomain, kv.RCacheDomain}, {p.LogAddr, kv.LogAddrIdx}, {p.LogTopic, kv.LogTopicIdx}, {p.TraceFrom, kv.TracesFromIdx}, {p.TraceTo, kv.TracesToIdx}} {
+		if d.on {
+			names = append(names, d.name.String())
+		}
+	}
+	return names
 }
