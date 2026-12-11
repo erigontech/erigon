@@ -1498,7 +1498,12 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		getOpts = getOpts.WithBranchCache()
 	}
 	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
-	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
+	knowsCodeHash := willFill && len(opts.codeHash) == len(common.Hash{})
+	fillsCode := knowsCodeHash
+	if knowsCodeHash && !opts.hashFromMem {
+		// The size layer is the doorkeeper: code read only once is never copied into the cache.
+		_, fillsCode = view.GetCodeSizeByHash(opts.codeHash)
+	}
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)
 	}
@@ -1529,6 +1534,10 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 			v = bytes.Clone(v)
 		case fillsCode:
 			v = fillView.FillCode(k, v, opts.codeHash, readTxNum)
+		case knowsCodeHash:
+			if len(v) > 0 {
+				fillView.FillCodeSize(opts.codeHash, len(v), readTxNum)
+			}
 		default:
 			fillView.Fill(domain, k, v, readTxNum)
 		}
