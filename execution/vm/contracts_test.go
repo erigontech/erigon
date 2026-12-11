@@ -826,6 +826,14 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 	require.True(t, ok)
 }
 
+func modExpInput(base, exp, mod []byte) []byte {
+	in := make([]byte, 96, 96+len(base)+len(exp)+len(mod))
+	binary.BigEndian.PutUint64(in[24:32], uint64(len(base)))
+	binary.BigEndian.PutUint64(in[56:64], uint64(len(exp)))
+	binary.BigEndian.PutUint64(in[88:96], uint64(len(mod)))
+	return append(append(append(in, base...), exp...), mod...)
+}
+
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
 func FuzzModExpMatchesBigInt(f *testing.F) {
 	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
@@ -859,12 +867,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		if len(base) > 512 || len(exp) > 512 || len(mod) > 512 {
 			return
 		}
-		input := make([]byte, 96, 96+len(base)+len(exp)+len(mod))
-		binary.BigEndian.PutUint64(input[24:32], uint64(len(base)))
-		binary.BigEndian.PutUint64(input[56:64], uint64(len(exp)))
-		binary.BigEndian.PutUint64(input[88:96], uint64(len(mod)))
-		input = append(append(append(input, base...), exp...), mod...)
-		got, err := p.Run(input)
+		got, err := p.Run(modExpInput(base, exp, mod))
 		require.NoError(t, err)
 		want := make([]byte, len(mod))
 		if m := new(big.Int).SetBytes(mod); m.Sign() > 0 {

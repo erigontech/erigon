@@ -21,7 +21,6 @@ package vm
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math/big"
 	"strings"
@@ -232,16 +231,9 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 }
 
 func BenchmarkModExpKnownPrimes(b *testing.B) {
-	input := func(base, exp, mod []byte) []byte {
-		in := make([]byte, 96, 96+len(base)+len(exp)+len(mod))
-		binary.BigEndian.PutUint64(in[24:32], uint64(len(base)))
-		binary.BigEndian.PutUint64(in[56:64], uint64(len(exp)))
-		binary.BigEndian.PutUint64(in[88:96], uint64(len(mod)))
-		return append(append(append(in, base...), exp...), mod...)
-	}
 	inverse := func(p *big.Int, pad int) []byte {
 		mod := append(make([]byte, pad), p.Bytes()...)
-		return input(bytes.Repeat([]byte{0xa7}, 32), new(big.Int).Sub(p, big.NewInt(2)).Bytes(), mod)
+		return modExpInput(bytes.Repeat([]byte{0xa7}, 32), new(big.Int).Sub(p, big.NewInt(2)).Bytes(), mod)
 	}
 	cases := []struct {
 		name  string
@@ -255,8 +247,8 @@ func BenchmarkModExpKnownPrimes(b *testing.B) {
 		{"secp256k1_n", inverse(secp256k1fr.Modulus(), 0)},
 		{"p256_p", inverse(p256fp.Modulus(), 0)},
 		{"p256_n", inverse(p256fr.Modulus(), 0)},
-		{"other_odd_32", input(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), bytes.Repeat([]byte{0xc5}, 32))},
-		{"exp3_32", input(bytes.Repeat([]byte{0xa7}, 32), []byte{3}, bytes.Repeat([]byte{0xc5}, 32))},
+		{"other_odd_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), bytes.Repeat([]byte{0xc5}, 32))},
+		{"exp3_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), []byte{3}, bytes.Repeat([]byte{0xc5}, 32))},
 	}
 	p := &bigModExp{eip2565: true, osaka: true}
 	for _, tc := range cases {

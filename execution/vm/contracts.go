@@ -618,44 +618,27 @@ var (
 // modExpInversions are 256-bit primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
 // mod p is the inverse of base for a prime p, and 0 for base 0. PLONK verifiers invert BN254 scalars this way.
 var modExpInversions = []modExpInversion{
-	newModExpInversion[bn254fr.Element](bn254fr.Modulus()),
-	newModExpInversion[bn254fp.Element](bn254fp.Modulus()),
-	newModExpInversion[fr.Element](fr.Modulus()),
-	newModExpInversion[secp256k1fp.Element](secp256k1fp.Modulus()),
-	newModExpInversion[secp256k1fr.Element](secp256k1fr.Modulus()),
-	newModExpInversion[p256fp.Element](p256fp.Modulus()),
-	newModExpInversion[p256fr.Element](p256fr.Modulus()),
+	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(bn254fp.Modulus(), func(b []byte) [32]byte { var x bn254fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(fr.Modulus(), func(b []byte) [32]byte { var x fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(secp256k1fp.Modulus(), func(b []byte) [32]byte { var x secp256k1fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(secp256k1fr.Modulus(), func(b []byte) [32]byte { var x secp256k1fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(p256fp.Modulus(), func(b []byte) [32]byte { var x p256fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(p256fr.Modulus(), func(b []byte) [32]byte { var x p256fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
 }
 
 type modExpInversion struct {
 	mod, exp []byte
-	inverse  func(dst, base []byte)
+	inverse  func(base []byte) [32]byte
 }
 
-type invertible[E any] interface {
-	*E
-	SetBytes([]byte) *E
-	Inverse(*E) *E
-	Bytes() [32]byte
-}
-
-func newModExpInversion[E any, P invertible[E]](p *big.Int) modExpInversion {
-	return modExpInversion{
-		mod: p.Bytes(),
-		exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(),
-		inverse: func(dst, base []byte) {
-			var x E
-			P(&x).SetBytes(base)
-			P(&x).Inverse(&x)
-			out := P(&x).Bytes()
-			copy(dst[len(dst)-len(out):], out[:])
-		},
-	}
+func newModExpInversion(p *big.Int, inverse func(base []byte) [32]byte) modExpInversion {
+	return modExpInversion{mod: p.Bytes(), exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(), inverse: inverse}
 }
 
 // modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
 // ignoring leading zero bytes.
-func modExpInverse(exp, mod []byte) func(dst, base []byte) {
+func modExpInverse(exp, mod []byte) func(base []byte) [32]byte {
 	mod = bytes.TrimLeft(mod, "\x00")
 	if len(mod) != 32 {
 		return nil
@@ -728,7 +711,8 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
 	case inverse != nil:
-		inverse(result, base)
+		out := inverse(base)
+		copy(result[modLen-32:], out[:])
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
