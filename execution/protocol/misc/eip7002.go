@@ -17,9 +17,6 @@
 package misc
 
 import (
-	"fmt"
-	"slices"
-
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -28,21 +25,5 @@ import (
 
 // See https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7002.md#system-call
 func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.TransactionState, withdrawalRequestAddress accounts.Address) (*types.FlatRequest, error) {
-	codeSize, err := state.GetCodeSize(withdrawalRequestAddress)
-	if err != nil {
-		return nil, err
-	}
-	if codeSize == 0 {
-		return nil, fmt.Errorf("[EIP-7002] Syscall failure: Empty Code at WithdrawalRequestAddress=%x", withdrawalRequestAddress)
-	}
-
-	res, err := syscall(withdrawalRequestAddress, nil)
-	if err != nil {
-		return nil, fmt.Errorf("[EIP-7002] Unprecedented Syscall failure WithdrawalRequestAddress=%x error=%s", withdrawalRequestAddress, err.Error())
-	}
-	if res != nil {
-		// Just append the contract output
-		return &types.FlatRequest{Type: types.WithdrawalRequestType, RequestData: slices.Clone(res)}, nil
-	}
-	return nil, nil
+	return dequeueRequests(syscall, state, withdrawalRequestAddress, types.WithdrawalRequestType, 7002, "WithdrawalRequestAddress=")
 }
