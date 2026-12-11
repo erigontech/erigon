@@ -78,6 +78,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil
 }
@@ -89,6 +90,10 @@ func gossipMessageHasPriority(m *pubsub.Message) bool {
 
 // maxSubscriptionsPerRPC is above what an honest peer sends for all subnets of two fork digests.
 const maxSubscriptionsPerRPC = 500
+
+// maxOutboundSubscriptionsPerRPC keeps each RPC under the limit of peers that ignore the subscriptions of an RPC above
+// twice their topic count per fork. Every fork has at least 69 topics.
+const maxOutboundSubscriptionsPerRPC = 128
 
 // gossipTopicNames lists every gossip topic name. Gossipsub keeps each topic a peer subscribes to until it
 // disconnects, so the accepted set has to be finite. A topic missing here can be neither joined nor seen from peers.
