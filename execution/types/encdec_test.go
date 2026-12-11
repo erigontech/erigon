@@ -722,7 +722,7 @@ type storedReceiptRLP struct {
 }
 
 // TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
-// encoding of storedReceiptRLP, the stored layout DecodeRLP reads.
+// encoding of storedReceiptRLP, the stored layout DecodeRLP reads, and decodes the bytes back.
 func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 	tr := NewTRand()
 
@@ -741,6 +741,7 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 	zeros := &Receipt{Type: DynamicFeeTxType}
 	emptyLogs := tr.RandReceipt()
 	emptyLogs.Logs = Logs{}
+	emptyLogs.FirstLogIndexWithinBlock = 7
 	// RLP prefix edges: short/long strings and lists, integer byte-length boundaries.
 	prefixEdges := &Receipt{Type: BlobTxType, Logs: Logs{
 		{Address: tr.RandAddress(), Data: tr.RandBytes(55)},
@@ -776,36 +777,9 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, want, got.Bytes())
-		})
-	}
-}
-
-func TestReceiptForStorageRoundTrip(t *testing.T) {
-	tr := NewTRand()
-
-	failed := tr.RandReceipt()
-	failed.PostState = nil
-	failed.Status = ReceiptStatusFailed
-
-	success := tr.RandReceipt()
-	success.PostState = nil
-	success.Status = ReceiptStatusSuccessful
-
-	noLogs := tr.RandReceipt()
-	noLogs.Logs = Logs{}
-	noLogs.FirstLogIndexWithinBlock = 7
-
-	emptyLog := tr.RandReceipt()
-	emptyLog.Logs = Logs{{Address: tr.RandAddress()}}
-
-	for i, r := range []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog} {
-		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
-			var buf bytes.Buffer
-			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&buf))
 
 			var dec ReceiptForStorage
-			require.NoError(t, rlp.DecodeBytes(buf.Bytes(), &dec))
-
+			require.NoError(t, rlp.DecodeBytes(got.Bytes(), &dec))
 			require.Equal(t, r.Type, dec.Type)
 			require.Equal(t, r.PostState, dec.PostState)
 			require.Equal(t, r.Status, dec.Status)
