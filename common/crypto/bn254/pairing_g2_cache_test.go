@@ -18,7 +18,6 @@ package bn254
 
 import (
 	"math/big"
-	"slices"
 	"sync"
 	"testing"
 
@@ -38,8 +37,8 @@ func TestUnmarshalPairingG2Concurrent(t *testing.T) {
 	inputs := make([][]byte, len(points))
 	for k := range points {
 		points[k].ScalarMultiplication(&g2, big.NewInt(int64(k+2)))
-		x1, x0, y1, y0 := points[k].X.A1.Bytes(), points[k].X.A0.Bytes(), points[k].Y.A1.Bytes(), points[k].Y.A0.Bytes()
-		inputs[k] = slices.Concat(x1[:], x0[:], y1[:], y0[:])
+		b := points[k].RawBytes()
+		inputs[k] = b[:]
 	}
 	var wg sync.WaitGroup
 	for w := range 4 {
@@ -55,4 +54,31 @@ func TestUnmarshalPairingG2Concurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// Concurrent hits on one entry share the lines it publishes.
+func TestUnmarshalPairingG2SharedLines(t *testing.T) {
+	_, _, _, g2 := bn254.Generators()
+	for k := range int64(16) {
+		var q bn254.G2Affine
+		q.ScalarMultiplication(&g2, big.NewInt(60001+k))
+		input := q.RawBytes()
+		_, _, err := UnmarshalPairingG2(input[:])
+		require.NoError(t, err)
+		var results [32]*G2Lines
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := range results {
+			wg.Go(func() {
+				<-start
+				_, results[w], _ = UnmarshalPairingG2(input[:])
+			})
+		}
+		close(start)
+		wg.Wait()
+		for _, lines := range results {
+			require.NotNil(t, lines)
+			require.Same(t, results[0], lines, "point %d", k)
+		}
+	}
 }

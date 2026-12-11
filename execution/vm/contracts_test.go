@@ -883,10 +883,6 @@ func TestBn254PairingRepeatedG2(t *testing.T) {
 	}
 
 	_, _, g1, g2 := bn254.Generators()
-	g2Bytes := func(q *bn254.G2Affine) []byte {
-		x1, x0, y1, y0 := q.X.A1.Bytes(), q.X.A0.Bytes(), q.Y.A1.Bytes(), q.Y.A0.Bytes()
-		return slices.Concat(x1[:], x0[:], y1[:], y0[:])
-	}
 	var g1s []bn254.G1Affine
 	var g2s [][]byte
 	for k := range int64(6) {
@@ -894,7 +890,8 @@ func TestBn254PairingRepeatedG2(t *testing.T) {
 		var q bn254.G2Affine
 		p.ScalarMultiplication(&g1, big.NewInt(k*1000+7))
 		q.ScalarMultiplication(&g2, big.NewInt(k+3))
-		g1s, g2s = append(g1s, p), append(g2s, g2Bytes(&q))
+		b := q.RawBytes()
+		g1s, g2s = append(g1s, p), append(g2s, b[:])
 	}
 	var negG1 bn254.G1Affine
 	negG1.Neg(&g1s[0])
@@ -938,6 +935,10 @@ func TestBn254PairingRepeatedG2(t *testing.T) {
 		require.NoError(t, err)
 		want, err := bn254.PairingCheck(as, bs)
 		require.NoError(t, err)
-		require.Equal(t, want, bytes.Equal(out, true32Byte), "input %x", in)
+		wantOut := false32Byte
+		if want {
+			wantOut = true32Byte
+		}
+		require.Equal(t, wantOut, out, "input %x", in)
 	}
 }

@@ -54,8 +54,9 @@ func UnmarshalPairingG2(input []byte) (bn254.G2Affine, *G2Lines, error) {
 		lines := e.lines.Load()
 		if lines == nil {
 			l := bn254.PrecomputeLines(e.point)
-			lines = &l
-			e.lines.Store(lines)
+			if lines = &l; !e.lines.CompareAndSwap(nil, lines) {
+				lines = e.lines.Load()
+			}
 		}
 		return e.point, lines, nil
 	}

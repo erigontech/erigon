@@ -229,21 +229,18 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 // verifying-key G2 points repeat across calls, proof points do not.
 func BenchmarkBn254PairingRepeatedG2(b *testing.B) {
 	_, _, g1, g2 := bn254.Generators()
-	g2Bytes := func(q *bn254.G2Affine) []byte {
-		x1, x0, y1, y0 := q.X.A1.Bytes(), q.X.A0.Bytes(), q.Y.A1.Bytes(), q.Y.A0.Bytes()
-		return slices.Concat(x1[:], x0[:], y1[:], y0[:])
-	}
 	pair := func(k int64, q []byte) []byte {
 		var p bn254.G1Affine
 		p.ScalarMultiplication(&g1, big.NewInt(k))
-		x, y := p.X.Bytes(), p.Y.Bytes()
-		return slices.Concat(x[:], y[:], q)
+		x := p.RawBytes()
+		return slices.Concat(x[:], q)
 	}
 	fresh := make([][]byte, 4096)
 	for i := range fresh {
 		var q bn254.G2Affine
 		q.ScalarMultiplication(&g2, big.NewInt(int64(1000+i)))
-		fresh[i] = g2Bytes(&q)
+		b := q.RawBytes()
+		fresh[i] = b[:]
 	}
 	fixed := fresh[:3]
 	fresh = fresh[3:]
