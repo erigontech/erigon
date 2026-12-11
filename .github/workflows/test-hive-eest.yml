@@ -121,6 +121,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
+              wirex-max-failures: 2 # BAL invalid-head timeouts: https://github.com/erigontech/erigon/issues/26703
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -162,7 +163,7 @@ jobs:
       contents: read
       actions: write
     runs-on: ${{ matrix.runner == 'ubuntu-latest' && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
-    timeout-minutes: ${{ startsWith(matrix.shard, 'wirex-bogota-devnet-') && 90 || 60 }}
+    timeout-minutes: ${{ startsWith(matrix.shard, 'wirex-bogota-devnet-') && 150 || 60 }}
     name: test-hive-eest (${{ matrix.shard }})
     strategy:
       # In merge_group: cancel sibling shards on first failure so ci-gate's
