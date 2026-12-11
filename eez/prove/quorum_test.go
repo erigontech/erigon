@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -500,28 +501,28 @@ func (a *attester) busy(t *testing.T, d time.Duration) {
 	time.AfterFunc(d, a.member.Client.release)
 }
 
-// TestQuorumEndsAtACutoffMiss: a member whose blocks are ready past the
-// start sends no Finalize. The start being every member's, its miss ends
-// the quorum uncharged without waiting for the others, or, past the
-// threshold, ends the grace with the attestations gathered.
-func TestQuorumEndsAtACutoffMiss(t *testing.T) {
-	a, late, stuck := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, 5*time.Second, nil)
-	late.busy(t, 400*time.Millisecond)
-	begin := time.Now()
-	_, err := (&Quorum{Members: members(a, late, stuck), Register: registered(2, a, late, stuck), Grace: 5 * time.Second}).
-		ProveBy(t.Context(), quorumWindow(t, a.ps, late.ps, stuck.ps), time.Now().Add(200*time.Millisecond), 5*time.Second)
-	require.ErrorIs(t, err, ErrTooLate)
-	require.False(t, Charged(err))
-	require.Less(t, time.Since(begin), 2*time.Second, "the stuck member is cancelled")
-	require.Nil(t, late.p.finalized())
-
-	a, late, stuck = newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, 5*time.Second, nil)
-	late.busy(t, 400*time.Millisecond)
-	begin = time.Now()
-	atts, err := (&Quorum{Members: members(a, late, stuck), Register: registered(1, a, late, stuck), Grace: 5 * time.Second}).
-		ProveBy(t.Context(), quorumWindow(t, a.ps, late.ps, stuck.ps), time.Now().Add(200*time.Millisecond), 5*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []common.Address{a.ps}, proofSystemsOf(atts))
-	require.Less(t, time.Since(begin), 2*time.Second, "the miss ends the grace")
-	require.Nil(t, late.p.finalized())
+// TestQuorumOutlivesACutoffMiss: a member whose blocks are ready past the
+// start sends no Finalize and fails uncharged; the quorum waits for the
+// members proving already, which make up the threshold or fail it
+// uncharged.
+func TestQuorumOutlivesACutoffMiss(t *testing.T) {
+	for _, threshold := range []uint64{2, 3} {
+		t.Run(fmt.Sprintf("threshold %d", threshold), func(t *testing.T) {
+			t.Parallel()
+			a, late, slow := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, time.Second, nil)
+			late.busy(t, 400*time.Millisecond)
+			begin := time.Now()
+			atts, err := (&Quorum{Members: members(a, late, slow), Register: registered(threshold, a, late, slow), Grace: 5 * time.Second}).
+				ProveBy(t.Context(), quorumWindow(t, a.ps, late.ps, slow.ps), time.Now().Add(200*time.Millisecond), 5*time.Second)
+			require.Nil(t, late.p.finalized())
+			require.GreaterOrEqual(t, time.Since(begin), time.Second, "the slow member's proof was awaited")
+			if threshold == 2 {
+				require.NoError(t, err)
+				require.Equal(t, []common.Address{a.ps, slow.ps}, proofSystemsOf(atts))
+				return
+			}
+			require.ErrorIs(t, err, ErrTooLate)
+			require.False(t, Charged(err))
+		})
+	}
 }

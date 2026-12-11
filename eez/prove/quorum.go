@@ -82,8 +82,7 @@ type Quorum struct {
 // its proof system verifies in the assembled batch. A failed quorum refuses
 // an effect when as many members name it as it takes to block the
 // threshold, waiting for the members that could still make up that many.
-// The registration is read by start, the members' requests needing it. A
-// member finding start passed ends the quorum ErrTooLate, or its grace.
+// The registration is read by start, the members' requests needing it.
 func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per time.Duration) ([]Attestation, error) {
 	if time.Now().After(start) {
 		return nil, ErrTooLate
@@ -144,14 +143,6 @@ func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per ti
 		select {
 		case a := <-answers:
 			pending--
-			if errors.Is(a.err, ErrTooLate) {
-				// The start is every member's: no further proof can start.
-				if uint64(len(atts)) < threshold {
-					return nil, fmt.Errorf("proof system %x: %w", a.m.ProofSystem, a.err)
-				}
-				pending = 0
-				continue
-			}
 			if a.err != nil {
 				failed.Failures = append(failed.Failures, MemberFailure{ProofSystem: a.m.ProofSystem, Err: a.err})
 				if failed.lost(len(atts), pending) {
