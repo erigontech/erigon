@@ -210,4 +210,19 @@ func TestEngineTest(t *testing.T) {
 			require.Contains(t, test.Rejections[0].Error, "-32602: ")
 		})
 	}
+
+	// A JSON-RPC error with another code than the fixture's errorCode fails
+	// the payload.
+	t.Run("rpc error with another code", func(t *testing.T) {
+		test := loadEngineTest(t, func(payloads []any) []any {
+			var bad map[string]any
+			src, err := json.Marshal(payloads[0])
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(src, &bad))
+			bad["params"] = append(bad["params"].([]any), "0x")
+			bad["errorCode"] = "-38005"
+			return append(payloads, bad)
+		})
+		require.ErrorContains(t, test.RunCLI(), "expected code -38005")
+	})
 }

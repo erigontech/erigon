@@ -49,13 +49,6 @@ func TestRPCErrorString(t *testing.T) {
 
 // answers returns a call that answers SYNCING syncing times, then VALID. A
 // negative syncing answers SYNCING forever.
-func TestCheckErrorCode(t *testing.T) {
-	err := dataError{}
-	require.NoError(t, checkErrorCode("-38005", err))
-	require.ErrorContains(t, checkErrorCode("-32602", err), "expected code -32602")
-	require.ErrorContains(t, checkErrorCode("x", err), "invalid errorCode")
-}
-
 func answers(syncing int) func() (*enginetypes.PayloadStatus, error) {
 	return func() (*enginetypes.PayloadStatus, error) {
 		if syncing != 0 {

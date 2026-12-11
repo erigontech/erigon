@@ -149,7 +149,10 @@ func (et *EngineTest) sendPayload(ctx context.Context, client *rpc.Client, chain
 	}
 	switch {
 	case isRPCErr && p.ErrorCode != "":
-		return checkErrorCode(p.ErrorCode, rpcErr)
+		if strconv.Itoa(rpcErr.ErrorCode()) != p.ErrorCode {
+			return fmt.Errorf("JSON-RPC error %s, expected code %s", rpcErrorString(rpcErr), p.ErrorCode)
+		}
+		return nil
 	case err != nil:
 		return err
 	// A payload with an errorCode expects that JSON-RPC error even when it also
@@ -181,19 +184,6 @@ func forkchoiceUpdated(ctx context.Context, client *rpc.Client, head common.Hash
 	}
 	if status.Status != enginetypes.ValidStatus {
 		return statusError("forkchoice", status)
-	}
-	return nil
-}
-
-// checkErrorCode returns an error unless err carries the JSON-RPC error code
-// the fixture expects, which fixtures write as a decimal string.
-func checkErrorCode(want string, err rpc.Error) error {
-	code, parseErr := strconv.Atoi(want)
-	if parseErr != nil {
-		return fmt.Errorf("invalid errorCode %q: %w", want, parseErr)
-	}
-	if err.ErrorCode() != code {
-		return fmt.Errorf("JSON-RPC error %s, expected code %d", rpcErrorString(err), code)
 	}
 	return nil
 }
