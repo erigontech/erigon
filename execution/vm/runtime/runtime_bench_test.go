@@ -22,6 +22,7 @@ package runtime
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
 	"strconv"
 	"strings"
@@ -116,6 +117,25 @@ func BenchmarkEVM_CREATE_1200(bench *testing.B) {
 func BenchmarkEVM_CREATE2_1200(bench *testing.B) {
 	// initcode size 1200K, repeatedly calls CREATE2 and then modifies the mem contents
 	benchmarkEVM_Create(bench, "5b5862124f80600080f5600152600056")
+}
+
+// BenchmarkEVM_CREATE_initcode repeatedly deploys a contract whose initcode checks
+// CALLVALUE with a JUMPI, as compiled constructors do, so every CREATE runs a
+// JUMPDEST analysis of the initcode.
+func BenchmarkEVM_CREATE_initcode(b *testing.B) {
+	for _, runtimeLen := range []int{2048, 12288} {
+		b.Run(strconv.Itoa(runtimeLen), func(b *testing.B) {
+			runtimeCode := strings.Repeat("6001600201", runtimeLen/5+1)[:2*runtimeLen]
+			// CALLVALUE DUP1 ISZERO PUSH2 0x0b JUMPI PUSH1 0 DUP1 REVERT JUMPDEST POP
+			// PUSH2 runtimeLen DUP1 PUSH2 0x1a PUSH1 0 CODECOPY PUSH1 0 RETURN, then the runtime code
+			initcode := fmt.Sprintf("34801561000b57600080fd5b5061%04x8061001a6000396000f3", runtimeLen) + runtimeCode
+			initLen := len(initcode) / 2
+			// PUSH2 initLen PUSH2 0x16 PUSH1 0 CODECOPY
+			// loop: JUMPDEST PUSH2 initLen PUSH1 0 PUSH1 0 CREATE POP PUSH1 0x09 JUMP, then the initcode
+			factory := fmt.Sprintf("61%04x610016600039"+"5b61%04x60006000f050600956", initLen, initLen) + initcode
+			benchmarkEVM_Create(b, factory)
+		})
+	}
 }
 
 func BenchmarkEVM_RETURN(b *testing.B) {
