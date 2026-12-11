@@ -120,6 +120,25 @@ const SyncPrepareMargin = 200 * time.Millisecond
 // parent could answer a shorter one only that it is not ready.
 const MinTicket = 100 * time.Millisecond
 
+// syncBlockShares is how many blocks the Sync block counts for in Share:
+// composing it takes longer than building a block.
+const syncBlockShares = 2
+
+// Share is the time one block may wait for composers' answers at now when
+// blocks, this one included, are still to make before the Sync block at ts:
+// the time left to its compose deadline, SyncPrepareMargin before its proof
+// start, divided by blocks plus the Sync block's shares, in whole
+// milliseconds. Zero from the compose deadline to the proof start; false
+// past it, when the slot posts nothing this block could delay.
+func (t Timing) Share(now time.Time, ts, blocks uint64) (time.Duration, bool) {
+	start := time.Unix(int64(ts), 0).Add(-t.Slack - t.Proof)
+	if now.After(start) {
+		return 0, false
+	}
+	left := max(start.Add(-SyncPrepareMargin).Sub(now), 0).Milliseconds()
+	return time.Duration(left/int64(blocks+syncBlockShares)) * time.Millisecond, true
+}
+
 // SyncComposeTime is the time from a slot's trigger to its Sync block's
 // compose deadline, SyncPrepareMargin before the proof start: the most a
 // rich Sync ticket gets. Zero when the margin takes all of it.

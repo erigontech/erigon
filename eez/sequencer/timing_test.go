@@ -120,6 +120,27 @@ func TestTimingSyncComposeTime(t *testing.T) {
 	require.Equal(t, 300*time.Millisecond, mainnet().SyncComposeTime())
 }
 
+// TestTimingShare: three blocks and the Sync block's two shares split the
+// time left to the compose deadline; from it to the proof start none is
+// left, and past the proof start there is no share. Ported from eez-rollup0
+// crates/eez-timing/src/deadline.rs at 4e99732.
+func TestTimingShare(t *testing.T) {
+	tm := mainnet()
+	ts := uint64(1_700_000_012)
+	start := time.Unix(int64(ts), 0).Add(-tm.Slack - tm.Proof)
+	share := func(now time.Time) (time.Duration, bool) { return tm.Share(now, ts, 3) }
+	got, ok := share(start.Add(-1_200 * time.Millisecond))
+	require.True(t, ok)
+	require.Equal(t, 200*time.Millisecond, got, "1000 ms to the compose deadline over 5 shares")
+	for _, at := range []time.Time{start.Add(-100 * time.Millisecond), start} {
+		got, ok = share(at)
+		require.True(t, ok)
+		require.Zero(t, got)
+	}
+	_, ok = share(start.Add(time.Millisecond))
+	require.False(t, ok)
+}
+
 // TestTimingOffGridRealigns: after an off-grid settlement the cursor sits one
 // below the grid; the next trigger still ends on it, the range longer.
 func TestTimingOffGridRealigns(t *testing.T) {

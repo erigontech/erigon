@@ -1496,3 +1496,70 @@ func hashes(txs types.Transactions) []common.Hash {
 	}
 	return out
 }
+
+// recordingBuilder is a composers' builder that answers with build and
+// records each call.
+type recordingBuilder struct {
+	build  func(parent *types.Header) (*types.Block, error)
+	kinds  []sequencer.Kind
+	within []time.Duration
+}
+
+func (b *recordingBuilder) Build(_ context.Context, kind sequencer.Kind, parent *types.Header, _ uint64, within time.Duration) (*types.Block, error) {
+	b.kinds, b.within = append(b.kinds, kind), append(b.within, within)
+	return b.build(parent)
+}
+
+func unavailable(*types.Header) (*types.Block, error) { return nil, sequencer.ErrComposerUnavailable }
+
+// TestBlockBuilderShares: at a slot's trigger each Live and Future block
+// asks the composers within its share of the time left to the Sync block's
+// compose deadline, the Sync block counting twice; the plain Sync block is
+// asked without a bound. With no block from a composer, the sequencer builds
+// each from the pool.
+func TestBlockBuilderShares(t *testing.T) {
+	h := newHarness(t)
+	b := &recordingBuilder{build: unavailable}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	g := h.genesis.Time
+	s.SetClock(func() time.Time { return time.Unix(int64(g), 0) })
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1, Time: g}}))
+	// 12 s less the 5.5 s of proof and slack and the 200 ms margin.
+	ms := func(v int64) time.Duration { return time.Duration(v) * time.Millisecond }
+	require.Equal(t, []sequencer.Kind{sequencer.Live, sequencer.Live, sequencer.Live, sequencer.Future, sequencer.Future, sequencer.Sync}, b.kinds)
+	require.Equal(t, []time.Duration{ms(6_300 / 7), ms(6_300 / 6), ms(6_300 / 5), ms(6_300 / 4), ms(6_300 / 3), 0}, b.within)
+	require.Equal(t, uint64(6), h.block(t, 6).NumberU64())
+}
+
+// TestBlockBuilderUnderMinTicket: a block whose share is under 100 ms is
+// built from the pool without asking the composers.
+func TestBlockBuilderUnderMinTicket(t *testing.T) {
+	h := newHarness(t)
+	b := &recordingBuilder{build: unavailable}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	g := h.genesis.Time
+	// 250 ms to the compose deadline: at most 250/3 ms a block.
+	s.SetClock(func() time.Time { return onTime(g + 12).Add(-sequencer.SyncPrepareMargin - 250*time.Millisecond) })
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1, Time: g}}))
+	require.Equal(t, []sequencer.Kind{sequencer.Sync}, b.kinds)
+	require.Equal(t, uint64(6), h.block(t, 6).NumberU64())
+}
+
+// TestBlockBuilderTakesTheComposersBlock: the sequencer commits the block a
+// composer gives; a failure other than no composer's block stops the tick.
+func TestBlockBuilderTakesTheComposersBlock(t *testing.T) {
+	h := newHarness(t)
+	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
+	var given *types.Block
+	b := &recordingBuilder{build: func(parent *types.Header) (*types.Block, error) {
+		given = h.prebuilt(t, parent)
+		return given, nil
+	}}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	require.Equal(t, given.Hash(), h.block(t, 1).Hash())
+	require.Empty(t, given.Transactions(), "the composer's block, not the pool's")
+
+	b.build = func(*types.Header) (*types.Block, error) { return nil, errors.New("import failed") }
+	require.ErrorContains(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}), "import failed")
+}
