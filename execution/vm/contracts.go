@@ -825,30 +825,58 @@ func runBn254Pairing(input []byte) ([]byte, error) {
 		return nil, errBadPairingInput
 	}
 
-	// Convert the input into a set of coordinates
+	// Convert the input into a set of coordinates; pairs whose G2 point has cached lines go to the fixed-Q loop
 	as := make([]bn254.G1Affine, 0, len(input)/192)
 	bs := make([]bn254.G2Affine, 0, len(input)/192)
+	var fixedAs []bn254.G1Affine
+	var fixedLines []*libbn254.G2Lines
 	for i := 0; i < len(input); i += 192 {
 		ai := bn254.G1Affine{}
 		err := libbn254.UnmarshalCurvePointG1(input[i:i+64], &ai)
 		if err != nil {
 			return nil, err
 		}
+		if ai.IsInfinity() { // the pair contributes 1, so its G2 point is only validated, not cached
+			var bi bn254.G2Affine
+			if err := libbn254.UnmarshalCurvePointG2(input[i+64:i+192], &bi); err != nil {
+				return nil, err
+			}
+			continue
+		}
 
-		bi := bn254.G2Affine{}
-		err = libbn254.UnmarshalCurvePointG2(input[i+64:i+192], &bi)
+		bi, lines, err := libbn254.UnmarshalPairingG2(input[i+64 : i+192])
 		if err != nil {
 			return nil, err
 		}
-		as = append(as, ai)
-		bs = append(bs, bi)
+		if lines != nil {
+			fixedAs = append(fixedAs, ai)
+			fixedLines = append(fixedLines, lines)
+		} else {
+			as = append(as, ai)
+			bs = append(bs, bi)
+		}
 	}
 
-	success, err := bn254.PairingCheck(as, bs)
-	if err != nil {
-		return nil, err
+	var f bn254.GT
+	f.SetOne()
+	if len(as) > 0 {
+		var err error
+		if f, err = bn254.MillerLoop(as, bs); err != nil {
+			return nil, err
+		}
 	}
-	if success {
+	if len(fixedAs) > 0 {
+		lines := make([]libbn254.G2Lines, len(fixedLines)) // MillerLoopFixedQ overwrites the lines
+		for j, l := range fixedLines {
+			lines[j] = *l
+		}
+		g, err := bn254.MillerLoopFixedQ(fixedAs, lines)
+		if err != nil {
+			return nil, err
+		}
+		f.Mul(&f, &g)
+	}
+	if f = bn254.FinalExponentiation(&f); f.IsOne() {
 		return true32Byte, nil
 	}
 
