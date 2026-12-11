@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -269,24 +270,26 @@ func TestCachedPrecompileSharedResultIsNotTheOutputBuffer(t *testing.T) {
 
 func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
 	for _, addr := range []byte{0x02, 0x03, 0x09} {
-		ts := state.New(state.NewNoopReader())
-		defer ts.Close()
-		caller := accounts.InternAddress(common.HexToAddress("0x1000"))
-		const calls = 100
-		// BLAKE2F input: rounds = 1 at bytes 0..3, final flag at byte 212
-		code := []byte{byte(PUSH1), 1, byte(PUSH1), 3, byte(MSTORE8), byte(PUSH1), 1, byte(PUSH1), 212, byte(MSTORE8)}
-		for range calls {
-			// STATICCALL(gas, addr, 0, 213, 256, 64): the output must not overwrite the input
-			code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH1), 213, byte(PUSH1), 0, byte(PUSH1), addr, byte(GAS), byte(STATICCALL), byte(POP))
-		}
-		require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
-		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		t.Run(fmt.Sprintf("%#x", addr), func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+			const calls = 100
+			// BLAKE2F input: rounds = 1 at bytes 0..3, final flag at byte 212
+			code := []byte{byte(PUSH1), 1, byte(PUSH1), 3, byte(MSTORE8), byte(PUSH1), 1, byte(PUSH1), 212, byte(MSTORE8)}
+			for range calls {
+				// STATICCALL(gas, addr, 0, 213, 256, 64): the output must not overwrite the input
+				code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH1), 213, byte(PUSH1), 0, byte(PUSH1), addr, byte(GAS), byte(STATICCALL), byte(POP))
+			}
+			require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 
-		allocs := testing.AllocsPerRun(3, func() {
-			_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
-			require.NoError(t, err)
+			allocs := testing.AllocsPerRun(3, func() {
+				_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+				require.NoError(t, err)
+			})
+			require.Less(t, allocs, float64(calls))
 		})
-		require.Less(t, allocs, float64(calls), "precompile %#x", addr)
 	}
 }
 
