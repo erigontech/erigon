@@ -413,8 +413,12 @@ func (c *sha256hash) RequiredGas(input []byte) uint64 {
 }
 
 func (c *sha256hash) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *sha256hash) RunAppend(dst, input []byte) ([]byte, error) {
 	h := sha256.Sum256(input)
-	return h[:], nil
+	return append(dst, h[:]...), nil
 }
 
 func (c *sha256hash) Name() string {
@@ -433,11 +437,15 @@ func (c *ripemd160hash) RequiredGas(input []byte) uint64 {
 }
 
 func (c *ripemd160hash) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *ripemd160hash) RunAppend(dst, input []byte) ([]byte, error) {
 	ripemd := ripemd160.New()
 	ripemd.Write(input)
-	// Pre-allocate 32 bytes with 12-byte zero prefix for left-padding.
-	// Sum appends the 20-byte hash after the prefix.
-	return ripemd.Sum(make([]byte, 12, 32)), nil
+	// Sum appends the 20-byte hash after a 12-byte zero prefix for left-padding.
+	var pad [12]byte
+	return ripemd.Sum(append(slices.Grow(dst, 32), pad[:]...)), nil
 }
 
 func (c *ripemd160hash) Name() string {
