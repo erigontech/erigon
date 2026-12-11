@@ -73,8 +73,8 @@ type TemporalMemBatch struct {
 	latest [kv.DomainLen][latestShards]latestShard
 	// storage[i] is guarded by latest[kv.StorageDomain][i]; keys are sharded by address so a prefix scan of one account reads one tree.
 	storage [latestShards]btree2.Map[string, []dataWithTxNum]
-	// removedStorage[i] maps an address to the txNum of a removal mark that hides all its slots not written in
-	// memory since; guarded by latest[kv.StorageDomain][i]. A batch with marks cannot be flushed or merged.
+	// removedStorage[i] maps an address to the txNum of its first removal mark, which hides all its slots that have
+	// no value in memory; guarded by latest[kv.StorageDomain][i]. A batch with marks cannot be flushed or merged.
 	removedStorage [latestShards]map[string]uint64
 
 	domainWriters [kv.DomainLen]*DomainBufferedWriter
@@ -467,8 +467,8 @@ func (sd *TemporalMemBatch) getLatest(i uint64, domain kv.Domain, key []byte) (v
 	return unwoundLatest(domain, common.ToStringZeroCopy(key))
 }
 
-// MarkStorageRemoved hides every slot of address that is not written in memory after txNum. The caller deletes the
-// slots already written in memory.
+// MarkStorageRemoved hides every slot of address that has no value in memory, until an Unwind below txNum. The caller
+// deletes the slots already written in memory.
 func (sd *TemporalMemBatch) MarkStorageRemoved(address []byte, txNum uint64) {
 	i := shardIndex(kv.StorageDomain, common.ToStringZeroCopy(address))
 	sh := &sd.latest[kv.StorageDomain][i]
@@ -477,7 +477,9 @@ func (sd *TemporalMemBatch) MarkStorageRemoved(address []byte, txNum uint64) {
 	if sd.removedStorage[i] == nil {
 		sd.removedStorage[i] = map[string]uint64{}
 	}
-	sd.removedStorage[i][string(address)] = txNum
+	if _, marked := sd.removedStorage[i][string(address)]; !marked {
+		sd.removedStorage[i][string(address)] = txNum
+	}
 }
 
 // removesStorage requires the storage domain's read locks to be held.
@@ -828,6 +830,9 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 				storage.Set(e.key, e.kept)
 			}
 		}
+	}
+	for _, marks := range sd.removedStorage {
+		maps.DeleteFunc(marks, func(_ string, txNum uint64) bool { return txNum >= unwindToTxNum })
 	}
 
 	var unwindChangeset *[kv.DomainLen]map[string]kv.DomainEntryDiff

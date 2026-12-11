@@ -686,8 +686,9 @@ type TemporalMemBatch interface {
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
-	// MarkStorageRemoved makes GetLatest and IteratePrefix hide every slot of address not written in memory after
-	// txNum. A batch with such a mark cannot be flushed or merged.
+	// MarkStorageRemoved makes GetLatest and IteratePrefix hide every slot of address that has no value in memory;
+	// the caller deletes the slots already written. Unwind below txNum drops the mark. A batch with such a mark
+	// cannot be flushed or merged.
 	MarkStorageRemoved(address []byte, txNum uint64)
 	SizeEstimate() uint64
 	Flush(ctx context.Context, tx RwTx, opts ...FlushOption) error

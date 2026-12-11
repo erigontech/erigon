@@ -2011,6 +2011,11 @@ func (sd *SharedDomains) MarkStorageRemovals() error {
 	return nil
 }
 
+// DeleteStorageSubtree makes the next commitment drop the storage subtree of address.
+func (sd *SharedDomains) DeleteStorageSubtree(address []byte) {
+	sd.sdCtx.GetUpdates().TouchPlainKey(string(address), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
+}
+
 func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
 		return errors.New("DomainDelPrefix: not supported")
@@ -2020,7 +2025,7 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 			return fmt.Errorf("DomainDelPrefix: storage removal mark needs an address, got %d bytes", len(prefix))
 		}
 		sd.mem.MarkStorageRemoved(prefix, txNum)
-		sd.sdCtx.GetUpdates().TouchPlainKey(string(prefix), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
+		sd.DeleteStorageSubtree(prefix)
 	}
 
 	type tuple struct {

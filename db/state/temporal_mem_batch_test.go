@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -290,4 +291,43 @@ func TestMergeRejectedBatchKeepsReceiverUnchanged(t *testing.T) {
 		_, _, ok := sd.GetLatest(kv.AccountsDomain, []byte("k"))
 		require.False(t, ok, "receiverHasAccumulator=%v", receiverHasAccumulator)
 	}
+}
+
+func TestTemporalMemBatchStorageRemovalMarks(t *testing.T) {
+	t.Parallel()
+	newBatch := func() *TemporalMemBatch {
+		return &TemporalMemBatch{stepSize: 16, metrics: &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}}}
+	}
+	addr := common.HexToAddress("0x05")
+	loc := common.Hash{31: 1}
+	slot := slices.Concat(addr[:], loc[:])
+	hidden := func(sd *TemporalMemBatch) bool {
+		_, _, ok := sd.GetLatest(kv.StorageDomain, slot)
+		return ok
+	}
+
+	t.Run("unwind drops a later mark", func(t *testing.T) {
+		sd := newBatch()
+		sd.MarkStorageRemoved(addr[:], 10)
+		sd.Unwind(5, nil)
+		require.False(t, hidden(sd))
+	})
+	t.Run("unwind keeps an earlier mark of the same address", func(t *testing.T) {
+		sd := newBatch()
+		sd.MarkStorageRemoved(addr[:], 3)
+		sd.MarkStorageRemoved(addr[:], 10)
+		sd.Unwind(5, nil)
+		require.True(t, hidden(sd))
+	})
+	t.Run("merge refuses a marked batch", func(t *testing.T) {
+		marked := newBatch()
+		marked.MarkStorageRemoved(addr[:], 1)
+		require.ErrorIs(t, newBatch().Merge(marked), errStorageRemovalMarks)
+	})
+	t.Run("prefix shorter than an address", func(t *testing.T) {
+		sd := newBatch()
+		sd.MarkStorageRemoved(addr[:], 1)
+		err := sd.IteratePrefix(kv.StorageDomain, addr[:length.Addr-1], nil, func(k, v []byte) (bool, error) { return true, nil })
+		require.ErrorIs(t, err, errStorageRemovalMarks)
+	})
 }

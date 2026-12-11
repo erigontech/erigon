@@ -1486,12 +1486,6 @@ func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
 	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
 }
 
-// wipeStorageInCommitment makes the next commitment drop address's storage subtree.
-func wipeStorageInCommitment(sd *execctx.SharedDomains, address accounts.Address) {
-	addr := address.Value()
-	sd.GetCommitmentContext().GetUpdates().TouchPlainKey(string(addr[:]), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
-}
-
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
 	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
@@ -1622,7 +1616,8 @@ func (s *simulator) computeCommitmentFromStateHistory(
 		if dropsStorageSubtrees(tsd) {
 			// The replay starts from the base block, so every storage the request removed is removed again.
 			for address := range s.sweptStorage {
-				wipeStorageInCommitment(tsd, address)
+				addr := address.Value()
+				tsd.DeleteStorageSubtree(addr[:])
 			}
 		}
 
