@@ -247,9 +247,10 @@ func TestFramePoolPrecheckPanicReleasesLock(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	var txns TxnSlots
 	txns.Append(framePoolSlot(t, sender, 1, 2), sender[:], false)
+	batch := newAdmissionBatch(txns, nil)
 	// Force a panic during the locked policy checks.
 	pool.frameRejections = nil
-	require.Panics(t, func() { pool.prepareFrames(ctx, newAdmissionBatch(txns, nil).txns) })
+	require.Panics(t, func() { pool.prepareFrames(ctx, &batch) })
 	unlocked := pool.lock.TryLock()
 	if unlocked {
 		pool.lock.Unlock()
@@ -1430,7 +1431,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			batch, err := pool.prepareTxns(ctx, slots, nil)
 			require.NoError(t, err)
 			pool.blockGasLimit.Store(setCode.GetGas())
-			generation := pool.prepareFrames(ctx, batch.txns)
+			generation := pool.prepareFrames(ctx, &batch)
 			validate := func() error {
 				return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
@@ -1448,7 +1449,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			if tc.newHead {
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 				require.ErrorIs(t, validate(), errFrameStateChanged)
-				generation = pool.prepareFrames(ctx, batch.txns)
+				generation = pool.prepareFrames(ctx, &batch)
 			}
 			pool.cfg.TotalBlobPoolLimit = tc.retryLimit
 			require.NoError(t, validate())
@@ -1735,12 +1736,7 @@ func framePoolSlotWithBlob(t *testing.T, frame *types.FrameTransaction) *TxnSlot
 	}
 	var encoded bytes.Buffer
 	require.NoError(t, wrapper.MarshalBinaryWrapped(&encoded))
-	slot := &TxnSlot{}
-	parser := NewTxnParseContext(frame.ChainID)
-	parser.WithSender(false)
-	_, err = parser.ParseTransaction(encoded.Bytes(), 0, slot, nil, false, true, nil)
-	require.NoError(t, err)
-	return slot
+	return parseWrappedTestSlot(t, frame.ChainID, encoded.Bytes())
 }
 
 func TestFramePoolBlobFeeFloor(t *testing.T) {
@@ -1770,15 +1766,17 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, initial)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	parser := NewTxnParseContext(frame.ChainID)
-	parser.WithSender(false)
-	pool.cfg.TotalBlobPoolLimit = 1
+	hashes := slot.GetBlobHashes()
+	originalCells := pool.GetBlobs(hashes)[0].Cells
+	require.NotNil(t, originalCells)
 
-	var replay TxnSlot
-	_, err = parser.ParseTransaction(slot.Rlp, 0, &replay, nil, false, true, nil)
-	require.NoError(t, err)
+	pool.cfg.TotalBlobPoolLimit = 1
+	replay := parseWrappedTestSlot(t, frame.ChainID, slot.Rlp)
 	var txns TxnSlots
-	txns.Append(&replay, sender[:], false)
+	txns.Append(replay, sender[:], false)
+	batch := newAdmissionBatch(txns, nil)
+	pool.prepareFrames(ctx, &batch)
+	require.True(t, batch.txns[0].canReuseSidecarCheck, "frame preparation must recognize the matching pooled sidecar")
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
@@ -1787,6 +1785,25 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	reasons, err = pool.addNewTxns(ctx, txns, nil)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+
+	wrapped, err := types.DecodeWrappedTransaction(slot.Rlp)
+	require.NoError(t, err)
+	bumped := wrapped.(*types.FrameTxWrapper)
+	bumped.Fees.TipCap.SetUint64(2)
+	bumped.Fees.MaxFee.Mul(&bumped.Fees.MaxFee, uint256.NewInt(2))
+	var encoded bytes.Buffer
+	require.NoError(t, bumped.MarshalBinaryWrapped(&encoded))
+	replacement := parseWrappedTestSlot(t, frame.ChainID, encoded.Bytes())
+
+	// A remote fee bump has a new hash and must satisfy the sender's blob limit.
+	pool.cfg.BlobSlots = 1
+	txns.Txns[0] = replacement
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
+	require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
+	require.Same(t, originalCells, pool.GetBlobs(hashes)[0].Cells, "frame fee bump must keep the cached cells")
 }
 
 func TestFramePoolRemoteBlobPriceLimit(t *testing.T) {
