@@ -290,7 +290,7 @@ func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.Exe
 	chainConfig := backend.ChainConfig()
 	timing := sequencerTiming(chainConfig.L2.(*config.L2Config), cfg)
 	budget := daBudget(cfg, timing.K())
-	s, err := sequencer.New(chainConfig, sequencer.Config{Timing: timing, FeeRecipient: cfg.FeeRecipient, MaxDepth: cfg.MaxDepth, DABudget: budget, Witnesses: witnesses, Announcements: announcements, Composer: composer, Held: held}, f, pool, logger)
+	s, err := sequencer.New(chainConfig, sequencer.Config{Timing: timing, FeeRecipient: cfg.FeeRecipient, MaxDepth: cfg.MaxDepth, DABudget: budget, Witnesses: witnesses, Announcements: announcements, Composer: composer, Held: held, Refused: chain.Refusals().Refuses}, f, pool, logger)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}

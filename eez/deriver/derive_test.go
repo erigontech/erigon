@@ -312,6 +312,34 @@ func TestRivalReplacesTheLocalTail(t *testing.T) {
 	}
 }
 
+// TestDroppedSyncBlockRefusesItsCrossChainTxs: a local Sync block a rival
+// settlement drops leaves its cross-chain user transaction refused for
+// deriver.RefusedBlocks blocks above the highest height dropped.
+func TestDroppedSyncBlockRefusesItsCrossChainTxs(t *testing.T) {
+	rival := derivertest.NewComposer(t)
+	settled := rival.Compose(nil,
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{rival.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{rival.Transfer(bob, 2)}},
+	)
+	rival.Post(derivertest.Posting{Batch: settled})
+	local := derivertest.NewComposer(t)
+	tail := local.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
+		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 2)}},
+	)
+	sync := tail.Blocks[len(tail.Blocks)-1]
+	cross := deriver.CrossChainUserTxs(sync.Transactions())
+	require.Len(t, cross, 1)
+	f := followerOn(t, local.Chain)
+	f.m = local.L2
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	derivertest.RequireChain(t, f.chain, settled.Blocks...)
+	refused := local.Chain.Refusals()
+	last := sync.NumberU64()
+	require.True(t, refused.Refuses(cross[0], last+deriver.RefusedBlocks-1))
+	require.False(t, refused.Refuses(cross[0], last+deriver.RefusedBlocks))
+}
+
 // TestOutboundGateOnLocalBlocks checks the outbound gate on a Sync block
 // the local chain already holds.
 func TestOutboundGateOnLocalBlocks(t *testing.T) {

@@ -1,0 +1,69 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package deriver
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+func systemTx(t *testing.T, nonce uint64, input []byte) types.Transaction {
+	t.Helper()
+	systemtx.Register()
+	raw, err := (&protocol.SystemTx{ChainID: 1, Nonce: nonce, To: protocol.EEZL2Address, Input: input}).MarshalBinary()
+	require.NoError(t, err)
+	txs, err := DecodeTxs([][]byte{raw})
+	require.NoError(t, err)
+	return txs[0]
+}
+
+// TestCrossChainUserTxs: only a user transaction right after a table load
+// is cross-chain.
+func TestCrossChainUserTxs(t *testing.T) {
+	load := func(nonce uint64) types.Transaction {
+		return systemTx(t, nonce, slices.Concat(protocol.LoadExecutionTableSelector[:], []byte{1}))
+	}
+	user := func(nonce uint64) types.Transaction {
+		return types.NewTransaction(nonce, common.Address{0xb}, uint256.NewInt(1), 21_000, uint256.NewInt(1), nil)
+	}
+	other := systemTx(t, 9, []byte{1, 2, 3, 4})
+	txs := []types.Transaction{user(0), load(0), user(1), user(2), other, user(3), load(1), load(2), user(4)}
+	require.Equal(t, []common.Hash{txs[2].Hash(), txs[8].Hash()}, CrossChainUserTxs(txs))
+}
+
+// TestRefusals: a refused transaction is turned away until the head passes
+// its window; a later refusal never shortens it.
+func TestRefusals(t *testing.T) {
+	r := NewRefusals()
+	a, b := common.Hash{0xa}, common.Hash{0xb}
+	r.Refuse([]common.Hash{a, b}, 10)
+	r.Refuse([]common.Hash{a}, 4)
+	require.True(t, r.Refuses(a, 10+RefusedBlocks-1))
+	require.False(t, r.Refuses(common.Hash{0xc}, 0))
+	require.False(t, r.Refuses(a, 10+RefusedBlocks), "its window closed")
+	require.False(t, r.Refuses(b, 0), "expired with the head that closed it")
+	r.Refuse([]common.Hash{a}, 20)
+	require.True(t, r.Refuses(a, 20))
+}

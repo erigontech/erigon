@@ -420,6 +420,27 @@ func TestBlocksLeaveTheHeld(t *testing.T) {
 	require.NotEqual(t, tx.Hash(), b.Transactions()[0].Hash())
 }
 
+// TestBlocksLeaveTheRefused: a cross-chain transaction of a dropped block
+// is left out of a block whose parent its window covers.
+func TestBlocksLeaveTheRefused(t *testing.T) {
+	h := newHarness(t)
+	free, refused := h.c.Transfer(common.HexToAddress("0xb0b"), 1), h.c.Transfer(common.HexToAddress("0xb0b"), 2)
+	tx, err := types.DecodeTransaction(refused)
+	require.NoError(t, err)
+	h.pool.add(t, free)
+	h.pool.add(t, refused)
+	var parents []uint64
+	s := h.sequencerOf(t, sequencer.Config{Refused: func(hash common.Hash, parent uint64) bool {
+		parents = append(parents, parent)
+		return hash == tx.Hash()
+	}})
+	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	b := h.block(t, 1)
+	require.Len(t, b.Transactions(), 1, "the free one alone")
+	require.NotEqual(t, tx.Hash(), b.Transactions()[0].Hash())
+	require.Contains(t, parents, uint64(0), "asked for the block's parent")
+}
+
 // TestSubstitute is T-SEQ-5 for a failed bundle: at the composer's request
 // the head moves back below the failed Sync block and an empty sibling, its
 // witness recorded, takes its place; once L1 settles that height nothing is

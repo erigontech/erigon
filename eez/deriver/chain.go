@@ -105,11 +105,56 @@ type ExecChain struct {
 	reader   dbservices.FullBlockReader
 	receipts *receipts.Generator
 	config   *chain.Config
+	// refused holds the cross-chain user transactions of the blocks fork
+	// choices dropped.
+	refused *Refusals
 }
 
 // NewExecChain returns the Chain of exec, read through db and reader.
 func NewExecChain(exec *execmodule.ExecModule, db kv.TemporalRoDB, reader dbservices.FullBlockReader, receipts *receipts.Generator, config *chain.Config) *ExecChain {
-	return &ExecChain{exec: exec, db: db, reader: reader, receipts: receipts, config: config}
+	return &ExecChain{exec: exec, db: db, reader: reader, receipts: receipts, config: config, refused: NewRefusals()}
+}
+
+// Refusals returns the cross-chain user transactions of the blocks fork
+// choices dropped, which no block may carry within their windows.
+func (c *ExecChain) Refusals() *Refusals { return c.refused }
+
+// refuseDropped refuses the cross-chain user transactions of the canonical
+// blocks above head's highest canonical ancestor, which a fork choice of
+// head drops. A head above the current one extends it.
+func (c *ExecChain) refuseDropped(ctx context.Context, head common.Hash) error {
+	cur, err := c.Head(ctx)
+	if err != nil || cur.Hash() == head {
+		return err
+	}
+	h, err := c.HeaderByHash(ctx, head)
+	if err != nil || h == nil || h.Number.Uint64() > cur.Number.Uint64() {
+		return err
+	}
+	for {
+		hash, ok, err := c.CanonicalHash(ctx, h.Number.Uint64())
+		if err != nil {
+			return err
+		}
+		if ok && hash == h.Hash() {
+			break
+		}
+		if h, err = c.HeaderByHash(ctx, h.ParentHash); err != nil || h == nil {
+			return err
+		}
+	}
+	var refused []common.Hash
+	for n := h.Number.Uint64() + 1; n <= cur.Number.Uint64(); n++ {
+		b, err := c.BlockByNumber(ctx, n)
+		if err != nil {
+			return err
+		}
+		if b != nil {
+			refused = append(refused, CrossChainUserTxs(b.Transactions())...)
+		}
+	}
+	c.refused.Refuse(refused, cur.Number.Uint64())
+	return nil
 }
 
 func (c *ExecChain) CanonicalHash(ctx context.Context, number uint64) (hash common.Hash, ok bool, err error) {
@@ -465,6 +510,9 @@ func (c *ExecChain) Insert(ctx context.Context, blocks []*types.Block) error {
 }
 
 func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error {
+	if err := c.refuseDropped(ctx, head); err != nil {
+		return fmt.Errorf("fork choice %x: %w", head, err)
+	}
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
 		r, err := c.exec.UpdateForkChoice(ctx, head, safe, finalized)
 		return r, r.Status == execmodule.ExecutionStatusBusy, err

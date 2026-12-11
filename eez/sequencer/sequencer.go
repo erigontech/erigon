@@ -177,6 +177,10 @@ type Config struct {
 	// it only from the composer, though a replaced block returned it to the
 	// pool.
 	Held func(common.Hash) bool
+	// Refused, when set, reports a cross-chain transaction of a block a fork
+	// choice dropped, which no block on parent, of that number, carries
+	// within its window (deriver.RefusedBlocks).
+	Refused func(hash common.Hash, parent uint64) bool
 }
 
 // Sequencer produces an EEZ chain's blocks from the pool on the triggers of
@@ -499,7 +503,7 @@ func (s *Sequencer) produceN(ctx context.Context, kind Kind, head *types.Header,
 // produce builds the block of kind after parent from the pool.
 func (s *Sequencer) produce(ctx context.Context, kind Kind, parent *types.Header) (*types.Header, error) {
 	txs := newPoolTxns(s.pool, parent.Hash(), s.cfg.DABudget, s.logger)
-	txs.held = s.cfg.Held
+	txs.held, txs.refused, txs.number = s.cfg.Held, s.cfg.Refused, parent.Number.Uint64()
 	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
 		return nil, err
 	}

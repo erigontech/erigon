@@ -96,8 +96,12 @@ type poolTxns struct {
 	parent common.Hash
 	budget int
 	// held, when set, reports a transaction the composer holds.
-	held   func(common.Hash) bool
-	logger log.Logger
+	held func(common.Hash) bool
+	// refused, when set, reports a transaction refused in a block on the
+	// parent, of number.
+	refused func(hash common.Hash, parent uint64) bool
+	number  uint64
+	logger  log.Logger
 }
 
 // newPoolTxns returns a provider of pool transactions for one block on
@@ -189,6 +193,9 @@ func (p *poolTxns) keep(txs []types.Transaction) []types.Transaction {
 		reason := refused(tx)
 		if reason == "" && p.held != nil && p.held(tx.Hash()) {
 			reason = "held by the composer"
+		}
+		if reason == "" && p.refused != nil && p.refused(tx.Hash(), p.number) {
+			reason = "cross-chain transaction of a dropped block"
 		}
 		if reason != "" {
 			p.logger.Debug("[eez] pool transaction refused", "event", "eez.sequencer.pool.refused", "tx", tx.Hash(), "reason", reason)
