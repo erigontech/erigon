@@ -29,9 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -45,29 +43,6 @@ import (
 type frameReservation struct {
 	cost       uint256.Int
 	paymasters uint64
-}
-
-// A complete notification supplies the final values of changed nonce-manager slots.
-// A nonzero baseVersion identifies the snapshot that can still supply untouched slots.
-type frameNonceChanges struct {
-	baseVersion uint64
-	slots       map[common.Hash]uint256.Int
-}
-
-func (c *frameNonceChanges) apply(change *remoteproto.AccountChange) {
-	if change.Action == remoteproto.Action_REMOVE {
-		// A later recreation starts with empty storage, including slots absent from the notification.
-		*c = frameNonceChanges{}
-		return
-	}
-	if c.slots == nil && len(change.StorageChanges) > 0 {
-		c.slots = make(map[common.Hash]uint256.Int, len(change.StorageChanges))
-	}
-	for _, storage := range change.StorageChanges {
-		var sequence uint256.Int
-		sequence.SetBytes(storage.Data)
-		c.slots[gointerfaces.ConvertH256ToHash(storage.Location)] = sequence
-	}
 }
 
 // A state-dependent rejection applies only to the generation that produced it.
@@ -427,12 +402,12 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 // applyFrameValidation requires the pool lock. Fixed sidecar rejections and
 // prechecked duplicates whose hash is still pooled survive a head change. Other
 // frames retry when their generation or blocker changes while time remains.
-// After the deadline, keep current simulations and check stale frames for policy
-// or nonce rejections. Insertion confirms duplicates and resolves sender conflicts
-// in input order. A frame that still needs simulation gets FrameValidationUnavailable.
-func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView, snapshot kv.Tx) error {
+// After the deadline, keep current simulations and check stale frames for
+// policy rejections or a spent account nonce. Insertion confirms duplicates
+// and resolves sender conflicts in input order. A frame that still needs
+// simulation gets FrameValidationUnavailable.
+func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
-	var snapshotVersion *uint64
 	for i := range txns {
 		a := &txns[i]
 		if !a.needsFrameValidation() {
@@ -458,22 +433,17 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			a.reason = result.reason
 			continue
 		}
-		// A consumed nonce takes precedence over a sender conflict or an unavailable
-		// simulation. Only keyed nonces need to check which head the storage belongs to.
-		if txn.hasKeyedNonce() && snapshotVersion == nil {
-			version, err := rawdb.GetStateVersion(snapshot)
+		// A spent account nonce takes precedence over a sender conflict. Leave keyed
+		// nonces to simulation because storage can still reflect a different head.
+		if !txn.hasKeyedNonce() {
+			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 			if err != nil {
 				return err
 			}
-			snapshotVersion = &version
-		}
-		consumed, err := p.nonceConsumed(txn, stateCache, snapshotVersion)
-		if err != nil {
-			return err
-		}
-		if consumed {
-			a.reason = txpoolcfg.NonceTooLow
-			continue
+			if txn.Nonce < senderNonce {
+				a.reason = txpoolcfg.NonceTooLow
+				continue
+			}
 		}
 		blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
 		if blockerChanged && ctx.Err() == nil {
@@ -836,6 +806,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	touched := make(map[common.Address]struct{})
 	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
+	nonceSlots := make(map[common.Hash]struct{})
 	for _, batch := range changes.ChangeBatch {
 		for _, change := range batch.Changes {
 			address := gointerfaces.ConvertH160toAddress(change.Address)
@@ -848,6 +819,11 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
+			}
+			if address == types.FrameNonceManager {
+				for _, storage := range change.StorageChanges {
+					nonceSlots[gointerfaces.ConvertH256ToHash(storage.Location)] = struct{}{}
+				}
 			}
 		}
 	}
@@ -908,9 +884,9 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 				}
 			}
 		}
-		if !affected && keyedNonce && len(p.frameNonces.slots) > 0 {
+		if !affected && keyedNonce && len(nonceSlots) > 0 {
 			affected = slices.ContainsFunc(frame.NonceKeys, func(key uint256.Int) bool {
-				_, changed := p.frameNonces.slots[types.FrameNonceSlot(frame.SenderAddress, key)]
+				_, changed := nonceSlots[types.FrameNonceSlot(frame.SenderAddress, key)]
 				return changed
 			})
 		}

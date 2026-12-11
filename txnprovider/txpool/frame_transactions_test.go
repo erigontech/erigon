@@ -955,7 +955,7 @@ func TestFramePoolRejectionCacheWithinBatch(t *testing.T) {
 func TestFramePoolDuplicateCannotInvalidateParkedFrame(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	frame := framePoolSlot(t, sender, 1, 2)
 	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.Success)
 
 	mt := pool.byHash[string(frame.IDHash[:])]
@@ -976,7 +976,7 @@ func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = common.Ether
 	pool.pendingBlobFee.Store(1)
-	tx := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	tx := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
 	tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
 	frame := framePoolSlotWithBlob(t, tx)
 
@@ -1441,151 +1441,24 @@ func TestFramePoolSenderConflictClearedDuringAdmission(t *testing.T) {
 	}
 }
 
-func TestFramePoolUnavailableWithConsumedNonce(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	// Distinct values make a lookup in the wrong nonce domain visible.
-	const accountNonce, keySequence = 1, 2
-	key := uint256.Int{7}
-	change := newBlockChangeForAccounts(common.Hash{1}, accountNonce, sender)
-	change.StateVersionId = writeFrameNonceSequence(t, pool, sender, key, uint256.Int{keySequence})
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-
-	checkDomain := func(name string, current uint64, keys ...uint256.Int) {
-		t.Run(name, func(t *testing.T) {
-			var txns TxnSlots
-			for _, nonce := range []uint64{current - 1, current} {
-				txns.Append(framePoolSlotWithNonce(t, sender, nonce, 1, 2, keys...), sender[:], true)
-			}
-			reasons, err := pool.AddLocalTxns(ctx, txns)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow, txpoolcfg.FrameValidationUnavailable}, reasons)
-		})
-	}
-	checkDomain("account", accountNonce)
-	checkDomain("keyed", keySequence, key)
-}
-
-func TestFramePoolKeyedNonceBeforeCommit(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		direction remoteproto.Direction
-		stored    uint64
-		announced uint64
-		nonce     uint64
-		want      txpoolcfg.DiscardReason
-	}{
-		{"advance", remoteproto.Direction_FORWARD, 1, 2, 1, txpoolcfg.NonceTooLow},
-		{"unwind", remoteproto.Direction_UNWIND, 2, 1, 1, txpoolcfg.FrameValidationUnavailable},
-		{"slot cleared", remoteproto.Direction_UNWIND, 1, 0, 0, txpoolcfg.FrameValidationUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
-			pool._stateCache = kvcache.NewLatestBatchCache()
-			key := uint256.Int{7}
-			version := writeFrameNonceSequence(t, pool, sender, key, uint256.Int{tc.stored})
-			parent := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
-			parent.StateVersionId = version
-			require.NoError(t, pool.OnNewBlock(ctx, parent, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-			change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-			change.StateVersionId = version + 1
-			block := change.ChangeBatch[0]
-			block.Direction = tc.direction
-			block.Changes = append(block.Changes, frameNonceStorageChange(sender, key, tc.announced))
-			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-
-			frame := framePoolSlotWithNonce(t, sender, tc.nonce, 1, 2, key)
-			backend := pool.ethBackend.(*frameValidationBackend)
-			backend.err = status.Error(codes.Unavailable, "backend unavailable")
-			server := NewGrpcServer(ctx, pool, pool.poolDB, nil, *frame.Txn.GetChainID(), pool.logger)
-			request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
-			reply, err := server.Add(ctx, request)
-			require.NoError(t, err)
-			require.Equal(t, []string{tc.want.String()}, reply.Errors)
-
-			if tc.direction == remoteproto.Direction_UNWIND {
-				require.Equal(t, change.StateVersionId, writeFrameNonceSequence(t, pool, sender, key, uint256.Int{tc.announced}))
-				backend.err = nil
-				reply, err = server.Add(ctx, request)
-				require.NoError(t, err)
-				require.Equal(t, []txpoolproto.ImportResult{txpoolproto.ImportResult_SUCCESS}, reply.Imported)
-			}
-		})
-	}
-}
-
-func frameNonceStorageChange(sender common.Address, key uint256.Int, sequence uint64) *remoteproto.AccountChange {
-	return &remoteproto.AccountChange{
-		Address: gointerfaces.ConvertAddressToH160(types.FrameNonceManager),
-		Action:  remoteproto.Action_STORAGE,
-		StorageChanges: []*remoteproto.StorageChange{{
-			Location: gointerfaces.ConvertHashToH256(types.FrameNonceSlot(sender, key)),
-			Data:     uint256.NewInt(sequence).Bytes(),
-		}},
-	}
-}
-
-func TestFramePoolKeyedNonceInUnversionedNotification(t *testing.T) {
+func TestFramePoolUnavailableSimulationChecksAccountNonce(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	key := uint256.Int{7}
-	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
-	change.ChangeBatch[0].Changes = append(change.ChangeBatch[0].Changes, frameNonceStorageChange(sender, key, 1))
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-	requireLocalFrameResult(t, ctx, pool, framePoolSlot(t, sender, 1, 2, key), txpoolcfg.NonceTooLow)
-}
-
-func TestFramePoolUnchangedKeyedNonceBeforeCommit(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	key := uint256.Int{7}
-	otherKey := uint256.Int{8}
-	version := writeFrameNonceSequence(t, pool, sender, key, uint256.Int{2})
-	parent := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
-	parent.StateVersionId = version
-	require.NoError(t, pool.OnNewBlock(ctx, parent, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	change.StateVersionId = version + 1
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-
-	frame := framePoolSlotWithNonce(t, sender, 1, 1, 2, key, otherKey)
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.NonceTooLow)
-
-	require.Equal(t, change.StateVersionId, writeFrameNonceSequence(t, pool, sender, key, uint256.Int{2}))
-	write := newBlockChangeForAccounts(common.Hash{3}, 0)
-	write.ChangeBatch[0].Changes = append(write.ChangeBatch[0].Changes, frameNonceStorageChange(sender, otherKey, 2))
-	removed := newBlockChangeForAccounts(common.Hash{4}, 0, sender)
-	removed.StateVersionId = change.StateVersionId + 1
-	removed.ChangeBatch[0].Changes = append(removed.ChangeBatch[0].Changes, &remoteproto.AccountChange{
-		Address: gointerfaces.ConvertAddressToH160(types.FrameNonceManager), Action: remoteproto.Action_REMOVE,
-	})
-	removed.ChangeBatch = append(write.ChangeBatch, removed.ChangeBatch...)
-	require.NoError(t, pool.OnNewBlock(ctx, removed, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.FrameValidationUnavailable)
-}
-
-func TestFramePoolKeyedNonceFromUnannouncedHead(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	pool._stateCache = kvcache.NewLatestBatchCache()
-	key := uint256.Int{7}
-	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+	change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
 	change.StateVersionId = writeFrameNonceSequence(t, pool, sender, key, uint256.Int{1})
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	require.Greater(t, writeFrameNonceSequence(t, pool, sender, key, uint256.Int{2}), change.StateVersionId)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.err = status.Error(codes.Unavailable, "backend unavailable")
 
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
-	frame := framePoolSlotWithNonce(t, sender, 1, 1, 2, key)
-	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.FrameValidationUnavailable)
-	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(frame.IDHash[:]))
+	requireLocalFrameResult(t, ctx, pool, framePoolSlot(t, sender, 1, 2), txpoolcfg.NonceTooLow)
+	requireLocalFrameResult(t, ctx, pool, framePoolSlotWithNonce(t, sender, 1, 1, 2), txpoolcfg.FrameValidationUnavailable)
+	keyed := framePoolSlot(t, sender, 1, 2, key)
+	requireLocalFrameResult(t, ctx, pool, keyed, txpoolcfg.FrameValidationUnavailable)
+	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(keyed.IDHash[:]))
 
-	// An incomplete notification can contain a write that a missing block later reverted.
-	reset := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	reset.StateVersionId = writeFrameNonceSequence(t, pool, sender, key, uint256.Int{1})
-	reset.StateChangesIncomplete = true
-	reset.ChangeBatch[0].Changes = append(reset.ChangeBatch[0].Changes, frameNonceStorageChange(sender, key, 2))
-	require.NoError(t, pool.OnNewBlock(ctx, reset, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	require.Greater(t, writeFrameNonceSequence(t, pool, sender, key, uint256.Int{2}), reset.StateVersionId)
-	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.FrameValidationUnavailable)
+	backend.err = nil
+	backend.valid, backend.rejection = false, remoteproto.FrameValidationReply_NONCE_TOO_LOW
+	requireLocalFrameResult(t, ctx, pool, keyed, txpoolcfg.NonceTooLow)
 }
 
 func TestFramePoolUnavailableWithNewSenderConflict(t *testing.T) {
@@ -2017,8 +1890,8 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			generation, err := pool.prepareFrames(ctx, ctx, &batch, nil)
 			require.NoError(t, err)
 			validate := func() error {
-				return pool.withLockedStateTx(ctx, &slots, func(view kvcache.CacheView, snapshot kv.Tx) error {
-					if frameErr := pool.applyFrameValidation(ctx, batch.txns, generation, view, snapshot); frameErr != nil {
+				return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
+					if frameErr := pool.applyFrameValidation(ctx, batch.txns, generation, view); frameErr != nil {
 						return frameErr
 					}
 					return pool.validateTxns(&batch, view)
@@ -3641,10 +3514,11 @@ func TestFramePoolRevalidationNonceManager(t *testing.T) {
 				location := types.FrameNonceSlot(nonceSender, *uint256.NewInt(tc.key))
 				change.StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(location)}}
 			}
-			update := newBlockChangeForAccounts(common.Hash{1}, 0)
-			update.ChangeBatch[0].Direction = tc.direction
-			update.ChangeBatch[0].Changes = []*remoteproto.AccountChange{change}
-			require.NoError(t, pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			pool.lock.Lock()
+			pending := pool.invalidateFrames(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Direction: tc.direction, Changes: []*remoteproto.AccountChange{change}}}})
+			generation := pool.stateGeneration
+			pool.lock.Unlock()
+			require.NoError(t, pool.revalidateFrames(ctx, pending, generation, pool.stateBlockHash))
 			if tc.revalidate {
 				require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
 				require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
