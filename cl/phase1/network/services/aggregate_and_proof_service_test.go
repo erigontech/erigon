@@ -209,6 +209,50 @@ func TestAggregateAndProofInvalidEpoch(t *testing.T) {
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestInvalidTargetEpochFromSeenAggregatorIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+
+	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = 999999
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+		epoch: 999999,
+		index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
+	}, common.Hash{0x81})
+
+	err := aggService.ProcessMessage(context.Background(), nil, agg)
+	require.ErrorContains(t, err, "invalid target epoch in aggregate and proof")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+// The seen set reports an expired epoch as seen, so an expired target epoch must still reach the target epoch REJECT.
+func TestAggregateAndProofExpiredTargetEpochIsRejected(t *testing.T) {
+	for _, immediate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("immediate=%v", immediate), func(t *testing.T) {
+			agg, s := getAggregateAndProofAndState()
+			agg.ImmediateProcess = immediate
+
+			aggService, sd, fcu := setupAggregateAndProofTest(t)
+			require.NoError(t, sd.OnHeadState(s))
+			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+			fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+			seen := aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes
+			seen.add(seenAggregateIndex{epoch: s.Slot() / 32, index: 1}, common.Hash{0x81})
+			agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = 0
+			_, expiredSeen := seen.peek(seenAggregateIndex{epoch: 0, index: agg.SignedAggregateAndProof.Message.AggregatorIndex})
+			require.True(t, expiredSeen)
+
+			err := aggService.ProcessMessage(context.Background(), nil, agg)
+			require.ErrorContains(t, err, "invalid target epoch in aggregate and proof")
+			require.NotErrorIs(t, err, ErrIgnore)
+		})
+	}
+}
+
 func TestAggregateAndProofInvalidCommittee(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1803,8 +1847,10 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		// payloadIndex votes for the payload of a block from the same slot.
 		payloadIndex bool
 		alreadySeen  bool
-		beforeReplay func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
-		wantBan      bool
+		// seenDuringReplay records the aggregator as seen after the replay's own seen check.
+		seenDuringReplay bool
+		beforeReplay     func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
+		wantBan          bool
 	}{
 		{
 			name:                "committee index out of range",
@@ -1818,6 +1864,13 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			cfg:                 &electraCfg,
 			committeeOutOfRange: true,
 			alreadySeen:         true,
+		},
+		{
+			// Another aggregate of the pair became valid while the replay ran, so the spec would IGNORE this one.
+			name:                "aggregator seen during the replay and committee index out of range",
+			cfg:                 &electraCfg,
+			committeeOutOfRange: true,
+			seenDuringReplay:    true,
 		},
 		{
 			name:         "payload index for a block from the same slot",
@@ -1887,12 +1940,18 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			require.ErrorIs(t, err, ErrIgnore)
 			require.ErrorContains(t, err, "block not seen")
 
-			if tt.alreadySeen {
+			markSeen := func() {
 				// Once an aggregate of this aggregator and target epoch is valid, every later one for the pair is IGNORE.
 				service.seenAggreatorIndexes.add(seenAggregateIndex{
 					epoch: data.Target.Epoch,
 					index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
 				}, common.Hash{0x81})
+			}
+			if tt.alreadySeen {
+				markSeen()
+			}
+			if tt.seenDuringReplay {
+				forkChoice.onCommitteeLookup = markSeen
 			}
 			if tt.beforeReplay != nil {
 				tt.beforeReplay(service, forkChoice)

@@ -322,16 +322,16 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return err
 	}
 
-	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	// The spec runs this check before every REJECT except the stateless ones above.
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
-	if err != nil {
-		return err
-	}
-
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
 	if aggregateData.Target.Epoch != epoch {
 		return errors.New("invalid target epoch in aggregate and proof")
+	}
+	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
+	// Runs before the REJECTs that need the committee. It must follow the target epoch REJECT: the seen set reports
+	// every expired epoch as seen, so an unchecked target epoch would turn that REJECT into an IGNORE.
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
+	if err != nil {
+		return err
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
@@ -339,7 +339,13 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if !blockHeaderOK {
 		if !aggregateAndProof.ImmediateProcess {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) {
-				if err := a.ProcessMessage(ctx, nil, aggregateAndProof); err != nil && !serviceinterface.IsIgnore(err) {
+				err := a.ProcessMessage(ctx, nil, aggregateAndProof)
+				if err == nil || serviceinterface.IsIgnore(err) {
+					return
+				}
+				// A valid aggregate of the same aggregator and epoch can be accepted while the replay runs, and it is
+				// recorded as seen only after its signatures pass. The spec IGNOREs every later aggregate for the pair.
+				if _, seen := a.seenAggreatorIndexes.peek(seenIndex); !seen {
 					a.batchSignatureVerifier.banPeer(aggregateAndProof.Receiver)
 				}
 			})

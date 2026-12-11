@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
@@ -39,6 +40,15 @@ type lateBlockForkChoice struct {
 	root          common.Hash
 	arrived       atomic.Bool
 	attestingSets atomic.Int32
+	// onCommitteeLookup, when set, runs as the committee lookup starts.
+	onCommitteeLookup func()
+}
+
+func (f *lateBlockForkChoice) HeadStateHasTargetShuffling(s *state.CachingBeaconState, root common.Hash, target solid.Checkpoint) bool {
+	if f.onCommitteeLookup != nil {
+		f.onCommitteeLookup()
+	}
+	return f.ForkChoiceStorageMock.HeadStateHasTargetShuffling(s, root, target)
 }
 
 func (f *lateBlockForkChoice) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
