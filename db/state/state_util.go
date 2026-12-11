@@ -105,7 +105,7 @@ func SavePruneValProgress(db kv.Putter, prunedTblName string, st *prune.Stat) er
 		return err
 	}
 
-	if err := db.Put(kv.TblPruningValsProg, []byte(prunedTblName+"keys"), encodeProgress(st.KeyProgress, st.LastPrunedKey)); err != nil {
+	if err := db.Put(kv.TblPruningValsProg, []byte(prunedTblName+"keys"), encodeProgress(st.KeyProgress, nil)); err != nil {
 		return err
 	}
 
@@ -157,7 +157,7 @@ func GetPruneValProgress(db kv.Getter, tbl []byte) (*prune.Stat, error) {
 	if err != nil {
 		return nil, err
 	}
-	st.KeyProgress, st.LastPrunedKey, err = decodeProgress(k)
+	st.KeyProgress, _, err = decodeProgress(k)
 	if err != nil {
 		return nil, err
 	}

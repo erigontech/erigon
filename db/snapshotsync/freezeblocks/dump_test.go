@@ -17,12 +17,14 @@
 package freezeblocks_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/big"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -32,6 +34,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
@@ -490,4 +494,175 @@ func TestDumpBlocks_PublishedGuardSkipsAnEntryWithNoType(t *testing.T) {
 		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, nil,
 	)
 	require.ErrorIs(t, err, freezeblocks.ErrRangePublished)
+}
+
+const dumpFixtureBlock = 7
+
+func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
+	t.Helper()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	hash := common.Hash{dumpFixtureBlock}
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, dumpFixtureBlock))
+	_, err = rawdb.WriteRawBody(tx, hash, dumpFixtureBlock, &types.RawBody{Transactions: records})
+	require.NoError(t, err)
+	senders := make([]common.Address, len(records))
+	for i := range senders {
+		senders[i] = common.Address{0x51, byte(i + 1)}
+	}
+	require.NoError(t, rawdb.WriteSenders(tx, hash, dumpFixtureBlock, senders))
+	require.NoError(t, tx.Commit())
+	return db
+}
+
+func storeDumpBodyWithTxCount(t *testing.T, db kv.RwDB, blockNum uint64, txCount uint32) {
+	t.Helper()
+	hash := common.Hash{byte(blockNum)}
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, blockNum))
+	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, blockNum, &types.BodyForStorage{TxCount: txCount}))
+	require.NoError(t, tx.Commit())
+}
+
+func TestDumpTxsRejectsTxCountOne(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	storeDumpBodyWithTxCount(t, db, dumpFixtureBlock, 1)
+	var calls int
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
+		calls++
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.ErrorContains(t, err, "block 7: invalid transaction count 1")
+	require.Zero(t, calls)
+}
+
+func TestDumpTxsSkipsZeroCountBody(t *testing.T) {
+	records := signedDumpRecords(t, 2)
+	db := storedDumpBlock(t, records...)
+	storeDumpBodyWithTxCount(t, db, 3, 0)
+	var got [][]byte
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
+		got = append(got, bytes.Clone(v))
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Nil(t, got[0])
+	require.Equal(t, records[0], got[1][1+20:])
+	require.Equal(t, records[1], got[2][1+20:])
+	require.Nil(t, got[3])
+}
+
+func signedDumpRecords(t *testing.T, n int) [][]byte {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSigner(chain.AllProtocolChanges)
+	to := common.Address{2}
+	records := make([][]byte, n)
+	for i := range records {
+		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
+		require.NoError(t, signErr)
+		var buf bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&buf))
+		records[i] = buf.Bytes()
+	}
+	return records
+}
+
+type forAmountObserverDB struct {
+	kv.RoDB
+	onRow func(row int) error
+}
+
+func (d forAmountObserverDB) View(ctx context.Context, f func(tx kv.Tx) error) error {
+	return d.RoDB.View(ctx, func(tx kv.Tx) error { return f(forAmountObserverTx{Tx: tx, db: d}) })
+}
+
+type forAmountObserverTx struct {
+	kv.Tx
+	db forAmountObserverDB
+}
+
+func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint32, walker func(k, v []byte) error) error {
+	row := 0
+	return t.Tx.ForAmount(table, prefix, amount, func(k, v []byte) error {
+		if err := t.db.onRow(row); err != nil {
+			return err
+		}
+		row++
+		return walker(k, v)
+	})
+}
+
+func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
+	records := signedDumpRecords(t, 5)
+	errCursor := errors.New("cursor failed")
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
+		if row == 3 {
+			return errCursor
+		}
+		return nil
+	}}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var got [][]byte
+		done := make(chan error, 1)
+		go func() {
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
+				got = append(got, bytes.Clone(v))
+				if len(got) == 4 {
+					<-release
+				}
+				return nil
+			}, 1, log.LvlError, log.New())
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			close(release)
+			t.Fatalf("DumpTxs returned while a collector was still running: %v", err)
+		default:
+		}
+		close(release)
+		err := <-done
+		require.ErrorIs(t, err, errCursor)
+		require.ErrorContains(t, err, "block: 7")
+		require.Len(t, got, 4)
+		require.Nil(t, got[0])
+		for i, v := range got[1:] {
+			require.Equal(t, records[i], v[1+20:], "record %d", i)
+		}
+	})
+}
+
+func TestDumpTxsPrefersCollectErrorOverCursorError(t *testing.T) {
+	errCursor := errors.New("cursor failed")
+	errCollect := errors.New("collector failed")
+	var cursorFailed bool
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, signedDumpRecords(t, 5)...), onRow: func(row int) error {
+		if row == 4 {
+			cursorFailed = true
+			return errCursor
+		}
+		return nil
+	}}
+	var n int
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
+		n++
+		if n == 4 {
+			return errCollect
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.True(t, cursorFailed)
+	require.ErrorIs(t, err, errCollect)
+	require.NotErrorIs(t, err, errCursor)
+	require.ErrorContains(t, err, "block: 7")
+	require.Equal(t, 4, n)
 }

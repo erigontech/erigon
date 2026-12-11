@@ -9,7 +9,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "284f57a11f5b49cc",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "cmd/integration/commands/regime_depths.go",
@@ -21,7 +21,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "7c596910e950c8f1",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_v2_servable_filter.go",
@@ -30,7 +30,7 @@
       "Quorum.mayAdvertise"
     ],
     "hash": "997bfa92e427c6e2",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.mayAdvertise"
     ]
@@ -43,7 +43,7 @@
       "Residency.pieceResident"
     ],
     "hash": "63cf0f6af491d444",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/residency_build.go",
@@ -52,7 +52,7 @@
       "Residency.Holding"
     ],
     "hash": "faaaffdbbfa178ea",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.Holding"
     ]
@@ -66,7 +66,7 @@
       "Residency.same_period_same_lease"
     ],
     "hash": "d3a25f64ae468b5b",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.leaseEnd"
     ]
@@ -79,7 +79,7 @@
       "Residency.pieceResident"
     ],
     "hash": "a3364d66b2e8cc80",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.pieceResident"
     ]
@@ -95,7 +95,7 @@
       "Coordinates.step_contains_its_txNums"
     ],
     "hash": "625b18c06a0c9c8e",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/kv/kv_interface.go",
@@ -108,7 +108,7 @@
       "Coordinates.step_contains_its_txNums"
     ],
     "hash": "7d0fae39dc492646",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/canonical_view.go",
@@ -117,7 +117,7 @@
       "Quorum.demote"
     ],
     "hash": "93177acdfc8b43b6",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.demote"
     ]
@@ -129,7 +129,7 @@
       "Quorum.hasQuorum"
     ],
     "hash": "03dc8caa6153a725",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.hasQuorum"
     ]
@@ -141,7 +141,7 @@
       "Quorum.learn"
     ],
     "hash": "fff0f055fe5eee14",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.learn"
     ]
@@ -153,7 +153,7 @@
       "Quorum.floorFor"
     ],
     "hash": "9997002279263c2a",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.floorFor"
     ]
@@ -168,7 +168,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "8c0aa230aa983650",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/preverified_filter.go",
@@ -192,7 +192,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "edeafe680153d014",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -204,7 +204,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "3a7ee9bb3dc0f5fb",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -216,7 +216,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "082452a635fcadf8",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -228,7 +228,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "27eb4c5e3f00dcbc",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -314,19 +314,6 @@
     "evidence": "exercised"
   },
   {
-    "file": "db/state/aggregator.go",
-    "decl": "lastTxNumOfStep",
-    "rules": [
-      "Coordinates.firstTxNum",
-      "Coordinates.lastTxNum",
-      "Coordinates.lastTxNum_is_before_next_first",
-      "Coordinates.stepOf",
-      "Coordinates.step_contains_its_txNums"
-    ],
-    "hash": "d40e9f1ffe32ced5",
-    "evidence": "exercised"
-  },
-  {
     "file": "db/state/dirty_files.go",
     "decl": "FilesItem.IsRawTxN",
     "rules": [
@@ -382,35 +369,24 @@
   },
   {
     "file": "db/state/domain_stream.go",
-    "decl": "DomainLatestIterFile.advanceDupSortDBCursor",
+    "decl": "CursorItem.advanceDB",
     "rules": [
       "Coordinates.a_mid_step_end_straddles_its_step",
       "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
       "Coordinates.coverageOf"
     ],
-    "hash": "3b69ad5bcc640338",
+    "hash": "c7cc0c109a2f08be",
     "evidence": "exercised"
   },
   {
     "file": "db/state/domain_stream.go",
-    "decl": "DomainLatestIterFile.advanceLargeValsDBCursor",
+    "decl": "CursorItem.setDBRow",
     "rules": [
       "Coordinates.a_mid_step_end_straddles_its_step",
       "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
       "Coordinates.coverageOf"
     ],
-    "hash": "4053d7798b61320b",
-    "evidence": "exercised"
-  },
-  {
-    "file": "db/state/domain_stream.go",
-    "decl": "DomainLatestIterFile.initCursorOnDB",
-    "rules": [
-      "Coordinates.a_mid_step_end_straddles_its_step",
-      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
-      "Coordinates.coverageOf"
-    ],
-    "hash": "92ee83e721463ea4",
+    "hash": "0677142029d5270c",
     "evidence": "exercised"
   },
   {
@@ -421,7 +397,18 @@
       "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
       "Coordinates.coverageOf"
     ],
-    "hash": "2aeb702357b5109b",
+    "hash": "f899ca46f196c533",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain_stream.go",
+    "decl": "DomainRoTx.pushDBCursors",
+    "rules": [
+      "Coordinates.a_mid_step_end_straddles_its_step",
+      "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum",
+      "Coordinates.coverageOf"
+    ],
+    "hash": "c124a36dec84d049",
     "evidence": "exercised"
   },
   {
@@ -478,7 +465,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "9f62c09c7ab597af",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_execute.go",
@@ -489,7 +476,7 @@
       "Retention.frontierOf"
     ],
     "hash": "47ece914500a8cdf",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -498,7 +485,7 @@
       "Quorum.offer_does_not_confer_quorum"
     ],
     "hash": "2b36702afaf977d0",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.offer_does_not_confer_quorum"
     ]
@@ -514,7 +501,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "e3221ab442c836da",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.KeyRef"
     ]
@@ -530,7 +517,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "db71cec3ba193bab",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.exercises"
     ]
@@ -546,7 +533,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "88756d7eba159258",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.exercises"
     ]
@@ -562,7 +549,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "61d125b1710d1819",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/snapshotauth/capabilities.go",
@@ -585,7 +572,7 @@
       "Admission.holder"
     ],
     "hash": "29b92323d4409bd9",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/snapshotauth/scid/didurl.go",
@@ -595,7 +582,7 @@
       "Admission.holder"
     ],
     "hash": "d571fb594fbd79e1",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.KeyRef"
     ]
@@ -608,7 +595,7 @@
       "Admission.holder"
     ],
     "hash": "abbad6a9be3d338f",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/consumer_retention.go",
@@ -620,7 +607,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "6566c2d077181e00",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -632,7 +619,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "a74af4237c74e76d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -644,6 +631,6 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "5a2a18732dc642a2",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   }
 ]

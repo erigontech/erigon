@@ -19,7 +19,6 @@ package state
 import (
 	"bytes"
 	"container/heap"
-	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -32,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -46,8 +46,8 @@ const (
 // CursorItem is the item in the priority queue used to do merge interation
 // over storage of a given account
 type CursorItem struct {
-	cDup    kv.CursorDupSort
-	cNonDup kv.Cursor
+	dbCursor kv.Cursor // over dbStep of the domain values table
+	dbStep   kv.Step
 
 	iter         btree2.MapIter[string, []dataWithTxNum]
 	kvReader     *seg.Reader
@@ -104,13 +104,9 @@ func (ch *CursorHeap) Pop() any {
 }
 
 type DomainLatestIterFile struct {
-	aggStep       uint64
-	filesEndTxNum uint64 // files are authoritative for steps below this txNum
-	roTx          kv.Tx
-	valsTable     string
+	roTx kv.Tx
 
 	limit       int
-	largeVals   bool
 	filesOnly   bool // when true, iterate only over .kv files, ignoring MDBX
 	from, to    []byte
 	orderAscend order.By
@@ -140,14 +136,94 @@ func (hi *DomainLatestIterFile) closeCursorItem(item *CursorItem) {
 		item.btCursor.Close()
 		item.btCursor = nil
 	}
-	if item.cNonDup != nil {
-		item.cNonDup.Close()
-		item.cNonDup = nil
+	if item.dbCursor != nil {
+		item.dbCursor.Close()
+		item.dbCursor = nil
 	}
-	if item.cDup != nil {
-		item.cDup.Close()
-		item.cDup = nil
+}
+
+// pushDBCursors adds one cursor per step of the values table that files don't cover.
+func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRange func(k []byte) bool) error {
+	minStep := dt.FirstStepNotInFiles()
+	for maxStep := kv.NoStepBound; ; {
+		c, err := roTx.Cursor(dt.d.ValuesTable) //nolint:gocritic
+		if err != nil {
+			return err
+		}
+		k, _, err := c.Seek(valsKey(nil, nil, maxStep))
+		if err != nil || k == nil || valsKeyStep(k) < minStep {
+			c.Close()
+			return err
+		}
+		step := valsKeyStep(k)
+		// A DB row's own txNum is unknown within its step, so the step's LAST
+		// txNum is the only stamp that keeps it ahead of a file entry it
+		// supersedes when the files horizon falls mid-step.
+		ci := &CursorItem{t: DB_CURSOR, dbCursor: c, dbStep: step, endTxNum: step.LastTxNum(dt.stepSize), reverse: true}
+		k, v, err := c.Seek(valsKey(nil, from, step))
+		if err != nil {
+			c.Close()
+			return err
+		}
+		if ci.setDBRow(k, v, inRange) {
+			heap.Push(h, ci)
+		} else {
+			c.Close()
+		}
+		if step == 0 {
+			return nil
+		}
+		maxStep = step - 1
 	}
+}
+
+var _ execctx.LatestInDBWalker = (*AggregatorRoTx)(nil)
+
+// WalkLatestInDB visits the keys in [from, to) that have a DB row newer than files, with their latest value.
+func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error {
+	dt := at.d[domain]
+	inRange := func(k []byte) bool { return to == nil || bytes.Compare(k, to) < 0 }
+	var h CursorHeap
+	defer func() {
+		for _, ci := range h {
+			ci.dbCursor.Close()
+		}
+	}()
+	if err := dt.pushDBCursors(&h, roTx, from, inRange); err != nil {
+		return err
+	}
+	for h.Len() > 0 {
+		k, v := h[0].key, h[0].val
+		for h.Len() > 0 && bytes.Equal(h[0].key, k) {
+			if err := heap.Pop(&h).(*CursorItem).advanceDB(&h, inRange); err != nil {
+				return err
+			}
+		}
+		if !visit(k, v) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// setDBRow returns false when the row is outside of the cursor's step or of the key range.
+func (ci *CursorItem) setDBRow(k, v []byte, inRange func(k []byte) bool) bool {
+	if k == nil || valsKeyStep(k) != ci.dbStep || !inRange(k[8:]) {
+		return false
+	}
+	ci.key, ci.val = bytes.Clone(k[8:]), bytes.Clone(v)
+	return true
+}
+
+// advanceDB returns the cursor to the heap, or closes it after the last row.
+func (ci *CursorItem) advanceDB(h *CursorHeap, inRange func(k []byte) bool) error {
+	k, v, err := ci.dbCursor.Next()
+	if err == nil && ci.setDBRow(k, v, inRange) {
+		heap.Push(h, ci)
+		return nil
+	}
+	ci.dbCursor.Close()
+	return err
 }
 
 func (hi *DomainLatestIterFile) Trace(prefix string) *stream.TracedDuo[[]byte, []byte] {
@@ -155,19 +231,20 @@ func (hi *DomainLatestIterFile) Trace(prefix string) *stream.TracedDuo[[]byte, [
 }
 
 func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
-	// Sources are ranked by the last txNum each can answer for: a file by its
-	// top step's last txNum, a DB row by its step's last txNum, RAM by the
-	// current one. A DB row's own txNum is unknown within its step, and under a
-	// mid-step files horizon the step's *first* txNum would rank the row behind
-	// the file entry it supersedes, so the read would return the stale value.
-	hi.largeVals = domainRoTx.d.LargeValues
-	hi.filesEndTxNum = domainRoTx.files.EndTxNum()
+	// Implementation:
+	//     File endTxNum  = last txNum of file step
+	//     DB endTxNum    = last txNum of step in db
+	//     RAM endTxNum   = current txnum
+	//  Example: stepSize=8, file=0-2.kv, db has key of step 2, current txn num is 17
+	//     File endTxNum  = 15, because `0-2.kv` has steps 0 and 1, last txNum of step 1 is 15
+	//     DB endTxNum    = 23, because db has step 2, and last txNum of step 2 is 23.
+	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 	heap.Init(hi.h)
 	var key, value []byte
 
 	// Initialize DB cursors (skip if filesOnly mode)
 	if !hi.filesOnly {
-		if err := hi.initCursorOnDB(domainRoTx); err != nil {
+		if err := domainRoTx.pushDBCursors(hi.h, hi.roTx, hi.from, hi.beforeTo); err != nil {
 			return err
 		}
 	}
@@ -217,144 +294,8 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 	return hi.advanceInFiles()
 }
 
-func (hi *DomainLatestIterFile) initCursorOnDB(domainRoTx *DomainRoTx) error {
-	if domainRoTx.d.LargeValues {
-		valsCursor, err := hi.roTx.Cursor(domainRoTx.d.ValuesTable) //nolint:gocritic
-		if err != nil {
-			return err
-		}
-		var pushed bool
-		defer func() {
-			if !pushed {
-				valsCursor.Close()
-			}
-		}()
-		key, value, err := valsCursor.Seek(hi.from)
-		if err != nil {
-			return err
-		}
-		for len(key) > 8 && (hi.to == nil || bytes.Compare(key[:len(key)-8], hi.to) < 0) {
-			k := key[:len(key)-8]
-			stepBytes := key[len(key)-8:]
-			step := ^binary.BigEndian.Uint64(stepBytes)
-			endTxNum := lastTxNumOfStep(kv.Step(step), domainRoTx.d.stepSize)
-			if endTxNum >= hi.filesEndTxNum {
-				heap.Push(hi.h, &CursorItem{t: DB_CURSOR, key: bytes.Clone(k), val: bytes.Clone(value), cNonDup: valsCursor, endTxNum: endTxNum, reverse: true})
-				pushed = true
-				break
-			}
-			key, value, err = valsCursor.Next()
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		valsCursor, err := hi.roTx.CursorDupSort(domainRoTx.d.ValuesTable) //nolint:gocritic
-		if err != nil {
-			return err
-		}
-		var pushed bool
-		defer func() {
-			if !pushed {
-				valsCursor.Close()
-			}
-		}()
-		key, value, err := valsCursor.Seek(hi.from)
-		if err != nil {
-			return err
-		}
-		for key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
-			stepBytes := value[:8]
-			val := value[8:]
-			step := ^binary.BigEndian.Uint64(stepBytes)
-			endTxNum := lastTxNumOfStep(kv.Step(step), domainRoTx.d.stepSize)
-			if endTxNum >= hi.filesEndTxNum {
-				heap.Push(hi.h, &CursorItem{t: DB_CURSOR, key: bytes.Clone(key), val: bytes.Clone(val), cDup: valsCursor, endTxNum: endTxNum, reverse: true})
-				pushed = true
-				break
-			}
-			key, value, err = valsCursor.NextNoDup()
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (hi *DomainLatestIterFile) advanceLargeValsDBCursor(ci1 *CursorItem) error {
-	var pushed bool
-	defer func() {
-		if !pushed {
-			hi.closeCursorItem(ci1)
-		}
-	}()
-	for {
-		initial, _, err := ci1.cNonDup.Current()
-		if err != nil {
-			return err
-		}
-		if len(initial) <= 8 {
-			break
-		}
-		baseKey := initial[:len(initial)-8]
-		var k, v []byte
-		for {
-			k, v, err = ci1.cNonDup.Next()
-			if err != nil {
-				return err
-			}
-			if len(k) <= 8 || !bytes.Equal(k[:len(k)-8], baseKey) {
-				break
-			}
-		}
-		if len(k) <= 8 || !(hi.to == nil || bytes.Compare(k[:len(k)-8], hi.to) < 0) {
-			break
-		}
-		stepBytes := k[len(k)-8:]
-		step := ^binary.BigEndian.Uint64(stepBytes)
-		endTxNum := lastTxNumOfStep(kv.Step(step), hi.aggStep)
-		if endTxNum >= hi.filesEndTxNum {
-			ci1.key = bytes.Clone(k[:len(k)-8])
-			ci1.endTxNum = endTxNum
-			ci1.val = bytes.Clone(v)
-			heap.Push(hi.h, ci1)
-			pushed = true
-			break
-		}
-	}
-	return nil
-}
-
-func (hi *DomainLatestIterFile) advanceDupSortDBCursor(ci1 *CursorItem) error {
-	var pushed bool
-	defer func() {
-		if !pushed {
-			hi.closeCursorItem(ci1)
-		}
-	}()
-	for {
-		k, stepBytesWithValue, err := ci1.cDup.NextNoDup()
-		if err != nil {
-			return err
-		}
-		if len(k) == 0 || !(hi.to == nil || bytes.Compare(k, hi.to) < 0) {
-			break
-		}
-		stepBytes := stepBytesWithValue[:8]
-		v := stepBytesWithValue[8:]
-		step := ^binary.BigEndian.Uint64(stepBytes)
-		endTxNum := lastTxNumOfStep(kv.Step(step), hi.aggStep)
-		if endTxNum >= hi.filesEndTxNum {
-			ci1.key = bytes.Clone(k)
-			ci1.endTxNum = endTxNum
-			ci1.val = bytes.Clone(v)
-			heap.Push(hi.h, ci1)
-			pushed = true
-			break
-		}
-	}
-	return nil
+func (hi *DomainLatestIterFile) beforeTo(k []byte) bool {
+	return hi.to == nil || bytes.Compare(k, hi.to) < 0
 }
 
 func (hi *DomainLatestIterFile) advanceInFiles() error {
@@ -399,16 +340,9 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 					}
 				}
 			case DB_CURSOR:
-				if hi.largeVals {
-					if err := hi.advanceLargeValsDBCursor(ci1); err != nil {
-						return err
-					}
-				} else {
-					if err := hi.advanceDupSortDBCursor(ci1); err != nil {
-						return err
-					}
+				if err := ci1.advanceDB(hi.h, hi.beforeTo); err != nil {
+					return err
 				}
-
 			}
 		}
 		if len(lastVal) > 0 {
@@ -458,11 +392,11 @@ func (hi *DomainLatestIterFile) Next() ([]byte, []byte, error) {
 func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.MapIter[string, []dataWithTxNum], it func(k []byte, v []byte) (cont bool, err error), roTx kv.Tx) error {
 	// Implementation:
 	//     File endTxNum  = last txNum of file step
-	//     DB endTxNum    = first txNum of step in db
+	//     DB endTxNum    = last txNum of step in db
 	//     RAM endTxNum   = current txnum
 	//  Example: stepSize=8, file=0-2.kv, db has key of step 2, current tx num is 17
 	//     File endTxNum  = 15, because `0-2.kv` has steps 0 and 1, last txNum of step 1 is 15
-	//     DB endTxNum    = 16, because db has step 2, and first txNum of step 2 is 16.
+	//     DB endTxNum    = 23, because db has step 2, and last txNum of step 2 is 23.
 	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 
 	var cp CursorHeap
@@ -474,11 +408,13 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 			if ci.btCursor != nil {
 				ci.btCursor.Close()
 			}
+			if ci.dbCursor != nil {
+				ci.dbCursor.Close()
+			}
 		}
 	}()
-	var k, v []byte
-	var err error
-	filesEndTxNum := dt.files.EndTxNum()
+	var k []byte
+	hasPrefix := func(k []byte) bool { return bytes.HasPrefix(k, prefix) }
 
 	if ramIter.Seek(string(prefix)) {
 		ramKey := common.ToBytesZeroCopy(ramIter.Key())
@@ -489,31 +425,8 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 		}
 	}
 
-	valsCursor, err := roTx.CursorDupSort(dt.d.ValuesTable)
-	if err != nil {
+	if err := dt.pushDBCursors(cpPtr, roTx, prefix, hasPrefix); err != nil {
 		return err
-	}
-	defer valsCursor.Close()
-	if k, v, err = valsCursor.Seek(prefix); err != nil {
-		return err
-	}
-	// Skip DB entries whose step is entirely before the file horizon —
-	// files are authoritative there. Use the step's LAST txN as the
-	// keep-boundary so a step that straddles a mid-step files horizon
-	// (mode-C v4 file) stays visible, and stamp with the same upper
-	// bound so heap ordering favours the (potentially newer) DB row
-	// over the older file entry.
-	for len(k) > 0 && bytes.HasPrefix(k, prefix) {
-		step := kv.Step(^binary.BigEndian.Uint64(v[:8]))
-		endTxNum := lastTxNumOfStep(step, dt.stepSize)
-		if endTxNum >= filesEndTxNum {
-			val := v[8:]
-			heap.Push(cpPtr, &CursorItem{t: DB_CURSOR, key: bytes.Clone(k), val: bytes.Clone(val), cDup: valsCursor, endTxNum: endTxNum, reverse: true})
-			break
-		}
-		if k, v, err = valsCursor.NextNoDup(); err != nil {
-			return err
-		}
 	}
 
 	for i, item := range dt.files {
@@ -579,28 +492,8 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 					}
 				}
 			case DB_CURSOR:
-				var pushed bool
-				for {
-					k, v, err := ci1.cDup.NextNoDup()
-					if err != nil {
-						return err
-					}
-					if len(k) == 0 || !bytes.HasPrefix(k, prefix) {
-						break
-					}
-					step := kv.Step(^binary.BigEndian.Uint64(v[:8]))
-					endTxNum := lastTxNumOfStep(step, dt.stepSize)
-					if endTxNum >= filesEndTxNum {
-						ci1.key = bytes.Clone(k)
-						ci1.endTxNum = endTxNum
-						ci1.val = bytes.Clone(v[8:])
-						heap.Push(cpPtr, ci1)
-						pushed = true
-						break
-					}
-				}
-				if !pushed {
-					ci1.cDup.Close()
+				if err := ci1.advanceDB(cpPtr, hasPrefix); err != nil {
+					return err
 				}
 			}
 		}

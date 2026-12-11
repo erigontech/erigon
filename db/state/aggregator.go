@@ -2435,10 +2435,6 @@ func firstTxNumOfStep(step kv.Step, stepSize uint64) uint64 {
 	return uint64(step) * stepSize
 }
 
-func lastTxNumOfStep(step kv.Step, stepSize uint64) uint64 {
-	return firstTxNumOfStep(step+1, stepSize) - 1
-}
-
 // lastFullyCoveredStep returns the highest step index whose entire txnum
 // range [S*ss, (S+1)*ss) is covered by data with endTxN as its upper
 // bound (exclusive). For step-aligned endTxN=k*ss, that's k-1; for

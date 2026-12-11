@@ -18,7 +18,6 @@ package state
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -56,46 +55,34 @@ func (ss stepSources) Close() {
 }
 
 // mdbxLargeValuesStepSource iterates a Domain.ValuesTable (LargeValues=true
-// layout) for a single step. Keys in the table are `bareKey +
-// stepBytes` where stepBytes = ^binary.BigEndian.Uint64(step). Rows
-// tagged with the target step (stepBytes == ^step) are the retire
-// candidates; every other row is skipped without disrupting cursor
-// order. The bareKey is returned to callers with stepBytes stripped.
+// layout) for a single step. The step leads the key, so one step's rows are
+// contiguous and the source seeks straight to them and stops at the first row
+// of the next step. The bare key is returned to callers with the step stripped.
 type mdbxLargeValuesStepSource struct {
 	cursor    kv.Cursor
-	stepVal   uint64 // ^step encoded as uint64
+	step      kv.Step
 	curKey    []byte
 	curVal    []byte
 	exhausted bool
 }
 
 func newMdbxLargeValuesStepSource(cursor kv.Cursor, step kv.Step) (*mdbxLargeValuesStepSource, error) {
-	s := &mdbxLargeValuesStepSource{cursor: cursor, stepVal: ^uint64(step)}
-	k, v, err := cursor.First()
+	s := &mdbxLargeValuesStepSource{cursor: cursor, step: step}
+	k, v, err := cursor.Seek(valsKey(nil, nil, step))
 	if err != nil {
 		return nil, err
 	}
-	serr := s.seekMatching(k, v)
-	return s, serr
+	s.take(k, v)
+	return s, nil
 }
 
-func (m *mdbxLargeValuesStepSource) seekMatching(k, v []byte) error {
-	for {
-		if k == nil {
-			m.exhausted = true
-			return nil
-		}
-		if len(k) >= 8 && binary.BigEndian.Uint64(k[len(k)-8:]) == m.stepVal {
-			m.curKey = k[:len(k)-8]
-			m.curVal = v
-			return nil
-		}
-		var err error
-		k, v, err = m.cursor.Next()
-		if err != nil {
-			return err
-		}
+func (m *mdbxLargeValuesStepSource) take(k, v []byte) {
+	if len(k) < 8 || valsKeyStep(k) != m.step {
+		m.exhausted = true
+		return
 	}
+	m.curKey = k[8:]
+	m.curVal = v
 }
 
 func (m *mdbxLargeValuesStepSource) Current() (key, value []byte, ok bool) {
@@ -113,77 +100,11 @@ func (m *mdbxLargeValuesStepSource) Advance() error {
 	if err != nil {
 		return err
 	}
-	return m.seekMatching(k, v)
+	m.take(k, v)
+	return nil
 }
 
 func (m *mdbxLargeValuesStepSource) Close() {
-	if m.cursor != nil {
-		m.cursor.Close()
-		m.cursor = nil
-	}
-}
-
-// mdbxDupSortStepSource iterates a Domain.ValuesTable (LargeValues=false
-// DupSort layout) for a single step. Rows are `key -> stepBytes+value`
-// with stepBytes as the first 8 bytes of the value. Filtering by
-// stepBytes == ^step yields the retire candidates; the returned value
-// is `value[8:]` (stepBytes stripped).
-type mdbxDupSortStepSource struct {
-	cursor    kv.CursorDupSort
-	stepVal   uint64
-	curKey    []byte
-	curVal    []byte
-	exhausted bool
-}
-
-func newMdbxDupSortStepSource(cursor kv.CursorDupSort, step kv.Step) (*mdbxDupSortStepSource, error) {
-	s := &mdbxDupSortStepSource{cursor: cursor, stepVal: ^uint64(step)}
-	k, v, err := cursor.First()
-	if err != nil {
-		return nil, err
-	}
-	serr := s.seekMatching(k, v)
-	return s, serr
-}
-
-func (m *mdbxDupSortStepSource) seekMatching(k, v []byte) error {
-	for {
-		if k == nil {
-			m.exhausted = true
-			return nil
-		}
-		if len(v) >= 8 && binary.BigEndian.Uint64(v[:8]) == m.stepVal {
-			m.curKey = k
-			m.curVal = v[8:]
-			return nil
-		}
-		var err error
-		k, v, err = m.cursor.Next()
-		if err != nil {
-			return err
-		}
-	}
-}
-
-func (m *mdbxDupSortStepSource) Current() (key, value []byte, ok bool) {
-	if m.exhausted {
-		return nil, nil, false
-	}
-	return m.curKey, m.curVal, true
-}
-
-func (m *mdbxDupSortStepSource) Advance() error {
-	if m.exhausted {
-		return nil
-	}
-	k, v, err := m.cursor.NextNoDup()
-	if err != nil {
-		return err
-	}
-	return m.seekMatching(k, v)
-}
-
-func (m *mdbxDupSortStepSource) Close() {
 	if m.cursor != nil {
 		m.cursor.Close()
 		m.cursor = nil

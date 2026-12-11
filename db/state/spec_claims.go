@@ -86,17 +86,14 @@ var _ = (*Aggregator).loadReadFrontiers
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap
 var _ = (*Aggregator).recalcVisibleFiles
 
+// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
+var _ = (*CursorItem).advanceDB
+
+// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
+var _ = (*CursorItem).setDBRow
+
 // Coordinates.coverageAfterUnwind, Coordinates.modes_c_and_d_cut_coverage_into_a_step
 var _ = (*Domain).dirtyFilesEndTxNumMinimax
-
-// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
-var _ = (*DomainLatestIterFile).advanceDupSortDBCursor
-
-// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
-var _ = (*DomainLatestIterFile).advanceLargeValsDBCursor
-
-// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
-var _ = (*DomainLatestIterFile).initCursorOnDB
 
 // Coordinates.firstStepNotInFiles, Coordinates.straddler_sits_above_the_last_fully_covered_step
 var _ = (*DomainRoTx).FirstStepNotInFiles
@@ -106,6 +103,9 @@ var _ = (*DomainRoTx).debugIteratePrefixLatest
 
 // Coordinates.answeredByFiles, Coordinates.answeredByWritable, Coordinates.lastCovered, Coordinates.the_handover_is_total_and_disjoint
 var _ = (*DomainRoTx).getLatest
+
+// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
+var _ = (*DomainRoTx).pushDBCursors
 
 // Coordinates.a_mid_step_end_is_strictly_inside_its_step, Coordinates.aligned
 var _ = (*FilesItem).IsRawTxN
@@ -127,9 +127,6 @@ var _ = gapReport
 
 // Coordinates.lastFullyCovered
 var _ = lastFullyCoveredStep
-
-// Coordinates.firstTxNum, Coordinates.lastTxNum, Coordinates.lastTxNum_is_before_next_first, Coordinates.stepOf, Coordinates.step_contains_its_txNums
-var _ = lastTxNumOfStep
 
 // Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter
 var _ = visibilityRefusal

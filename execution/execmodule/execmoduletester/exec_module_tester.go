@@ -29,7 +29,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/c2h5oh/datasize"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/holiman/uint256"

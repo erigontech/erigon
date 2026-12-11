@@ -17,6 +17,7 @@
 package state_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 
@@ -290,35 +291,30 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS(t *testing.T) {
 		// at txN=15 wrote a dup at step 1 too (15/8=1) — so we need
 		// finer-grained wiping. Simpler: delete every dup whose value
 		// step prefix decodes to step > 1 OR whose tx-encoded txNum > 7.
-		c, err := rwTx.RwCursorDupSort("CommitmentVals")
+		c, err := rwTx.RwCursor("CommitmentVals")
 		require.NoError(t, err)
 		defer c.Close()
-		var v []byte
-		for _, stateKey := range commitment.CommitmentStateKeys {
-			_, found, serr := c.SeekExact(stateKey)
-			require.NoError(t, serr)
-			if found != nil {
-				v = found
-				break
-			}
-		}
-		require.NotNil(t, v, "the writer must have left a commitment state under one of the state keys")
-		for v != nil {
-			// CommitmentVals dup layout: 8B inv-step prefix + raw cs bytes.
-			// Decode inv-step; if step > 1 — we want to KEEP it (the
-			// mid-step cs lives at step 1). But we actually want to keep
-			// only the smaller-txnum cs at step 1, deleting the larger.
-			// Simpler approach: decode raw cs bytes, drop if cs.txNum > 7.
-			if len(v) >= 16 {
-				txN, _ := commitmentdb.DecodeTxBlockNums(v[8:])
-				if txN > 7 {
-					require.NoError(t, c.DeleteCurrent())
+		isStateKey := func(k []byte) bool {
+			for _, stateKey := range commitment.CommitmentStateKeys {
+				if bytes.Equal(k, stateKey) {
+					return true
 				}
 			}
-			_, nv, err := c.NextDup()
-			require.NoError(t, err)
-			v = nv
+			return false
 		}
+		var seen bool
+		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+			require.NoError(t, err)
+			if len(k) < 8 || !isStateKey(k[8:]) {
+				continue
+			}
+			seen = true
+			txN, _ := commitmentdb.DecodeTxBlockNums(v)
+			if txN > 7 {
+				require.NoError(t, c.DeleteCurrent())
+			}
+		}
+		require.True(t, seen, "the writer must have left a commitment state under one of the state keys")
 		require.NoError(t, rwTx.Commit())
 	}
 	wipeShadowPastMidStep(t, handlesA.db)
@@ -547,30 +543,30 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
 		rwTx, err := db.BeginTemporalRw(ctx)
 		require.NoError(t, err)
 		defer rwTx.Rollback()
-		c, err := rwTx.RwCursorDupSort("CommitmentVals")
+		c, err := rwTx.RwCursor("CommitmentVals")
 		require.NoError(t, err)
 		defer c.Close()
-		var v []byte
-		for _, stateKey := range commitment.CommitmentStateKeys {
-			_, found, serr := c.SeekExact(stateKey)
-			require.NoError(t, serr)
-			if found != nil {
-				v = found
-				break
-			}
-		}
-		require.NotNil(t, v, "the writer must have left a commitment state under one of the state keys")
-		for v != nil {
-			if len(v) >= 16 {
-				txN, _ := commitmentdb.DecodeTxBlockNums(v[8:])
-				if txN > midBlockCSTxN {
-					require.NoError(t, c.DeleteCurrent())
+		isStateKey := func(k []byte) bool {
+			for _, stateKey := range commitment.CommitmentStateKeys {
+				if bytes.Equal(k, stateKey) {
+					return true
 				}
 			}
-			_, nv, err := c.NextDup()
-			require.NoError(t, err)
-			v = nv
+			return false
 		}
+		var seen bool
+		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+			require.NoError(t, err)
+			if len(k) < 8 || !isStateKey(k[8:]) {
+				continue
+			}
+			seen = true
+			txN, _ := commitmentdb.DecodeTxBlockNums(v)
+			if txN > midBlockCSTxN {
+				require.NoError(t, c.DeleteCurrent())
+			}
+		}
+		require.True(t, seen, "the writer must have left a commitment state under one of the state keys")
 		require.NoError(t, rwTx.Commit())
 	}
 	wipeShadowPastMidStep(t, handlesA.db)

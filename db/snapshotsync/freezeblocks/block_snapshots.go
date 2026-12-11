@@ -1320,19 +1320,23 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		if e := body.DecodeRLPBytes(dataRLP); e != nil {
 			return false, e
 		}
-		// Txn ids are global and monotonic, so each body opens a window past
-		// the one before it. A body that does not reopens its predecessor's
-		// window and writes those transactions again under this block, which
-		// nothing downstream can tell from real ones - only the index build
-		// notices, as keys no salt separates.
+		if body.TxCount == 0 {
+			return true, nil
+		}
+		if body.TxCount < 2 {
+			return false, fmt.Errorf("block %d: invalid transaction count %d", blockNum, body.TxCount)
+		}
+		// Txn ids are global and monotonic, so each body holding transactions
+		// opens a window past the one before it. A body that does not reopens
+		// its predecessor's window and writes those transactions again under
+		// this block, which nothing downstream can tell from real ones - only
+		// the index build notices, as keys no salt separates. An empty body
+		// opens no window, so it is neither checked nor the predecessor.
 		if havePrevBody && body.BaseTxnID.U64() <= prevBaseTxnID {
 			return false, fmt.Errorf("%w: block %d opens at %d, the block before it opened at %d",
 				ErrBodyTxnIDNotAdvancing, blockNum, body.BaseTxnID.U64(), prevBaseTxnID)
 		}
 		prevBaseTxnID, havePrevBody = body.BaseTxnID.U64(), true
-		if body.TxCount == 0 {
-			return true, nil
-		}
 
 		if doWarmup && !warmupSenders.Load() && blockNum%1_000 == 0 {
 			clean := kv.ReadAheadDeprecated(warmupCtx, db, warmupSenders, kv.Senders, hexutil.EncodeTs(blockNum), 10_000)
@@ -1384,7 +1388,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		failed := false
 		var j int
 
-		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
 			tx := j
 			j++
 
@@ -1408,18 +1412,19 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				// first tx byte => sender address => tx rlp
 				if err := collect(valueBuf); err != nil {
 					failed = true
-					return err
+					return fmt.Errorf("%w, block: %d", err, blockNum)
 				}
 				return nil
 			})
 
 			return nil
-		}); err != nil {
-			return false, fmt.Errorf("ForAmount: %w", err)
-		}
+		})
 
 		if err := parsers.Wait(); err != nil {
 			return false, fmt.Errorf("ForAmount parser: %w", err)
+		}
+		if cursorErr != nil {
+			return false, fmt.Errorf("ForAmount: %w, block: %d", cursorErr, blockNum)
 		}
 
 		if err := addSystemTx(tx, types.BaseTxnID(body.BaseTxnID.LastSystemTx(body.TxCount))); err != nil {

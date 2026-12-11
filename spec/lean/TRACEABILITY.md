@@ -704,12 +704,12 @@ existed, scattered, and nothing said which spelling a site owed.
 
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
-| `Coordinates.stepOf`, `Coordinates.firstTxNum`, `Coordinates.lastTxNum`, `Coordinates.lastTxNum_is_before_next_first`, `Coordinates.step_contains_its_txNums` | `COORDINATES.md` § Two spellings of one boundary | `db/kv/kv_interface.go` `Step.ToTxNum`, `Step.LastTxNum`, `db/state/aggregator.go` `firstTxNumOfStep`, `lastTxNumOfStep` | `Aggregator.CollateAndPrune` ← staged sync | **full** |
+| `Coordinates.stepOf`, `Coordinates.firstTxNum`, `Coordinates.lastTxNum`, `Coordinates.lastTxNum_is_before_next_first`, `Coordinates.step_contains_its_txNums` | `COORDINATES.md` § Two spellings of one boundary | `db/kv/kv_interface.go` `Step.ToTxNum`, `Step.LastTxNum`, `db/state/aggregator.go` `firstTxNumOfStep` | `Aggregator.CollateAndPrune` ← staged sync | **full** |
 | `Coordinates.aligned`, `Coordinates.a_mid_step_end_is_strictly_inside_its_step` | `COORDINATES.md` § The handover is per txNum, the names are per step | `db/state/dirty_files.go` `FilesItem.IsRawTxN` | `calcVisibleFiles` ← every file-change notification | **full** |
 | `Coordinates.firstStepNotInFiles`, `Coordinates.straddler_sits_above_the_last_fully_covered_step` | `COORDINATES.md` § "Not fully covered" and "not in files" are adjacent steps, not one step | `db/state/domain.go` `DomainRoTx.FirstStepNotInFiles`, `execution/stagedsync/stage_custom_trace.go` `firstStepNotInFiles` | `SpawnCustomTrace` ← staged sync | **full** |
 | `Coordinates.lastFullyCovered` | `COORDINATES.md` § "Not fully covered" and "not in files" are adjacent steps, not one step | `db/state/aggregator.go` `lastFullyCoveredStep` | `AggregatorRoTx.StepsInFiles` ← prune and retire paths | **partial** |
 | `Coordinates.answeredByFiles`, `Coordinates.answeredByWritable`, `Coordinates.lastCovered`, `Coordinates.the_handover_is_total_and_disjoint` | `COORDINATES.md` § The handover is per txNum, the names are per step | `db/state/domain.go` `DomainRoTx.getLatest` | `Tx.GetLatest` ← rpcdaemon and execution | **full** |
-| `Coordinates.coverageOf`, `Coordinates.a_mid_step_end_straddles_its_step`, `Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum` | `COORDINATES.md` § A step's last txNum is not its first | `db/state/domain_stream.go` `DomainLatestIterFile.initCursorOnDB`, `DomainLatestIterFile.advanceLargeValsDBCursor`, `DomainLatestIterFile.advanceDupSortDBCursor`, `DomainRoTx.debugIteratePrefixLatest` | `Tx.RangeAsOf` ← rpcdaemon state range | **full** |
+| `Coordinates.coverageOf`, `Coordinates.a_mid_step_end_straddles_its_step`, `Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum` | `COORDINATES.md` § A step's last txNum is not its first | `db/state/domain_stream.go` `DomainRoTx.pushDBCursors`, `CursorItem.setDBRow`, `CursorItem.advanceDB`, `DomainRoTx.debugIteratePrefixLatest` | `Tx.RangeAsOf` ← rpcdaemon state range | **full** |
 | `Coordinates.coverageAfterUnwind`, `Coordinates.modes_c_and_d_cut_coverage_into_a_step` | `COORDINATES.md` § Coverage does not only rise | `db/state/merge.go` `Domain.dirtyFilesEndTxNumMinimax` | `Aggregator.recalcVisibleFiles` ← every file-change notification | **full** |
 | `Coordinates.Hierarchy`, `Coordinates.Mode`, `Coordinates.modeFor`, `Coordinates.modes_a_and_b_leave_coverage_alone` | `COORDINATES.md` § The four depths are the setHead modes | `cmd/integration/commands/regime_depths.go` `scanCommitmentKVFiles`, `rebuildTargetStep` | — | **unwired** |
 
@@ -724,12 +724,11 @@ is data, which is true of the prune and retire paths today. It is the kind of
 difference that only shows up once a caller is added, so the rule records it
 rather than the mapping claiming agreement.
 
-**The ordering rule is the one with a live divergence.** This stream's branch
-stamps DB cursors with `lastTxNumOfStep`, which is what the rule names. `main`
-stamps `Step.ToTxNum` — the step's **first** txNum — under a doc comment that is
+**The ordering rule settled a divergence with `main`.** `main` stamped DB
+cursors with `Step.ToTxNum` — the step's **first** txNum — under a doc comment
 coherent only while every file is step-aligned, and a mid-step file is the normal
-product of a mode C or D unwind. The rule says which of the two is right, and
-the merge is where it has to be applied.
+product of a mode C or D unwind. The rule named the step's last txNum, and
+`DomainRoTx.pushDBCursors` now stamps `Step.LastTxNum`.
 
 **No production declaration names a mode.** The four regions exist as thresholds
 the unwind applies per file; `integration regime-depths` is a diagnostic command

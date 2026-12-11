@@ -17,9 +17,7 @@
 package state
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"strings"
@@ -166,11 +164,9 @@ func (a *Aggregator) WipeWritableShadowPast(ctx context.Context, tx kv.TemporalR
 
 	// Boundary-step diff-replay for history-tracked domains.
 	if !isAligned {
-		var stepBytes [8]byte
-		binary.BigEndian.PutUint64(stepBytes[:], ^stepContaining)
 		for _, p := range plans {
 			d := a.d[p.domain]
-			if err := applyReplay(tx, d, p.keys, p.target, stepBytes); err != nil {
+			if err := applyReplay(tx, d, p.keys, p.target, kv.Step(stepContaining)); err != nil {
 				return fmt.Errorf("WipeWritableShadowPast: apply boundary-step replay (%s): %w", d.FilenameBase, err)
 			}
 		}
@@ -263,55 +259,26 @@ func (a *Aggregator) AssertWritableShadowConsistentAt(ctx context.Context, tx kv
 // findStepCoordinateOffenders walks a domain's ValuesTable and returns
 // formatted descriptions of up to 16 rows whose decoded step coordinate
 // > stepThreshold, along with the total count.
-//
-// The step coordinate's location follows the same convention as
-// wipeDomainValuesFiltered (LargeValues vs DupSort).
 func findStepCoordinateOffenders(tx kv.Tx, d *Domain, stepThreshold uint64) (sample []string, total int, err error) {
 	const maxReport = 16
 
-	if d.LargeValues {
-		c, werr := tx.Cursor(d.ValuesTable)
-		if werr != nil {
-			return nil, 0, werr
-		}
-		defer c.Close()
-		for k, _, cerr := c.First(); k != nil; k, _, cerr = c.Next() {
-			if cerr != nil {
-				return nil, 0, cerr
-			}
-			if len(k) < 8 {
-				continue
-			}
-			encodedStep := binary.BigEndian.Uint64(k[len(k)-8:])
-			step := ^encodedStep
-			if step > stepThreshold {
-				total++
-				if len(sample) < maxReport {
-					sample = append(sample, fmt.Sprintf("key=%x step=%d", k[:len(k)-8], step))
-				}
-			}
-		}
-		return sample, total, nil
-	}
-
-	c, err := tx.CursorDupSort(d.ValuesTable)
+	c, err := tx.Cursor(d.ValuesTable)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer c.Close()
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
-		if err != nil {
-			return nil, 0, err
+	for k, _, cerr := c.First(); k != nil; k, _, cerr = c.Next() {
+		if cerr != nil {
+			return nil, 0, cerr
 		}
-		if len(v) < 8 {
+		if len(k) < 8 {
 			continue
 		}
-		encodedStep := binary.BigEndian.Uint64(v[:8])
-		step := ^encodedStep
+		step := uint64(valsKeyStep(k))
 		if step > stepThreshold {
 			total++
 			if len(sample) < maxReport {
-				sample = append(sample, fmt.Sprintf("key=%x step=%d", k, step))
+				sample = append(sample, fmt.Sprintf("key=%x step=%d", k[8:], step))
 			}
 		}
 	}
@@ -351,101 +318,24 @@ func collectKeysChangedInRange(tx kv.TemporalRwTx, name kv.Domain, fromTs, toTs 
 
 // applyReplay rewrites the writable-shadow ValuesTable entries for
 // `keys` at the boundary step so that each entry holds its
-// as-of-lastTxNum value (or is deleted if the as-of value is empty).
-// `targets` are pre-computed by GetAsOf before the history prune
-// destroys the records GetAsOf would read.
+// as-of-lastTxNum value. `targets` are pre-computed by GetAsOf before
+// the history prune destroys the records GetAsOf would read.
 //
-//   - LargeValues=true: ValuesTable key = fullKey + stepBytes.
-//     Empty target → tx.Delete; non-empty → tx.Put.
-//   - LargeValues=false (DupSort): primary key = fullKey, value =
-//     stepBytes + raw. Walk via cursor SeekBothRange(fullKey, stepBytes);
-//     if a dup at exactly this step exists, DeleteCurrent; if target
-//     is non-empty, Put(fullKey, stepBytes + target).
-//
-// Direct cursor ops bypass the DomainBufferedWriter / TemporalMemBatch
-// path — that path is built for forward-execution write batching and
-// for DupSort it can leave the existing dup intact alongside the new
-// one (Put adds when any byte past the step prefix differs, and the
-// buffered writer's Flush PutCurrent path doesn't always land on the
-// right cursor position for a value-prefix-only delete). The direct
-// cursor approach mirrors wipeDomainValuesPastStep's proven semantics.
+// An empty target is written as a present-but-empty row, not a delete: the
+// key was in a deleted state at lastTxNum, and only a tombstone at the
+// boundary step masks the superseded value in a lower-step .kv file.
 //
 // History is not touched here: WipeWritableShadowPast's history.prune
-// (run after key collection, before this call) already removes records
-// past lastTxNum; the writable shadow we just rewrote is the only thing
-// GetLatest reads.
-func applyReplay(tx kv.TemporalRwTx, d *Domain, keys [][]byte, targets [][]byte, stepBytes [8]byte) error {
+// already removes records past lastTxNum, and the writable shadow rewritten
+// here is the only thing GetLatest reads.
+func applyReplay(tx kv.TemporalRwTx, d *Domain, keys [][]byte, targets [][]byte, step kv.Step) error {
 	if len(keys) != len(targets) {
 		return fmt.Errorf("applyReplay: keys (%d) and targets (%d) length mismatch", len(keys), len(targets))
 	}
-	// Each key in `keys` was changed at some txnum in (lastTxNum,
-	// boundaryStepEnd) per collectKeysChangedInRange's input. Existence
-	// in that range implies the key has prior history (the SSTORE that
-	// produced the in-range record had a previous value). When the
-	// as-of-lastTxNum target is empty, that means the key was in a
-	// "deleted" state at lastTxNum — we MUST write a tombstone at the
-	// boundary step so GetLatest sees the deletion instead of falling
-	// through to a lower-step (.kv file) value that's already been
-	// superseded. Live-reproduced on hoodi 2026-06-09: SSTORE-to-zero
-	// at txnum ≤ lastTxNum followed by a later restore past lastTxNum
-	// — the late restore gets wiped, the tombstone is what reflects
-	// the as-of state.
-	if d.LargeValues {
-		for i, k := range keys {
-			fullKey := make([]byte, 0, len(k)+8)
-			fullKey = append(fullKey, k...)
-			fullKey = append(fullKey, stepBytes[:]...)
-			if len(targets[i]) == 0 {
-				// Write tombstone (empty value at the boundary step)
-				// rather than deleting the row outright. tx.Put with an
-				// empty value lands a present-but-empty entry that
-				// GetLatest reads as "deleted at this step", masking the
-				// lower-step value.
-				if err := tx.Put(d.ValuesTable, fullKey, nil); err != nil {
-					return fmt.Errorf("Put tombstone(%s, fullKey=%x): %w", d.ValuesTable, fullKey, err)
-				}
-				continue
-			}
-			if err := tx.Put(d.ValuesTable, fullKey, targets[i]); err != nil {
-				return fmt.Errorf("Put(%s, fullKey=%x): %w", d.ValuesTable, fullKey, err)
-			}
-		}
-		return nil
-	}
-
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	if err != nil {
-		return fmt.Errorf("RwCursorDupSort(%s): %w", d.ValuesTable, err)
-	}
-	defer c.Close()
 	for i, k := range keys {
-		foundVal, ferr := c.SeekBothRange(k, stepBytes[:])
-		if ferr != nil {
-			return fmt.Errorf("SeekBothRange(%s, key=%x, step): %w", d.ValuesTable, k, ferr)
-		}
-		if len(foundVal) >= 8 && bytes.Equal(foundVal[:8], stepBytes[:]) {
-			if derr := c.DeleteCurrent(); derr != nil {
-				return fmt.Errorf("DeleteCurrent(%s, key=%x): %w", d.ValuesTable, k, derr)
-			}
-		}
-
-		if len(targets[i]) == 0 {
-			// Write tombstone — value is just the 8-byte stepBytes
-			// prefix with no payload, mirroring forward exec's
-			// DomainDel → addValue(k, nil, step) encoding. Without
-			// this Put, GetLatest falls through to a lower-step .kv
-			// file's value, surfacing stale pre-deletion state.
-			if perr := c.Put(k, stepBytes[:]); perr != nil {
-				return fmt.Errorf("Put tombstone(%s, key=%x): %w", d.ValuesTable, k, perr)
-			}
-			continue
-		}
-
-		val := make([]byte, 0, 8+len(targets[i]))
-		val = append(val, stepBytes[:]...)
-		val = append(val, targets[i]...)
-		if perr := c.Put(k, val); perr != nil {
-			return fmt.Errorf("Put(%s, key=%x): %w", d.ValuesTable, k, perr)
+		fullKey := valsKey(nil, k, step)
+		if err := tx.Put(d.ValuesTable, fullKey, targets[i]); err != nil {
+			return fmt.Errorf("Put(%s, fullKey=%x): %w", d.ValuesTable, fullKey, err)
 		}
 	}
 	return nil
@@ -494,56 +384,21 @@ func wipeDomainValuesAtStep(tx kv.RwTx, d *Domain, targetStep uint64) error {
 }
 
 // wipeDomainValuesFiltered cursor-walks the ValuesTable and deletes
-// every row whose decoded step satisfies the supplied predicate. The
-// step coordinate's location depends on the domain's LargeValues
-// setting (same as the encoder used by d.unwind on diff-entry write):
-//
-//   - LargeValues=true: rows are key=fullKey+stepBytes, value=raw.
-//     stepBytes is the last 8 bytes of the key, encoded as
-//     ^binary.BigEndian.Uint64(step).
-//   - LargeValues=false (DupSort): rows are key=fullKey,
-//     value=stepBytes+raw. stepBytes is the first 8 bytes of the
-//     value, same encoding.
+// every row whose decoded step satisfies the supplied predicate.
 func wipeDomainValuesFiltered(tx kv.RwTx, d *Domain, predicate func(step uint64) bool) error {
-	if d.LargeValues {
-		c, err := tx.RwCursor(d.ValuesTable)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
-			if err != nil {
-				return err
-			}
-			if len(k) < 8 {
-				continue
-			}
-			encodedStep := binary.BigEndian.Uint64(k[len(k)-8:])
-			step := ^encodedStep
-			if predicate(step) {
-				if err := c.DeleteCurrent(); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
+	c, err := tx.RwCursor(d.ValuesTable)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
 		if err != nil {
 			return err
 		}
-		if len(v) < 8 {
+		if len(k) < 8 {
 			continue
 		}
-		encodedStep := binary.BigEndian.Uint64(v[:8])
-		step := ^encodedStep
-		if predicate(step) {
+		if predicate(uint64(valsKeyStep(k))) {
 			if err := c.DeleteCurrent(); err != nil {
 				return err
 			}

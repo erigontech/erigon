@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,7 +11,6 @@ import (
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -191,19 +189,11 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// debugIteratePrefixLatest should return V1 (from files),
@@ -285,19 +275,11 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
@@ -324,101 +306,43 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
 }
 
-// TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues is the LargeValues
-// counterpart to TestDomainLatestIterFile_PrefersFilesOverDB.  It uses
-// CodeDomain (LargeValues: true) so that both initCursorOnDB branches and both
-// advanceInFiles DB_CURSOR branches are exercised.
-//
-// For LargeValues domains the DB key layout is:
-//
-//	key = userKey || ^step (8 bytes)
-//	value = raw value
-//
-// (as opposed to DupSort domains where key = userKey, dup = ^step || value).
-func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
-	t.Parallel()
-
-	ctx := context.Background()
-	require := require.New(t)
-
-	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
-
-	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
-	var key [8]byte
-	key[0] = 0x01
-	key[7] = 0x01
-
-	var v0, v1 [8]byte
-	v0[7] = 0xAA
-	v1[7] = 0xBB
-
-	tx, err := db.BeginRw(ctx)
-	require.NoError(err)
+func TestWalkLatestInDB(t *testing.T) {
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 10)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
 	defer tx.Rollback()
-
+	for _, row := range []struct {
+		step   kv.Step
+		key, v string
+	}{
+		{1, "b", "in files"},
+		{1, "e", "in files"},
+		{2, "a", "out of range"},
+		{2, "b", "old"},
+		{2, "c", "old"},
+		{2, "d", "only"},
+		{4, "b", "new"},
+		{4, "c", ""},
+		{4, "f", "out of range"},
+	} {
+		require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte(row.key), row.step), []byte(row.v)))
+	}
 	dt := d.beginForTests()
-	writer := dt.NewWriter(db)
-
-	require.NoError(writer.PutWithPrev(key[:], v0[:], 1, nil))
-	require.NoError(writer.Flush(ctx, tx))
-
-	require.NoError(writer.PutWithPrev(key[:], v1[:], 17, v0[:]))
-	require.NoError(writer.Flush(ctx, tx))
-
-	writer.Close()
-	dt.Close()
-	require.NoError(tx.Commit())
-
-	// Build files for steps 0 and 1 without pruning.
-	tx, err = db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-	collateAndMergeOnce(t, d, tx, kv.Step(0), false)
-	collateAndMergeOnce(t, d, tx, kv.Step(1), false)
-	require.NoError(tx.Commit())
-
-	// Files now cover the key with latest value V1.
-	dt = d.beginForTests()
-	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
-	dt.Close()
-
-	// Delete step 1 entry from DB, leaving only the stale step 0 entry (V0).
-	// For LargeValues the DB key is userKey || ^step (8 bytes).
-	tx, err = db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-	var step1Key [16]byte // [userKey (8 bytes) || ^step1 (8 bytes)]
-	copy(step1Key[:8], key[:])
-	binary.BigEndian.PutUint64(step1Key[8:], ^uint64(1))
-	require.NoError(tx.Delete(d.ValuesTable, step1Key[:]))
-	require.NoError(tx.Commit())
-
-	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
-	// (from files), not V0 (from the stale DB entry at step 0).
-	roTx := beginRo(t, db)
-
-	dt = d.beginForTests()
 	defer dt.Close()
+	dt.files = visibleFiles{{endTxNum: 20}}
+	defer func() { dt.files = nil }()
+	at := &AggregatorRoTx{}
+	at.d[kv.CommitmentDomain] = dt
 
-	iter2, err := dt.DebugRangeLatest(roTx, nil, nil, kv.Unlim)
-	require.NoError(err)
-	defer iter2.Close()
-
-	var gotVal []byte
-	for iter2.HasNext() {
-		k, v, err := iter2.Next()
-		require.NoError(err)
-		if bytes.Equal(k, key[:]) {
-			gotVal = bytes.Clone(v)
-		}
+	walk := func(limit int) (got []string) {
+		require.NoError(t, at.WalkLatestInDB(kv.CommitmentDomain, []byte("b"), []byte("f"), tx, func(k, v []byte) bool {
+			got = append(got, string(k)+"="+string(v))
+			return len(got) < limit
+		}))
+		return got
 	}
-
-	require.Equal(v1[:], gotVal,
-		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
+	require.Equal(t, []string{"b=new", "c=", "d=only"}, walk(10))
+	require.Equal(t, []string{"b=new"}, walk(1))
 }
 
 // Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
@@ -483,10 +407,7 @@ func TestDomainLatestIterFile_LargeValues_ADbRowAboveTheHorizonWins(t *testing.T
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	var step1Key [16]byte
-	copy(step1Key[:8], filed[:])
-	binary.BigEndian.PutUint64(step1Key[8:], ^uint64(1))
-	require.NoError(tx.Delete(d.ValuesTable, step1Key[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, filed[:], kv.Step(1))))
 	require.NoError(tx.Commit())
 
 	roTx := beginRo(t, db)
@@ -552,32 +473,25 @@ func TestDbCursorsAreStampedWithTheStepsLastTxNum(t *testing.T) {
 	dt = d.beginForTests()
 	defer dt.Close()
 
-	midStep := straddledStep.ToTxNum(stepSize) + stepSize/2
-	hi := &DomainLatestIterFile{
-		aggStep:       stepSize,
-		filesEndTxNum: midStep,
-		roTx:          roTx,
-		valsTable:     d.ValuesTable,
-		largeVals:     true,
-		orderAscend:   order.Asc,
-		limit:         kv.Unlim,
-		h:             &CursorHeap{},
-		logger:        d.logger,
-	}
-	heap.Init(hi.h)
-	defer hi.Close()
+	var h CursorHeap
+	heap.Init(&h)
+	defer func() {
+		for _, ci := range h {
+			ci.dbCursor.Close()
+		}
+	}()
+	inRange := func([]byte) bool { return true }
+	require.NoError(dt.pushDBCursors(&h, roTx, nil, inRange))
+	require.Equal(1, h.Len(), "one cursor for the one step holding rows")
 
-	require.NoError(hi.initCursorOnDB(dt))
-	require.Equal(1, hi.h.Len(), "the straddled step's row is not answered for by the files")
-
-	item := heap.Pop(hi.h).(*CursorItem)
+	item := heap.Pop(&h).(*CursorItem)
 	require.Equal(first[:], item.key)
 	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
 
-	require.NoError(hi.advanceLargeValsDBCursor(item))
-	require.Equal(1, hi.h.Len(), "the advance must carry the same stamp to the next key")
+	require.NoError(item.advanceDB(&h, inRange))
+	require.Equal(1, h.Len(), "the advance must carry the same stamp to the next key")
 
-	item = heap.Pop(hi.h).(*CursorItem)
+	item = heap.Pop(&h).(*CursorItem)
 	require.Equal(second[:], item.key)
 	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
 }
