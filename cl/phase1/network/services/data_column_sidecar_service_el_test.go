@@ -125,7 +125,7 @@ func TestPublishColumnsPublishesUnseenColumnsAndMarksThemSeen(t *testing.T) {
 	third.SignedBlockHeader.Header.BodyRoot[0] = 2
 	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{second})
 	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{third})
-	requirePublished(t, *published, fresh, second)
+	requirePublished(t, *published, fresh, second, third)
 }
 
 func TestPublishColumnsSkipsColumnsFinalityNoLongerAllows(t *testing.T) {
@@ -153,18 +153,17 @@ func TestPublishColumnsReleasesTheClaimOfAFailedPublish(t *testing.T) {
 	service, publisher, clock, _ := newELPublishTestService(t)
 	defer func(f func(uint64) uint64) { computeSubnetForDataColumnSidecar = f }(computeSubnetForDataColumnSidecar)
 	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index % service.cfg.DataColumnSidecarSubnetCount }
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
-	publisher.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("topic not found")).Times(1)
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(elTestDigest, nil).AnyTimes()
+	published := recordPublishes(publisher, errors.New("topic not found"))
 
 	sidecar := elBuiltSidecar(100, 3)
 	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{sidecar})
 
 	key := seenSidecarKey{slot: 100, proposerIndex: 7, index: 3}
 	require.False(t, service.seenSidecar.Contains(key))
-	root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
-	require.NoError(t, err)
-	roots, _ := service.seenFuluRoots.Peek(key.proposal())
-	require.Contains(t, roots, common.Hash(root))
+	service.PublishColumns(t.Context(), []*cltypes.DataColumnSidecar{sidecar})
+	requirePublished(t, *published, sidecar, sidecar)
+	require.True(t, service.seenSidecar.Contains(key))
 }
 
 func TestPublishColumnsReleasesTheClaimOfAFailedGloasPublish(t *testing.T) {

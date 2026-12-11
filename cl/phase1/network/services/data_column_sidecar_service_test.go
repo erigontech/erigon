@@ -624,7 +624,7 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenClaimedDuringValidat
 	t.ErrorIs(err, ErrIgnore)
 }
 
-func (t *dataColumnSidecarTestSuite) TestFuluGossipAndLocalColumnsShareTheRootLimit() {
+func (t *dataColumnSidecarTestSuite) TestFuluGossipAndLocalColumnsDeduplicateByIndexAcrossRoots() {
 	service := t.dataColumnSidecarService
 	t.expectFuluSidecarOutsideCustody(true)
 	first := createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion)
@@ -638,68 +638,30 @@ func (t *dataColumnSidecarTestSuite) TestFuluGossipAndLocalColumnsShareTheRootLi
 
 	third := createMockDataColumnSidecar(testSlot, 3, clparams.FuluVersion)
 	third.SignedBlockHeader.Header.BodyRoot[0] = 2
-	t.mockSyncedData.EXPECT().Syncing().Return(false)
-	verifyDataColumnSidecar = func(*cltypes.DataColumnSidecar) bool {
-		t.T().Error("a third root reached sidecar validation")
-		return false
-	}
-	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, third), ErrIgnore)
-	t.False(t.seenFuluSidecar(third))
+	t.mockSyncedData.EXPECT().Syncing().Return(false).Times(3)
+	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
+	wrongSubnet := second.Index
+	t.ErrorContains(service.ProcessMessage(t.T().Context(), &wrongSubnet, third), "incorrect subnet")
+	t.NoError(service.ProcessMessage(t.T().Context(), &third.Index, third))
+	t.True(t.seenFuluSidecar(third))
+
+	duplicate := createMockDataColumnSidecar(testSlot, second.Index, clparams.FuluVersion)
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, duplicate), ErrIgnore)
 }
 
-func (t *dataColumnSidecarTestSuite) TestFuluGossipRechecksRootLimitAfterValidation() {
-	t.expectFuluSidecarOutsideCustody(true)
+func (t *dataColumnSidecarTestSuite) TestFuluClaimsAreScopedToSlotAndProposer() {
 	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
-	service.expectedProposer = func(context.Context, common.Hash, uint64, uint64) (uint64, error) {
-		for i := range uint64(2) {
-			key := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: i}
-			t.Require().True(service.claimFuluSidecar(key, common.Hash{byte(i + 1)}))
-		}
-		return 1, nil
+	claim := func(slot, proposer uint64) bool {
+		column := createMockDataColumnSidecar(slot, 1, clparams.FuluVersion)
+		column.SignedBlockHeader.Header.ProposerIndex = proposer
+		_, claimed := service.claimSeen(column)
+		return claimed
 	}
-	column := createMockDataColumnSidecar(testSlot, 2, clparams.FuluVersion)
-	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, column), ErrIgnore)
-	t.False(t.seenFuluSidecar(column))
-}
 
-func (t *dataColumnSidecarTestSuite) TestFuluClaimsLimitRootsPerSlotAndProposer() {
-	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
-	claim := func(slot, proposer, index uint64, root common.Hash) bool {
-		key := seenSidecarKey{slot: slot, proposerIndex: proposer, index: index}
-		return service.claimFuluSidecar(key, root)
-	}
-	first, second, third := common.Hash{1}, common.Hash{2}, common.Hash{3}
-
-	t.Require().True(claim(testSlot, 7, 0, first))
-	t.False(claim(testSlot, 7, 0, third), "index 0 is already claimed for this proposal")
-	t.Require().True(claim(testSlot, 7, 1, second))
-	t.False(claim(testSlot, 7, 2, third), "this proposal already has two distinct roots")
-	t.True(claim(testSlot, 7, 2, first))
-	t.True(claim(testSlot, 7, 3, second))
-	t.False(claim(testSlot, 7, 3, first))
-	t.True(claim(testSlot, 8, 2, third))
-	t.True(claim(testSlot+1, 7, 2, third))
-}
-
-func (t *dataColumnSidecarTestSuite) TestConcurrentFuluClaimsAdmitTwoRoots() {
-	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
-	start := make(chan struct{})
-	claims := make(chan bool, 3)
-	for i := range uint64(3) {
-		go func() {
-			<-start
-			key := seenSidecarKey{slot: testSlot, proposerIndex: 1, index: i}
-			claims <- service.claimFuluSidecar(key, common.Hash{byte(i)})
-		}()
-	}
-	close(start)
-	admitted := 0
-	for range 3 {
-		if <-claims {
-			admitted++
-		}
-	}
-	t.Equal(2, admitted)
+	t.Require().True(claim(testSlot, 7))
+	t.False(claim(testSlot, 7))
+	t.True(claim(testSlot, 8))
+	t.True(claim(testSlot+1, 7))
 }
 
 func (t *dataColumnSidecarTestSuite) TestFuluColumnsOfOneBlockValidateInParallel() {
@@ -1028,10 +990,7 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenInvalidSidecarOutsid
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
 
 	t.ErrorContains(err, "invalid kzg proofs")
-	header := sidecar.SignedBlockHeader.Header
-	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
 	t.False(t.seenFuluSidecar(sidecar))
-	t.False(service.seenFuluRoots.Contains(proposerIndexAndSlot{slot: header.Slot, proposerIndex: header.ProposerIndex}))
 	t.Empty(events)
 }
 

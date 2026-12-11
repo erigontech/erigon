@@ -61,9 +61,9 @@ type DataColumnSidecarService interface {
 	// PublishColumns publishes EL-built or recovered columns accepted by ClaimColumns. The caller supplies
 	// columns from one block on subnets this node subscribes to.
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
-	// ClaimColumns marks eligible unseen columns of one block as seen. Fulu gossip and local publication share
-	// a limit of two roots per slot and proposer. The returned function publishes the claimed columns and
-	// releases any column it fails to publish.
+	// ClaimColumns marks eligible unseen columns of one block as seen. Fulu gossip and local publication
+	// share the same seen key (slot, proposer, column index). The returned function publishes the claimed
+	// columns and releases any column it fails to publish.
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
 }
 
