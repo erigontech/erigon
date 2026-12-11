@@ -2145,17 +2145,15 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			offenders.add(a.source)
 		}
 		if a.rejectedForFrame {
-			// Retry blocked frames only if this input can now replace their blocker
-			// or its planned penalty will remove that entry.
+			// Retry blocked frames only if this input can now replace their blocker.
 			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
-			canReplace := a.reason == txpoolcfg.NotSet && p.canReplaceAtAccountNonce(a, pooled, -view.bySender[a.txn.SenderID].count, released)
-			if canReplace || slices.Contains(a.evictions, pooled) {
+			if p.canReplaceAtAccountNonce(a, pooled, 0, released) {
 				a.rejectedForFrame = false
 				retryBlockedFrames = true
 			}
 		}
 		if released != nil {
-			p.recordPossibleAuthorizationReleases(a, -view.bySender[a.txn.SenderID].count, released)
+			p.recordPossibleAuthorizationReleases(a, released)
 		}
 	}
 	if retryBlockedFrames {
@@ -2347,16 +2345,11 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 	var previousGeneration *uint64
 	for {
 		if batch.hasFrames {
-			p.lock.Lock()
-			stale := p.stateViewStale
-			p.lock.Unlock()
-			if stale {
-				return nil, errStateViewStale
-			}
 			frameGeneration, err = p.prepareFrames(ctx, simulationCtx, &batch, previousGeneration)
 			if err != nil {
 				return nil, err
 			}
+			previousGeneration = &frameGeneration
 		}
 		var reasons []txpoolcfg.DiscardReason
 		err = p.withLockedState(ctx, &newTxns, func(cacheView kvcache.CacheView) error {
@@ -2384,13 +2377,10 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if err := p.prepareCandidates(ctx, batch.txns, batch.cellsByHash); err != nil {
 				return nil, err
 			}
-			// A newly eligible replacement can free a previously blocked frame's slot.
-			previousGeneration = &frameGeneration
 		case errors.Is(err, errFrameStateChanged):
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			previousGeneration = nil
 		default:
 			return reasons, err
 		}
@@ -2616,6 +2606,11 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 	}
 }
 
+// Even queued blob transactions must cover the pending block's blob fee at admission.
+func (p *TxPool) belowPendingBlobFee(txn *TxnSlot) bool {
+	return txn.HasBlobs() && txn.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load())
+}
+
 func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
 	// Find a replacement candidate within the sender's nonce domain.
 	// Account nonces and keyed sequences can have equal values without conflicting.
@@ -2636,8 +2631,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 
-	// Don't add blob txn to queued if it's less than current pending blob base fee
-	if mt.TxnSlot.HasBlobs() && mt.TxnSlot.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
+	if p.belowPendingBlobFee(mt.TxnSlot) {
 		return txpoolcfg.FeeTooLow
 	}
 

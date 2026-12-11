@@ -219,9 +219,18 @@ func (p *TxPool) frameSidecarRulesStable() bool {
 // for the backend simulation against the captured head and for sidecar matching.
 // applyFrameValidation rechecks the state generation under the lock before
 // admission uses a simulation result.
-// After ordinary preparation, only blocked frames need another check at the same head.
+// At the same head, a replacement can finish preparation or a pooled blocker
+// can disappear. Recheck blocked frames and keep completed simulations.
+// A new generation requires fresh simulation results.
 func (p *TxPool) prepareFrames(ctx, simulationCtx context.Context, batch *admissionBatch, previousGeneration *uint64) (uint64, error) {
-	if previousGeneration != nil && !slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
+	p.lock.Lock()
+	stale := p.stateViewStale
+	sameGeneration := previousGeneration != nil && *previousGeneration == p.stateGeneration
+	p.lock.Unlock()
+	if stale {
+		return 0, errStateViewStale
+	}
+	if sameGeneration && !slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
 		return *previousGeneration, nil
 	}
 	generation, stateBlockHash, needsState := func() (uint64, common.Hash, bool) {
@@ -262,7 +271,7 @@ func (p *TxPool) precheckFramesLocked(txns []txnAdmission, previousGeneration *u
 		return 0, common.Hash{}, true
 	}
 	ordinaryMayFreeSlot := make(map[*metaTxn]bool)
-	frameMayDisplaceHash := make(map[*metaTxn]bool)
+	frameMayReplace := make(map[*metaTxn]bool)
 	for i := range txns {
 		a := &txns[i]
 		if a.fixedReason != txpoolcfg.NotSet {
@@ -274,61 +283,57 @@ func (p *TxPool) precheckFramesLocked(txns []txnAdmission, previousGeneration *u
 			pooled = p.all.senderIDFrameTxn[senderID]
 		}
 		if a.txn.TxType() != FrameTxnType {
-			if !a.rejectedForFrame && a.mayFreeFrameSlot(pooled) {
-				ordinaryMayFreeSlot[pooled] = true
+			if !a.rejectedForFrame && a.canAttemptReplacement(pooled) {
+				if !reuseResults && frameMayReplace[pooled] {
+					// An earlier frame may change which price this input must beat.
+					// Simulate independent frames before retrying the blocked ones.
+					a.rejectedForFrame = true
+				} else {
+					ordinaryMayFreeSlot[pooled] = true
+				}
 			}
 			continue
 		}
 		if ordinaryMayFreeSlot[pooled] {
 			pooled = nil
 		}
-		// A replacement frame keeps the sender's slot occupied, but a later copy
-		// of the original frame may need simulation.
-		// A remote copy with blobs needs its own sidecar check. Even a copy without
-		// blobs can be skipped after an earlier proof failure from the same peer.
 		sameHash := pooled != nil && pooled.TxnSlot.IDHash == a.txn.IDHash
-		if !reuseResults || a.frame.blocker != nil {
-			if sameHash && !frameMayDisplaceHash[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
+		// A temporary backend failure left no result to reuse on this pass.
+		if !reuseResults || a.frame.blocker != nil || a.frame.reason == txpoolcfg.FrameValidationUnavailable {
+			// A remote copy with blobs needs its own sidecar check. Even a copy without
+			// blobs can be skipped after an earlier proof failure from the same peer.
+			if sameHash && !frameMayReplace[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
 				a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
 			} else {
 				a.frame = p.precheckFrame(a.txn, a.local, pooled)
 			}
 		}
 		if a.frame.reason == txpoolcfg.NotSet && pooled != nil && !sameHash {
-			frameMayDisplaceHash[pooled] = true
+			// A replacement frame keeps the slot occupied, but can displace the hash
+			// that a later duplicate or replacement expects to find.
+			frameMayReplace[pooled] = true
 		}
 	}
 	return p.stateGeneration, p.stateBlockHash, false
 }
 
-// A replacement at the same account nonce or a remote sender penalty can free
-// the pooled frame's slot before insertion reaches a later frame.
-func (a *txnAdmission) mayFreeFrameSlot(pooled *metaTxn) bool {
-	if pooled == nil {
-		return false
-	}
-	eligible := !a.needsPreparation && a.reason == txpoolcfg.NotSet
-	mayReplace := eligible && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce
-	mayEvict := !a.local && pooled.subPool&IsLocal == 0 && (eligible || a.reason == txpoolcfg.Spammer)
-	return mayReplace || mayEvict
+// Equal nonce values in the account and keyed nonce domains do not conflict.
+func (a *txnAdmission) canAttemptReplacement(pooled *metaTxn) bool {
+	return !a.needsPreparation && a.reason == txpoolcfg.NotSet &&
+		pooled != nil && !pooled.keyedNonce && pooled.TxnSlot.Nonce == a.txn.Nonce
 }
 
-func (p *TxPool) canReplaceAtAccountNonce(a *txnAdmission, pooled *metaTxn, senderCountDelta int, released map[AuthAndNonce]bool) bool {
-	if a.needsPreparation || pooled == nil || pooled.keyedNonce || pooled.TxnSlot.Nonce != a.txn.Nonce {
+func (p *TxPool) canReplaceAtAccountNonce(a *txnAdmission, pooled *metaTxn, additionalSenderSlots int, released map[AuthAndNonce]bool) bool {
+	if !a.canAttemptReplacement(pooled) || p.belowPendingBlobFee(a.txn) {
 		return false
 	}
-	return p.checkReplacement(a.txn, a.local, pooled, senderCountDelta).reason == txpoolcfg.NotSet &&
+	return p.checkReplacement(a.txn, a.local, pooled, additionalSenderSlots).reason == txpoolcfg.NotSet &&
 		p.checkAuthorizations(a.txn, a.sender, pooled, released) == txpoolcfg.NotSet
 }
 
-// A later replacement can use an authorization that a penalty or an earlier
-// replacement releases. Insertion checks the actual owner at each input's turn.
-func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, senderCountDelta int, released map[AuthAndNonce]bool) {
-	for _, evicted := range a.evictions {
-		for _, auth := range evicted.TxnSlot.AuthAndNonces {
-			released[auth] = true
-		}
-	}
+// A later replacement can use an authorization that an earlier replacement releases.
+// Insertion checks the actual owner at each input's turn.
+func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, released map[AuthAndNonce]bool) {
 	if a.reason != txpoolcfg.NotSet || a.needsPreparation || a.txn.hasKeyedNonce() {
 		return
 	}
@@ -336,7 +341,7 @@ func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, senderCoun
 	if owner == nil || len(owner.TxnSlot.AuthAndNonces) == 0 || owner.TxnSlot.IDHash == a.txn.IDHash {
 		return
 	}
-	if !p.canReplaceAtAccountNonce(a, owner, senderCountDelta, released) {
+	if !p.canReplaceAtAccountNonce(a, owner, 0, released) {
 		return
 	}
 	retained := make(map[AuthAndNonce]bool, len(a.txn.AuthAndNonces))
@@ -390,7 +395,7 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 		}
 		pooled := laterFrames[a.sender]
 		a.rejectedForFrame = false
-		if !a.mayFreeFrameSlot(pooled) {
+		if !a.canAttemptReplacement(pooled) {
 			// Admission checks a deferred input's price and authorizations after preparation.
 			a.rejectedForFrame = pooled != nil && a.needsPreparation
 			continue

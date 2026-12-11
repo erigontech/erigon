@@ -1036,9 +1036,11 @@ func TestFramePoolResimulatesRemovedDuplicate(t *testing.T) {
 	requireLocalFrameResult(t, ctx, pool, frame, txpoolcfg.Success)
 
 	other := common.Address{7}
+	independent := framePoolSlot(t, other, 1, 2, uint256.Int{2})
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
-	txns.Append(framePoolSlot(t, other, 1, 2, uint256.Int{2}), other[:], true)
+	txns.Append(independent, other[:], true)
+	backend.calls = nil
 	backend.onValidate = func() {
 		backend.onValidate = nil
 		pool.lock.Lock()
@@ -1050,7 +1052,7 @@ func TestFramePoolResimulatesRemovedDuplicate(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
-	require.Contains(t, backend.calls[1:], common.Hash(frame.IDHash))
+	require.Equal(t, []common.Hash{independent.IDHash, frame.IDHash}, backend.calls)
 }
 
 func TestFramePoolBatchReplacements(t *testing.T) {
@@ -1131,30 +1133,27 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 		badSelfAuthorization
 		pooledAuthorization
 		claimAuthorizationInBatch
-		localSuccessor
 		earlierSenderInputs
+		earlierFrameReplacement
 	)
 	for _, tc := range []struct {
 		name        string
-		local       bool
 		newSlot     func(nonce, senderID, tip, feeCap, gas uint64) *TxnSlot
 		gas, feeCap uint64
 		wantReason  txpoolcfg.DiscardReason
 		setup       int
 	}{
-		{"local SetCode above gas limit", true, newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
-		{"remote SetCode above gas limit", false, newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
-		{"local dynamic fee above gas limit", true, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
-		{"remote dynamic fee above gas limit", false, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
-		{"dynamic fee below the replacement price", true, newTestTxnSlot, 21_000, 2, txpoolcfg.NotReplaced, unchanged},
-		{"earlier inputs raise the replacement tip", true, newTestTxnSlot, 21_000, 4, txpoolcfg.NotReplaced, earlierSenderInputs},
-		{"underfunded dynamic fee", true, newTestTxnSlot, 21_000, common.Ether, txpoolcfg.InsufficientFunds, unchanged},
-		{"sender penalty stops at local successor", false, newTestTxnSlot, 21_000, 4, txpoolcfg.Spammer, localSuccessor},
-		{"SetCode with a bad self-authorization nonce", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.InvalidAuthorizationNonce, badSelfAuthorization},
-		{"SetCode with a reserved authorization", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, pooledAuthorization},
-		{"SetCode with an authorization claimed earlier in the batch", true, newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, claimAuthorizationInBatch},
-		{"dynamic fee above the new head's gas limit", true, newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, changeHeadDuringSimulation},
-		{"SetCode above the new head's gas limit", true, newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, changeHeadDuringSimulation},
+		{"SetCode above gas limit", newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
+		{"dynamic fee above gas limit", newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, unchanged},
+		{"dynamic fee below the replacement price", newTestTxnSlot, 21_000, 2, txpoolcfg.NotReplaced, unchanged},
+		{"earlier inputs raise the replacement tip", newTestTxnSlot, 21_000, 4, txpoolcfg.NotReplaced, earlierSenderInputs},
+		{"earlier frame raises the replacement price", newTestTxnSlot, 21_000, 4, txpoolcfg.NotReplaced, earlierFrameReplacement},
+		{"underfunded dynamic fee", newTestTxnSlot, 21_000, common.Ether, txpoolcfg.InsufficientFunds, unchanged},
+		{"SetCode with a bad self-authorization nonce", newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.InvalidAuthorizationNonce, badSelfAuthorization},
+		{"SetCode with a reserved authorization", newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, pooledAuthorization},
+		{"SetCode with an authorization claimed earlier in the batch", newTestSetCodeTxnSlot, 100_000, 4, txpoolcfg.ErrAuthorityReserved, claimAuthorizationInBatch},
+		{"dynamic fee above the new head's gas limit", newTestTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, changeHeadDuringSimulation},
+		{"SetCode above the new head's gas limit", newTestSetCodeTxnSlot, blockGasLimit + 1, 4, txpoolcfg.GasLimitTooHigh, changeHeadDuringSimulation},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1174,18 +1173,12 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 				}
 				pool.blockGasLimit.Store(blockGasLimit)
 				original := framePoolSlot(t, sender, 1, 2)
-				var seed TxnSlots
-				seed.Append(original, sender[:], false)
-				reasons, err := pool.AddLocalTxns(ctx, seed)
-				require.NoError(t, err)
-				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+				requireLocalFrameResult(t, ctx, pool, original, txpoolcfg.Success)
 
 				var batch TxnSlots
 				var want []txpoolcfg.DiscardReason
+				wantPooledFrame := original
 				switch tc.setup {
-				case localSuccessor:
-					pool.cfg.AccountSlots = 1
-					requireLocalTxnResult(t, ctx, pool, sender, newTestSenderTxnSlot(t, sender, original.Nonce+1), txpoolcfg.Success)
 				case earlierSenderInputs:
 					// With a higher transfer value, a tip of 2 is enough for one pooled entry but too low for three.
 					rejected.Txn.GetValue().SetUint64(1)
@@ -1193,6 +1186,10 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 					batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], true)
 					batch.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], true)
 					want = append(want, txpoolcfg.Success, txpoolcfg.Success)
+				case earlierFrameReplacement:
+					wantPooledFrame = framePoolSlot(t, sender, 4, 8)
+					batch.Append(wantPooledFrame, sender[:], true)
+					want = append(want, txpoolcfg.Success)
 				case pooledAuthorization:
 					requireLocalTxnResult(t, ctx, pool, sender, holder, txpoolcfg.Success)
 				case claimAuthorizationInBatch:
@@ -1227,7 +1224,7 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 					return backend.FrameValidation(ctx, req)
 				}}
 
-				batch.Append(rejected, sender[:], tc.local)
+				batch.Append(rejected, sender[:], true)
 				batch.Append(blocked, sender[:], true)
 				want = append(want, tc.wantReason, txpoolcfg.InvalidFrame)
 				if tc.setup == claimAuthorizationInBatch {
@@ -1235,14 +1232,34 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 					want = append(want, txpoolcfg.Success)
 				}
 				batch.Append(independent, otherSender[:], true)
-				reasons, err = pool.AddLocalTxns(ctx, batch)
+				reasons, err := pool.AddLocalTxns(ctx, batch)
 				require.NoError(t, err)
 				require.Equal(t, append(want, txpoolcfg.Success), reasons)
-				require.Contains(t, pool.byHash, string(original.IDHash[:]))
+				require.Contains(t, pool.byHash, string(wantPooledFrame.IDHash[:]))
 				require.Contains(t, pool.byHash, string(independent.IDHash[:]))
 			})
 		})
 	}
+}
+
+func TestFramePoolBlobReplacementBelowPendingBlobFee(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	original := framePoolSlot(t, sender, 1, 2)
+	requireLocalFrameResult(t, ctx, pool, original, txpoolcfg.Success)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.calls = nil
+
+	raw := makeWrappedBlobTxnRlpWithCellProofs(t, &pool.chainID, 1)
+	blob := parseWrappedTestSlot(t, pool.chainID, raw)
+	pool.pendingBlobFee.Store(blob.GetBlobFeeCap().Uint64() + 1)
+	blocked := framePoolSlotWithNonce(t, sender, 1, 1, 2)
+	var batch TxnSlots
+	batch.Append(blob, sender[:], true)
+	batch.Append(blocked, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.InvalidFrame}, reasons)
+	require.Empty(t, backend.calls, "the blob cannot free the sender's frame slot")
 }
 
 func TestFramePoolReplacementAfterAuthorizationRelease(t *testing.T) {
@@ -1356,93 +1373,6 @@ func TestFramePoolRechecksReplacementTipAfterSenderCountDrops(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 	require.Equal(t, []common.Hash{independent.IDHash, blocked.IDHash}, backend.calls)
-}
-
-func TestFramePoolReplacementTipAfterSenderPenalty(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	pool.cfg.AccountSlots = 1
-	original := framePoolSlot(t, sender, 10, 20)
-	requireLocalFrameResult(t, ctx, pool, original, txpoolcfg.Success)
-	successor := newTestSenderTxnSlot(t, sender, 1)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, successor))
-
-	// Removing the successor lowers the required tip for a higher-value replacement from 22 to 11.
-	replacement := newTestTxnSlot(original.Nonce, 0, 12, 30, 21_000)
-	replacement.Txn.GetValue().SetUint64(1)
-	next := framePoolSlotWithNonce(t, sender, 1, 1, 2)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.calls = nil
-	var batch TxnSlots
-	batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
-	batch.Append(encodeRemoteTxn(t, replacement), sender[:], false)
-	batch.Append(next, sender[:], false)
-	reasons, err := pool.addNewTxns(ctx, batch, nil)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success}, reasons)
-	require.Equal(t, []common.Hash{next.IDHash}, backend.calls)
-}
-
-func TestFramePoolDuplicateAfterPossibleSenderPenalty(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		accountSlots   uint64
-		ordinaryResult txpoolcfg.DiscardReason
-		frameResult    txpoolcfg.DiscardReason
-	}{
-		{"penalty evicts the frame", 1, txpoolcfg.Spammer, txpoolcfg.Success},
-		{"frame stays pooled", 2, txpoolcfg.Success, txpoolcfg.DuplicateHash},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
-			pool.cfg.AccountSlots = tc.accountSlots
-			key := uint256.Int{1}
-			pooled := framePoolSlot(t, sender, 1, 2, key)
-			var seed TxnSlots
-			seed.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
-			seed.Append(pooled, sender[:], false)
-			reasons, err := pool.AddLocalTxns(ctx, seed)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
-
-			localCopy := framePoolSlot(t, sender, 1, 2, key)
-			var batch TxnSlots
-			batch.Append(newTestSenderTxnSlot(t, sender, 1), sender[:], false)
-			batch.Append(localCopy, sender[:], true)
-			reasons, err = pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{tc.ordinaryResult, tc.frameResult}, reasons)
-
-			entry := pool.byHash[string(pooled.IDHash[:])]
-			require.NotNil(t, entry)
-			want := pooled
-			if tc.frameResult == txpoolcfg.Success {
-				want = localCopy
-			}
-			require.Same(t, want, entry.TxnSlot)
-		})
-	}
-}
-
-func TestFramePoolAdmitsDifferentNonceKeyAfterSetCodePenalty(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	pool.cfg.AccountSlots = 1
-	pooled := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
-	var seed TxnSlots
-	seed.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
-	seed.Append(pooled, sender[:], false)
-	reasons, err := pool.AddLocalTxns(ctx, seed)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
-
-	candidate := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
-	var batch TxnSlots
-	batch.Append(remoteSetCodeTxn(t, 1, 1), sender[:], false)
-	batch.Append(candidate, sender[:], true)
-	reasons, err = pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
-	require.NotContains(t, pool.byHash, string(pooled.IDHash[:]))
-	require.Contains(t, pool.byHash, string(candidate.IDHash[:]))
 }
 
 func TestFramePoolMissingDuplicateAtInsertion(t *testing.T) {
