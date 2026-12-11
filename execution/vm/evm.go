@@ -71,13 +71,10 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 		dst = []byte{}
 	}
 	out, err := appender.RunAppend(dst, input)
-	if err != nil {
-		return nil, remaining, err
-	}
-	if evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput {
+	if err == nil && (evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput) {
 		*buf = out
 	}
-	return slices.Clip(out), remaining, nil
+	return slices.Clip(out), remaining, err
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides

@@ -368,6 +368,24 @@ func TestExitHookKeepsTopLevelPrecompileOutput(t *testing.T) {
 	require.Equal(t, [][]byte{one[:], two[:]}, outputs)
 }
 
+type appendingPrecompile struct{ countingPrecompile }
+
+func (p *appendingPrecompile) RunAppend(dst, _ []byte) ([]byte, error) {
+	return append(dst, p.output...), p.err
+}
+
+func TestAppendingPrecompileReturnsRevertPayload(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{0xff}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.SetPrecompiles(PrecompiledContracts{addr: &appendingPrecompile{countingPrecompile{output: []byte("reason"), err: ErrExecutionReverted}}})
+	prepareTx(evm, ts, addr)
+	out, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte{1}, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.ErrorIs(t, err, ErrExecutionReverted)
+	require.Equal(t, []byte("reason"), out)
+}
+
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 
