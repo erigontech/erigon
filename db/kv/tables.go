@@ -271,6 +271,10 @@ const (
 	PtcWindowEpochTable               = "PtcWindowEpoch"                 // epoch-start slot => compressed ptc window SSZ
 	// End GLOAS
 
+	// Heze
+	PQRegistrations = "PQRegistrations" // slot => compressed ssz(validator and builder PQ registrations)
+	// End Heze
+
 	StatesProcessingProgress = "StatesProcessingProgress"
 	StatesPruneProgress      = "StatesPruneProgress" // table name => slot
 
@@ -439,6 +443,8 @@ var ChaindataTables = []string{
 	PtcWindowTable,
 	LatestExecutionPayloadBidTable,
 	PtcWindowEpochTable,
+	// Heze
+	PQRegistrations,
 }
 
 const (

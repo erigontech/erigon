@@ -17,6 +17,12 @@
 package solid
 
 import (
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -169,4 +175,59 @@ func NewValidatorPQRegistrationList(limit uint64) *ListSSZ[*ValidatorPQRegistrat
 
 func NewBuilderPQRegistrationList(limit uint64) *ListSSZ[*BuilderPQRegistration] {
 	return NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](int(limit), SizeBuilderPQRegistration)
+}
+
+// PQRegistrations is the pair of PQ registration lists of a Heze state.
+type PQRegistrations struct {
+	Validators *ListSSZ[*ValidatorPQRegistration]
+	Builders   *ListSSZ[*BuilderPQRegistration]
+}
+
+func NewPQRegistrations(validatorLimit, builderLimit uint64) *PQRegistrations {
+	return &PQRegistrations{
+		Validators: NewValidatorPQRegistrationList(validatorLimit),
+		Builders:   NewBuilderPQRegistrationList(builderLimit),
+	}
+}
+
+func (p *PQRegistrations) EncodeSSZ(buf []byte) ([]byte, error) {
+	return ssz2.MarshalSSZ(buf, p.Validators, p.Builders)
+}
+
+func (p *PQRegistrations) DecodeSSZ(buf []byte, version int) error {
+	return ssz2.UnmarshalSSZStrict(buf, version, p.Validators, p.Builders)
+}
+
+// First byte of a PQRegistrations table row; the rest of the row is zstd-compressed.
+const (
+	// PQRegistrationsRowFull holds the SSZ of both lists.
+	PQRegistrationsRowFull byte = 1
+	// PQRegistrationsRowDiff holds the changes against the previous row.
+	PQRegistrationsRowDiff byte = 2
+)
+
+// IsFullPQRegistrationsRow reports whether the stored row is a full row, without decompressing it.
+func IsFullPQRegistrationsRow(row []byte) bool {
+	return len(row) > 0 && row[0] == PQRegistrationsRowFull
+}
+
+var pqRegistrationsRowDecoder = sync.OnceValue(func() *zstd.Decoder {
+	d, err := zstd.NewReader(nil)
+	if err != nil {
+		panic(err)
+	}
+	return d
+})
+
+// CheckFullPQRegistrationsRow reports whether the stored row is a full row that decompresses and decodes as
+// PQRegistrations within the limits, the strict decode the history reader applies to a full row.
+func CheckFullPQRegistrationsRow(row []byte, validatorLimit, builderLimit uint64) error {
+	if !IsFullPQRegistrationsRow(row) {
+		return errors.New("not a full PQ registrations row")
+	}
+	ssz, err := pqRegistrationsRowDecoder().DecodeAll(row[1:], nil)
+	if err != nil {
+		return fmt.Errorf("decompress full PQ registrations row: %w", err)
+	}
+	return NewPQRegistrations(validatorLimit, builderLimit).DecodeSSZ(ssz, 0)
 }

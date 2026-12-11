@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common"
@@ -152,13 +153,20 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 		for _, table := range snapshots.Types() {
 			name := table.Name()
 			to, ok := tableEnds[name]
-			if name == kv.PtcWindowEpochTable && commonEnd <= snapshots.GloasForkSlot() {
+			forkName, forkSlot := "", uint64(0)
+			switch name {
+			case kv.PtcWindowEpochTable:
+				forkName, forkSlot = "Gloas", snapshots.GloasForkSlot()
+			case kv.PQRegistrations:
+				forkName, forkSlot = "Heze", snapshots.HezeForkSlot()
+			}
+			if forkName != "" && commonEnd <= forkSlot {
 				continue
 			}
 			var err error
 			switch {
-			case !ok && name == kv.PtcWindowEpochTable:
-				err = fmt.Errorf("CaplinState: table %s is missing; expected it to end at slot %d after Gloas slot %d", name, commonEnd, snapshots.GloasForkSlot())
+			case !ok && forkName != "":
+				err = fmt.Errorf("CaplinState: table %s is missing; expected it to end at slot %d after %s slot %d", name, commonEnd, forkName, forkSlot)
 			case !ok:
 				err = fmt.Errorf("CaplinState: table %s is missing; expected it to end at slot %d", name, commonEnd)
 			case to != commonEnd:
@@ -193,7 +201,7 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 
 func caplinStateNeedsWordCheck(table snaptype.Enum, wordLength int) bool {
 	switch table {
-	case snaptype.PtcWindowEpoch.Enum(), snaptype.SlotData.Enum(), snaptype.EpochData.Enum():
+	case snaptype.PtcWindowEpoch.Enum(), snaptype.PQRegistrations.Enum(), snaptype.SlotData.Enum(), snaptype.EpochData.Enum():
 		return true
 	default:
 		return wordLength > 0
@@ -201,8 +209,11 @@ func caplinStateNeedsWordCheck(table snaptype.Enum, wordLength int) bool {
 }
 
 func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.Enum, fileName string, slot uint64, word []byte, wordLength int, dense bool) error {
-	if table == snaptype.PtcWindowEpoch.Enum() {
+	switch table {
+	case snaptype.PtcWindowEpoch.Enum():
 		return checkPtcWindowEpochWord(cfg, fileName, slot, word)
+	case snaptype.PQRegistrations.Enum():
+		return checkPQRegistrationsWord(cfg, fileName, slot, word)
 	}
 	if len(word) == 0 {
 		if dense {
@@ -724,14 +735,23 @@ func CheckCaplinStateRoots(ctx context.Context, dirs datadir.Dirs, failFast bool
 
 // CheckPtcWindowEpoch verifies that required epoch rows are present in snapshots.
 func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
-	files, err := caplinSnapshotFiles(dirs.SnapCaplin, snaptype.PtcWindowEpoch.Enum(), ".seg")
+	return checkSparseTableRows(ctx, dirs, snaptype.PtcWindowEpoch, cfg, checkPtcWindowEpochWord)
+}
+
+// CheckPQRegistrations verifies that the rows required by snapshotsync.PQRegistrationsRowRequired are present in snapshots.
+func CheckPQRegistrations(ctx context.Context, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
+	return checkSparseTableRows(ctx, dirs, snaptype.PQRegistrations, cfg, checkPQRegistrationsWord)
+}
+
+func checkSparseTableRows(ctx context.Context, dirs datadir.Dirs, typ snaptype.Type, cfg *clparams.BeaconChainConfig, checkWord func(*clparams.BeaconChainConfig, string, uint64, []byte) error) error {
+	files, err := caplinSnapshotFiles(dirs.SnapCaplin, typ.Enum(), ".seg")
 	if err != nil {
 		return err
 	}
 	for _, path := range files {
 		info, _, ok := snaptype.ParseFileName(filepath.Dir(path), filepath.Base(path))
 		if !ok {
-			return fmt.Errorf("invalid %s snapshot filename %s", kv.PtcWindowEpochTable, filepath.Base(path))
+			return fmt.Errorf("invalid %s snapshot filename %s", typ.Name(), filepath.Base(path))
 		}
 		d, err := seg.NewDecompressor(path)
 		if err != nil {
@@ -752,14 +772,14 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 			}
 			wordBuf, pos = word, next
 			slot := info.From + offset
-			if err := checkPtcWindowEpochWord(cfg, filepath.Base(path), slot, word); err != nil {
+			if err := checkWord(cfg, filepath.Base(path), slot, word); err != nil {
 				d.Close()
 				return err
 			}
 		}
 		if expected := info.To - info.From; offset != expected {
 			d.Close()
-			return fmt.Errorf("caplin %s snapshot %s: word count %d, expected %d", kv.PtcWindowEpochTable, filepath.Base(path), offset, expected)
+			return fmt.Errorf("caplin %s snapshot %s: word count %d, expected %d", typ.Name(), filepath.Base(path), offset, expected)
 		}
 		d.Close()
 	}
@@ -769,6 +789,16 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 func checkPtcWindowEpochWord(cfg *clparams.BeaconChainConfig, fileName string, slot uint64, word []byte) error {
 	if slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(word) == 0 {
 		return fmt.Errorf("caplin %s snapshot %s: missing row at slot %d", kv.PtcWindowEpochTable, fileName, slot)
+	}
+	return nil
+}
+
+func checkPQRegistrationsWord(cfg *clparams.BeaconChainConfig, fileName string, slot uint64, word []byte) error {
+	if !snapshotsync.PQRegistrationsRowRequired(cfg, slot) {
+		return nil
+	}
+	if err := solid.CheckFullPQRegistrationsRow(word, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+		return fmt.Errorf("caplin %s snapshot %s: missing readable full row at slot %d: %w", kv.PQRegistrations, fileName, slot, err)
 	}
 	return nil
 }

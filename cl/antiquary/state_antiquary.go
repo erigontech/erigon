@@ -219,6 +219,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	defer stateAntiquaryCollector.close()
 
 	freshState := s.currentState == nil
+	if err := stateAntiquaryCollector.seedPQRegistrations(s.currentState); err != nil {
+		return err
+	}
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
 		return err
 	}
@@ -414,6 +417,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
+			if err := stateAntiquaryCollector.seedPQRegistrations(s.currentState); err != nil {
+				return err
+			}
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())
@@ -456,6 +462,18 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 						return err
 					}
 					if err := stateAntiquaryCollector.collectPayloadExpectedWithdrawalsDump(slot, s.currentState.GetPayloadExpectedWithdrawals()); err != nil {
+						return err
+					}
+				}
+			}
+			if snapshotsync.PQRegistrationsRowRequired(s.cfg, slot) {
+				if s.currentState.Version() >= clparams.HezeVersion {
+					if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, true); err != nil {
+						return err
+					}
+				} else {
+					empty := solid.NewPQRegistrations(s.cfg.ValidatorRegistryLimit, s.cfg.BuilderRegistryLimit)
+					if err := stateAntiquaryCollector.collectPQRegistrationsLists(slot, empty, true); err != nil {
 						return err
 					}
 				}
@@ -578,6 +596,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 			if err := stateAntiquaryCollector.collectLatestExecutionPayloadBid(slot, s.currentState.GetLatestExecutionPayloadBid()); err != nil {
+				return err
+			}
+		}
+		if s.currentState.Version() >= clparams.HezeVersion {
+			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
 				return err
 			}
 		}

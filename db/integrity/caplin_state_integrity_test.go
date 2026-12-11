@@ -29,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -933,6 +934,7 @@ func openCaplinStateSnapshotsWithNames(t *testing.T, dirs datadir.Dirs, cfg *clp
 			KeyValueGetters: make(map[string]snapshotsync.KeyValueGetter, len(names)),
 			Compression:     make(map[string]bool, len(names)),
 			GloasForkSlot:   allTypes.GloasForkSlot,
+			HezeForkSlot:    allTypes.HezeForkSlot,
 		}
 		for _, name := range names {
 			stateTypes.KeyValueGetters[name] = allTypes.KeyValueGetters[name]
@@ -1725,4 +1727,155 @@ func TestCheckCaplinStateCarriesLatePredecessorAcrossMissedSegment(t *testing.T)
 			}
 		})
 	}
+}
+
+func hezeAtSlot4Config() *clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 4
+	cfg.HezeForkEpoch = 1
+	return &cfg
+}
+
+var pqFullRow = validPQFullRow()
+
+func validPQFullRow() []byte {
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		panic(err)
+	}
+	raw := []byte{8, 0, 0, 0, 8, 0, 0, 0}
+	return append([]byte{solid.PQRegistrationsRowFull}, enc.EncodeAll(raw, nil)...)
+}
+
+func TestCheckPQRegistrations(t *testing.T) {
+	const dump, fileEnd = clparams.SlotsPerDump, 3000
+	setupWithForkRow := func(t *testing.T, wordCount int, dumpRow, forkRow []byte) datadir.Dirs {
+		t.Helper()
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+		require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
+		words := make([][]byte, wordCount)
+		words[4] = forkRow
+		if wordCount > dump {
+			words[dump] = dumpRow
+		}
+		writeRootSeg(t, dirs, kv.PQRegistrations, 0, fileEnd, words)
+		return dirs
+	}
+	setup := func(t *testing.T, wordCount int, dumpRow []byte) datadir.Dirs {
+		t.Helper()
+		return setupWithForkRow(t, wordCount, dumpRow, pqFullRow)
+	}
+
+	t.Run("complete", func(t *testing.T) {
+		dirs := setup(t, fileEnd, pqFullRow)
+		require.NoError(t, CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config()))
+	})
+
+	t.Run("missing post-fork dump row", func(t *testing.T) {
+		dirs := setup(t, fileEnd, nil)
+		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+		require.ErrorContains(t, err, "missing readable full row at slot 1536")
+	})
+
+	t.Run("missing row at dump-aligned fork slot", func(t *testing.T) {
+		dirs := setup(t, fileEnd, nil)
+		cfg := hezeAtSlot4Config()
+		cfg.HezeForkEpoch = dump / cfg.SlotsPerEpoch
+		err := CheckPQRegistrations(t.Context(), dirs, cfg)
+		require.ErrorContains(t, err, "missing readable full row at slot 1536")
+	})
+
+	t.Run("missing row at non-dump-aligned fork slot", func(t *testing.T) {
+		dirs := setupWithForkRow(t, fileEnd, pqFullRow, nil)
+		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+		require.ErrorContains(t, err, "missing readable full row at slot 4")
+	})
+
+	t.Run("diff row at dump slot", func(t *testing.T) {
+		dirs := setup(t, fileEnd, []byte{solid.PQRegistrationsRowDiff, 1})
+		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+		require.ErrorContains(t, err, "slot 1536")
+	})
+
+	t.Run("diff row at fork slot", func(t *testing.T) {
+		dirs := setupWithForkRow(t, fileEnd, pqFullRow, []byte{solid.PQRegistrationsRowDiff, 1})
+		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+		require.ErrorContains(t, err, "slot 4")
+	})
+
+	t.Run("truncated segment range", func(t *testing.T) {
+		dirs := setup(t, fileEnd-1, pqFullRow)
+		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+		require.ErrorContains(t, err, "word count 2999, expected 3000")
+	})
+}
+
+func TestCheckPQRegistrationsRejectsFullMarkerWithoutPayload(t *testing.T) {
+	const fileEnd = 3000
+	for name, row := range map[string][]byte{
+		"marker only":    {solid.PQRegistrationsRowFull},
+		"marker garbage": {solid.PQRegistrationsRowFull, 1, 2, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+			require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
+			words := make([][]byte, fileEnd)
+			words[4] = row
+			words[clparams.SlotsPerDump] = pqFullRow
+			writeRootSeg(t, dirs, kv.PQRegistrations, 0, fileEnd, words)
+			err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
+			require.ErrorContains(t, err, "slot 4")
+		})
+	}
+}
+
+func TestCheckCaplinStateAllowsMissingPQRegistrationsBeforeHeze(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, 4, stateWords(4, length.Hash))
+	cfg := hezeAtSlot4Config()
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.PQRegistrations}, true)
+
+	require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New()))
+}
+
+func TestCheckCaplinStateRejectsMissingPQRegistrationsAfterHeze(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(8, length.Hash))
+	cfg := hezeAtSlot4Config()
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.PQRegistrations}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+	require.EqualError(t, err, "CaplinState: table PQRegistrations is missing; expected it to end at slot 8 after Heze slot 4")
+}
+
+func TestCheckCaplinStateRejectsEmptyPQRegistrationsDumpWord(t *testing.T) {
+	const end = 2000
+	dirs := datadir.New(t.TempDir())
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, end, stateWords(end, length.Hash))
+	words := make([][]byte, end)
+	words[4] = pqFullRow
+	writeRootSeg(t, dirs, kv.PQRegistrations, 0, end, words)
+	cfg := hezeAtSlot4Config()
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.PQRegistrations}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+	require.ErrorContains(t, err, kv.PQRegistrations)
+	require.ErrorContains(t, err, "slot 1536")
+}
+
+func TestCheckCaplinStateRejectsEmptyPQRegistrationsForkWord(t *testing.T) {
+	const end = 2000
+	dirs := datadir.New(t.TempDir())
+	writeRootSeg(t, dirs, kv.BlockRoot, 0, end, stateWords(end, length.Hash))
+	words := make([][]byte, end)
+	words[clparams.SlotsPerDump] = pqFullRow
+	writeRootSeg(t, dirs, kv.PQRegistrations, 0, end, words)
+	cfg := hezeAtSlot4Config()
+	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.PQRegistrations}, true)
+
+	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+	require.ErrorContains(t, err, kv.PQRegistrations)
+	require.ErrorContains(t, err, "slot 4")
 }
