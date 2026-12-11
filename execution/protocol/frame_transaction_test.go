@@ -292,7 +292,7 @@ func TestContractProof(t *testing.T) {
 }
 
 func TestLeanSphincsProof(t *testing.T) {
-	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/ethlib-known-answer.bin")
+	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/frame-proof-known-answer.bin")
 	require.NoError(t, err)
 	claim := types.FrameClaim{Verifier: types.FrameLeanSphincsVerifier, Key: common.Hash(input[:32]), Message: common.Hash(input[32:64])}
 	evm, tx := frameTestEnv(t)
@@ -302,7 +302,7 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		claim.ProofFrame(input[64:], 13_300),
+		claim.ProofFrame(input[64:], 21_300),
 		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
@@ -319,6 +319,12 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: insufficient execution gas")
 	tx.Frames[0].Limits.Execution++
 	tx.Frames[0].Data[64] ^= 1
+	_, err = ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
+
+	// The key is the hash of the public key, not the public key itself.
+	tx.Frames[0].Data[64] ^= 1
+	copy(tx.Frames[0].Data, input[64:96])
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
 }

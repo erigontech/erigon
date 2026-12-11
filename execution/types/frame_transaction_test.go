@@ -408,7 +408,7 @@ func TestMalformedProofFrames(t *testing.T) {
 	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameP256Verifier, FrameLeanSphincsVerifier} {
 		t.Run(verifier.Hex(), func(t *testing.T) {
 			claim := FrameClaim{Verifier: verifier, Key: common.Hash{1}}
-			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 20_000)}}
+			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 30_000)}}
 			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 		})
 	}
