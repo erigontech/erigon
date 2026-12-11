@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
@@ -230,14 +231,14 @@ func newCrossFixture(t *testing.T) *crossFixture {
 func (f *crossFixture) compose(t *testing.T) *effects {
 	t.Helper()
 	sync := f.w.sync.Header()
-	return f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime)
+	return f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime, f.c.budget())
 }
 
 // windowGas is the posting's projection at the standard rate of window 468's
 // anchor-only batch over blocks, the cursor's child to an empty Sync block.
 func (f *crossFixture) windowGas(t *testing.T, blocks ...*types.Block) uint64 {
 	t.Helper()
-	b, err := windowBudget(f.c.cfg.Batcher, MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(f.w.sync.Header(), nil)))
+	b, err := windowBudget(f.c.cfg.Batcher, len(f.c.cfg.Batcher.ProofSystems), MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(f.w.sync.Header(), nil)))
 	require.NoError(t, err)
 	return b.projected
 }
@@ -463,7 +464,7 @@ func TestComposeStopsAtItsDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.c.budget()))
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	require.Zero(t, trigger.Attempts)
 	require.Zero(t, trigger.Deferred)
@@ -494,7 +495,7 @@ func TestComposeDropsALateComposition(t *testing.T) {
 	}))
 	f.c.logger = l
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.c.budget()))
 	require.Equal(t, []*Held{first, next}, f.pool.PopN(math.MaxInt))
 	f.pool.mu.Lock()
 	defer f.pool.mu.Unlock()
@@ -571,7 +572,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 			return types.CopyHeader(sync), nil
 		}
 		budget := func(blocks ...*types.Block) uint64 {
-			b, err := windowBudget(f.c.cfg.Batcher, MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(sync, nil)))
+			b, err := windowBudget(f.c.cfg.Batcher, len(f.c.cfg.Batcher.ProofSystems), MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(sync, nil)))
 			require.NoError(t, err)
 			return b.projected
 		}
@@ -587,7 +588,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 	}
 	t.Run("waits", func(t *testing.T) {
 		f, chain, trigger := setup(t)
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime))
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.c.budget()))
 		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 		require.Equal(t, uint32(1), trigger.Deferred)
 		require.Zero(t, trigger.Attempts)
@@ -609,7 +610,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 		chain, window, alone := heavy(t, f)
 		block := alone + f.deliveryCost(t) + drainMargin + f.gas + (window-alone)/2
 		f.l1.gasLimit, f.c.cfg.MaxGas = block*1024/1023, block-3
-		fx := f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime)
+		fx := f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.c.budget())
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{small}, fx.held)
 		require.Equal(t, []*Held{first, next}, f.pool.PopN(math.MaxInt))
@@ -634,14 +635,14 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 		chain, window, alone := heavy(t, f)
 		block := alone + f.deliveryCost(t) + drainMargin + 10_000_000 + (window-alone)/2
 		f.l1.gasLimit, f.c.cfg.MaxGas = block*1024/1023, block-3
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime), "two simulations, the drain's")
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.c.budget()), "two simulations, the drain's")
 		require.Equal(t, append(big, small), f.pool.PopN(math.MaxInt))
 		require.Equal(t, []uint32{1, 1, 0}, []uint32{big[0].Deferred, big[1].Deferred, small.Deferred})
 	})
 	t.Run("composes behind a lighter window", func(t *testing.T) {
 		f, chain, trigger := setup(t)
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime))
-		fx := f.c.compose(t.Context(), 8, chain.header(8), l1Parent, targetTime)
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.c.budget()))
+		fx := f.c.compose(t.Context(), 8, chain.header(8), l1Parent, targetTime, f.c.budget())
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{trigger}, fx.held)
 		require.Zero(t, trigger.Deferred)
@@ -649,7 +650,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 	t.Run("a window that stays too heavy evicts it", func(t *testing.T) {
 		f, chain, trigger := setup(t)
 		trigger.Deferred = maxDeferrals - 1
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime))
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.c.budget()))
 		require.Zero(t, f.pool.Len())
 		f.pool.mu.Lock()
 		defer f.pool.mu.Unlock()
@@ -1398,7 +1399,7 @@ func TestComposeOutboundPastTheDeadlineWaits(t *testing.T) {
 	}
 	h := f.holdOut(t, 0, outboundProxies[1], 7, nil)
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.c.budget()))
 	require.Equal(t, []*Held{h}, f.pool.PopN(math.MaxInt), "not evicted")
 	require.Zero(t, h.Attempts)
 }
@@ -1874,6 +1875,65 @@ func TestComposeOnlySteadySlots(t *testing.T) {
 	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeCatchup)
 	require.Equal(t, sequencer.Composed{Empty: true}, composed)
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+}
+
+// TestTicketCarriesTheSlot: a steady slot's rich Sync ticket names its
+// parent and timestamp, the L1 parent, the exact target, the batch budget
+// and the cursor, its time left reaching the proof start.
+func TestTicketCarriesTheSlot(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	parent := chain[467].Header()
+	e := &emission{kind: emitAnchor, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}}
+	tk := c.syncTicket(e, parent, ts, l1Parent)
+	require.Equal(t, uint64(1), tk.GetId())
+	require.Equal(t, func() []byte { h := parent.Hash(); return h[:] }(), tk.GetParent().GetHash())
+	require.Equal(t, uint64(467), tk.GetParent().GetNumber())
+	require.Equal(t, ts, tk.GetTimestamp())
+	s := tk.GetSync()
+	require.Equal(t, l1Parent.Hash[:], s.GetL1Parent().GetHash())
+	require.Equal(t, [2]uint64{101, ts}, [2]uint64{s.GetTarget().GetExact().GetBlock(), s.GetTarget().GetExact().GetTimestamp()})
+	require.Equal(t, uint64(462), s.GetCursor())
+	b := s.GetBudget()
+	require.Equal(t, [3]uint64{uint64(c.x.MaxTxs), c.cfg.MaxGas, uint64(len(c.cfg.Batcher.ProofSystems))}, [3]uint64{b.GetMaxUserTxs(), b.GetMaxGas(), b.GetAttesters()})
+	require.NotNil(t, b.GetCalldata())
+	require.Equal(t, uint64(60_000-100-1_000), tk.GetTimeLeftMs())
+}
+
+// TestTicketBudgetBoundsTheDrain: the drain takes at most the ticket's
+// max_user_txs, the rest left queued.
+func TestTicketBudgetBoundsTheDrain(t *testing.T) {
+	f := newCrossFixture(t)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent)
+	one := uint64(1)
+	tk.GetSync().GetBudget().MaxUserTxs = &one
+	rich := c.Ticket(t.Context(), tk).GetRich()
+	require.NotNil(t, rich)
+	require.Len(t, rich.GetTxs(), 1)
+	require.Equal(t, first.Hash[:], rich.GetTxs()[0].GetHash())
+	require.Equal(t, []*Held{second}, f.pool.PopN(math.MaxInt))
+}
+
+// TestTicketAnswers: nothing when no held transaction composes; failed for
+// a ticket the composer does not compose, or naming another parent.
+func TestTicketAnswers(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	sync := func() *composepb.Ticket {
+		return c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent)
+	}
+	require.NotNil(t, c.Ticket(t.Context(), sync()).GetNothing())
+	live := sync()
+	live.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
+	require.NotEmpty(t, c.Ticket(t.Context(), live).GetFailed())
+	other := sync()
+	other.Parent.Hash = []byte{0xe}
+	require.Contains(t, c.Ticket(t.Context(), other).GetFailed(), "not the parent")
 }
 
 // TestComposeDrainsNothingOffTheL1Parent: a slot whose L1 parent is not the

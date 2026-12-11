@@ -56,8 +56,8 @@ type composition struct {
 	rest, deferred []*Held
 	// popped counts the transactions popped; unroomed, those deferred after
 	// a simulation or behind a trigger: they take from the drain as the
-	// others do.
-	popped, unroomed int
+	// others do. maxTxs bounds the drain.
+	popped, unroomed, maxTxs int
 }
 
 // errSimulated ends an outbound transaction's simulation, undoing its
@@ -93,7 +93,7 @@ func (k *composition) drain() error {
 		if len(k.rest) == 0 {
 			// Those waiting on the chain or on the one ahead leave the drain
 			// room for others.
-			want := k.c.x.MaxTxs - (k.popped - len(k.deferred) + k.unroomed)
+			want := k.maxTxs - (k.popped - len(k.deferred) + k.unroomed)
 			if want <= 0 || !k.pop(want) {
 				return nil
 			}

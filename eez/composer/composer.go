@@ -126,6 +126,11 @@ type Composer struct {
 	ledger *Ledger[*Held]
 	// pending is the posting ComposeSyncSlot decided for SyncCommitted.
 	pending emission
+	// tickets counts the tickets issued. answered is the composition and
+	// block the last rich answer carries, which the settlement's ledger
+	// records until it keeps compose.v1's transactions.
+	tickets  uint64
+	answered emission
 	// last is the cursor RecoverFailed saw last.
 	last uint64
 	// settlements returns derivation's settlements of a range of blocks.
@@ -295,47 +300,111 @@ func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 	}
 	c.pending = c.decide(cursor, sync, ts, target, mode, inFlight)
 	if e := &c.pending; c.x != nil && e.kind == emitAnchor && e.target.Time != 0 {
-		// Its L1 reads end when the slot's proof must start.
-		cctx, cancel := context.WithTimeout(ctx, time.Unix(int64(ts), 0).Add(-c.cfg.Slack-c.cfg.Proof).Sub(c.now()))
-		fx := c.compose(cctx, cursor, parent, l1Parent, ts)
-		cancel()
-		if fx != nil {
-			return c.seal(ctx, e, parent, fx, ts)
+		if rich := c.Ticket(ctx, c.syncTicket(e, parent, ts, l1Parent)).GetRich(); rich != nil {
+			return c.takeAnswer(e, rich, ts)
 		}
 	}
 	return sequencer.Composed{Empty: true}
 }
 
-// seal assembles fx into the Sync block on parent and answers it, e
-// becoming its emission once the settlement takes it. A composition whose
-// block fails to assemble waits, uncharged; one with a failed effect, or
-// one the settlement refuses, is answered by an empty Sync block.
-func (c *Composer) seal(ctx context.Context, e *emission, parent *types.Header, fx *effects, ts uint64) sequencer.Composed {
+// syncTicket returns the rich Sync ticket of e, the slot of the Sync block on
+// parent at ts, its bundle built on l1Parent. It is answered by the slot's
+// proof start.
+func (c *Composer) syncTicket(e *emission, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref) *composepb.Ticket {
+	c.tickets++
+	id, left := c.tickets, time.Unix(int64(ts), 0).Add(-c.cfg.Slack-c.cfg.Proof).Sub(c.now())
+	leftMs := uint64(max(left, 0).Milliseconds())
+	return &composepb.Ticket{
+		Id: &id, Parent: blockRef(parent.Number.Uint64(), parent.Hash()), Timestamp: &ts, TimeLeftMs: &leftMs,
+		Kind: &composepb.Ticket_Sync{Sync: &composepb.SyncTicket{
+			L1Parent: &composepb.L1BlockRef{Number: &l1Parent.Number, Hash: l1Parent.Hash[:], Timestamp: &l1Parent.Time},
+			Target:   &composepb.BundleTarget{Kind: &composepb.BundleTarget_Exact{Exact: &composepb.ExactTarget{Block: &e.target.Block, Timestamp: &e.target.Time}}},
+			Budget:   c.budget(),
+			Cursor:   &e.cursor,
+		}},
+	}
+}
+
+// budget is the batch budget of a rich Sync ticket: the held transactions a
+// Sync block takes, the posting's gas limit, the proof systems that may
+// attest it, its data in calldata.
+func (c *Composer) budget() *composepb.BatchBudget {
+	maxTxs, maxGas, attesters := uint64(c.x.MaxTxs), c.cfg.MaxGas, uint64(len(c.cfg.Batcher.ProofSystems))
+	return &composepb.BatchBudget{MaxUserTxs: &maxTxs, MaxGas: &maxGas, Attesters: &attesters, Blob: &composepb.BatchBudget_Calldata{Calldata: &composepb.Unit{}}}
+}
+
+// Ticket answers t, a rich Sync ticket, within its time left: the Sync block
+// of the held transactions that compose, sealed and answered rich; nothing
+// when none does, a transaction's effect failing at assembly evicting it;
+// failed when the block fails to assemble, its transactions waiting
+// uncharged.
+func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	id := t.GetId()
+	a := &composepb.Answer{TicketId: &id}
+	fail := func(err error) *composepb.Answer {
+		a.Kind = &composepb.Answer_Failed{Failed: err.Error()}
+		return a
+	}
+	nothing := func() *composepb.Answer {
+		a.Kind = &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}
+		return a
+	}
+	s := t.GetSync()
+	if s == nil {
+		return fail(errors.New("only rich Sync tickets are composed"))
+	}
+	parent, err := c.header(ctx, t.GetParent().GetNumber())
+	if err != nil {
+		return fail(err)
+	}
+	if want := common.BytesToHash(t.GetParent().GetHash()); parent.Hash() != want {
+		return fail(fmt.Errorf("block %d is %x, not the parent %x", parent.Number.Uint64(), parent.Hash(), want))
+	}
+	l1 := s.GetL1Parent()
+	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
+	fx := c.compose(cctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
+	cancel()
+	if fx == nil {
+		return nothing()
+	}
 	built, err := c.x.Assemble(ctx, parent, fx.txs)
 	var rich *composepb.RichSyncBlock
 	if err == nil {
 		if culprit, failed := fx.failedEffect(built.Receipts); failed {
-			c.evictFailed(e.sync, fx, culprit)
-			return sequencer.Composed{Empty: true}
+			c.evictFailed(parent.Number.Uint64()+1, fx, culprit)
+			return nothing()
 		}
 		rich, err = fx.richBlock(built.Block, c.cfg.Batcher.RollupID)
 	}
 	if err != nil {
 		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
-			"sync", e.sync, "held", len(fx.held), "err", err)
+			"sync", parent.Number.Uint64()+1, "held", len(fx.held), "err", err)
 		c.x.Pool.PushFront(fx.held)
-		return sequencer.Composed{Empty: true}
+		return fail(err)
 	}
 	c.local.answer(built.Block, fx.held)
-	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: fx, block: built.Block.Hash()}
-	if answered.re, err = c.take(answered, rich, ts); err != nil {
+	c.answered = emission{fx: fx, block: built.Block.Hash()}
+	a.Kind = &composepb.Answer_Rich{Rich: rich}
+	return a
+}
+
+// takeAnswer takes rich, the answer to e's rich Sync ticket, for the slot
+// of the Sync block at ts: e becomes its emission, or the settlement
+// refuses it before the sequencer commits it.
+func (c *Composer) takeAnswer(e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
+	answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, fx: c.answered.fx, block: c.answered.block}
+	c.answered = emission{}
+	re, err := c.take(answered, rich, ts)
+	if err != nil {
 		c.logger.Warn("[eez] composed Sync block refused before its commit", "event", "eez.composer.sync.refused",
-			"sync", e.sync, "held", len(fx.held), "err", err)
+			"sync", e.sync, "held", len(answered.fx.held), "err", err)
 		c.outcome(answered, failed(err))
 		return sequencer.Composed{Empty: true}
 	}
+	answered.re = re
 	*e = answered
-	return sequencer.Composed{Block: built.Block}
+	return sequencer.Composed{Block: re.block}
 }
 
 // evictFailed evicts culprit, the held transaction whose effect failed in

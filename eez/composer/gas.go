@@ -144,15 +144,13 @@ func newBudget(maxGas, blockGas uint64) *budget {
 
 // windowBudget returns the budget of a batch settling blocks, the chain from
 // the cursor's child to an empty Sync block, from its anchor-only batch.
-// Only the number of proof systems is known to composition, each priced as
-// the costliest address.
-func windowBudget(batcher *Batcher, maxGas, blockGas uint64, blocks []*types.Block) (*budget, error) {
-	batch, err := batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
+// Only the number of attesters is known to composition, each proof system
+// priced as the costliest address.
+func windowBudget(batcher *Batcher, attesters int, maxGas, blockGas uint64, blocks []*types.Block) (*budget, error) {
+	sizing := &Batcher{RollupID: batcher.RollupID, ProofSystems: slices.Repeat([]common.Address{proofSystemPlaceholder}, attesters), Signer: batcher.Signer}
+	batch, err := sizing.AnchorBatch(blocks[0].ParentHash(), blocks)
 	if err != nil {
 		return nil, err
-	}
-	for i := range batch.ProofSystems {
-		batch.ProofSystems[i] = proofSystemPlaceholder
 	}
 	b := newBudget(maxGas, blockGas)
 	if b.projected, b.tokens, err = postBatchGas(batch); err != nil {

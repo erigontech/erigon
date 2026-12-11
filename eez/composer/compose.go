@@ -120,17 +120,19 @@ type effects struct {
 // with the rest of its chain, out of the drain's count, and so does one only
 // a lighter window has room for, in the count, while others behind it
 // compose. An outbound transaction popped after a trigger ran waits for the
-// next slot, in the count. Nil when none composes, or when the L1 node's
-// best block is not l1Parent, the block the bundle is built on.
-func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64) *effects {
+// next slot, in the count. The drain charges against budget, the slot's
+// batch's. Nil when none composes, or when the L1 node's best block is not
+// l1Parent, the block the bundle is built on.
+func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
 	if !c.onL1Parent(ctx, l1Parent) {
 		return nil
 	}
-	k := &composition{c: c, ctx: ctx, fx: &effects{}}
+	maxGas, attesters := budget.GetMaxGas(), int(budget.GetAttesters())
+	k := &composition{c: c, ctx: ctx, fx: &effects{}, maxTxs: int(budget.GetMaxUserTxs())}
 	queued := c.x.Pool.Len()
-	k.pop(c.x.MaxTxs)
+	k.pop(k.maxTxs)
 	c.logger.Info("[eez] held transactions drained", "event", "eez.composer.sync_slot.drain",
-		"cursor", cursor, "parent", parent.Number.Uint64(), "pool", queued, "drained", len(k.rest), "max", c.x.MaxTxs)
+		"cursor", cursor, "parent", parent.Number.Uint64(), "pool", queued, "drained", len(k.rest), "max", k.maxTxs)
 	if len(k.rest) == 0 {
 		return nil
 	}
@@ -146,7 +148,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		return c.x.L1.ViewState(ctx, fx.anchor, func(anchor *types.Header, reader state.StateReader) error {
 			blockHash := func(n uint64) (common.Hash, error) { return c.x.L1Hash(ctx, n) }
 			k.src = NewSource(c.x.L1Config, child(c.x.L1Config, anchor, ts), reader, blockHash, c.x.Manager, protocol.MainnetRollupID)
-			k.src.Posting(c.cfg.MaxGas)
+			k.src.Posting(maxGas)
 			return c.x.L2(ctx, parent, func(pre PreState) error {
 				header, err := c.x.Header(parent, pre.Headers)
 				if err != nil {
@@ -163,15 +165,15 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 				// bundle's block may have 1/1024 less gas than the anchor.
 				block := anchor.GasLimit - anchor.GasLimit/1024
 				// The posting is signed with the ceiling as its gas limit.
-				if c.cfg.MaxGas > block {
-					return fmt.Errorf("posting gas limit %d over the L1 block's %d", c.cfg.MaxGas, block)
+				if maxGas > block {
+					return fmt.Errorf("posting gas limit %d over the L1 block's %d", maxGas, block)
 				}
 				sync := types.NewBlockWithHeader(header, nil)
-				if k.gas, err = windowBudget(c.cfg.Batcher, c.cfg.MaxGas, block, append(window, sync)); err != nil {
+				if k.gas, err = windowBudget(c.cfg.Batcher, attesters, maxGas, block, append(window, sync)); err != nil {
 					return err
 				}
 				// The lightest window a posting of effects settles.
-				if k.alone, err = windowBudget(c.cfg.Batcher, c.cfg.MaxGas, block, []*types.Block{sync}); err != nil {
+				if k.alone, err = windowBudget(c.cfg.Batcher, attesters, maxGas, block, []*types.Block{sync}); err != nil {
 					return err
 				}
 				return k.drain()
