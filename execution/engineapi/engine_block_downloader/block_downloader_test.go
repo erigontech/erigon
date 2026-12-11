@@ -156,6 +156,7 @@ type domainAheadExecStub struct {
 	checkpoint *types.Header
 	validated  *types.Header
 	rejected   *execmodule.RejectedHeaders
+	fromCache  bool
 	headerErr  error
 	fcuCalls   int
 }
@@ -170,7 +171,7 @@ func (s *domainAheadExecStub) UpdateForkChoice(_ context.Context, _, _, _ common
 	if s.checkpoint != nil {
 		result.LatestValidHash = s.checkpoint.Hash()
 	}
-	if s.rejected != nil {
+	if s.rejected != nil && !s.fromCache {
 		for _, report := range reportRejected {
 			report(result)
 		}
@@ -266,6 +267,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			if tc.rejected != nil {
 				exec.rejected = &execmodule.RejectedHeaders{Hashes: []common.Hash{block.Hash(), tc.rejected.Hash()}, ParentHash: tc.rejected.ParentHash}
 				if tc.purged {
+					exec.fromCache = true
 					exec.rejected.Hashes = []common.Hash{tc.rejected.Hash()}
 				}
 				badHashes = append(badHashes, tc.rejected.Hash())
