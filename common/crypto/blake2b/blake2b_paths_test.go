@@ -71,7 +71,7 @@ func TestFEveryKernel(t *testing.T) {
 			}
 		}
 		r := rand.New(rand.NewSource(1))
-		for _, rounds := range []uint32{0, 1, 11, 12, 13, 64, maxAsmRounds + 1} {
+		for _, rounds := range []uint32{0, 1, 9, 10, 11, 12, 13, 64, maxAsmRounds + 1} {
 			for _, final := range []bool{false, true} {
 				h, m, c, _ := randomF(r)
 				var flag uint64
