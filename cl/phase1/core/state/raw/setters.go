@@ -17,6 +17,8 @@
 package raw
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -316,6 +318,37 @@ func (b *BeaconState) SetValidatorBalance(index int, balance uint64) error {
 	}
 	b.markLeaf(BalancesLeafIndex)
 	b.balances.Set(index, balance)
+	return nil
+}
+
+var errBalancesLengthMismatch = errors.New("indices and balances differ in length")
+
+// SetValidatorBalances sets the balances at strictly ascending validator indices.
+func (b *BeaconState) SetValidatorBalances(indices, balances []uint64) error {
+	if len(indices) != len(balances) {
+		return errBalancesLengthMismatch
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	for k := 1; k < len(indices); k++ {
+		if indices[k] <= indices[k-1] {
+			return ErrInvalidValidatorIndex
+		}
+	}
+	if indices[len(indices)-1] >= uint64(b.balances.Length()) {
+		return ErrInvalidValidatorIndex
+	}
+	if b.events.OnNewValidatorBalance != nil {
+		for k, index := range indices {
+			if err := b.SetValidatorBalance(int(index), balances[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	b.markLeaf(BalancesLeafIndex)
+	b.balances.SetAscending(indices, balances)
 	return nil
 }
 

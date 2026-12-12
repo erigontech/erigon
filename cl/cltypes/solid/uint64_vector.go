@@ -83,6 +83,10 @@ func (arr *uint64VectorSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
 }
 
+func (arr *uint64VectorSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
+}
+
 func (arr *uint64VectorSSZ) Length() int {
 	return arr.u.Length()
 }
