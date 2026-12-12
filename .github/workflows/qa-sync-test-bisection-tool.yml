@@ -49,6 +49,9 @@ jobs:
       - name: Create scripts directory
         run: mkdir -p $GITHUB_WORKSPACE/.github/scripts
 
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
+
       - name: Create test script
         run: |
           cat << 'EOF' > $GITHUB_WORKSPACE/.github/scripts/test_script.sh
