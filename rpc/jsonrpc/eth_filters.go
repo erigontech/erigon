@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -169,6 +170,12 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 // it returns the item channel plus an unsubscribe func. notify receives an emit func
 // that sends a payload to the client, logging on failure.
 func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func(), error), notify func(emit func(payload any), item T), closedWarn string) (*rpc.Subscription, error) {
+	return subscribeRPCOrdered(ctx, subscribe, notify, closedWarn, nil, nil)
+}
+
+// subscribeRPCOrdered is subscribeRPC with before, run ahead of each notification batch, and
+// after, run once the batch is written; item is the first of the batch.
+func subscribeRPCOrdered[T any](ctx context.Context, subscribe func() (<-chan T, func(), error), notify func(emit func(payload any), item T), closedWarn string, before, after func(item T)) (*rpc.Subscription, error) {
 	notifier, supported := rpc.NotifierFromContext(ctx)
 	if !supported {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
@@ -196,6 +203,9 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 					log.Warn(closedWarn)
 					return
 				}
+				if before != nil {
+					before(item)
+				}
 				err := rpc.CoalesceNotifications(notifier, func() {
 					notify(emit, item)
 					for range len(ch) {
@@ -204,6 +214,9 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 				})
 				if err != nil {
 					log.Warn("[rpc] notification batch write failed, connection closed", "err", err)
+				}
+				if after != nil {
+					after(item)
 				}
 			case <-rpcSub.Err():
 				return
@@ -252,20 +265,28 @@ func (api *APIImpl) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 	if api.filters == nil {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
-	return subscribeRPC(ctx,
+	notifier, _ := rpc.NotifierFromContext(ctx)
+	return subscribeRPCOrdered(ctx,
 		func() (<-chan *rpchelper.Shared[*types.Header], func(), error) {
 			headers, id, err := api.filters.SubscribeNewHeads(32, rpchelper.ProtocolWS)
 			if err != nil {
 				return nil, nil, err
 			}
-			return headers, func() { api.filters.UnsubscribeHeads(id) }, nil
+			untrack := rpc.TrackHeads(notifier)
+			return headers, func() { untrack(); api.filters.UnsubscribeHeads(id) }, nil
 		},
 		func(emit func(payload any), h *rpchelper.Shared[*types.Header]) {
 			if h != nil && h.Value != nil {
 				emit(sharedJSON[*types.Header, *types.Header]{h, headerValue})
 			}
 		},
-		"[rpc] new heads channel was closed")
+		"[rpc] new heads channel was closed",
+		nil,
+		func(h *rpchelper.Shared[*types.Header]) {
+			if h != nil && h.Value != nil {
+				rpc.HeadWritten(notifier, h.Value.Number.Uint64())
+			}
+		})
 }
 
 // NewPendingTransactions send a notification each time when a transaction had added into mempool.
@@ -309,7 +330,8 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 	if api.filters == nil {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
-	return subscribeRPC(ctx,
+	notifier, _ := rpc.NotifierFromContext(ctx)
+	return subscribeRPCOrdered(ctx,
 		func() (<-chan *types.Log, func(), error) {
 			logs, id, err := api.filters.SubscribeLogs(api.SubscribeLogsChannelSize, crit, rpchelper.ProtocolWS)
 			if err != nil {
@@ -322,7 +344,13 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 				emit(h)
 			}
 		},
-		"[rpc] log channel was closed")
+		"[rpc] log channel was closed",
+		func(h *types.Log) {
+			if h != nil {
+				rpc.WaitHead(notifier, uint64(h.BlockNumber), logsAfterHeadMaxWait)
+			}
+		},
+		nil)
 }
 
 // TransactionReceipts sends one notification per block, with the block's receipts that match the filter.
@@ -349,3 +377,7 @@ func (api *APIImpl) TransactionReceipts(ctx context.Context, crit *filters.Recei
 		},
 		"[rpc] receipts channel was closed")
 }
+
+// logsAfterHeadMaxWait bounds how long the logs of a block wait for the head of the same
+// connection, so a head dropped for an overloaded subscriber does not hold the logs back.
+const logsAfterHeadMaxWait = 3 * time.Millisecond

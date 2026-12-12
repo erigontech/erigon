@@ -72,6 +72,7 @@ type handler struct {
 	baseLogger     log.Logger                     // without the connection context, read it through log()
 	allowSubscribe bool
 	inlineCalls    bool // the caller waits for every answer, as a single HTTP request does
+	heads          headOrder
 
 	allowList AllowList // a list of explicitly allowed methods, if empty -- everything is allowed
 
