@@ -7,6 +7,7 @@ import json
 import http.client
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 import urllib.error
@@ -64,17 +65,21 @@ def verify_account_proofs(state_root, proofs):
 
 
 def run(enclave):
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,60}", enclave):
+        raise ValueError("Kurtosis enclave name must be 1 to 60 ASCII letters, digits or hyphens")
     kurtosis = os.environ.get("KURTOSIS", "kurtosis")
 
-    def cli(*args):
-        return subprocess.check_output([kurtosis, *args], text=True, timeout=180).strip()
+    def cli(command, *resources):
+        # Kurtosis allows enclave names to start with a hyphen.
+        args = [kurtosis, *command, "--", enclave, *resources]
+        return subprocess.check_output(args, text=True, timeout=180).strip()
 
     def docker(*args):
         return subprocess.check_output(["docker", *args], text=True, timeout=180).strip()
 
     def endpoint(service, port):
-        address = cli("port", "print", enclave, service, port)
-        return "http://" + address.removeprefix("http://").removeprefix("tcp://")
+        number = int(cli(("port", "print", "--format=number"), service, port))
+        return f"http://127.0.0.1:{number}"
 
     clients = ["lighthouse", "lighthouse", "teku", "teku", "lighthouse", "lighthouse"]
     node_ids = range(1, len(clients) + 1)
@@ -156,7 +161,7 @@ def run(enclave):
     stopped_validators = set()
 
     def validators(node, running):
-        cli("service", "start" if running else "stop", enclave, f"vc-{node}-erigon-{clients[node-1]}")
+        cli(("service", "start" if running else "stop"), f"vc-{node}-erigon-{clients[node-1]}")
         if running:
             stopped_validators.discard(node)
         else:
@@ -257,8 +262,8 @@ def run(enclave):
     check_restored_branch(healed_height)
 
     service = f"el-{witness}-erigon-{clients[witness-1]}"
-    cli("service", "stop", enclave, service)
-    cli("service", "start", enclave, service)
+    cli(("service", "stop"), service)
+    cli(("service", "start"), service)
     execution[witness-1] = endpoint(service, "ws-rpc")
     recovery_height = max(healed_height, int(height, 16) + 12)
     recovered = wait("restarted witness EL catches up", lambda: converged(recovery_height))

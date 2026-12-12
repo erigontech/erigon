@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 
 spec = importlib.util.spec_from_file_location("reorg", Path(__file__).with_name("test-reorg-devnet.py"))
@@ -43,8 +44,16 @@ class ReorgWaitTests(unittest.TestCase):
 
 
 class ReorgRecoveryTests(unittest.TestCase):
+    def test_invalid_enclave_name_is_rejected_before_running_kurtosis(self):
+        with patch.object(reorg.subprocess, "check_output", side_effect=AssertionError("Kurtosis was called")):
+            for name in ("", "two words", "a" * 61):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "enclave name"):
+                    reorg.run(name)
+
     def run_recovery(self, next_heads, transient_failures=(), *, rpc_overrides=None,
                      restarted_witness_overrides=None, remined_height=29):
+        enclave = "-reorg-test"
+        services_by_port = {}
         pending_failures = set(transient_failures)
         branches = ["A"] * 6
         partitioned = healed = restarted = False
@@ -91,15 +100,22 @@ class ReorgRecoveryTests(unittest.TestCase):
                     self.fail(f"unexpected Docker command: {command}")
                 return ""
             if command[1:3] == ["port", "print"]:
-                return "http://" + command[4]
+                self.assertEqual(["--format=number", "--", enclave], command[3:6])
+                port = 10000 + len(services_by_port)
+                services_by_port[port] = command[6]
+                return str(port)
             self.assertEqual("service", command[1])
-            if command[2] == "start" and command[4].startswith("el-"):
+            self.assertEqual(["--", enclave], command[3:5])
+            if command[2] == "start" and command[5].startswith("el-"):
                 restarted = True
                 restarted_at = elapsed
             return ""
 
         def request(url, data=None, method=None):
             nonlocal partitioned, healed, finalized_reads
+            endpoint = urlsplit(url)
+            self.assertEqual(("http", "127.0.0.1"), (endpoint.scheme, endpoint.hostname))
+            service = services_by_port[endpoint.port]
             operation = data.get("method") if data and "method" in data else url.rsplit("/", 1)[-1]
             if operation in pending_failures:
                 pending_failures.remove(operation)
@@ -121,7 +137,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 branches[:] = ["A"] * 6
                 return {}
 
-            node = int(url.split("-")[1]) - 1
+            node = int(service.split("-")[1]) - 1
             if url.endswith("/debug/fork_choice"):
                 return {"fork_choice_nodes": [{
                     "execution_block_hash": f"{branches[node]}-{split_height}",
@@ -173,7 +189,7 @@ class ReorgRecoveryTests(unittest.TestCase):
               patch.object(reorg.time, "monotonic", side_effect=lambda: elapsed),
               patch.object(reorg.time, "sleep", side_effect=sleep),
               redirect_stdout(output)):
-            reorg.run("test")
+            reorg.run(enclave)
         self.assertEqual(set(range(1, 7)), running_beacons)
         self.assertFalse(pending_failures)
         return json.loads(output.getvalue().splitlines()[-1]), checked_heights

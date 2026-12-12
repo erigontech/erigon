@@ -273,13 +273,13 @@ test-reorg-schedules:
 test-reorg-devnet-driver:
 	python3 -m unittest tools/test_reorg_devnet_test.py
 
-KURTOSIS ?= kurtosis
-REORG_ENCLAVE ?= unwind-reorg
 ## test-reorg-devnet:                  bounce, heal and restart real CLs using test/erigon:current
 .PHONY: test-reorg-devnet
+test-reorg-devnet: export KURTOSIS ?= kurtosis
+test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
 test-reorg-devnet:
-	$(KURTOSIS) run --privileged --enclave $(REORG_ENCLAVE) tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
-	KURTOSIS=$(KURTOSIS) python3 tools/test-reorg-devnet.py $(REORG_ENCLAVE)
+	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
+	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
 
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
