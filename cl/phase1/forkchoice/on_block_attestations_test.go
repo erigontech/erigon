@@ -19,7 +19,6 @@ package forkchoice
 import (
 	"context"
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -85,11 +84,11 @@ func newBlockTestStore(t *testing.T, anchor *state.CachingBeaconState) *ForkChoi
 }
 
 func countLatestMessages(store *ForkChoiceStore) int {
-	store.latestMessages.mu.RLock()
-	defer store.latestMessages.mu.RUnlock()
+	messages, release := store.latestMessages.readView()
+	defer release()
 	count := 0
-	for _, message := range store.latestMessages.latestMessages {
-		if message != (LatestMessage{}) {
+	for i := range messages.len() {
+		if _, ok := messages.get(i); ok {
 			count++
 		}
 	}
@@ -125,7 +124,7 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 					for _, block := range blocks {
 						require.NoError(t, imp.run(got, t.Context(), block))
 					}
-					require.Equal(t, want, got.latestMessages.latestMessages)
+					require.Equal(t, want, snapshotLatestMessages(got.latestMessages))
 				})
 			}
 		})
@@ -137,9 +136,9 @@ func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeacon
 	blocks, anchor, _ := load()
 	want := newBlockAttestationStore(t, blocks, anchor, true)
 	for _, block := range blocks {
-		applied := slices.Clone(want.latestMessages.latestMessages)
+		applied := snapshotLatestMessages(want.latestMessages)
 		require.NoError(t, want.OnBlock(t.Context(), block, false, true, false))
-		want.latestMessages.latestMessages = applied
+		want.latestMessages = restoreLatestMessages(applied)
 		blockRoot, err := block.Block.HashSSZ()
 		require.NoError(t, err)
 		headState, err := want.GetStateAtBlockRoot(blockRoot)
@@ -151,7 +150,7 @@ func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeacon
 		})
 	}
 	require.NotZero(t, countLatestMessages(want))
-	return want.latestMessages.latestMessages
+	return snapshotLatestMessages(want.latestMessages)
 }
 
 func TestOnBlockReadsBodyAttestationCommitteesFromBlockState(t *testing.T) {
