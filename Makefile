@@ -273,7 +273,7 @@ test-reorg-schedules:
 test-reorg-devnet-driver:
 	python3 -m unittest tools/test_reorg_devnet_test.py
 
-## test-reorg-devnet:                  bounce, heal and restart real CLs using test/erigon:current
+## test-reorg-devnet:                  move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
 .PHONY: test-reorg-devnet
 test-reorg-devnet: export KURTOSIS ?= kurtosis
 test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg

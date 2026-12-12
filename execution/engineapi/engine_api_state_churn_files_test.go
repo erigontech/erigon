@@ -149,9 +149,9 @@ func TestEngineApiUnwindAcrossDomainStepBoundaries(t *testing.T) {
 	})
 }
 
-// At the earliest legal unwind point, pruned storage slots must still read
-// correctly from snapshot files. An unwind one block deeper must leave that
-// head and its storage usable for the next block.
+// At the oldest allowed unwind point, storage reads from snapshots must
+// still reflect deletions. A request to unwind one block deeper must fail
+// with -38006 and leave the current head and its storage usable.
 func TestEngineApiUnwindToSnapshotBoundaryPreservesDeletedSlots(t *testing.T) {
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlError)

@@ -3520,8 +3520,9 @@ func TestDomain_KeyPosResetOnCollisionRetry(t *testing.T) {
 	}
 }
 
-// A deletion must shadow older file values while moving from MDBX to files,
-// after MDBX pruning, and after compaction removes the older file layers.
+// The older value must stay hidden whether the deletion marker is in MDBX
+// or only in a newer file after pruning. Once compaction drops both records,
+// the key must be absent.
 func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 	t.Parallel()
 	for _, cfg := range []statecfg.DomainCfg{statecfg.Schema.AccountsDomain, statecfg.Schema.CodeDomain} {

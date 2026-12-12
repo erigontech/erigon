@@ -62,6 +62,10 @@ const unwindCrashChild = "ERIGON_UNWIND_CRASH_CHILD"
 // Windows reports Process.Kill as exit code 1; child failures must stay distinct.
 const crashRecoveryFailureExitCode = 2
 
+// With both cycle numbers zero, the child switches from Canonical to Replacement.
+// Otherwise, set exactly one cycle number (starting at 1) to choose when to crash.
+// CatchupCycle uses Downloaded blocks after an optional Canonical import.
+// StartupCycle resumes the existing datadir without importing any blocks.
 type crashRecoveryRequest struct {
 	Genesis        *types.Genesis
 	CoinbaseKey    []byte
@@ -69,10 +73,10 @@ type crashRecoveryRequest struct {
 	ControlAddress string
 	Point          execmodule.StateTransitionPoint
 	Deadline       time.Time
-	Canonical      []*engineapitester.MockClPayload // Empty when catch-up is the node's first forkchoice.
+	Canonical      []*engineapitester.MockClPayload
 	Replacement    []*engineapitester.MockClPayload
-	CatchupCycle   int // One-based FCU catch-up cycle.
-	StartupCycle   int // One-based startup cycle on an existing crashed datadir.
+	CatchupCycle   int
+	StartupCycle   int
 	Downloaded     []crashRecoveryBlock
 }
 
@@ -452,6 +456,8 @@ func runUnwindCrashChild(t *testing.T) {
 	require.Positive(t, clientTimeout)
 	holdCycle := func(cycle int) *stateTransitionHold {
 		t.Helper()
+		// A hold blocks every match. Earlier cycles must finish before the
+		// selected cycle can start, so only that cycle may match.
 		seen := 0
 		hold := transitions.holdMatching(t, request.Point, 1, func(context.Context) bool {
 			seen++

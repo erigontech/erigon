@@ -64,9 +64,9 @@ func generatedReorgSchedule(seed uint64) []byte {
 	return schedule
 }
 
-// Each pair selects an operation and its target. Reference branches are built by
-// forward execution with snapshot production disabled. A random case can be
-// replayed with ERIGON_REORG_SEED.
+// Each pair of bytes encodes an operation and its target. Reference branches
+// are built by forward execution with snapshot production disabled. Replay a
+// random case with ERIGON_REORG_SEED.
 func TestEngineApiReorgSchedules(t *testing.T) {
 	if testing.Short() {
 		t.Skip("node restart and snapshot reorg integration test")
@@ -285,6 +285,9 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 				case opExtend:
 					selectHead(branch, min(headIndex+1+target%suffixPokes, len(branches[branch].payloads)-1))
 				case opSelectBranch:
+					// The remainder selects the branch. The quotient selects the
+					// distance from the fork, wrapping back to the common ancestor
+					// after the tip.
 					selectHead(target%len(branches), forkIndex+(target/len(branches))%(suffixPokes+1))
 				case opBounce:
 					previousBranch, previousHeadIndex := branch, headIndex

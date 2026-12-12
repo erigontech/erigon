@@ -69,9 +69,9 @@ func configureSnapshotCrashRecovery(config *ethconfig.Config) {
 	config.Snapshot.ProduceE3 = true
 }
 
-// File publication and MDBX pruning must preserve the same logical state and
-// history across a crash. Archive mode retains history in files, but still
-// removes their MDBX copies; raw table counts prove that this removal took place.
+// Crashes during snapshot publication, MDBX pruning or file merges must
+// preserve state and history. Archive mode keeps history readable from files,
+// so we count MDBX rows to verify that pruning actually removed them.
 func TestEngineApiSnapshotCrashRecovery(t *testing.T) {
 	if os.Getenv(snapshotCrashChild) == "1" {
 		runSnapshotCrashChild(t)
@@ -472,11 +472,12 @@ func runSnapshotCrashChild(t *testing.T) {
 			waiting = false
 		case <-pendingMerge:
 			pendingMerge = nil
+			// Stop the background prune loop so its reader cannot pin the merge inputs.
 			stopPruning()
 			require.ErrorIs(t, <-pruneError, context.Canceled)
 			pruneError = nil
-			// Remove MDBX copies while publication is held, so recovery must
-			// read the snapshot data. Stop the pump first to leave no prune reader pinned.
+			// Prune step 0 synchronously before allowing the merge to publish.
+			// Otherwise MDBX copies could hide missing snapshot data on restart.
 			for {
 				_, err := eat.ExecutionModule.Prune(ctx)
 				require.NoError(t, err)
