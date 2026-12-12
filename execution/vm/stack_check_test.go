@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
@@ -250,11 +251,30 @@ func TestRunEmptyCodeReturnsBeforeTraceChoice(t *testing.T) {
 // TestRunMatchesRunTraced runs each program through run and through runTraced,
 // which has no fast path, at every gas budget up to the program's full cost, so
 // every fast-path body must match its jump-table op in result, gas and error.
+// It also runs them through runHooked and runTraced with an opcode hook on every
+// op off the fast path, which must see the same events.
 // Programs end by returning their top four stack items. A failing op's gas is
 // not in the measured cost, so the full budget is always run as well.
 func TestRunMatchesRunTraced(t *testing.T) {
 	t.Parallel()
-	runOnce := func(code, input []byte, gas uint64, traced bool) (string, []byte, uint64) {
+	var slowOps []byte
+	for op := range 256 {
+		if !(&tracing.Hooks{OnOpcodeMask: tracing.NewOpcodeMask(byte(op))}).WantsAnyOpcode(fastPathMask) {
+			slowOps = append(slowOps, byte(op))
+		}
+	}
+	slowMask := tracing.NewOpcodeMask(slowOps...)
+	runOnce := func(code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
+		var events []string
+		var cfg Config
+		if hooked {
+			cfg.Tracer = &tracing.Hooks{
+				OnOpcodeV2: func(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, _ tracing.OpContext, _ []byte, depth int, err error) {
+					events = append(events, fmt.Sprintf("%d:%v:%d:%+v:%d:%v", pc, OpCode(op), gas.Execution, cost, depth, err))
+				},
+				OnOpcodeMask: slowMask,
+			}
+		}
 		// A fresh state per run: a shared one leaves the first run's cold accesses warm.
 		ts := state.New(state.NewNoopReader())
 		defer ts.Close()
@@ -268,15 +288,18 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			GasPrice:   *uint256.NewInt(27),
 			BlobHashes: []common.Hash{common.HexToHash("0x28"), common.HexToHash("0x29")},
 		}
-		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, Config{})
+		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, cfg)
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
 		f := evm.run
-		if traced {
+		switch {
+		case traced:
 			f = evm.runTraced
+		case hooked:
+			f = evm.runHooked
 		}
-		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, false, false)
-		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v", ret, left.Execution, used, err), ret, gas - left.Execution
+		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
+		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
 		calldata := make([]byte, 40)
@@ -313,7 +336,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		for _, tc := range callDataLoadOffsets {
 			for _, traced := range []bool{false, true} {
-				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced)
+				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced, false)
 				require.Equal(t, wantCallDataLoad(tc.offset), got, "%s traced=%v", tc.name, traced)
 			}
 		}
@@ -454,7 +477,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 	t.Run("existing", func(t *testing.T) {
 		for name, code := range programs {
 			const plenty = 1_000_000
-			_, _, cost := runOnce(code, nil, plenty, true)
+			_, _, cost := runOnce(code, nil, plenty, true, false)
 			budgets := []uint64{plenty, cost / 2, cost - 1, cost, cost + 1}
 			if cost < 2000 {
 				for gas := range cost + 2 {
@@ -462,9 +485,11 @@ func TestRunMatchesRunTraced(t *testing.T) {
 				}
 			}
 			for _, gas := range budgets {
-				want, _, _ := runOnce(code, nil, gas, true)
-				got, _, _ := runOnce(code, nil, gas, false)
-				require.Equal(t, want, got, "%s at gas %d", name, gas)
+				for _, hooked := range []bool{false, true} {
+					want, _, _ := runOnce(code, nil, gas, true, hooked)
+					got, _, _ := runOnce(code, nil, gas, false, hooked)
+					require.Equal(t, want, got, "%s at gas %d hooked %v", name, gas, hooked)
+				}
 			}
 		}
 	})
