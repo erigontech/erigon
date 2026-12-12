@@ -66,11 +66,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	dst := (*buf)[:0]
-	if dst == nil {
-		dst = []byte{}
-	}
-	out, err := appender.RunAppend(dst, input)
+	out, err := appender.RunAppend((*buf)[:0], input)
 	if err == nil && (evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput) {
 		*buf = out
 	}

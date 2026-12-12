@@ -120,7 +120,7 @@ func (c *cachedPrecompile) run(dst, input []byte) ([]byte, error) {
 		return appender.RunAppend(dst, input)
 	}
 	out, err := c.PrecompiledContract.Run(input)
-	if dst == nil || err != nil {
+	if err != nil {
 		return out, err
 	}
 	return append(dst, out...), nil

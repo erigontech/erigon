@@ -930,6 +930,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(base, []byte{3}, full(32, 0xc5))
 		f.Add(base, make([]byte, 40), full(32, 0xc5))
 	}
+	f.Add([]byte{2}, []byte{3}, []byte{})
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
 		if len(base) > 512 || len(exp) > 512 || len(mod) > 512 {
@@ -947,6 +948,6 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 			r := new(big.Int).Exp(new(big.Int).SetBytes(base), new(big.Int).SetBytes(exp), m)
 			r.Mod(r, m).FillBytes(want)
 		}
-		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
+		require.True(t, bytes.Equal(want, got), "base %x exp %x mod %x: want %x got %x", base, exp, mod, want, got)
 	})
 }
