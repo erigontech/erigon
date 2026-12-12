@@ -810,7 +810,7 @@ func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 // SubscribeLogs subscribes to logs using the specified filter criteria and returns a channel to receive the logs
 // and a subscription ID to manage the subscription. When the remote filter update fails, no subscription is
 // installed and the error is returned.
-func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, protocol SubProtocol) (<-chan *types.Log, LogsSubID, error) {
+func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, protocol SubProtocol) (<-chan *Shared[*types.Log], LogsSubID, error) {
 	if err := criteria.ValidateTopicPositions(); err != nil {
 		return nil, "", err
 	}
@@ -831,7 +831,7 @@ func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, prot
 			criteria.Topics[i] = slices.Clone(criteria.Topics[i])
 		}
 	}
-	sub := newChanSub[*types.Log](size, protocol)
+	sub := newChanSub[*Shared[*types.Log]](size, protocol)
 	f := newLogsFilter(sub, criteria, pollingCriteria)
 	id := ff.logsSubs.insertLogsFilter(f)
 

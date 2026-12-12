@@ -187,7 +187,7 @@ func TestSubscribeLogsIncludesBlockTimestamp(t *testing.T) {
 
 	f.OnNewLogs(event)
 
-	require.Equal(t, hexutil.Uint64(123), *(<-logs).BlockTimestamp)
+	require.Equal(t, hexutil.Uint64(123), *(<-logs).Value.BlockTimestamp)
 }
 
 func TestSubscribeLogsPublishesInitializedFilter(t *testing.T) {
@@ -247,10 +247,10 @@ func TestDistributeLogsLeavesDeliveredLogsUntouched(t *testing.T) {
 		ids = append(ids, id)
 		wg.Go(func() {
 			for lg := range logs {
-				for _, topic := range lg.Topics {
+				for _, topic := range lg.Value.Topics {
 					_ = topic
 				}
-				_ = lg.Address
+				_ = lg.Value.Address
 				delivered.Add(1)
 			}
 		})
