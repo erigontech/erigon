@@ -2817,56 +2817,10 @@ func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	defer unwound.Close()
 	unwound.Unwind(1, nil)
 	require.Error(t, unwound.EnableInMemStorageWipes())
-}
 
-func TestSharedDomain_InMemStorageWipeClearsSlotRestoredByUnwind(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(true))
-	ctx := t.Context()
-	db := newTestDb(t, 100)
-	rwTx, err := db.BeginTemporalRw(ctx)
+	unwiped, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 	require.NoError(t, err)
-	defer rwTx.Rollback()
-
-	addr, slot := common.HexToAddress("0x01"), common.HexToHash("0x02")
-	key := composite(addr[:], slot[:])
-	val := []byte{0x01}
-
-	committed, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
-	require.NoError(t, err)
-	defer committed.Close()
-	require.NoError(t, committed.DomainPut(kv.StorageDomain, rwTx, key, val, 10, nil))
-	unwound := &changeset.StateChangeSet{}
-	committed.SetChangesetAccumulator(unwound)
-	require.NoError(t, committed.DomainDel(kv.StorageDomain, rwTx, key, 20, val))
-	require.NoError(t, committed.Flush(ctx, rwTx))
-
-	var diffSet [kv.DomainLen][]kv.DomainEntryDiff
-	for idx, d := range unwound.Diffs {
-		diffSet[idx] = d.GetDiffSet()
-	}
-	restored, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
-	require.NoError(t, err)
-	defer restored.Close()
-	restored.Unwind(15, &diffSet)
-
-	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
-	require.NoError(t, err)
-	defer domains.Close()
-	require.NoError(t, domains.EnableInMemStorageWipes())
-	require.NoError(t, domains.Merge(ctx, 0, restored, 15))
-	v, _, err := domains.GetLatest(kv.StorageDomain, rwTx, key)
-	require.NoError(t, err)
-	require.Equal(t, val, v)
-
-	slotBefore, slotAfter := common.HexToHash("0x01"), common.HexToHash("0x03")
-	before, after := composite(addr[:], slotBefore[:]), composite(addr[:], slotAfter[:])
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, before, val, 16, nil))
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, after, val, 16, nil))
-
-	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 17))
-	for _, k := range [][]byte{before, key, after} {
-		v, _, err = domains.GetLatest(kv.StorageDomain, rwTx, k)
-		require.NoError(t, err)
-		require.Empty(t, v, "%x", k)
-	}
+	defer unwiped.Close()
+	require.NoError(t, unwiped.EnableInMemStorageWipes())
+	require.Error(t, unwiped.Merge(t.Context(), 0, unwound, 4))
 }

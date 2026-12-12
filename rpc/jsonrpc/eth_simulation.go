@@ -1372,8 +1372,7 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 // sees the correct simulated state from block N.
 //
 // Read routing:
-//   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - storage miss of an account wiped in memory: absent.
+//   - sharedDomains.GetLatestFromMemory(domain, key) hit: return the simulated value, empty for a slot wiped in memory.
 //   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
@@ -1492,8 +1491,8 @@ func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
-	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
-	if ok || domain == kv.StorageDomain && r.sd.StorageWiped(key) {
+	enc, _, ok := r.sd.GetLatestFromMemory(domain, key)
+	if ok {
 		return enc, nil
 	}
 	enc, _, err := r.roTx.GetAsOf(domain, key, r.firstMinTxNum)

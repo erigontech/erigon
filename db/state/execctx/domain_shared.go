@@ -459,7 +459,7 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
-	if len(sd.wipedStorage) > 0 || len(other.wipedStorage) > 0 {
+	if sd.wipedStorage != nil || other.wipedStorage != nil {
 		return errWipedStorage
 	}
 	if err := sd.mem.Merge(other.mem); err != nil {
@@ -2021,10 +2021,10 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.mem.DomainDel(domain, ks, txNum, prevVal)
 }
 
-// EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: reads of the
-// account then see only the slots written in memory since, and commitment drops its storage subtree. Such
-// SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown away, and it needs commitment
-// that collects updates.
+// EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: latest reads of
+// the account then see only the slots written in memory since, and commitment drops its storage subtree. As-of reads do
+// not check the wipe. Such SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown
+// away, and it needs commitment that collects updates.
 func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
 		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
@@ -2038,7 +2038,7 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	return nil
 }
 
-// StorageWiped reports whether storage key k belongs to an account whose storage is wiped in memory: a read of k
+// StorageWiped reports whether storage key k belongs to an account whose storage is wiped in memory: a latest read of k
 // that misses memory must not fall through to the stored state.
 func (sd *SharedDomains) StorageWiped(k []byte) bool {
 	if len(sd.wipedStorage) == 0 || len(k) < length.Addr {
