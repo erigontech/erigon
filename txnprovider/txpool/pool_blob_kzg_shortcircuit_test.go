@@ -792,6 +792,30 @@ func TestPooledProofStopsPreparationForItsPeer(t *testing.T) {
 	}
 }
 
+func TestRejectedReplacementDoesNotDelayPeerSkip(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender, other := common.Address{1}, common.Address{2}
+	bad := badCopyOfPooledBlob(t, pool, sender, 11)
+	pool.cfg.MinFeeCap = bad.GetFeeCap().Uint64() + 1
+	replacement := makeBlobSlot(12, false)
+	replacement.Txn.GetFeeCap().SetUint64(bad.GetFeeCap().Uint64() - 1)
+	// A completed proof failure keeps its own reason, so a second bad proof
+	// makes unnecessary verification visible in the batch results.
+	next := makeBlobSlot(13, true)
+	next.Txn.GetFeeCap().SetUint64(pool.cfg.MinFeeCap)
+
+	var slots TxnSlots
+	slots.Append(&replacement, sender[:], false)
+	slots.Append(bad, sender[:], false)
+	slots.Append(&next, other[:], false)
+	pool.AddRemoteTxns(ctx, slots, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnderPriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+}
+
 func TestPooledProofKeepsCompletedSidecarRejection(t *testing.T) {
 	for _, tc := range []struct {
 		name string

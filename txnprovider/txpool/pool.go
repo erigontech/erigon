@@ -2200,14 +2200,18 @@ func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, vi
 			return true
 		}
 	}
-	// Only an earlier blob at the same nonce can replace an original that
-	// survives the planned evictions. Leave that decision to insertion.
 	if !a.pooledAtPrecheck {
 		return false
 	}
+	// Only an earlier blob at the same nonce can replace the pooled original.
+	// A rejected input can still qualify if insertion skips a planned penalty.
 	for i := range earlier {
-		txn := earlier[i].txn
-		if txn.SenderID == a.txn.SenderID && txn.Nonce == a.txn.Nonce && txn.HasBlobs() {
+		prev := &earlier[i]
+		txn := prev.txn
+		if txn.SenderID != a.txn.SenderID || txn.Nonce != a.txn.Nonce || !txn.HasBlobs() {
+			continue
+		}
+		if prev.reason == txpoolcfg.NotSet || (len(view.bySender) != 0 && prev.mayQualifyAfterSkippedPenalty()) {
 			return false
 		}
 	}
