@@ -80,6 +80,11 @@ type trackedSub struct {
 type Filters struct {
 	mu sync.RWMutex
 
+	// headSent is the last block whose head was handed to every heads subscription; headSentCh wakes the
+	// in-process logs consumer, which sends the logs of a block only after its head (bounded wait).
+	headSent   atomic.Uint64
+	headSentCh chan struct{}
+
 	pendingBlock *types.Block
 
 	headsSubs        *concurrent.SyncMap[HeadsSubID, Sub[*Shared[*types.Header]]]
@@ -129,6 +134,7 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 	logger.Info("rpc filters: subscribing to Erigon events")
 
 	ff := &Filters{
+		headSentCh:         make(chan struct{}, 1),
 		headsSubs:          concurrent.NewSyncMap[HeadsSubID, Sub[*Shared[*types.Header]]](),
 		pendingTxsSubs:     concurrent.NewSyncMap[PendingTxsSubID, Sub[[]types.Transaction]](),
 		pendingLogsSubs:    concurrent.NewSyncMap[PendingLogsSubID, Sub[types.Logs]](),
@@ -1019,10 +1025,33 @@ func (ff *Filters) onNewHeader(event *remoteproto.SubscribeReply) error {
 	ff.invalidateStalePendingBlock(&header)
 
 	ev := &Shared[*types.Header]{Value: &header}
-	return ff.headsSubs.Range(func(k HeadsSubID, v Sub[*Shared[*types.Header]]) error {
+	err = ff.headsSubs.Range(func(k HeadsSubID, v Sub[*Shared[*types.Header]]) error {
 		v.Send(ev)
 		return nil
 	})
+	ff.headSent.Store(header.Number.Uint64())
+	select {
+	case ff.headSentCh <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+const logsAfterHeadMaxWait = 2 * time.Millisecond
+
+func (ff *Filters) waitHeadSent(blockNum uint64) {
+	if ff.headSent.Load() >= blockNum {
+		return
+	}
+	timer := time.NewTimer(logsAfterHeadMaxWait)
+	defer timer.Stop()
+	for ff.headSent.Load() < blockNum {
+		select {
+		case <-ff.headSentCh:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // invalidateStalePendingBlock drops the cached pending block once the chain
@@ -1081,6 +1110,9 @@ func (ff *Filters) consumeInProcessLogs(ctx context.Context, ch <-chan []*notifi
 		case <-ctx.Done():
 			return
 		case logs := <-ch:
+			if len(logs) > 0 {
+				ff.waitHeadSent(uint64(logs[len(logs)-1].BlockNumber))
+			}
 			for _, n := range logs {
 				ff.logsSubs.distributeNativeLog(inProcessLog(n))
 			}
