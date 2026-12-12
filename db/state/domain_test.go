@@ -3520,63 +3520,64 @@ func TestDomain_KeyPosResetOnCollisionRetry(t *testing.T) {
 	}
 }
 
-// TestDomain_DeletedKeyNotResurrectedByFiles checks that a key stays deleted
-// when files cover the step of its deletion and an older file has its value.
+// The older value must stay hidden whether the deletion marker is in MDBX
+// or only in a newer file after pruning. Once compaction drops both records,
+// the key must be absent.
 func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
-
 	t.Parallel()
-
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
-	ctx := t.Context()
-	require := require.New(t)
-
-	tx, err := db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-
-	domainRoTx := d.beginForTests()
-	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter(db)
-	defer writer.Close()
-
-	key := []byte("key1")
-	value := []byte("value1")
-
-	// Step 0 (txNum 2): write key1=value1
-	err = writer.PutWithPrev(key, value, 2, nil)
-	require.NoError(err)
-
-	// Step 1 (txNum 18): delete key1
-	err = writer.DeleteWithPrev(key, 18, value)
-	require.NoError(err)
-
-	err = writer.Flush(ctx, tx)
-	require.NoError(err)
-	domainRoTx.Close()
-
-	// Build files covering steps 0 and 1 without pruning DB entries.
-	// After this, files.EndTxNum() = 32 so the step-age guard considers
-	// step 1 "already covered by files" and would discard the deletion entry.
-	require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
-	require.NoError(d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
-
-	require.NoError(tx.Commit())
-
-	roTx := beginRo(t, db)
-
-	domainRoTx = d.beginForTests()
-	defer domainRoTx.Close()
-
-	v, _, found, err := domainRoTx.GetLatest(key, roTx)
-	require.NoError(err)
-	// The key was deleted at step 1. Files cover that step, so its DB row is
-	// not read: the deletion entry of the step 1 file must hide "value1" of
-	// the step 0 file.
-	require.True(found, "deletion entry should be found in the step 1 file")
-	require.Empty(v, "deleted key should have empty value, got %q", v)
+	for _, cfg := range []statecfg.DomainCfg{statecfg.Schema.AccountsDomain, statecfg.Schema.CodeDomain} {
+		t.Run(cfg.Name.String(), func(t *testing.T) {
+			db, d := testDbAndDomainOfStep(t, cfg, 16)
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			view := d.beginForTests()
+			defer view.Close()
+			writer := view.NewWriter(db)
+			defer writer.Close()
+			key, value := []byte("key1"), []byte("value1")
+			require.NoError(t, writer.PutWithPrev(key, value, 2, nil))
+			require.NoError(t, writer.DeleteWithPrev(key, 18, value))
+			require.NoError(t, writer.Flush(t.Context(), tx))
+			writer.Close()
+			view.Close()
+			checkDeleted := func(wantRecord bool) {
+				t.Helper()
+				readView := d.beginForTests()
+				defer readView.Close()
+				got, _, found, readErr := readView.GetLatest(key, tx)
+				require.NoError(t, readErr)
+				require.Equal(t, wantRecord, found, "a deletion record hides the older file value until compaction")
+				require.Empty(t, got, "deleted key must not expose the older value")
+			}
+			progress := background.NewProgressSet()
+			require.NoError(t, d.collateBuildIntegrate(t.Context(), 0, tx, progress))
+			checkDeleted(true)
+			require.NoError(t, d.collateBuildIntegrate(t.Context(), 1, tx, progress))
+			checkDeleted(true)
+			view = d.beginForTests()
+			logEvery := time.NewTicker(time.Minute)
+			defer logEvery.Stop()
+			for step := range kv.Step(2) {
+				_, pruneErr := view.Prune(t.Context(), tx, step, step.ToTxNum(16), (step + 1).ToTxNum(16), math.MaxUint64, logEvery)
+				require.NoError(t, pruneErr)
+			}
+			_, _, found, err := view.getLatestFromDb(key, tx, kv.NoStepBound)
+			require.NoError(t, err)
+			require.False(t, found, "the file-only read must not be shadowed by MDBX")
+			view.Close()
+			checkDeleted(true)
+			view = d.beginForTests()
+			r := view.findMergeRange(32, 32, 32)
+			require.True(t, r.values.needMerge)
+			values, indexes, history := view.staticFilesInRange(r)
+			merged, mergedIndex, mergedHistory, err := view.mergeFiles(t.Context(), values, indexes, history, r, nil, true, progress)
+			require.NoError(t, err)
+			d.integrateMergedDirtyFiles(merged, mergedIndex, mergedHistory)
+			view.Close()
+			checkDeleted(false)
+		})
+	}
 }
 
 // TestDomain_UnwindRestoresDeletionMarker is a regression test for the bug

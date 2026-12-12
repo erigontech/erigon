@@ -307,7 +307,10 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				return err
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			if err := sd.Commit(ctx, tx, resolve); err != nil {
+			if err := sd.Commit(ctx, tx, resolve, func(kv.RwTx) error {
+				pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+				return nil
+			}); err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
 			restoreNotifications = nil

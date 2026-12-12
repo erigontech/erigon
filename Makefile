@@ -107,7 +107,8 @@ default_test_timeout      := 20m
 default_test_race_timeout := 60m
 
 GOTEST_PACKAGES = ./...
-GOTEST = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test $(GO_FLAGS) $(GOTEST_PACKAGES)
+GOTEST_CMD = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test
+GOTEST = $(GOTEST_CMD) $(GO_FLAGS) $(GOTEST_PACKAGES)
 
 GOINSTALL = go install -trimpath
 GOLANGCI = $(GO) tool -modfile=golangci-lint.mod golangci-lint
@@ -253,6 +254,32 @@ test-short: test-filtered
 
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
+
+## test-unwind:                       execution suites affected by commitment batching
+.PHONY: test-unwind
+test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop
+test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
+test-unwind:
+	$(GOTEST)
+	$(GOTEST_CMD) -run '^TestRecreatedStorageBranchSurvivesNextBlock$$' $(GO_FLAGS) ./execution/tests
+
+.PHONY: test-reorg-schedules
+test-reorg-schedules: override GOTEST_PACKAGES = ./execution/engineapi
+test-reorg-schedules: override GO_FLAGS := -timeout=25m -count=1 -run '^TestEngineApiReorgSchedules$$' -v $(GO_FLAGS)
+test-reorg-schedules:
+	$(GOTEST)
+
+.PHONY: test-reorg-devnet-driver
+test-reorg-devnet-driver:
+	python3 -m unittest tools/test_reorg_devnet_test.py
+
+## test-reorg-devnet:                  move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
+.PHONY: test-reorg-devnet
+test-reorg-devnet: export KURTOSIS ?= kurtosis
+test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
+test-reorg-devnet:
+	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
+	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
 
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures

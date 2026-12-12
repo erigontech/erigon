@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +65,41 @@ type crashRecoveryBlock struct {
 func configureCatchupCrashRecovery(config *ethconfig.Config) {
 	configureCrashRecovery(config)
 	config.Sync.LoopBlockLimit = catchupCrashBlockLimit
+}
+
+func TestEngineApiStartupCommitObservations(t *testing.T) {
+	genesis, key, err := engineapitester.DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var observed []execmodule.StateTransitionPoint
+	eat, err := engineapitester.InitialiseEngineApiTester(t.Context(), engineapitester.EngineApiTesterInitArgs{
+		Logger: testlog.Logger(t, log.LvlError), DataDir: newSmallStepDataDir(t),
+		Genesis: genesis, CoinbaseKey: key, EthConfigTweaker: configureCatchupCrashRecovery,
+		StateTransitionObserver: func(ctx context.Context, point execmodule.StateTransitionPoint) {
+			if point != execmodule.StateTransitionStartupCommitReady && point != execmodule.StateTransitionStartupCommitComplete {
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				t.Errorf("startup observer context: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			observed = append(observed, point)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
+	eat.ExecutionModule.Drain()
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, observed, "startup must expose its durable commit boundaries")
+	require.Zero(t, len(observed)%2)
+	for i := 0; i < len(observed); i += 2 {
+		require.Equal(t, []execmodule.StateTransitionPoint{
+			execmodule.StateTransitionStartupCommitReady,
+			execmodule.StateTransitionStartupCommitComplete,
+		}, observed[i:i+2])
+	}
 }
 
 func TestEngineApiCatchupCrashRecovery(t *testing.T) {
@@ -130,6 +167,20 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 		require.Less(t, checkpoint, replacement.state.CommitmentBlock, "catch-up checkpoint %d must be intermediate", cycle)
 	}
 
+	// Inspect persisted state before node initialization can change it.
+	assertCheckpoint := func(t *testing.T, dataDir string, committedCycles int) {
+		t.Helper()
+		want := canonical.state
+		if committedCycles > 0 {
+			want = catchupRecoveryCheckpoint(checkpoints[committedCycles-1], canonical.state, replacement.state)
+		}
+		inspectCrashRecoveryDataDir(t, dataDir, func(db kv.TemporalRoDB) {
+			assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryCheckpoint(t, db))
+			blocks := readCrashRecoveryBlocks(t, db, replacement.payloads)
+			require.Equal(t, downloaded, blocks, "bulk-imported blocks and BALs must survive every crash")
+		})
+	}
+
 	for cycle := 1; cycle <= 2; cycle++ {
 		t.Run(fmt.Sprintf("cycle_%d", cycle), func(t *testing.T) {
 			for _, window := range []struct {
@@ -155,27 +206,42 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 					if window.committed {
 						committedCycles++
 					}
-					want := canonical.state
-					if committedCycles > 0 {
-						want = catchupRecoveryCheckpoint(checkpoints[committedCycles-1], canonical.state, replacement.state)
-					}
-					// Inspect persisted state before node initialization can change it.
-					inspectCrashRecoveryDataDir(t, request.DataDir, func(db kv.TemporalRoDB) {
-						assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryCheckpoint(t, db))
-						blocks := readCrashRecoveryBlocks(t, db, replacement.payloads)
-						require.Equal(t, downloaded, blocks, "bulk-imported blocks and BALs must survive every crash")
-					})
+					assertCheckpoint(t, request.DataDir, committedCycles)
 
+					if committedCycles > 0 {
+						for _, recovery := range []struct {
+							point execmodule.StateTransitionPoint
+							cycle int
+						}{
+							{execmodule.StateTransitionStartupCommitReady, 2},
+							{execmodule.StateTransitionStartupCommitComplete, 1},
+						} {
+							killAtUnwindBoundary(t, crashRecoveryRequest{
+								Genesis: genesis, CoinbaseKey: crypto.FromECDSA(key), DataDir: request.DataDir,
+								Point: recovery.point, StartupCycle: recovery.cycle,
+							})
+							committedCycles += recovery.cycle
+							if recovery.point == execmodule.StateTransitionStartupCommitReady {
+								committedCycles--
+							}
+							assertCheckpoint(t, request.DataDir, committedCycles)
+						}
+					}
+					var startupCommits atomic.Uint64
 					args := baseArgs
-					// Without the artificial batch cap, startup can finish catch-up
-					// before the CL repeats the interrupted forkchoice request.
-					args.EthConfigTweaker = configureCrashRecovery
+					args.StateTransitionObserver = func(_ context.Context, point execmodule.StateTransitionPoint) {
+						if point == execmodule.StateTransitionStartupCommitComplete {
+							startupCommits.Add(1)
+						}
+					}
 					args.Logger, args.DataDir = testlog.Logger(t, log.LvlError), request.DataDir
 					eat, initErr := engineapitester.InitialiseEngineApiTester(t.Context(), args)
 					require.NoError(t, initErr)
 					t.Cleanup(func() { require.NoError(t, eat.Close()) })
 					if committedCycles > 0 {
 						require.NoError(t, waitCrashRecoveryExecution(t.Context(), eat.ChainDB, replacement.state.CommitmentBlock))
+						eat.ExecutionModule.Drain()
+						require.GreaterOrEqual(t, startupCommits.Load(), uint64(len(checkpoints)-committedCycles), "restart must retain the execution batch limit")
 					}
 					// Bulk import is durable before the FCU; recovery must not re-import.
 					// Re-importing would hide missing headers, bodies, or BALs after the crash.
