@@ -24,6 +24,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 
@@ -569,11 +570,16 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
+	if protoFastMask && debug && !trace && !dbg.TraceDynamicGas && tracer.OnOpcodeMask != nil && !tracer.HasGasChangeHook() && !tracer.HasFaultHook() {
+		return evm.runMasked(&contract, gas, input, readOnly, false, false)
+	}
 	if debug || trace || dbg.TraceDynamicGas {
 		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
 	}
 	return evm.run(&contract, gas, input, readOnly, false, false)
 }
+
+var protoFastMask = os.Getenv("VM_FASTMASK") != "0"
 
 // anyTrace is true here; execution/vm/vmgen sets it to false in run.
 const anyTrace = true
