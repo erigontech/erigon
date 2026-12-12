@@ -85,6 +85,8 @@ type BeaconStateExtension interface {
 	GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Withdrawal]
 	GetIndexedPayloadAttestation(payloadAttestation *cltypes.PayloadAttestation) (*cltypes.IndexedPayloadAttestation, error)
 	GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ]
+	GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration]
+	GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration]
 	GetPTC(slot uint64) ([]uint64, error)
 	ComputePTC(slot uint64) ([]uint64, error)
 }
@@ -170,6 +172,8 @@ type BeaconStateMutator interface {
 	SetBuilders(builders *solid.ListSSZ[*cltypes.Builder])
 	SetLatestExecutionPayloadBid(bid *cltypes.ExecutionPayloadBid)
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
+	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
+	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
 
 	AddEth1DataVote(vote *cltypes.Eth1Data) error
 	AddValidator(validator solid.Validator, balance uint64) error

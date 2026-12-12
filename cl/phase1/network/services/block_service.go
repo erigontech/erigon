@@ -1192,15 +1192,25 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 		requests.BuilderDeposits == nil || requests.BuilderExits == nil {
 		return errors.New("missing execution request list")
 	}
-	checks := []struct {
+	type requestCheck struct {
 		name  string
 		count int
 		limit uint64
-	}{
+	}
+	checks := []requestCheck{
 		{"withdrawal requests", requests.Withdrawals.Len(), cfg.MaxWithdrawalRequestsPerPayload},
 		{"consolidation requests", requests.Consolidations.Len(), cfg.MaxConsolidationRequestsPerPayload},
 		{"builder deposit requests", requests.BuilderDeposits.Len(), cfg.MaxBuilderDepositRequestsPerPayload},
 		{"builder exit requests", requests.BuilderExits.Len(), cfg.MaxBuilderExitRequestsPerPayload},
+	}
+	if requests.Version() >= clparams.HezeVersion {
+		if requests.ValidatorPQRegistrations == nil || requests.BuilderPQRegistrations == nil {
+			return errors.New("missing execution request list")
+		}
+		checks = append(checks,
+			requestCheck{"validator PQ registration requests", requests.ValidatorPQRegistrations.Len(), cfg.MaxValidatorPQRegistrationRequestsPerPayload},
+			requestCheck{"builder PQ registration requests", requests.BuilderPQRegistrations.Len(), cfg.MaxBuilderPQRegistrationRequestsPerPayload},
+		)
 	}
 	for _, check := range checks {
 		if uint64(check.count) > check.limit {

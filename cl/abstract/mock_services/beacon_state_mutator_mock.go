@@ -847,6 +847,42 @@ func (c *MockBeaconStateMutatorSetBlockRootAtCall) DoAndReturn(f func(int, commo
 	return c
 }
 
+// SetBuilderPQRegistrations mocks base method.
+func (m *MockBeaconStateMutator) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetBuilderPQRegistrations", registrations)
+}
+
+// SetBuilderPQRegistrations indicates an expected call of SetBuilderPQRegistrations.
+func (mr *MockBeaconStateMutatorMockRecorder) SetBuilderPQRegistrations(registrations any) *MockBeaconStateMutatorSetBuilderPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBuilderPQRegistrations", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetBuilderPQRegistrations), registrations)
+	return &MockBeaconStateMutatorSetBuilderPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetBuilderPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateMutatorSetBuilderPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetBuilderPQRegistrationsCall) Return() *MockBeaconStateMutatorSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetBuilderPQRegistrationsCall) Do(f func(*solid.ListSSZ[*solid.BuilderPQRegistration])) *MockBeaconStateMutatorSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetBuilderPQRegistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.BuilderPQRegistration])) *MockBeaconStateMutatorSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetBuilderPendingPayments mocks base method.
 func (m *MockBeaconStateMutator) SetBuilderPendingPayments(arg0 *solid.VectorSSZ[*cltypes.BuilderPendingPayment]) {
 	m.ctrl.T.Helper()
@@ -2751,6 +2787,42 @@ func (c *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationC
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationCall) DoAndReturn(f func(int, *solid.PendingAttestation) error) *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetValidatorPQRegistrations mocks base method.
+func (m *MockBeaconStateMutator) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetValidatorPQRegistrations", registrations)
+}
+
+// SetValidatorPQRegistrations indicates an expected call of SetValidatorPQRegistrations.
+func (mr *MockBeaconStateMutatorMockRecorder) SetValidatorPQRegistrations(registrations any) *MockBeaconStateMutatorSetValidatorPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorPQRegistrations", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetValidatorPQRegistrations), registrations)
+	return &MockBeaconStateMutatorSetValidatorPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetValidatorPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateMutatorSetValidatorPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetValidatorPQRegistrationsCall) Return() *MockBeaconStateMutatorSetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetValidatorPQRegistrationsCall) Do(f func(*solid.ListSSZ[*solid.ValidatorPQRegistration])) *MockBeaconStateMutatorSetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetValidatorPQRegistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.ValidatorPQRegistration])) *MockBeaconStateMutatorSetValidatorPQRegistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

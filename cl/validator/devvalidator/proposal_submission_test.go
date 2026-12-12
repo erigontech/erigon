@@ -92,6 +92,29 @@ func TestGloasProposalPublishesBlockThenSignedEnvelope(t *testing.T) {
 	require.Equal(t, []string{"block", "envelope"}, submitted)
 }
 
+func TestHezeProposalSignsTheHezeEnvelope(t *testing.T) {
+	cfg, key, block, envelope := proposalFixture(t, clparams.HezeVersion)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /eth/v4/validator/blocks/1", func(w http.ResponseWriter, r *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(blockContentsResponse(block, envelope)))
+	})
+	mux.HandleFunc("POST /eth/v2/beacon/blocks", func(http.ResponseWriter, *http.Request) {})
+	var signed *cltypes.SignedExecutionPayloadEnvelope
+	mux.HandleFunc("POST /eth/v1/beacon/execution_payload_envelopes", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "heze", r.Header.Get("Eth-Consensus-Version"))
+		signed = &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)}
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(signed))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	service := &Service{client: NewBeaconClient(server.URL), cfg: cfg, genesisTime: uint64(time.Now().Unix()) - cfg.SecondsPerSlot, genesisValidatorsRoot: common.Hash{3}, logger: log.New()}
+
+	require.NoError(t, service.proposeBlock(context.Background(), 1, key))
+
+	require.NotNil(t, signed)
+	require.Equal(t, 1, signed.Message.ExecutionRequests.ValidatorPQRegistrations.Len())
+}
+
 func TestGloasProposalRetriesSameEnvelopeWithoutRepublishingBlock(t *testing.T) {
 	cfg, key, block, envelope := proposalFixture(t, clparams.GloasVersion)
 	var blockPosts atomic.Int32
@@ -345,18 +368,24 @@ func proposalFixture(t *testing.T, version clparams.StateVersion) (*clparams.Bea
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
-	if version == clparams.GloasVersion {
+	if version >= clparams.GloasVersion {
 		cfg.GloasForkEpoch = 0
+	}
+	if version >= clparams.HezeVersion {
+		cfg.HezeForkEpoch = 0
 	}
 	keys, err := LoadKeys("proposal-submission", 1)
 	require.NoError(t, err)
 	block := cltypes.NewBeaconBlock(&cfg, version)
 	block.Slot = 1
 	block.ParentRoot = common.Hash{1}
-	if version != clparams.GloasVersion {
+	if version < clparams.GloasVersion {
 		return &cfg, keys[0], block, nil
 	}
-	envelope := cltypes.NewExecutionPayloadEnvelope(&cfg)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, version)
+	if version >= clparams.HezeVersion {
+		envelope.ExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{SourceAddress: common.Address{1}})
+	}
 	bid := block.Body.SignedExecutionPayloadBid.Message
 	bid.BuilderIndex = clparams.BuilderIndexSelfBuild
 	bid.BlockHash = common.Hash{2}

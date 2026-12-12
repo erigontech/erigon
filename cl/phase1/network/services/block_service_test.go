@@ -2486,6 +2486,32 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
 }
 
+func TestValidateExecutionRequestsLimitsRejectsTooManyPQRegistrations(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	newRequests := func() *cltypes.ExecutionRequests {
+		return cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.HezeVersion)
+	}
+	require.NoError(t, validateExecutionRequestsLimits(&cfg, newRequests()))
+
+	requests := newRequests()
+	for range cfg.MaxValidatorPQRegistrationRequestsPerPayload {
+		requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+	}
+	for range cfg.MaxBuilderPQRegistrationRequestsPerPayload {
+		requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{})
+	}
+	require.NoError(t, validateExecutionRequestsLimits(&cfg, requests))
+
+	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+	require.ErrorContains(t, validateExecutionRequestsLimits(&cfg, requests), "validator PQ registration")
+
+	requests = newRequests()
+	for range cfg.MaxBuilderPQRegistrationRequestsPerPayload + 1 {
+		requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{})
+	}
+	require.ErrorContains(t, validateExecutionRequestsLimits(&cfg, requests), "builder PQ registration")
+}
+
 func TestValidateGloasBlockBodyLimitsRejectsDeposit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)

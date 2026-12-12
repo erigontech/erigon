@@ -75,7 +75,7 @@ var gloasStateActiveFields = slices.Repeat([]bool{true}, StateLeafSizeGloas)
 
 // hezeStateActiveFields marks the leaves removed in Heze as gaps.
 var hezeStateActiveFields = func() []bool {
-	active := slices.Clone(gloasStateActiveFields)
+	active := slices.Repeat([]bool{true}, StateLeafSizeHeze)
 	for _, gap := range []StateLeafIndex{Eth1DataLeafIndex, Eth1DataVotesLeafIndex, Eth1DepositIndexLeafIndex, DepositRequestsStartIndexLeafIndex} {
 		active[gap] = false
 	}
@@ -375,6 +375,11 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(LatestExecutionPayloadBidLeafIndex, b.latestExecutionPayloadBid)
 		beaconStateHasher.addHash(PayloadExpectedWithdrawalsLeafIndex, func() ([32]byte, error) { return b.payloadExpectedWithdrawals.HashSSZProgressive(nil) })
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
+	}
+
+	if b.version >= clparams.HezeVersion {
+		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
+		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}
 
 	return beaconStateHasher.run()

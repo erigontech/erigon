@@ -1,0 +1,66 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package eth2
+
+import (
+	"encoding/binary"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+)
+
+func BenchmarkValidatorPQRegistrationBatch(b *testing.B) {
+	const existing = 1_000_000
+	cfg := clparams.MainnetBeaconConfig
+	far := cfg.FarFutureEpoch
+	const maxBatch = 1024
+	vals := make([]solid.Validator, maxBatch)
+	reqs := make([]*solid.ValidatorPQRegistrationRequest, maxBatch)
+	for i := range vals {
+		var pubkey [48]byte
+		binary.LittleEndian.PutUint32(pubkey[:], uint32(i))
+		vals[i] = solid.NewValidatorFromParameters(pubkey, compoundingCredentials(&cfg, 0xaa), 32_000_000_000, false, 0, 0, far, far)
+		reqs[i] = &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: pubkey}
+		reqs[i].SourceAddress[0] = 0xaa
+		binary.LittleEndian.PutUint32(reqs[i].PQData[:], uint32(existing+i))
+	}
+	base := hezeStateWith(b, &cfg, vals...)
+	registrations := base.GetValidatorPQRegistrations()
+	for i := range existing {
+		registration := &solid.ValidatorPQRegistration{ValidatorIndex: uint64(maxBatch + i)}
+		binary.LittleEndian.PutUint32(registration.PQData[:], uint32(i))
+		registrations.Append(registration)
+	}
+	base.SetValidatorPQRegistrations(registrations)
+
+	for _, batch := range []int{0, 2, maxBatch} {
+		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
+			requests := validatorPQBatch(&cfg, reqs[:batch]...)
+			for b.Loop() {
+				b.StopTimer()
+				s, err := base.Copy()
+				require.NoError(b, err)
+				b.StartTimer()
+				require.NoError(b, processValidatorPQRegistrations(s, requests))
+			}
+		})
+	}
+}

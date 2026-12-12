@@ -221,6 +221,7 @@ func TestBlockProductionRefusesHeadBehindImportedBlocks(t *testing.T) {
 
 func TestBlockProductionRefusesHistoricSlot(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	handler.beaconChainCfg.InitializeForkSchedule()
 	targetSlot := postState.Slot() + 1

@@ -1087,13 +1087,9 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 				log.Warn("Failed to compute beacon block root for self-build envelope", "err", err)
 			} else {
 				if cached := gloasOptions.selfBuildPayload; cached != nil {
-					cachedReqs := cached.ExecutionRequests
-					if cachedReqs == nil {
-						cachedReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-					}
 					envelope := &cltypes.ExecutionPayloadEnvelope{
 						Payload:               cached.Payload,
-						ExecutionRequests:     cachedReqs,
+						ExecutionRequests:     cached.ExecutionRequests,
 						BuilderIndex:          clparams.BuilderIndexSelfBuild,
 						BeaconBlockRoot:       beaconBlockRoot,
 						ParentBeaconBlockRoot: denebBlock.Block.ParentRoot,
@@ -1966,7 +1962,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// Always initialize for GLOAS so EncodeSSZ never sees nil sub-fields.
 	var gloasExecRequests *cltypes.ExecutionRequests
 	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, stateVersion)
 	}
 
 	blockRoot := baseBlockRoot
@@ -2290,13 +2286,9 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
 
 		// Retain the payload until the validator publishes its signed envelope.
-		cachedExecReqs := gloasExecRequests
-		if cachedExecReqs == nil {
-			cachedExecReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-		}
 		cachedPayload := &selfBuildPayload{
 			Payload:           executionPayload,
-			ExecutionRequests: cachedExecReqs,
+			ExecutionRequests: gloasExecRequests,
 			BlobBundles:       gloasBlobBundles,
 		}
 		options := gloasBlockOptionsFromContext(ctx)
@@ -3378,6 +3370,20 @@ func (a *ApiHandler) publishGossip(ctx context.Context, topic string, data []byt
 		return errors.New("gossip publisher unavailable")
 	}
 	if err := a.gossipManager.Publish(ctx, topic, data); err != nil {
+		return fmt.Errorf("publish %s: %w", topic, err)
+	}
+	return nil
+}
+
+func (a *ApiHandler) publishGossipAtSlot(ctx context.Context, slot uint64, topic string, data []byte) error {
+	if a.gossipManager == nil {
+		return errors.New("gossip publisher unavailable")
+	}
+	forkDigest, err := a.ethClock.ComputeForkDigest(slot / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	if err := a.gossipManager.PublishToForkDigest(ctx, forkDigest, topic, data); err != nil {
 		return fmt.Errorf("publish %s: %w", topic, err)
 	}
 	return nil

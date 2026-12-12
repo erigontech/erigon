@@ -510,7 +510,7 @@ func (s *Service) signExecutionPayloadEnvelope(block *cltypes.BeaconBlock, data 
 	if len(data) == 0 {
 		return nil, errors.New("self-build template execution payload envelope is missing")
 	}
-	envelope := cltypes.NewExecutionPayloadEnvelope(s.cfg)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(s.cfg, block.Version())
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse execution payload envelope: %w", err)
 	}

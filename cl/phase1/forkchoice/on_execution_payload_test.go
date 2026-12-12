@@ -2983,6 +2983,23 @@ func TestValidateExecutionPayloadEnvelopeForGossipRejectsBidMismatchBeforePayloa
 	require.False(t, progressiveRootCached(t, envelope.Message.Payload.BlockAccessList))
 }
 
+func TestValidateExecutionPayloadEnvelopeForGossipRejectsTheWrongRequestsLayoutForTheBlockFork(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	hezeBody := cltypes.NewBeaconBody(cfg, clparams.HezeVersion)
+	hezeBody.SignedExecutionPayloadBid = block.Block.Body.SignedExecutionPayloadBid
+	block.Block.Body = hezeBody
+	require.Equal(t, clparams.GloasVersion, envelope.Message.ExecutionRequests.Version())
+	store := &ForkChoiceStore{
+		beaconCfg: cfg,
+		forkGraph: dataAvailabilityForkGraph{state: blockState, block: block, replayCalls: new(atomic.Int32)},
+	}
+	store.finalizedCheckpoint.Store(solid.Checkpoint{})
+
+	err := store.ValidateExecutionPayloadEnvelopeForGossip(envelope)
+
+	require.ErrorContains(t, err, "execution requests version")
+}
+
 func TestValidateExecutionPayloadEnvelopeForGossipBoundsStateCopiesAndAllowsWriter(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 	secondEnvelope := *envelope

@@ -723,6 +723,16 @@ func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*
 	b.markLeaf(PayloadExpectedWithdrawalsLeafIndex)
 }
 
+func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	b.validatorPQRegistrations = registrations
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+}
+
+func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	b.builderPQRegistrations = registrations
+	b.markLeaf(BuilderPQRegistrationsLeafIndex)
+}
+
 func (b *BeaconState) SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) {
 	b.ptcWindow = ptcWindow
 	b.markLeaf(PtcWindowLeafIndex)

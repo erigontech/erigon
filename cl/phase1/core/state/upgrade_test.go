@@ -164,6 +164,21 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 	require.Equal(t, fresh.GetDepositRequestsStartIndex(), s.GetDepositRequestsStartIndex())
 }
 
+func TestUpgradeToHezeStartsWithEmptyPQRegistrations(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t)
+	s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{})
+	preBidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Zero(t, s.GetValidatorPQRegistrations().Len())
+	require.Zero(t, s.GetBuilderPQRegistrations().Len())
+	bidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, preBidRoot, bidRoot)
+}
+
 func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
 	s := gloasStateForHezeUpgrade(t)
 	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())

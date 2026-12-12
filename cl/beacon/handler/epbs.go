@@ -1025,13 +1025,18 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return
 	}
+	if canonical && r.Header.Get("Eth-Consensus-Version") == "" {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Eth-Consensus-Version header is required")).WriteTo(w)
+		return
+	}
+	version, body, err := a.executionPayloadEnvelopeRequestVersion(w, r, contentType)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
 	blobDataIncluded := false
 	validation := BlockPublishingValidationGossip
 	if canonical {
-		if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
-			return
-		}
 		value := r.Header.Get("Eth-Blob-Data-Included")
 		if value == "" {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("Eth-Blob-Data-Included header is required")).WriteTo(w)
@@ -1048,7 +1053,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(w, r, contentType, blobDataIncluded)
+	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobDataIncluded, version)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -1418,7 +1423,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		// The client may give up while the EL validates; the envelope is still published, within a slot.
 		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
-		err = a.publishGossip(publishCtx, gossip.TopicNameExecutionPayload, encodedSSZ)
+		err = a.publishGossipAtSlot(publishCtx, signedEnvelope.Message.Payload.SlotNumber, gossip.TopicNameExecutionPayload, encodedSSZ)
 		cancelPublish()
 		if err != nil {
 			if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
@@ -1505,11 +1510,68 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	})
 }
 
-func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter, r *http.Request, contentType string, blobDataIncluded bool) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
-	signedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(a.beaconChainCfg)}
+// executionPayloadEnvelopeRequestVersion reads the request body and returns the envelope version
+// together with the body. Without an Eth-Consensus-Version header, the version is the fork of the
+// block the envelope refers to.
+func (a *ApiHandler) executionPayloadEnvelopeRequestVersion(w http.ResponseWriter, r *http.Request, contentType string) (clparams.StateVersion, []byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
+	if err != nil {
+		return 0, nil, err
+	}
+	var version clparams.StateVersion
+	if header := r.Header.Get("Eth-Consensus-Version"); header != "" {
+		if version, err = cltypes.ParseExecutionPayloadEnvelopeVersion(header); err != nil {
+			return 0, nil, fmt.Errorf("invalid Eth-Consensus-Version: %w", err)
+		}
+	} else {
+		slot := a.ethClock.GetCurrentSlot()
+		if blockSlot, ok := a.envelopeBlockSlot(contentType, body); ok {
+			slot = blockSlot
+		}
+		version = max(clparams.GloasVersion, a.beaconChainCfg.GetCurrentStateVersion(slot/a.beaconChainCfg.SlotsPerEpoch))
+	}
+	if err := cltypes.ValidateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return 0, nil, err
+	}
+	return version, body, nil
+}
+
+// envelopeBlockSlot returns the slot of the block an unversioned envelope request refers to.
+func (a *ApiHandler) envelopeBlockSlot(contentType string, body []byte) (uint64, bool) {
+	if a.forkchoiceStore == nil {
+		return 0, false
+	}
+	var root common.Hash
+	if contentType == "application/octet-stream" {
+		// signed envelope: message offset and signature, then the message's two offsets and builder_index
+		const rootOffset = 4 + 96 + 4 + 4 + 8
+		if len(body) < rootOffset+len(root) {
+			return 0, false
+		}
+		copy(root[:], body[rootOffset:])
+	} else {
+		var envelope struct {
+			Message struct {
+				BeaconBlockRoot common.Hash `json:"beacon_block_root"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(body, &envelope) != nil {
+			return 0, false
+		}
+		root = envelope.Message.BeaconBlockRoot
+	}
+	block, ok := a.forkchoiceStore.GetBlock(root)
+	if !ok || block == nil || block.Block == nil {
+		return 0, false
+	}
+	return block.Block.Slot, true
+}
+
+func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(contentType string, body []byte, blobDataIncluded bool, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
+	signedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(a.beaconChainCfg, version)}
 	var contents *cltypes.SignedExecutionPayloadEnvelopeContents
 	if blobDataIncluded {
-		contents = newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, a.ethClock.GetCurrentSlot())
+		contents = newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, a.ethClock.GetCurrentSlot(), version)
 	}
 	switch contentType {
 	case "application/json":
@@ -1517,27 +1579,19 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 		if contents != nil {
 			target = contents
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
-		if err := decoder.Decode(target); err != nil {
+		if err := json.Unmarshal(body, target); err != nil {
 			return nil, nil, err
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			return nil, nil, errors.New("request body contains trailing data")
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
-		if err != nil {
-			return nil, nil, err
-		}
 		if contents != nil {
-			if err := contents.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+			if err := contents.DecodeSSZStrict(body, int(version)); err != nil {
 				return nil, nil, err
 			}
-		} else if err := signedEnvelope.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		} else if err := signedEnvelope.DecodeSSZStrict(body, int(version)); err != nil {
 			return nil, nil, err
 		}
 	default:
-		return nil, nil, fmt.Errorf("unsupported content type: %s", r.Header.Get("Content-Type"))
+		return nil, nil, fmt.Errorf("unsupported content type: %s", contentType)
 	}
 	if contents != nil {
 		signedEnvelope = contents.SignedExecutionPayloadEnvelope
@@ -1545,8 +1599,9 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 	return signedEnvelope, contents, nil
 }
 
-func newSignedExecutionPayloadEnvelopeContentsForDecoding(cfg *clparams.BeaconChainConfig, currentSlot uint64) *cltypes.SignedExecutionPayloadEnvelopeContents {
+func newSignedExecutionPayloadEnvelopeContentsForDecoding(cfg *clparams.BeaconChainConfig, currentSlot uint64, version clparams.StateVersion) *cltypes.SignedExecutionPayloadEnvelopeContents {
 	contents := cltypes.NewSignedExecutionPayloadEnvelopeContents(cfg, currentSlot)
+	contents.SignedExecutionPayloadEnvelope.Message = cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)
 	maxBlobs := int(min(cfg.MaxBlobsPerBlockUpperBound(), uint64(cltypes.MaxBlobsCommittmentsPerBlock)))
 	contents.KZGProofs = solid.NewStaticListSSZ[*cltypes.KZGProof](maxBlobs*int(cfg.NumberOfColumns), cltypes.BYTES_KZG_PROOF)
 	contents.Blobs = solid.NewStaticListSSZ[*cltypes.Blob](maxBlobs, int(cltypes.BYTES_PER_BLOB))
@@ -1573,14 +1628,14 @@ func (a *ApiHandler) pendingLocalExecutionPayloadEnvelopeContents(signedEnvelope
 		signedEnvelope.Message.Payload.BlockHash != bid.Message.BlockHash {
 		return nil, errors.New("signed execution payload envelope does not match the selected local bid")
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, block.Block.Slot, bid.Message, cached); err != nil {
+	if err := validateLocalExecutionPayloadBid(block.Block.Slot, bid.Message, cached); err != nil {
 		return nil, err
 	}
 	bundles := make(map[common.Bytes48]BlobBundle, len(cached.BlobBundles))
 	for _, bundle := range cached.BlobBundles {
 		bundles[bundle.Commitment] = bundle
 	}
-	contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, block.Block.Slot)
+	contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, block.Block.Slot, block.Version())
 	contents.SignedExecutionPayloadEnvelope = signedEnvelope
 	commitments := &bid.Message.BlobKzgCommitments
 	for i := 0; i < commitments.Len(); i++ {
@@ -1963,7 +2018,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 	if options.selfBuildPayload == nil {
 		return nil, errors.New("local execution payload is unavailable")
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, slot, bid, options.selfBuildPayload); err != nil {
+	if err := validateLocalExecutionPayloadBid(slot, bid, options.selfBuildPayload); err != nil {
 		return nil, err
 	}
 	storedBid, ok := a.pendingBuilderPayloads.Add(latestSlot, bid, options.selfBuildPayload)
@@ -1985,18 +2040,14 @@ func executionPayloadValueGwei(value *big.Int) (uint64, error) {
 	return gwei.Uint64(), nil
 }
 
-func validateLocalExecutionPayloadBid(cfg *clparams.BeaconChainConfig, slot uint64, bid *cltypes.ExecutionPayloadBid, cached *selfBuildPayload) error {
+func validateLocalExecutionPayloadBid(slot uint64, bid *cltypes.ExecutionPayloadBid, cached *selfBuildPayload) error {
 	if bid == nil || cached == nil || cached.Payload == nil {
 		return errors.New("local execution payload bid is incomplete")
 	}
 	if cached.Payload.SlotNumber != slot || cached.Payload.BlockHash != bid.BlockHash {
 		return errors.New("local execution payload does not match its bid")
 	}
-	executionRequests := cached.ExecutionRequests
-	if executionRequests == nil {
-		executionRequests = cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-	}
-	requestsRoot, err := executionRequests.HashSSZ()
+	requestsRoot, err := cached.ExecutionRequests.HashSSZ()
 	if err != nil {
 		return err
 	}
@@ -2131,7 +2182,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadEnvelopeByBlockRoot(w http
 	if !ok || envelope == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("no execution payload envelope found for slot %d and block root %s", slot, root))
 	}
-	return newBeaconResponse(envelope).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(envelope).WithVersion(a.beaconChainCfg.GetCurrentStateVersion(slot / a.beaconChainCfg.SlotsPerEpoch)), nil
 }
 
 func (a *ApiHandler) localExecutionPayloadEnvelope(root common.Hash, block *cltypes.SignedBeaconBlock) (*cltypes.ExecutionPayloadEnvelope, error) {
@@ -2156,16 +2207,12 @@ func (a *ApiHandler) localExecutionPayloadEnvelope(root common.Hash, block *clty
 	if !ok {
 		return nil, nil
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, block.Block.Slot, bid.Message, cached); err != nil {
+	if err := validateLocalExecutionPayloadBid(block.Block.Slot, bid.Message, cached); err != nil {
 		return nil, err
-	}
-	executionRequests := cached.ExecutionRequests
-	if executionRequests == nil {
-		executionRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
 	}
 	return &cltypes.ExecutionPayloadEnvelope{
 		Payload:               cached.Payload,
-		ExecutionRequests:     executionRequests,
+		ExecutionRequests:     cached.ExecutionRequests,
 		BuilderIndex:          bid.Message.BuilderIndex,
 		BeaconBlockRoot:       root,
 		ParentBeaconBlockRoot: block.Block.ParentRoot,

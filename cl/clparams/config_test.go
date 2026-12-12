@@ -638,3 +638,30 @@ func TestForkSchemaMatchesSlotAcrossHeze(t *testing.T) {
 	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HezeVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HighestStateVersion+1))
 }
+
+func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
+	heze := forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nHEZE_FORK_EPOCH: 2\n"
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"Mainnet values":             {yaml: heze},
+		"Equal":                      {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x05\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: true},
+		"Swapped":                    {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: true},
+		"Validator type is old":      {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: true},
+		"Builder type is old":        {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x01\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: true},
+		"Unscheduled Heze, bad":      {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nVALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n"},
+		"Other ascending valid pair": {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x07\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x08\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "PQ_REGISTRATION_REQUEST_TYPE")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
