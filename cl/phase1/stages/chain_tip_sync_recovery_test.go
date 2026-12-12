@@ -2538,7 +2538,7 @@ func TestPendingSafeUpdateFetchesMissedParent(t *testing.T) {
 			head, slot, err := f.cfg.forkChoice.GetHeadNode()
 			require.NoError(t, err)
 			engine.forkChoiceErr = deferred
-			require.NoError(t, notifyServicesOfHead(ctx, log.Root(), f.cfg, head, slot))
+			require.NoError(t, notifyServicesOfHeadErr(ctx, log.Root(), f.cfg, head, slot))
 			args.targetSlot = tip.Block.Slot
 			require.True(t, f.cfg.safeUpdatePending)
 			require.Zero(t, f.graph.added[tipRoot])

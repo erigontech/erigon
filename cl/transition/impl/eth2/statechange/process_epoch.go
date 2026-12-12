@@ -75,7 +75,7 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		return err
 	}
 
-	if s.Version() < clparams.HezeVersion {
+	if !s.Version().IsHezeLineage() {
 		ProcessEth1DataReset(s)
 	}
 	if s.Version() >= clparams.ElectraVersion {
@@ -116,6 +116,8 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		if err := ProcessParticipationFlagUpdates(s); err != nil {
 			return err
 		}
+	}
+	if s.Version().HasSyncCommittee() {
 		if err := ProcessSyncCommitteeUpdate(s); err != nil {
 			return err
 		}

@@ -17,7 +17,6 @@
 package freezeblocks
 
 import (
-	"bytes"
 	"encoding/binary"
 	"path/filepath"
 	"sync"
@@ -46,6 +45,14 @@ import (
 // stored as the block files store them: hash prefix byte, sender, binary encoding.
 func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, logger log.Logger) {
 	t.Helper()
+	stored, err := types.MarshalTransactionsBinary(txns)
+	require.NoError(t, err)
+	createTestStoredTxnSegment(t, from, to, dir, ver, baseTxnID, txns, stored, logger)
+}
+
+func createTestStoredTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, stored [][]byte, logger log.Logger) {
+	t.Helper()
+	require.Len(t, stored, len(txns))
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Transactions))
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
@@ -53,10 +60,11 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 	require.NoError(t, err)
 	defer c.Close()
 	c.DisableFsync()
-	for _, txn := range txns {
-		word := bytes.NewBuffer(append([]byte{txn.Hash()[0]}, make([]byte, 20)...))
-		require.NoError(t, txn.MarshalBinary(word))
-		require.NoError(t, c.AddWord(word.Bytes()))
+	for i, txn := range txns {
+		record := make([]byte, 1+20+len(stored[i]))
+		record[0] = txn.Hash()[0]
+		copy(record[1+20:], stored[i])
+		require.NoError(t, c.AddWord(record))
 	}
 	require.NoError(t, c.Compress())
 
@@ -92,6 +100,16 @@ func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptyp
 // block b holds txCounts[b] txns, every other block none.
 func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txCounts map[uint64]uint32, logger log.Logger) {
 	t.Helper()
+	createTestBodySegmentWithBody(t, from, to, dir, ver, func(blockNum uint64) *types.BodyForStorage {
+		txCount := txCounts[blockNum]
+		body := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCount}
+		baseTxnID += uint64(txCount)
+		return body
+	}, logger)
+}
+
+func createTestBodySegmentWithBody(t testing.TB, from, to uint64, dir string, ver snaptype.Version, bodyForHeight func(uint64) *types.BodyForStorage, logger log.Logger) {
+	t.Helper()
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Bodies))
 	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
@@ -99,10 +117,9 @@ func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snapty
 	c.DisableFsync()
 	blocks := to - from
 	for blockNum := from; blockNum < to; blockNum++ {
-		body, encodeErr := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCounts[blockNum]})
+		body, encodeErr := rlp.EncodeToBytes(bodyForHeight(blockNum))
 		require.NoError(t, encodeErr)
 		require.NoError(t, c.AddWord(body))
-		baseTxnID += uint64(txCounts[blockNum])
 	}
 	require.NoError(t, c.Compress())
 

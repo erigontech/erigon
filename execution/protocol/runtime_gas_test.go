@@ -79,6 +79,19 @@ func TestFrameV2RuntimeFailure(t *testing.T) {
 	require.Equal(t, mdgas.MdGas{State: initial.State}, remaining)
 }
 
+func TestRuntimeFailureRecordsTraceAddressesWithoutHooks(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	sender, recipient := accounts.InternAddress(common.HexToAddress("0x1000")), accounts.InternAddress(common.HexToAddress("0x2000"))
+	remaining := mdgas.MdGas{Execution: 10}
+	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{})
+	evm.RecordTraceAddresses()
+	HandleRuntimeFailure(evm, vm.CALL, sender, recipient, nil, mdgas.MdGas{Execution: 100}, &remaining, uint256.Int{}, vm.ErrRuntimeOutOfGas)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, map[accounts.Address]struct{}{sender: {}}, froms)
+	require.Equal(t, map[accounts.Address]struct{}{recipient: {}}, tos)
+}
+
 func TestGasChangeV2RuntimeCharges(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()

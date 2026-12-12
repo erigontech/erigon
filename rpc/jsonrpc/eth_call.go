@@ -444,8 +444,9 @@ func (s StorageKeysInfo) EncodeKey() string {
 	return u.Hex()
 }
 
-// StorageKeys are the storage keys of an eth_getProof request. The spec allows up to 64 hex
-// digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted and read as 0x01.
+// StorageKeys are the storage keys of an eth_getProof or eth_getStorageValues request. The spec
+// allows up to 64 hex digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted
+// and read as 0x01, and a key of more than 32 bytes is rejected.
 type StorageKeys []hexutil.Bytes
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -463,6 +464,11 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 		if err := keys[i].UnmarshalJSON(key); err != nil {
 			return err
 		}
+		// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
+		// be read as a different slot.
+		if len(keys[i]) > length.Hash {
+			return fmt.Errorf("storage key too long (max %d bytes, got %d)", length.Hash, len(keys[i]))
+		}
 	}
 	*k = keys
 	return nil
@@ -475,16 +481,6 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 		return nil, &rpc.CustomError{
 			Message: fmt.Sprintf("too many storage keys requested (max %d, got %d)", maxGetProofKeys, len(storageKeys)),
 			Code:    rpc.ErrCodeInvalidParams,
-		}
-	}
-	// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
-	// be answered with a valid proof for a different slot.
-	for _, storageKey := range storageKeys {
-		if len(storageKey) > length.Hash {
-			return nil, &rpc.CustomError{
-				Message: fmt.Sprintf("storage key too long (max %d bytes, got %d)", length.Hash, len(storageKey)),
-				Code:    rpc.ErrCodeInvalidParams,
-			}
 		}
 	}
 	if err := rejectPendingState(blockNrOrHash); err != nil {
