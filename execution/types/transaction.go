@@ -356,6 +356,28 @@ func DecodeTransactions(txs [][]byte) ([]Transaction, error) {
 	return result, nil
 }
 
+func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
+	var hashes []common.Hash
+	for _, raw := range txs {
+		// Skip decoding transaction types that cannot contain blob hashes; the EL validates them.
+		if len(raw) > 0 {
+			if raw[0] >= rlp.EmptyListCode {
+				continue
+			}
+			switch raw[0] {
+			case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
+				continue
+			}
+		}
+		tx, err := UnmarshalTransactionFromBinary(raw, false)
+		if err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, tx.GetBlobHashes()...)
+	}
+	return hashes, nil
+}
+
 func TypedTransactionMarshalledAsRlpString(data []byte) bool {
 	// Unless it's a single byte, serialized RLP strings have their first byte in the [0x80, 0xc0) range
 	return len(data) > 0 && 0x80 <= data[0] && data[0] < 0xc0

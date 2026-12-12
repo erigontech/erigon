@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gammazero/workerpool"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/status"
@@ -56,7 +57,6 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/app/workerpool"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -1016,12 +1016,55 @@ func (e *ExecModule) purgeBadBlock(ctx context.Context, hash common.Hash, number
 		if err := e.forkValidator.discardForkContainingBlock(hash); err != nil {
 			return err
 		}
-		return e.purgeBlockData(ctx, tx, func(store kv.RwTx) error {
-			if rawdb.ReadHeadBlockHash(store) == hash {
-				return nil
+		return e.purgeNoncanonicalBlocks(ctx, tx, number, []common.Hash{hash})
+	})
+}
+
+func (e *ExecModule) purgeRejectedBranch(ctx context.Context, headNumber uint64, hashes []common.Hash, canonicalHead bool) error {
+	// Later forkchoice requests can use the cached rejection and never reach cleanup again.
+	// Allow one retry across all storage operations.
+	retried := false
+	retryOnce := func(cleanup func() error) error {
+		err := cleanup()
+		if err != nil && !retried && ctx.Err() == nil {
+			retried = true
+			return cleanup()
+		}
+		return err
+	}
+	return retryOnce(func() error {
+		// The parent walk stops at the first canonical block. Only the requested head
+		// can be canonical here. Keep its data unless recovery moved the index back.
+		if canonicalHead {
+			checkpoint, err := e.pipelineExecutor.discardRejectedCanonicalTail(ctx, headNumber, hashes[0])
+			if err != nil || checkpoint == nil {
+				return err
 			}
-			return rawdb.DeleteBadBlock(store, hash, number)
+			e.forkValidator.NotifyCurrentHeight(checkpoint.number)
+			canonicalHead = false
+		}
+		// The overlay needs the same pre-purge view even if the disk deletion already committed.
+		return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			return retryOnce(func() error { return e.purgeNoncanonicalBlocks(ctx, tx, headNumber, hashes) })
 		})
+	})
+}
+
+// Callers must establish that every hash is noncanonical. The list starts at headNumber
+// and follows successive parents. Both stores use the list because a child can be in the
+// insertion overlay while its parent is on disk. Each store stops if it reaches its recorded head.
+func (e *ExecModule) purgeNoncanonicalBlocks(ctx context.Context, baseTx kv.TemporalTx, headNumber uint64, hashes []common.Hash) error {
+	return e.purgeBlockData(ctx, baseTx, func(store kv.RwTx) error {
+		head := rawdb.ReadHeadBlockHash(store)
+		for i, hash := range hashes {
+			if hash == head {
+				break
+			}
+			if err := rawdb.DeleteBadBlock(store, hash, headNumber-uint64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
