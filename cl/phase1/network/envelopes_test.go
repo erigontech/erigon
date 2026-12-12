@@ -602,7 +602,7 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 				case "ssz":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, rawEnvelopeSSZ{0}, digest[:]...))
 				case "framing":
-					_, err = invalidWire.Write(digest[:1])
+					_, err = invalidWire.Write(append(digest[:len(digest):len(digest)], bytes.Repeat([]byte{0xff}, 10)...))
 					require.NoError(t, err)
 				case "fork":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, invalid, 0, 0, 0, 0))
@@ -754,17 +754,55 @@ func TestAcceptEnvelopeResponsesBansOnlyPeerInvalid(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var banned []string
+			received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
 
 			acceptEnvelopeResponsesWithValidator(
 				[]*cltypes.SignedExecutionPayloadEnvelope{envelope},
 				nil,
 				map[common.Hash]struct{}{root: {}},
-				map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{},
+				received,
 				tc.validate,
 				"peer",
 				func(pid string) { banned = append(banned, pid) },
 			)
 
+			require.Empty(t, received)
+			if tc.wantBan {
+				require.Equal(t, []string{"peer"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
+}
+
+func TestAcceptEnvelopeResponsesBansOnlyCompleteInvalidResponse(t *testing.T) {
+	root := common.Hash{1}
+	valid := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	valid.Message.BeaconBlockRoot = root
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantBan bool
+	}{
+		{name: "invalid response", err: fmt.Errorf("%w: unknown fork digest", rpc.ErrInvalidResponse), wantBan: true},
+		{name: "incomplete response", err: fmt.Errorf("%w: %w: read error", rpc.ErrInvalidResponse, rpc.ErrIncompleteResponse)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var banned []string
+			received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
+
+			acceptEnvelopeResponsesWithValidator(
+				[]*cltypes.SignedExecutionPayloadEnvelope{valid},
+				tc.err,
+				map[common.Hash]struct{}{root: {}},
+				received,
+				failWith(nil),
+				"peer",
+				func(pid string) { banned = append(banned, pid) },
+			)
+
+			require.Same(t, valid, received[root])
 			if tc.wantBan {
 				require.Equal(t, []string{"peer"}, banned)
 			} else {

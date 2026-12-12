@@ -660,7 +660,6 @@ func TestValidateGloasEnvelopeAgainstBidMarksMismatches(t *testing.T) {
 		{"execution requests root", func(e *SignedExecutionPayloadEnvelope) {
 			e.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
 		}},
-		{"payload header hash", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.GasUsed++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := envelope.Clone().(*SignedExecutionPayloadEnvelope)
@@ -668,6 +667,12 @@ func TestValidateGloasEnvelopeAgainstBidMarksMismatches(t *testing.T) {
 			require.ErrorIs(t, ValidateGloasEnvelopeAgainstBid(cfg, blockRoot, bid, mutated), ErrEnvelopeBidMismatch)
 		})
 	}
+
+	derivedHashMismatch := envelope.Clone().(*SignedExecutionPayloadEnvelope)
+	derivedHashMismatch.Message.Payload.GasUsed++
+	err = ValidateGloasEnvelopeAgainstBid(cfg, blockRoot, bid, derivedHashMismatch)
+	require.ErrorContains(t, err, "mismatching hash")
+	require.NotErrorIs(t, err, ErrEnvelopeBidMismatch)
 
 	for name, err := range map[string]error{
 		"nil config":   ValidateGloasEnvelopeAgainstBid(nil, blockRoot, bid, envelope),
