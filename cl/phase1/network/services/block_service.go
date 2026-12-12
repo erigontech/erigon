@@ -30,6 +30,8 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -214,6 +216,7 @@ type blockValidationContext struct {
 type elColumnsPublisher interface {
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
+	SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar))
 }
 
 // ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
@@ -239,6 +242,9 @@ type blockService struct {
 	validationSlots chan struct{}
 
 	elImportsStarted *lru.Cache[proposerIndexAndSlot, struct{}]
+	// A column starts at most one EL import per proposer and slot. It does not take elImportsStarted, so the block
+	// still starts its own import unless the columns are stored by then: at most two getBlobs calls per block.
+	elImportsByColumn *lru.Cache[proposerIndexAndSlot, struct{}]
 	// Roots eligible for one retry on envelope arrival. The retry claims a root with Remove and never re-adds it.
 	elBlobRetryRoots *lru.Cache[common.Hash, struct{}]
 
@@ -276,6 +282,9 @@ func NewBlockService(
 	b.fetchParentEnvelope = fetchParentEnvelope
 	b.fetchCtx = ctx
 	b.dataColumns = dataColumns
+	if dataColumns != nil {
+		dataColumns.SetELColumnsImport(b.startELColumnsImportForColumn)
+	}
 	go b.stopPublishedBlockJobsOnContext(ctx)
 	go b.loop(ctx)
 	go b.timelines.run(ctx)
@@ -306,21 +315,26 @@ func newBlockService(
 	if err != nil {
 		panic(err)
 	}
+	elImportsByColumn, err := lru.New[proposerIndexAndSlot, struct{}]("el_column_imports_by_column", seenBlockCacheSize)
+	if err != nil {
+		panic(err)
+	}
 	b := &blockService{
-		forkchoiceStore:  forkchoiceStore,
-		syncedData:       syncedData,
-		ethClock:         ethClock,
-		beaconCfg:        beaconCfg,
-		seenBlocksCache:  seenBlocksCache,
-		reservations:     make(map[proposerIndexAndSlot]*blockReservation),
-		validationCache:  validationCache,
-		validationCalls:  make(map[blockValidationContextKey]*blockValidationContextCall),
-		validationSlots:  make(chan struct{}, maxConcurrentBlockValidationContexts),
-		elImportsStarted: elImportsStarted,
-		elBlobRetryRoots: elBlobRetryRoots,
-		emitter:          emitter,
-		db:               db,
-		envelopeFetches:  make(map[common.Hash]struct{}),
+		forkchoiceStore:   forkchoiceStore,
+		syncedData:        syncedData,
+		ethClock:          ethClock,
+		beaconCfg:         beaconCfg,
+		seenBlocksCache:   seenBlocksCache,
+		reservations:      make(map[proposerIndexAndSlot]*blockReservation),
+		validationCache:   validationCache,
+		validationCalls:   make(map[blockValidationContextKey]*blockValidationContextCall),
+		validationSlots:   make(chan struct{}, maxConcurrentBlockValidationContexts),
+		elImportsStarted:  elImportsStarted,
+		elImportsByColumn: elImportsByColumn,
+		elBlobRetryRoots:  elBlobRetryRoots,
+		emitter:           emitter,
+		db:                db,
+		envelopeFetches:   make(map[common.Hash]struct{}),
 
 		publishedBlockScheduled: make(chan common.Hash, publishedBlockWakeBuffer),
 		timelines:               newBlockTimelines(ethClock, log.Root()),
@@ -455,7 +469,7 @@ func (b *blockService) startELColumnsImportOnce(ctx context.Context, block *clty
 	// The importer's fork and engine checks give the same result for every block of a proposer and slot, its blob-count
 	// check does not, so a block it would skip must not take the claim of a valid block of the same proposer and slot.
 	// A queued Fulu block also gets here before gossip validation checked that count.
-	if block.Version() >= clparams.FuluVersion && b.blobCountOutOfRange(block) {
+	if block.Version() >= clparams.FuluVersion && b.blobCountOutOfRange(block.Block.Slot, block.GetBlobKzgCommitments()) {
 		return
 	}
 	if started, _ := b.elImportsStarted.ContainsOrAdd(blockGossipKey(block), struct{}{}); !started {
@@ -464,13 +478,87 @@ func (b *blockService) startELColumnsImportOnce(ctx context.Context, block *clty
 }
 
 // blobCountOutOfRange reports whether a Fulu or Gloas block has no blobs or more than the blob limit of its epoch.
-func (b *blockService) blobCountOutOfRange(block *cltypes.SignedBeaconBlock) bool {
-	commitments := block.GetBlobKzgCommitments()
+func (b *blockService) blobCountOutOfRange(slot uint64, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
 	if commitments == nil {
 		return true
 	}
 	blobs := uint64(commitments.Len())
-	return blobs == 0 || blobs > b.beaconCfg.GetBlobParameters(block.Block.Slot/b.beaconCfg.SlotsPerEpoch).MaxBlobsPerBlock
+	return blobs == 0 || blobs > b.beaconCfg.GetBlobParameters(slot/b.beaconCfg.SlotsPerEpoch).MaxBlobsPerBlock
+}
+
+// startELColumnsImportForColumn starts the EL column import of a Fulu block on its first valid gossip column, which
+// usually arrives before the block.
+func (b *blockService) startELColumnsImportForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
+	if b.engine == nil {
+		return
+	}
+	header := column.SignedBlockHeader.Header
+	key := proposerIndexAndSlot{proposerIndex: header.ProposerIndex, slot: header.Slot}
+	if b.elImportsStarted.Contains(key) {
+		return
+	}
+	if started, _ := b.elImportsByColumn.ContainsOrAdd(key, struct{}{}); started {
+		return
+	}
+	go b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column)
+}
+
+// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column.
+func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
+	header := column.SignedBlockHeader.Header
+	peerDas := b.forkchoiceStore.GetPeerDas()
+	if peerDas == nil || b.blobCountOutOfRange(header.Slot, column.KzgCommitments) {
+		return
+	}
+	blockRoot, err := header.HashSSZ()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
+	defer cancel()
+	blobs, proofs, ok, _ := b.blobsFromEL(ctx, peerDas, header.Slot, blockRoot, column.Version(), column.KzgCommitments)
+	if !ok {
+		return
+	}
+	toPublish, err := peerDas.ImportFuluColumnsFromBlobs(ctx, column, blobs, proofs)
+	if err != nil {
+		log.Debug("[blockService] columns not imported from EL blobs", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "err", err)
+		return
+	}
+	b.dataColumns.PublishColumns(context.WithoutCancel(ctx), toPublish)
+	log.Debug("[blockService] imported columns from EL blobs on a column", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "blobs", len(blobs))
+}
+
+// blobsFromEL returns every blob of a block with its cell proofs from the EL's pool (engine_getBlobsV2). ok is false when
+// the block's columns are available already or the EL cannot give every blob; needsRetry then reports the latter.
+func (b *blockService) blobsFromEL(ctx context.Context, peerDas das.PeerDas, slot uint64, blockRoot common.Hash, version clparams.StateVersion, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) (blobs [][]byte, proofs [][][]byte, ok, needsRetry bool) {
+	if available, err := peerDas.IsDataAvailable(slot, blockRoot); err != nil || available {
+		return nil, nil, false, false
+	}
+	versionedHashes := make([]common.Hash, 0, commitments.Len())
+	for i := range commitments.Len() {
+		hash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*commitments.Get(i)))
+		if err != nil {
+			return nil, nil, false, false
+		}
+		versionedHashes = append(versionedHashes, hash)
+	}
+	blobs, proofs, err := b.engine.GetBlobs(ctx, versionedHashes, version)
+	if err != nil {
+		log.Debug("[blockService] engine_getBlobsV2 failed", "slot", slot, "blockRoot", blockRoot, "err", err)
+		return nil, nil, false, true
+	}
+	nonEmptyBlobs := 0
+	for _, blob := range blobs {
+		if len(blob) > 0 {
+			nonEmptyBlobs++
+		}
+	}
+	if len(blobs) != len(versionedHashes) || nonEmptyBlobs != len(blobs) {
+		log.Debug("[blockService] EL lacks some blobs", "slot", slot, "blockRoot", blockRoot, "expected", len(versionedHashes), "nonEmptyBlobs", nonEmptyBlobs)
+		return nil, nil, false, true
+	}
+	return blobs, proofs, true, false
 }
 
 func (b *blockService) importColumnsFromELBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock) {
@@ -493,7 +581,7 @@ func (b *blockService) retryELColumnsImport(ctx context.Context, blockRoot commo
 // (engine_getBlobsV2), stores the ones this node keeps and publishes those on its subscribed subnets, so the block need
 // not wait for them on gossip.
 func (b *blockService) importColumnsFromELBlobsCore(ctx context.Context, block *cltypes.SignedBeaconBlock) (blockRoot common.Hash, needsRetry bool) {
-	if block.Version() < clparams.FuluVersion || b.engine == nil || b.blobCountOutOfRange(block) {
+	if block.Version() < clparams.FuluVersion || b.engine == nil || b.blobCountOutOfRange(block.Block.Slot, block.GetBlobKzgCommitments()) {
 		return
 	}
 	peerDas := b.forkchoiceStore.GetPeerDas()
@@ -505,34 +593,11 @@ func (b *blockService) importColumnsFromELBlobsCore(ctx context.Context, block *
 		return
 	}
 	blockRoot = root
-	if available, err := peerDas.IsDataAvailable(block.Block.Slot, blockRoot); err != nil || available {
-		return
-	}
-	commitments := block.GetBlobKzgCommitments()
-	versionedHashes := make([]common.Hash, 0, commitments.Len())
-	for i := range commitments.Len() {
-		hash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*commitments.Get(i)))
-		if err != nil {
-			return
-		}
-		versionedHashes = append(versionedHashes, hash)
-	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
-	blobs, proofs, err := b.engine.GetBlobs(ctx, versionedHashes, block.Version())
-	if err != nil {
-		log.Debug("[blockService] engine_getBlobsV2 failed", "slot", block.Block.Slot, "blockRoot", blockRoot, "err", err)
-		return blockRoot, true
-	}
-	nonEmptyBlobs := 0
-	for _, blob := range blobs {
-		if len(blob) > 0 {
-			nonEmptyBlobs++
-		}
-	}
-	if len(blobs) != len(versionedHashes) || nonEmptyBlobs != len(blobs) {
-		log.Debug("[blockService] EL lacks some blobs", "slot", block.Block.Slot, "blockRoot", blockRoot, "expected", len(versionedHashes), "nonEmptyBlobs", nonEmptyBlobs)
-		return blockRoot, true
+	blobs, proofs, ok, needsRetry := b.blobsFromEL(ctx, peerDas, block.Block.Slot, blockRoot, block.Version(), block.GetBlobKzgCommitments())
+	if !ok {
+		return blockRoot, needsRetry
 	}
 	publishClaimed := func(context.Context) {}
 	var claim func([]*cltypes.DataColumnSidecar)
