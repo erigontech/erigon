@@ -2104,10 +2104,10 @@ func (a *txnAdmission) dependsOnPoolEntries() bool {
 	return false
 }
 
-// A remote sidecar can matter even when policy rejects the transaction, if its
-// hash is still pooled at insertion. During a preparation pass, mark the proof
-// checks that depend on a penalty this could cancel. Once the pass is complete,
-// collect any extra inputs that would need preparation if that penalty is skipped.
+// Each hash occurs once in a gossip batch. A remote copy that fails pool policy
+// still needs a sidecar check if its original is pooled at insertion. During
+// preparation, mark proof checks that depend on a planned eviction. After validation,
+// collect extra inputs that would need preparation if that eviction is skipped.
 func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing bool) (pending []*txnAdmission) {
 	batch.conditionalPenalties = false
 	if !batch.needsInitialPrecheck && !batch.hasFrames {
@@ -2119,7 +2119,6 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 	}) {
 		return nil
 	}
-	var earlier map[common.Hash]bool
 	var possibleOffenders kzgOffenders
 	var penaltyMayChange bool
 	for i := range txns {
@@ -2130,7 +2129,7 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 		}
 		mayBePooled := a.pooledAtPrecheck
 		if !a.local && a.txn.HasBlobs() {
-			mayBePooled = mayBePooled || earlier[a.txn.IDHash] || (penaltyMayChange && p.byHash[string(a.txn.IDHash[:])] != nil)
+			mayBePooled = mayBePooled || (penaltyMayChange && p.byHash[string(a.txn.IDHash[:])] != nil)
 		}
 		mayQualify := penaltyMayChange && a.dependsOnPoolEntries()
 		if !preparing && a.reason != txpoolcfg.NotSet && a.conditionalReason == txpoolcfg.NotSet && (mayBePooled || (mayQualify && a.needsPreparation)) {
@@ -2144,12 +2143,6 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 		}
 		if i+1 < len(txns) && len(a.evictions) != 0 && (mayBePooled || possibleOffenders.skip(a.source)) {
 			penaltyMayChange = true
-		}
-		if i+1 < len(txns) && a.txn.HasBlobs() && (a.reason == txpoolcfg.NotSet || mayQualify) {
-			if earlier == nil {
-				earlier = make(map[common.Hash]bool)
-			}
-			earlier[a.txn.IDHash] = true
 		}
 	}
 	batch.conditionalPenalties = penaltyMayChange
@@ -2539,13 +2532,8 @@ func (p *TxPool) recheckAfterSkippedPenalty(a *txnAdmission, batch *admissionBat
 	if err := p.precheckBlobNonceGap(a, batch, view); err != nil {
 		return err
 	}
-	if a.reason == txpoolcfg.NotSet && a.needsPreparation {
-		if a.conditionalReason == txpoolcfg.NotSet {
-			return fmt.Errorf("missing preparation after skipped sender penalty for %x", a.txn.IDHash)
-		}
-		if a.local && a.conditionalReason != txpoolcfg.Success {
-			a.reason = a.conditionalReason
-		}
+	if a.reason == txpoolcfg.NotSet && a.needsPreparation && a.conditionalReason == txpoolcfg.NotSet {
+		return fmt.Errorf("missing preparation after skipped sender penalty for %x", a.txn.IDHash)
 	}
 	return nil
 }

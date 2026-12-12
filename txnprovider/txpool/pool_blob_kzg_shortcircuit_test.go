@@ -705,51 +705,36 @@ func TestPooledBlobProofFormatAfterOsaka(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 
-	// A higher price floor rejects the inner transaction, but the two remote
-	// copies still need a result for the proof format supplied by their peer.
+	// A pooled copy's bad proof still counts when its fee is below the remote minimum.
 	pool.cfg.MinFeeCap = blob.GetFeeCap().Uint64() + 1
-	txns.Append(&blob, sender[:], false)
-	want := []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}
-	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	next := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 300_000, 300_000, 100_000))
+	txns.Append(next, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err = pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
-	require.Equal(t, want, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
 }
 
-func TestRemoteBlobSidecarBeforeAndAfterLocalAdmission(t *testing.T) {
+func TestQueuedRemoteBlobIsDuplicateAfterLocalAdmission(t *testing.T) {
 	ctx := t.Context()
 	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
 	sender := common.Address{1}
 	blob := makeBlobSlot(0x52, false)
 	pool.cfg.MinFeeCap = blob.GetFeeCap().Uint64() + 1
-	withoutSidecar := blob
-	withoutSidecar.BlobBundles = nil
 
-	// A possible duplicate still gets the price rejection if the earlier copy
-	// fails insertion. Its sidecar must not cause later inputs to be skipped.
-	pool.pendingBlobFee.Store(blob.GetBlobFeeCap().Uint64() + 1)
-	badCopy := makeBlobSlot(0x52, true)
-	other := common.Address{2}
-	var rejected TxnSlots
-	rejected.Append(&blob, sender[:], true)
-	rejected.Append(&badCopy, sender[:], false)
-	rejected.Append(newTestTxnSlot(0, 0, 300_000, 300_000, 100_000), other[:], false)
-	reasons, err := pool.addNewTxns(ctx, rejected, nil)
+	remoteCopy := blob
+	var remote, local TxnSlots
+	remote.Append(&remoteCopy, sender[:], false)
+	pool.AddRemoteTxns(ctx, remote, nil, nil)
+	local.Append(&blob, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, local)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.UnderPriced, txpoolcfg.Success}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 
-	// The same remote input is underpriced on both sides of the local input.
-	// Only the later copy can be a duplicate and needs its sidecar checked.
-	pool.pendingBlobFee.Store(blob.GetBlobFeeCap().Uint64())
-	var txns TxnSlots
-	txns.Append(&withoutSidecar, sender[:], false)
-	txns.Append(&blob, sender[:], true)
-	txns.Append(&withoutSidecar, sender[:], false)
-	txns.Append(&blob, sender[:], false)
-	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	reasons, err = pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnderPriced, txpoolcfg.Success, txpoolcfg.UnequalBlobTxExt, txpoolcfg.DuplicateHash,
-	}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
 }
 
 func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
