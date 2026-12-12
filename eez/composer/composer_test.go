@@ -2341,6 +2341,35 @@ func TestComposerAuditWaitsForTheTriggersFinality(t *testing.T) {
 	}
 }
 
+// recordingDisposer records the dispositions it takes.
+type recordingDisposer struct {
+	disposer
+	disposed []*composepb.BatchDisposition
+}
+
+func (r *recordingDisposer) Dispose(d *composepb.Dispose) {
+	r.disposed = append(r.disposed, d.GetDispositions()...)
+	r.disposer.Dispose(d)
+}
+
+// TestComposerDeferredAuditKeepsTheBatch: an audit that disposes of a
+// batch's final triggers while the ledger keeps it for one L1 has yet to
+// finalize says the ledger still holds it, so that a composer keeps the
+// batch for the later disposition; that one is the batch's last.
+func TestComposerDeferredAuditKeepsTheBatch(t *testing.T) {
+	h, _, _, _ := auditing(t, 100, 101)
+	rec := &recordingDisposer{disposer: disposer{h.local}}
+	h.c.ComposeWith(rec)
+	h.audit(t)
+	last := func() *composepb.BatchDisposition { return rec.disposed[len(rec.disposed)-1] }
+	require.Equal(t, composepb.TxDisposition_TX_DISPOSITION_FORGET, last().GetTxs()[0].GetDisposition(), "the final trigger")
+	require.True(t, last().GetKeepReleased(), "the ledger keeps the batch for its unfinal trigger")
+	h.l1Final.Store(101)
+	h.audit(t)
+	require.Equal(t, composepb.TxDisposition_TX_DISPOSITION_FORGET, last().GetTxs()[0].GetDisposition(), "the trigger L1 finalized since")
+	require.False(t, last().GetKeepReleased(), "the batch's last disposition")
+}
+
 // TestComposerAuditAwaitsTheLatestTrigger: a batch kept for triggers L1 has
 // yet to finalize is audited again once L1 finalizes the latest of their
 // receipts' blocks, reading those receipts alone.

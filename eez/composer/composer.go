@@ -1106,7 +1106,8 @@ func (s *Settlement) audit(p Posted[BatchTx], l1Final uint64) {
 		s.logger.Warn("[eez] finalized height left transactions out, requeued", "event", "eez.composer.finality_audit.requeued",
 			"to", p.Height, "post", p.Post, "requeued", requeued)
 	}
-	s.dispose(p, false, func(tx BatchTx) composepb.TxDisposition { return how[tx.Hash] })
+	// The ledger keeps the batch for the triggers L1 has yet to finalize.
+	s.dispose(p, len(unfinal) > 0, func(tx BatchTx) composepb.TxDisposition { return how[tx.Hash] })
 	if len(unfinal) > 0 {
 		p.Txs, p.Landed, p.AuditAt = unfinal, false, auditAt
 		s.ledger.ReinsertFinalized(p)
