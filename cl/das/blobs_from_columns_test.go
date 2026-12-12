@@ -19,6 +19,7 @@ package das
 import (
 	"context"
 	"maps"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,7 @@ func (r *recoveryRun) blobsFromColumns(indices []uint64, withSidecars bool) ([]*
 }
 
 func TestBlobsFromColumnsMatchesTheEagerBlobSidecars(t *testing.T) {
-	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{}, supernode: true, unscheduled: true, blobs: 3})
+	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{ColumnKeepSlots: 1}, supernode: true, unscheduled: true, blobs: 3})
 	r.scheduleWithoutMetadata(t)
 	requireBlobRecoveryReleased(t, r.d, r.root)
 	eager, found, err := r.d.blobStorage.ReadBlobSidecars(t.Context(), recoveryTestSlot, r.root)
@@ -217,8 +218,13 @@ func TestBlobsFromColumnsRefusesANodeThatKeepsNoColumnsOfTheSlot(t *testing.T) {
 		supernode  bool
 		instrument func(r *recoveryRun)
 	}{
-		"not a supernode":  {supernode: false, instrument: atFuluFromGenesis},
-		"slot before fulu": {supernode: true},
+		"not a supernode": {supernode: false, instrument: atFuluFromGenesis},
+		"slot before fulu": {supernode: true, instrument: func(r *recoveryRun) {
+			cfg := *r.d.beaconConfig
+			cfg.FuluForkEpoch = math.MaxUint64
+			cfg.InitializeForkSchedule()
+			r.d.beaconConfig = &cfg
+		}},
 		"slot before the custody raise": {supernode: true, instrument: func(r *recoveryRun) {
 			atFuluFromGenesis(r)
 			r.d.state.SetCustodyRaiseSlot(recoveryTestSlot + 1)

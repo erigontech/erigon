@@ -19,27 +19,53 @@ package clparams
 import "testing"
 
 func TestHezeLineage(t *testing.T) {
-	want := [...]bool{
-		Phase0Version:    false,
-		AltairVersion:    false,
-		BellatrixVersion: false,
-		CapellaVersion:   false,
-		DenebVersion:     false,
-		ElectraVersion:   false,
-		FuluVersion:      false,
-		GloasVersion:     false,
-		HezeVersion:      true,
+	forks := [...]struct {
+		version     StateVersion
+		hezeLineage bool
+	}{
+		{Phase0Version, false},
+		{AltairVersion, false},
+		{BellatrixVersion, false},
+		{CapellaVersion, false},
+		{DenebVersion, false},
+		{ElectraVersion, false},
+		{FuluVersion, false},
+		{GloasVersion, false},
+		{HezeVersion, true},
+		{EIP8483Version, false},
+		{PQVersion, false},
 	}
-	if len(want) != int(HighestStateVersion)+1 {
+	if len(forks) != int(HighestStateVersion)+1 {
 		t.Fatal("missing lineage expectation for a state version")
 	}
-	for i, expected := range want {
-		v := StateVersion(i)
-		if got := v.IsHezeLineage(); got != expected {
-			t.Errorf("%s.IsHezeLineage() = %t, want %t", v, got, expected)
+	for i, fork := range forks {
+		if fork.version != StateVersion(i) {
+			t.Fatalf("expected version %d in lineage table, got %d", i, fork.version)
+		}
+		if got := fork.version.IsHezeLineage(); got != fork.hezeLineage {
+			t.Errorf("%s.IsHezeLineage() = %t, want %t", fork.version, got, fork.hezeLineage)
+		}
+	}
+	for v, name := range map[StateVersion]string{EIP8483Version: "eip8483", PQVersion: "pq"} {
+		if got := v.String(); got != name {
+			t.Errorf("%d.String() = %q, want %q", v, got, name)
 		}
 	}
 	if (HighestStateVersion + 1).IsHezeLineage() {
 		t.Error("unknown version has Heze lineage")
+	}
+}
+
+func TestStringToClVersion(t *testing.T) {
+	for name, want := range map[string]StateVersion{"phase0": Phase0Version, "gloas": GloasVersion, "heze": HezeVersion} {
+		got, err := StringToClVersion(name)
+		if err != nil || got != want {
+			t.Errorf("StringToClVersion(%q) = %d, %v; want %d", name, got, err, want)
+		}
+	}
+	for _, name := range []string{"eip8483", "pq", "unknown", ""} {
+		if got, err := StringToClVersion(name); err == nil {
+			t.Errorf("StringToClVersion(%q) = %d, want an error", name, got)
+		}
 	}
 }

@@ -109,10 +109,19 @@ func (t *attestationTestSuite) SetupTest() {
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.latestSlot = math.MaxUint64
 	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
-	t.beaconConfig = &clparams.BeaconChainConfig{
-		SlotsPerEpoch:    mockSlotsPerEpoch,
-		ElectraForkEpoch: 100000,
-	}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = mockSlotsPerEpoch
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 100000
+	cfg.FuluForkEpoch = math.MaxUint64
+	cfg.GloasForkEpoch = math.MaxUint64
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
+	t.beaconConfig = &cfg
 	netConfig := &clparams.NetworkConfig{}
 	emitters := beaconevents.NewEventEmitter()
 	t.emitters = emitters
@@ -1753,7 +1762,20 @@ func TestAttestation(t *testing.T) {
 
 func newLateBlockAttestationService(t *testing.T, ctx context.Context, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
 	t.Helper()
-	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = mockSlotsPerEpoch
+	cfg.SecondsPerSlot = 12
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 100000
+	cfg.FuluForkEpoch = math.MaxUint64
+	cfg.GloasForkEpoch = math.MaxUint64
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
+	beaconCfg := &cfg
 	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
 }
 
@@ -2068,7 +2090,20 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	t.Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
-	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = mockSlotsPerEpoch
+	cfg.SecondsPerSlot = 12
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 100000
+	cfg.FuluForkEpoch = math.MaxUint64
+	cfg.GloasForkEpoch = math.MaxUint64
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
+	beaconCfg := &cfg
 	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att}))

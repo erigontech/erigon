@@ -629,7 +629,16 @@ func setupDataColumnSidecarHandlerTestWithStore(t *testing.T, fuluForkEpoch uint
 		}
 	})
 	beaconCfg := *mainnetCfg
+	beaconCfg.AltairForkEpoch = 0
+	beaconCfg.BellatrixForkEpoch = 0
+	beaconCfg.CapellaForkEpoch = 0
+	beaconCfg.DenebForkEpoch = 0
+	beaconCfg.ElectraForkEpoch = 0
 	beaconCfg.FuluForkEpoch = fuluForkEpoch
+	beaconCfg.GloasForkEpoch = math.MaxUint64
+	beaconCfg.HezeForkEpoch = math.MaxUint64
+	beaconCfg.EIP8483ForkEpoch = math.MaxUint64
+	beaconCfg.PQForkEpoch = math.MaxUint64
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), &beaconCfg, beaconevents.NewEventEmitter())
 
 	c := NewConsensusHandlers(

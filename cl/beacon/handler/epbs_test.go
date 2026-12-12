@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -3154,10 +3155,17 @@ func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHa
 func setupExecutionPayloadBidTestAt(t *testing.T, ctrl *gomock.Controller, version clparams.StateVersion) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, *cltypes.Eth1Block) {
 	t.Helper()
 	_, _, _, _, postState, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	handler.beaconChainCfg.AltairForkEpoch = 0
+	handler.beaconChainCfg.BellatrixForkEpoch = 0
+	handler.beaconChainCfg.CapellaForkEpoch = 0
+	handler.beaconChainCfg.DenebForkEpoch = 0
+	handler.beaconChainCfg.ElectraForkEpoch = 0
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	if version >= clparams.HezeVersion {
 		handler.beaconChainCfg.HezeForkEpoch = 0
+	} else {
+		handler.beaconChainCfg.HezeForkEpoch = math.MaxUint64
 	}
 	handler.beaconChainCfg.InitializeForkSchedule()
 	require.NoError(t, postState.UpgradeToFulu())
@@ -4273,7 +4281,16 @@ func TestPostProposerPreferencesRecordsFeeRecipientFromValidPastPreference(t *te
 		t.Run(test.name, func(t *testing.T) {
 			_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			cfg := handler.beaconChainCfg
+			cfg.AltairForkEpoch = 0
+			cfg.BellatrixForkEpoch = 0
+			cfg.CapellaForkEpoch = 0
+			cfg.DenebForkEpoch = 0
+			cfg.ElectraForkEpoch = 0
+			cfg.FuluForkEpoch = 0
 			cfg.GloasForkEpoch = test.gloasForkEpoch
+			cfg.HezeForkEpoch = math.MaxUint64
+			cfg.EIP8483ForkEpoch = math.MaxUint64
+			cfg.PQForkEpoch = math.MaxUint64
 			cfg.InitializeForkSchedule()
 
 			key, err := bls.GenerateKey()

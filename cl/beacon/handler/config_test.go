@@ -26,7 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -43,6 +45,8 @@ func specData(t *testing.T, cfg *clparams.BeaconChainConfig, net *clparams.Netwo
 	return spec.Data
 }
 
+const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+
 func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	for _, test := range []struct {
 		name         string
@@ -52,10 +56,10 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	}{
 		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
-		{name: "custom omitted", customConfig: "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
-		{name: "custom empty value", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
-		{name: "custom null", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
-		{name: "custom empty array", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
+		{name: "custom omitted", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
+		{name: "custom empty value", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
+		{name: "custom null", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
+		{name: "custom empty array", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var network *clparams.NetworkConfig
@@ -278,4 +282,24 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 	} {
 		require.JSONEq(t, string(mainnetSpec[key]), string(spec[key]), key)
 	}
+}
+
+func TestGetForkScheduleListsImplementedForks(t *testing.T) {
+	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	response, err := (&ApiHandler{beaconChainCfg: cfg}).getForkSchedule(nil, nil)
+	require.NoError(t, err)
+	forks, ok := response.Data.([]cltypes.Fork)
+	require.True(t, ok)
+	got := make([]common.Bytes4, 0, len(forks))
+	for _, fork := range forks {
+		got = append(got, fork.CurrentVersion)
+	}
+	var want []common.Bytes4
+	for version, entry := range cfg.ForkVersionSchedule {
+		if entry.StateVersion <= clparams.HighestImplementedStateVersion {
+			want = append(want, version)
+		}
+	}
+	require.NotEmpty(t, want)
+	require.ElementsMatch(t, want, got)
 }
