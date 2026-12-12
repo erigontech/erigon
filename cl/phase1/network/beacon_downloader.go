@@ -756,16 +756,12 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	// P2P failed for blocks that came from the beacon API, so skip its long envelope timeout.
 	if pid != "http-fallback" || f.httpFallbackURL == "" {
 		var envErr error
-		var banPeer func(context.Context, string)
-		if f.rpc != nil {
-			banPeer = f.rpc.BanPeerForInvalidData
-		}
 		envelopes, envErr = RequestEnvelopesFrantically(
 			p2pCtx,
 			f.rpc,
 			fullRoots,
 			validate,
-			banPeer,
+			f.rpc.BanPeerForInvalidData,
 			blocks...,
 		)
 		if envErr != nil {

@@ -950,6 +950,14 @@ func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, bloc
 	if err := checkEnvelopeAgainstBid(beaconCfg, blockRoot, bid, env.Message); err != nil {
 		return fmt.Errorf("%w: %w", ErrEnvelopeBidMismatch, err)
 	}
+	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(beaconCfg, env.Message.ExecutionRequests))
+	header, err := env.Message.Payload.RlpHeader(&env.Message.ParentBeaconBlockRoot, requestsHash, nil)
+	if err != nil {
+		return fmt.Errorf("payload header: %w", err)
+	}
+	if header.Hash() != env.Message.Payload.BlockHash {
+		return fmt.Errorf("payload block hash mismatch: header=%v payload=%v", header.Hash(), env.Message.Payload.BlockHash)
+	}
 	return nil
 }
 
@@ -988,14 +996,6 @@ func checkEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, blockRoot co
 	}
 	if requestsRoot != bid.ExecutionRequestsRoot {
 		return fmt.Errorf("execution requests root mismatch: envelope=%v bid=%v", requestsRoot, bid.ExecutionRequestsRoot)
-	}
-	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(beaconCfg, envelope.ExecutionRequests))
-	header, err := payload.RlpHeader(&envelope.ParentBeaconBlockRoot, requestsHash, nil)
-	if err != nil {
-		return fmt.Errorf("payload header: %w", err)
-	}
-	if header.Hash() != payload.BlockHash {
-		return fmt.Errorf("payload block hash mismatch: header=%v payload=%v", header.Hash(), payload.BlockHash)
 	}
 	return nil
 }

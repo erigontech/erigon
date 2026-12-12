@@ -1214,6 +1214,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 		fromP2P  bool
 		fromHTTP bool
 		wantBan  bool
+		wantErr  error
 	}{
 		{
 			name:    "bid mismatch",
@@ -1233,16 +1234,18 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 				signAnchorEnvelope(t, anchor, wrongKey, e, bid.Slot)
 			},
 		},
-		{name: "blob hash mismatch", blob: true, fromP2P: true},
+		{name: "blob hash mismatch", blob: true, fromP2P: true, wantErr: misc.ErrMismatchBlobHashes},
 		{
 			name:     "http served invalid envelope",
 			fromHTTP: true,
+			wantErr:  cltypes.ErrEnvelopeBidMismatch,
 			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.BlockHash[0]++
 			},
 		},
 		{
-			name: "stored invalid envelope",
+			name:    "stored invalid envelope",
+			wantErr: cltypes.ErrEnvelopeBidMismatch,
 			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.BlockHash[0]++
 			},
@@ -1271,10 +1274,13 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			sentinel := &chainTipBatchEnvelopeSentinel{}
 			sentinel.recordBans()
 			var store *forkchoice.ForkChoiceStore
-			if tc.fromP2P {
+			switch {
+			case tc.fromP2P:
 				sentinel.response = encodeEnvelopeResponse(t, cfg, envelope)
 				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
-			} else {
+			case tc.fromHTTP:
+				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+			default:
 				fs := afero.NewMemMapFs()
 				graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
 				require.NoError(t, err)
@@ -1285,7 +1291,6 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			}
 			var httpHits atomic.Int64
 			if tc.fromHTTP {
-				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
 				envelopeBytes, err := envelope.EncodeSSZ(nil)
 				require.NoError(t, err)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1306,7 +1311,12 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 			defer cancel()
 
-			require.Error(t, ensureAnchorEnvelopeOnce(ctx, stageCfg))
+			err = ensureAnchorEnvelopeOnce(ctx, stageCfg)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.Error(t, err)
+			}
 
 			if tc.wantBan {
 				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())

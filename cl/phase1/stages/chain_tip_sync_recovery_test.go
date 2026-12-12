@@ -1085,8 +1085,15 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel()
 
-		fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock))
+		validateBlock := network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
+		var validationErr error
+		fetched, _ := fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			validationErr = validateBlock(envelope)
+			return validationErr
+		})
 
+		require.Error(t, validationErr)
+		require.NotContains(t, fetched, unknownRoot)
 		require.Empty(t, sentinel.bannedPeers())
 	})
 }

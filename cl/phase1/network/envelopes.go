@@ -190,7 +190,7 @@ func acceptEnvelopeResponsesWithValidator(
 	pid string,
 	banPeer func(string),
 ) {
-	rejected := errors.Is(responseErr, rpc.ErrInvalidResponse)
+	rejected := errors.Is(responseErr, rpc.ErrInvalidResponse) && !errors.Is(responseErr, rpc.ErrIncompleteResponse)
 	for _, env := range responses {
 		if env == nil || env.Message == nil {
 			continue
