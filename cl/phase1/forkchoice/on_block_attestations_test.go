@@ -84,11 +84,12 @@ func newBlockTestStore(t *testing.T, anchor *state.CachingBeaconState) *ForkChoi
 }
 
 func countLatestMessages(store *ForkChoiceStore) int {
-	messages, release := store.latestMessages.readView()
-	defer release()
+	l := store.latestMessages
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	count := 0
-	for i := range messages.len() {
-		if _, ok := messages.get(i); ok {
+	for i := range l.lenRLocked() {
+		if _, ok := l.getRLocked(i); ok {
 			count++
 		}
 	}

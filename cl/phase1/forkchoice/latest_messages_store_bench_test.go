@@ -91,15 +91,15 @@ func BenchmarkLatestMessagesStoreScan(b *testing.B) {
 	}
 }
 
-func BenchmarkLatestMessagesStoreViewScan(b *testing.B) {
+func BenchmarkLatestMessagesStoreRLockedScan(b *testing.B) {
 	l := newPopulatedLatestMessagesStore(benchMainnetValidators)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		view, release := l.readView()
-		for j := range view.len() {
-			_, _ = view.get(j)
+		l.mu.RLock()
+		for j := range l.lenRLocked() {
+			_, _ = l.getRLocked(j)
 		}
-		release()
+		l.mu.RUnlock()
 	}
 }

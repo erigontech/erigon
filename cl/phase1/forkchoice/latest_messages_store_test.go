@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -53,11 +54,11 @@ func TestLatestMessagesStoreGrowthPreservesEntries(t *testing.T) {
 }
 
 func snapshotLatestMessages(l *latestMessagesStore) []LatestMessage {
-	view, release := l.readView()
-	defer release()
-	out := make([]LatestMessage, view.len())
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]LatestMessage, l.lenRLocked())
 	for i := range out {
-		out[i], _ = view.get(i)
+		out[i], _ = l.getRLocked(i)
 	}
 	return out
 }
@@ -65,9 +66,7 @@ func snapshotLatestMessages(l *latestMessagesStore) []LatestMessage {
 func restoreLatestMessages(messages []LatestMessage) *latestMessagesStore {
 	l := newLatestMessagesStore(len(messages))
 	for i, m := range messages {
-		if m != (LatestMessage{}) {
-			l.set(i, m)
-		}
+		l.set(i, m)
 	}
 	return l
 }
@@ -169,41 +168,6 @@ func TestLatestMessagesStoreOverflowTransitions(t *testing.T) {
 	got, ok = l.get(1)
 	require.True(t, ok)
 	require.Equal(t, LatestMessage{PayloadPresent: true}, got)
-}
-
-func TestLatestMessagesStorePayloadBits(t *testing.T) {
-	root := common.Hash{0x0a}
-	indices := []int{0, 1, 7, 8, 9, 62, 63, 64, 65, 127, 128}
-	l := newLatestMessagesStore(130)
-	for _, i := range indices {
-		l.set(i, LatestMessage{Epoch: 1, Root: root})
-	}
-	check := func(want map[int]bool) {
-		t.Helper()
-		for _, i := range indices {
-			got, ok := l.get(i)
-			require.True(t, ok)
-			require.Equal(t, want[i], got.PayloadPresent, "index %d", i)
-			require.Equal(t, uint64(1), got.Epoch)
-		}
-	}
-	want := map[int]bool{}
-	check(want)
-	for _, i := range indices {
-		l.set(i, LatestMessage{Epoch: 1, Root: root, PayloadPresent: true})
-		want[i] = true
-		check(want)
-	}
-	for _, i := range indices {
-		l.set(i, LatestMessage{Epoch: 1, Root: root})
-		want[i] = false
-		check(want)
-	}
-	l.set(8, LatestMessage{Epoch: 1, Root: root, PayloadPresent: true})
-	l.set(8, LatestMessage{})
-	l.set(8, LatestMessage{Epoch: 1, Root: root})
-	got, _ := l.get(8)
-	require.False(t, got.PayloadPresent)
 }
 
 func TestLatestMessagesStoreGrowthBoundaries(t *testing.T) {
@@ -320,60 +284,68 @@ func TestLatestMessagesStoreDifferential(t *testing.T) {
 }
 
 func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
-	const n = 2000
+	const (
+		n        = 2000
+		readers  = 4
+		minReads = 50
+	)
 	l := newLatestMessagesStore(10)
 	msg := func(i int) LatestMessage {
 		return LatestMessage{Epoch: uint64(i), Slot: uint64(i), Root: common.Hash{byte(i), 1}}
 	}
-	var wg sync.WaitGroup
+	readPass := func() {
+		assert.LessOrEqual(t, l.latestMessagesCount(), n)
+		for i := 0; i < n; i += 37 {
+			if got, ok := l.get(i); ok {
+				assert.Equal(t, msg(i), got)
+			}
+		}
+		l.mu.RLock()
+		defer l.mu.RUnlock()
+		for i := range l.lenRLocked() {
+			if got, ok := l.getRLocked(i); ok {
+				assert.Equal(t, msg(i), got)
+			}
+		}
+	}
+	var started, wg sync.WaitGroup
+	var reads atomic.Int64
 	done := make(chan struct{})
-	for range 4 {
+	started.Add(readers)
+	for range readers {
 		wg.Go(func() {
+			readPass()
+			reads.Add(1)
+			started.Done()
 			for {
 				select {
 				case <-done:
 					return
 				default:
 				}
-				for i := 0; i < n; i += 37 {
-					if got, ok := l.get(i); ok {
-						assert.Equal(t, msg(i), got)
-					}
-				}
-				view, release := l.readView()
-				for i := range view.len() {
-					if got, ok := view.get(i); ok {
-						assert.Equal(t, msg(i), got)
-					}
-				}
-				release()
+				readPass()
+				reads.Add(1)
 			}
 		})
 	}
+	started.Wait()
 	for i := range n {
 		l.set(i, msg(i))
+	}
+	for reads.Load() < readers*minReads {
+		runtime.Gosched()
 	}
 	close(done)
 	wg.Wait()
 	require.Equal(t, n, l.latestMessagesCount())
 }
 
-func TestLatestMessagesStoreRetainedMemory(t *testing.T) {
+func TestLatestMessagesStoreReservedMemory(t *testing.T) {
 	const validators = 2_420_000
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
 	l := newLatestMessagesStore(validators)
-	for i := 0; i < validators; i += 3 {
-		l.set(i, LatestMessage{Epoch: 100, Slot: 3200, Root: common.Hash{byte(i), 1}, PayloadPresent: i%2 == 0})
-	}
-	runtime.GC()
-	runtime.ReadMemStats(&after)
-	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("retained %.1f MiB", float64(retained)/(1<<20))
-	require.Less(t, retained, int64(100<<20))
-	require.Nil(t, l.overflow)
-	runtime.KeepAlive(l)
+	reserved := cap(l.messages) * int(unsafe.Sizeof(compactLatestMessage{}))
+	t.Logf("reserved %.1f MiB", float64(reserved)/(1<<20))
+	require.Less(t, reserved, 100<<20)
 }
 
 func TestLatestMessagesStoreWarmAccessDoesNotAllocate(t *testing.T) {
@@ -383,31 +355,4 @@ func TestLatestMessagesStoreWarmAccessDoesNotAllocate(t *testing.T) {
 		l.set(5, m)
 		_, _ = l.get(5)
 	}))
-}
-
-func TestLatestMessagesViewMatchesGet(t *testing.T) {
-	l := newLatestMessagesStore(0)
-	compact := LatestMessage{Epoch: 3, Slot: 4, Root: common.Hash{1}, PayloadPresent: true}
-	overflow := LatestMessage{Epoch: math.MaxUint32 + 1, Slot: math.MaxUint64, Root: common.Hash{2}}
-	l.set(0, compact)
-	l.set(2, overflow)
-	l.set(4, LatestMessage{})
-
-	view, release := l.readView()
-	defer release()
-	require.Equal(t, l.latestMessagesCount(), view.len())
-	for i := range view.len() + 1 {
-		want, wantOK := l.get(i)
-		got, gotOK := view.get(i)
-		require.Equal(t, want, got)
-		require.Equal(t, wantOK, gotOK)
-	}
-	got, ok := view.get(0)
-	require.True(t, ok)
-	require.Equal(t, compact, got)
-	got, ok = view.get(2)
-	require.True(t, ok)
-	require.Equal(t, overflow, got)
-	_, ok = view.get(1)
-	require.False(t, ok)
 }

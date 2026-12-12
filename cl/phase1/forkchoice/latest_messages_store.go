@@ -85,44 +85,32 @@ func (l *latestMessagesStore) set(idx int, m LatestMessage) {
 	l.messages[idx] = compactLatestMessage{Root: m.Root, Epoch: uint32(m.Epoch), slotAndPayload: slotAndPayload}
 }
 
-func (l *latestMessagesStore) overflowGet(idx int) (LatestMessage, bool) {
-	m, ok := l.overflow[idx]
-	return m, ok
-}
-
 func (l *latestMessagesStore) get(idx int) (LatestMessage, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return latestMessagesView{l}.get(idx)
+	return l.getRLocked(idx)
 }
 
 func (l *latestMessagesStore) latestMessagesCount() int {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return len(l.messages)
+	return l.lenRLocked()
 }
 
-// latestMessagesView reads the store without locking; it is valid until the
-// release function returned by readView is called.
-type latestMessagesView struct{ l *latestMessagesStore }
+// lenRLocked and getRLocked do not lock; the caller must hold l.mu.RLock.
+func (l *latestMessagesStore) lenRLocked() int { return len(l.messages) }
 
-func (l *latestMessagesStore) readView() (latestMessagesView, func()) {
-	l.mu.RLock()
-	return latestMessagesView{l}, l.mu.RUnlock
-}
-
-func (v latestMessagesView) len() int { return len(v.l.messages) }
-
-func (v latestMessagesView) get(idx int) (LatestMessage, bool) {
-	if uint(idx) < uint(len(v.l.messages)) {
-		if c := &v.l.messages[idx]; c.slotAndPayload&messagePresentBit != 0 {
+func (l *latestMessagesStore) getRLocked(idx int) (LatestMessage, bool) {
+	if uint(idx) < uint(len(l.messages)) {
+		if c := &l.messages[idx]; c.slotAndPayload&messagePresentBit != 0 {
 			return LatestMessage{
 				Epoch:          uint64(c.Epoch),
 				Slot:           uint64(c.slotAndPayload) & maxCompactSlot,
 				Root:           c.Root,
-				PayloadPresent: c.slotAndPayload>>31 != 0,
+				PayloadPresent: c.slotAndPayload&payloadPresentBit != 0,
 			}, true
 		}
 	}
-	return v.l.overflowGet(idx)
+	m, ok := l.overflow[idx]
+	return m, ok
 }
