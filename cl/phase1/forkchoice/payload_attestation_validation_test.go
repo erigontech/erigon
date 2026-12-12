@@ -117,7 +117,7 @@ func TestOnGossipPayloadAttestationMessageKeepsFirstValidForCurrentAndPreviousSl
 	f, signCurrent := newGossipPayloadAttestationTestStore(t, gossipTestSlot)
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), signCurrent(true), nil))
 
-	f.timeMs.Store((gossipTestSlot + 2) * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((gossipTestSlot + 2) * f.beaconCfg.SecondsPerSlot * 1000)
 	signPrevious := addGossipPayloadAttestationSigner(t, f, common.Hash{0x01}, gossipTestSlot+1, gossipTestValidator, gossipTestPTCPosition+1, false)
 	err := f.OnGossipPayloadAttestationMessage(context.Background(), signPrevious(true), nil)
 	require.ErrorIs(t, err, ErrPayloadAttestationNotCurrentSlot)
@@ -563,7 +563,7 @@ func newGossipPayloadAttestationTestStore(t *testing.T, storeSlot uint64) (*Fork
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
 	f := &ForkChoiceStore{beaconCfg: &clparams.MainnetBeaconConfig, payloadAttestationContexts: contexts}
-	f.timeMs.Store(storeSlot * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(storeSlot * f.beaconCfg.SecondsPerSlot * 1000)
 	sign := addGossipPayloadAttestationSigner(t, f, gossipTestBlockRoot, gossipTestSlot, gossipTestValidator, gossipTestPTCPosition, false)
 	return f, sign
 }
@@ -694,7 +694,7 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t
 		return false
 	}, 5*time.Second, time.Millisecond, "payload attestation did not reach the store lock")
 
-	f.timeMs.Store((gossipTestSlot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((gossipTestSlot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
 	releaseHeadView()
 
 	require.ErrorIs(t, <-result, ErrPayloadAttestationNotCurrentSlot)
@@ -780,7 +780,7 @@ func TestOnGossipPayloadAttestationMessageLateConflictingMessagesHaveOneWinner(t
 func TestOnGossipPayloadAttestationMessageIgnoresLateConflictAfterCurrentSlotVote(t *testing.T) {
 	f, sign := newGossipPayloadAttestationTestStore(t, gossipTestSlot)
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), sign(true), nil))
-	f.timeMs.Store((gossipTestSlot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((gossipTestSlot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
 
 	err := f.OnGossipPayloadAttestationMessage(context.Background(), sign(false), nil)
 
@@ -843,7 +843,7 @@ func TestOnGossipPayloadAttestationMessageAheadOfStoreCountsAfterTick(t *testing
 	f, sign := newGossipPayloadAttestationTestStore(t, gossipTestSlot-1)
 	msg := sign(true)
 	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, nil), ErrIgnore)
-	f.timeMs.Store(gossipTestSlot * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(gossipTestSlot * f.beaconCfg.SecondsPerSlot * 1000)
 
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, nil))
 

@@ -310,12 +310,16 @@ func TestOnNewBlock(t *testing.T) {
 
 	pool := NewMockPool(ctrl)
 	pool.EXPECT().MarkStateStale()
+	pool.EXPECT().PooledSenders(gomock.Len(3 * 32)).Return(make([]accounts.Address, 3))
 
 	var minedTxns TxnSlots
 	pool.EXPECT().
 		OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ *remoteproto.StateChangeBatch, _ TxnSlots, _ TxnSlots, minedTxnsArg TxnSlots) error {
 			minedTxns = minedTxnsArg
+			for i, parsed := range TxnParseMainnetTests[:3] {
+				require.Equal(t, common.HexToAddress(parsed.SenderStr), minedTxns.Senders.AddressAt(i))
+			}
 			return nil
 		}).
 		Times(1)
@@ -326,12 +330,154 @@ func TestOnNewBlock(t *testing.T) {
 	assert.Len(t, minedTxns.Txns, 3)
 }
 
+func expectPooledSenderMisses(pool *MockPool) {
+	pool.EXPECT().PooledSenders(gomock.Any()).DoAndReturn(func(hashes Hashes) []accounts.Address {
+		return make([]accounts.Address, hashes.Len())
+	}).AnyTimes()
+}
+
+func TestFetchMinedTxnUsesPooledSender(t *testing.T) {
+	ctx, pool, _, _, caller := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	txn := types.MustSignNewTx(key, *types.LatestSignerForChainID(&pool.chainID), types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	slot := encodeRemoteTxn(t, &TxnSlot{Txn: txn})
+	var txns TxnSlots
+	txns.Append(slot, caller[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	fetch := pool.p2pFetcher
+	mined := newBlockChangeForAccounts(common.Hash{2}, 0)
+	mined.ChangeBatch[0].Direction = remoteproto.Direction_FORWARD
+	mined.ChangeBatch[0].Txs = [][]byte{slot.Rlp}
+	fetch.collectStateChangeTxns(mined)
+	require.Len(t, fetch.pendingTxnChanges, 1)
+	gotSender, ok := fetch.pendingTxnChanges[0].txn.Txn.GetSender()
+	require.True(t, ok)
+	require.Equal(t, caller, gotSender.Value())
+	require.NoError(t, fetch.applyStateChanges(ctx, mined))
+
+	require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
+	reason, ok := pool.discardReasonsLRU.Get(string(slot.IDHash[:]))
+	require.True(t, ok)
+	require.Equal(t, txpoolcfg.Mined, reason)
+}
+
+func TestFetchMinedTxnMissRecoversSender(t *testing.T) {
+	ctx, pool, _, coreDB := newTestPool(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+	writeTestSenderState(t, ctx, coreDB, pool.logger, sender, accounts.SerialiseV3(&account), 1)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	txn1 := types.MustSignNewTx(key, *types.LatestSignerForChainID(&pool.chainID), types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	txn2 := types.MustSignNewTx(key, *types.LatestSignerForChainID(&pool.chainID), types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(20), nil))
+	pooled := encodeRemoteTxn(t, &TxnSlot{Txn: txn1})
+	mined := encodeRemoteTxn(t, &TxnSlot{Txn: txn2})
+	var txns TxnSlots
+	txns.Append(pooled, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	fetch := pool.p2pFetcher
+	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
+	batch.ChangeBatch[0].Direction = remoteproto.Direction_FORWARD
+	batch.ChangeBatch[0].Txs = [][]byte{mined.Rlp}
+	require.NoError(t, fetch.handleStateChangesRequest(ctx, batch))
+
+	require.NotContains(t, pool.byHash, string(pooled.IDHash[:]))
+	reason, ok := pool.discardReasonsLRU.Get(string(pooled.IDHash[:]))
+	require.True(t, ok)
+	require.Equal(t, txpoolcfg.Mined, reason)
+}
+
+func TestFetchUnwindMissRecoversSender(t *testing.T) {
+	ctx, pool, _, coreDB := newTestPool(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+	writeTestSenderState(t, ctx, coreDB, pool.logger, sender, accounts.SerialiseV3(&account), 1)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	txn := types.MustSignNewTx(key, *types.LatestSignerForChainID(&pool.chainID), types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+	slot := encodeRemoteTxn(t, &TxnSlot{Txn: txn})
+
+	fetch := pool.p2pFetcher
+	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
+	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+	unwind.ChangeBatch[0].Txs = [][]byte{slot.Rlp}
+	require.NoError(t, fetch.handleStateChangesRequest(ctx, unwind))
+
+	restored, ok := pool.byHash[string(slot.IDHash[:])]
+	require.True(t, ok)
+	restoredSender, ok := pool.senders.senderID2Addr[restored.TxnSlot.SenderID]
+	require.True(t, ok)
+	require.Equal(t, sender, restoredSender)
+}
+
+func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	signer := *types.LatestSignerForChainID(uint256.NewInt(1))
+	invalidSlot := func() *TxnSlot {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		txn := types.MustSignNewTx(key, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+		txn.R.Clear()
+		return encodeRemoteTxn(t, &TxnSlot{Txn: txn})
+	}
+	bad1, bad2 := invalidSlot(), invalidSlot()
+	fixtures := TxnParseMainnetTests[:3]
+	caller := common.Address{0xca}
+
+	var hashes Hashes
+	for _, h := range [][]byte{
+		decodeHex(fixtures[0].IdHashStr), decodeHex(fixtures[1].IdHashStr), bad1.IDHash[:], bad2.IDHash[:], decodeHex(fixtures[2].IdHashStr),
+	} {
+		hashes = append(hashes, h...)
+	}
+	senders := make([]accounts.Address, 5)
+	senders[0] = accounts.InternAddress(caller)
+	pool := NewMockPool(ctrl)
+	pool.EXPECT().PooledSenders(hashes).Return(senders)
+
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, u256.N1, log.New())
+	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
+	batch.ChangeBatch[0].Txs = [][]byte{
+		decodeHex(fixtures[0].PayloadStr), decodeHex(fixtures[1].PayloadStr), bad1.Rlp, bad2.Rlp, decodeHex(fixtures[2].PayloadStr),
+	}
+	fetch.collectStateChangeTxns(batch)
+
+	expected := []struct {
+		hash   string
+		sender common.Address
+	}{
+		{fixtures[0].IdHashStr, caller},
+		{fixtures[1].IdHashStr, common.HexToAddress(fixtures[1].SenderStr)},
+		{fixtures[2].IdHashStr, common.HexToAddress(fixtures[2].SenderStr)},
+	}
+	require.Len(t, fetch.pendingTxnChanges, len(expected))
+	for i, want := range expected {
+		change := fetch.pendingTxnChanges[i]
+		require.Equal(t, decodeHex(want.hash), change.txn.IDHash[:])
+		require.Equal(t, want.sender, common.Address(change.sender))
+		gotSender, ok := change.txn.Txn.GetSender()
+		require.True(t, ok)
+		require.Equal(t, want.sender, gotSender.Value())
+	}
+	for _, dropped := range fetch.pendingTxnChanges[len(expected):cap(fetch.pendingTxnChanges)] {
+		require.Nil(t, dropped.txn)
+	}
+}
+
 func TestFetchDisconnectParksFrames(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
-	head.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -492,9 +638,8 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(12)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -507,11 +652,6 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
 	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 	unwind.ChangeBatch[0].BlockHeight = 11
-	unwind.ChangeBatch[0].SlotNumber = common.NewUint64(11)
-	unwind.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
-		StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(frame.frameValidation.RecentRoots[0].StorageKey)}},
-	}}
 	reads := 0
 	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
 		reads++
@@ -531,7 +671,7 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
 	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "recovery must retry the missed root change")
+	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
 	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 	require.Empty(t, pool.frameReservations)
 	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
@@ -560,6 +700,7 @@ func TestFetchStateChangeRecoveryUntilSuccess(t *testing.T) {
 			client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().MarkStateStale()
+			expectPooledSenderMisses(pool)
 			var heights []uint64
 			pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, batch *remoteproto.StateChangeBatch, _, _ TxnSlots, mined TxnSlots) error {
@@ -616,7 +757,7 @@ func TestFetchExpiredRefreshDoesNotApplyReceivedBatch(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		pool := NewMockPool(ctrl)
 		pool.EXPECT().MarkStateStale()
-		pool.EXPECT().RetainBogotaActivation(gomock.Any())
+		expectPooledSenderMisses(pool)
 		applied := 0
 		pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(context.Context, *remoteproto.StateChangeBatch, TxnSlots, TxnSlots, TxnSlots) error {
@@ -694,6 +835,7 @@ func TestFetchCoalescesSupersededStateChanges(t *testing.T) {
 			})
 		pool := NewMockPool(ctrl)
 		pool.EXPECT().MarkStateStale()
+		expectPooledSenderMisses(pool)
 		calls := uint64(0)
 		pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, batch *remoteproto.StateChangeBatch, unwind, unwindBlobs, mined TxnSlots) error {
@@ -876,6 +1018,7 @@ func TestFetchStateChangesUseLastTransactionDirection(t *testing.T) {
 					}}
 					original := proto.Clone(batch)
 					pool := NewMockPool(gomock.NewController(t))
+					expectPooledSenderMisses(pool)
 					pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 						func(_ context.Context, changes *remoteproto.StateChangeBatch, unwind, unwindBlobs, mined TxnSlots) error {
 							require.True(t, proto.Equal(original, changes), "state changes must remain in batch order")
@@ -2222,6 +2365,7 @@ func TestFetchSupersededChangesSurviveReconnect(t *testing.T) {
 			)
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().MarkStateStale().Times(2)
+			expectPooledSenderMisses(pool)
 			var recovered TxnSlots
 			pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, batch *remoteproto.StateChangeBatch, unwind, _, _ TxnSlots) error {

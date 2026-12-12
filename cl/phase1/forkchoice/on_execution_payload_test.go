@@ -54,6 +54,9 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -4512,6 +4515,76 @@ func TestExecutionPayloadUnauthenticatedBlobMismatchAllowsRetry(t *testing.T) {
 	require.True(t, f.IsPayloadVerified(beaconRoot))
 	require.True(t, graph.HasEnvelope(beaconRoot))
 	require.False(t, graph.invalid.Load())
+}
+
+type blobPurgeRecorder struct {
+	execmodule.ExecutionModule
+	hashes []common.Hash
+}
+
+func (r *blobPurgeRecorder) ScheduleBadBlockPurge(hash common.Hash, _ uint64) {
+	r.hashes = append(r.hashes, hash)
+}
+
+func newBlobPurgeTestClient(t *testing.T) (*execution_client.ExecutionClientDirect, *blobPurgeRecorder) {
+	t.Helper()
+	recorder := new(blobPurgeRecorder)
+	client, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, recorder, time.Second), nil)
+	require.NoError(t, err)
+	return client, recorder
+}
+
+func TestGloasBlobMismatchSchedulesPurge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		blobGas   uint64
+		wrongHash bool
+		wantPurge bool
+	}{
+		{name: "wrong commitments only", blobGas: misc.GetBlobGasUsed(1)},
+		{name: "wrong commitments and blob gas", wantPurge: true},
+		{name: "unverified execution hash", blobGas: misc.GetBlobGasUsed(1), wrongHash: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, blockState, block, envelope := validBlobEnvelopeFixture(t)
+			bid := block.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlobKzgCommitments.Append(new(cltypes.KZGCommitment))
+			payload := envelope.Message.Payload
+			payload.BlobGasUsed = tc.blobGas
+			rebindAdmissionPayload(t, blockState, block, envelope)
+			if tc.wrongHash {
+				payload.BlobGasUsed = 0
+			}
+			resignAdmissionEnvelope(t, cfg, blockState, envelope)
+			f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+			client, purges := newBlobPurgeTestClient(t)
+			f.engine = client
+			checkRejection := func(err error) {
+				t.Helper()
+				if tc.wrongHash {
+					require.ErrorContains(t, err, "mismatching hash")
+				} else {
+					require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+				}
+				if tc.wantPurge {
+					require.Equal(t, []common.Hash{payload.BlockHash}, purges.hashes)
+				} else {
+					require.Empty(t, purges.hashes)
+				}
+				purges.hashes = nil
+			}
+
+			requests := cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests)
+			status, err := f.NewPayloadWithAdmission(t.Context(), payload, &block.Block.ParentRoot, bid.VersionedHashes(), requests)
+			require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+			checkRejection(err)
+
+			err = f.OnExecutionPayload(t.Context(), envelope, false, true)
+			require.ErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
+			require.Equal(t, !tc.wrongHash, f.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot))
+			checkRejection(err)
+		})
+	}
 }
 
 func TestExecutionPayloadBlobCommitmentMismatchPreservesVerifiedSibling(t *testing.T) {

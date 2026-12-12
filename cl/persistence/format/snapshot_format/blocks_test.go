@@ -179,6 +179,20 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 	require.Equal(t, common.Hash{}, readBack.Block.Body.ExecutionPayload.BlockHash)
 }
 
+func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	frame := writeBlockFrame(t, block)
+	frame[0] = byte(clparams.HighestStateVersion + 1)
+
+	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
+	_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
+	_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
+}
+
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

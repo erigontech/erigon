@@ -176,7 +176,7 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// configured fork epoch.
 	gossipCfg := *cfg
 	cfg.GloasForkEpoch = 0
-	if c.Version() >= clparams.HezeVersion {
+	if c.Version().IsHezeLineage() {
 		cfg.HezeForkEpoch = 0
 	}
 

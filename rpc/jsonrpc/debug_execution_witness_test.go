@@ -1054,17 +1054,17 @@ func TestWitnessParentForAuRaGasLimit(t *testing.T) {
 	require.Nil(t, reader.GetHeaderByHash(header.Hash()))
 }
 
-func TestExecBlockStatelesslyEIP8253(t *testing.T) {
+func TestExecBlockStatelesslyBalancer(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		parentTime        uint64
-		before, wantNonce uint64
+		name        string
+		parentTime  uint64
+		wantRewrite bool
 	}{
-		{name: "activation", parentTime: 99, wantNonce: 1},
-		{name: "after activation", parentTime: 100, before: 2, wantNonce: 2},
+		{name: "activation", parentTime: 99, wantRewrite: true},
+		{name: "after activation", parentTime: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			witness, block, config := eip8253ReplayWitness(t, tc.parentTime, tc.before, tc.wantNonce)
+			witness, block, config := balancerReplayWitness(t, tc.parentTime, tc.wantRewrite)
 			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()))
 			require.NoError(t, err)
 			require.Equal(t, block.Root(), root)
@@ -1072,8 +1072,8 @@ func TestExecBlockStatelesslyEIP8253(t *testing.T) {
 	}
 }
 
-func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
-	witness, block, config := eip8253ReplayWitness(t, 99, 0, 1)
+func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
+	witness, block, config := balancerReplayWitness(t, 99, true)
 	parentNumber := block.NumberU64() - 1
 	parent := witness.headerByNumber[parentNumber]
 	parentAtWrongHeight := types.CopyHeader(parent)
@@ -1103,49 +1103,46 @@ func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
 	}
 }
 
-func eip8253ReplayWitness(t *testing.T, parentTime, beforeNonce, afterNonce uint64) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
+func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
 	t.Helper()
-	target := common.HexToAddress("0x8253")
+	target := common.HexToAddress("0xc0de")
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
 	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(100)
-	config.ZeroNonceStorageAccounts = []common.Address{target}
+	config.BalancerTime = common.NewUint64(100)
+	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
 
-	storage := trie.NewInMemoryTrie(nil)
-	key := common.Hash{1}
-	storage.Update(crypto.Keccak256(key[:]), []byte{42})
-	account := accounts.NewAccount()
-	account.Balance.SetUint64(100)
-	account.Nonce = beforeNonce
-	account.Root = storage.Hash()
-	prestate := trie.NewInMemoryTrie(nil)
+	rewriteAccount := accounts.NewAccount()
+	rewriteAccount.Balance.SetUint64(100)
+	stateTrie := trie.NewInMemoryTrie(nil)
 	addressHash := crypto.Keccak256(target[:])
-	prestate.UpdateAccount(addressHash, &account)
-	code := []byte{byte(vm.STOP)}
+	stateTrie.UpdateAccount(addressHash, &rewriteAccount)
 	requestContract := accounts.NewAccount()
 	requestContract.Nonce = 1
-	requestContract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	requestContract.CodeHash = code.Hash
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
 	} {
 		value := address.Value()
-		prestate.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
+		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
 	}
-	nodes, err := prestate.RLPEncode()
+	nodes, err := stateTrie.RLPEncode()
 	require.NoError(t, err)
-	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code}}
+	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
 	for _, node := range nodes {
 		witness.State = append(witness.State, node)
 	}
 
-	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: prestate.Hash()}
+	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: stateTrie.Hash()}
 	witness.headerByNumber = map[uint64]*types.Header{1: parent}
 
-	account.Nonce = afterNonce
-	prestate.UpdateAccount(addressHash, &account)
+	if wantRewrite {
+		rewriteAccount.CodeHash = code.Hash
+		stateTrie.UpdateAccount(addressHash, &rewriteAccount)
+	}
 	header := &types.Header{
 		Number: *uint256.NewInt(2), Time: parentTime + 1, ParentHash: parent.Hash(),
-		GasLimit: 30_000_000, Root: prestate.Hash(),
+		GasLimit: 30_000_000, Root: stateTrie.Hash(),
 	}
 	return witness, types.NewBlockWithHeader(header, nil), config
 }

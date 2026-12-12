@@ -1,0 +1,63 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package services
+
+import (
+	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+)
+
+func TestExecutionPayloadServiceBusyAdmissionFloodDoesNotFillPendingQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		blockRoot := common.Hash{1}
+		fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, 1)
+		owner, err := fcu.EnvelopeGossipAdmissions.Claim(t.Context(), blockRoot, 1)
+		require.NoError(t, err)
+		waiterDone := make(chan struct{})
+		go func() {
+			defer close(waiterDone)
+			token, err := fcu.EnvelopeGossipAdmissions.Claim(t.Context(), blockRoot, 1)
+			if err == nil {
+				fcu.EnvelopeGossipAdmissions.Finish(token, false)
+			}
+		}()
+		defer func() {
+			fcu.EnvelopeGossipAdmissions.Finish(owner, false)
+			<-waiterDone
+		}()
+		synctest.Wait()
+
+		for i := range maxPendingEnvelopes + 1 {
+			forged := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1)
+			forged.Message.Payload.GasUsed = uint64(i + 1)
+			err := service.ProcessMessage(t.Context(), nil, forged)
+			require.ErrorIs(t, err, ErrIgnore)
+		}
+		require.Zero(t, impl.pending.count.Load())
+		require.Zero(t, impl.pendingBytes.Load())
+
+		unknownRoot := common.Hash{2}
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, unknownRoot, 2)), ErrIgnore)
+		require.Equal(t, int32(1), impl.pending.count.Load())
+	})
+}

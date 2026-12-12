@@ -107,7 +107,7 @@ Proofs are then available for the blocks whose commitment history the node keeps
 
 | Parameter   | Type             | Description                                                                                       |
 | ----------- | ---------------- | ------------------------------------------------------------------------------------------------- |
-| requests    | OBJECT           | Maps each account address to an array of 32-byte storage slot keys (hex-encoded)                   |
+| requests    | OBJECT           | Maps each account address to an array of storage slot keys of up to 32 bytes (hex-encoded)        |
 | blockNumber | STRING or NUMBER | Optional. Block number, block hash or tag (`"latest"`, `"earliest"`, etc.). Defaults to `"latest"` |
 
 **Example**
