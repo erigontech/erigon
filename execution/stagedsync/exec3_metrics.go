@@ -445,7 +445,7 @@ type Progress struct {
 	prevExecutedBlockNum    int64
 	prevExecutedTxNum       uint64
 	prevExecutedGas         int64
-	prevKeptRuns            int64
+	prevExecCount           uint64
 	prevActivations         int64
 	prevTaskDuration        time.Duration
 	prevTaskReadDuration    time.Duration
@@ -455,7 +455,8 @@ type Progress struct {
 	prevTaskGas             int64
 	prevBlockCount          int64
 	prevBlockDuration       time.Duration
-	prevReruns              [rerunCauses]int64
+	prevAbortCount          uint64
+	prevInvalidCount        uint64
 	prevReadCount           int64
 	prevAccountReadCount    int64
 	prevStorageReadCount    int64
@@ -469,40 +470,6 @@ type Progress struct {
 	prevDomainMetrics       *kvmetrics.DomainMetrics
 	logPrefix               string
 	logger                  log.Logger
-}
-
-// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
-func (p *Progress) publishReruns(te *txExecutor) (execs uint64, curReruns [rerunCauses]int, repeats int) {
-	execMode := "other"
-	switch {
-	case te.isForkValidation:
-		execMode = "newpayload"
-	case te.isApplyingBlocks:
-		execMode = "applyingblocks"
-	}
-	kept := te.keptRuns.Load()
-	total := kept
-	for cause, reason := range rerunReasons {
-		reruns := te.reruns[cause].Load()
-		curReruns[cause] = int(reruns - p.prevReruns[cause])
-		p.prevReruns[cause] = reruns
-		repeats += curReruns[cause]
-		total += reruns
-		mxDiscardsTotal.WithLabelValues(execMode, reason).AddInt(curReruns[cause])
-	}
-	execs = uint64(kept-p.prevKeptRuns) + uint64(repeats)
-	p.prevKeptRuns = kept
-	mxExecsTotal.WithLabelValues(execMode).AddUint64(execs)
-	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
-	mxExecTriggers.SetInt(int(total))
-	return execs, curReruns, repeats
-}
-
-// FlushReruns publishes the re-run totals that accumulated after the last LogExecution.
-func (p *Progress) FlushReruns(te *txExecutor) {
-	p.logMu.Lock()
-	defer p.logMu.Unlock()
-	p.publishReruns(te)
 }
 
 func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
@@ -585,6 +552,9 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	uncommitedGas := uint64(te.executedGas.Load() - te.committedGas.Load())
 
+	execCount := uint64(te.execCount.Load())
+	abortCount := uint64(te.abortCount.Load())
+	invalidCount := uint64(te.invalidCount.Load())
 	readCount := te.readCount.Load()
 	writeCount := uint64(te.writeCount.Load())
 
@@ -594,11 +564,12 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 		readCount = totalReadCount
 	}
 
-	execDiff, curReruns, repeats := p.publishReruns(te)
+	execDiff := execCount - p.prevExecCount
 
+	repeats := max(int(execDiff)-max(int(te.lastExecutedTxNum.Load())-int(p.prevExecutedTxNum), 0), 0)
 	var repeatRatio float64
 
-	if execDiff > 0 {
+	if repeats > 0 {
 		repeatRatio = 100.0 * float64(repeats) / float64(execDiff)
 	}
 
@@ -618,8 +589,26 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxTaskMgasSec.Set(float64(curTaskGasPerSec / 1e6))
 	mxExecCPUs.Set(float64(curTaskDur) / float64(interval))
 
-	mxExecRepeats.SetInt(repeats)
+	abortDiff := abortCount - p.prevAbortCount
+	invalidDiff := invalidCount - p.prevInvalidCount
 
+	mxExecRepeats.SetInt(repeats)
+	execMode := "other"
+	switch {
+	case te.isForkValidation:
+		execMode = "newpayload"
+	case te.isApplyingBlocks:
+		execMode = "applyingblocks"
+	}
+	mxExecsTotal.WithLabelValues(execMode).AddUint64(execDiff)
+	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
+	mxDiscardsTotal.WithLabelValues(execMode, "abort").AddUint64(abortDiff)
+	mxDiscardsTotal.WithLabelValues(execMode, "invalid").AddUint64(invalidDiff)
+	mxExecTriggers.SetInt(int(execCount))
+
+	p.prevExecCount = execCount
+	p.prevAbortCount = abortCount
+	p.prevInvalidCount = invalidCount
 	p.prevReadCount = readCount
 	p.prevWriteCount = writeCount
 
@@ -662,9 +651,8 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 		execVals = []any{
 			"exec", common.PrettyCounter(execDiff),
 			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
-			"abort", common.PrettyCounter(curReruns[rerunAbort]),
-			"invalid", common.PrettyCounter(curReruns[rerunInvalid]),
-			"other", common.PrettyCounter(repeats - curReruns[rerunAbort] - curReruns[rerunInvalid]),
+			"abort", common.PrettyCounter(abortDiff),
+			"invalid", common.PrettyCounter(invalidDiff),
 			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
 			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
 			"tdur", common.Round(avgTaskDur, 0).String(),

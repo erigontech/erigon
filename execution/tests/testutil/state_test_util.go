@@ -439,6 +439,10 @@ func (t *StateTest) RunNoVerify(sd *execctx.SharedDomains, tx kv.TemporalRwTx, s
 	if err := statedb.WriteFlushedTo(writes, w); err != nil {
 		return nil, root, gasUsed, err
 	}
+	// Cross the production per-transaction boundary so the tx's logs fold into the
+	// block aggregate that LogsRlpHash/Logs read; without it a runner-built state
+	// reports an empty logs hash despite emitted logs.
+	statedb.EndTransaction()
 
 	return statedb, root, gasUsed, nil
 }
@@ -469,6 +473,11 @@ func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.Tempo
 	defer statedb.Close()
 	for addr, a := range alloc {
 		address := accounts.InternAddress(addr)
+		if len(a.Code) > 0 || len(a.Storage) > 0 {
+			if err := statedb.CreateAccount(address, true); err != nil {
+				return nil, err
+			}
+		}
 		if err := statedb.SetCode(address, a.Code, tracing.CodeChangeGenesis); err != nil {
 			return nil, err
 		}
@@ -486,11 +495,6 @@ func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.Tempo
 			key := accounts.InternKey(k)
 			val := uint256.NewInt(0).SetBytes(v[:])
 			if err := statedb.SetState(address, key, *val); err != nil {
-				return nil, err
-			}
-		}
-		if len(a.Code) > 0 || len(a.Storage) > 0 {
-			if err := statedb.SetIncarnation(address, state.FirstContractIncarnation); err != nil {
 				return nil, err
 			}
 		}
@@ -516,7 +520,6 @@ func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.Tempo
 	}
 	// The pre-state is in sd now: the caller's run reads it through r on a state of its own.
 	run := state.New(r).WithTxContext(blockNr, 0)
-	run.SetNoConflictDetection()
 	return run, nil
 }
 

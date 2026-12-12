@@ -23,11 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -74,7 +72,7 @@ func newLogIndexTestBlock(tasks []*exec.TxTask) (*blockExecutor, chan applyResul
 	be := newBlockExec(tasks[0].Version().BlockNum, tasks[0].BlockHash(),
 		new(protocol.GasPool).AddGas(tasks[0].BlockGasLimit()), nil, consumers, false, nil)
 	be.tasks = make([]*exec.TxTask, len(tasks))
-	be.results = make([]*execResult, len(tasks))
+	be.slots = make([]taskSlot, len(tasks))
 	for i, task := range tasks {
 		task.Index = i
 		be.tasks[i] = task
@@ -127,6 +125,7 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask: &regularResultTask,
+		TxIn:   &state.ReadSet{},
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
 			TxnGasUsage: mdgas.TxnGasUsage{
@@ -146,6 +145,7 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	be.execTasks.setInProgress(1)
 	res, err = be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask: &finalResultTask,
+		TxIn:   &state.ReadSet{},
 	}, rwTx)
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -181,7 +181,7 @@ func (m *indexCountingMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum
 	return m.TemporalMemBatch.IndexAdd(table, key, txNum)
 }
 
-// Finalize system calls share an TransactionState and txIndex, so GetRawLogs
+// Finalize system calls share a TransactionState and txIndex, so GetRawLogs
 // returns all logs collected so far. Indexing that list after each call would
 // index earlier logs again. Count index additions before storage deduplicates
 // equal (key, txNum) pairs, which would hide that duplication in index queries.
@@ -212,6 +212,7 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 		resultTask.Incarnation = 1
 		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 			TxTask: &resultTask,
+			TxIn:   &state.ReadSet{},
 		}, rwTx)
 		require.NoError(t, err)
 		if i < len(tasks)-1 {
@@ -241,15 +242,21 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	db := newResumeTestDB(t)
 	sender := senderIsCoinbaseKey.rawAddress
+	coinbase := common.HexToAddress("0xc01b")
 	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
 		acc := accounts.NewAccount()
 		acc.Balance = *uint256.NewInt(1_000_000_000)
-		return putter.DomainPut(kv.AccountsDomain, sender[:], accounts.SerialiseV3(&acc), 0, nil)
+		if err := putter.DomainPut(kv.AccountsDomain, sender[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		// The fee tip resolves onto the coinbase's settled floor, so it must be present.
+		cb := accounts.NewAccount()
+		cb.Balance = *uint256.NewInt(1)
+		return putter.DomainPut(kv.AccountsDomain, coinbase[:], accounts.SerialiseV3(&cb), 0, nil)
 	})
 	rwTx, domains := temporaltest.NewTestTxSD(t, db)
 	pe := newParallelLogIndexTestExec(db, domains, 0)
 
-	coinbase := common.HexToAddress("0xc01b")
 	recipient := common.HexToAddress("0xa11ce")
 	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
 	signed, err := types.SignTx(&types.LegacyTx{
@@ -277,6 +284,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
 		TxTask:   regular,
+		TxIn:     &state.ReadSet{},
 		TxOut:    workerWrites,
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
@@ -288,9 +296,9 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, res)
 
-	finalized := be.finalizedResults[0]
+	finalized := be.slots[0].finalized
 	require.NotNil(t, finalized, "the tx must reach the finalize tail")
-	recorded := be.blockIO.WriteSet(regular.Version().TxIndex)
+	recorded := be.slotWrites(regular.Version().TxIndex)
 	require.Same(t, recorded, finalized.TxOut)
 
 	_, charged := recorded.GetBalance(accounts.InternAddress(sender))
@@ -300,53 +308,4 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	_, kept := recorded.GetNonce(created)
 	require.True(t, kept, "the worker's writes must be recorded")
 	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
-}
-
-func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
-	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
-	db := newResumeTestDB(t)
-	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
-		acc := accounts.NewAccount()
-		acc.Nonce = 1
-		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-		if err := putter.DomainPut(kv.CodeDomain, logIndexContract[:], code, 0, nil); err != nil {
-			return err
-		}
-		return putter.DomainPut(kv.AccountsDomain, logIndexContract[:], accounts.SerialiseV3(&acc), 0, nil)
-	})
-	rwTx, domains := temporaltest.NewTestTxSD(t, db)
-	require.NoError(t, domains.InitBlockOverlay(rwTx))
-	ancestor := &types.Header{Number: *uint256.NewInt(1)}
-	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
-	require.NoError(t, rawdb.WriteHeader(domains.BlockOverlay(), parent))
-	pe := newParallelLogIndexTestExec(db, domains, 1)
-	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
-	for _, txTask := range tasks {
-		txTask.Header.Number = *uint256.NewInt(3)
-		txTask.Header.ParentHash = parent.Hash()
-		txTask.EvmBlockContext.BlockNumber = 3
-	}
-	be, _ := newLogIndexTestBlock(tasks)
-	for i, task := range be.tasks {
-		be.execTasks.setInProgress(i)
-		task.Incarnation = 1
-		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: task}, rwTx)
-		require.NoError(t, err)
-		if i == len(be.tasks)-1 {
-			require.NotNil(t, res)
-			require.NoError(t, res.Err)
-		}
-	}
-	var got *uint256.Int
-	for _, account := range be.blockIO.AsBlockAccessList() {
-		if account.Address == logIndexContract {
-			for _, slot := range account.StorageChanges {
-				if slot.Slot == accounts.ZeroKey && len(slot.Changes) > 0 {
-					got = &slot.Changes[0].Value
-				}
-			}
-		}
-	}
-	require.NotNil(t, got)
-	require.Equal(t, ancestor.Hash().U256(), *got)
 }

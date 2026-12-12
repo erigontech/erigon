@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -383,6 +383,13 @@ func newSimulator(
 // sanitizeSimulatedBlocks checks the integrity of the simulated input blocks, i.e. that block numbers and timestamps
 // are strictly increasing, setting default values when necessary. Gaps in block numbers are filled with empty blocks.
 // Note: this can modify BlockOverrides objects in simulated blocks.
+func nextTimestamp(prev uint64) (uint64, error) {
+	if prev > math.MaxUint64-timestampIncrement {
+		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
+	}
+	return prev + timestampIncrement, nil
+}
+
 func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]SimulatedBlock, error) {
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
@@ -445,14 +452,6 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		sanitizedBlocks = append(sanitizedBlocks, block)
 	}
 	return sanitizedBlocks, nil
-}
-
-func nextTimestamp(prev uint64) (uint64, error) {
-	t, overflow := math.SafeAdd(prev, timestampIncrement)
-	if overflow {
-		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
-	}
-	return t, nil
 }
 
 // makeHeaders makes Header objects with preliminary fields based on simulated blocks. Not all header fields are filled here:
@@ -877,9 +876,9 @@ func (s *simulator) simulateBlock(
 	// phase's writes reach the next through the version map and the state writer.
 	bs := state.NewBlockState(nil)
 
-	var balIO *state.VersionedIO
+	var balBuilder *state.BlockAccessListBuilder
 	if balMode {
-		balIO = &state.VersionedIO{}
+		balBuilder = state.NewBlockAccessListBuilder()
 	}
 	recordPhase := func(cur *state.TransactionState) error {
 		// The finalized writes carry the EIP-161 removals, so the next call reads them from the version map.
@@ -888,17 +887,13 @@ func (s *simulator) simulateBlock(
 			return err
 		}
 		if balMode {
-			cur.MergeTxIOInto(balIO, writes)
+			balBuilder.Add(balBuilder.Next(), *cur.Reads(), writes)
 		}
 		cur.FlushWritesToVersionMap(writes)
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		if balMode {
-			cur.ResetIO() // balIO keeps the read set
-		} else {
-			cur.ResetCallIO()
-		}
+		cur.ResetIO()
 		return nil
 	}
 
@@ -927,17 +922,17 @@ func (s *simulator) simulateBlock(
 	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
-		state.ReleasePooled(startState)
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
 	// Logs of the pre-execution system calls are not returned and must not take a log index.
 	startState.ResetLogs()
 	startState.EndTransaction()
 	if err := recordPhase(startState); err != nil {
-		state.ReleasePooled(startState)
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
-	state.ReleasePooled(startState)
+	state.ReleaseExec(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
@@ -949,7 +944,7 @@ func (s *simulator) simulateBlock(
 		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
-			state.ReleasePooled(callCur)
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
@@ -957,10 +952,10 @@ func (s *simulator) simulateBlock(
 		callResults = append(callResults, *callResult)
 		callCur.EndTransaction()
 		if err := recordPhase(callCur); err != nil {
-			state.ReleasePooled(callCur)
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
-		state.ReleasePooled(callCur)
+		state.ReleaseExec(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -975,13 +970,13 @@ func (s *simulator) simulateBlock(
 		}
 	}
 	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
-	defer state.ReleasePooled(endState)
+	defer state.ReleaseExec(endState)
 	if s.traceTransfers {
 		endState.SetHooks(vmConfig.Tracer)
 	}
 	if balMode {
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
-		endState.StartAccessRecording()
+		endState.StartAccessRecording(balMode)
 	}
 	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return systemCallCustom(contract, data, endState, header, false)
@@ -997,7 +992,7 @@ func (s *simulator) simulateBlock(
 	}
 	if balMode {
 		// FinalizeAndAssemble copied the header, so the hash must go on the block's own header.
-		balHash := balIO.AsBlockAccessList().Hash()
+		balHash := balBuilder.Build().Hash()
 		block.HeaderNoCopy().BlockAccessListHash = &balHash
 	}
 

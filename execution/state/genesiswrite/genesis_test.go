@@ -1172,12 +1172,12 @@ func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
 			allocA: {Balance: big.NewInt(5), Constructor: createChild(initcode)},
 			child:  {Constructor: constructor},
 		}
-		block, ts, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
+		block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
 		require.NoError(t, err)
-		defer ts.Close()
+		defer ibs.Close()
 		var slots [2]uint64
 		for i := range slots {
-			v, err := ts.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
+			v, err := ibs.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
 			require.NoError(t, err)
 			slots[i] = v.Uint64()
 		}

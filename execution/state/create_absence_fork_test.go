@@ -37,11 +37,12 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 			require.True(t, empty)
 
 			// tx0's writes flush: CREATE2 whose constructor self-destructed to
-			// itself. EIP-8246 preserves the balance; the worker flush carries no
-			// AddressPath cell, so only the destruct probe can reveal the account.
+			// itself. EIP-8246 preserves the balance; the recreated account record
+			// reveals the account to a reader that consumed its earlier absence.
+			recreated := &accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1_000_000), CodeHash: accounts.EmptyCodeHash}
+			writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, recreated, true)
 			writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, *uint256.NewInt(1_000_000), true)
 			writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, uint64(1), true)
-			writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, uint64(0), true)
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, true, true)
 			writeFor(vm, addr, CreateContractPath, accounts.NilKey, Version{TxIndex: 0, Incarnation: 0}, true, true)
 
@@ -61,9 +62,7 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 
 			diverged := ts.HadInvalidRead()
 			if !diverged {
-				io := NewVersionedIO(2)
-				io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ts.Reads())
-				diverged = vm.ValidateVersion(1, io, validateEqualVersion, false, "") != VersionValid
+				diverged = vm.ValidateReadSet(1, *ts.Reads(), validateEqualVersion, false, "") != VersionValid
 			}
 			require.True(t, diverged,
 				"consuming the account's absence and then adopting the flushed destruct forks the gas view from the state view")

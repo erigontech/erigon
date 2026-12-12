@@ -62,11 +62,10 @@ const (
 )
 
 const (
-	flagCommitted                  uint8 = 1 << 0 // the reverted value was already committed to state
-	flagSelfdestructPrev           uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
-	flagSelfdestructHadIncarnation uint8 = 1 << 2 // kindSelfdestruct: a versioned incarnation write predated the destruct
-	flagSelfdestructHadBalance     uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
-	flagBalanceDeleted             uint8 = 1 << 4
+	flagCommitted              uint8 = 1 << 0 // the reverted value was already committed to state
+	flagSelfdestructPrev       uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
+	flagSelfdestructHadBalance uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
+	flagBalanceDeleted         uint8 = 1 << 4
 )
 
 // journalExtra holds the fields needed only by the infrequent entry kinds,
@@ -75,7 +74,8 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
-	prevCode       accounts.Code        // kindCode
+	prevhash       accounts.CodeHash    // kindCode
+	prevcode       []byte               // kindCode
 	undoCodeChange func()
 }
 
@@ -83,8 +83,6 @@ type journalExtra struct {
 // Fields are reused across kinds: value holds the reverted uint256, aux the
 // reverted scalar (nonce/refund/log index/incarnation), flags the booleans,
 // extra only what the infrequent kinds need.
-// For code changes, aux holds the previous write's reason so a revert preserves
-// whether the BAL records a hash or inline bytecode.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey
@@ -199,17 +197,14 @@ func (j *journal) resetObjectChange(account accounts.Address, prevWrites *create
 	j.dirties[account]++
 }
 
-// selfdestructChange records a self-destruct, capturing the balance/incarnation
-// writes it overwrites so a revert can restore them (see the kindSelfdestruct revert).
-func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadIncarnation bool, prevIncarnation uint64, hadBalance, prevBalanceDeleted bool) {
+// selfdestructChange records a self-destruct, capturing the balance write it
+// overwrites so a revert can restore it (see the kindSelfdestruct revert).
+func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadBalance, prevBalanceDeleted bool) {
 	flags := commitFlag(wasCommitted)
 	if prev {
 		flags |= flagSelfdestructPrev
 	}
-	if hadIncarnation {
-		flags |= flagSelfdestructHadIncarnation
-	}
-	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, aux: prevIncarnation, flags: flags}
+	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, flags: flags}
 	if hadBalance {
 		e.flags |= flagSelfdestructHadBalance
 		if prevBalanceDeleted {
@@ -239,10 +234,10 @@ func (j *journal) storageChange(account accounts.Address, key accounts.StorageKe
 	j.dirties[account]++
 }
 
-func (j *journal) codeChange(account accounts.Address, prevCode accounts.Code, wasCommitted bool) *journalEntry {
+func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash accounts.CodeHash, wasCommitted bool) *journalEntry {
 	var extra *journalExtra // nil means the previous code was accounts.EmptyCode
-	if !prevCode.IsEmpty() || prevCode.Hash != accounts.EmptyCodeHash {
-		extra = &journalExtra{prevCode: prevCode}
+	if len(prevcode) != 0 || prevhash != accounts.EmptyCodeHash {
+		extra = &journalExtra{prevcode: prevcode, prevhash: prevhash}
 	}
 	j.push(journalEntry{kind: kindCode, account: account, flags: commitFlag(wasCommitted), extra: extra})
 	j.dirties[account]++
@@ -341,14 +336,6 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		} else {
 			s.writes.DelBalance(je.account)
 		}
-		// selfdestruct resets the incarnation cell to 0 on both paths. Restore
-		// it to its pre-destruct versioned value, or drop the write if the
-		// self-destruct created it.
-		if je.flags&flagSelfdestructHadIncarnation != 0 {
-			s.writes.updateIncarnation(je.account, je.aux)
-		} else {
-			s.writes.DelIncarnation(je.account)
-		}
 		return nil
 
 	case kindBalance:
@@ -368,13 +355,14 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		return nil
 
 	case kindCode:
-		prev := accounts.EmptyCode
+		prevcode, prevhash := []byte(nil), accounts.EmptyCodeHash
 		if je.extra != nil {
-			prev = je.extra.prevCode
+			prevcode, prevhash = je.extra.prevcode, je.extra.prevhash
 		}
 		// Restoring the transaction's original code can remove its pending code writes.
-		// Undoing that change must recreate the earlier writes.
-		s.writeCodeCells(je.account, prev, je.committed(), tracing.CodeChangeReason(je.aux))
+		// Undoing that change must recreate the earlier writes, so re-record the cells
+		// (writeCodeCells drops them again when the code is unchanged).
+		s.writeCodeCells(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode}, je.committed(), tracing.CodeChangeReason(je.aux))
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()
 		}

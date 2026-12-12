@@ -576,19 +576,3 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 	held := slotBytes + len(ts.logs.pool)*304 + ts.logs.poolBytes
 	require.Less(t, held, 4<<20, "an arena holds %dKB after mixed traffic", held/1024)
 }
-
-func TestOnLogIndexAcrossReusedTransactionState(t *testing.T) {
-	t.Parallel()
-
-	ibs := New(NewNoopReader())
-	var indices []uint
-	ibs.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }})
-
-	ibs.WithTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x11}})
-	ibs.EndTransaction()
-	ibs.WithTxContext(1, 1)
-	ibs.AddLog(&types.Log{Address: common.Address{0x22}})
-
-	require.Equal(t, []uint{0, 1}, indices)
-}

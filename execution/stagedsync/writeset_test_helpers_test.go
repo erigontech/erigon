@@ -29,7 +29,7 @@ func selfDestructBurnWrites(t *testing.T, addr accounts.Address, balance uint256
 }
 
 // countViewPath counts the writes a read-only WriteSetView yields for the given
-// path. The view exposes no AddressPath/CodeSizePath accessor, so those paths
+// path. The view exposes no ValuesPath/CodeSizePath accessor, so those paths
 // are structurally absent (count 0) — the field-level exclusion the old
 // Normalize did explicitly.
 func countViewPath(v state.WriteSetView, path state.AccountPath) int {
@@ -41,10 +41,6 @@ func countViewPath(v state.WriteSetView, path state.AccountPath) int {
 		}
 	case state.NoncePath:
 		for range v.Nonces() {
-			n++
-		}
-	case state.IncarnationPath:
-		for range v.Incarnations() {
 			n++
 		}
 	case state.CodeHashPath:
@@ -123,11 +119,6 @@ func (b *wsb) nonce(addr accounts.Address, ver state.Version, val uint64) *wsb {
 	return b
 }
 
-func (b *wsb) inc(addr accounts.Address, ver state.Version, val uint64) *wsb {
-	b.ws.SetIncarnation(addr, &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: addr, Path: state.IncarnationPath, Version: ver}, Val: val})
-	return b
-}
-
 func (b *wsb) codeHash(addr accounts.Address, ver state.Version, val accounts.CodeHash) *wsb {
 	b.ws.SetCodeHash(addr, &state.VersionedWrite[accounts.CodeHash]{WriteHeader: state.WriteHeader{Address: addr, Path: state.CodeHashPath, Version: ver}, Val: val})
 	return b
@@ -162,7 +153,7 @@ func (b *wsb) createContract(addr accounts.Address, ver state.Version, val bool)
 }
 
 func (b *wsb) addr(addr accounts.Address, ver state.Version, val *accounts.Account) *wsb {
-	b.ws.SetAddress(addr, &state.VersionedWrite[*accounts.Account]{WriteHeader: state.WriteHeader{Address: addr, Path: state.AddressPath, Version: ver}, Val: val})
+	b.ws.SetAccountValues(addr, state.NewAccountValuesWrite(addr, ver, val))
 	return b
 }
 
@@ -173,8 +164,6 @@ func testWriteSetInt(ws *state.WriteSet, addr accounts.Address, path state.Accou
 	switch path {
 	case state.NoncePath:
 		ws.SetNonce(addr, &state.VersionedWrite[uint64]{WriteHeader: h, Val: uint64(val)})
-	case state.IncarnationPath:
-		ws.SetIncarnation(addr, &state.VersionedWrite[uint64]{WriteHeader: h, Val: uint64(val)})
 	case state.StoragePath:
 		ws.SetStorage(addr, key, &state.VersionedWrite[uint256.Int]{WriteHeader: h, Val: *uint256.NewInt(uint64(val))})
 	default:

@@ -26,20 +26,20 @@ type readSetParentState struct {
 	storage  map[accounts.Address]map[accounts.StorageKey][]byte
 }
 
-func parentStateFromReads(io *state.VersionedIO) *readSetParentState {
+func parentStateFromReads(io state.TxIO) *readSetParentState {
 	p := &readSetParentState{accounts: map[accounts.Address]*accounts.Account{}, storage: map[accounts.Address]map[accounts.StorageKey][]byte{}}
-	for tx := -1; tx < io.Len()-1; tx++ {
-		reads := io.ReadSet(tx)
+	for e := range state.AllTxIO(io) {
+		reads := e.Reads
 		reads.RangeFullHeaders(func(addr accounts.Address, path state.AccountPath, key accounts.StorageKey, hdr state.ReadHeader) bool {
 			if hdr.Source != state.StorageRead {
 				return true
 			}
 			switch path {
-			case state.AddressPath:
+			case state.ValuesPath:
 				if _, ok := p.accounts[addr]; ok {
 					return true
 				}
-				r, _ := reads.GetAddress(addr)
+				r, _ := reads.GetAccountValues(addr)
 				var acc *accounts.Account
 				if r.Val != nil && !r.Val.IsNil() {
 					c := *r.Val.Account()

@@ -39,7 +39,7 @@ type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error
 // transaction, and finalize — and returns the versioned I/O its Block Access
 // List is built from.
 //
-// The caller provides a TransactionState whose state reader is positioned before the
+// The caller provides an ts whose state reader is positioned before the
 // block's init system call (history reader at txIndex -1) and which has a
 // VersionMap set so reads are recorded, mirroring the block builder. A failure
 // of the block wraps rules.ErrInvalidBlock; any other error is the node's.
@@ -55,9 +55,9 @@ func RederiveBlockAccessList(
 	withdrawals types.Withdrawals,
 	ts *state.TransactionState,
 	logger log.Logger,
-) (*state.VersionedIO, error) {
+) (*state.BlockAccessListBuilder, error) {
 	blockNum := header.Number.Uint64()
-	balIO := &state.VersionedIO{}
+	balBuilder := state.NewBlockAccessListBuilder()
 	var hashFn func(uint64) (common.Hash, error)
 	if getHeader != nil {
 		hashFn = protocol.GetHashFn(header, getHeader)
@@ -84,9 +84,9 @@ func RederiveBlockAccessList(
 	}
 	blockContext := protocol.NewEVMBlockContext(header, hashFn, engine, accounts.NilAddress, cfg)
 	blockRules := blockContext.Rules(cfg)
-	// record folds the phase that just ran into balIO and publishes its writes
-	// to the versionMap so the next phase observes them across the reset — the
-	// cross-tx carrier the parallel executor and block builder also use. Without
+	// record folds the phase that just ran into the block access list and publishes
+	// its writes to the versionMap so the next phase observes them across the reset —
+	// the cross-tx carrier the parallel executor and block builder also use. Without
 	// it a later tx's balance write (e.g. the accumulating coinbase fee) can't
 	// see the running value and the per-tx BAL change is lost.
 	record := func(cur *state.TransactionState) error {
@@ -94,7 +94,7 @@ func RederiveBlockAccessList(
 		if err != nil {
 			return err
 		}
-		cur.MergeTxIOInto(balIO, writes)
+		balBuilder.Add(balBuilder.Next(), *cur.Reads(), writes)
 		cur.FlushWritesToVersionMap(writes)
 		cur.ResetIO()
 		return nil
@@ -145,6 +145,6 @@ func RederiveBlockAccessList(
 	if err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}
-	finState.MergeTxIOInto(balIO, finalWrites)
-	return balIO, nil
+	balBuilder.Add(balBuilder.Next(), *finState.Reads(), finalWrites)
+	return balBuilder, nil
 }

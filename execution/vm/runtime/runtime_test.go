@@ -1050,9 +1050,9 @@ func runZeroValueSystemCall(t *testing.T, aura bool) (*state.TransactionState, t
 	require.Equal(t, 32, len(ret))
 	require.Equal(t, byte(0x42), ret[31])
 
-	var io state.VersionedIO
-	statedb.MergeTxIOInto(&io, statedb.Writes())
-	return statedb, io.AsBlockAccessList(), balChanges
+	b := state.NewBlockAccessListBuilder()
+	b.AddAt(statedb.Version().TxIndex, *statedb.Reads(), statedb.Writes())
+	return statedb, b.Build(), balChanges
 }
 
 // TestSystemCallZeroValueSkipsTransferChecks verifies that a system call

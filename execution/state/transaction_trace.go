@@ -32,8 +32,6 @@ type BalanceChange struct {
 
 // TransactionTrace exposes net changes from transaction prestate to ASSERT,
 // including payment escrow and nonce consumption, before final fee settlement.
-// Nonces contains account nonce changes. Consuming a keyed nonce writes to the
-// nonce manager's storage, so the change appears in Slots.
 // State tables are sorted by address (then key for storage); events keep emission order.
 type TransactionTrace struct {
 	Balances []BalanceChange
@@ -91,8 +89,8 @@ func (ctx *FrameContext) TransactionTrace(ts *TransactionState) (*TransactionTra
 		case kindCode:
 			if _, ok := codes[entry.account]; !ok {
 				hash := accounts.EmptyCodeHash
-				if entry.extra != nil && !entry.extra.prevCode.Hash.IsEmpty() {
-					hash = entry.extra.prevCode.Hash
+				if entry.extra != nil && !entry.extra.prevhash.IsEmpty() {
+					hash = entry.extra.prevhash
 				}
 				codes[entry.account] = hash
 			}

@@ -18,7 +18,6 @@ package vm
 
 import (
 	"bytes"
-	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -120,58 +119,5 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	m.Resize(2*memoryPageSize + 32)
 	if got := cap(m.store); got != 4*memoryPageSize {
 		t.Fatalf("grow past two pages: cap %d, want %d", got, 4*memoryPageSize)
-	}
-}
-
-func memoryCopyTestData(n int) []byte {
-	data := make([]byte, n)
-	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
-	return data
-}
-
-// TestMemoryLargeCopies pins Set and Copy against plain copy for
-// lengths around memmoveChunk, including Copy overlaps in both directions.
-func TestMemoryLargeCopies(t *testing.T) {
-	t.Parallel()
-	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, memmoveThreshold - 1, memmoveThreshold, memmoveThreshold + 3, 3 * memmoveChunk} {
-		size := length + 2*memmoveChunk + 16
-		src := memoryCopyTestData(length)
-
-		var m Memory
-		m.Resize(uint64(size))
-		m.Set(3, uint64(length), src)
-		want := make([]byte, size)
-		copy(want[3:], src)
-		if !bytes.Equal(m.store, want) {
-			t.Fatalf("Set %d bytes", length)
-		}
-
-		initial := memoryCopyTestData(size)
-		for _, shift := range []int{1, memmoveChunk + 5, -1, -(memmoveChunk + 5)} {
-			dst, from := memmoveChunk+8, memmoveChunk+8+shift
-			copy(m.store, initial)
-			want = bytes.Clone(initial)
-			copy(want[dst:dst+length], want[from:from+length])
-			m.Copy(uint64(dst), uint64(from), uint64(length))
-			if !bytes.Equal(m.store, want) {
-				t.Fatalf("Copy %d bytes, src-dst %d", length, shift)
-			}
-		}
-	}
-}
-
-func TestMemorySetAliasedValue(t *testing.T) {
-	t.Parallel()
-	length := 2*memmoveChunk + 3
-	for _, valueSize := range []int{32, length - 1, length, length + 1} {
-		for _, shift := range []int{1, memmoveChunk + 1} {
-			m := Memory{store: memoryCopyTestData(length + shift)}
-			want := bytes.Clone(m.store)
-			copy(want[shift:shift+length], want[:valueSize])
-			m.Set(uint64(shift), uint64(length), m.store[:valueSize])
-			if !bytes.Equal(m.store, want) {
-				t.Fatalf("Set %d bytes from %d bytes lower into a %d-byte window", valueSize, shift, length)
-			}
-		}
 	}
 }

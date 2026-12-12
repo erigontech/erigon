@@ -153,7 +153,6 @@ func TestReadRule_A3_EIP8246PreserveSuppressesCommittedFieldsAndStorage(t *testi
 	sd := Version{TxIndex: 0}
 	vm.WriteSelfDestruct(addr, sd, true, true)
 	vm.WriteBalance(addr, sd, *uint256.NewInt(100), true) // preserved (ValueChanged, not ValueDeleted)
-	vm.WriteIncarnation(addr, sd, 0, true)
 
 	vr := NewVersionedStateReader(1, ReadSet{}, vm, base)
 	acc, err := vr.ReadAccountData(addr)

@@ -295,7 +295,6 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 		if err := func() error {
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
 			defer state.ReleasePooled(cur)
-			cur.SetNoConflictDetection()
 			api.shareCodeByHash(cur)
 			var usage mdgas.TxnGasUsage
 			usage, txnErr = api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles, gp)
@@ -457,7 +456,6 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 
 	cur := state.AcquireExec(reader, ts.BlockState(), blockCtx.BlockNumber, txnIndex)
 	defer state.ReleasePooled(cur)
-	cur.SetNoConflictDetection()
 	api.shareCodeByHash(cur)
 
 	// The state is built from history at txnIndex, so the earlier transactions of
@@ -743,7 +741,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			}
 			txCtx = protocol.NewEVMTxContext(msg)
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
-			cur.SetNoConflictDetection()
 			txIndex++
 			txBlockCtx := blockCtx
 			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)

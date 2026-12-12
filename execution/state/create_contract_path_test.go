@@ -25,13 +25,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// CreateContractPath is not redundant with IncarnationPath: it is the signal a
-// contract (not a plain account) was created, and the apply path consumes it to
-// clear stale storage before re-creation (rw_v3 DomainDelPrefix, mirroring
-// Writer.CreateContract). This pins the distinct write-side signal — contract
-// creation records CreateContractPath, a plain account creation does not — so a
-// future "fold it into IncarnationPath" simplification can't silently drop the
-// storage-clear trigger.
+// CreateContractPath is the signal a contract (not a plain account) was created;
+// the apply path consumes it to clear stale storage before re-creation (rw_v3
+// DomainDelPrefix, mirroring Writer.CreateContract). This pins the distinct
+// write-side signal — contract creation records CreateContractPath, a plain
+// account creation does not.
 func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
@@ -44,9 +42,6 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	if _, ok := ts.writes.GetCreateContract(contract); !ok {
 		t.Fatal("contract creation must record CreateContractPath (drives apply-side storage clear)")
 	}
-	if _, ok := ts.writes.GetIncarnation(contract); !ok {
-		t.Fatal("contract creation also bumps IncarnationPath — the two are co-emitted, distinct signals")
-	}
 
 	plain := getAddress(2)
 	require.NoError(t, ts.CreateAccount(plain, false))
@@ -55,29 +50,29 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	}
 }
 
-// CreateAccount records its balance and incarnation reads only for conflict
-// detection; Reset turns detection back on.
-func TestNoConflictDetectionCreateAccountRecordsNoConflictReads(t *testing.T) {
+// A contract create stamps the authoritative incarnation onto the Address record.
+// A fresh account creates at incarnation 1 (prevInc 0 + 1).
+func TestCreateStampsIncarnationOnRecord(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	ts, vm := newNoMaterializeTS(NewNoopReader())
 	defer ts.Close()
-	conflictReads := func() (balance, incarnation bool) {
-		reads := ts.Reads()
-		_, balance = reads.GetBalance(addr)
-		_, incarnation = reads.GetIncarnation(addr)
-		return balance, incarnation
-	}
+	startNoMaterializeTx(ts, vm, 0)
+
+	require.NoError(t, ts.CreateAccount(addr, true))
+
+	vw, ok := ts.writes.GetAccountValues(addr)
+	require.True(t, ok, "contract create writes the Address record")
+	require.Equal(t, uint64(1), vw.Val.incarnation, "record carries the authoritative incarnation, not NewAccount's 0")
+}
+
+// CreateAccount records its pre-tx balance read so cross-tx creation clashes are detectable.
+func TestCreateAccountRecordsBalanceRead(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	defer ts.Close()
 
 	startNoMaterializeTx(ts, vm, 0)
-	ts.SetNoConflictDetection()
 	require.NoError(t, ts.CreateAccount(addr, true))
-	balance, incarnation := conflictReads()
-	require.False(t, balance, "no conflict detection records no balance read")
-	require.False(t, incarnation, "no conflict detection records no incarnation read")
-
-	startNoMaterializeTx(ts, vm, 0)
-	require.NoError(t, ts.CreateAccount(addr, true))
-	balance, incarnation = conflictReads()
-	require.True(t, balance, "after Reset the balance read is recorded again")
-	require.True(t, incarnation, "after Reset the incarnation read is recorded again")
+	_, balance := ts.Reads().GetBalance(addr)
+	require.True(t, balance, "createAccount records the pre-tx balance read for conflict detection")
 }

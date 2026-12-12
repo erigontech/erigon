@@ -144,7 +144,6 @@ func TestStateOverridesBalanceDecoding(t *testing.T) {
 
 func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	ts := state.New(reader)
-	ts.SetNoConflictDetection()
 	ts.WithTxContext(0, 0)
 	return ts
 }
@@ -308,7 +307,6 @@ func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 			addr := accounts.InternAddress(common.HexToAddress("0x0202"))
 			ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 			defer ts.Close()
-			ts.SetNoConflictDetection()
 			ts.WithTxContext(block, 0)
 			exists, err := ts.Exist(addr)
 			require.NoError(t, err)
@@ -332,7 +330,6 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			addr := accounts.InternAddress(common.HexToAddress("0x0203"))
 			ts := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 			defer ts.Close()
-			ts.SetNoConflictDetection()
 			rules := &chain.Rules{IsSpuriousDragon: true}
 
 			ts.WithTxContext(block, 0)

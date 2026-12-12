@@ -71,12 +71,11 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source     ReadSource
-	Version    Version
-	internal   bool // conflict-detection only; excluded from the block access list
-	fromRecord bool // a field read the account record served, as the field had no cell
-	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
-	accSource  AccountSource
+	Source    ReadSource
+	Version   Version
+	internal  bool // conflict-detection only; excluded from the block access list
+	wiped     bool // a balance read of the zero a destruct left, at the destruct's version
+	accSource AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -87,7 +86,7 @@ type VersionedRead[T any] struct {
 	Val T
 }
 
-// AccountView abstracts the AddressPath read's account payload so the read
+// AccountView abstracts the ValuesPath read's account payload so the read
 // can be backed by an already-materialised account today and, later, by a
 // versionMap cell without changing consumers.  Scoped to the read path —
 // deliberately not the package-wide accounts.Account.
@@ -113,19 +112,19 @@ func NewAccountView(acc *accounts.Account) AccountView { return concreteAccountV
 // non-storage probes to a single map lookup.  All maps are lazily allocated
 // on first write.
 type ReadSet struct {
-	address        map[accounts.Address]VersionedRead[AccountView]
+	accountValues  map[accounts.Address]VersionedRead[AccountView]
 	balance        map[accounts.Address]VersionedRead[uint256.Int]
 	nonce          map[accounts.Address]VersionedRead[uint64]
-	incarnation    map[accounts.Address]VersionedRead[uint64]
 	selfDestruct   map[accounts.Address]VersionedRead[bool]
 	createContract map[accounts.Address]VersionedRead[bool]
 	code           map[accounts.Address]VersionedRead[accounts.Code]
 	codeHash       map[accounts.Address]VersionedRead[accounts.CodeHash]
 	codeSize       map[accounts.Address]VersionedRead[int]
 	storage        map[accounts.Address]map[accounts.StorageKey]VersionedRead[uint256.Int]
-	// slotMapPeak is the most slots each kept storage map has held: a cleared
-	// map keeps the buckets it grew.
-	slotMapPeak map[accounts.Address]int
+	// spareSlotMaps holds cleared per-address slot maps harvested on reuse, so a new
+	// address reuses one instead of allocating. Address-decoupled: the keyed keep only
+	// helped a recurring address, but the executor churns through fresh addresses.
+	spareSlotMaps []map[accounts.StorageKey]VersionedRead[uint256.Int]
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
@@ -134,7 +133,7 @@ type ReadSet struct {
 }
 
 func (s *ReadSet) entries() int {
-	n := len(s.address) + len(s.balance) + len(s.nonce) + len(s.incarnation) + len(s.selfDestruct) +
+	n := len(s.accountValues) + len(s.balance) + len(s.nonce) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
 	// Slots, not addresses: one contract's slot map is what a reused set keeps,
 	// and a map never shrinks back.
@@ -144,49 +143,122 @@ func (s *ReadSet) entries() int {
 	return n
 }
 
+// The executor holds one read-set per transaction in its task slots until the block is applied.
+// A read-set keeps a per-path map set and a spare-slot-map free-list, so GC draining a plain
+// sync.Pool rebuilds those; a plain channel free-list pins its high-water forever. As with the
+// version map: a small hot set survives GC for the low-concurrency reuse gap, and overflow spills
+// to a sync.Pool whose GC reclamation amortizes bursts (many RPC/exec instances) across time.
+var (
+	readSetHot  = make(chan *ReadSet, readSetHotCap)
+	readSetPool = sync.Pool{New: func() any { return &ReadSet{} }}
+)
+
+const readSetHotCap = 64
+
+// AcquireReadSet borrows a cleared read-set from the hot set, else the sync.Pool.
+func AcquireReadSet() *ReadSet {
+	select {
+	case rs := <-readSetHot:
+		return rs
+	default:
+		return readSetPool.Get().(*ReadSet)
+	}
+}
+
+// RecycleReadSet returns a read-set once the executor is done with it: to the hot set, else the
+// sync.Pool where GC can reclaim it.
+func RecycleReadSet(rs *ReadSet) {
+	if rs == nil {
+		return
+	}
+	// A read-set that grew huge keeps its per-path maps' backing capacity through
+	// clearForReuse (clear keeps the buckets), so pinning it in the hot channel leaks
+	// that memory. Drop oversized sets, matching resetForPool's cap.
+	if rs.entries() > maxPooledEntries {
+		return
+	}
+	rs.clearForReuse()
+	select {
+	case readSetHot <- rs:
+	default:
+		readSetPool.Put(rs)
+	}
+}
+
+// writeSetPool backs the executor's write-set component. FinalizedWrites detaches a
+// committable write-set that escapes into the task result (result.TxOut / slot.writes)
+// and is returned once the block is applied, so the set and its per-path VWs cycle
+// through the pools rather than being reallocated per tx.
+var writeSetPool = sync.Pool{New: func() any { return &WriteSet{} }}
+
+// AcquireWriteSet borrows a cleared write-set from the pool.
+func AcquireWriteSet() *WriteSet { return writeSetPool.Get().(*WriteSet) }
+
+// RecycleWriteSet returns a write-set to the pool once the executor is done with it,
+// releasing its VWs and per-path maps back to their pools first.
+func RecycleWriteSet(ws *WriteSet) {
+	if ws == nil {
+		return
+	}
+	ws.ReleaseAndReset()
+	writeSetPool.Put(ws)
+}
+
 func (s *ReadSet) clearForReuse() {
-	clear(s.address)
+	clear(s.accountValues)
 	clear(s.balance)
 	clear(s.nonce)
-	clear(s.incarnation)
 	clear(s.selfDestruct)
 	clear(s.createContract)
 	clear(s.code)
 	clear(s.codeHash)
 	clear(s.codeSize)
-	// Keep the per-address slot maps: a call that reads one contract's slots
-	// would otherwise regrow its map from scratch on every later call. Only
-	// this call's contracts stay, or a run of calls on different contracts
-	// would pin a map each while every entries() count looked small.
-	if len(s.storage) <= maxReusedStorageAddrs {
-		held := 0
-		for addr, inner := range s.storage {
-			if len(inner) == 0 {
-				delete(s.storage, addr)
-				delete(s.slotMapPeak, addr)
-				continue
-			}
-			if s.slotMapPeak == nil {
-				s.slotMapPeak = make(map[accounts.Address]int, len(s.storage))
-			}
-			peak := max(s.slotMapPeak[addr], len(inner))
-			s.slotMapPeak[addr] = peak
-			held += peak
-			clear(inner)
-		}
-		if held > maxPooledEntries {
-			s.storage, s.slotMapPeak = nil, nil
-		}
+	// Harvest the per-address slot maps into the free-list so the next tx's fresh
+	// addresses reuse them instead of allocating. The outer map is kept (emptied)
+	// unless it grew large enough that its buckets are worth dropping.
+	preAddrs := len(s.storage)
+	for _, inner := range s.storage {
+		s.recycleSlotMap(inner)
+	}
+	if preAddrs > maxReusedStorageAddrs {
+		s.storage = nil
 	} else {
-		// Nil, not cleared: a cleared map keeps the buckets those addresses grew.
-		s.storage, s.slotMapPeak = nil, nil
+		clear(s.storage)
 	}
 	s.access = nil
 }
 
-// maxReusedStorageAddrs bounds how many per-address slot maps a reused read set
-// keeps; past it the outer map is dropped with them.
+// maxReusedStorageAddrs bounds how large the outer storage map may grow before a
+// reuse drops its buckets.
 const maxReusedStorageAddrs = 64
+
+// maxSpareSlotMaps caps the free-list length; maxReusedSlotMapSlots drops a map
+// that grew past it rather than pinning its buckets.
+const (
+	maxSpareSlotMaps      = 64
+	maxReusedSlotMapSlots = 256
+)
+
+// recycleSlotMap clears inner and returns it to the free-list, dropping it when
+// it grew too large or the list is full.
+func (s *ReadSet) recycleSlotMap(inner map[accounts.StorageKey]VersionedRead[uint256.Int]) {
+	if len(inner) > maxReusedSlotMapSlots || len(s.spareSlotMaps) >= maxSpareSlotMaps {
+		return
+	}
+	clear(inner)
+	s.spareSlotMaps = append(s.spareSlotMaps, inner)
+}
+
+// takeSlotMap returns a cleared slot map from the free-list or a fresh one.
+func (s *ReadSet) takeSlotMap() map[accounts.StorageKey]VersionedRead[uint256.Int] {
+	if n := len(s.spareSlotMaps); n > 0 {
+		m := s.spareSlotMaps[n-1]
+		s.spareSlotMaps[n-1] = nil
+		s.spareSlotMaps = s.spareSlotMaps[:n-1]
+		return m
+	}
+	return make(map[accounts.StorageKey]VersionedRead[uint256.Int])
+}
 
 func readSetPut[T any](m *map[accounts.Address]VersionedRead[T], addr accounts.Address, tr VersionedRead[T]) {
 	if *m == nil {
@@ -195,8 +267,8 @@ func readSetPut[T any](m *map[accounts.Address]VersionedRead[T], addr accounts.A
 	(*m)[addr] = tr
 }
 
-func (s *ReadSet) SetAddress(addr accounts.Address, tr VersionedRead[AccountView]) {
-	readSetPut(&s.address, addr, tr)
+func (s *ReadSet) SetAccountValues(addr accounts.Address, tr VersionedRead[AccountView]) {
+	readSetPut(&s.accountValues, addr, tr)
 }
 
 func (s *ReadSet) SetBalance(addr accounts.Address, tr VersionedRead[uint256.Int]) {
@@ -205,10 +277,6 @@ func (s *ReadSet) SetBalance(addr accounts.Address, tr VersionedRead[uint256.Int
 
 func (s *ReadSet) SetNonce(addr accounts.Address, tr VersionedRead[uint64]) {
 	readSetPut(&s.nonce, addr, tr)
-}
-
-func (s *ReadSet) SetIncarnation(addr accounts.Address, tr VersionedRead[uint64]) {
-	readSetPut(&s.incarnation, addr, tr)
 }
 
 func (s *ReadSet) SetSelfDestruct(addr accounts.Address, tr VersionedRead[bool]) {
@@ -237,14 +305,14 @@ func (s *ReadSet) SetStorage(addr accounts.Address, key accounts.StorageKey, tr 
 	}
 	inner := s.storage[addr]
 	if inner == nil {
-		inner = make(map[accounts.StorageKey]VersionedRead[uint256.Int])
+		inner = s.takeSlotMap()
 		s.storage[addr] = inner
 	}
 	inner[key] = tr
 }
 
-func (s *ReadSet) GetAddress(addr accounts.Address) (VersionedRead[AccountView], bool) {
-	tr, ok := s.address[addr]
+func (s *ReadSet) GetAccountValues(addr accounts.Address) (VersionedRead[AccountView], bool) {
+	tr, ok := s.accountValues[addr]
 	return tr, ok
 }
 
@@ -255,11 +323,6 @@ func (s *ReadSet) GetBalance(addr accounts.Address) (VersionedRead[uint256.Int],
 
 func (s *ReadSet) GetNonce(addr accounts.Address) (VersionedRead[uint64], bool) {
 	tr, ok := s.nonce[addr]
-	return tr, ok
-}
-
-func (s *ReadSet) GetIncarnation(addr accounts.Address) (VersionedRead[uint64], bool) {
-	tr, ok := s.incarnation[addr]
 	return tr, ok
 }
 
@@ -303,17 +366,14 @@ func (s *ReadSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (Ve
 // type leaking into the probe.
 func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey) (ReadHeader, bool) {
 	switch path {
-	case AddressPath:
-		tr, ok := s.address[addr]
+	case ValuesPath:
+		tr, ok := s.accountValues[addr]
 		return tr.ReadHeader, ok
 	case BalancePath:
 		tr, ok := s.balance[addr]
 		return tr.ReadHeader, ok
 	case NoncePath:
 		tr, ok := s.nonce[addr]
-		return tr.ReadHeader, ok
-	case IncarnationPath:
-		tr, ok := s.incarnation[addr]
 		return tr.ReadHeader, ok
 	case SelfDestructPath:
 		tr, ok := s.selfDestruct[addr]
@@ -345,16 +405,13 @@ func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key account
 // A whole-account lifecycle write depends on such a reader regardless of which field
 // it read (see HasReadDep / AffectsAccountLifecycle).
 func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
-	if _, ok := s.address[addr]; ok {
+	if _, ok := s.accountValues[addr]; ok {
 		return true
 	}
 	if _, ok := s.balance[addr]; ok {
 		return true
 	}
 	if _, ok := s.nonce[addr]; ok {
-		return true
-	}
-	if _, ok := s.incarnation[addr]; ok {
 		return true
 	}
 	if _, ok := s.selfDestruct[addr]; ok {
@@ -372,8 +429,10 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	// A reused read set keeps empty slot maps; only a slot in one is a read.
-	return len(s.storage[addr]) > 0
+	if _, ok := s.storage[addr]; ok {
+		return true
+	}
+	return false
 }
 
 // setHeader records a header-only read (zero value) at (addr, path, key).
@@ -382,14 +441,12 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 // consulted there (it was zero in the legacy VersionedRead path too).
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
 	switch path {
-	case AddressPath:
-		s.SetAddress(addr, VersionedRead[AccountView]{hdr, nil})
+	case ValuesPath:
+		s.SetAccountValues(addr, VersionedRead[AccountView]{hdr, nil})
 	case BalancePath:
 		s.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader: hdr})
 	case NoncePath:
 		s.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
-	case IncarnationPath:
-		s.SetIncarnation(addr, VersionedRead[uint64]{ReadHeader: hdr})
 	case SelfDestructPath:
 		s.SetSelfDestruct(addr, VersionedRead[bool]{ReadHeader: hdr})
 	case CreateContractPath:
@@ -420,10 +477,9 @@ func scanAddrPath[T any](m map[accounts.Address]VersionedRead[T], addr accounts.
 // and a pointer to the mutable header.  Any header mutation is written back
 // into the map.  Returns the number of entries visited.
 func (s *ReadSet) ScanAddr(addr accounts.Address, fn func(path AccountPath, key accounts.StorageKey, hdr *ReadHeader)) int {
-	n := scanAddrPath(s.address, addr, AddressPath, fn) +
+	n := scanAddrPath(s.accountValues, addr, ValuesPath, fn) +
 		scanAddrPath(s.balance, addr, BalancePath, fn) +
 		scanAddrPath(s.nonce, addr, NoncePath, fn) +
-		scanAddrPath(s.incarnation, addr, IncarnationPath, fn) +
 		scanAddrPath(s.selfDestruct, addr, SelfDestructPath, fn) +
 		scanAddrPath(s.createContract, addr, CreateContractPath, fn) +
 		scanAddrPath(s.code, addr, CodePath, fn) +
@@ -441,16 +497,13 @@ func (s *ReadSet) ScanAddr(addr accounts.Address, fn func(path AccountPath, key 
 
 // hasAddr reports whether any path has an entry for addr.
 func (s *ReadSet) hasAddr(addr accounts.Address) bool {
-	if _, ok := s.address[addr]; ok {
+	if _, ok := s.accountValues[addr]; ok {
 		return true
 	}
 	if _, ok := s.balance[addr]; ok {
 		return true
 	}
 	if _, ok := s.nonce[addr]; ok {
-		return true
-	}
-	if _, ok := s.incarnation[addr]; ok {
 		return true
 	}
 	if _, ok := s.selfDestruct[addr]; ok {
@@ -468,15 +521,15 @@ func (s *ReadSet) hasAddr(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	return len(s.storage[addr]) > 0
+	_, ok := s.storage[addr]
+	return ok
 }
 
 // Delete removes every path entry for addr.
 func (s *ReadSet) Delete(addr accounts.Address) {
-	delete(s.address, addr)
+	delete(s.accountValues, addr)
 	delete(s.balance, addr)
 	delete(s.nonce, addr)
-	delete(s.incarnation, addr)
 	delete(s.selfDestruct, addr)
 	delete(s.createContract, addr)
 	delete(s.code, addr)
@@ -488,7 +541,7 @@ func (s *ReadSet) Delete(addr accounts.Address) {
 // Len returns the total entry count across all paths.  Value receiver so it
 // can be called on a function-returned read set directly.
 func (s ReadSet) Len() int {
-	n := len(s.address) + len(s.balance) + len(s.nonce) + len(s.incarnation) +
+	n := len(s.accountValues) + len(s.balance) + len(s.nonce) +
 		len(s.selfDestruct) + len(s.createContract) +
 		len(s.code) + len(s.codeHash) + len(s.codeSize)
 	for _, inner := range s.storage {
@@ -499,17 +552,14 @@ func (s ReadSet) Len() int {
 
 // mergeFrom copies every entry of src into s, overwriting on collision.
 func (s *ReadSet) mergeFrom(src ReadSet) {
-	for a, tr := range src.address {
-		readSetPut(&s.address, a, tr)
+	for a, tr := range src.accountValues {
+		readSetPut(&s.accountValues, a, tr)
 	}
 	for a, tr := range src.balance {
 		readSetPut(&s.balance, a, tr)
 	}
 	for a, tr := range src.nonce {
 		readSetPut(&s.nonce, a, tr)
-	}
-	for a, tr := range src.incarnation {
-		readSetPut(&s.incarnation, a, tr)
 	}
 	for a, tr := range src.selfDestruct {
 		readSetPut(&s.selfDestruct, a, tr)
@@ -556,17 +606,14 @@ func (s *ReadSet) MergeFrom(o ReadSet) {
 // TraceReads prints every read in path-major order, prefixed.  Debug only —
 // keeps the per-path iteration inside this package.
 func (s ReadSet) TraceReads(prefix string) {
-	for addr, tr := range s.address {
-		fmt.Println(prefix, "RD", traceReadStr(addr, AddressPath, accounts.NilKey, tr.ReadHeader, accountViewString(tr.Val)))
+	for addr, tr := range s.accountValues {
+		fmt.Println(prefix, "RD", traceReadStr(addr, ValuesPath, accounts.NilKey, tr.ReadHeader, accountViewString(tr.Val)))
 	}
 	for addr, tr := range s.balance {
 		fmt.Println(prefix, "RD", traceReadStr(addr, BalancePath, accounts.NilKey, tr.ReadHeader, valueString(BalancePath, tr.Val)))
 	}
 	for addr, tr := range s.nonce {
 		fmt.Println(prefix, "RD", traceReadStr(addr, NoncePath, accounts.NilKey, tr.ReadHeader, valueString(NoncePath, tr.Val)))
-	}
-	for addr, tr := range s.incarnation {
-		fmt.Println(prefix, "RD", traceReadStr(addr, IncarnationPath, accounts.NilKey, tr.ReadHeader, valueString(IncarnationPath, tr.Val)))
 	}
 	for addr, tr := range s.selfDestruct {
 		fmt.Println(prefix, "RD", traceReadStr(addr, SelfDestructPath, accounts.NilKey, tr.ReadHeader, valueString(SelfDestructPath, tr.Val)))
@@ -613,10 +660,9 @@ func eachHeaderOf[T any](m map[accounts.Address]VersionedRead[T], yield func(Rea
 // EachHeader visits the type-agnostic header of every read; the callback
 // returns false to stop early.
 func (s ReadSet) EachHeader(yield func(ReadHeader) bool) {
-	if !eachHeaderOf(s.address, yield) ||
+	if !eachHeaderOf(s.accountValues, yield) ||
 		!eachHeaderOf(s.balance, yield) ||
 		!eachHeaderOf(s.nonce, yield) ||
-		!eachHeaderOf(s.incarnation, yield) ||
 		!eachHeaderOf(s.selfDestruct, yield) ||
 		!eachHeaderOf(s.createContract, yield) ||
 		!eachHeaderOf(s.code, yield) ||
@@ -638,8 +684,8 @@ func (s ReadSet) EachHeader(yield func(ReadHeader) bool) {
 // caller can build a reverse (key -> readers) index. Callback returns false to
 // stop early.
 func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, accounts.StorageKey, ReadHeader) bool) {
-	for a, tr := range s.address {
-		if !yield(a, AddressPath, accounts.StorageKey{}, tr.ReadHeader) {
+	for a, tr := range s.accountValues {
+		if !yield(a, ValuesPath, accounts.StorageKey{}, tr.ReadHeader) {
 			return
 		}
 	}
@@ -650,11 +696,6 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 	}
 	for a, tr := range s.nonce {
 		if !yield(a, NoncePath, accounts.StorageKey{}, tr.ReadHeader) {
-			return
-		}
-	}
-	for a, tr := range s.incarnation {
-		if !yield(a, IncarnationPath, accounts.StorageKey{}, tr.ReadHeader) {
 			return
 		}
 	}
@@ -692,14 +733,18 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 	}
 }
 
-// WriteHeader holds the metadata shared by all types of versioned write.
+// WriteHeader is the type-agnostic part of a versioned write: address,
+// path, optional storage key and tx-version.
+// Shared across every per-path write via embedding in VersionedWrite[T].
 type WriteHeader struct {
-	Address    accounts.Address
-	Key        accounts.StorageKey
-	Version    Version
-	Path       AccountPath
-	CodeReason tracing.CodeChangeReason // For CodePath, determines how the BAL represents the write.
-	valStatus  valueStatus
+	Address   accounts.Address
+	Key       accounts.StorageKey
+	Version   Version
+	Path      AccountPath
+	valStatus valueStatus
+	// spec:BAL.CodeMode (spec/cellstore/CellStore.lean) — the operating mode of a CodePath write:
+	// adoption records the hash, a normal write records the bytecode.
+	CodeReason tracing.CodeChangeReason
 }
 
 func (h WriteHeader) String() string {
@@ -723,7 +768,7 @@ type VersionedWrite[T any] struct {
 	Val   T
 	orig  T
 	cell  *WriteCell[T]
-	entry *AddressEntry
+	entry *AccountEntry
 }
 
 // prevFromRecord returns the slot's value before this write, empty if it had none, or nil when
@@ -737,11 +782,20 @@ func prevFromRecord(w *VersionedWrite[uint256.Int]) []byte {
 	return w.orig.Bytes()
 }
 
-func (w *VersionedWrite[T]) bind(e *AddressEntry, c *WriteCell[T]) { w.cell, w.entry = c, e }
+func (w *VersionedWrite[T]) bind(e *AccountEntry, c *WriteCell[T]) { w.cell, w.entry = c, e }
 
 func cloneVW[T any](w *VersionedWrite[T]) *VersionedWrite[T] {
 	c := *w
 	return &c
+}
+
+// clonePooled is cloneVW drawing the copy from a typed pool, so a Snapshot that
+// escapes into the task result and is later recycled returns its VWs to the pools
+// rather than being GC'd.
+func clonePooled[T any](w *VersionedWrite[T], get func() *VersionedWrite[T]) *VersionedWrite[T] {
+	c := get()
+	*c = *w
+	return c
 }
 
 func (w *VersionedWrite[T]) String() string {
@@ -752,37 +806,23 @@ func (w *VersionedWrite[T]) String() string {
 // returns every VW to its pool at tx-finalize. Slice-valued payloads (CodePath)
 // have their Val cleared on release to avoid pinning external memory.
 var (
-	vwPoolAddress        = sync.Pool{New: func() any { return &VersionedWrite[*accounts.Account]{} }}
-	vwPoolBalance        = sync.Pool{New: func() any { return &VersionedWrite[uint256.Int]{} }}
-	vwPoolNonce          = sync.Pool{New: func() any { return &VersionedWrite[uint64]{} }}
-	vwPoolIncarnation    = sync.Pool{New: func() any { return &VersionedWrite[uint64]{} }}
-	vwPoolSelfDestruct   = sync.Pool{New: func() any { return &VersionedWrite[bool]{} }}
-	vwPoolCreateContract = sync.Pool{New: func() any { return &VersionedWrite[bool]{} }}
-	vwPoolCode           = sync.Pool{New: func() any { return &VersionedWrite[accounts.Code]{} }}
-	vwPoolCodeHash       = sync.Pool{New: func() any { return &VersionedWrite[accounts.CodeHash]{} }}
-	vwPoolCodeSize       = sync.Pool{New: func() any { return &VersionedWrite[int]{} }}
-	vwPoolStorage        = sync.Pool{New: func() any { return &VersionedWrite[uint256.Int]{} }}
+	vwPoolAddress  = sync.Pool{New: func() any { return &VersionedWrite[accountValues]{} }}
+	vwPoolBalance  = sync.Pool{New: func() any { return &VersionedWrite[uint256.Int]{} }}
+	vwPoolNonce    = sync.Pool{New: func() any { return &VersionedWrite[uint64]{} }}
+	vwPoolCode     = sync.Pool{New: func() any { return &VersionedWrite[accounts.Code]{} }}
+	vwPoolCodeHash = sync.Pool{New: func() any { return &VersionedWrite[accounts.CodeHash]{} }}
+	vwPoolCodeSize = sync.Pool{New: func() any { return &VersionedWrite[int]{} }}
+	vwPoolStorage  = sync.Pool{New: func() any { return &VersionedWrite[uint256.Int]{} }}
 )
 
-func getVWAddress() *VersionedWrite[*accounts.Account] {
-	return vwPoolAddress.Get().(*VersionedWrite[*accounts.Account])
+func getVWAccountValues() *VersionedWrite[accountValues] {
+	return vwPoolAddress.Get().(*VersionedWrite[accountValues])
 }
 
 func getVWBalance() *VersionedWrite[uint256.Int] {
 	return vwPoolBalance.Get().(*VersionedWrite[uint256.Int])
 }
 func getVWNonce() *VersionedWrite[uint64] { return vwPoolNonce.Get().(*VersionedWrite[uint64]) }
-func getVWIncarnation() *VersionedWrite[uint64] {
-	return vwPoolIncarnation.Get().(*VersionedWrite[uint64])
-}
-
-func getVWSelfDestruct() *VersionedWrite[bool] {
-	return vwPoolSelfDestruct.Get().(*VersionedWrite[bool])
-}
-
-func getVWCreateContract() *VersionedWrite[bool] {
-	return vwPoolCreateContract.Get().(*VersionedWrite[bool])
-}
 
 func getVWCode() *VersionedWrite[accounts.Code] {
 	return vwPoolCode.Get().(*VersionedWrite[accounts.Code])
@@ -801,15 +841,12 @@ func putVW[T any](pool *sync.Pool, vw *VersionedWrite[T]) {
 	pool.Put(vw)
 }
 
-func releaseVWAddress(vw *VersionedWrite[*accounts.Account]) {
-	vw.Val = nil // unpin
+func releaseVWAccountValues(vw *VersionedWrite[accountValues]) {
+	vw.Val = accountValues{} // unpin
 	putVW(&vwPoolAddress, vw)
 }
 func releaseVWBalance(vw *VersionedWrite[uint256.Int]) { putVW(&vwPoolBalance, vw) }
 func releaseVWNonce(vw *VersionedWrite[uint64])        { putVW(&vwPoolNonce, vw) }
-func releaseVWIncarnation(vw *VersionedWrite[uint64])  { putVW(&vwPoolIncarnation, vw) }
-func releaseVWSelfDestruct(vw *VersionedWrite[bool])   { putVW(&vwPoolSelfDestruct, vw) }
-func releaseVWCreateContract(vw *VersionedWrite[bool]) { putVW(&vwPoolCreateContract, vw) }
 func releaseVWCode(vw *VersionedWrite[accounts.Code]) {
 	vw.Val = accounts.Code{} // unpin bytecode
 	putVW(&vwPoolCode, vw)
@@ -885,49 +922,32 @@ func (a *vwArena[T]) reset(release func(*VersionedWrite[T])) {
 	}
 }
 
-const acctChunk = 32
-
-// acctSlab holds an arena-backed set's AddressPath values; a value stays valid
-// until the arena resets, so Snapshot copies it out.
-type acctSlab struct {
-	chunks [][]accounts.Account
-	n      int
-}
-
-func (s *acctSlab) copyOf(a *accounts.Account) *accounts.Account {
-	i, j := s.n/acctChunk, s.n%acctChunk
-	if i == len(s.chunks) {
-		if s.n >= vwMaxCells {
-			return a.SelfCopy()
-		}
-		s.chunks = append(s.chunks, make([]accounts.Account, acctChunk))
-	}
-	p := &s.chunks[i][j]
-	*p = *a
-	s.n++
-	return p
-}
-
-func (s *acctSlab) reset() {
-	for i := 0; i*acctChunk < s.n; i++ {
-		clear(s.chunks[i][:min(acctChunk, s.n-i*acctChunk)])
-	}
-	s.n = 0
-}
-
-// copyAccount returns a copy of a for an AddressPath write.
-func (ws *WriteSet) copyAccount(a *accounts.Account) *accounts.Account {
+func (ws *WriteSet) newVWAccountValues() *VersionedWrite[accountValues] {
 	if ws.cells != nil {
-		return ws.cells.accounts.copyOf(a)
+		return ws.cells.accountValues.alloc(getVWAccountValues)
 	}
-	return a.SelfCopy()
+	return getVWAccountValues()
 }
 
-func (ws *WriteSet) newVWAddress() *VersionedWrite[*accounts.Account] {
-	if ws.cells != nil {
-		return ws.cells.address.alloc(getVWAddress)
+// accountValuesVW returns the tx's single ValuesPath write for addr, creating a
+// marker (account=nil) write if none exists yet so a selfDestruct/createContract
+// write can ride the account cell without a surviving record.
+func (ws *WriteSet) accountValuesVW(addr accounts.Address, version Version) *VersionedWrite[accountValues] {
+	if vw, ok := ws.GetAccountValues(addr); ok {
+		return vw
 	}
-	return getVWAddress()
+	vw := ws.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: version}
+	vw.Val = accountValues{}
+	ws.SetAccountValues(addr, vw)
+	return vw
+}
+
+// ClearSelfDestruct records a selfDestruct=false marker on addr's single ValuesPath
+// write, retracting an earlier removal (EIP-161 revival) without adding a surviving
+// record.
+func (ws *WriteSet) ClearSelfDestruct(addr accounts.Address, version Version) {
+	ws.accountValuesVW(addr, version).Val.selfDestruct = false
 }
 
 func (ws *WriteSet) newVWBalance() *VersionedWrite[uint256.Int] {
@@ -942,27 +962,6 @@ func (ws *WriteSet) newVWNonce() *VersionedWrite[uint64] {
 		return ws.cells.nonce.alloc(getVWNonce)
 	}
 	return getVWNonce()
-}
-
-func (ws *WriteSet) newVWIncarnation() *VersionedWrite[uint64] {
-	if ws.cells != nil {
-		return ws.cells.incarnation.alloc(getVWIncarnation)
-	}
-	return getVWIncarnation()
-}
-
-func (ws *WriteSet) newVWSelfDestruct() *VersionedWrite[bool] {
-	if ws.cells != nil {
-		return ws.cells.selfDestruct.alloc(getVWSelfDestruct)
-	}
-	return getVWSelfDestruct()
-}
-
-func (ws *WriteSet) newVWCreateContract() *VersionedWrite[bool] {
-	if ws.cells != nil {
-		return ws.cells.createContract.alloc(getVWCreateContract)
-	}
-	return getVWCreateContract()
 }
 
 func (ws *WriteSet) newVWCode() *VersionedWrite[accounts.Code] {
@@ -996,42 +995,31 @@ func (ws *WriteSet) newVWStorage() *VersionedWrite[uint256.Int] {
 // WriteSet is the cell-pipeline target shape for writes.
 // Symmetric with ReadSet — see that type for rationale.
 type WriteSet struct {
-	address        map[accounts.Address]*VersionedWrite[*accounts.Account]
-	balance        map[accounts.Address]*VersionedWrite[uint256.Int]
-	nonce          map[accounts.Address]*VersionedWrite[uint64]
-	incarnation    map[accounts.Address]*VersionedWrite[uint64]
-	selfDestruct   map[accounts.Address]*VersionedWrite[bool]
-	createContract map[accounts.Address]*VersionedWrite[bool]
-	code           map[accounts.Address]*VersionedWrite[accounts.Code]
-	codeHash       map[accounts.Address]*VersionedWrite[accounts.CodeHash]
-	codeSize       map[accounts.Address]*VersionedWrite[int]
-	storage        map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int]
+	accountValues map[accounts.Address]*VersionedWrite[accountValues]
+	balance       map[accounts.Address]*VersionedWrite[uint256.Int]
+	nonce         map[accounts.Address]*VersionedWrite[uint64]
+	code          map[accounts.Address]*VersionedWrite[accounts.Code]
+	codeHash      map[accounts.Address]*VersionedWrite[accounts.CodeHash]
+	codeSize      map[accounts.Address]*VersionedWrite[int]
+	storage       map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int]
 
 	cells *vwArenas // nil until UseArena
 }
 
 type vwArenas struct {
-	address        vwArena[*accounts.Account]
-	balance        vwArena[uint256.Int]
-	nonce          vwArena[uint64]
-	incarnation    vwArena[uint64]
-	selfDestruct   vwArena[bool]
-	createContract vwArena[bool]
-	code           vwArena[accounts.Code]
-	codeHash       vwArena[accounts.CodeHash]
-	codeSize       vwArena[int]
-	storage        vwArena[uint256.Int]
-	accounts       acctSlab
+	accountValues vwArena[accountValues]
+	balance       vwArena[uint256.Int]
+	nonce         vwArena[uint64]
+	code          vwArena[accounts.Code]
+	codeHash      vwArena[accounts.CodeHash]
+	codeSize      vwArena[int]
+	storage       vwArena[uint256.Int]
 }
 
 func (a *vwArenas) reset() {
-	a.accounts.reset()
-	a.address.reset(releaseVWAddress)
+	a.accountValues.reset(releaseVWAccountValues)
 	a.balance.reset(releaseVWBalance)
 	a.nonce.reset(releaseVWNonce)
-	a.incarnation.reset(releaseVWIncarnation)
-	a.selfDestruct.reset(releaseVWSelfDestruct)
-	a.createContract.reset(releaseVWCreateContract)
 	a.code.reset(releaseVWCode)
 	a.codeHash.reset(releaseVWCodeHash)
 	a.codeSize.reset(releaseVWCodeSize)
@@ -1089,16 +1077,13 @@ func (mp *vwMapPool[T]) put(m map[accounts.Address]*VersionedWrite[T]) {
 }
 
 var (
-	wsMapPoolAddress        = newVWMapPool[*accounts.Account]()
-	wsMapPoolBalance        = newVWMapPool[uint256.Int]()
-	wsMapPoolNonce          = newVWMapPool[uint64]()
-	wsMapPoolIncarnation    = newVWMapPool[uint64]()
-	wsMapPoolSelfDestruct   = newVWMapPool[bool]()
-	wsMapPoolCreateContract = newVWMapPool[bool]()
-	wsMapPoolCode           = newVWMapPool[accounts.Code]()
-	wsMapPoolCodeHash       = newVWMapPool[accounts.CodeHash]()
-	wsMapPoolCodeSize       = newVWMapPool[int]()
-	wsMapPoolStorageInner   = sync.Pool{New: func() any {
+	wsMapPoolAddress      = newVWMapPool[accountValues]()
+	wsMapPoolBalance      = newVWMapPool[uint256.Int]()
+	wsMapPoolNonce        = newVWMapPool[uint64]()
+	wsMapPoolCode         = newVWMapPool[accounts.Code]()
+	wsMapPoolCodeHash     = newVWMapPool[accounts.CodeHash]()
+	wsMapPoolCodeSize     = newVWMapPool[int]()
+	wsMapPoolStorageInner = sync.Pool{New: func() any {
 		return make(map[accounts.StorageKey]*VersionedWrite[uint256.Int])
 	}}
 	wsMapPoolStorageOuter = sync.Pool{New: func() any {
@@ -1140,8 +1125,42 @@ func writeSetPut[T any](m *map[accounts.Address]*VersionedWrite[T], addr account
 	(*m)[addr] = vw
 }
 
-func (ws *WriteSet) SetAddress(addr accounts.Address, vw *VersionedWrite[*accounts.Account]) {
-	writeSetPut(&ws.address, addr, vw, wsMapPoolAddress)
+func (ws *WriteSet) SetAccountValues(addr accounts.Address, vw *VersionedWrite[accountValues]) {
+	writeSetPut(&ws.accountValues, addr, vw, wsMapPoolAddress)
+}
+
+// AccountValuesRecord returns the account record on addr's single ValuesPath write and
+// whether one is present. A bare lifecycle marker (a destruct / create-contract fact with
+// no surviving record) reports (nil, false), for callers outside this package that cannot
+// name the folded cell value.
+func (ws *WriteSet) AccountValuesRecord(addr accounts.Address) (*accounts.Account, bool) {
+	vw, ok := ws.accountValues[addr]
+	if !ok || vw.Val.IsNil() {
+		return nil, false
+	}
+	return vw.Val.toAccount(), true
+}
+
+// AccountValuesLifecycle returns the selfDestruct and createContract facts on addr's single
+// ValuesPath write and the version carrying them, and whether that write exists, for callers
+// outside this package that cannot name the folded cell value.
+func (ws *WriteSet) AccountValuesLifecycle(addr accounts.Address) (selfDestruct, createContract bool, version Version, ok bool) {
+	vw, ok := ws.accountValues[addr]
+	if !ok {
+		return false, false, Version{}, false
+	}
+	return vw.Val.selfDestruct, vw.Val.createContract, vw.Version, true
+}
+
+// NewAccountValuesWrite builds a ValuesPath write carrying the account record, for
+// callers outside this package that cannot name the folded cell value. The lifecycle
+// facts carried alongside the record default off.
+func NewAccountValuesWrite(addr accounts.Address, version Version, acc *accounts.Account) *VersionedWrite[accountValues] {
+	vw := &VersionedWrite[accountValues]{
+		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version},
+	}
+	vw.Val.setAccount(addr, acc)
+	return vw
 }
 
 func (ws *WriteSet) SetBalance(addr accounts.Address, vw *VersionedWrite[uint256.Int]) {
@@ -1152,16 +1171,18 @@ func (ws *WriteSet) SetNonce(addr accounts.Address, vw *VersionedWrite[uint64]) 
 	writeSetPut(&ws.nonce, addr, vw, wsMapPoolNonce)
 }
 
-func (ws *WriteSet) SetIncarnation(addr accounts.Address, vw *VersionedWrite[uint64]) {
-	writeSetPut(&ws.incarnation, addr, vw, wsMapPoolIncarnation)
-}
-
+// SetSelfDestruct records the self-destruct fact on addr's single ValuesPath write.
+// A nil account record is kept as a marker so the fact rides the cell without a
+// surviving record.
 func (ws *WriteSet) SetSelfDestruct(addr accounts.Address, vw *VersionedWrite[bool]) {
-	writeSetPut(&ws.selfDestruct, addr, vw, wsMapPoolSelfDestruct)
+	av := ws.accountValuesVW(addr, vw.Version)
+	av.Val.selfDestruct = vw.Val
 }
 
+// SetCreateContract records the create-contract fact on addr's single ValuesPath write.
 func (ws *WriteSet) SetCreateContract(addr accounts.Address, vw *VersionedWrite[bool]) {
-	writeSetPut(&ws.createContract, addr, vw, wsMapPoolCreateContract)
+	av := ws.accountValuesVW(addr, vw.Version)
+	av.Val.createContract = vw.Val
 }
 
 func (ws *WriteSet) SetCode(addr accounts.Address, vw *VersionedWrite[accounts.Code]) {
@@ -1192,34 +1213,8 @@ func (ws *WriteSet) IsEmpty() bool {
 	if ws == nil {
 		return true
 	}
-	return len(ws.address) == 0 && len(ws.balance) == 0 && len(ws.nonce) == 0 &&
-		len(ws.incarnation) == 0 && len(ws.selfDestruct) == 0 && len(ws.createContract) == 0 &&
+	return len(ws.accountValues) == 0 && len(ws.balance) == 0 && len(ws.nonce) == 0 &&
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
-}
-
-func (ws *WriteSet) hasPath(path AccountPath) bool {
-	if ws == nil {
-		return false
-	}
-	switch path {
-	case BalancePath:
-		return len(ws.balance) > 0
-	case NoncePath:
-		return len(ws.nonce) > 0
-	case IncarnationPath:
-		return len(ws.incarnation) > 0
-	case CodeHashPath:
-		return len(ws.codeHash) > 0
-	case CodePath:
-		return len(ws.code) > 0
-	case SelfDestructPath:
-		return len(ws.selfDestruct) > 0
-	case CreateContractPath:
-		return len(ws.createContract) > 0
-	case StoragePath:
-		return len(ws.storage) > 0
-	}
-	return true
 }
 
 // Has reports whether a write exists at h's (Address, Path, Key).
@@ -1235,9 +1230,9 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 	}
 	ws.assertNotArena("filter")
 	out := &WriteSet{}
-	for a, vw := range ws.address {
+	for a, vw := range ws.accountValues {
 		if keep(vw.WriteHeader) {
-			out.SetAddress(a, vw)
+			out.SetAccountValues(a, vw)
 		}
 	}
 	for a, vw := range ws.balance {
@@ -1248,21 +1243,6 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 	for a, vw := range ws.nonce {
 		if keep(vw.WriteHeader) {
 			out.SetNonce(a, vw)
-		}
-	}
-	for a, vw := range ws.incarnation {
-		if keep(vw.WriteHeader) {
-			out.SetIncarnation(a, vw)
-		}
-	}
-	for a, vw := range ws.selfDestruct {
-		if keep(vw.WriteHeader) {
-			out.SetSelfDestruct(a, vw)
-		}
-	}
-	for a, vw := range ws.createContract {
-		if keep(vw.WriteHeader) {
-			out.SetCreateContract(a, vw)
 		}
 	}
 	for a, vw := range ws.code {
@@ -1304,77 +1284,72 @@ func (ws *WriteSet) Finalize() *WriteSet {
 // at end-of-tx, so the BAL records dirty slots as reads (net-zero). Zero the
 // storage write values so AsBlockAccessList folds them away.
 func (ws *WriteSet) zeroSameTxCreateDestructStorage() {
-	for addr, cc := range ws.createContract {
-		if !cc.Val {
-			continue
-		}
-		if sd, ok := ws.selfDestruct[addr]; !ok || !sd.Val {
+	for addr, vw := range ws.accountValues {
+		if !vw.Val.createContract || !vw.Val.selfDestruct {
 			continue
 		}
 		if inner, ok := ws.storage[addr]; ok {
-			for _, vw := range inner {
-				vw.Val = uint256.Int{}
+			for _, s := range inner {
+				s.Val = uint256.Int{}
 			}
 		}
 	}
 }
 
 // Snapshot returns a frozen typed copy of the recorded writes. Under self-destruct
-// only SelfDestruct/Balance/Incarnation/Storage/CreateContract are kept (the BAL
-// needs residual balance, later reads the incarnation cell as the storage-wipe
-// signal, the calculator the per-slot deletes, and fee finalization the creation
+// only SelfDestruct/Balance/Storage/CreateContract are kept (the BAL needs residual
+// balance, the calculator the per-slot deletes, and fee finalization the creation
 // marker); the rest drop.
 func (ws *WriteSet) Snapshot() *WriteSet {
-	out := &WriteSet{}
+	out := AcquireWriteSet()
 
-	addrs := make(map[accounts.Address]struct{})
-	for h := range ws.AllHeaders() {
-		addrs[h.Address] = struct{}{}
+	// The single accountValues VW carries the record plus the selfDestruct and
+	// createContract markers. Under self-destruct, drop the surviving record but keep
+	// the markers (account = nil): fee finalization and the BAL need the creation
+	// marker, and the destruct marker records the wipe. Self-destructed addresses also
+	// drop their nonce/code/codeHash/codeSize below, so collect them first.
+	var selfDestructed map[accounts.Address]struct{}
+	for addr, vw := range ws.accountValues {
+		c := clonePooled(vw, getVWAccountValues)
+		if vw.Val.selfDestruct {
+			c.Val.address = accounts.NilAddress
+			if selfDestructed == nil {
+				selfDestructed = make(map[accounts.Address]struct{})
+			}
+			selfDestructed[addr] = struct{}{}
+		}
+		out.SetAccountValues(addr, c)
 	}
-
-	for addr := range addrs {
-		sd := false
-		if vw, ok := ws.selfDestruct[addr]; ok {
-			out.SetSelfDestruct(addr, cloneVW(vw))
-			sd = vw.Val
+	for addr, vw := range ws.balance {
+		out.SetBalance(addr, clonePooled(vw, getVWBalance))
+	}
+	for addr, inner := range ws.storage {
+		for k, vw := range inner {
+			out.SetStorage(addr, k, clonePooled(vw, getVWStorage))
 		}
-		if vw, ok := ws.balance[addr]; ok {
-			out.SetBalance(addr, cloneVW(vw))
+	}
+	isSelfDestructed := func(addr accounts.Address) bool {
+		_, ok := selfDestructed[addr]
+		return ok
+	}
+	for addr, vw := range ws.nonce {
+		if !isSelfDestructed(addr) {
+			out.SetNonce(addr, clonePooled(vw, getVWNonce))
 		}
-		if vw, ok := ws.incarnation[addr]; ok {
-			out.SetIncarnation(addr, cloneVW(vw))
+	}
+	for addr, vw := range ws.code {
+		if !isSelfDestructed(addr) {
+			out.SetCode(addr, clonePooled(vw, getVWCode))
 		}
-		if inner, ok := ws.storage[addr]; ok {
-			for k, vw := range inner {
-				out.SetStorage(addr, k, cloneVW(vw))
-			}
+	}
+	for addr, vw := range ws.codeHash {
+		if !isSelfDestructed(addr) {
+			out.SetCodeHash(addr, clonePooled(vw, getVWCodeHash))
 		}
-		// CreateContract survives self-destruct: fee finalization and the BAL need
-		// the creation marker. ApplyWrites skips applying it under
-		// self-destruct, so keeping it here does not resurrect the account.
-		if vw, ok := ws.createContract[addr]; ok {
-			out.SetCreateContract(addr, cloneVW(vw))
-		}
-		if !sd {
-			if vw, ok := ws.address[addr]; ok {
-				c := cloneVW(vw)
-				if ws.cells != nil && c.Val != nil {
-					c.Val = c.Val.SelfCopy()
-				}
-				out.SetAddress(addr, c)
-			}
-			if vw, ok := ws.nonce[addr]; ok {
-				out.SetNonce(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.code[addr]; ok {
-				out.SetCode(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeHash[addr]; ok {
-				out.SetCodeHash(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeSize[addr]; ok {
-				out.SetCodeSize(addr, cloneVW(vw))
-			}
+	}
+	for addr, vw := range ws.codeSize {
+		if !isSelfDestructed(addr) {
+			out.SetCodeSize(addr, clonePooled(vw, getVWCodeSize))
 		}
 	}
 	return out
@@ -1382,10 +1357,8 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 
 func (ws *WriteSet) SetEmptyRemoval(addr accounts.Address, version Version) {
 	ws.deleteAddr(addr)
-	ws.SetSelfDestruct(addr, &VersionedWrite[bool]{
-		WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: version},
-		Val:         true,
-	})
+	vw := ws.accountValuesVW(addr, version)
+	vw.Val.selfDestruct = true
 	ws.SetBalance(addr, &VersionedWrite[uint256.Int]{
 		WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: version, valStatus: ValueDeleted},
 	})
@@ -1405,12 +1378,9 @@ func (ws *WriteSet) SetContractRemoval(addr accounts.Address, version Version) {
 }
 
 func (ws *WriteSet) deleteAddr(addr accounts.Address) {
-	delete(ws.address, addr)
+	delete(ws.accountValues, addr)
 	delete(ws.balance, addr)
 	delete(ws.nonce, addr)
-	delete(ws.incarnation, addr)
-	delete(ws.selfDestruct, addr)
-	delete(ws.createContract, addr)
 	delete(ws.code, addr)
 	delete(ws.codeHash, addr)
 	delete(ws.codeSize, addr)
@@ -1421,13 +1391,10 @@ func (ws *WriteSet) deleteAddr(addr accounts.Address) {
 // createObject/createAccount overwrite when (re)creating an account, so a
 // reverted recreation can restore the prior writes.
 type createWriteSnapshot struct {
-	address        *VersionedWrite[*accounts.Account]
-	balance        *VersionedWrite[uint256.Int]
-	nonce          *VersionedWrite[uint64]
-	incarnation    *VersionedWrite[uint64]
-	selfDestruct   *VersionedWrite[bool]
-	createContract *VersionedWrite[bool]
-	codeHash       *VersionedWrite[accounts.CodeHash]
+	address  *VersionedWrite[accountValues]
+	balance  *VersionedWrite[uint256.Int]
+	nonce    *VersionedWrite[uint64]
+	codeHash *VersionedWrite[accounts.CodeHash]
 }
 
 // snapshotCreateFields clones the account-record writes that a subsequent
@@ -1436,7 +1403,7 @@ type createWriteSnapshot struct {
 // field-level journal entries that self-revert.
 func (ws *WriteSet) snapshotCreateFields(addr accounts.Address) *createWriteSnapshot {
 	snap := &createWriteSnapshot{}
-	if vw, ok := ws.address[addr]; ok {
+	if vw, ok := ws.accountValues[addr]; ok {
 		snap.address = cloneVW(vw)
 	}
 	if vw, ok := ws.balance[addr]; ok {
@@ -1444,15 +1411,6 @@ func (ws *WriteSet) snapshotCreateFields(addr accounts.Address) *createWriteSnap
 	}
 	if vw, ok := ws.nonce[addr]; ok {
 		snap.nonce = cloneVW(vw)
-	}
-	if vw, ok := ws.incarnation[addr]; ok {
-		snap.incarnation = cloneVW(vw)
-	}
-	if vw, ok := ws.selfDestruct[addr]; ok {
-		snap.selfDestruct = cloneVW(vw)
-	}
-	if vw, ok := ws.createContract[addr]; ok {
-		snap.createContract = cloneVW(vw)
 	}
 	if vw, ok := ws.codeHash[addr]; ok {
 		snap.codeHash = cloneVW(vw)
@@ -1464,33 +1422,21 @@ func (ws *WriteSet) snapshotCreateFields(addr accounts.Address) *createWriteSnap
 // recreation back to snap (nil entries in snap become deletions). Only the
 // fields creation writes are touched.
 func (ws *WriteSet) restoreCreateFields(addr accounts.Address, snap *createWriteSnapshot) {
-	delete(ws.address, addr)
+	delete(ws.accountValues, addr)
 	delete(ws.balance, addr)
 	delete(ws.nonce, addr)
-	delete(ws.incarnation, addr)
-	delete(ws.selfDestruct, addr)
-	delete(ws.createContract, addr)
 	delete(ws.codeHash, addr)
 	if snap == nil {
 		return
 	}
 	if snap.address != nil {
-		ws.SetAddress(addr, snap.address)
+		ws.SetAccountValues(addr, snap.address)
 	}
 	if snap.balance != nil {
 		ws.SetBalance(addr, snap.balance)
 	}
 	if snap.nonce != nil {
 		ws.SetNonce(addr, snap.nonce)
-	}
-	if snap.incarnation != nil {
-		ws.SetIncarnation(addr, snap.incarnation)
-	}
-	if snap.selfDestruct != nil {
-		ws.SetSelfDestruct(addr, snap.selfDestruct)
-	}
-	if snap.createContract != nil {
-		ws.SetCreateContract(addr, snap.createContract)
 	}
 	if snap.codeHash != nil {
 		ws.SetCodeHash(addr, snap.codeHash)
@@ -1502,19 +1448,19 @@ func (ws *WriteSet) Count() int {
 	if ws == nil {
 		return 0
 	}
-	n := len(ws.address) + len(ws.balance) + len(ws.nonce) + len(ws.incarnation) +
-		len(ws.selfDestruct) + len(ws.createContract) + len(ws.code) + len(ws.codeHash) + len(ws.codeSize)
+	n := len(ws.accountValues) + len(ws.balance) + len(ws.nonce) +
+		len(ws.code) + len(ws.codeHash) + len(ws.codeSize)
 	for _, inner := range ws.storage {
 		n += len(inner)
 	}
 	return n
 }
 
-func (ws *WriteSet) GetAddress(addr accounts.Address) (*VersionedWrite[*accounts.Account], bool) {
+func (ws *WriteSet) GetAccountValues(addr accounts.Address) (*VersionedWrite[accountValues], bool) {
 	if ws == nil {
 		return nil, false
 	}
-	vw, ok := ws.address[addr]
+	vw, ok := ws.accountValues[addr]
 	return vw, ok
 }
 
@@ -1534,28 +1480,26 @@ func (ws *WriteSet) GetNonce(addr accounts.Address) (*VersionedWrite[uint64], bo
 	return vw, ok
 }
 
-func (ws *WriteSet) GetIncarnation(addr accounts.Address) (*VersionedWrite[uint64], bool) {
-	if ws == nil {
-		return nil, false
-	}
-	vw, ok := ws.incarnation[addr]
-	return vw, ok
-}
-
 func (ws *WriteSet) GetSelfDestruct(addr accounts.Address) (*VersionedWrite[bool], bool) {
 	if ws == nil {
 		return nil, false
 	}
-	vw, ok := ws.selfDestruct[addr]
-	return vw, ok
+	vw, ok := ws.accountValues[addr]
+	if !ok || !vw.Val.selfDestruct {
+		return nil, false
+	}
+	return &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: vw.Version, valStatus: vw.valStatus}, Val: true}, true
 }
 
 func (ws *WriteSet) GetCreateContract(addr accounts.Address) (*VersionedWrite[bool], bool) {
 	if ws == nil {
 		return nil, false
 	}
-	vw, ok := ws.createContract[addr]
-	return vw, ok
+	vw, ok := ws.accountValues[addr]
+	if !ok || !vw.Val.createContract {
+		return nil, false
+	}
+	return &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath, Version: vw.Version, valStatus: vw.valStatus}, Val: true}, true
 }
 
 func (ws *WriteSet) GetCode(addr accounts.Address) (*VersionedWrite[accounts.Code], bool) {
@@ -1601,22 +1545,13 @@ func (ws *WriteSet) forEachAddr(f func(accounts.Address)) {
 	if ws == nil {
 		return
 	}
-	for a := range ws.address {
+	for a := range ws.accountValues {
 		f(a)
 	}
 	for a := range ws.balance {
 		f(a)
 	}
 	for a := range ws.nonce {
-		f(a)
-	}
-	for a := range ws.incarnation {
-		f(a)
-	}
-	for a := range ws.selfDestruct {
-		f(a)
-	}
-	for a := range ws.createContract {
 		f(a)
 	}
 	for a := range ws.code {
@@ -1638,22 +1573,13 @@ func (ws *WriteSet) forEachAddr(f func(accounts.Address)) {
 // before use if determinism matters.
 func (ws *WriteSet) addrs() map[accounts.Address]struct{} {
 	out := map[accounts.Address]struct{}{}
-	for a := range ws.address {
+	for a := range ws.accountValues {
 		out[a] = struct{}{}
 	}
 	for a := range ws.balance {
 		out[a] = struct{}{}
 	}
 	for a := range ws.nonce {
-		out[a] = struct{}{}
-	}
-	for a := range ws.incarnation {
-		out[a] = struct{}{}
-	}
-	for a := range ws.selfDestruct {
-		out[a] = struct{}{}
-	}
-	for a := range ws.createContract {
 		out[a] = struct{}{}
 	}
 	for a := range ws.code {
@@ -1675,6 +1601,33 @@ func (ws *WriteSet) addrs() map[accounts.Address]struct{} {
 // the self-destruct-vs-field priority iterate these in explicit order (e.g.
 // SelfDestructs before the reviving field writes) rather than relying on a flat
 // stream's element order.
+// hasPath reports whether the set holds a write of path, so a caller can skip
+// ranging that iterator (a range-over-func loop allocates even when nothing is
+// yielded). Incarnation, self-destruct and create-contract are folded into the
+// accountValues cell, so they share its presence.
+func (ws *WriteSet) hasPath(path AccountPath) bool {
+	if ws == nil {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return len(ws.balance) > 0
+	case NoncePath:
+		return len(ws.nonce) > 0
+	case ValuesPath, SelfDestructPath, CreateContractPath:
+		return len(ws.accountValues) > 0
+	case CodeHashPath:
+		return len(ws.codeHash) > 0
+	case CodePath:
+		return len(ws.code) > 0
+	case CodeSizePath:
+		return len(ws.codeSize) > 0
+	case StoragePath:
+		return len(ws.storage) > 0
+	}
+	return true
+}
+
 func (ws *WriteSet) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
 	if ws == nil {
 		return maps.All(map[accounts.Address]*VersionedWrite[uint256.Int](nil))
@@ -1689,25 +1642,47 @@ func (ws *WriteSet) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]
 	return maps.All(ws.nonce)
 }
 
-func (ws *WriteSet) Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
+func (ws *WriteSet) AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[accountValues]] {
 	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[uint64](nil))
+		return maps.All(map[accounts.Address]*VersionedWrite[accountValues](nil))
 	}
-	return maps.All(ws.incarnation)
+	return maps.All(ws.accountValues)
 }
 
 func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
+		if ws == nil {
+			return
+		}
+		var scratch VersionedWrite[bool]
+		for addr, vw := range ws.accountValues {
+			if !vw.Val.selfDestruct {
+				continue
+			}
+			scratch = VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: vw.Version, valStatus: vw.valStatus}, Val: true}
+			if !yield(addr, &scratch) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.selfDestruct)
 }
 
 func (ws *WriteSet) CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	if ws == nil {
-		return maps.All(map[accounts.Address]*VersionedWrite[bool](nil))
+	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
+		if ws == nil {
+			return
+		}
+		var scratch VersionedWrite[bool]
+		for addr, vw := range ws.accountValues {
+			if !vw.Val.createContract {
+				continue
+			}
+			scratch = VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath, Version: vw.Version, valStatus: vw.valStatus}, Val: true}
+			if !yield(addr, &scratch) {
+				return
+			}
+		}
 	}
-	return maps.All(ws.createContract)
 }
 
 func (ws *WriteSet) Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]] {
@@ -1722,6 +1697,13 @@ func (ws *WriteSet) CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[acc
 		return maps.All(map[accounts.Address]*VersionedWrite[accounts.CodeHash](nil))
 	}
 	return maps.All(ws.codeHash)
+}
+
+func (ws *WriteSet) CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]] {
+	if ws == nil {
+		return maps.All(map[accounts.Address]*VersionedWrite[int](nil))
+	}
+	return maps.All(ws.codeSize)
 }
 
 // StorageChanges has nothing to filter: a plain WriteSet carries no version map
@@ -1786,12 +1768,9 @@ func (ws *WriteSet) accountHeaders() iter.Seq[WriteHeader] {
 		if ws == nil {
 			return
 		}
-		_ = eachWriteHeaderOf(ws.address, yield) &&
+		_ = eachWriteHeaderOf(ws.accountValues, yield) &&
 			eachWriteHeaderOf(ws.balance, yield) &&
 			eachWriteHeaderOf(ws.nonce, yield) &&
-			eachWriteHeaderOf(ws.incarnation, yield) &&
-			eachWriteHeaderOf(ws.selfDestruct, yield) &&
-			eachWriteHeaderOf(ws.createContract, yield) &&
 			eachWriteHeaderOf(ws.code, yield) &&
 			eachWriteHeaderOf(ws.codeHash, yield) &&
 			eachWriteHeaderOf(ws.codeSize, yield)
@@ -1805,23 +1784,14 @@ func (ws *WriteSet) ReleaseAndReset() {
 		ws.cells.reset()
 		return
 	}
-	for _, vw := range ws.address {
-		releaseVWAddress(vw)
+	for _, vw := range ws.accountValues {
+		releaseVWAccountValues(vw)
 	}
 	for _, vw := range ws.balance {
 		releaseVWBalance(vw)
 	}
 	for _, vw := range ws.nonce {
 		releaseVWNonce(vw)
-	}
-	for _, vw := range ws.incarnation {
-		releaseVWIncarnation(vw)
-	}
-	for _, vw := range ws.selfDestruct {
-		releaseVWSelfDestruct(vw)
-	}
-	for _, vw := range ws.createContract {
-		releaseVWCreateContract(vw)
 	}
 	for _, vw := range ws.code {
 		releaseVWCode(vw)
@@ -1844,12 +1814,9 @@ func (ws *WriteSet) ReleaseAndReset() {
 // VersionedWrite values. Use ReleaseAndReset only for sets whose VWs came from
 // the vwPools and are exclusively owned.
 func (ws *WriteSet) ReleaseMaps() {
-	wsMapPoolAddress.put(ws.address)
+	wsMapPoolAddress.put(ws.accountValues)
 	wsMapPoolBalance.put(ws.balance)
 	wsMapPoolNonce.put(ws.nonce)
-	wsMapPoolIncarnation.put(ws.incarnation)
-	wsMapPoolSelfDestruct.put(ws.selfDestruct)
-	wsMapPoolCreateContract.put(ws.createContract)
 	wsMapPoolCode.put(ws.code)
 	wsMapPoolCodeHash.put(ws.codeHash)
 	wsMapPoolCodeSize.put(ws.codeSize)
@@ -1883,12 +1850,24 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 	delCell(ws, ws.nonce, addr, releaseVWNonce)
 }
 
-func (ws *WriteSet) DelIncarnation(addr accounts.Address) {
-	delCell(ws, ws.incarnation, addr, releaseVWIncarnation)
+func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
+	vw, ok := ws.accountValues[addr]
+	if !ok {
+		return
+	}
+	vw.Val.selfDestruct = false
+	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
+	// cleared and nothing else on it, drop the cell so the account reads from its committed
+	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
+	// would leave a reverted self-destruct's account absent.
+	if vw.Val.contentless() {
+		ws.DelAccountValues(addr)
+	}
 }
 
-func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
-	delCell(ws, ws.selfDestruct, addr, releaseVWSelfDestruct)
+// DelAccountValues drops addr's ValuesPath write.
+func (ws *WriteSet) DelAccountValues(addr accounts.Address) {
+	delCell(ws, ws.accountValues, addr, releaseVWAccountValues)
 }
 
 func (ws *WriteSet) DelCode(addr accounts.Address) {
@@ -1949,15 +1928,9 @@ func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 	}
 }
 
-func (ws *WriteSet) updateIncarnation(addr accounts.Address, val uint64) {
-	if vw, ok := ws.incarnation[addr]; ok {
-		vw.Val = val
-	}
-}
-
 func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
-	if vw, ok := ws.selfDestruct[addr]; ok {
-		vw.Val = val
+	if vw, ok := ws.accountValues[addr]; ok {
+		vw.Val.selfDestruct = val
 	}
 }
 
@@ -1966,7 +1939,7 @@ func valueString(path AccountPath, value any) string {
 		return "<nil>"
 	}
 	switch path {
-	case AddressPath:
+	case ValuesPath:
 		return fmt.Sprintf("%+v", value)
 	case BalancePath:
 		num := value.(uint256.Int)
@@ -1974,7 +1947,7 @@ func valueString(path AccountPath, value any) string {
 	case StoragePath:
 		num := value.(uint256.Int)
 		return num.Hex()[2:]
-	case NoncePath, IncarnationPath:
+	case NoncePath:
 		return strconv.FormatUint(value.(uint64), 10)
 	case CodePath:
 		if v, ok := value.(accounts.Code); ok {
@@ -2011,7 +1984,7 @@ func (vr *versionedStateReader) TracePrefix() string {
 }
 
 func (vr *versionedStateReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
+	if r, ok := vr.reads.GetAccountValues(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
 		account := r.Val.Account()
 		updated := vr.applyVersionedUpdates(address, *account)
 		return &updated, nil
@@ -2067,14 +2040,6 @@ func versionedUpdateNonce(vm *VersionMap, addr accounts.Address, txIndex int) (u
 	return 0, false
 }
 
-func versionedUpdateIncarnation(vm *VersionMap, addr accounts.Address, txIndex int) (uint64, bool) {
-	val, res, ok := vm.ReadIncarnation(addr, txIndex)
-	if ok && res.Status() != MVReadResultNone {
-		return val, true
-	}
-	return 0, false
-}
-
 func versionedUpdateCode(vm *VersionMap, addr accounts.Address, txIndex int) (accounts.Code, bool) {
 	val, res, ok := vm.ReadCode(addr, txIndex)
 	if ok && res.Status() != MVReadResultNone {
@@ -2101,7 +2066,7 @@ func (vr versionedStateReader) applyVersionedUpdates(address accounts.Address, a
 }
 
 func (vr versionedStateReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
+	if r, ok := vr.reads.GetAccountValues(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
 		account := r.Val.Account()
 		updated := vr.applyVersionedUpdates(address, *account)
 		return &updated, nil
@@ -2198,7 +2163,7 @@ func (vr versionedStateReader) ReadAccountCodeSize(address accounts.Address) (in
 }
 
 func (vr versionedStateReader) ReadAccountIncarnation(address accounts.Address) (uint64, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
+	if r, ok := vr.reads.GetAccountValues(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
 		return r.Val.Account().Incarnation, nil
 	}
 
@@ -2225,12 +2190,6 @@ func SetAccountFieldFromMap(out *WriteSet, vm *VersionMap, addr accounts.Address
 			out.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: ver}, Val: v})
 			return true
 		}
-	case IncarnationPath:
-		v, rr, found := vm.ReadIncarnation(addr, txIdx)
-		if found && rr.resolved() {
-			out.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: ver}, Val: v})
-			return true
-		}
 	case CodeHashPath:
 		v, rr, found := vm.ReadCodeHash(addr, txIdx)
 		if found && rr.resolved() {
@@ -2241,15 +2200,13 @@ func SetAccountFieldFromMap(out *WriteSet, vm *VersionMap, addr accounts.Address
 	return false
 }
 
-// SetAccountFieldZero sets the post-destruction zero value for path into out. Path must be Balance/Nonce/Incarnation/CodeHash.
+// SetAccountFieldZero sets the post-destruction zero value for path into out. Path must be Balance/Nonce/CodeHash.
 func SetAccountFieldZero(out *WriteSet, addr accounts.Address, path AccountPath, ver Version) {
 	switch path {
 	case BalancePath:
 		out.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: ver}})
 	case NoncePath:
 		out.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: ver}})
-	case IncarnationPath:
-		out.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: ver}})
 	case CodeHashPath:
 		out.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath, Version: ver}, Val: accounts.EmptyCodeHash})
 	}
@@ -2270,12 +2227,6 @@ func SetAccountFieldFromAccount(out *WriteSet, addr accounts.Address, path Accou
 			v = acc.Nonce
 		}
 		out.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: ver}, Val: v})
-	case IncarnationPath:
-		var v uint64
-		if acc != nil {
-			v = acc.Incarnation
-		}
-		out.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: ver}, Val: v})
 	case CodeHashPath:
 		v := accounts.EmptyCodeHash
 		if acc != nil {
@@ -2320,8 +2271,8 @@ func (ws *WriteSet) TouchUpdates(updates *commitment.Updates) {
 			CodeHash: w.Val.Hash.Value(),
 		})
 	}
-	for addr, w := range ws.selfDestruct {
-		if w.Val {
+	for addr, w := range ws.accountValues {
+		if w.Val.selfDestruct {
 			addrVal := addr.Value()
 			updates.TouchPlainKeyDirect(string(addrVal[:]), &commitment.Update{
 				Flags: commitment.DeleteUpdate,
@@ -2355,8 +2306,8 @@ func (ws *WriteSet) hasHeader(h WriteHeader) bool {
 		return false
 	}
 	switch h.Path {
-	case AddressPath:
-		_, ok := ws.address[h.Address]
+	case ValuesPath:
+		_, ok := ws.accountValues[h.Address]
 		return ok
 	case BalancePath:
 		_, ok := ws.balance[h.Address]
@@ -2364,15 +2315,12 @@ func (ws *WriteSet) hasHeader(h WriteHeader) bool {
 	case NoncePath:
 		_, ok := ws.nonce[h.Address]
 		return ok
-	case IncarnationPath:
-		_, ok := ws.incarnation[h.Address]
-		return ok
 	case SelfDestructPath:
-		_, ok := ws.selfDestruct[h.Address]
-		return ok
+		vw, ok := ws.accountValues[h.Address]
+		return ok && vw.Val.selfDestruct
 	case CreateContractPath:
-		_, ok := ws.createContract[h.Address]
-		return ok
+		vw, ok := ws.accountValues[h.Address]
+		return ok && vw.Val.createContract
 	case CodePath:
 		_, ok := ws.code[h.Address]
 		return ok
@@ -2399,23 +2347,14 @@ func (ws *WriteSet) MergeFrom(src *WriteSet) {
 	}
 	ws.assertNotArena("merge")
 	src.assertNotArena("merge")
-	for a, vw := range src.address {
-		ws.SetAddress(a, cloneVW(vw))
+	for a, vw := range src.accountValues {
+		ws.SetAccountValues(a, cloneVW(vw))
 	}
 	for a, vw := range src.balance {
 		ws.SetBalance(a, cloneVW(vw))
 	}
 	for a, vw := range src.nonce {
 		ws.SetNonce(a, cloneVW(vw))
-	}
-	for a, vw := range src.incarnation {
-		ws.SetIncarnation(a, cloneVW(vw))
-	}
-	for a, vw := range src.selfDestruct {
-		ws.SetSelfDestruct(a, cloneVW(vw))
-	}
-	for a, vw := range src.createContract {
-		ws.SetCreateContract(a, cloneVW(vw))
 	}
 	for a, vw := range src.code {
 		ws.SetCode(a, cloneVW(vw))
@@ -2502,164 +2441,37 @@ func (ws *WriteSet) StripBalanceWrite(addr accounts.Address, readSet ReadSet) (s
 	return
 }
 
-// note that TxIndex starts at -1 (the begin system tx)
-type VersionedIO struct {
-	inputs  []versionedReadSet
-	outputs []*WriteSet // write sets that should be checked during validation
+// TxIO is a block's per-transaction reads and writes, addressed by block-TxIndex
+// (starting at -1 for the begin system tx). The parallel executor's task-backed view
+// implements it, so consumers (BAL, parent-state, dep graph) iterate the tasks without
+// the executor exporting its internals.
+type TxIO interface {
+	Len() int
+	ReadSet(txIndex int) ReadSet
+	WriteSet(txIndex int) *WriteSet
+	// VersionMap returns the block's value store, or nil when there is none (the
+	// serial path). When present, a tx's write values can be read from it via the
+	// write key-set instead of the WriteSet's own copies.
+	VersionMap() *VersionMap
 }
 
-func NewVersionedIO(numTx int) *VersionedIO {
-	return &VersionedIO{
-		inputs:  make([]versionedReadSet, numTx+1),
-		outputs: make([]*WriteSet, numTx+1),
-	}
+// TxIOEntry is one transaction's IO yielded by AllTxIO.
+type TxIOEntry struct {
+	TxIndex int
+	Reads   ReadSet
+	Writes  *WriteSet
 }
 
-func (io *VersionedIO) Len() int {
-	if io == nil {
-		return 0
-	}
-	return max(len(io.inputs), len(io.outputs))
-}
-
-func (io *VersionedIO) Inputs() []versionedReadSet {
-	return io.inputs
-}
-
-func (io *VersionedIO) Outputs() []*WriteSet {
-	return io.outputs
-}
-
-func (io *VersionedIO) ReadSet(txnIdx int) ReadSet {
-	if len(io.inputs) <= txnIdx+1 {
-		return ReadSet{}
-	}
-	return io.inputs[txnIdx+1].readSet
-}
-
-func (io *VersionedIO) ReadSetIncarnation(txnIdx int) int {
-	if len(io.inputs) <= txnIdx+1 {
-		return -1
-	}
-	if io.inputs[txnIdx+1].readSet.Len() > 0 {
-		return int(io.inputs[txnIdx+1].incarnation)
-	}
-	return 0
-}
-
-func (io *VersionedIO) WriteSet(txnIdx int) *WriteSet {
-	if len(io.outputs) <= txnIdx+1 {
-		return nil
-	}
-	return io.outputs[txnIdx+1]
-}
-
-func (io *VersionedIO) WriteCount() (count int64) {
-	for _, output := range io.outputs {
-		count += int64(output.Count())
-	}
-
-	return count
-}
-
-func (io *VersionedIO) ReadCount() (count int64) {
-	for _, input := range io.inputs {
-		count += int64(input.readSet.Len())
-	}
-
-	return count
-}
-
-func (io *VersionedIO) HasReads(txnIdx int) bool {
-	if len(io.inputs) <= txnIdx+1 {
-		return false
-	}
-	return io.inputs[txnIdx+1].readSet.Len() > 0
-}
-
-func (io *VersionedIO) RecordReads(txVersion Version, input ReadSet) {
-	if len(io.inputs) <= txVersion.TxIndex+1 {
-		io.inputs = append(io.inputs, make([]versionedReadSet, txVersion.TxIndex+2-len(io.inputs))...)
-	}
-	io.inputs[txVersion.TxIndex+1] = versionedReadSet{txVersion.Incarnation, input}
-}
-
-func (io *VersionedIO) RecordWrites(txVersion Version, output *WriteSet) {
-	txId := txVersion.TxIndex
-
-	if len(io.outputs) <= txId+1 {
-		io.outputs = append(io.outputs, make([]*WriteSet, txId+2-len(io.outputs))...)
-	}
-	io.outputs[txId+1] = output
-}
-
-func (io *VersionedIO) Merge(other *VersionedIO) *VersionedIO {
-	mergedLen := max(io.Len(), other.Len())
-	merged := NewVersionedIO(mergedLen - 1)
-
-	for i := range mergedLen {
-		if i < len(io.inputs) {
-			if i < len(other.inputs) {
-				merged.inputs[i] = io.inputs[i].Merge(other.inputs[i])
-			} else {
-				merged.inputs[i] = io.inputs[i].Merge(versionedReadSet{})
+// AllTxIO ranges over every transaction's IO in block order (TxIndex -1..Len()-2),
+// for `for e := range state.AllTxIO(io)`.
+func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
+	return func(yield func(TxIOEntry) bool) {
+		for tx := -1; tx < io.Len()-1; tx++ {
+			if !yield(TxIOEntry{tx, io.ReadSet(tx), io.WriteSet(tx)}) {
+				return
 			}
-		} else if i < len(other.inputs) {
-			merged.inputs[i] = other.inputs[i].Merge(versionedReadSet{})
-		}
-		if i < len(io.outputs) {
-			if i < len(other.outputs) {
-				merged.outputs[i] = io.outputs[i].Merge(other.outputs[i])
-			} else {
-				merged.outputs[i] = io.outputs[i].Merge(nil)
-			}
-		} else if i < len(other.outputs) {
-			merged.outputs[i] = other.outputs[i].Merge(nil)
 		}
 	}
-	return merged
-}
-
-// mergeTx folds a single transaction's reads, writes and accesses (recorded at
-// version.TxIndex) into io at that index, accumulating into the slot rather
-// than overwriting it the way RecordReads does. The three per-tx slices grow in
-// lockstep so they stay equal length.
-func (io *VersionedIO) mergeTx(version Version, reads ReadSet, writes *WriteSet) {
-	idx := version.TxIndex + 1
-	n := max(idx+1, len(io.inputs), len(io.outputs))
-	if n > len(io.inputs) {
-		io.inputs = append(io.inputs, make([]versionedReadSet, n-len(io.inputs))...)
-	}
-	if n > len(io.outputs) {
-		io.outputs = append(io.outputs, make([]*WriteSet, n-len(io.outputs))...)
-	}
-	// Fold the read set when it carries typed reads OR access-only marks: an
-	// access-only phase has Len()==0 but must still reach io.inputs for the
-	// EIP-7928 BAL.
-	if reads.Len() > 0 || len(reads.access) > 0 {
-		if io.inputs[idx].readSet.Len() == 0 && len(io.inputs[idx].readSet.access) == 0 {
-			// First merge into an empty slot: hand the read set over directly
-			// instead of deep-copying.
-			io.inputs[idx] = versionedReadSet{version.Incarnation, reads}
-		} else {
-			io.inputs[idx] = io.inputs[idx].Merge(versionedReadSet{version.Incarnation, reads})
-		}
-	}
-	if !writes.IsEmpty() {
-		io.outputs[idx] = io.outputs[idx].Merge(writes)
-	}
-}
-
-// AsBlockAccessList assembles the EIP-7928 block access list. EIP-7928 and
-// EIP-8246 both activate with Amsterdam, so balance writes always use the
-// no-burn SELFDESTRUCT semantics.
-func (io *VersionedIO) AsBlockAccessList() types.BlockAccessList {
-	if io == nil {
-		return nil
-	}
-	b := NewBlockAccessListBuilder()
-	b.AddRemaining(io)
-	return b.Build()
 }
 
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
@@ -2677,14 +2489,39 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 func (b *BlockAccessListBuilder) Next() int { return b.next }
 
 // AddRemaining adds every index of io from Next on.
-func (b *BlockAccessListBuilder) AddRemaining(io *VersionedIO) {
+// WriteView returns the tx's writes as a WriteSetView. When the block has a
+// version map, the values come from it via the write key-set
+// (NewVersionMapWriteView); otherwise (serial path) the WriteSet's own copies
+// are used.
+func WriteView(io TxIO, txIndex int) WriteSetView {
+	if vm := io.VersionMap(); vm != nil {
+		return NewVersionMapWriteView(io.WriteSet(txIndex), vm, txIndex)
+	}
+	return io.WriteSet(txIndex)
+}
+
+func (b *BlockAccessListBuilder) AddRemaining(io TxIO) {
+	if io == nil {
+		return
+	}
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
-		b.Add(txIndex, io.ReadSet(txIndex), io.WriteSet(txIndex))
+		b.Add(txIndex, io.ReadSet(txIndex), WriteView(io, txIndex))
 	}
 }
 
+// AddAt adds the reads and writes recorded at txIndex, filling any gap since the
+// last Add with empty entries so a sparse set of indices still forms the
+// contiguous sequence Add requires. For assembling an access list from explicit
+// per-index reads and writes.
+func (b *BlockAccessListBuilder) AddAt(txIndex int, rs ReadSet, writes WriteSetView) {
+	for b.next < txIndex {
+		b.Add(b.next, ReadSet{}, nil)
+	}
+	b.Add(txIndex, rs, writes)
+}
+
 // Add folds the reads and writes recorded for txIndex, which must be Next.
-func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) {
+func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetView) {
 	if txIndex != b.next {
 		panic(fmt.Sprintf("block access list: added tx %d, expected %d", txIndex, b.next))
 	}
@@ -2708,7 +2545,7 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			ensureAccountState(ac, addr).updateReadStorage(key, tr.Val)
 		}
 	}
-	for addr, tr := range rs.address {
+	for addr, tr := range rs.accountValues {
 		if addr.IsNil() || tr.internal {
 			continue
 		}
@@ -2722,12 +2559,6 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		ensureAccountState(ac, addr)
 	}
 	for addr, tr := range rs.nonce {
-		if addr.IsNil() || tr.internal {
-			continue
-		}
-		ensureAccountState(ac, addr)
-	}
-	for addr, tr := range rs.incarnation {
 		if addr.IsNil() || tr.internal {
 			continue
 		}
@@ -2798,14 +2629,16 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			account := ensureAccountState(ac, addr)
 			// An account absent or destroyed at the tx start had no code before the block: an account
 			// that had code before the block is never removed within it (EIP-161, EIP-6780).
-			if tr, ok := rs.address[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
+			if tr, ok := rs.accountValues[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
+			// spec:BAL.codeChangeOf (spec/cellstore/CellStore.lean) — the mode selects the
+			// representation: an adoption records the hash and not the bytecode.
 			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
 			if w.CodeReason == tracing.CodeChangeAdoption {
 				change.Bytecode, change.CodeHash = nil, w.Val.Hash
 			}
-			account.code.recordWrite(change.Index, change)
+			account.applyWriteCode(change)
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
@@ -2818,21 +2651,17 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
-		registerAddrs(ac, writes.address)
-		registerAddrs(ac, writes.incarnation)
-		registerAddrs(ac, writes.selfDestruct)
-		registerAddrs(ac, writes.codeHash)
-		registerAddrs(ac, writes.codeSize)
-		for addr, w := range writes.createContract {
-			if addr.IsNil() {
+		registerAddrs(ac, writes.AccountValues())
+		registerAddrs(ac, writes.CodeHashes())
+		registerAddrs(ac, writes.CodeSizes())
+		for addr, w := range writes.AccountValues() {
+			if addr.IsNil() || !w.Val.createContract {
 				continue
 			}
 			account := ensureAccountState(ac, addr)
 			// A contract created this block has empty pre-block code; applyToCode
 			// uses this to drop a net-zero empty code change.
-			if w.Val {
-				account.initialCodeEmpty = true
-			}
+			account.initialCodeEmpty = true
 		}
 	}
 
@@ -3032,6 +2861,9 @@ func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, i
 	ct.changes.apply(func(_ uint32, value types.CodeChange) {
 		if !firstFiltered {
 			firstFiltered = true
+			// spec:BAL.adoption_never_dropped (spec/cellstore/CellStore.lean) — an adoption
+			// changes the code identity by hash though it carries no bytes, so it is never a
+			// net-zero diff and must not be filtered out.
 			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
 				return
 			}
@@ -3041,8 +2873,9 @@ func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, i
 	})
 }
 
-// changeTracker keeps the last write at each block access index. Inline bytecode
-// is borrowed here and copied by applyToCode so the block access list owns its bytes.
+// changeTracker stores the latest written value per access index. For CodePath
+// the entry borrows the canonical bytecode owned by cache.StateCache; applyToCode
+// clones it into the BAL CodeChange so the consensus-visible output owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
 }
@@ -3070,7 +2903,7 @@ func (ct *changeTracker[T]) apply(applyFn func(uint32, T)) {
 	}
 }
 
-func registerAddrs[V any](ac map[accounts.Address]*accountState, writes map[accounts.Address]V) {
+func registerAddrs[V any](ac map[accounts.Address]*accountState, writes iter.Seq2[accounts.Address, *VersionedWrite[V]]) {
 	for addr := range writes {
 		if !addr.IsNil() {
 			ensureAccountState(ac, addr)
@@ -3106,6 +2939,10 @@ func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint
 
 func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
+}
+
+func (account *accountState) applyWriteCode(change types.CodeChange) {
+	account.code.recordWrite(change.Index, change)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {
@@ -3265,31 +3102,6 @@ func (account *accountState) removeStorageRead(slot accounts.StorageKey) {
 	account.storageReads = reads[:last]
 }
 
-type versionedReadSet struct {
-	incarnation Incarnation
-	readSet     ReadSet
-}
-
-// AllHeaders iterates the type-agnostic header of every read in the set.
-func (s versionedReadSet) AllHeaders() iter.Seq[ReadHeader] {
-	return func(yield func(ReadHeader) bool) {
-		s.readSet.EachHeader(yield)
-	}
-}
-
-func (s versionedReadSet) Merge(o versionedReadSet) versionedReadSet {
-	if s.incarnation > o.incarnation {
-		return versionedReadSet{
-			incarnation: s.incarnation,
-			readSet:     o.readSet.Merge(s.readSet),
-		}
-	}
-	return versionedReadSet{
-		incarnation: o.incarnation,
-		readSet:     s.readSet.Merge(o.readSet),
-	}
-}
-
 type DAG struct {
 	*dag.DAG
 }
@@ -3325,7 +3137,7 @@ func (s ReadSet) DependsOnAt(ws *WriteSet, addr accounts.Address) bool {
 	if anyCommonKey(ws.storage[addr], s.storage[addr]) {
 		return true
 	}
-	for _, p := range [...]AccountPath{AddressPath, SelfDestructPath, BalancePath, NoncePath, IncarnationPath, CodePath, CodeHashPath, CodeSizePath, CreateContractPath} {
+	for _, p := range [...]AccountPath{ValuesPath, SelfDestructPath, BalancePath, NoncePath, CodePath, CodeHashPath, CodeSizePath, CreateContractPath} {
 		h := WriteHeader{Address: addr, Path: p}
 		if ws.hasHeader(h) && s.DependsOn(h) {
 			return true
@@ -3356,12 +3168,12 @@ func (s ReadSet) DependsOn(h WriteHeader) bool {
 	return h.Path.AffectsAccountLifecycle() && s.hasAnyReadAt(h.Address)
 }
 
-func BuildDAG(deps *VersionedIO, logger log.Logger) (d DAG) {
+func BuildDAG(deps TxIO, logger log.Logger) (d DAG) {
 	d = DAG{dag.NewDAG()}
 	ids := make(map[int]string)
 
-	for i := len(deps.inputs) - 1; i > 0; i-- {
-		txTo := deps.inputs[i]
+	for i := deps.Len() - 1; i > 0; i-- {
+		txToReads := deps.ReadSet(i - 1)
 
 		var txToId string
 
@@ -3373,9 +3185,9 @@ func BuildDAG(deps *VersionedIO, logger log.Logger) (d DAG) {
 		}
 
 		for j := i - 1; j >= 0; j-- {
-			txFrom := deps.outputs[j]
+			txFrom := deps.WriteSet(j - 1)
 
-			if HasReadDep(txFrom, txTo.readSet) {
+			if HasReadDep(txFrom, txToReads) {
 				var txFromId string
 				if _, ok := ids[j]; ok {
 					txFromId = ids[j]
@@ -3425,18 +3237,18 @@ func UpdateDeps(deps map[int]map[int]bool, t TxDep) map[int]map[int]bool {
 	return deps
 }
 
-func GetDep(deps *VersionedIO) map[int]map[int]bool {
+func GetDep(deps TxIO) map[int]map[int]bool {
 	newDependencies := map[int]map[int]bool{}
 
-	for i := 1; i < len(deps.inputs); i++ {
-		txTo := deps.inputs[i]
+	for i := 1; i < deps.Len(); i++ {
+		txToReads := deps.ReadSet(i - 1)
 
 		newDependencies[i] = map[int]bool{}
 
 		for j := 0; j <= i-1; j++ {
-			txFrom := deps.outputs[j]
+			txFrom := deps.WriteSet(j - 1)
 
-			newDependencies = depsHelper(newDependencies, txFrom, txTo.readSet, i, j)
+			newDependencies = depsHelper(newDependencies, txFrom, txToReads, i, j)
 		}
 	}
 
@@ -3444,11 +3256,11 @@ func GetDep(deps *VersionedIO) map[int]map[int]bool {
 }
 
 func (ws *WriteSet) createdEmpty(addr accounts.Address) bool {
-	created, ok := ws.address[addr]
-	if !ok || created.Val == nil {
+	created, ok := ws.accountValues[addr]
+	if !ok || created.Val.IsNil() {
 		return false
 	}
-	account := *created.Val
+	account := *created.Val.toAccount()
 	if written, ok := ws.balance[addr]; ok {
 		account.Balance = written.Val
 	}
@@ -3462,9 +3274,8 @@ func (ws *WriteSet) createdEmpty(addr accounts.Address) bool {
 		return false
 	}
 	_, hasCode := ws.code[addr]
-	_, hasIncarnation := ws.incarnation[addr]
-	_, destroyed := ws.selfDestruct[addr]
-	_, createdContract := ws.createContract[addr]
+	destroyed := created.Val.selfDestruct
+	createdContract := created.Val.createContract
 	_, hasCodeSize := ws.codeSize[addr]
-	return !hasCode && !hasIncarnation && !destroyed && !createdContract && !hasCodeSize && len(ws.storage[addr]) == 0
+	return !hasCode && !destroyed && !createdContract && !hasCodeSize && len(ws.storage[addr]) == 0
 }

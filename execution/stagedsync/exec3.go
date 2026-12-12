@@ -138,7 +138,7 @@ type execRange struct {
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64
-	verdict               *RejectedBlockError
+	verdict               *blockVerdict
 	exhausted             *ErrLoopExhausted
 }
 
@@ -251,6 +251,7 @@ func ExecV3(ctx context.Context,
 			blockSrc:          blockSrc,
 		},
 		workerCount: cfg.syncCfg.ExecWorkerCount,
+		io:          newIOCoordinator(),
 	}
 	pe.lastCommittedTxNum.Store(inputTxNum)
 	// blockNum is the next block to execute (from doms.BlockNum()), so the last
@@ -283,7 +284,7 @@ func ExecV3(ctx context.Context,
 		return finalizeExecV3Outcome(out, execErr)
 	}
 	if out.verdict != nil {
-		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.Err, logger)
+		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.err, logger)
 		return out, nil
 	}
 
@@ -363,8 +364,9 @@ type txExecutor struct {
 	execLoopGroup *commonerrors.Group
 
 	execRequests chan *execRequest
-	keptRuns     atomic.Int64 // runs whose result was published
-	reruns       [rerunCauses]atomic.Int64
+	execCount    atomic.Int64
+	abortCount   atomic.Int64
+	invalidCount atomic.Int64
 	readCount    atomic.Int64
 	writeCount   atomic.Int64
 
@@ -637,16 +639,17 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			// init. Every task of a block that starts at or before the last frozen txNum
 			// reads history, so all of them seed origins from one pinned base.
 			blockCtx := &exec.BlockContext{
-				Header:           header,
-				Uncles:           b.Uncles(),
-				Txs:              txs,
-				EvmBlockContext:  blockContext,
-				Withdrawals:      b.Withdrawals(),
-				HistoryExecution: lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
-				Config:           te.cfg.chainConfig,
-				Engine:           te.cfg.engine,
-				Hooks:            te.hooks,
-				Logger:           te.logger,
+				Header:            header,
+				Uncles:            b.Uncles(),
+				Txs:               txs,
+				EvmBlockContext:   blockContext,
+				Withdrawals:       b.Withdrawals(),
+				HistoryExecution:  lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Config:            te.cfg.chainConfig,
+				Engine:            te.cfg.engine,
+				Hooks:             te.hooks,
+				Logger:            te.logger,
+				DeferFinalization: true,
 			}
 
 			blockStartTxNum := inputTxNum
@@ -712,7 +715,10 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 	return nil
 }
 
-func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, s *StageState, logger log.Logger, u Unwinder) error {
+func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, cfg ExecuteBlockCfg, s *StageState, logger log.Logger, u Unwinder) error {
+	if cfg.badBlockHalt {
+		return fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, blockNumber)
+	}
 	minBlockNum := s.BlockNumber
 	if blockNumber <= minBlockNum {
 		return nil
@@ -728,12 +734,21 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	jump := min(maxUnwindJumpAllowance, max(1, (blockNumber-minBlockNum)/2))
 	unwindTo := blockNumber - jump
 
-	if unwindTo < unwindToLimit {
-		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, unwindToLimit)
+	// protect from too far unwind
+	allowedUnwindTo, ok, err := rawtemporaldb.CanUnwindBeforeBlockNum(unwindTo, applyTx)
+	if err != nil {
+		return err
 	}
-	logger.Warn("Unwinding due to incorrect root hash", "to", unwindTo)
-	rejected := &RejectedBlockError{Number: blockNumber, Hash: blockHash, Err: ErrInvalidStateRootHash}
-	return u.UnwindTo(unwindTo, BadBlock(blockHash, rejected), applyTx)
+	if !ok {
+		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, allowedUnwindTo)
+	}
+	logger.Warn("Unwinding due to incorrect root hash", "to", allowedUnwindTo)
+	if u != nil {
+		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, ErrInvalidStateRootHash), applyTx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // shouldMarkExhaustedAtBlock reports whether the per-cycle block-limit has been

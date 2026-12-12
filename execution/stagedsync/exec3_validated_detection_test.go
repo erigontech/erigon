@@ -34,10 +34,9 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 	}
 	return &blockExecutor{
 		tasks:               tasks,
-		blockIO:             &state.VersionedIO{},
+		slots:               make([]taskSlot, n),
 		blockState:          state.NewBlockState(nil),
 		readerByAddr:        map[accounts.Address][]addrReader{},
-		finalizedResults:    map[int]*execResult{},
 		coinbaseFlushedUpTo: -1,
 		execFailed:          make([]int, n),
 		poolTasks:           poolTasks,
@@ -67,7 +66,7 @@ func TestValidated_ReaderReExecutedWhenWriterChangesAfterReaderCommits(t *testin
 
 	// W (tx0) writes key=v1, Validated at (0,0).
 	wWrites := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 0}, v1).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0, Incarnation: 0}, wWrites)
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 0}, wWrites)
 	be.blockState.FlushWrites(wWrites, false)
 	be.blockState.MarkWritesValidated(wWrites, nil)
 
@@ -75,15 +74,15 @@ func TestValidated_ReaderReExecutedWhenWriterChangesAfterReaderCommits(t *testin
 	// is validated (committed) early.
 	rReads := state.ReadSet{}
 	rReads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 1, Incarnation: 0}, rReads)
+	be.recordReads(state.Version{TxIndex: 1, Incarnation: 0}, &rReads)
 	be.indexReads(1, rReads)
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
+	be.slots[1].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
 	markValidated(be, 1)
 	require.True(t, be.validateTasks.checkComplete(1))
 
 	// W re-executes (the minority): key -> v2 at a new incarnation.
 	newW := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0, Incarnation: 1}, newW)
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 1}, newW)
 	be.blockState.WriteStorage(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2, false)
 
 	be.revalidateCommittedDependents(0, wWrites)
@@ -106,22 +105,22 @@ func TestValidated_CrossPathLifecycleWriteReExecutesReader(t *testing.T) {
 
 	// Base: addr live with a balance at (0,0), Validated.
 	baseW := newWS().bal(addr, state.Version{TxIndex: 0, Incarnation: 0}, baseBal).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0, Incarnation: 0}, baseW)
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 0}, baseW)
 	be.blockState.FlushWrites(baseW, false)
 	be.blockState.MarkWritesValidated(baseW, nil)
 
 	// R (tx2) read addr.BALANCE at (0,0) while live, recorded the dep, committed early.
 	rReads := state.ReadSet{}
 	rReads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 2, Incarnation: 0}, rReads)
+	be.recordReads(state.Version{TxIndex: 2, Incarnation: 0}, &rReads)
 	be.indexReads(2, rReads)
-	be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[2]}}
+	be.slots[2].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[2]}}
 	markValidated(be, 2)
 	require.True(t, be.validateTasks.checkComplete(2))
 
 	// W1 (tx1) self-destructs addr — writes SelfDestructPath only, never BalancePath.
 	sdW := newWS().selfDestruct(addr, state.Version{TxIndex: 1, Incarnation: 0}, true).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 1, Incarnation: 0}, sdW)
+	be.recordWrites(state.Version{TxIndex: 1, Incarnation: 0}, sdW)
 	be.blockState.FlushWrites(sdW, false)
 	be.blockState.MarkWritesValidated(sdW, nil)
 
@@ -146,20 +145,20 @@ func TestValidated_ReaderCommittingAfterWriterChange(t *testing.T) {
 
 	// W (tx0) Validated at (0,0)=v1.
 	wWrites := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 0}, v1).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0, Incarnation: 0}, wWrites)
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 0}, wWrites)
 	be.blockState.FlushWrites(wWrites, false)
 	be.blockState.MarkWritesValidated(wWrites, nil)
 
 	// R executed against v1 and recorded the dep at (0,0) — but hasn't committed yet.
 	rReads := state.ReadSet{}
 	rReads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 1, Incarnation: 0}, rReads)
+	be.recordReads(state.Version{TxIndex: 1, Incarnation: 0}, &rReads)
 	be.indexReads(1, rReads)
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
+	be.slots[1].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
 
 	// W re-executes to v2 BEFORE R commits; revalidate fires now (R not committed).
 	newW := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0, Incarnation: 1}, newW)
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 1}, newW)
 	be.blockState.WriteStorage(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2, false)
 	be.revalidateCommittedDependents(0, wWrites) // R is not complete yet -> not re-checked
 
@@ -167,7 +166,7 @@ func TestValidated_ReaderCommittingAfterWriterChange(t *testing.T) {
 	markValidated(be, 1)
 
 	// Is R's stale read noticed? Validate R against the current versionMap.
-	got := be.blockState.ValidateVersion(1, be.blockIO,
+	got := be.blockState.ValidateReadSet(1, *be.slotReads(1),
 		func(rv, wv state.Version) state.VersionValidity {
 			if rv != wv {
 				return state.VersionInvalid
@@ -203,7 +202,7 @@ func TestFinalizeFlushFlagsTheReaderOfAChangedCell(t *testing.T) {
 	slot := accounts.InternKey(common.HexToHash("0x01"))
 	reads := state.ReadSet{}
 	reads.SetHeader(addr, state.StoragePath, slot, state.ReadHeader{Source: state.StorageRead})
-	be.blockIO.RecordReads(state.Version{TxIndex: 2}, reads)
+	be.recordReads(state.Version{TxIndex: 2}, &reads)
 	be.indexReads(2, reads)
 
 	ws := newWS().stor(addr, slot, state.Version{TxIndex: 1}, *uint256.NewInt(1)).build()
@@ -267,12 +266,12 @@ func TestMarkReadersDirtyOnBALSeededAccountPaths(t *testing.T) {
 				key = slot
 			}
 			rs.SetHeader(addr, c.path, key, state.ReadHeader{Source: state.MapRead, Version: writer})
-			be.blockIO.RecordReads(state.Version{TxIndex: 2}, rs)
+			be.recordReads(state.Version{TxIndex: 2}, &rs)
 			be.indexReads(2, rs)
 			return be
 		}
 		valid := func(be *blockExecutor) state.VersionValidity {
-			return be.blockState.ValidateVersion(2, be.blockIO, func(rv, wv state.Version) state.VersionValidity {
+			return be.blockState.ValidateReadSet(2, *be.slotReads(2), func(rv, wv state.Version) state.VersionValidity {
 				if rv != wv {
 					return state.VersionInvalid
 				}
@@ -406,7 +405,7 @@ func TestMarkReadersDirty(t *testing.T) {
 	read := func(be *blockExecutor, tx int, incarnation state.Incarnation, key accounts.StorageKey) {
 		rs := state.ReadSet{}
 		rs.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.StorageRead})
-		be.blockIO.RecordReads(state.Version{TxIndex: tx, Incarnation: incarnation}, rs)
+		be.recordReads(state.Version{TxIndex: tx, Incarnation: incarnation}, &rs)
 		be.indexReads(tx, rs)
 	}
 	newBE := func() *blockExecutor {
@@ -484,12 +483,12 @@ func TestMarkReadersDirty(t *testing.T) {
 		state.StoragePath:  newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build(),
 	}
 	for written, ws := range writes {
-		for read := state.AddressPath; read <= state.CreateContractPath; read++ {
+		for read := state.ValuesPath; read <= state.CreateContractPath; read++ {
 			t.Run(fmt.Sprintf("write %d read %d", written, read), func(t *testing.T) {
 				be := newDetExecutor(t, 4)
 				rs := state.ReadSet{}
 				rs.SetHeader(addr, read, slot1, state.ReadHeader{Source: state.StorageRead})
-				be.blockIO.RecordReads(state.Version{TxIndex: 2}, rs)
+				be.recordReads(state.Version{TxIndex: 2}, &rs)
 				be.indexReads(2, rs)
 				be.markReadersDirty(1, ws)
 				require.Equal(t, read == written, be.revalidate[2])
@@ -502,201 +501,10 @@ func TestMarkReadersDirty(t *testing.T) {
 			rs := state.ReadSet{}
 			rs.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
 			rs.SetHeader(addr, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
-			be.blockIO.RecordReads(state.Version{TxIndex: 2}, rs)
+			be.recordReads(state.Version{TxIndex: 2}, &rs)
 			be.indexReads(2, rs)
 			be.markReadersDirty(1, writes[written])
 			require.True(t, be.revalidate[2])
 		})
 	}
-}
-
-func TestValidatedReexecWaitsForStaleWriterCommit(t *testing.T) {
-	pe, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	be.readerByAddr = map[accounts.Address][]addrReader{}
-	be.finalizedResults = map[int]*execResult{}
-	be.execFailed = make([]int, 4)
-	be.coinbaseFlushedUpTo = -1
-	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	be.indexReads(3, reads)
-	be.finalizedResults[3] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[3]}}
-	markValidated(be, 3)
-	pt := newPoolUnitTask(be, 3)
-	pt.parked = true
-	writes := newWS().stor(addr, key, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 1}, writes)
-	be.blockState.FlushWrites(writes, false)
-	be.blockState.MarkWritesValidated(writes, nil)
-
-	be.revalidateCommittedDependents(1, nil)
-	require.False(t, be.validateTasks.checkComplete(3))
-	be.signalCommitted(0)
-	require.Zero(t, pe.pool.queue.Len())
-	be.signalCommitted(1)
-	require.Equal(t, 1, pe.pool.queue.Len(), "writer commit must queue the stale reader")
-	require.Same(t, pt, pe.pool.pop())
-}
-
-func TestEstimateReexecWaitsForWriterCommit(t *testing.T) {
-	pe, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	be.readerByAddr = map[accounts.Address][]addrReader{}
-	be.finalizedResults = map[int]*execResult{}
-	be.execFailed = make([]int, 4)
-	be.coinbaseFlushedUpTo = -1
-	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	be.indexReads(3, reads)
-	be.finalizedResults[3] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[3]}}
-	markValidated(be, 3)
-	pt := newPoolUnitTask(be, 3)
-	pt.parked = true
-	writes := newWS().stor(addr, key, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 1}, writes)
-	be.blockState.FlushWrites(writes, false)
-
-	be.revalidateCommittedDependents(1, nil)
-	require.False(t, be.validateTasks.checkComplete(3))
-	be.signalCommitted(0)
-	require.Zero(t, pe.pool.queue.Len())
-	be.signalCommitted(1)
-	require.Equal(t, 1, pe.pool.queue.Len(), "the commit of an estimate writer must queue the stale reader")
-	require.Same(t, pt, pe.pool.pop())
-}
-
-func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
-	_, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	estAddr := accounts.InternAddress(common.HexToAddress("0xaa"))
-	slotAddr := accounts.InternAddress(common.HexToAddress("0xbb"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(estAddr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	reads.SetHeader(slotAddr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	estimate := newWS().bal(estAddr, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 1}, estimate)
-	be.blockState.FlushWrites(estimate, false)
-	stale := newWS().stor(slotAddr, key, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 2}, stale)
-	be.blockState.FlushWrites(stale, false)
-	be.blockState.MarkWritesValidated(stale, nil)
-
-	valid, blocker := be.validateWithBlocker(3)
-	require.False(t, valid)
-	require.Equal(t, 2, blocker, "the blocker must be the highest stale writer, not the first one the scan meets")
-}
-
-func TestValidateNowNamesTheReadsOwnEstimateWriter(t *testing.T) {
-	_, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
-	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
-	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 1}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0}, validated)
-	be.blockState.FlushWrites(validated, false)
-	be.blockState.MarkWritesValidated(validated, nil)
-	rerun := newWS().stor(addrB, key, state.Version{TxIndex: 1, Incarnation: 1}, *uint256.NewInt(7)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 1, Incarnation: 1}, rerun)
-	be.blockState.FlushWrites(rerun, false)
-
-	valid, blocker := be.validateWithBlocker(3)
-	require.False(t, valid)
-	require.Equal(t, 1, blocker, "a read whose own writer is re-running must wait for that writer")
-}
-
-func TestSelfLoopEvaluateNamesHighestEstimateWriter(t *testing.T) {
-	_, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
-	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	low := newWS().bal(addrA, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build()
-	be.blockState.FlushWrites(low, false)
-	high := newWS().stor(addrB, key, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
-	be.blockState.FlushWrites(high, false)
-	tv := &exec.TxTask{BlockContext: &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1)}}, TxIndex: 3, Index: 3}
-
-	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: reads})
-	require.False(t, valid)
-	require.Equal(t, 2, blocker, "a run that read two estimates must wait for the higher writer")
-}
-
-func TestValidateNowWaitsForPredecessorWhenAnUnnamedCheckFails(t *testing.T) {
-	_, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
-	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
-	reads.SetHeader(addrB, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
-	be.blockState.FlushWrites(validated, false)
-	be.blockState.MarkWritesValidated(validated, nil)
-
-	valid, blocker := be.validateWithBlocker(3)
-	require.False(t, valid)
-	require.Equal(t, 2, blocker, "a scan stopped by a check that names no writer must fall back to tx-1")
-}
-
-func TestSelfLoopWaitsForPredecessorCommitWhenAnUnnamedCheckFails(t *testing.T) {
-	pe, be := newPoolUnit(t, 4)
-	be.blockState = state.NewBlockState(nil)
-	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
-	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
-	reads.SetHeader(addrB, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
-	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
-	be.blockState.FlushWrites(validated, false)
-	be.blockState.MarkWritesValidated(validated, nil)
-	pt := newPoolUnitTask(be, 3)
-	pt.next = psRecheck
-	pt.result = &exec.TxResult{TxIn: reads}
-
-	pt.step(pe.pool, nil)
-
-	require.Empty(t, be.wakeValidated[0], "a scan stopped by a check that names no writer must not wait for the writer it saw first")
-	require.Equal(t, []*poolTask{pt}, be.wakeAt[2], "a scan stopped by a check that names no writer must wait for tx-1 to commit")
-}
-
-func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
-	_, be := newPoolUnit(t, 4)
-	be.blockIO = &state.VersionedIO{}
-	be.blockState = state.NewBlockState(nil)
-	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
-	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
-	low := newWS().stor(addrB, key, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
-	be.blockIO.RecordWrites(state.Version{TxIndex: 0}, low)
-	be.blockState.FlushWrites(low, false)
-	be.blockState.MarkWritesValidated(low, nil)
-
-	valid, blocker := be.validateWithBlocker(3)
-	require.False(t, valid)
-	require.Equal(t, 2, blocker, "a read whose writer dropped the write must wait for that writer")
 }

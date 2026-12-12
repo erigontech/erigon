@@ -222,7 +222,6 @@ func (r *ReusableCaller) Message() *types.Message { return r.message }
 // uses. Reset clears the flags, so a reused state calls this again.
 func VersionedCallState(ts *state.TransactionState) {
 	VersionedBlockState(ts)
-	ts.SetNoConflictDetection()
 }
 
 // VersionedBlockState is VersionedCallState for a state that runs several txs in order:

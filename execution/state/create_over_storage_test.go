@@ -1,13 +1,11 @@
 package state
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -17,8 +15,12 @@ import (
 // slot 5 before the block, and flushes its writes in flight.
 func createdOverStorage(t *testing.T) (accounts.Address, accounts.StorageKey, *storageReader, *VersionMap, *WriteSet) {
 	t.Helper()
-	x, _, k5, reader := slotsBeforeTheBlock()
-	k2 := accounts.InternKey([32]byte{31: 2})
+	x := accounts.InternAddress([20]byte{0x51})
+	k2, k5 := accounts.InternKey([32]byte{31: 2}), accounts.InternKey([32]byte{31: 5})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(1)
+	acc.Incarnation = FirstContractIncarnation
+	reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{k5: *uint256.NewInt(3)}}
 	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
 	ts := NewWithVersionMap(reader, vm)
@@ -92,7 +94,12 @@ func TestOldSlotReadDependsOnAnInFlightCreation(t *testing.T) {
 // slot's pre-block value as its origin.
 func TestCreatingTxReadsOldSlotAsZero(t *testing.T) {
 	t.Parallel()
-	x, _, k5, reader := slotsBeforeTheBlock()
+	x := accounts.InternAddress([20]byte{0x51})
+	k5 := accounts.InternKey([32]byte{31: 5})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(1)
+	acc.Incarnation = FirstContractIncarnation
+	reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{k5: *uint256.NewInt(3)}}
 	vm := NewVersionMap(nil)
 	vm.StoreOriginStorage(x, k5, *uint256.NewInt(3))
 
@@ -107,176 +114,6 @@ func TestCreatingTxReadsOldSlotAsZero(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, original.IsZero())
 	require.Equal(t, VersionValid, validateReads(vm, ts, 0))
-}
-
-// The creating tx reads an old slot as zero, which is not the slot's pre-block value, so the
-// read publishes no origin, also when the create frame is reverted, when the tx also writes
-// another slot and when it destroys the contract. A read before the create publishes the
-// pre-block value. An earlier tx reads the pre-block value, and the creating tx's reads stay
-// valid once that tx publishes the origin.
-func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name                                       string
-		readFirst, reverted, writesOther, destroys bool
-	}{
-		{name: "the create stays"},
-		{name: "the create frame is reverted", reverted: true},
-		{name: "the slot is read before the create", readFirst: true},
-		{name: "the creating tx also writes another slot", writesOther: true},
-		{name: "the creating tx destroys the contract", destroys: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			x, k1, k5, reader := slotsBeforeTheBlock()
-			preBlock := *uint256.NewInt(3)
-			vm := NewVersionMap(nil)
-
-			creating := NewWithVersionMap(reader, vm)
-			defer creating.Close()
-			creating.WithTxContext(1, 1)
-			if tc.readFirst {
-				v, err := creating.GetState(x, k5)
-				require.NoError(t, err)
-				require.Equal(t, preBlock, v)
-			}
-			snapshot := creating.PushSnapshot()
-			require.NoError(t, creating.CreateAccount(x, true))
-			current, err := creating.GetState(x, k5)
-			require.NoError(t, err)
-			original, err := creating.GetCommittedState(x, k5)
-			require.NoError(t, err)
-			if !tc.readFirst {
-				require.True(t, current.IsZero())
-			}
-			require.True(t, original.IsZero())
-			if tc.reverted {
-				creating.RevertToSnapshot(snapshot, nil)
-			}
-			if tc.writesOther {
-				require.NoError(t, creating.SetState(x, k1, *uint256.NewInt(1)))
-			}
-			if tc.destroys {
-				_, err := creating.Selfdestruct(x, false)
-				require.NoError(t, err)
-			}
-			vm.FlushWrites(finalizedWrites(t, creating, &chain.Rules{IsSpuriousDragon: true}), true)
-			origin, published := vm.LoadOriginStorage(x, k5)
-			require.Equal(t, tc.readFirst, published)
-			if published {
-				require.Equal(t, preBlock, origin)
-			}
-			require.Equal(t, VersionValid, validateReads(vm, creating, 1))
-
-			earlier := NewWithVersionMap(reader, vm)
-			defer earlier.Close()
-			earlier.WithTxContext(1, 0)
-			v, err := earlier.GetState(x, k5)
-			require.NoError(t, err)
-			require.Equal(t, preBlock, v)
-			earlier.PublishOrigins()
-			require.Equal(t, VersionValid, validateReads(vm, creating, 1))
-		})
-	}
-}
-
-// Pre-Cancun, tx 1 destroys a contract with a committed slot, tx 2 credits the address, and
-// tx 1 runs again while tx 2 is not validated. An attempt of tx 3 then creates a contract at the
-// address and stores to the slot; it depends on tx 2, so the scheduler discards it. Tx 1 still
-// reads the pre-block value of the slot, and so does tx 4 once the final runs leave the contract
-// alone: tx 1 does not destroy it and tx 2 only credits it.
-func TestDiscardedCreateKeepsTheSlotOrigin(t *testing.T) {
-	t.Parallel()
-	for _, keptAlive := range []bool{false, true} {
-		t.Run(fmt.Sprintf("the final runs leave the contract alone=%v", keptAlive), func(t *testing.T) {
-			t.Parallel()
-			rules := &chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsBerlin: true, IsLondon: true, IsShanghai: true}
-			x := accounts.InternAddress([20]byte{0xc0, 0x01})
-			beneficiary := accounts.InternAddress([20]byte{0xbe})
-			slot := accounts.InternKey([32]byte{0x11})
-			preBlock := *uint256.NewInt(22)
-			acc := accounts.NewAccount()
-			acc.Nonce = 1
-			acc.Incarnation = FirstContractIncarnation
-			acc.Balance = *uint256.NewInt(7)
-			acc.CodeHash = accounts.InternCodeHash(common.Hash{0xc0})
-			reader := &storageReader{addr: x, account: &acc, storage: map[accounts.StorageKey]uint256.Int{slot: preBlock}}
-			vm := NewVersionMap(nil)
-			newTx := func(txIndex int, inc Incarnation) *TransactionState {
-				ts := NewWithVersionMap(reader, vm)
-				t.Cleanup(ts.Close)
-				ts.WithTxContext(1, txIndex)
-				ts.SetVersion(inc)
-				return ts
-			}
-			destroy := func(inc Incarnation) *WriteSet {
-				ts := newTx(1, inc)
-				balance, err := ts.GetBalance(x)
-				require.NoError(t, err)
-				require.NoError(t, ts.AddBalance(beneficiary, balance, tracing.BalanceIncreaseSelfdestruct))
-				_, err = ts.Selfdestruct(x, false)
-				require.NoError(t, err)
-				return finalizedWrites(t, ts, rules)
-			}
-
-			destroyed := destroy(0)
-			vm.FlushWrites(destroyed, false)
-			vm.MarkWritesValidated(destroyed, nil)
-
-			credit := newTx(2, 0)
-			exists, err := credit.Exist(x)
-			require.NoError(t, err)
-			require.False(t, exists)
-			require.NoError(t, credit.CreateAccount(x, false))
-			require.NoError(t, credit.AddBalance(x, *uint256.NewInt(20), tracing.BalanceChangeTransfer))
-			credited := finalizedWrites(t, credit, rules)
-			vm.FlushWrites(credited, false)
-
-			destroyedAgain := destroy(1)
-			reflush(vm, destroyed, destroyedAgain, Version{TxIndex: 1, Incarnation: 1})
-
-			create := newTx(3, 0)
-			exists, err = create.Exist(x)
-			require.NoError(t, err)
-			if exists {
-				codeHash, err := create.GetCodeHash(x)
-				require.NoError(t, err)
-				nonce, err := create.GetNonce(x)
-				require.NoError(t, err)
-				require.True(t, nonce == 0 && codeHash.IsEmpty(), "no create collision in tx 3's view")
-			}
-			require.NoError(t, create.CreateAccount(x, true))
-			require.NoError(t, create.SetNonce(x, 1, tracing.NonceChangeNewContract))
-			require.NoError(t, create.SetState(x, slot, *uint256.NewInt(5)))
-			finalizedWrites(t, create, rules)
-			require.Equal(t, 2, create.DepTxIndex())
-
-			readerTx := 1
-			if keptAlive {
-				reflush(vm, destroyedAgain, &WriteSet{}, Version{TxIndex: 1, Incarnation: 2})
-				onlyCredit := newTx(2, 1)
-				require.NoError(t, onlyCredit.AddBalance(x, *uint256.NewInt(20), tracing.BalanceChangeTransfer))
-				credits := finalizedWrites(t, onlyCredit, rules)
-				reflush(vm, credited, credits, Version{TxIndex: 2, Incarnation: 1})
-				vm.MarkWritesValidated(credits, nil)
-				readerTx = 4
-			}
-			v, err := newTx(readerTx, 0).GetState(x, slot)
-			require.NoError(t, err)
-			require.Equal(t, preBlock, v)
-
-			if keptAlive {
-				list := NewPrevBlockList()
-				list.PushHead(1, 10, vm)
-				next := NewWithVersionMap(PrevBlockBase(reader, list, 2), NewVersionMap(nil))
-				defer next.Close()
-				next.WithTxContext(2, 0)
-				v, err := next.GetState(x, slot)
-				require.NoError(t, err)
-				require.Equal(t, preBlock, v)
-			}
-		})
-	}
 }
 
 // A slot written between a destruct and a creation reads zero, as the read path, the

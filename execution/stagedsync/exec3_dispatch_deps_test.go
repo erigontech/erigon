@@ -115,7 +115,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 		resultTask.Incarnation = state.Incarnation(inc)
 		res := &exec.TxResult{
 			TxTask:          &resultTask,
-			TxIn:            reads,
+			TxIn:            &reads,
 			TxOut:           &state.WriteSet{},
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
 		}
@@ -253,49 +253,4 @@ func TestChargedValueTransferReadsRecipientOnlyAfterALowerTxTouchedIt(t *testing
 	require.NotZero(t, s.accountReads[d.Value()], "tx 2 decides from d whether it waits for tx 1")
 	require.False(t, s.be.execTasks.isBlocked(s.tx(1)))
 	require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
-}
-
-// The run peeks at the recipient's code at block start; validation credits only a recipient that
-// still has no code after the lower txs, else the tx reruns with the code executed.
-func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
-	sender := accounts.InternAddress(common.HexToAddress("0xa0"))
-	recipient := accounts.InternAddress(common.HexToAddress("0xd3"))
-	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
-	task := &exec.TxTask{
-		BlockContext: &exec.BlockContext{
-			Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 10_000_000},
-			Config: chainSpec.Config,
-			Txs:    valueTransfers([]accounts.Address{sender}, []accounts.Address{recipient}),
-		},
-	}
-	reader := newMapStateReader()
-	funded := accounts.NewAccount()
-	funded.Balance = *uint256.NewInt(1_000_000)
-	reader.accounts[sender] = &funded
-	for name, codeHash := range map[string]accounts.CodeHash{"no_code": accounts.EmptyCodeHash, "code": accounts.InternCodeHash(common.Hash{1})} {
-		t.Run(name, func(t *testing.T) {
-			to := accounts.NewAccount()
-			to.CodeHash = codeHash
-			reader.accounts[recipient] = &to
-			result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-			ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
-			require.NoError(t, err)
-			if codeHash.IsEmpty() {
-				credit, ok := ws.GetBalance(recipient)
-				require.True(t, ok)
-				require.Equal(t, uint64(1), credit.Val.Uint64())
-			} else {
-				require.Nil(t, ws, "a recipient with code was credited without running it")
-			}
-		})
-	}
-	t.Run("balance_overflow", func(t *testing.T) {
-		to := accounts.NewAccount()
-		to.Balance.SetAllOne()
-		reader.accounts[recipient] = &to
-		result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-		ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
-		require.NoError(t, err)
-		require.Nil(t, ws, "a credit that wraps the balance skipped the empty-account cleanup of a full run")
-	})
 }

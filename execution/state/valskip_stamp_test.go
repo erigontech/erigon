@@ -173,8 +173,6 @@ func flushPath(vm *VersionMap, addr accounts.Address, tx int, path AccountPath) 
 	h := WriteHeader{Address: addr, Version: Version{TxIndex: tx}, Path: path}
 	var ws *WriteSet
 	switch path {
-	case IncarnationPath:
-		ws = newWriteSet(&VersionedWrite[uint64]{WriteHeader: h, Val: 1})
 	case CreateContractPath, SelfDestructPath:
 		ws = newWriteSet(&VersionedWrite[bool]{WriteHeader: h, Val: true})
 	default:
@@ -188,7 +186,6 @@ func TestValSkip_LifecyclePromotionBumpsStamp(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x02"))
 	for name, path := range map[string]AccountPath{
-		"incarnation":    IncarnationPath,
 		"createContract": CreateContractPath,
 		"selfDestruct":   SelfDestructPath,
 	} {

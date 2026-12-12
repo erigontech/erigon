@@ -1,0 +1,426 @@
+# Cell-store rules (draft contract)
+
+> **Status note (fromRecord removed).** The `fromRecord` boolean discriminator this
+> document was written around **has been removed**. A cell-less balance/nonce/code-hash
+> read is now served from the `ValuesPath` account record (`accountValues`) and validated
+> against that record **at its recorded version** via the `recordOverride` dispatch
+> (`versionmap.go:recordOverride` + the `source == MapRead && recordOverride(path)` case in
+> `validateReadImpl`). The one-value-per-version invariant (R8) makes the field value a
+> function of the recorded version regardless of which carrier served it, so no
+> record-vs-cell flag is needed. The sections below that discuss *removing* `fromRecord`
+> therefore describe **completed** work; the single current authority is `recordOverride`
+> (the "replace the flag with a first-class recorded source" option, realised as
+> version-dispatch against the record). The R9 relative-balance / `resolveRelativeBalance`
+> / deferred-credit material remains **forward-looking** — it lands in the balance-delta
+> stack (`mh/balance-delta-pr2-build`), not this PR.
+
+The version map is a cell-based store. The rules below define what an entry *is*,
+how a read resolves, what it depends on, and how it validates. Today these rules
+are spread across `readCore`, `readAccountInternal`, `validateReadImpl`, the
+write view, and the create/set paths in `transaction_state` — each site re-derives
+a fragment and annotates it with a comment. The logic leaks (the cross-path validation
+probes, the equal-value-flush and valStatus patches) were rule-fragments bolted on where a
+gap was noticed; the `fromRecord` flag was one of these and has since been removed in favour
+of the `recordOverride` dispatch. The fix is to make the store the single authority: these
+rules become **methods on the store**, callers stop re-deriving them, and each rule is pinned
+by a write-side test.
+
+## Entry classification
+
+- **R1 — `account` is a READ.** It is the committed DB baseline at **origin**
+  (immutable). It is never stamped at a tx version.
+- **R2 — `selfDestruct` / `createContract` are WRITES.** Lifecycle, at the tx
+  version. Existence, creation, and destruction are answered *here*.
+- **R3 — field cells (balance/nonce/incarnation/codeHash/code/storage) are
+  WRITES.** At tx versions.
+
+## Resolution & recording
+
+- **R4 — resolution.** A field read resolves to the latest cell at-or-below the
+  reader (a write), else the `account` baseline (a read @ origin).
+- **R5 — a read records the source that served it**, and nothing about other
+  sources: a cell read records (field-path, tx-version); an `account` read records
+  (account, origin). The recorded source — not a flag — is the discriminator.
+- **R6 — creation is a flag-write, not an `account`-write.** A created account has
+  `createContract = true` (write) + value cells for what it sets; `account` stays
+  the DB baseline (absent). Its unset fields resolve to the baseline — absent,
+  which equals their zero value, so no value is lost and no cell is allocated.
+
+  **R6 refinement (found during extraction — characterized by
+  `TestR6Refinement_InBlockMaterializedRecordServesRealCellLessField`).** The store
+  as it stands also materializes an in-block `account` record carrying *real* field
+  values at a tx version, outside creation: the coinbase fee-revival path
+  (`exec3_parallel.go`) writes an AddressPath account with the credited balance and
+  the live nonce, and does not always emit companion field cells (e.g. on Amsterdam,
+  or when the version-map floor nonce already matches). A later cell-less field read
+  then resolves that record's real value, at an in-block version — identical in shape
+  to a field *cell* read at the same version. So the premise "a cell-less field read
+  served by an in-block record is the baseline-absent zero" is false in production,
+  and R6 does not by itself let a record-served read and a field-cell read be told
+  apart by version. The record-vs-cell discriminator was consolidated behind the store
+  rather than eliminated: there is no longer a `fromRecord` bool — a cell-less
+  balance/nonce/code-hash read is served from the `ValuesPath` record and validated against
+  that record at its recorded version (`recordOverride` dispatch). R8 (one value per version)
+  makes the field value a function of that version regardless of which carrier served it, so
+  the record-vs-cell distinction no longer needs a flag — see "Extraction status" below.
+
+## Validation
+
+- **R7 — validation dispatches purely on the recorded source.** A cell-sourced
+  read is valid iff that cell still holds at its recorded version. An
+  `account`-sourced read is valid iff the DB baseline is unchanged **and** no cell
+  has appeared below the reader (the origin / `hasNoCells` rule). No re-probing of
+  other paths.
+- **R8 — one value per version, per source** (the existing write-side invariant,
+  `markCellComplete`), enforced at write time so validation stands on version alone.
+- **R9 — a balance cell carries a KIND flag that flips it between RELATIVE and ABSOLUTE**
+  (mutually exclusive — never both), in the values base alongside the lifecycle indicators.
+  A *relative* cell is a commutative delta on the read-only base (a transfer or fee credit);
+  it carries no dependency on the pre-value, so concurrent relative writes to one account do
+  not conflict. An *absolute* cell (SetBalance, create-reset, burning destruct) is a barrier
+  that sets the value and cuts off everything beneath it. Balance resolves by folding the
+  cells ≤ tx over the baseline — absolute resets, relative accumulates — a function of
+  (baseline, cells) alone, never an in-block record. Relative cells commute; an absolute cell
+  is order-sensitive (the barrier). (Not yet implemented in Go — Lean-proven, see "The rule
+  the materialized record was missing" below; this is the write-side fix that removes the
+  materialized record. It lands in the balance-delta stack, `mh/balance-delta-pr2-build`, and
+  is independent of the already-completed `fromRecord` → `recordOverride` consolidation.)
+
+## Why this removes the leaks
+
+`fromRecord` existed only because an in-block *created* account stamps `account` at
+the creation tx version (violating R1/R6), so a cell-served field read and an
+`account`-served field read could collide at one version and a flag was needed to tell
+them apart. It is gone: a cell-less field read is served from the `ValuesPath` record and
+validated against it at the recorded version (`recordOverride`), and R5+R7 separate the two
+by recorded source alone. `#27103` then stops being a patch and becomes a consequence of
+R1/R5/R6/R7. The equal-value-flush (#26784) and valStatus (#25330) fixes are the same
+shape — rule-fragments that belong inside R7/R8.
+
+## Method contract (names illustrative)
+
+- `Resolve(addr, path, tx) -> (value, source, version)` — the sole authority for R4.
+- recording helper applies R5 (store the served source only).
+- `Validate(read) -> validity` — applies R7 by dispatching on `read.source`.
+- classification (R1–R3) is a property of the entry type, asserted by R8 at write.
+
+## Consolidation surface (sites that currently hold rule-fragments)
+
+- `read_paths.go: readCore` — resolution + recording + wipe/SD special cases.
+- `read_paths.go: readAccountInternal` — origin gate, `AccountFromBAL` marker,
+  created-account-no-base-record, record-served field composition (no flag; the record
+  supplies the field directly).
+- `versionmap.go: validateReadImpl` — `recordOverride` record-served dispatch
+  (`versionmap.go:2897`), `ReadIncarnation` / `ReadSelfDestruct` cross-path probes,
+  `MVReadResultNone -> AddressPath` fallback.
+- `versionmap_writeview.go` — write classification / values-from-floor.
+- `transaction_state.go: CreateAccount`, `publishCreateDestructAsBalances`,
+  `SetNonce` — the setting logic that stamps an `account` record at a tx version
+  (R1/R6 violation) instead of letting the CC flag carry creation.
+
+## Resolved: how a cell-less field read is served (was: where `fromRecord` fires)
+
+A cell-less balance/nonce/code-hash read falls back to the `ValuesPath` record and reads
+the field straight off it (`read_paths.go:653-659`) — for **both** pre-existing
+(`account` @ origin) and in-block-created (`account` @ creation tx) reads, not create-only.
+No flag is stamped: the read is recorded as an `account`-sourced read (R5) and validated by
+R7; R6 keeps a created account's baseline at origin so the created case folds into the same
+path. Validation dispatches on the recorded source — `source == MapRead && recordOverride(path)`
+in `validateReadImpl` (`versionmap.go:2897`) re-validates the field against the `ValuesPath`
+record at the read's recorded version. The discriminator moved from a flag to the recorded
+source, exactly as R5 specified.
+
+## Extraction status (DONE — `fromRecord` removed, `recordOverride` is the single dispatch)
+
+The characterization pass found that `fromRecord` was load-bearing for **two** write-side
+shapes, not one:
+
+1. **Created account** (fresh, empty record at the creation tx) — the R6 target.
+   A cell-less field read here is value-identical to origin-absent (zero).
+2. **Materialized record** (coinbase fee-revival; a real account at a tx version with no
+   companion field cell) — NOT a fresh create. Its cell-less field read resolves a real,
+   non-zero value and legitimately shares an in-block version with a field cell.
+
+Both shapes are now handled the same way, without a flag: the cell-less read is served from the
+`ValuesPath` record and validated against that record at its recorded version (`recordOverride`
+dispatch). R8 (one value per version) makes the resolved field value a function of the recorded
+version regardless of which carrier (record or field cell) served it, so the record-vs-cell
+distinction needs no discriminator. This is option (c) below — consolidate **and** replace the
+flag with the recorded source — with no write-side change and no BAL risk. The write-side
+removal of the materialized record itself is the separate R9 relative-balance work (forward,
+`mh/balance-delta-pr2-build`); it is not required for the `fromRecord` removal, which has landed.
+
+### Scoping the coinbase materialization (why the record-as-source stays, but the flag goes)
+
+The coinbase/burnt fee-materialization emits companion field cells only conditionally:
+Balance always; Nonce only when `!Amsterdam` and a stale floor nonce differs from the
+record's; CodeHash only in revival/destruct/absent cases; Incarnation never. For an
+ordinary fee credit on a BAL (Amsterdam) block it emits **no** nonce or codehash cell, and
+the AddressPath record is the authoritative source for those cell-less reads. The code gives
+the reason directly: an unconditional field-cell emit would "add a spurious block-access-list
+entry" and "diverge from the sealed map" — i.e. emitting the cells needed to remove the
+cell-less fallback would make the write set disagree with the sealed BAL and fail block
+validation. So option (a) (make the write side emit field cells so no record serves a
+cell-less field) is **infeasible**: the record-as-field-source is a deliberate BAL-consistency
+mechanism, not a leak.
+
+Consequence: a cell-less field read resolving to the record that serves it (origin baseline
+OR an in-block materialized record) is correct and necessary — the record stays a legitimate
+field source. What is *not* necessary is a flag to mark it: **R6 is refined** to "a cell-less
+field read records the source that served it (R5) and validates by that source (R7)," and the
+`fromRecord` bool was accordingly removed in favour of the `recordOverride` dispatch.
+
+### Decision (chosen path — option (c), landed)
+
+- (a) emit field cells, delete the record-as-source — **infeasible**, breaks BAL. Ruled out.
+- (b) consolidate `fromRecord` behind the store's `Resolve`/`Validate` methods, keeping the
+  bool — safe, meets the governance goal.
+- (c) **chosen and landed** — consolidate **and** replace the `fromRecord` bool with
+  validation against the recorded source (what R5 already specifies: "the recorded source — not
+  a flag — is the discriminator"). Realised as `recordOverride`: the cell-less field is served
+  from the `ValuesPath` record and re-validated against it at the recorded version. Removes the
+  flag and makes the discriminator principled, with no write-side
+  change and no BAL risk.
+
+The characterization anchors (created-account + materialized-record) and the Lean model stand
+under (b) and (c). The `account`-is-a-read / lifecycle-is-a-write framing (R1/R2) is unchanged;
+only R6's over-strong "resolves to origin-absent" claim is relaxed to "resolves to its serving
+source, recorded per R5."
+
+### The rule the materialized record was missing: a relative (delta) write
+
+The materialized record is a symptom of a deeper rule gap. Every balance update today is an
+**absolute** write: `AddBalance`/`SubBalance` read the current balance and record the new
+absolute value (transaction_state.go). That read-then-write makes every credit a balance
+*dependency*, which is why a hot recipient (the coinbase, a popular contract) forces either a
+serialization point or the coinbase's strip-delta-rematerialize workaround — and the
+rematerialization is what produces an in-block account record serving cell-less fields (the
+record-served read now handled by `recordOverride`). The delta is already computed
+(`StripBalanceWrite` returns write−read) but discarded; `calcFees` recomputes the sum as a
+fresh absolute write plus the record. Removing the materialized record at its source is the
+R9 write-side work in `mh/balance-delta-pr2-build`, below.
+
+The missing rule keeps the base read-only and adds a write kind:
+
+- **R1 holds** — the base account is a read @ origin, never stamped at a tx version.
+- **R9 (new) — a balance cell carries a KIND flag (relative | absolute), mutually exclusive**,
+  in the values base alongside the lifecycle indicators. One cell type; the flag flips its mode.
+  A *relative* cell is a commutative delta on the base that does not depend on the pre-value, so
+  concurrent relative writes to one account do not conflict. An *absolute* cell sets the value.
+- **R4 refined** — a balance resolves by folding the cells ≤ tx over `base(read @ origin)`: a
+  *relative* cell accumulates, an *absolute* cell (SetBalance, create-reset, burning destruct)
+  resets and becomes a barrier that cuts off everything beneath it.
+- **R7 refined** — relative deltas commute, so a reader that summed deltas is NOT invalidated by
+  another relative delta inserted below it (the sum is order-independent). An absolute write is a
+  barrier that does invalidate readers below it.
+- **Existence stays a flag (R2)** — a fee credit that revives an EIP-161-removed account sets the
+  liveness/lifecycle, it does not materialize an account record. Then the revived account's
+  nonce/code/incarnation are unchanged from the base and a cell-less read resolves to the base at
+  origin (R1/R4) — not to an in-block record.
+
+With R9 + flag-existence, no in-block record is materialized to carry a summed balance or to
+stand in for existence, so every cell-less field read resolves to the read-only base at origin.
+That removes the shape-2 (materialized-record) counterexample at its source — the write side,
+not the reader. The `fromRecord` flag is already gone (served now by `recordOverride`); R9
+additionally removes the materialized record it stood for, so even the record-served path
+collapses back to the read-only base. This is the *correct* form of option (a): not "emit
+absolute field cells" (infeasible — spurious BAL
+entries), but "model the credit as a relative write and existence as a flag," which emits fewer
+writes, not more, and keeps the base read-only.
+
+Open points to resolve before implementing R9 (consensus-critical): the committed value must
+still equal the BAL's absolute per-index balance (BAL stores absolute post-values, so the delta
+model is internal and must resolve to the same absolute at commit); SetBalance / create-reset /
+burning-destruct must be explicit absolute barriers; and the relative/absolute distinction has
+to be represented in the write cell and respected by validation and commitment.
+
+### BAL is build-then-check, and the layering (settled)
+
+The BAL is not a separate write-vs-check codepath for balance values: it is **always built from
+execution output** (`balBuilder.Add` per tx, balance leg `applyWriteBalance(w.Val, index)` off the
+**writeset**, recording the **absolute post-value per index**), then **cross-checked against the
+header's BAL commitment** (`bal.Process` → `ErrInvalidBlockAccessList`). A block arriving with a BAL
+is additionally pre-seeded into the version map (`SeedAddresses`/`SeedEmptyRemovals`,
+`AccountFromBAL` markers) so the access set is known up front.
+
+So the layering (Mark): **the writeset is relative, the version map is absolute.** A tx records its
+balance change as a relative delta in its writeset (no pre-value read → OCC sees no balance
+dependency → concurrent credits to one account don't conflict); the sequential apply folds that
+delta onto the prior absolute into an **absolute** version-map cell; the BAL's absolute per-index
+value is then just the version map's absolute state, so **parity is automatic**.
+
+**No speculation on a BAL block** (the access set is pre-seeded, so there are no OCC re-runs)
+means the "does the vm need to carry the delta so a speculating reader can fold it" question is
+**moot**: nothing reads an unapplied credit mid-flight, so the vm is simply absolute. The R9 kind
+flag therefore belongs on the **writeset balance write**, consumed at apply (fold → absolute vm)
+and at BAL build (the absolute is recorded); it does **not** belong on the version-map cell. (The
+first Go increment put the flag on the vm cell — the speculation-path variant — which this
+supersedes for the BAL model.)
+
+## Methodology: test-driven reverse engineering
+
+The rules above are assumptions. The ~92 special-cases in the catalog below encode
+behaviors that are already in production (and consensus-validated by being there).
+We do not extract against the assumed rules — we **characterize each case as a test
+first**, then refactor against the green suite.
+
+- **Characterize the OUTCOME, not the mechanism.** A characterization test asserts
+  the resolved value / read validity / write classification an existing case
+  produces — never `fromRecord`, a specific cross-path probe, or an internal flag.
+  Extracting the rules into store methods is then free to change the mechanism as
+  long as every outcome stays green.
+- **A case whose outcome R1–R8 cannot reproduce REFINES the rules** — flag it, amend
+  the rules, re-run. This is the expected way the rule set grows, not a failure.
+- **Order:** catalog → characterization test per case (green on current code) →
+  check each against R1–R8 → refine rules → extract fragments behind the store
+  methods, suite staying green → delete read-side special cases as a consequence
+  (outcomes unchanged). The `fromRecord` flag has already been deleted this way, replaced
+  by the `recordOverride` dispatch; the cross-path probes are the remaining targets.
+
+## Use-case catalog (first pass — verify each case against code when writing its test)
+
+Rule-bearing clusters first (they bear on R1/R5/R6/R7 — the #27103 core):
+
+- **record-served field / field-folded-onto-record (R5/R6/R7):**
+  - read_paths.go:653-659 — cell-less balance/nonce/codeHash read falls back to
+    `readAccountInternal` and reads the field straight off the `ValuesPath` record (no flag).
+  - versionmap.go:2715-2721 `recordOverride` + versionmap.go:2897
+    (`source == MapRead && recordOverride(path)`) — the record-served read re-validates
+    against `ValuesPath` at the recorded version.
+- **origin / base-of-block seeding (R1):**
+  - read_paths.go:829-855 seedOrigin; :816-827 destructed-origin gate (absent, not
+    recorded as AddressPath); :805-814 seedStorageOrigin; :736-757 AccountFromBAL
+    reads base through for field values.
+- **in-block-created account (R6):**
+  - transaction_state.go:2019 CreateAccount stamps AddressPath at txIndex (not
+    origin); :2047-2060 synthetic balance read; :2059 synthetic incarnation read;
+    read_paths.go:30-32/60-62 fresh storage/code; :475-483 storage cleared-by-create.
+- **cross-path dependency probe (R7 — candidate leaks):**
+  - versionmap.go:2369-2384 AddressPath↔SelfDestruct; :2385-2392 IncarnationPath
+    revival; :2292-2302 origin cross-check; :2313-2343 balance-under-destruct;
+    :2347-2350 nonce-under-destruct; read_paths.go:525-550 torn-read via AddressPath.
+
+Consensus-behavior clusters (must stay green; likely REFINE the rules):
+
+- **self-destruct wipe:** read_paths.go:233-243, 293-355, 444-454, 587-595;
+  versionmap.go:970-1007, 2249-2268.
+- **revival after destruct:** versionmap.go:1371-1386; read_paths.go:293-354;
+  transaction_state.go:1141-1170.
+- **EIP-8246 balance-preserving destruct:** versionmap.go:974-983, 2328-2338,
+  2432-2446, 1516-1522; transaction_state.go:2175-2217; versionmap_writeview.go:240-262.
+- **EIP-161 touched-empty removal:** transaction_state.go:2236-2318 (withhold/encode
+  removals, createdSelfDestructEmpty).
+- **AccountFromBAL seeding:** versionmap.go:751-760, 2456-2488, 2281-2286;
+  versionmap_writeview.go:184-196.
+- **code/codesize wipe:** read_paths.go:605-623, 92-110; versionmap.go:2260-2268;
+  transaction_state.go:898-923 (EIP-6780 same-tx codehash).
+- **storage cleared-by-create:** read_paths.go:475-483, 597-599, 1116-1131;
+  versionmap.go net-absent 1524-1550, 2366-2371.
+- **equal-value no-bump / valStatus:** versionmap.go:1552-1568 flushCell,
+  170-194 putCell, 974-983.
+- **read-once pinning:** read_paths.go:423-437; transaction_state.go:1114-1139.
+- **EIP-7702 delegation:** transaction_state.go:898-923, 959-972.
+
+## Coverage map (the safety net already largely exists)
+
+`execution/state` has **674 test functions**. The reverse-engineering is therefore
+mostly a MAPPING problem: the existing suite already pins most rule outcomes. Add
+tests only for genuine gaps. Representative existing coverage per rule:
+
+- **R1 baseline@origin** — `TestAccountOriginSeedsOnce` (origin sits at -2, pre-block
+  value), `TestVersionMapViewServesAccountWithoutAddressCellFromOrigin`,
+  `TestR1_PreexistingFieldReadBindsBaseline_StaleOnCellBelow` (new).
+- **R4 resolution (cell > baseline)** — `TestResolutionCellOverridesRecord` (new),
+  `TestValueTiebreaker_*`, `TestBaseStateReadConsistency_NoReResolve`.
+- **R6 in-block create** — `create_account_characterization_test.go`
+  (`TestCreateAccount_FreshEOA/FreshContractBumpsIncarnation/OverExisting*/CarriesSameTxCredit`).
+- **R7 cross-path SD-wipe / revival** — `TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead`,
+  `destruct_wipe_consistency_test.go`, `TestVersionedAccountView_RevivalDropsPreDestructNonce`,
+  `TestCreditAfterADestructReadsAFreshNonce`, `TestBaseReadOfZeroIsStaleAfterADestruct`.
+- **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
+  allocated the account's ValuesPath cell) must drop that cell, so the account reads its
+  committed base again; a content-less bare marker left behind reads as a removal. The create and
+  repeat-destruct paths revert by other journal entries (`deleteAddr`, `updateSelfDestruct(prev)`)
+  and never leave this leftover, so the rule is scoped to the allocating self-destruct.
+  Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` stated over `existsRead`
+  (the Go read) + `Revert.revertBuggy_breaks_law` (falsifiability — the regressed revert fails
+  it). Shared check: `accountValues.contentless()` (DelSelfDestruct + clearLifecycleCell).
+  Coverage: `TestBurnSelfDestructRevert_AccountSurvives`, `reverted_create_phantom_test.go`
+  (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
+  `TestEIP8246PreserveSelfDestructRevert`.
+- **R8 one-value-per-version / drop** — `TestOneValuePerVersion_WriteSide/StorageCell…`,
+  `TestDropWrite*` (re-seed on drop).
+- **recordOverride / field-folded** — `TestFieldReadOfADroppedCellIsInvalid`,
+  `TestValidateRead_FoldedNonceChangedOrEstimateInvalidates`,
+  `TestValidateReadSet_BaseReadOfQuietAccountPathSkipsValidation`.
+- **EIP-8246** — `TestEIP8246_*`, `TestReadRule_A3_*`. **EIP-161** —
+  `TestEIP161*`, `TestEncodeExistingEmptyRemovals_*`, `TestFinalizedWritesWithholdCreatedEmptyAccount`.
+
+## Align with the existing read-rule taxonomy (do NOT fork a parallel scheme)
+
+`read_rule_test.go` already defines a NAMED, tested read-rule set for destroyed/removed
+accounts — **A** (SD / EIP-8246 field+storage legs: committed base suppressed, only
+at-or-above-destruct writes surface), **B** (post-removal writes visible, base
+suppressed), **XB** (removed-account committed-storage wipe, prev-block cascade).
+Known members: A1 (burn SD wipes committed storage), A3 (EIP-8246 no-burn keeps
+fields/storage), B3 (post-removal write visible, base suppressed), XB1/XB2/XB4
+(removed-account storage wipe / non-removal-touch guard / prev-block cascade).
+
+These are precisely the **lifecycle refinements of R4/R7** (how resolution/validation
+treat a destroyed/removed account). So the unified rule set is: **R1–R8 structural**
+(read/write classification, resolution, validation, one-value-per-version) **+ A/B/XB
+lifecycle** (destruct/removal base-suppression). Keep A/B/XB names; the Lean model's
+lifecycle clusters formalize exactly these, fork-parameterized.
+
+## Safety-net conclusion
+
+For the extraction (move rules behind store methods — `fromRecord` already replaced by
+`recordOverride`, cross-path probes still to go), the net is: the 674 existing tests + the
+named A/B/XB read-rules + EEST-with-
+asserts + the differential fuzzer + the Lean soundness proof. That is adequate to start
+extracting *outcome-preservingly* — the gate is "all green + Lean green," and any outcome
+that must change is a deliberate, documented rule refinement.
+
+## Governance: specified behaviour ↔ proven coverage ↔ enforced in CI
+
+The destination: a theorem set as close to complete as we can, and a mechanical pin
+so we can say "this is the specified behaviour and this is the test coverage proving
+the code fulfils it." Four parts, all machine-checked:
+
+1. **Specified behaviour = the Lean theorem set** (`cell-store-lean/CellStore.lean`).
+   Lean's totality checker guarantees the case partition is EXHAUSTIVE — a
+   non-exhaustive `match` won't compile — so "as complete as we can" is measurable,
+   not a hope. Read-rules are named by ID (A1/A3/B3/XB1/XB2/XB4, …).
+2. **Proven fulfilment = the Go tests** named `TestReadRule_<ID>_*`, one (or more) per
+   specified rule.
+3. **The pin, in CI = `TestSpecCoverage_EveryReadRuleHasATest`** — bidirectional:
+   fails on a specified rule with no test (gap) AND on a `TestReadRule_<ID>_` naming a
+   rule the spec doesn't list (orphan/drift). `specReadRules` mirrors the Lean rule set
+   (regenerated from Lean, which is the source of truth). Growing the Lean partition
+   adds an ID, which then demands a test — the loop closes itself.
+4. **The lint rule (post-extraction regression guard):** once the reader is clean (rule
+   fragments moved behind the store methods — `fromRecord` already removed via
+   `recordOverride`, cross-path probes still to go), a
+   ruleguard rule forbids RE-INTRODUCING read-side special cases — a cross-path `vm.Read*`
+   probe or a value comparison inside the read/validation path. Its message: *"cell-store
+   read/validation behaviour is specified in cell_store_rules.md and proven in
+   cell-store-lean — change the spec and add a `TestReadRule_<ID>_` test; do not patch the
+   reader."* This is what stops the logic leak from coming back: you cannot add a plausible
+   read-side patch; you must go through the spec process.
+
+Net effect: the subtle code stays specified, the spec stays proven-complete, coverage is
+measured against the spec (not a bare count), CI catches any divergence, and new changes
+are forced through the spec instead of accreting as scattered patches.
+
+## Next PR in the stack (after this lands)
+
+Once this lands, the next PR must review how the **account-change bitmaps** work and integrate
+them with this scheme. The relative/absolute balance record (R9) and the `accountValues`
+composite change what a per-account change looks like, so the dependency/change bitmaps have to
+be reconciled with it rather than tracking the old per-path absolute writes.
+
+## Open question (for Mark)
+
+The catalog is an agent first-pass; every case gets verified against the code when
+its characterization test is written (consensus-critical — no test from an
+unverified trigger).

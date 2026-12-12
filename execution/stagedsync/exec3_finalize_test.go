@@ -132,8 +132,9 @@ type testFinalizeScenario struct {
 }
 
 // copyReadSet makes a copy of a ReadSet for test isolation.
-func copyReadSet(rs state.ReadSet) state.ReadSet {
-	return rs.Merge(state.ReadSet{})
+func copyReadSet(rs state.ReadSet) *state.ReadSet {
+	out := rs.Merge(state.ReadSet{})
+	return &out
 }
 
 // copyWrites makes a deep copy of a WriteSet so a test scenario's baseline
@@ -144,10 +145,10 @@ func copyWrites(ws *state.WriteSet) *state.WriteSet {
 	}
 	out := &state.WriteSet{}
 	for h := range ws.AllHeaders() {
-		if h.Path == state.AddressPath {
-			if w, ok := ws.GetAddress(h.Address); ok {
+		if h.Path == state.ValuesPath {
+			if w, ok := ws.GetAccountValues(h.Address); ok {
 				cp := *w
-				out.SetAddress(h.Address, &cp)
+				out.SetAccountValues(h.Address, &cp)
 			}
 		}
 		if h.Path == state.CreateContractPath {
@@ -170,10 +171,6 @@ func copyWrites(ws *state.WriteSet) *state.WriteSet {
 	for addr, w := range ws.Nonces() {
 		cp := *w
 		out.SetNonce(addr, &cp)
-	}
-	for addr, w := range ws.Incarnations() {
-		cp := *w
-		out.SetIncarnation(addr, &cp)
 	}
 	for addr, w := range ws.SelfDestructs() {
 		cp := *w
@@ -341,10 +338,10 @@ func simpleTransferScenario() *testFinalizeScenario {
 	// TxIn: reads from execution. No coinbase reads (coinbase not touched
 	// during calcFees=false execution).
 	txIn := state.ReadSet{}
-	txIn.SetAddress(sender, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(senderBal.Uint64(), 0))})
+	txIn.SetAccountValues(sender, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(senderBal.Uint64(), 0))})
 	txIn.SetBalance(sender, state.VersionedRead[uint256.Int]{Val: *senderBal})
 	txIn.SetNonce(sender, state.VersionedRead[uint64]{Val: uint64(0)})
-	txIn.SetAddress(recipient, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(recipientBal.Uint64(), 0))})
+	txIn.SetAccountValues(recipient, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(recipientBal.Uint64(), 0))})
 	txIn.SetBalance(recipient, state.VersionedRead[uint256.Int]{Val: *recipientBal})
 
 	// TxOut: writes from execution. No coinbase write (fees deferred).
@@ -447,7 +444,7 @@ func senderIsCoinbaseScenario(t *testing.T, value uint64, preBlockCoinbaseBal ui
 
 	// Baseline TxIn: sender (=coinbase) balance + nonce reads.
 	txIn := state.ReadSet{}
-	txIn.SetAddress(coinbase, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(preBlockCoinbaseBal, 0))})
+	txIn.SetAccountValues(coinbase, state.VersionedRead[state.AccountView]{Val: state.NewAccountView(fMakeAccount(preBlockCoinbaseBal, 0))})
 	txIn.SetBalance(coinbase, state.VersionedRead[uint256.Int]{Val: *uint256.NewInt(preBlockCoinbaseBal)})
 	txIn.SetNonce(coinbase, state.VersionedRead[uint64]{Val: uint64(0)})
 
@@ -485,11 +482,18 @@ func findBalance(writes *state.WriteSet, addr accounts.Address) *state.Versioned
 	return nil
 }
 
-func findAddress(writes *state.WriteSet, addr accounts.Address) *state.VersionedWrite[*accounts.Account] {
-	if w, ok := writes.GetAddress(addr); ok {
-		return w
+func findAddress(writes *state.WriteSet, addr accounts.Address) (*accounts.Account, state.Version, bool) {
+	// A ValuesPath write that is only a bare lifecycle marker (account == nil, a destruct /
+	// removal) is not a live account record, so it reports absent here — the fold lands the
+	// removal marker and a live record on the same ValuesPath cell.
+	w, ok := writes.GetAccountValues(addr)
+	if _, hasRecord := writes.AccountValuesRecord(addr); !ok || !hasRecord {
+		return nil, state.Version{}, false
 	}
-	return nil
+	vm := state.NewVersionMap(nil)
+	vm.FlushWrites(writes, true)
+	acc, _, _ := vm.ReadAccountValues(addr, w.WriteHeader.Version.TxIndex+1)
+	return acc, w.WriteHeader.Version, true
 }
 
 // --- finalizeTxSimple tests ---
@@ -856,9 +860,10 @@ func TestFinalizeTxSimple_CoinbaseIsBurntContract(t *testing.T) {
 	coinbaseWrite := findBalance(writes, s.coinbase)
 	require.NotNil(t, coinbaseWrite)
 	assert.Equal(t, *expected, coinbaseWrite.Val, "coinbase balance must get both the tip and the burnt fee")
-	coinbaseAcc := findAddress(writes, s.coinbase)
+	coinbaseAcc, _, coinbaseAccOk := findAddress(writes, s.coinbase)
+	require.True(t, coinbaseAccOk)
 	require.NotNil(t, coinbaseAcc)
-	assert.Equal(t, *expected, coinbaseAcc.Val.Balance)
+	assert.Equal(t, *expected, coinbaseAcc.Balance)
 }
 
 // TestFinalizeTxSimple_NoCoinbaseInVersionMap verifies that when there's no
@@ -956,7 +961,6 @@ func TestFinalizeTxSimple_FeeWriteInvalidatesStaleCoinbaseRead(t *testing.T) {
 	// validateCoinbaseRead validates a dependent tx (txIndex 1) whose only
 	// recorded read is the coinbase balance.
 	validateCoinbaseRead := func(source state.ReadSource, readVal uint256.Int) state.VersionValidity {
-		io := state.NewVersionedIO(2)
 		rs := state.ReadSet{}
 		rs.SetBalance(s.coinbase, state.VersionedRead[uint256.Int]{
 			ReadHeader: state.ReadHeader{
@@ -965,8 +969,7 @@ func TestFinalizeTxSimple_FeeWriteInvalidatesStaleCoinbaseRead(t *testing.T) {
 			},
 			Val: readVal,
 		})
-		io.RecordReads(state.Version{TxIndex: 1}, rs)
-		return vm.ValidateVersion(1, io, checkVersion, false, "")
+		return vm.ValidateReadSet(1, rs, checkVersion, false, "")
 	}
 
 	// Stale timing — the dependent worker read the coinbase via stateReader
@@ -1007,7 +1010,7 @@ func TestFinalizeTx_CoinbaseFlushedEstimateReadsAsDependency(t *testing.T) {
 	// Mirror the dep-order validation flush split: coinbase Balance/Address stay
 	// Estimate, everything else is committed Done.
 	isCoinbaseBal := func(h state.WriteHeader) bool {
-		return h.Address == coinbase && (h.Path == state.BalancePath || h.Path == state.AddressPath)
+		return h.Address == coinbase && (h.Path == state.BalancePath || h.Path == state.ValuesPath)
 	}
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(ws.Filter(func(h state.WriteHeader) bool { return !isCoinbaseBal(h) }), true)
@@ -1141,8 +1144,8 @@ func TestNormalizeWriteSet_StaleIncarnation(t *testing.T) {
 	assert.False(t, ok, "slotB (stale inc-0) is excluded by the key-set")
 }
 
-// AddressPath is structurally excluded: the read-only view exposes no
-// AddressPath accessor, so a record-level AddressPath write can never reach a
+// ValuesPath is structurally excluded: the read-only view exposes no
+// ValuesPath accessor, so a record-level ValuesPath write can never reach a
 // field-level consumer, while the BalancePath write does.
 func TestNormalizeWriteSet_AddressPathExcluded(t *testing.T) {
 	vm := state.NewVersionMap(nil)
@@ -1155,7 +1158,7 @@ func TestNormalizeWriteSet_AddressPathExcluded(t *testing.T) {
 	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 0)
-	assert.Equal(t, 0, countViewPath(view, state.AddressPath), "AddressPath is structurally absent from the view")
+	assert.Equal(t, 0, countViewPath(view, state.ValuesPath), "ValuesPath is structurally absent from the view")
 	assert.Equal(t, 1, countViewPath(view, state.BalancePath), "BalancePath is carried")
 }
 
@@ -1189,10 +1192,10 @@ func TestNormalizeWriteSet_CodePathTravelsWithCodeHash(t *testing.T) {
 }
 
 // TestCalcFees_EmitsAddressPathForCoinbase pins that calcFees emits an
-// AddressPath sibling alongside the coinbase BalancePath credit, mirroring
+// ValuesPath sibling alongside the coinbase BalancePath credit, mirroring
 // serial's create-on-first-credit so a later parallel tx's getAccount
 // sees the account exists (else Empty(coinbase)=true wrongly charges
-// CallNewAccountGas). The AddressPath account's Balance must match BalancePath.
+// CallNewAccountGas). The ValuesPath account's Balance must match BalancePath.
 func TestCalcFees_EmitsAddressPathForCoinbase(t *testing.T) {
 	t.Parallel()
 	s := simpleTransferScenario()
@@ -1206,27 +1209,26 @@ func TestCalcFees_EmitsAddressPathForCoinbase(t *testing.T) {
 	require.Equal(t, s.feeTipped, coinbaseBalance.Val,
 		"BalancePath value must equal feeTipped (no prior balance)")
 
-	coinbaseAddress := findAddress(writes, s.coinbase)
-	require.NotNil(t, coinbaseAddress,
-		"calcFees MUST emit coinbase AddressPath sibling write so "+
+	addrAcc, coinbaseAddressVersion, coinbaseAddressOk := findAddress(writes, s.coinbase)
+	require.True(t, coinbaseAddressOk,
+		"calcFees MUST emit coinbase ValuesPath sibling write so "+
 			"downstream parallel txs see the account record (mainnet "+
 			"25151825 tx 31 SD+CREATE2-on-coinbase +25k regression pin)")
 
-	addrAcc := coinbaseAddress.Val
-	require.NotNil(t, addrAcc, "AddressPath account must not be nil")
+	require.NotNil(t, addrAcc, "ValuesPath account must not be nil")
 	require.Equal(t, s.feeTipped, addrAcc.Balance,
-		"AddressPath account.Balance must equal the BalancePath value, "+
+		"ValuesPath account.Balance must equal the BalancePath value, "+
 			"otherwise downstream getAccount returns a stale balance")
 	require.True(t, addrAcc.IsEmptyCodeHash(),
 		"freshly-created coinbase has empty code (no pre-block contract)")
-	require.Equal(t, coinbaseBalance.WriteHeader.Version, coinbaseAddress.WriteHeader.Version,
-		"AddressPath sibling must share version with the BalancePath write")
+	require.Equal(t, coinbaseBalance.WriteHeader.Version, coinbaseAddressVersion,
+		"ValuesPath sibling must share version with the BalancePath write")
 }
 
 // TestFinalizeTxSimple_SenderIsCoinbase_ZeroTipForcesEmit verifies the write-side
 // coinbase-consistency fix: when the worker wrote the coinbase balance directly
 // (sender==coinbase) but the net change is zero, calcFees must still emit the
-// coinbase BalancePath write (and its AddressPath sibling) so the whole-account
+// coinbase BalancePath write (and its ValuesPath sibling) so the whole-account
 // record stays current instead of leaving the worker's raw gas-debit value with
 // no consistent sibling.
 func TestFinalizeTxSimple_SenderIsCoinbase_ZeroTipForcesEmit(t *testing.T) {
@@ -1250,9 +1252,9 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ZeroTipForcesEmit(t *testing.T) {
 	assert.Equal(t, *uint256.NewInt(postDebitBal), coinbaseWrite.Val,
 		"force-emitted coinbase balance must be the worker's post-debit value")
 
-	addrWrite := findAddress(writes, s.coinbase)
-	require.NotNil(t, addrWrite,
-		"the AddressPath sibling must be emitted alongside so a whole-account read sees the current balance")
+	_, _, addrWriteOk := findAddress(writes, s.coinbase)
+	require.True(t, addrWriteOk,
+		"the ValuesPath sibling must be emitted alongside so a whole-account read sees the current balance")
 }
 
 // Under EIP-8246 a contract created and self-destructed in an earlier tx keeps
@@ -1302,7 +1304,7 @@ func TestCalcFees_EIP8246PreservedCoinbase(t *testing.T) {
 
 // A coinbase created and self-destructed in the SAME tx leaves the worker's balance
 // write stamped ValueDeleted. calcFees must emit the removal — ValueDeleted balance,
-// SelfDestruct, and NO live AddressPath — so the deletion verdict rides the write-set
+// SelfDestruct, and NO live ValuesPath — so the deletion verdict rides the write-set
 // and survives WriteSet.Merge, instead of a live ValueChanged balance that leaves the
 // account wrongly present. The second case is the dangerous one: a
 // later same-tx credit leaves a non-zero residual, but a tip-burning destruct removes
@@ -1372,7 +1374,8 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 			require.NotNil(t, bw, "coinbase balance write")
 			require.True(t, bw.Val.IsZero(), "the removal writes a zero balance")
 			require.True(t, bw.Deletes(), "the removal rides the balance stamp (ValueDeleted) — the why-free removal verdict")
-			require.Nil(t, findAddress(writes, coinbase), "a removed account must not emit a live AddressPath")
+			_, _, removedAddrOk := findAddress(writes, coinbase)
+			require.False(t, removedAddrOk, "a removed account must not emit a live ValuesPath")
 		})
 	}
 }
@@ -1416,7 +1419,8 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 
 	writes, err := result.calcFees(task, vm, newMapStateReader(), rules)
 	require.NoError(t, err)
-	require.Nil(t, findAddress(writes, burnt), "the base fee revives the destroyed burnt contract")
+	_, _, burntAddrOk := findAddress(writes, burnt)
+	require.False(t, burntAddrOk, "the base fee revives the destroyed burnt contract")
 	if bw := findBalance(writes, burnt); bw != nil {
 		require.True(t, bw.Val.IsZero(), "the base fee is credited to the destroyed burnt contract")
 	}
@@ -1532,10 +1536,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 				WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: state.Version{TxIndex: 0}},
 				Val:         *uint256.NewInt(1_000),
 			})
-			s.txOut.SetAddress(addr, &state.VersionedWrite[*accounts.Account]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.AddressPath, Version: state.Version{TxIndex: 0}},
-				Val:         &accounts.Account{Balance: *uint256.NewInt(1_000), CodeHash: accounts.EmptyCodeHash},
-			})
+			s.txOut.SetAccountValues(addr, state.NewAccountValuesWrite(addr, state.Version{TxIndex: 0}, &accounts.Account{Balance: *uint256.NewInt(1_000), CodeHash: accounts.EmptyCodeHash}))
 		}
 		r := s.buildExecResult()
 		r.TxOut = copyWrites(s.txOut)
@@ -1553,7 +1554,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 			_, res, ok := vm.ReadBalance(addr, 1)
 			require.True(t, ok)
 			require.Equal(t, want, res.Status(), "balance of %x", addr.Value())
-			_, res, ok = vm.ReadAddress(addr, 1)
+			_, res, ok = vm.ReadAccountValues(addr, 1)
 			require.True(t, ok)
 			require.Equal(t, want, res.Status(), "account record of %x", addr.Value())
 		}
@@ -1577,10 +1578,10 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 
 		writes, err := r.calcFees(r.TxTask, vm, s.makeReader(), s.rules)
 		require.NoError(t, err)
-		revived, ok := writes.GetSelfDestruct(s.burntAddr)
+		sd, _, ver, ok := writes.AccountValuesLifecycle(s.burntAddr)
 		require.True(t, ok)
-		require.False(t, revived.Val, "the base fee retracts the removal of the recipient it revives")
-		require.Equal(t, 0, revived.Version.TxIndex)
+		require.False(t, sd, "the base fee retracts the removal of the recipient it revives")
+		require.Equal(t, 0, ver.TxIndex)
 	})
 }
 
@@ -1631,7 +1632,8 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 			vm.HasBAL = true
 			writes, err := result.calcFees(task, vm, reader, rules)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantAddress, findAddress(writes, coinbase) != nil)
+			_, _, wantAddressOk := findAddress(writes, coinbase)
+			require.Equal(t, tc.wantAddress, wantAddressOk)
 
 			vm.FlushWrites(writes, true)
 			next := state.NewWithVersionMap(reader, vm)
@@ -1666,8 +1668,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 	exists, err := later.Exist(coinbase)
 	require.NoError(t, err)
 	require.True(t, exists)
-	io := state.NewVersionedIO(3)
-	io.RecordReads(state.Version{TxIndex: 2}, later.Reads())
+	rs := *later.Reads()
 
 	result, task := coinbaseTipResult(coinbase, 0)
 	result.TxOut = &state.WriteSet{}
@@ -1684,7 +1685,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 		}
 		return state.VersionValid
 	}
-	require.Equal(t, state.VersionInvalid, vm.ValidateVersion(2, io, equalVersion, false, ""))
+	require.Equal(t, state.VersionInvalid, vm.ValidateReadSet(2, rs, equalVersion, false, ""))
 }
 
 // coinbaseTipResult is the result of tx 1 of block 1 whose only fee is a tip of
@@ -1884,4 +1885,40 @@ func TestCalcFees_RemovedContractBurntIsContractRemoval(t *testing.T) {
 	writes, err := result.calcFees(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, writes, burnt)
+}
+
+func TestCalcFees_StableCoinbaseRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		scenario   func() *testFinalizeScenario
+		txOut      func(ws *state.WriteSet, coinbase accounts.Address)
+		wantRecord bool
+	}{
+		{"stable", simpleTransferScenario, func(*state.WriteSet, accounts.Address) {}, false},
+		{"nonce write", simpleTransferScenario, func(ws *state.WriteSet, cb accounts.Address) {
+			ws.SetNonce(cb, &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: cb, Path: state.NoncePath}, Val: 2})
+		}, true},
+		{"code hash write", simpleTransferScenario, func(ws *state.WriteSet, cb accounts.Address) {
+			ws.SetCodeHash(cb, &state.VersionedWrite[accounts.CodeHash]{WriteHeader: state.WriteHeader{Address: cb, Path: state.CodeHashPath}, Val: accounts.InternCodeHash(common.Hash{0xc0})})
+		}, true},
+		{"burnt contract", londonTransferScenario, func(*state.WriteSet, accounts.Address) {}, true},
+		{"amsterdam without bal", func() *testFinalizeScenario {
+			s := simpleTransferScenario()
+			s.rules.IsLondon = true
+			s.rules.IsAmsterdam = true
+			return s
+		}, func(*state.WriteSet, accounts.Address) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := tc.scenario()
+			s.accts[s.coinbase] = fMakeAccount(0, 1)
+			tc.txOut(s.txOut, s.coinbase)
+			writes := s.runFinalizeTx(t, nil)
+			require.NotNil(t, findBalance(writes, s.coinbase))
+			_, _, addrOk := findAddress(writes, s.coinbase)
+			require.Equal(t, tc.wantRecord, addrOk)
+		})
+	}
 }

@@ -510,9 +510,9 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 func TestRunTakesMstore8FastPath(t *testing.T) {
 	t.Parallel()
 	errJumpTable := errors.New("jump table MSTORE8")
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
 	jt := *evm.jt
 	jt[MSTORE8].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
 	evm.jt = &jt

@@ -13,7 +13,7 @@ import (
 )
 
 // createObjectChange.revert must drop the account-record cells that createObject
-// emitted (AddressPath/CodeHashPath) so a reverted creation leaves no versioned
+// emitted (ValuesPath/CodeHashPath) so a reverted creation leaves no versioned
 // write behind on the noMaterialize path — the journal keeps the write-set in
 // step on its own, without dirties re-processing.
 func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
@@ -25,13 +25,13 @@ func TestNoMaterialize_CreateRevertDropsCells(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.CreateAccount(addr, true))
-	_, created := ts.Writes().GetAddress(addr)
-	require.True(t, created, "create records an AddressPath write")
+	_, created := ts.Writes().GetAccountValues(addr)
+	require.True(t, created, "create records a ValuesPath write")
 
 	ts.RevertToSnapshot(snap, nil)
 
-	_, ok := ts.Writes().GetAddress(addr)
-	require.False(t, ok, "reverting the creation must drop the AddressPath write")
+	_, ok := ts.Writes().GetAccountValues(addr)
+	require.False(t, ok, "reverting the creation must drop the ValuesPath write")
 	exist, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exist, "the account must not exist after the creation is reverted")
@@ -111,7 +111,7 @@ func TestNoMaterialize_RevivedCreateRevertReadsCellBalance(t *testing.T) {
 	require.Equal(t, uint64(5), balance.Uint64())
 }
 
-// On a versioned IBS that caches state objects, a credit creates the account
+// On a versioned TransactionState that caches state objects, a credit creates the account
 // with a zero balance in its record. A later tx credits it again and reverts a
 // creation at it: the next tx must still read both credits. The EIP-161 rules
 // matter: FinalizeTx deletes the stale empty object, which is what makes it
@@ -145,7 +145,7 @@ func TestMaterialized_CreditedCreateRevertKeepsBalance(t *testing.T) {
 	require.Equal(t, uint64(8), balance.Uint64())
 }
 
-// An IBS that has not cached the account journals no object for a creation
+// An TransactionState that has not cached the account journals no object for a creation
 // at it, and the revert must leave the cache without an entry.
 func TestMaterialized_UncachedCreateRevertKeepsBalance(t *testing.T) {
 	t.Parallel()
@@ -213,9 +213,7 @@ func TestNoMaterialize_CreateAfterBurnedCreditAndDestructValidates(t *testing.T)
 	ts = newNoMaterializeTx(vm, 2)
 	require.NoError(t, ts.CreateAccount(addr, false))
 
-	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
-	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(2, *ts.Reads(), validateEqualVersion, true, ""))
 }
 
 // The zero balance read by a creation over a burned credit depends on the
@@ -234,18 +232,17 @@ func TestNoMaterialize_CreateAfterBurnedCreditDependsOnDestruct(t *testing.T) {
 
 	ts = newNoMaterializeTx(vm, 2)
 	require.NoError(t, ts.CreateAccount(addr, false))
-	io := NewVersionedIO(3)
-	io.RecordReads(Version{TxIndex: 2}, ts.Reads())
-	require.Equal(t, VersionValid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+	rs := *ts.Reads()
+	require.Equal(t, VersionValid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 
-	vm.Delete(addr, SelfDestructPath, accounts.NilKey, 1, true)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(2, io, validateEqualVersion, true, ""))
+	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, true)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 }
 
 // A tx that re-creates an account and sets its code back to the pre-block original
 // must still record the code write. The net-zero "matches original" skip applies
 // only to accounts the tx did NOT create; keying it off base==nil wrongly treated a
-// re-created account (whose own AddressPath write makes base non-nil) as not-created,
+// re-created account (whose own ValuesPath write makes base non-nil) as not-created,
 // dropping the Code/CodeHash writes and leaving it code-less after the recreation
 // cleared the code hash.
 func TestNoMaterialize_RecreateWithOriginalCodeKeepsCodeWrite(t *testing.T) {
@@ -288,10 +285,10 @@ func TestNoMaterialize_SetCodeUsesEarlierTxCodeAsSeed(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xc0, 0xdd})
 	codeX := []byte("earlier-tx-code-x")
 	vm := NewVersionMap(nil)
-	ibs0 := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs0.CreateAccount(addr, true))
-	require.NoError(t, ibs0.SetCode(addr, codeX, tracing.CodeChangeContractCreation))
-	vm.FlushWrites(ibs0.Writes(), true)
+	ts0 := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts0.CreateAccount(addr, true))
+	require.NoError(t, ts0.SetCode(addr, codeX, tracing.CodeChangeContractCreation))
+	vm.FlushWrites(ts0.Writes(), true)
 
 	type change struct{ prev, next []byte }
 	codeHook := func(rec *[]change) *tracing.Hooks {
@@ -302,44 +299,20 @@ func TestNoMaterialize_SetCodeUsesEarlierTxCodeAsSeed(t *testing.T) {
 
 	// Re-setting the identical code installed by the earlier tx is a no-op.
 	var ch1 []change
-	ibs1 := newNoMaterializeTx(vm, 1)
-	ibs1.SetHooks(codeHook(&ch1))
-	require.NoError(t, ibs1.SetCode(addr, codeX, tracing.CodeChangeUnspecified))
+	ts1 := newNoMaterializeTx(vm, 1)
+	ts1.SetHooks(codeHook(&ch1))
+	require.NoError(t, ts1.SetCode(addr, codeX, tracing.CodeChangeUnspecified))
 	require.Empty(t, ch1, "re-setting the earlier tx's code must emit no code change")
 
 	// Replacing it reports the earlier tx's code bytes as the previous value.
 	codeY := []byte("later-code-y")
 	var ch2 []change
-	ibs2 := newNoMaterializeTx(vm, 2)
-	ibs2.SetHooks(codeHook(&ch2))
-	require.NoError(t, ibs2.SetCode(addr, codeY, tracing.CodeChangeUnspecified))
+	ts2 := newNoMaterializeTx(vm, 2)
+	ts2.SetHooks(codeHook(&ch2))
+	require.NoError(t, ts2.SetCode(addr, codeY, tracing.CodeChangeUnspecified))
 	require.Len(t, ch2, 1, "replacing the code emits exactly one change")
 	require.Equal(t, codeX, ch2[0].prev, "the previous code must be the earlier tx's bytes, not empty")
 	require.Equal(t, codeY, ch2[0].next)
-}
-
-// SetStorage (a debug-only full-storage replace) records the account's current
-// incarnation as read through the version map, not a transient object's field.
-// Pins the stateObject-free behaviour: for a freshly created contract the recorded
-// incarnation equals GetIncarnation (the materialized path recorded the object's 0).
-func TestNoMaterialize_SetStorageRecordsCurrentIncarnation(t *testing.T) {
-	t.Parallel()
-	addr := accounts.InternAddress([20]byte{0xc0, 0xee})
-	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ts.WithTxContext(1, 0)
-	require.NoError(t, ts.CreateAccount(addr, true))
-
-	require.NoError(t, ts.SetStorage(addr, Storage{accounts.InternKey([32]byte{0x01}): *uint256.NewInt(7)}))
-
-	incBefore, err := ts.GetIncarnation(addr)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), incBefore, "a freshly created contract has incarnation 1")
-
-	require.NoError(t, ts.SetStorage(addr, Storage{accounts.InternKey([32]byte{0x02}): *uint256.NewInt(9)}))
-
-	wInc, ok := ts.Writes().GetIncarnation(addr)
-	require.True(t, ok, "SetStorage records an incarnation write")
-	require.Equal(t, incBefore, wInc.Val, "SetStorage records the current incarnation (1), not the materialized path's 0")
 }
 
 // SetCode's net-zero decision compares the new code against the previous code. When an
@@ -354,17 +327,17 @@ func TestNoMaterialize_SetCodeTracksEarlierTxCodeRead(t *testing.T) {
 	codeB := []byte("earlier-tx-code-b")
 	vm := NewVersionMap(nil)
 
-	ibs0 := newNoMaterializeTx(vm, 0)
-	require.NoError(t, ibs0.CreateAccount(addr, true))
-	require.NoError(t, ibs0.SetCode(addr, codeB, tracing.CodeChangeContractCreation))
-	vm.FlushWrites(ibs0.Writes(), true)
+	ts0 := newNoMaterializeTx(vm, 0)
+	require.NoError(t, ts0.CreateAccount(addr, true))
+	require.NoError(t, ts0.SetCode(addr, codeB, tracing.CodeChangeContractCreation))
+	vm.FlushWrites(ts0.Writes(), true)
 
 	// tx1 re-sets the identical code B (a no-op). Resolving the previous code through
 	// the versioned reader records the read so a later withdrawal of B invalidates tx1.
-	ibs1 := newNoMaterializeTx(vm, 1)
-	require.NoError(t, ibs1.SetCode(addr, codeB, tracing.CodeChangeUnspecified))
+	ts1 := newNoMaterializeTx(vm, 1)
+	require.NoError(t, ts1.SetCode(addr, codeB, tracing.CodeChangeUnspecified))
 
-	rs := ibs1.Reads()
+	rs := ts1.Reads()
 	tr, ok := rs.GetCode(addr)
 	require.True(t, ok, "SetCode against an earlier tx's code must record a versioned code read")
 	require.Equal(t, accounts.NewCode(codeB).Hash, tr.Val.Hash, "the recorded read must carry the earlier tx's code")
@@ -514,7 +487,7 @@ func TestRevertedCreateOfAbsentAddressSkipsQuietBaseReads(t *testing.T) {
 		snap := ts.PushSnapshot()
 		require.NoError(t, ts.CreateAccount(addr, true))
 		ts.RevertToSnapshot(snap, nil)
-		return ts.Reads()
+		return *ts.Reads()
 	}
 
 	checks := 0

@@ -92,7 +92,7 @@ type parallelExecutor struct {
 	// exec() returns an operational error: operational outranks verdict outranks
 	// exhaustion, so the stage boundary classifies on these fields, never by
 	// errors.Is over a joined error.
-	verdict     *RejectedBlockError
+	verdict     *blockVerdict
 	exhausted   *ErrLoopExhausted
 	execWorkers []*exec.WorkerContext
 	stopWorkers func()
@@ -115,6 +115,10 @@ type parallelExecutor struct {
 	results        chan *exec.TxResult
 	workerCount    int
 	blockExecutors map[uint64]*blockExecutor
+	// io owns the per-block IO-component lifecycle (read-sets recycled at apply,
+	// write-sets + versionMap at commit), durable across the per-block
+	// blockExecutor, which is dropped at exec-done before commitment runs.
+	io *ioCoordinator
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
 	// before execLoop starts. The exec loop closes it on exit to drain the consumers.
 	consumers   *resultStream
@@ -426,8 +430,13 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	calculator.isForkValidation = pe.isForkValidation
+	calculator.io = pe.io
 	calculator.Start(ctx)
+	// Registered before calculator.Stop so LIFO runs it AFTER the committer
+	// goroutine has joined: only then is it safe to reclaim the write side of
+	// blocks that never got a committed(N) signal (e.g. the operational-abort
+	// path, which discards commitmentResults).
+	defer pe.io.forgetAll()
 	defer calculator.Stop()
 
 	if err := pe.executeBlocks(executorContext, startBlockNum, maxBlockNum, blockLimit, initialTxNum, restoredTxNum, readAhead, initialCycle, pe.consumers, blockRequests); err != nil {
@@ -456,6 +465,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 			case err != nil && !(errors.Is(err, context.Canceled) || errors.Is(err, &ErrLoopExhausted{})):
 				pe.logger.Warn("["+pe.logPrefix+"] rw exit", "err", err, "stack", dbg.Stack())
+			default:
+				pe.logger.Debug("[" + pe.logPrefix + "] rw exit")
 			}
 			if rec != nil || err != nil {
 				pe.cancelExecLoop(&stopCause{kind: stopOperational, err: err})
@@ -525,6 +536,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			}
 			pe.txExecutor.lastCommittedBlockNum.Store(cr.blockNum)
 			pe.txExecutor.lastCommittedTxNum.Store(cr.txNum)
+			// The write side is reclaimed by the committer itself once it finishes
+			// folding a block (committer.go), not here: a compute-ahead cr arrives
+			// mid-stream, before the committer's last read of that block's writes.
 			return nil
 		}
 
@@ -600,7 +614,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						// commit-side infrastructure error (not an ErrInvalidBlock) is
 						// operational and surfaces as the error return, no bad block.
 						if errors.Is(fail.err, rules.ErrInvalidBlock) {
-							pe.verdict = &RejectedBlockError{Number: fail.block, Hash: fail.blockHash, Err: fail.err}
+							pe.verdict = &blockVerdict{blockNum: fail.block, blockHash: fail.blockHash, err: fail.err}
 							return nil
 						}
 						return fail.err
@@ -621,7 +635,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						return context.Cause(executorContext)
 					}
 					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						pe.verdict = &RejectedBlockError{Number: lastBlockResult.BlockNum, Err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+						pe.verdict = &blockVerdict{blockNum: lastBlockResult.BlockNum, err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
 							rules.ErrInvalidBlock, lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)}
 						return nil
 					}
@@ -670,7 +684,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 						for balBuilder.Next()+1 < applyResult.balSealed {
 							i := balBuilder.Next()
-							balBuilder.Add(i, applyResult.txIO.ReadSet(i), applyResult.txIO.WriteSet(i))
+							balBuilder.Add(i, applyResult.txIO.ReadSet(i), state.WriteView(applyResult.txIO, i))
 						}
 					}
 					if pe.accumulator != nil {
@@ -830,6 +844,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
 
+					// The BAL goroutine has joined and parent-state is copied: the block's
+					// read-set components are done and can return to the pool for reuse.
+					// Write-sets + versionMap wait for committed(N) — commitment is a later
+					// consumer.
+					pe.io.applied(applyResult.BlockNum)
+
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
 					// that earliest block and stop dispatching further work.
@@ -875,6 +895,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 	executorCancel(nil)
 
+	if !hasLoggedExecution {
+		pe.LogExecution()
+	}
+
 	// Wait for all goroutines to complete before reading shared state.
 	if waitErr := pe.wait(); waitErr != nil {
 		if execErr == nil {
@@ -882,11 +906,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		} else {
 			execErr = errors.Join(execErr, waitErr)
 		}
-	}
-	if hasLoggedExecution {
-		pe.progress.FlushReruns(&pe.txExecutor)
-	} else {
-		pe.LogExecution()
 	}
 
 	// Commitment is computed per-block by the calculator. Stage progress
@@ -913,26 +932,23 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 func (pe *parallelExecutor) LogExecution() {
 	pe.progress.LogExecution(pe.rs.StateV3, pe)
 	pe.doms.PrintCacheStats(execLogLvl(pe.isForkValidation, log.LvlDebug))
-	pe.logDomainMetrics("domain reads")
-}
-
-func (pe *parallelExecutor) logDomainMetrics(msg string) {
-	if lvl := execLogLvl(pe.isForkValidation, log.LvlInfo); pe.logger.Enabled(context.Background(), lvl) {
-		if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
-			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, msg), domainMetrics...)
-		}
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domain reads", pe.logPrefix), domainMetrics...)
 	}
-	if lvl := execLogLvl(pe.isForkValidation, log.LvlDebug); pe.logger.Enabled(context.Background(), lvl) {
-		for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
-			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
-		}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 	}
 }
 
 func (pe *parallelExecutor) LogCommitments(committedTransactions uint64, stepsInDb float64, lastProgress commitment.CommitProgress) {
 	pe.txExecutor.lastCommittedTxNum.Add(committedTransactions)
 	pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, lastProgress)
-	pe.logDomainMetrics("domain reads")
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domain reads", pe.logPrefix), domainMetrics...)
+	}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+	}
 }
 
 // triggerBatchCommitment queues the final commitment request before the exec loop
@@ -948,7 +964,12 @@ func (pe *parallelExecutor) triggerBatchCommitment() {
 
 func (pe *parallelExecutor) LogComplete(stepsInDb float64) {
 	pe.progress.LogComplete(pe.rs.StateV3, pe, stepsInDb)
-	pe.logDomainMetrics("domains")
+	if domainMetrics := pe.domains().LogMetrics(); len(domainMetrics) > 0 {
+		pe.logger.Info(fmt.Sprintf("[%s] domains", pe.logPrefix), domainMetrics...)
+	}
+	for domain, domainMetrics := range pe.domains().DomainLogMetrics() {
+		pe.logger.Debug(fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
+	}
 }
 
 func (pe *parallelExecutor) resetWorkers(rs *state.StateV3Buffered) {
@@ -971,8 +992,8 @@ func (pe *parallelExecutor) prevBlockBase(raw state.StateReader, blockNum uint64
 	return state.PrevBlockBase(raw, pe.prevBlocks, blockNum)
 }
 
-// A rejected block can stop scheduling before any worker runs. The apply loop
-// already has its verdict and must be allowed to finish without a scheduler error.
+// errBlockRejectionSent signals that an invalid-block result was already sent to the apply loop,
+// so the exec loop should exit without reporting a further error.
 var errBlockRejectionSent = errors.New("block rejection sent to apply loop")
 
 func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
@@ -990,7 +1011,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		}
 	}()
 	defer func() {
-		if rec := recover(); rec != nil {
+		rec := recover()
+		switch {
+		case rec != nil:
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop panic", "rec", rec, "stack", dbg.Stack())
 			// Propagate the panic as the loop's error; otherwise execLoopGroup.Wait
 			// returns nil and the apply-loop heuristics can mistake it for a resumable
@@ -999,10 +1022,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			if err == nil {
 				err = fmt.Errorf("exec loop panic: %v", rec)
 			}
-		} else if errors.Is(err, errBlockRejectionSent) {
+		case errors.Is(err, errBlockRejectionSent):
 			err = nil
-		} else if err != nil && !errors.Is(err, context.Canceled) {
+		case err != nil && !errors.Is(err, context.Canceled):
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
+		default:
+			pe.logger.Debug("[" + pe.logPrefix + "] exec loop exit")
 		}
 		// The errgroup cancels with err only after closeApplyChannels; publish it first
 		// so the apply loop does not read the leftover tx results as an invalid block.
@@ -1117,8 +1142,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
-				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
+				pe.execCount.Add(int64(blockExecutor.cntExec))
+				pe.invalidCount.Add(int64(blockExecutor.cntValidationFail))
+				pe.abortCount.Add(blockExecutor.cntAbort.Load())
+				ioReads, ioWrites := blockExecutor.ioCounts()
+				pe.readCount.Add(ioReads)
+				pe.writeCount.Add(ioWrites)
 
 				pe.recordBlockExecMetrics(blockExecutor)
 				if logNpPhases {
@@ -1141,6 +1170,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				// save must land before the blockResult, else the calculator races ahead,
 				// looks up an unsaved CS and leaks branch deltas into the next block's CS.
 				pe.ensureChangesetAccumulator(blockResult.BlockNum, blockResult.BlockHash)
+
+				// Hand the block's IO components to the coordinator before the
+				// blockResult crosses to the apply loop (which recycles reads at
+				// apply), and before the blockExecutor is dropped below.
+				pe.io.handOff(blockResult.BlockNum, blockExecutor.slots, blockExecutor.blockState.VersionMap)
 
 				// Decide the stop BEFORE sending, so a terminal stop publishes the
 				// stopCause before blockResult(M) crosses the channel: the calculator
@@ -1284,15 +1318,18 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 					executor.coinbase = accounts.InternAddress(h.Coinbase)
 				}
 			}
-			// Bind the block's shared store into the config once.
+			// Bind the block's shared store into the config once, and warm the rules
+			// cache single-threaded before workers race to read it.
 			bc.BlockState = executor.blockState
+			t.Rules()
 		}
 
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
-			executor.blockState.SetBaseTxNum(t.Version().BlockStartTxNum())
+			v := t.Version()
+			executor.blockState.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
 		}
-		executor.results = append(executor.results, nil)
+		executor.slots = append(executor.slots, taskSlot{})
 		executor.execFailed = append(executor.execFailed, 0)
 
 		executor.execTasks.pushPending(i)
@@ -1322,7 +1359,8 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 				return err
 			}
 			addresses := make([]common.Address, 0, 2)
-			chargedAtValidation := t.ChargesSenderAtValidation(0)
+			txTask := t
+			chargedAtValidation := txTask.ChargesSenderAtValidation(0)
 			if !sender.IsNil() && !chargedAtValidation {
 				addresses = append(addresses, sender.Value())
 			}
@@ -1337,10 +1375,11 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 				}
 				switch {
 				case checkCredit && protocol.RecipientCreditedAtValidation(sender, accounts.InternAddress(to),
-					executor.coinbase, *tx.GetValue(), t.Hooks, t.Rules(), blockStart):
-					// Credited at validation: a later user of the recipient still waits for it.
+					executor.coinbase, *tx.GetValue(), txTask.Hooks, txTask.Rules(), blockStart):
+					// The recipient is credited at validation rather than read here, so this tx need not
+					// wait for its prior writer; a later user of the recipient still waits for this credit.
 					prevAccountTx[to] = i
-				case precompileCallRunsOutOfGas(t, accounts.InternAddress(to)):
+				case precompileCallRunsOutOfGas(txTask, accounts.InternAddress(to)):
 					// The failed frame still reads the recipient: wait for its last writer, without becoming one.
 					if prev, ok := prevAccountTx[to]; ok && executor.execTasks.addDependency(prev, i) {
 						executor.execTasks.clearPending(i)
@@ -1363,7 +1402,6 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 		}
 
 		if t.IsBlockEnd() {
-			executor.blockIO = state.NewVersionedIO(t.Version().TxIndex + 1)
 			pe.Lock()
 			if len(pe.blockExecutors) == 0 {
 				pe.blockExecutors = map[uint64]*blockExecutor{
@@ -1393,8 +1431,12 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		first := be.tasks[0]
 		v := first.Version()
 		blockStartTxNum := v.BlockStartTxNum()
+		// spec:deprecated:dependency_validation_sound (spec/cellstore/CellStore.lean) — seeding a
+		// resumed block from block-start history to RE-DERIVE and post-check the block access list
+		// is a redundant second copy of the in-line reader-catches-writer validation that is the
+		// real authority (execution should fail in-line, not via a post-check). Restored to match
+		// main pending removal; see #27630.
 		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
-			// Missing prefix history can make a pre-block read return the latest value.
 			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
 				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
 			}
@@ -1446,6 +1488,18 @@ func applyLoopMissingBlocks(txResultBlocks, appliedBlocks map[uint64]struct{}) [
 		}
 	}
 	return missing
+}
+
+// blockVerdict is a definitive invalid-block verdict from the apply loop's
+// fail-candidate decision point: err wraps rules.ErrInvalidBlock (a wrong trie
+// root additionally matches ErrWrongTrieRoot). It travels as data, not as an
+// error, and only out of a run whose executor stayed healthy — an operational
+// failure in the same batch withholds it, because the machinery that produced the
+// verdict was itself failing.
+type blockVerdict struct {
+	blockNum  uint64
+	blockHash common.Hash
+	err       error
 }
 
 // failCandidate is the apply loop's running "worst" block-validity failure across
@@ -1724,7 +1778,7 @@ type blockResult struct {
 	isPartial        bool
 	receiptsComplete bool
 	ApplyCount       int
-	TxIO             *state.VersionedIO
+	TxIO             state.TxIO
 	Receipts         types.Receipts
 	Stats            map[int]ExecutionStat
 	Deps             *state.DAG
@@ -1756,7 +1810,7 @@ type txResult struct {
 	rules                 *chain.Rules
 	// txIO and balSealed hand over the block's sealed reads and writes, tx indexes
 	// −1..balSealed−2, so the apply loop builds the block access list while the block runs.
-	txIO      *state.VersionedIO
+	txIO      state.TxIO
 	balSealed int
 	// isFinalize marks block-end writes and logs, which have no receipt.
 	// The apply loop indexes these logs without changing the receipt cache.
@@ -1771,8 +1825,7 @@ type txResult struct {
 // sweep, broadcast the advanced frontier.
 //
 // A read that observes an in-flight estimate aborts the run (result.Dep); the task
-// is re-queued once that writer validates, and after the named re-run limit once the
-// commit frontier reaches its predecessor.
+// is re-queued once the commit frontier reaches its predecessor.
 
 // selfLoopFlush publishes the writes of the run at version to the versionMap, after dropping the
 // writes of the previous run that this run no longer makes.
@@ -1781,7 +1834,7 @@ func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxRes
 		be.dropUnwritten(version, prevWrites, result.TxOut)
 	}
 	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
-	// dependency and re-runs once this tx validates.
+	// dependency and pauses until this tx commits.
 	be.blockState.FlushWrites(result.TxOut, false)
 }
 
@@ -1803,22 +1856,63 @@ func (be *blockExecutor) dropUnwritten(version state.Version, prev, cur *state.W
 // task TxIndex. Without it a dependency's park target lands in versionMap space and
 // can exceed the frontier's reach on a partial block, deadlocking the worker.
 func (be *blockExecutor) taskIndexOf(versionTxIndex int) int {
-	return versionTxIndex - be.tasks[0].TxIndex
+	return versionTxIndex - be.tasks[0].Version().TxIndex
+}
+
+// recordReads/recordWrites publish a task's reads/writes to its slot, the single source
+// the OCC path and the task-backed TxIO view both read from. slotReads/slotWrites read
+// the slot by block-TxIndex.
+func (be *blockExecutor) recordReads(v state.Version, rs *state.ReadSet) {
+	be.slots[be.taskIndexOf(v.TxIndex)].reads = rs
+}
+
+func (be *blockExecutor) recordWrites(v state.Version, ws *state.WriteSet) {
+	be.slots[be.taskIndexOf(v.TxIndex)].writes = ws
+}
+
+func (be *blockExecutor) slotReads(txIndex int) *state.ReadSet {
+	return be.slots[be.taskIndexOf(txIndex)].reads
+}
+
+func (be *blockExecutor) slotWrites(txIndex int) *state.WriteSet {
+	return be.slots[be.taskIndexOf(txIndex)].writes
 }
 
 // selfLoopEvaluate validates tv's read-set against the versionMap and, when valid,
 // returns the commit target (task-index space) the tx must reach to be stable — the
 // highest task it actually read from, so it can commit as soon as those deps commit,
 // out of order rather than behind the whole linear prefix. valid=false forces
-// re-exec; blocker is the highest stale writer to wait for, and scanned=false means
-// a check that names no writer stopped the scan, so the re-run waits for tx-1.
-func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult) (valid bool, target int, blocker int, scanned bool) {
-	stale, blocker, scanned := be.staleReadSet(tv.TxIndex, result.TxIn)
-	if stale {
-		if blocker == -1 && scanned {
-			// No writer named: take the highest in-flight ESTIMATE writer so the caller
-			// waits for it — re-executing now would re-read the estimate and busy-loop.
-			// Validation also cross-checks the account's AddressPath and SelfDestructPath.
+// re-exec; blocker is the highest stale writer to wait for.
+func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult) (valid bool, target int, blocker int) {
+	blocker = -1
+	v := be.blockState.ValidateReadSet(tv.TxIndex, *result.TxIn,
+		func(rv, wv state.Version) state.VersionValidity {
+			if rv != wv {
+				// A same-writer re-publication (same TxIndex, new incarnation) names no
+				// blocker: parking would wait on a writer that will just re-publish, so
+				// re-execute at once — the new value is already published. Only a different
+				// writer that moved the version is a blocker to wait for.
+				if b := be.taskIndexOf(wv.TxIndex); rv.TxIndex != wv.TxIndex && b > blocker {
+					// Invariant: a read can only be invalidated by a PREDECESSOR write.
+					// A blocker >= this task is a forward dependency (a future write
+					// invalidating a past read) — impossible in Block-STM; fail loud.
+					if b >= tv.Index {
+						panic(fmt.Sprintf("[self-loop] block %d: task %d (TxIndex %d) invalidated by HIGHER task %d (writer TxIndex %d) — forward validation dependency",
+							be.blockNum, tv.Index, tv.TxIndex, b, wv.TxIndex))
+					}
+					blocker = b
+				}
+				return state.VersionInvalid
+			}
+			return state.VersionValid
+		}, false, "")
+	if v != state.VersionValid {
+		if blocker == -1 {
+			// Invalid but no Done writer named: the invalidation is an in-flight
+			// ESTIMATE (MVReadResultDependency), which ValidateReadSet resolves without
+			// calling checkVersion. Find the estimate's writer so the caller waits for
+			// it — re-executing now would re-read the estimate and busy-loop. Validation
+			// also cross-checks the account's ValuesPath and SelfDestructPath.
 			noteEstimate := func(a accounts.Address, p state.AccountPath, k accounts.StorageKey) {
 				rr := be.blockState.ReadStatus(a, p, k, tv.TxIndex)
 				if rr.Status() == state.MVReadResultDependency {
@@ -1829,12 +1923,12 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 			}
 			result.TxIn.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, k accounts.StorageKey, _ state.ReadHeader) bool {
 				noteEstimate(a, p, k)
-				noteEstimate(a, state.AddressPath, accounts.NilKey)
+				noteEstimate(a, state.ValuesPath, accounts.NilKey)
 				noteEstimate(a, state.SelfDestructPath, accounts.NilKey)
 				return true
 			})
 		}
-		return false, -1, blocker, scanned
+		return false, -1, blocker
 	}
 	target = -1
 	result.TxIn.EachHeader(func(hdr state.ReadHeader) bool {
@@ -1846,7 +1940,7 @@ func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult
 		}
 		return true
 	})
-	return true, target, -1, true
+	return true, target, -1
 }
 
 // blockRequest is the commitment calculator's per-block heads-up, sent on its own
@@ -1909,23 +2003,21 @@ func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint3
 		defer fmt.Println(tracePrefix, "done finalize")
 	}
 
-	txTask := task
-
 	if txIndex < 0 || task.IsBlockEnd() {
 		// System/block-end txs carry no fee split. Strip coinbase/burnt since the
 		// speculative run may have left stale balance writes, then hand the worker's
 		// finalized writes/reads straight through: the version map is the state, so
-		// no IBS rebuild or re-finalize is needed.
-		txOut, _, _, _ := result.TxOut.StripBalanceWrite(result.Coinbase, result.TxIn)
+		// no TransactionState rebuild or re-finalize is needed.
+		txOut, _, _, _ := result.TxOut.StripBalanceWrite(result.Coinbase, *result.TxIn)
 		result.TxOut = txOut
-		txOut, _, _, _ = result.TxOut.StripBalanceWrite(result.ExecutionResult.BurntContractAddress, result.TxIn)
+		txOut, _, _, _ = result.TxOut.StripBalanceWrite(result.ExecutionResult.BurntContractAddress, *result.TxIn)
 		result.TxOut = txOut
 		result.TxIn.Delete(result.Coinbase)
 		result.TxIn.Delete(result.ExecutionResult.BurntContractAddress)
-		return nil, result.TxIn, result.TxOut, nil
+		return nil, *result.TxIn, result.TxOut, nil
 	}
 
-	return result.finalizeTx(task, txTask, cumulativeGasUsed, firstLogIndex, engine, vm, stateReader)
+	return result.finalizeTx(task, cumulativeGasUsed, firstLogIndex, engine, vm, stateReader)
 }
 
 // finalizedBlockWrites is the block-end write-set. Deciding EIP-161 removals reads pre-block
@@ -1948,8 +2040,8 @@ func (result *execResult) calcFees(
 	taskVersion := task.Version()
 
 	// Read at txIndex (floor txIndex-1): strictly prior tx, excluding this tx's own
-	// prior incarnations that would double-apply the tip on re-execution. Current-tx
-	// worker writes are picked up below via TxOut.
+	// prior incarnations that would double-apply the tip on re-execution. TxOut also
+	// includes sender charges and deferred credits applied during validation.
 	vsReader := state.NewVersionedStateReader(txIndex, state.ReadSet{}, vm, stateReader)
 
 	coinbaseAcc, err := vsReader.ReadAccountData(result.Coinbase)
@@ -1986,9 +2078,8 @@ func (result *execResult) calcFees(
 			newBurntBalance = burntAcc.Balance
 		}
 	}
-	// The worker writes coinbase/burnt to TxOut when sender matches. Track Nonce /
-	// CodeHash alongside Balance so the EIP-161 empty-removal check below sees the
-	// worker's post-write coinbase state, not the stale pre-tx snapshot.
+	// TxOut can contain worker writes, sender charges and deferred credits. Track
+	// Nonce and CodeHash alongside Balance for the EIP-161 empty-removal check.
 	coinbaseNonce := uint64(0)
 	coinbaseHasCodeHashWrite := false
 	if coinbaseAcc != nil {
@@ -2004,7 +2095,8 @@ func (result *execResult) calcFees(
 		cbOverride = true
 		cbBalanceDeleted = bw.Deletes()
 	}
-	if nw, ok := result.TxOut.GetNonce(result.Coinbase); ok {
+	nw, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
+	if cbNonceWritten {
 		coinbaseNonce = nw.Val
 	}
 	coinbaseCodeHash := accounts.EmptyCodeHash
@@ -2077,7 +2169,7 @@ func (result *execResult) calcFees(
 
 	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
 	// (the gas debit). calcFees must then re-materialize the coinbase (Balance + its
-	// AddressPath sibling) even when the net change is zero, else the worker's raw
+	// ValuesPath sibling) even when the net change is zero, else the worker's raw
 	// gas-debit value is left behind and a later whole-account read gets a stale balance.
 	// The worker destroyed the coinbase (its balance write is stamped ValueDeleted) and
 	// the destruct leaves it gone: either the fee left it empty, or it was a tip-burning
@@ -2123,141 +2215,88 @@ func (result *execResult) calcFees(
 		}
 	}
 	if emitCoinbase {
-		{
-			// A fee credit revives an EOA coinbase a worker removed (EIP-161); retract the
-			// removal. A genuine contract self-destruct keeps its wipe.
-			if coinbaseSelfdestructed && !coinbaseWasContract {
-				addWrites.SetSelfDestruct(result.Coinbase, &state.VersionedWrite[bool]{
-					WriteHeader: state.WriteHeader{Address: result.Coinbase, Path: state.SelfDestructPath, Version: taskVersion},
-				})
-			}
-			addWrites.SetBalance(result.Coinbase, &state.VersionedWrite[uint256.Int]{
+		// A ValuesPath sibling mirrors serial's implicit account creation on first credit,
+		// so a downstream tx reading the coinbase sees a record (else getAccount returns nil,
+		// Empty() is true, and a mid-tx CALL-with-value is charged a stale CallNewAccountGas).
+		// A live coinbase that already has a record can keep it.
+		cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
+		stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
+		skipAddress := ((vm.HasBAL || stableCoinbase) && !cbOverride) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
+			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
+			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
+		// When the fee credit revives a coinbase absent from the committed domain, a
+		// CodeHashPath read resolves from its own cell, not the ValuesPath account — so
+		// without this sibling it reads back NilCodeHash instead of the revived account's
+		// EmptyCodeHash and a later EXTCODEHASH is wrong. Gated to revival cases: an
+		// unconditional emit would add a spurious block-access-list entry for a plain credit.
+		coinbaseRevivedCodeless := !chainRules.IsAmsterdam && !coinbaseHasCodeHashWrite && cbLifecycle == state.LifecycleRevived && addrAcc.CodeHash == accounts.EmptyCodeHash
+		if coinbaseAcc == nil || coinbaseNetDestructed || coinbaseRevivedCodeless {
+			addWrites.SetCodeHash(result.Coinbase, &state.VersionedWrite[accounts.CodeHash]{
 				WriteHeader: state.WriteHeader{
 					Address: result.Coinbase,
-					Path:    state.BalancePath,
+					Path:    state.CodeHashPath,
 					Version: taskVersion,
 				},
-				Val: newCoinbaseBalance,
+				Val: addrAcc.CodeHash,
 			})
-			// Emit an AddressPath sibling so downstream txs reading this address see
-			// an account record. Serial's AddBalance implicitly creates the account on
-			// first credit; without mirroring that, getAccount returns nil for
-			// a freshly-credited coinbase and Empty() returns true — charging a stale
-			// CallNewAccountGas for a mid-tx CALL-with-value to the coinbase.
-			cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
-			// On a BAL block the record of a live coinbase already exists; re-emitting it each tx
-			// misses the pre-seeded cells and takes the coinbase's write lock on every validation.
-			skipAddress := vm.HasBAL && coinbaseAcc != nil && !coinbaseNetDestructed && !cbOverride && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
-			addrAcc := &accounts.Account{Balance: newCoinbaseBalance}
-			if coinbaseAcc != nil && !coinbaseNetDestructed {
-				addrAcc.Nonce = coinbaseAcc.Nonce
-				addrAcc.Incarnation = coinbaseAcc.Incarnation
-				addrAcc.CodeHash = coinbaseAcc.CodeHash
-			} else {
-				addrAcc.CodeHash = accounts.EmptyCodeHash
-				if !coinbaseNetDestructed {
-					addrAcc.Nonce = coinbaseNonce
-					addrAcc.CodeHash = coinbaseCodeHash
-				}
-			}
-			if !skipAddress {
-				addWrites.SetAddress(result.Coinbase, &state.VersionedWrite[*accounts.Account]{
-					WriteHeader: state.WriteHeader{
-						Address: result.Coinbase,
-						Path:    state.AddressPath,
-						Version: taskVersion,
-					},
-					Val: addrAcc,
-				})
-			}
-			// When the fee credit revives a coinbase absent from the committed domain,
-			// a CodeHashPath read resolves from its own cell, not the AddressPath
-			// account — so without this sibling it reads back NilCodeHash instead of
-			// the revived account's EmptyCodeHash, and a later EXTCODEHASH is wrong. The
-			// per-path revival check needs a CodeHashPath write strictly above the
-			// destruct. Gated to revival cases: an unconditional emit would add a
-			// spurious block-access-list entry for an ordinary fee credit.
-			coinbaseRevivedCodeless := !chainRules.IsAmsterdam && !coinbaseHasCodeHashWrite && cbLifecycle == state.LifecycleRevived && addrAcc.CodeHash == accounts.EmptyCodeHash
-			if coinbaseAcc == nil || coinbaseNetDestructed || coinbaseRevivedCodeless {
-				addWrites.SetCodeHash(result.Coinbase, &state.VersionedWrite[accounts.CodeHash]{
-					WriteHeader: state.WriteHeader{
-						Address: result.Coinbase,
-						Path:    state.CodeHashPath,
-						Version: taskVersion,
-					},
-					Val: addrAcc.CodeHash,
-				})
-			}
-			// A fee credit reviving the coinbase leaves a stale pre-destruct nonce in the
-			// version-map floor; shadow it with the revived nonce so per-path commitment
-			// doesn't resurrect it. Skipped on a BAL block, where the nonce reset is not an
-			// access-list entry and emitting one would diverge from the sealed map.
-			if !chainRules.IsAmsterdam {
-				if fn, fres, fok := vm.ReadNonce(result.Coinbase, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != addrAcc.Nonce {
-					addWrites.SetNonce(result.Coinbase, &state.VersionedWrite[uint64]{
-						WriteHeader: state.WriteHeader{
-							Address: result.Coinbase,
-							Path:    state.NoncePath,
-							Version: taskVersion,
-						},
-						Val: addrAcc.Nonce,
-					})
-				}
-			}
 		}
 	}
 	if emitBurnt {
-		// Retract a worker's EIP-161 removal of the burnt recipient that this fee credit
-		// revives (see the coinbase case above).
-		if burntSelfdestructed && !burntWasContract {
-			addWrites.SetSelfDestruct(burntAddr, &state.VersionedWrite[bool]{
-				WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.SelfDestructPath, Version: taskVersion},
-			})
-		}
-		addWrites.SetBalance(burntAddr, &state.VersionedWrite[uint256.Int]{
-			WriteHeader: state.WriteHeader{
-				Address: burntAddr,
-				Path:    state.BalancePath,
-				Version: taskVersion,
-			},
-			Val: newBurntBalance,
-		})
-		// Mirror the AddressPath emission above for the burnt address.
-		burntAddrAcc := &accounts.Account{Balance: newBurntBalance}
-		if burntAcc != nil && !burntNetDestructed {
-			burntAddrAcc.Nonce = burntAcc.Nonce
-			burntAddrAcc.Incarnation = burntAcc.Incarnation
-			burntAddrAcc.CodeHash = burntAcc.CodeHash
-		} else {
-			burntAddrAcc.CodeHash = accounts.EmptyCodeHash
-			if !burntNetDestructed {
-				burntAddrAcc.Nonce = burntNonce
-			}
-		}
-		addWrites.SetAddress(burntAddr, &state.VersionedWrite[*accounts.Account]{
-			WriteHeader: state.WriteHeader{
-				Address: burntAddr,
-				Path:    state.AddressPath,
-				Version: taskVersion,
-			},
-			Val: burntAddrAcc,
-		})
-		if !chainRules.IsAmsterdam {
-			if fn, fres, fok := vm.ReadNonce(burntAddr, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != burntAddrAcc.Nonce {
-				addWrites.SetNonce(burntAddr, &state.VersionedWrite[uint64]{
-					WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.NoncePath, Version: taskVersion},
-					Val:         burntAddrAcc.Nonce,
-				})
-			}
-		}
+		emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
+			newBurntBalance, burntAcc, burntNonce, accounts.EmptyCodeHash,
+			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
 	}
 
 	return addWrites, nil
 }
 
+// emitResolvedBalance records the absolute writes for one relative-credit target whose
+// balance has already been resolved at the settled floor: the balance, a ValuesPath
+// account record (unless the live target already has one), the retraction of a worker's
+// EIP-161 removal that this credit revives, and a pre-Amsterdam nonce shadow. It returns
+// the composed account so a caller can emit target-specific siblings (the coinbase
+// revival codehash). This is the one per-target emit shared by the coinbase and burnt
+// fee credits (and, generalized, any deferred credit).
+func emitResolvedBalance(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, ver state.Version, txIndex int,
+	newBalance uint256.Int, acc *accounts.Account, nonceFallback uint64, codeHashInElse accounts.CodeHash,
+	netDestructed, selfdestructed, wasContract, skipValuesPath, isAmsterdam bool,
+) *accounts.Account {
+	if selfdestructed && !wasContract {
+		aw.ClearSelfDestruct(addr, ver)
+	}
+	aw.SetBalance(addr, &state.VersionedWrite[uint256.Int]{
+		WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: ver},
+		Val:         newBalance,
+	})
+	addrAcc := &accounts.Account{Balance: newBalance}
+	if acc != nil && !netDestructed {
+		addrAcc.Nonce = acc.Nonce
+		addrAcc.Incarnation = acc.Incarnation
+		addrAcc.CodeHash = acc.CodeHash
+	} else {
+		addrAcc.CodeHash = accounts.EmptyCodeHash
+		if !netDestructed {
+			addrAcc.Nonce = nonceFallback
+			addrAcc.CodeHash = codeHashInElse
+		}
+	}
+	if !skipValuesPath {
+		aw.SetAccountValues(addr, state.NewAccountValuesWrite(addr, ver, addrAcc))
+	}
+	if !isAmsterdam {
+		if fn, fres, fok := vm.ReadNonce(addr, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != addrAcc.Nonce {
+			aw.SetNonce(addr, &state.VersionedWrite[uint64]{
+				WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: ver},
+				Val:         addrAcc.Nonce,
+			})
+		}
+	}
+	return addrAcc
+}
+
 func (result *execResult) finalizeTx(
 	task *exec.TxTask,
-	txTask *exec.TxTask,
 	cumulativeGasUsed uint64,
 	firstLogIndex uint32,
 	engine rules.Engine,
@@ -2265,7 +2304,7 @@ func (result *execResult) finalizeTx(
 	stateReader state.StateReader,
 ) (*types.Receipt, state.ReadSet, *state.WriteSet, error) {
 	// Engine post-apply message hook.
-	if err := result.runPostApplyMessageOnMinIBS(task, txTask, engine, vm, stateReader); err != nil {
+	if err := result.runPostApplyMessageOnMinTS(task, engine, vm, stateReader); err != nil {
 		return nil, state.ReadSet{}, nil, err
 	}
 
@@ -2277,12 +2316,11 @@ func (result *execResult) finalizeTx(
 	return receipt, state.ReadSet{}, nil, nil
 }
 
-// runPostApplyMessageOnMinIBS runs the engine's PostApplyMessage callback on a
+// runPostApplyMessageOnMinTS runs the engine's PostApplyMessage callback on a
 // minimal TransactionState (the log buffer) and appends the emitted logs to
 // result.Logs so they reach the receipt.
-func (result *execResult) runPostApplyMessageOnMinIBS(
+func (result *execResult) runPostApplyMessageOnMinTS(
 	task *exec.TxTask,
-	txTask *exec.TxTask,
 	engine rules.Engine,
 	vm *state.VersionMap,
 	stateReader state.StateReader,
@@ -2296,16 +2334,16 @@ func (result *execResult) runPostApplyMessageOnMinIBS(
 	}
 	blockNum := task.Version().BlockNum
 	txIndex := task.Version().TxIndex
-	chainRules := txTask.EvmBlockContext.Rules(txTask.Config)
+	chainRules := task.EvmBlockContext.Rules(task.Config)
 	execResult := result.ExecutionResult
 	message, err := task.TxMessage()
 	if err != nil {
 		return err
 	}
-	ts := state.NewVersionedCall(state.NewVersionedStateReader(txIndex, result.TxIn, vm, stateReader)).WithTxContext(blockNum, txIndex)
+	ts := state.NewVersionedCall(state.NewVersionedStateReader(txIndex, *result.TxIn, vm, stateReader)).WithTxContext(blockNum, txIndex)
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
-	result.Logs = append(result.Logs, ts.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())...)
+	result.Logs = append(result.Logs, ts.GetLogs(task.TxIndex, task.TxHash(), blockNum, task.BlockHash())...)
 	return nil
 }
 
@@ -2428,14 +2466,78 @@ type execRequest struct {
 	balSidecar   *types.BlockAccessListSidecar
 }
 
+// taskSlot is the executor-owned per-task home for a task's IO and result. The
+// executor manages borrow/recycle of the IO buffers in one place — a buffer grows
+// only when a second incarnation is in flight before the prior one is consumed.
+type taskSlot struct {
+	reads     *state.ReadSet
+	writes    *state.WriteSet
+	result    *execResult
+	finalized *execResult
+}
+
+// slotTxIO is the task-backed state.TxIO: reads and writes come straight from the
+// slots, so the executor exposes its per-tx IO to the BAL / parent-state / dep-graph
+// consumers without exporting a VersionedIO. Addressed by block-TxIndex via taskIndexOf.
+type slotTxIO struct {
+	be *blockExecutor
+}
+
+func (be *blockExecutor) txIO() state.TxIO { return slotTxIO{be} }
+
+func (s slotTxIO) Len() int {
+	if len(s.be.tasks) == 0 {
+		return 0
+	}
+	return s.be.tasks[len(s.be.tasks)-1].Version().TxIndex + 2
+}
+
+func (s slotTxIO) ReadSet(txIndex int) state.ReadSet {
+	if i := s.be.taskIndexOf(txIndex); i >= 0 && i < len(s.be.slots) {
+		if r := s.be.slots[i].reads; r != nil {
+			return *r
+		}
+	}
+	return state.ReadSet{}
+}
+
+func (s slotTxIO) WriteSet(txIndex int) *state.WriteSet {
+	if i := s.be.taskIndexOf(txIndex); i >= 0 && i < len(s.be.slots) {
+		return s.be.slots[i].writes
+	}
+	return nil
+}
+
+func (s slotTxIO) VersionMap() *state.VersionMap {
+	if s.be.blockState == nil {
+		return nil
+	}
+	return s.be.blockState.VersionMap
+}
+
+func (be *blockExecutor) ioCounts() (reads, writes int64) {
+	for i := range be.slots {
+		if be.slots[i].reads != nil {
+			reads += int64(be.slots[i].reads.Len())
+		}
+		if be.slots[i].writes != nil {
+			writes += int64(be.slots[i].writes.Count())
+		}
+	}
+	return
+}
+
 type blockExecutor struct {
 	sync.Mutex
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
 
-	tasks   []*exec.TxTask
-	results []*execResult
+	tasks []*exec.TxTask
+
+	// slots is the executor-owned per-task home for everything the executor tracks
+	// about one task — reads, writes, result, and the storage lifecycle.
+	slots []taskSlot
 
 	// Execution tasks stores the state of each execution task
 	execTasks execStatusList
@@ -2449,9 +2551,6 @@ type blockExecutor struct {
 	// Multi-version map
 	blockState *state.BlockState
 
-	// Stores the inputs and outputs of the last incarnation of all transactions
-	blockIO *state.VersionedIO
-
 	// Time records when the parallel execution starts
 	begin time.Time
 
@@ -2460,11 +2559,9 @@ type blockExecutor struct {
 
 	// Stats for debugging purposes
 	cntExec, cntSpecExec, cntValidationFail int
-
-	// finalizedResults stores the finalized execResult snapshot per TX, so the
-	// publish loop can't see a different incarnation if be.results[tx] is overwritten
-	// between finalize and publish.
-	finalizedResults map[int]*execResult
+	// cntAbort counts runs voided by reading an in-flight write; incremented by the
+	// concurrent pool workers, so atomic unlike the apply-loop-only counters above.
+	cntAbort atomic.Int64
 
 	// blockExecutionGasUsed and blockStateGasUsed are tracked separately so
 	// blockGasUsed = max(execution, state) matches EIP-8037 / EIP-7778 block-level
@@ -2520,13 +2617,10 @@ type blockExecutor struct {
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
 	// Fan-out: each worker waits for its actual dependency target, not the linear
 	// predecessor. wakeAt maps a frontier value to its waiters; finalizing task F
-	// re-queues wakeAt[F] and wakeValidated[F] on the pool (directed, no broadcast).
+	// re-queues exactly wakeAt[F] on the pool (directed, no broadcast).
 	committedFrontier atomic.Int64
 	wakeMu            sync.Mutex
 	wakeAt            map[int][]*poolTask
-	// wakeValidated maps a task to the named re-runs waiting for it to validate; a waiter
-	// added after that validation waits for the commit, which also drains this queue.
-	wakeValidated map[int][]*poolTask
 	// poolTasks[i] is task i's pool state. After sending its result a task is parked
 	// (no goroutine); the committed-dependent re-check re-queues it to re-execute.
 	poolTasks []*poolTask
@@ -2557,15 +2651,13 @@ func (be *blockExecutor) sendResult(ctx context.Context, r applyResult, mustDeli
 }
 
 func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasPool, accessList types.BlockAccessList, consumers *resultStream, profile bool, exhausted *ErrLoopExhausted) *blockExecutor {
-	blockState := state.NewBlockState(accessList)
+	blockState := state.NewPooledBlockState(accessList)
 	blockState.SeedAddresses()
 	be := &blockExecutor{
 		blockNum:            blockNum,
 		blockHash:           blockHash,
 		begin:               time.Now(),
 		stats:               map[int]ExecutionStat{},
-		finalizedResults:    map[int]*execResult{},
-		blockIO:             &state.VersionedIO{},
 		blockState:          blockState,
 		profile:             profile,
 		consumers:           consumers,
@@ -2576,8 +2668,6 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 		readerByAddr:        map[accounts.Address][]addrReader{},
 		revalidate:          map[int]bool{},
 		selfLoopDispatched:  map[int]bool{},
-		wakeAt:              map[int][]*poolTask{},
-		wakeValidated:       map[int][]*poolTask{},
 	}
 	be.committedFrontier.Store(-1)
 	return be
@@ -2645,7 +2735,7 @@ func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 			continue
 		}
 		for _, r := range readers {
-			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.blockIO.ReadSet(be.tasks[r.tx].TxIndex).DependsOnAt(ws, addr) {
+			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.slots[r.tx].reads.DependsOnAt(ws, addr) {
 				be.revalidate[r.tx] = true
 			}
 		}
@@ -2683,7 +2773,7 @@ func (be *blockExecutor) operationalBlockResult(err error) *blockResult {
 // when nil. Returns a non-nil *blockResult (or error) when the block must be
 // rejected; (nil, nil) on success.
 func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.TemporalTx, tx int, txTask *exec.TxTask, txResult *execResult, txVersion state.Version, stateReader *state.StateReader) (*blockResult, error) {
-	be.finalizedResults[tx] = txResult
+	be.slots[tx].finalized = txResult
 
 	// Chaos injection fires here, at the in-order finalize of the last valid
 	// incarnation — never on a speculative execution that Block-STM may discard — so
@@ -2706,7 +2796,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		if tx > 0 {
 			// In-order finalization guarantees the previous regular tx already has its
 			// receipt; a miss would persist corrupted offsets, so fail loudly.
-			prevRes := be.finalizedResults[tx-1]
+			prevRes := be.slots[tx-1].finalized
 			if prevRes == nil || prevRes.Receipt == nil {
 				return nil, fmt.Errorf("parallel exec: missing finalized receipt for tx %d (task %d) in block %d", txVersion.TxIndex-1, tx-1, be.blockNum)
 			}
@@ -2752,7 +2842,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		if txTask.IsHistoric() {
 			*stateReader = pe.prevBlockBase(state.NewHistoryReaderV3WithSharedDomains(applyTx, pe.domainsRead(), txTask.Version().TxNum), be.blockNum)
 		} else {
-			// finalize reads sd.mem for the committed base; the IBS's versionMap
+			// finalize reads sd.mem for the committed base; the TransactionState's versionMap
 			// composes the intra-block view.
 			*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
 		}
@@ -2766,15 +2856,15 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 
 	// Merge any additional reads/writes produced during finalize (fee calc, post apply, etc)
 	if addReads.Len() > 0 {
-		existing := be.blockIO.ReadSet(txVersion.TxIndex)
+		existing := be.slotReads(txVersion.TxIndex)
 		existing.MergeFrom(addReads)
-		be.blockIO.RecordReads(txVersion, existing)
+		be.recordReads(txVersion, existing)
 	}
 	if !addWrites.IsEmpty() {
 		// Merge finalization writes with existing execution writes.
-		existingWrites := be.blockIO.WriteSet(txVersion.TxIndex)
+		existingWrites := be.slotWrites(txVersion.TxIndex)
 		merged := existingWrites.Merge(addWrites)
-		be.blockIO.RecordWrites(txVersion, merged)
+		be.recordWrites(txVersion, merged)
 
 		// Flush the merged writes (including fee changes) so subsequent per-tx
 		// finalizations see the full post-tx state via the versionMap fallback chain.
@@ -2784,15 +2874,15 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 
 	// A read-only versionMap-slice view over the tx's raw write-set; apply and
 	// the calculator resolve each account's base from the versionMap.
-	rawWrites, err := state.WithoutVanished(be.blockIO.WriteSet(txVersion.TxIndex), be.blockState.VersionMap, txVersion.TxIndex, txTask.Rules().IsAmsterdam, *stateReader)
+	rawWrites, err := state.WithoutVanished(be.slotWrites(txVersion.TxIndex), be.blockState.VersionMap, txVersion.TxIndex, txTask.Rules().IsAmsterdam, *stateReader)
 	if err != nil {
 		return nil, err
 	}
 	txResult.writes = state.NewVersionMapWriteView(rawWrites, be.blockState.VersionMap, txVersion.TxIndex)
 
 	// Snapshot before pushing so the publish loop can't see a later incarnation if
-	// be.results[tx] is overwritten by a concurrent worker.
-	be.finalizedResults[tx] = txResult
+	// be.slots[tx].result is overwritten by a concurrent worker.
+	be.slots[tx].finalized = txResult
 	txResult.cumulativeBlobGasUsed = be.blobGasUsed
 	be.publishTasks.pushPending(tx)
 	return nil, nil
@@ -2802,14 +2892,14 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 // prefix not yet finalized. For each tx it computes the calcFees coinbase credit
 // (flushing the tip and advancing coinbaseFlushedUpTo, which coinbase readers gate
 // on), then runs the finalize tail. Both need the contiguous validated prefix:
-// calcFees needs FeeTipped final, the finalize tail needs the predecessor's receipt.
+// The finalize tail needs the predecessor's receipt.
 func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	maxValidated := be.validateTasks.maxComplete()
 	for tx := be.coinbaseFlushedUpTo + 1; tx <= maxValidated; tx++ {
-		// Use the validated snapshot, not be.results[tx]: a concurrent worker may
-		// have overwritten be.results[tx] with a later incarnation between passes.
+		// Use the validated snapshot, not be.slots[tx].result: a concurrent worker may
+		// have overwritten be.slots[tx].result with a later incarnation between passes.
 		txTask := be.tasks[tx]
-		txResult := be.finalizedResults[tx]
+		txResult := be.slots[tx].finalized
 		txVersion := txResult.TxTask.Version()
 
 		// Authoritative re-validation at the finalize boundary: every predecessor
@@ -2827,7 +2917,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 						panic(fmt.Sprintf("revalidate oracle: clean tx %d failed finalize re-validation", tx))
 					}
 					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx, tx-1)
+					be.signalSelfLoopReexec(tx)
 					break
 				}
 				delete(be.revalidate, tx)
@@ -2843,45 +2933,54 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 			}
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
-			if txTask.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
-				senderWrites, charged, err := chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader)
+			publish := func(ws *state.WriteSet) {
+				be.blockState.FlushWrites(ws, false)
+				if ownedWrites != nil {
+					ownedWrites.MergeFrom(ws)
+				} else {
+					ownedWrites = be.slotWrites(txVersion.TxIndex).Merge(ws)
+				}
+				be.recordWrites(txVersion, ownedWrites)
+				be.markReadersDirty(tx, ws)
+				txResult.TxOut = ownedWrites
+			}
+			if chainTx := txTask; chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
+				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
 				if senderWrites == nil {
 					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx, tx-1)
+					be.signalSelfLoopReexec(tx)
 					break
 				}
 				// Serial execution reads the sender before charging it; the block access list
 				// needs that read to tell a balance spent to zero from a no-op touch.
-				reads := be.blockIO.ReadSet(txVersion.TxIndex)
-				if sender, err := txTask.TxSender(); err == nil {
+				reads := be.slotReads(txVersion.TxIndex)
+				if sender, err := chainTx.TxSender(); err == nil {
 					reads.SetBalance(sender, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Balance})
 					reads.SetNonce(sender, state.VersionedRead[uint64]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Nonce})
 				}
-				be.blockIO.RecordReads(txVersion, reads)
-				be.blockState.FlushWrites(senderWrites, false)
-				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, senderWrites)
+				be.recordReads(txVersion, reads)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				txResult.TxOut = ownedWrites
+				publish(senderWrites)
+				if ownedWrites != nil {
+					txResult.TxOut = ownedWrites
+				}
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
 			}
 			if !tipWrites.IsEmpty() {
-				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
-				// seal point below.
+				// Flush the tip as an Estimate; the whole tx is promoted to Done at the seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
 				if ownedWrites != nil {
 					ownedWrites.MergeFrom(tipWrites)
 				} else {
-					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
+					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(tipWrites))
 				}
 				be.markReadersDirty(tx, tipWrites)
 			}
@@ -2892,7 +2991,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		// Done cell a reader already consumed, and a later write to a sealed cell trips
 		// assertUnsealed. System/init and block-end txs are seal-exempt (final already).
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() {
-			be.blockState.Seal(txVersion.TxIndex, be.blockIO.WriteSet(txVersion.TxIndex))
+			be.blockState.Seal(txVersion.TxIndex, be.slotWrites(txVersion.TxIndex))
 		}
 
 		if r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
@@ -2909,9 +3008,7 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	be.wakeMu.Lock()
 	be.committedFrontier.Store(int64(tx))
 	waiters := be.wakeAt[tx]
-	waiters = append(waiters, be.wakeValidated[tx]...)
 	delete(be.wakeAt, tx)
-	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
 	for _, pt := range waiters {
 		be.pool.push(pt)
@@ -2920,7 +3017,7 @@ func (be *blockExecutor) signalCommitted(tx int) {
 
 // signalSelfLoopReexec re-queues the parked task of an already-sent tx to
 // re-execute, or latches the request when the task is still running.
-func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
+func (be *blockExecutor) signalSelfLoopReexec(tx int) {
 	pt := be.poolTasks[tx]
 	if pt == nil {
 		return
@@ -2932,16 +3029,11 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 	}
 	if pt.parked {
 		pt.parked = false
-		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
-		be.pool.pe.reruns[rerunInvalid].Add(1)
-		if !be.requeueAt(tx, target, pt, be.wakeAt) {
+		if !be.requeueAt(tx, tx-1, pt) {
 			be.pool.push(pt)
 		}
 		return
-	}
-	if !pt.pending || target > pt.pendingTarget {
-		pt.pendingTarget = target
 	}
 	pt.pending = true
 	pt.mu.Unlock()
@@ -2956,18 +3048,6 @@ func (be *blockExecutor) finishTask(tx int) {
 	}
 }
 
-// signalValidated wakes the named re-runs waiting for tx: its writes are now
-// Validated, which a reader continues on.
-func (be *blockExecutor) signalValidated(tx int) {
-	be.wakeMu.Lock()
-	waiters := be.wakeValidated[tx]
-	delete(be.wakeValidated, tx)
-	be.wakeMu.Unlock()
-	for _, pt := range waiters {
-		be.pool.push(pt)
-	}
-}
-
 func (be *blockExecutor) frontier() int {
 	return int(be.committedFrontier.Load())
 }
@@ -2979,34 +3059,30 @@ func (be *blockExecutor) dispatchLimit(workers int) int {
 	return min(len(be.tasks)-1, be.frontier()+dispatchWindow(workers))
 }
 
-// requeueAt registers pt in queue (wakeAt or wakeValidated) under target. Returns
+// requeueAt registers pt to be re-queued when the frontier reaches target. Returns
 // false when the frontier is already there; the caller then continues in place.
-func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask, queue map[int][]*poolTask) bool {
-	be.checkWaitTarget(tx, target)
-	be.wakeMu.Lock()
-	defer be.wakeMu.Unlock()
-	if int(be.committedFrontier.Load()) >= target {
-		return false
-	}
-	queue[target] = append(queue[target], pt)
-	return true
-}
-
-func (be *blockExecutor) checkWaitTarget(tx, target int) {
+func (be *blockExecutor) requeueAt(tx, target int, pt *poolTask) bool {
 	// A target beyond the last task can never be signalled — the worker would park
 	// forever. That means a versionMap (block-TxIndex) dependency reached here
 	// without a taskIndexOf translation; fail loud at the exact site.
 	if target >= len(be.tasks) {
 		panic(fmt.Sprintf("[self-loop] block %d: park target %d out of task range [-1,%d) for task %d — "+
 			"a dependency reached requeueAt in versionMap space (missing taskIndexOf translation); "+
-			"block start TxIndex=%d", be.blockNum, target, len(be.tasks), tx, be.tasks[0].TxIndex))
+			"block start TxIndex=%d", be.blockNum, target, len(be.tasks), tx, be.tasks[0].Version().TxIndex))
 	}
 	// Invariant: a task never waits for a HIGHER task — a forward dependency the
 	// in-order frontier can never satisfy (deadlock). Fail loud.
 	if target > tx {
 		panic(fmt.Sprintf("[self-loop] block %d: task %d waiting for HIGHER target %d (forward dependency — invariant violation); "+
-			"block start TxIndex=%d", be.blockNum, tx, target, be.tasks[0].TxIndex))
+			"block start TxIndex=%d", be.blockNum, tx, target, be.tasks[0].Version().TxIndex))
 	}
+	be.wakeMu.Lock()
+	defer be.wakeMu.Unlock()
+	if int(be.committedFrontier.Load()) >= target {
+		return false
+	}
+	be.wakeAt[target] = append(be.wakeAt[target], pt)
+	return true
 }
 
 // revalidateCommittedDependents re-checks changedTx's committed-but-not-published
@@ -3017,16 +3093,16 @@ func (be *blockExecutor) checkWaitTarget(tx, target int) {
 // NEW write-set — NEW for added/revalued keys, OLD for dropped ones. oldWrites is
 // nil for a validation failure (no prior incarnation).
 func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites *state.WriteSet) {
-	// be.tasks / status lists are keyed by task index; be.blockIO by block-level
-	// TxIndex. They differ by the block's leading system tx, so blockIO reads map
-	// through be.tasks[i].TxIndex.
-	newWrites := be.blockIO.WriteSet(be.tasks[changedTx].TxIndex)
+	newWrites := be.slots[changedTx].writes
 	for _, tx := range be.revalCandidates(changedTx, newWrites, oldWrites) {
 		if !be.validateTasks.checkComplete(tx) || be.publishTasks.checkComplete(tx) {
 			continue
 		}
-		rs := be.blockIO.ReadSet(be.tasks[tx].TxIndex)
-		hasDep := state.HasReadDep(newWrites, rs) || (oldWrites != nil && state.HasReadDep(oldWrites, rs))
+		rs := be.slots[tx].reads
+		if rs == nil {
+			continue
+		}
+		hasDep := state.HasReadDep(newWrites, *rs) || (oldWrites != nil && state.HasReadDep(oldWrites, *rs))
 		// A task past the coinbase/finalize frontier is final: un-committing it would
 		// leave coinbaseFlushedUpTo ahead of maxValidated and the sweep could never
 		// re-finalize it (permanent stall). The finalize→publish window makes this
@@ -3037,13 +3113,12 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 		if !hasDep {
 			continue
 		}
-		txResult := be.finalizedResults[tx]
+		txResult := be.slots[tx].finalized
 		if txResult == nil {
 			continue
 		}
 		txVersion := txResult.TxTask.Version()
-		valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
-		if valid {
+		if be.validateNow(txVersion.TxIndex) {
 			continue
 		}
 		be.cntValidationFail++
@@ -3051,7 +3126,7 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 		be.validateTasks.clearComplete(tx)
 		// Signal the parked worker to re-execute in place; leave execTasks complete so
 		// the re-sent result re-validates without going through the dispatch path.
-		be.signalSelfLoopReexec(tx, blocker)
+		be.signalSelfLoopReexec(tx)
 	}
 }
 
@@ -3087,42 +3162,17 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
-	return be.blockState.Validate(txIdx, be.blockIO)
-}
-
-func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
-	stale, blocker, scanned := be.staleReadSet(txIdx, be.blockIO.ReadSet(txIdx))
-	if !scanned || blocker < 0 {
-		blocker = be.taskIndexOf(txIdx) - 1
+	rs := be.slotReads(txIdx)
+	if rs == nil {
+		return true
 	}
-	return !stale, blocker
-}
-
-func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, blocker int, scanned bool) {
-	tx := be.taskIndexOf(txIdx)
-	blocker = -1
-	v := be.blockState.ValidateReadSet(txIdx, rs,
+	return be.blockState.ValidateReadSet(txIdx, *rs,
 		func(rv, wv state.Version) state.VersionValidity {
-			if rv == wv {
-				return state.VersionValid
+			if rv != wv {
+				return state.VersionInvalid
 			}
-			// A same-writer re-publication (same TxIndex, new incarnation) names no
-			// blocker: parking would wait on a writer that will just re-publish, so
-			// re-execute at once — the new value is already published. Only a version
-			// moved by a different writer names a blocker: the higher of the two writers.
-			// Invariant: a read can only be invalidated by a PREDECESSOR write.
-			// A blocker >= this task is a forward dependency (a future write
-			// invalidating a past read) — impossible in Block-STM; fail loud.
-			if b := max(be.taskIndexOf(rv.TxIndex), be.taskIndexOf(wv.TxIndex)); (rv.TxIndex != wv.TxIndex || wv.Incarnation == -1) && b > blocker {
-				if b >= tx {
-					panic(fmt.Sprintf("[self-loop] block %d: task %d (TxIndex %d) invalidated by HIGHER task %d (writer TxIndex %d) — forward validation dependency",
-						be.blockNum, tx, txIdx, b, wv.TxIndex))
-				}
-				blocker = b
-			}
-			return state.VersionStale
-		}, false, "")
-	return v != state.VersionValid, blocker, v == state.VersionValid || v == state.VersionStale
+			return state.VersionValid
+		}, false, "") == state.VersionValid
 }
 
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
@@ -3147,12 +3197,12 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 		})
 
 		for _, tx := range toValidate {
-			txResult := be.results[tx]
+			txResult := be.slots[tx].result
 			txVersion := txResult.TxTask.Version()
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			valid := be.validateNow(txVersion.TxIndex)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3160,16 +3210,15 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				// in-order seal promotes them to Done. System and block-end txs are
 				// seal-exempt and final now.
 				if txVersion.TxIndex < 0 || be.tasks[tx].IsBlockEnd() {
-					be.blockState.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
+					be.blockState.MarkWritesComplete(be.slotWrites(txVersion.TxIndex))
 				} else {
-					be.blockState.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
+					be.blockState.MarkWritesValidated(be.slotWrites(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
-				be.signalValidated(tx)
 				// Validated against current state; only a later write to one of its
 				// read cells (markReadersDirty) re-flags it for finalize re-validation.
 				delete(be.revalidate, tx)
-				be.finalizedResults[tx] = txResult
+				be.slots[tx].finalized = txResult
 				// This tx's writes are now flushed. A committed dependent may have
 				// validated earlier against the pre-flush state (reading a key from base,
 				// or against an older incarnation carried in writeChangedPrev), so
@@ -3189,7 +3238,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			// Signal the parked worker whose stale verdict we rejected to re-exec in
 			// place; leave execTasks complete so the re-sent result re-validates
 			// without going through the dispatch path.
-			be.signalSelfLoopReexec(tx, blocker)
+			be.signalSelfLoopReexec(tx)
 		}
 
 		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
@@ -3215,7 +3264,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		}
 		return nil, nil
 	}
-	be.results[tx] = &execResult{TxResult: res}
+	be.slots[tx].result = &execResult{TxResult: res}
 	if res.Err != nil {
 		// The worker sends an error only after executing against the full committed
 		// prefix, so it is authoritative. Surface through blockResult.Err, not
@@ -3231,23 +3280,23 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	txVersion := res.Version()
 
-	be.blockIO.RecordReads(txVersion, res.TxIn)
-	be.indexReads(tx, res.TxIn)
+	be.recordReads(txVersion, res.TxIn)
+	be.indexReads(tx, *res.TxIn)
 	// This tx's writes just published; flag any successor that already read one of
 	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut)
 
 	if res.Version().Incarnation == 0 {
-		be.blockIO.RecordWrites(txVersion, res.TxOut)
+		be.recordWrites(txVersion, res.TxOut)
 	} else {
-		prevWrites := be.blockIO.WriteSet(txVersion.TxIndex)
+		prevWrites := be.slotWrites(txVersion.TxIndex)
 		hasWriteChange := res.TxOut.HasNewWrite(prevWrites)
 
 		if be.dropUnwritten(txVersion, prevWrites, res.TxOut) {
 			hasWriteChange = true
 		}
 
-		be.blockIO.RecordWrites(txVersion, res.TxOut)
+		be.recordWrites(txVersion, res.TxOut)
 
 		if hasWriteChange {
 			// Defer dependent re-validation until this tx's new writes are
@@ -3260,9 +3309,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	if dbg.TraceTransactionIO && dbg.TraceTx(be.blockNum, txVersion.TxIndex) {
 		tracePrefix := fmt.Sprintf("%d (%d.%d)", be.blockNum, txVersion.TxIndex, txVersion.Incarnation)
-		fmt.Println(tracePrefix, "RD", be.blockIO.ReadSet(txVersion.TxIndex).Len(), "WRT", be.blockIO.WriteSet(txVersion.TxIndex).Count())
-		be.blockIO.ReadSet(txVersion.TxIndex).TraceReads(tracePrefix)
-		for h := range be.blockIO.WriteSet(txVersion.TxIndex).AllHeaders() {
+		fmt.Println(tracePrefix, "RD", be.slotReads(txVersion.TxIndex).Len(), "WRT", be.slotWrites(txVersion.TxIndex).Count())
+		be.slotReads(txVersion.TxIndex).TraceReads(tracePrefix)
+		for h := range be.slotWrites(txVersion.TxIndex).AllHeaders() {
 			fmt.Println(tracePrefix, "WRT", h.String())
 		}
 	}
@@ -3296,9 +3345,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		for i := 0; i < len(toPublish); i++ {
 			tx := toPublish[i]
 			task := be.tasks[tx]
-			// Use the finalized snapshot — be.results[tx] may have been
+			// Use the finalized snapshot — be.slots[tx].result may have been
 			// overwritten by a later incarnation from a concurrent worker.
-			result := be.finalizedResults[tx]
+			result := be.slots[tx].finalized
 
 			applyResult := txResult{
 				blockNum:              be.blockNum,
@@ -3327,7 +3376,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 
 			be.publishTasks.markComplete(tx)
-			pe.keptRuns.Add(1)
 			// Published: the re-check no longer considers tx, so its parked worker can
 			// never be re-signalled — release it. Closing earlier (at finalize) would
 			// let a re-check in the finalize→publish window signal an exited worker.
@@ -3336,9 +3384,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 
 			// The final task's sets are recorded again at block end, so it is left to the block result.
-			finalIndex := be.tasks[len(be.tasks)-1].TxIndex
-			if task.Rules().IsAmsterdam && be.tasks[0].TxIndex == -1 {
-				applyResult.txIO = be.blockIO
+			finalIndex := be.tasks[len(be.tasks)-1].Version().TxIndex
+			if task.Rules().IsAmsterdam && be.tasks[0].Version().TxIndex == -1 {
+				applyResult.txIO = be.txIO()
 				applyResult.balSealed = min(task.Version().TxIndex+2, finalIndex+1)
 			}
 
@@ -3361,22 +3409,22 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		var deps state.DAG
 
 		if be.profile {
-			allDeps = state.GetDep(be.blockIO)
-			deps = state.BuildDAG(be.blockIO, pe.logger)
+			allDeps = state.GetDep(be.txIO())
+			deps = state.BuildDAG(be.txIO(), pe.logger)
 		}
 
-		isPartial := len(be.tasks) > 0 && be.tasks[0].TxIndex != -1
+		isPartial := len(be.tasks) > 0 && be.tasks[0].Version().TxIndex != -1
 
 		txTask := be.tasks[len(be.tasks)-1]
 
 		var blockReceipts types.Receipts
-		for i := range be.results {
-			// Prefer the finalized snapshot: a worker may overwrite be.results[i]
+		for i := range be.slots {
+			// Prefer the finalized snapshot: a worker may overwrite be.slots[i].result
 			// with a later receiptless incarnation after finalize set the receipt on
-			// finalizedResults[i]. Falls back to be.results[i] when unfinalized.
-			txResult := be.finalizedResults[i]
+			// be.slots[i].finalized. Falls back to be.slots[i].result when unfinalized.
+			txResult := be.slots[i].finalized
 			if txResult == nil {
-				txResult = be.results[i]
+				txResult = be.slots[i].result
 			}
 			if receipt := txResult.Receipt; receipt != nil {
 				blockReceipts = append(blockReceipts, receipt)
@@ -3388,9 +3436,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
-			first := be.tasks[0]
-			startTxIndex := first.TxIndex
-			blockStartTxNum := first.BlockStartTxNum()
+			startTxIndex := be.tasks[0].Version().TxIndex
+			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
@@ -3407,7 +3454,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
-				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
+				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
 				var block *types.Block
 				if err == nil {
 					block, _, err = pe.cfg.blockReader.BlockWithSenders(ctx, applyTx, be.blockHash, be.blockNum)
@@ -3415,12 +3462,12 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				if err == nil && block == nil {
 					err = fmt.Errorf("block %d %x not found", be.blockNum, be.blockHash)
 				}
-				var vio *state.VersionedIO
+				var built *state.BlockAccessListBuilder
 				if err == nil {
-					vio, err = bal.RederiveFromHistory(ctx, pe.cfg.chainConfig, pe.cfg.engine, pe.cfg.blockReader, applyTx, block, blockStartTxNum, pe.logger)
+					built, err = bal.RederiveFromHistory(ctx, pe.cfg.chainConfig, pe.cfg.engine, pe.cfg.blockReader, applyTx, block, blockStartTxNum, pe.logger)
 				}
 				if err == nil {
-					_, err = bal.Process(be.balSidecar, header, nil, vio, true, pe.cfg.dirs.DataDir, pe.logger)
+					_, err = bal.Process(be.balSidecar, header, built, nil, true, pe.cfg.dirs.DataDir, pe.logger)
 				}
 				if errors.Is(err, rules.ErrInvalidBlock) {
 					return be.invalidBlockResult(fmt.Errorf("block %d resumed mid-block: %w", be.blockNum, err)), nil
@@ -3436,7 +3483,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		var finalizeWrites state.WriteSetView
 		var blockEndLogs []*types.Log
 		if be.blockNum > 0 {
-			lastResult := be.results[len(be.results)-1]
+			lastResult := be.slots[len(be.slots)-1].result
 			finalTask := be.tasks[len(be.tasks)-1]
 			finalVersion := finalTask.Version()
 
@@ -3450,67 +3497,71 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 			pe.RUnlock()
 
-			ts := state.NewWithBlockState(reader, be.blockState).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
+			ts := state.NewWithVersionMap(reader, be.blockState.VersionMap).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
 			defer ts.Close()
 			ts.SetVersion(finalVersion.Incarnation)
-			ts.StartAccessRecording()
+			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time))
 
-			// Syscalls share the main ts so their writes land in its write
-			// set and reach finalizedBlockWrites. A separate state
-			// would strand those writes and never feed them to the commitment
-			// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
-			// changes a previously-untouched slot.
-			var chainTx kv.Tx = applyTx
-			if overlay := pe.doms.BlockOverlay(); overlay != nil {
-				chainTx = overlay.NewReadView(applyTx)
-			}
-			chainReader := consensuschain.NewReader(pe.cfg.chainConfig, chainTx, pe.cfg.blockReader, pe.logger)
-			getHash := protocol.GetHashFnFromChain(finalTask.Header, chainReader)
+			if tt := finalTask; tt != nil {
+				// Syscalls share the main ts so their writes land in
+				// ts.VersionedWrites and reach finalizeWrites. A separate syscallTS
+				// would strand those writes and never feed them to the commitment
+				// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
+				// changes a previously-untouched slot.
+				syscallTS := ts
 
-			syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-				ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, ts, finalTask.Header, pe.cfg.engine, false, *pe.cfg.vmConfig, getHash)
-				if err != nil {
-					return nil, err
+				var chainTx kv.Tx = applyTx
+				if overlay := pe.doms.BlockOverlay(); overlay != nil {
+					chainTx = overlay.NewReadView(applyTx)
 				}
-				lastResult.Logs = append(lastResult.Logs, ts.GetRawLogs(finalTask.TxIndex)...)
-				return ret, err
-			}
+				chainReader := consensuschain.NewReader(pe.cfg.chainConfig, chainTx, pe.cfg.blockReader, pe.logger)
+				getHash := protocol.GetHashFnFromChain(tt.Header, chainReader)
 
-			_, finErr := pe.cfg.engine.Finalize(
-				pe.cfg.chainConfig, types.CopyHeader(finalTask.Header), ts, finalTask.Uncles, blockReceipts,
-				finalTask.Withdrawals, chainReader, syscall, false, pe.logger,
-			)
-			// A system-contract read can fail during Finalize and be applied as a
-			// zero value without surfacing through finErr; treat it as an
-			// infrastructure failure, not an invalid block.
-			if stateErr := ts.StateReadError(); stateErr != nil {
-				return be.operationalBlockResult(fmt.Errorf("can't finalize block %d: state read: %w", be.blockNum, stateErr)), nil
-			}
-			if finErr != nil {
-				return be.invalidBlockResult(fmt.Errorf("%w: can't finalize block %d: %w", rules.ErrInvalidBlock, be.blockNum, finErr)), nil
-			}
+				syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
+					ret, err := protocol.SysCallContract(contract, data, pe.cfg.chainConfig, syscallTS, tt.Header, pe.cfg.engine, false, *pe.cfg.vmConfig, getHash)
+					if err != nil {
+						return nil, err
+					}
+					lastResult.Logs = append(lastResult.Logs, syscallTS.GetRawLogs(tt.TxIndex)...)
+					return ret, err
+				}
 
-			// Block-end logs belong to no receipt, so the per-tx publish loop,
-			// which indexes receipt logs only, never sees them. Carry them on the
-			// finalize result so the apply loop — now the sole sd.mem writer —
-			// indexes them; doing it here on the exec loop would race the apply
-			// loop on the NotThreadSafe inverted-index writer.
-			blockEndLogs = ts.GetRawLogs(finalTask.TxIndex)
+				_, finErr := pe.cfg.engine.Finalize(
+					pe.cfg.chainConfig, types.CopyHeader(tt.Header), ts, tt.Uncles, blockReceipts,
+					tt.Withdrawals, chainReader, syscall, false, pe.logger,
+				)
+				// A system-contract read can fail during Finalize and be applied as a
+				// zero value without surfacing through finErr; treat it as an
+				// infrastructure failure, not an invalid block.
+				if stateErr := ts.StateReadError(); stateErr != nil {
+					return be.operationalBlockResult(fmt.Errorf("can't finalize block %d: state read: %w", be.blockNum, stateErr)), nil
+				}
+				if finErr != nil {
+					return be.invalidBlockResult(fmt.Errorf("%w: can't finalize block %d: %w", rules.ErrInvalidBlock, be.blockNum, finErr)), nil
+				}
 
-			be.blockIO.RecordReads(finalVersion, ts.Reads())
+				// Block-end logs belong to no receipt, so the per-tx publish loop,
+				// which indexes receipt logs only, never sees them. Carry them on the
+				// finalize result so the apply loop — now the sole sd.mem writer —
+				// indexes them; doing it here on the exec loop would race the apply
+				// loop on the NotThreadSafe inverted-index writer.
+				blockEndLogs = syscallTS.GetRawLogs(tt.TxIndex)
 
-			ivw, err := finalizedBlockWrites(ts, finalTask.Rules(), be.blockNum)
-			if err != nil {
-				return be.operationalBlockResult(err), nil
+				be.recordReads(finalVersion, ts.Reads())
+
+				ivw, err := finalizedBlockWrites(ts, tt.Rules(), be.blockNum)
+				if err != nil {
+					return be.operationalBlockResult(err), nil
+				}
+				if !ivw.IsEmpty() {
+					be.recordWrites(finalVersion, ivw)
+					be.blockState.FlushWrites(ivw, true)
+				}
+
+				// A read-only versionMap-slice view over the finalize write-set.
+				finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
+				be.applyCount += finalizeWrites.Count()
 			}
-			if !ivw.IsEmpty() {
-				be.blockIO.RecordWrites(finalVersion, ivw)
-				be.blockState.FlushWrites(ivw, true)
-			}
-
-			// A read-only versionMap-slice view over the finalize write-set.
-			finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
-			be.applyCount += finalizeWrites.Count()
 		}
 
 		// Send the finalize txResult; the apply loop folds its state writes and
@@ -3518,7 +3569,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		// writes OR block-end logs to index (a block-end syscall may emit logs
 		// without a net state change).
 		if (finalizeWrites != nil && !finalizeWrites.IsEmpty()) || len(blockEndLogs) > 0 {
-			lastResult := be.results[len(be.results)-1]
+			lastResult := be.slots[len(be.slots)-1].result
 			// The final virtual task has already published its receipt-cache update.
 			// Keep the block-end logs separate so folding them does not write receipts.
 			if err := be.sendResult(ctx, &txResult{
@@ -3548,7 +3599,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			complete:         true,
 			isPartial:        isPartial,
 			ApplyCount:       be.applyCount,
-			TxIO:             be.blockIO,
+			TxIO:             be.txIO(),
 			Receipts:         blockReceipts,
 			receiptsComplete: receiptsComplete,
 			Stats:            be.stats,
@@ -3562,7 +3613,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			execEndedAt:      time.Now(),
 		}
 		if !isPartial && len(be.tasks) > 0 && commitmentdb.ParentReadsWanted() && !slices.ContainsFunc(be.tasks, func(t *exec.TxTask) bool { return t.IsHistoric() }) {
-			be.result.parentState = parentStateFromReads(be.blockIO)
+			be.result.parentState = parentStateFromReads(be.txIO())
 		}
 		return be.result, nil
 	}
@@ -3579,6 +3630,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}
+		be.wakeAt = map[int][]*poolTask{}
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
@@ -3611,7 +3663,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			}
 			be.selfLoopDispatched[nextTx] = true
 			// The task is already fully configured at build (Index set; the shared
-			// BlockContext carries BlockState).
+			// BlockContext carries BlockState and DeferFinalization).
 			pe.dispatchPoolTask(be, be.tasks[nextTx])
 			budget--
 
@@ -3630,8 +3682,9 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
 func traceAddr(a accounts.Address) bool { return !a.IsNil() && dbg.TraceAccount(a.Value()) }
 
-// takeWorkers hands out the idle workers in p when there are n of them, or nil: the
-// caller then builds its own. A nil p keeps no workers.
+// takeWorkers returns the parked worker set held in p when it has exactly n workers,
+// clearing p so a concurrent run can't take the same set; a set of the wrong size is
+// closed and nil returned so the caller builds a fresh pool.
 func takeWorkers(p *atomic.Pointer[[]*exec.WorkerContext], n int) []*exec.WorkerContext {
 	if p == nil {
 		return nil

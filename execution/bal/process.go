@@ -30,7 +30,7 @@ import (
 )
 
 // Create finishes b, which may hold a prefix of the block's txs or be nil, with the rest of txIO.
-func Create(blockNum uint64, b *state.BlockAccessListBuilder, txIO *state.VersionedIO, dataDir string, logger log.Logger) types.BlockAccessList {
+func Create(blockNum uint64, b *state.BlockAccessListBuilder, txIO state.TxIO, dataDir string, logger log.Logger) types.BlockAccessList {
 	if b == nil {
 		b = state.NewBlockAccessListBuilder()
 	}
@@ -58,12 +58,12 @@ func writeBALToFile(bal types.BlockAccessList, dataDir string, name string, logg
 	}
 }
 
-// Process derives the block's access list from the executed VersionedIO and,
+// Process derives the block's access list from the executed TxIO and,
 // once Amsterdam is active, cross-checks it against the header commitment. It
 // returns the computed BAL so callers can capture it. blockBal is the block's
 // BAL sidecar, nil when absent. Building a BAL independently of this consensus
 // path (e.g. for a pre-Amsterdam block) is done through Create via a BalTracer.
-func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isEIP7928 bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
+func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio state.TxIO, isEIP7928 bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
 	if !isEIP7928 {
 		return nil, nil
 	}
@@ -113,7 +113,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	return computedBlockBal, nil
 }
 
-func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO) bool {
+func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio state.TxIO) bool {
 	if blockBal == nil || h.BlockAccessListHash == nil || dbg.TraceBlockAccessLists {
 		return false
 	}

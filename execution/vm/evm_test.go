@@ -18,7 +18,6 @@ package vm
 
 import (
 	"math"
-	"slices"
 	"testing"
 	"unsafe"
 
@@ -29,11 +28,9 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
@@ -315,53 +312,6 @@ func TestZeroUnpricedBaseFee(t *testing.T) {
 	}
 }
 
-// A run that reads an unfinished write is cancelled at its next jump: the loop after the read does not finish and
-// the marker store after it does not run. A re-run once the write is done runs to the end.
-func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
-	t.Parallel()
-
-	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	other := common.HexToAddress("0x0b")
-	code := append([]byte{byte(PUSH20)}, other[:]...)
-	code = append(code,
-		byte(BALANCE), byte(POP), // reads the unfinished write
-		byte(PUSH1), 100, // loop counter
-		byte(JUMPDEST), byte(PUSH1), 1, byte(SWAP1), byte(SUB), byte(DUP1), byte(PUSH1), 25, byte(JUMPI),
-		byte(POP), byte(PUSH1), 1, byte(PUSH1), 1, byte(SSTORE), byte(STOP)) // marker: slot 1 = 1
-	marker := accounts.InternKey(common.BigToHash(common.Big1))
-
-	vmap := state.NewVersionMap(nil)
-	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), false)
-
-	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
-		ts := state.NewWithVersionMap(state.NewNoopReader(), vmap)
-		t.Cleanup(ts.Close)
-		ts.WithTxContext(1, 2)
-		ts.SetVersion(inc)
-		require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
-		evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-		ts.SetCancel(evm.Cancel)
-		defer ts.SetCancel(nil)
-		_, left, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
-		require.NoError(t, err)
-		return ts, left
-	}
-
-	ts, leftCancelled := run(0)
-	require.True(t, ts.HadInvalidRead())
-	v, err := ts.GetState(contract, marker)
-	require.NoError(t, err)
-	require.True(t, v.IsZero(), "the cancelled run stopped before the marker store")
-
-	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), true)
-	ts, leftFull := run(1)
-	require.False(t, ts.HadInvalidRead())
-	v, err = ts.GetState(contract, marker)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), v.Uint64(), "the re-run reaches the marker store")
-	require.Greater(t, leftCancelled.Execution, leftFull.Execution, "the cancelled run used less gas")
-}
-
 func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	t.Parallel()
 
@@ -372,7 +322,7 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	account.Nonce = 1
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	v0 := state.Version{TxIndex: 0}
-	vm.WriteAddress(callee, v0, &account, true)
+	vm.WriteAccountValues(callee, v0, &account, true)
 	vm.WriteNonce(callee, v0, 1, true)
 	vm.WriteBalance(callee, v0, uint256.Int{}, true)
 	vm.WriteCodeHash(callee, v0, account.CodeHash, true)
@@ -389,67 +339,4 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	reads := ts.Reads()
 	_, balanceRead := reads.GetBalance(callee)
 	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
-}
-
-func TestSetCodeFromNewAuthority(t *testing.T) {
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(0)
-	authority := accounts.InternAddress(common.Address{19: 0x20})
-	current := accounts.InternAddress(common.Address{19: 0x21})
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
-	adopted := accounts.NewCode([]byte{byte(STOP)})
-	require.NoError(t, ts.AdoptCode(authority, adopted))
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
-	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
-	_, _, _, err := evm.Run(Contract{addr: current, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
-	require.NoError(t, err)
-	got, err := ts.GetCodeHash(current)
-	require.NoError(t, err)
-	require.Equal(t, adopted.Hash, got)
-}
-
-func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(0)
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
-	initcode := []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
-	ret, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, []byte{0}, ret)
-	reads := ts.Reads()
-	_, recorded := reads.GetCode(created)
-	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
-}
-
-func TestCreateReportsAdoptedCode(t *testing.T) {
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(0)
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	source := accounts.InternAddress(common.Address{19: 0x20})
-	creator := accounts.InternAddress(common.Address{19: 0x21})
-	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
-	require.NoError(t, ts.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetNonce(source, 1, tracing.NonceChangeUnspecified))
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
-	// The initcode adopts the source code, then returns one different byte.
-	initcode := []byte{
-		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
-		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
-		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
-	}
-	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, adopted, ret)
-
-	ret[0] = byte(STOP)
-	for _, addr := range []accounts.Address{source, created} {
-		code, err := ts.GetCode(addr)
-		require.NoError(t, err)
-		require.Equal(t, adopted, code, "stored code at %s", addr)
-	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -28,7 +29,7 @@ func TestVersionedRead_A1_LegacyWithStorage(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xa1})
 
-	// IBS without versionMap → legacy/serial path
+	// TransactionState without versionMap → legacy/serial path
 	ts := New(&emptyReader{})
 	defer ts.Close()
 	bal, err := ts.GetBalance(addr)
@@ -56,7 +57,7 @@ func TestVersionedRead_A2_LegacyGetCodeReturnsEmpty(t *testing.T) {
 // ------------------------------------------------------------------
 
 // B: a deleted stateObject in the local map short-circuits to defaultV.
-// We trigger this by Selfdestruct-ing the address inside the same IBS,
+// We trigger this by Selfdestruct-ing the address inside the same TransactionState,
 // then reading another field (which sees so.deleted in the local map).
 func TestVersionedRead_B_DeletedStateObjectReturnsDefault(t *testing.T) {
 	t.Parallel()
@@ -81,11 +82,11 @@ func TestVersionedRead_B_DeletedStateObjectReturnsDefault(t *testing.T) {
 	assert.True(t, bal.IsZero(), "balance after selfdestruct is zero")
 }
 
-// warmReadIBS builds a materialized versioned IBS over one committed account,
+// warmReadTS builds a materialized versioned TransactionState over one committed account,
 // so a later selfdestruct in the version map makes getStateObject park a
 // deleted resident object for addr — the state the read-once fast path must
 // not read through.
-func warmReadIBS(t *testing.T, addr accounts.Address) (*TransactionState, *VersionMap) {
+func warmReadTS(t *testing.T, addr accounts.Address) (*TransactionState, *VersionMap) {
 	t.Helper()
 	_, tx, domains := NewTestRwTx(t)
 	acc := accounts.NewAccount()
@@ -108,7 +109,7 @@ func warmReadIBS(t *testing.T, addr accounts.Address) (*TransactionState, *Versi
 func TestVersionedRead_B_DeletedStateObjectBeatsWarmStorageRead(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xb2})
-	ts, mvhm := warmReadIBS(t, addr)
+	ts, mvhm := warmReadTS(t, addr)
 
 	key := accounts.InternKey([32]byte{0x01})
 	prior := Version{TxIndex: 1, Incarnation: 0}
@@ -119,33 +120,31 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmStorageRead(t *testing.T) {
 	require.EqualValues(t, 99, v.Uint64(), "first read resolves from the version map")
 
 	// Snapshot this tx's reads for OCC validation.
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ts.Reads())
+	rs := *ts.Reads()
 
 	// A prior tx destroys the account after this tx's warm read. The cache-free
 	// path keeps no deleted stateObject to shadow the recorded read; the staleness
 	// is caught by OCC validation, which fails and forces re-execution rather than
 	// letting the pre-destruct value stand.
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
-	require.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, rs, validateEqualVersion, false, ""))
 }
 
 func TestVersionedRead_B_DeletedStateObjectBeatsWarmCodeSizeRead(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xb4})
-	ts, mvhm := warmReadIBS(t, addr)
+	ts, mvhm := warmReadTS(t, addr)
 
 	mvhm.WriteCodeSize(addr, Version{TxIndex: 1, Incarnation: 0}, 7, true)
 	size, err := ts.GetCodeSize(addr)
 	require.NoError(t, err)
 	require.Equal(t, 7, size, "first read resolves from the version map")
 
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5, Incarnation: 0}, ts.Reads())
+	rs := *ts.Reads()
 
 	// A prior tx destroys the account after the warm read: OCC validation catches it.
 	mvhm.WriteSelfDestruct(addr, Version{TxIndex: 2, Incarnation: 0}, true, true)
-	require.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, rs, validateEqualVersion, false, ""))
 }
 
 // The read-once fast path must return exactly what the read-set-hit branch it
@@ -153,7 +152,7 @@ func TestVersionedRead_B_DeletedStateObjectBeatsWarmCodeSizeRead(t *testing.T) {
 func TestVersionedRead_B_WarmStorageReadReturnsReadSetTuple(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xb3})
-	ts, mvhm := warmReadIBS(t, addr)
+	ts, mvhm := warmReadTS(t, addr)
 
 	key := accounts.InternKey([32]byte{0x01})
 	version := Version{TxIndex: 1, Incarnation: 0}
@@ -171,7 +170,7 @@ func TestVersionedRead_B_WarmStorageReadReturnsReadSetTuple(t *testing.T) {
 	assert.True(t, clean, "a read-set hit is clean: this tx has no write of the slot, so a revert deletes the write")
 }
 
-func newTouchTestIBS(t *testing.T, addr accounts.Address, acc accounts.Account) *TransactionState {
+func newTouchTestTS(t *testing.T, addr accounts.Address, acc accounts.Account) *TransactionState {
 	_, tx, domains := NewTestRwTx(t)
 	addrValue := addr.Value()
 	domains.SetTxNum(10)
@@ -188,7 +187,7 @@ func TestVersionedTouch_RepeatedTouchIsNoop(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xb6})
 	acc := accounts.NewAccount()
 	acc.Incarnation = 1
-	ts := newTouchTestIBS(t, addr, acc)
+	ts := newTouchTestTS(t, addr, acc)
 
 	require.NoError(t, ts.TouchAccount(addr))
 	n := ts.journal.length()
@@ -205,7 +204,7 @@ func TestVersionedTouch_OwnBalanceWriteReadsNoFields(t *testing.T) {
 	acc.Incarnation = 1
 	acc.Nonce = 1
 	acc.Balance = *uint256.NewInt(5)
-	ts := newTouchTestIBS(t, addr, acc)
+	ts := newTouchTestTS(t, addr, acc)
 
 	require.NoError(t, ts.SetBalance(addr, uint256.Int{}, 0))
 	require.NoError(t, ts.TouchAccount(addr))
@@ -284,10 +283,10 @@ func TestVersionedRead_DestructedStorageRecordsBALReadAfterRevert(t *testing.T) 
 	read, ok := reads.GetStorage(addr, key)
 	require.True(t, ok)
 	require.True(t, read.Val.IsZero())
-	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(1, io, validateEqualVersion, true, ""))
-	blockAccessList := io.AsBlockAccessList()
+	require.Equal(t, VersionValid, vm.ValidateReadSet(1, *reads, validateEqualVersion, true, ""))
+	b := NewBlockAccessListBuilder()
+	b.AddAt(1, *reads, nil)
+	blockAccessList := b.Build()
 	require.Len(t, blockAccessList, 1)
 	require.Equal(t, addr.Value(), blockAccessList[0].Address)
 	require.Equal(t, []common.Hash{key.Value()}, blockAccessList[0].StorageReads)
@@ -304,7 +303,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
 	revived := accounts.NewAccount()
 	revived.Balance.SetUint64(1)
-	vm.WriteAddress(addr, Version{TxIndex: 2}, &revived, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &revived, true)
 	vm.WriteBalance(addr, Version{TxIndex: 2}, revived.Balance, true)
 	ts := NewWithVersionMap(&emptyReader{}, vm)
 	defer ts.Close()
@@ -313,9 +312,7 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
 	reads := ts.Reads()
-	io := NewVersionedIO(4)
-	io.RecordReads(Version{TxIndex: 3}, reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(3, *reads, validateEqualVersion, true, ""))
 }
 
 // A field read past a self-destruct returns zero and records the wiped read at
@@ -381,13 +378,11 @@ func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 			zero, err := tt.read(ts, addr)
 			require.NoError(t, err)
 			require.True(t, zero)
-			reads := ts.Reads()
+			reads := *ts.Reads()
 
-			io := NewVersionedIO(4)
-			io.RecordReads(Version{TxIndex: 3}, reads)
-			require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, reads, validateEqualVersion, true, ""))
 			tt.revive(vm, addr, Version{TxIndex: 2})
-			require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, reads, validateEqualVersion, true, ""))
 		})
 	}
 }
@@ -472,10 +467,6 @@ func TestVersionedRead_C7_RefreshReturnsZeroPastSelfDestruct(t *testing.T) {
 	nonce, _, _, err := refreshNonce(ts, addr, 7)
 	require.NoError(t, err)
 	assert.Zero(t, nonce, "refreshNonce past SD must return zero, not the stale 7")
-
-	inc, _, _, err := refreshIncarnation(ts, addr, 3)
-	require.NoError(t, err)
-	assert.Zero(t, inc, "refreshIncarnation past SD must return zero, not the stale 3")
 
 	ch, _, _, err := refreshCodeHash(ts, addr, accounts.InternCodeHash([32]byte{0xab}))
 	require.NoError(t, err)
@@ -592,34 +583,8 @@ func TestVersionedRead_G1_ReadSetReadOnSecondCall(t *testing.T) {
 	assert.True(t, ok, "StoragePath read must be recorded")
 }
 
-// StoragePath read on an unwritten slot with IncarnationPath written
-// by a prior tx → returns zero (account was created/destroyed this block,
-// all unwritten slots must be zero) and records the IncarnationPath dep.
-func TestVersionedRead_G6_StorageZeroOnIncarnationWritten(t *testing.T) {
-	t.Parallel()
-	_, tx, domains := NewTestRwTx(t)
-	mvhm := NewVersionMap(nil)
-	reader := NewReaderV3(domains.AsGetter(tx))
-	ts := NewWithVersionMap(reader, mvhm)
-	defer ts.Close()
-	ts.WithTxContext(1, 5)
-
-	addr := accounts.InternAddress([20]byte{0x96})
-	key := accounts.InternKey([32]byte{0xab})
-	// Prior tx wrote IncarnationPath (CreateAccount / Selfdestruct event)
-	mvhm.WriteIncarnation(addr, Version{TxIndex: 2, Incarnation: 0}, 1, true)
-
-	got, err := ts.GetState(addr, key)
-	require.NoError(t, err)
-	assert.True(t, got.IsZero(), "unwritten slot reads zero after Incarnation rewrite")
-
-	// IncarnationPath dep must be recorded.
-	_, ok := ts.reads.getHeader(addr, IncarnationPath, accounts.NilKey)
-	assert.True(t, ok, "IncarnationPath dependency must be recorded")
-}
-
 // BalancePath read with no map/writeSet/readSet entry but a prior tx
-// wrote an AddressPath account → use that account's balance.
+// wrote a ValuesPath account → use that account's balance.
 func TestVersionedRead_G7_BalanceViaResolvedAddressPath(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
@@ -631,11 +596,11 @@ func TestVersionedRead_G7_BalanceViaResolvedAddressPath(t *testing.T) {
 
 	addr := accounts.InternAddress([20]byte{0x97})
 	priorAcc := &accounts.Account{Balance: *uint256.NewInt(555), Nonce: 3}
-	mvhm.WriteAddress(addr, Version{TxIndex: 2, Incarnation: 0}, priorAcc, true)
+	mvhm.WriteAccountValues(addr, Version{TxIndex: 2, Incarnation: 0}, priorAcc, true)
 
 	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
-	assert.Equal(t, *uint256.NewInt(555), bal, "balance resolved via AddressPath account")
+	assert.Equal(t, *uint256.NewInt(555), bal, "balance resolved via ValuesPath account")
 }
 
 // A lower tx creates the account and is flushed after the field probe missed
@@ -693,19 +658,6 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			want: codeHash,
 		},
 		{
-			name: "incarnation",
-			write: func(ws *WriteSet, addr accounts.Address, hdr WriteHeader) {
-				hdr.Path = IncarnationPath
-				ws.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: hdr, Val: 1})
-			},
-			read: func(ts *TransactionState, addr accounts.Address) (any, error) { return ts.GetIncarnation(addr) },
-			recorded: func(rs *ReadSet, addr accounts.Address) (ReadHeader, any) {
-				vr, _ := rs.GetIncarnation(addr)
-				return vr.ReadHeader, vr.Val
-			},
-			want: uint64(1),
-		},
-		{
 			name: "balance kept by a self-destruct to itself",
 			write: func(ws *WriteSet, addr accounts.Address, hdr WriteHeader) {
 				hdr.Path = SelfDestructPath
@@ -730,9 +682,9 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			defer ts.Close()
 			ts.WithTxContext(1, 1)
 
-			hdr := WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}}
+			hdr := WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}
 			ws := &WriteSet{}
-			ws.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: hdr, Val: &accounts.Account{CodeHash: accounts.EmptyCodeHash}})
+			ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: hdr, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash})})
 			tt.write(ws, addr, hdr)
 			vm.fieldMissHook = func() {
 				vm.fieldMissHook = nil
@@ -743,7 +695,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, vm.fieldMissHook, "the flush must land after the field probe")
 			assert.Equal(t, tt.want, got)
-			recHdr, recVal := tt.recorded(&ts.reads, addr)
+			recHdr, recVal := tt.recorded(ts.reads, addr)
 			assert.Equal(t, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}}, recHdr)
 			assert.Equal(t, tt.want, recVal)
 		})
@@ -757,10 +709,10 @@ func creditedDestructAndRevival(addr accounts.Address, revived *accounts.Account
 	vm := NewVersionMap(nil)
 	credited := &accounts.Account{Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
-	vm.WriteAddress(addr, Version{TxIndex: 0}, credited, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, credited, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, credited.Balance, true)
 	revival := &WriteSet{}
-	revival.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 1}}, Val: revived})
+	revival.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(revived)})
 	revival.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: revived.Balance})
 	return vm, revival
 }
@@ -770,7 +722,7 @@ func creditedDestructAndRevival(addr accounts.Address, revived *accounts.Account
 func TestVersionedRead_RevivalFlushedAfterAbsentAccountRead(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0x9a})
-	revived := &accounts.Account{Balance: *uint256.NewInt(12), CodeHash: accounts.EmptyCodeHash}
+	revived := &accounts.Account{Balance: *uint256.NewInt(12), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}
 	vm, revival := creditedDestructAndRevival(addr, revived)
 	vm.absentAccountHook = func() {
 		vm.absentAccountHook = nil
@@ -784,7 +736,7 @@ func TestVersionedRead_RevivalFlushedAfterAbsentAccountRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, vm.absentAccountHook, "the flush must land after the account read")
 	require.Equal(t, revived, account)
-	recorded, ok := ts.reads.GetAddress(addr)
+	recorded, ok := ts.reads.GetAccountValues(addr)
 	require.True(t, ok)
 	require.Equal(t, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 1}}, Val: NewAccountView(revived)}, recorded)
 }
@@ -806,13 +758,12 @@ func TestVersionedRead_DestructFlushedAfterMemoIsRecorded(t *testing.T) {
 	destruct := &WriteSet{}
 	destruct.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
 	destruct.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}, valStatus: ValueDeleted}})
-	destruct.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: Version{TxIndex: 1}}})
 	vm.FlushWrites(destruct, false)
 	vm.MarkWritesValidated(destruct, nil)
 
 	_, err = ts.Exist(addr)
 	require.NoError(t, err)
-	for _, path := range []AccountPath{SelfDestructPath, BalancePath, IncarnationPath} {
+	for _, path := range []AccountPath{SelfDestructPath, BalancePath} {
 		vm.Delete(addr, path, accounts.NilKey, 1, false)
 	}
 	require.Equal(t, VersionInvalid, validateReads(vm, ts, 3))
@@ -836,13 +787,13 @@ func TestVersionedRead_KeptBalanceSurvivesWithdrawnRecreation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 
-	vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{CodeHash: accounts.EmptyCodeHash}, false)
+	vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{CodeHash: accounts.EmptyCodeHash}, false)
 	account, _, _, err := ts.accountBase(addr, true)
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, *uint256.NewInt(5), account.Balance)
 	require.Equal(t, VersionInvalid, validateReads(vm, ts, 2))
-	vm.Delete(addr, AddressPath, accounts.NilKey, 1, false)
+	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, false)
 	require.Equal(t, VersionValid, validateReads(vm, ts, 2))
 }
 
@@ -860,7 +811,7 @@ func TestVersionedRead_DeletedBalanceKeepsRecordedAbsence(t *testing.T) {
 	vm.FlushWrites(removal, true)
 	recreated := &accounts.Account{Balance: *uint256.NewInt(12), CodeHash: accounts.EmptyCodeHash}
 	recreation := &WriteSet{}
-	recreation.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 1}}, Val: recreated})
+	recreation.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(recreated)})
 	recreation.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: recreated.Balance})
 	vm.absentAccountHook = func() {
 		vm.absentAccountHook = nil
@@ -892,7 +843,7 @@ func TestVersionedRead_RepeatedCommittedAbsenceKeepsRecordedRead(t *testing.T) {
 
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 0}, 1, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &accounts.Account{Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}, true)
 
 	exists, err = ts.Exist(addr)
 	require.NoError(t, err)
@@ -965,7 +916,7 @@ func TestVersionedRead_G8_StorageFallbackEmptyReader(t *testing.T) {
 }
 
 // refresh path: the legacy readStorage==nil branch for
-// BalancePath/NoncePath/CodeHashPath/IncarnationPath records the
+// BalancePath/NoncePath/CodeHashPath records the
 // caller-supplied defaultV (the "current" account field) into the
 // reads ReadSet, with vr.Source = StorageRead.  ValidateVersion
 // and tiebreaker logic depend on the RECORDED value matching what
@@ -1017,8 +968,6 @@ func TestVersionedRead_G4_RefreshRecordsTypedDefaultInReadSet(t *testing.T) {
 
 	_, ok = ts.reads.GetNonce(addr)
 	require.False(t, ok, "NoncePath must NOT be recorded by a balance-only read")
-	_, ok = ts.reads.GetIncarnation(addr)
-	require.False(t, ok, "IncarnationPath must NOT be recorded by a balance-only read")
 	_, ok = ts.reads.GetCodeHash(addr)
 	require.False(t, ok, "CodeHashPath must NOT be recorded by a balance-only read")
 }
@@ -1144,9 +1093,7 @@ func TestVersionedRead_E2_StaleMapReadCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, *uint256.NewInt(99), got, "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	valid := mvhm.ValidateVersion(10, &io, func(rv, wv Version) VersionValidity {
+	valid := mvhm.ValidateReadSet(10, *ts.Reads(), func(rv, wv Version) VersionValidity {
 		if rv == wv {
 			return VersionValid
 		}
@@ -1263,9 +1210,7 @@ func TestVersionedRead_E2_StorageOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 99, got.Uint64(), "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	assert.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, &io, validateEqualVersion, true, ""), "commit-time validation catches the stale read")
+	assert.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, true, ""), "commit-time validation catches the stale read")
 }
 
 // E2 for the code size of an address this tx wrote another field of.
@@ -1290,9 +1235,7 @@ func TestVersionedRead_E2_CodeSizeOnWrittenAddressCaughtAtCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 99, got, "read-once returns the recorded value")
 
-	var io VersionedIO
-	ts.MergeTxIOInto(&io, ts.Writes())
-	assert.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, &io, validateEqualVersion, true, ""), "commit-time validation catches the stale read")
+	assert.Equal(t, VersionInvalid, mvhm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, true, ""), "commit-time validation catches the stale read")
 }
 
 // CREATE over an account with storage but no code or nonce: the slot read
@@ -1417,7 +1360,7 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			revived := accounts.NewAccount()
 			revived.Balance = *uint256.NewInt(1000)
 			vm.WriteBalance(addr, Version{TxIndex: 1}, revived.Balance, true)
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &revived, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &revived, true)
 
 			require.NoError(t, ts.CreateAccount(addr, true))
 			bal, err := ts.GetBalance(addr)
@@ -1459,7 +1402,6 @@ func newSharedCodeReplay(t *testing.T) (*TransactionState, *countingCodeReader, 
 	acc.CodeHash = accounts.InternCodeHash(codeHash)
 	reader := &countingCodeReader{codeReader: codeReader{addr: addr, account: &acc, code: code}}
 	ts := NewWithVersionMap(reader, NewVersionMap(nil))
-	ts.SetNoConflictDetection()
 	ts.SetCodeByHash(codeStoreMap{codeHash: code})
 	ts.WithTxContext(100, 0)
 	return ts, reader, addr, code

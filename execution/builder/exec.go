@@ -92,7 +92,7 @@ func StageBuilderExecCfg(
 // then computes the state root from the accumulated domain writes.
 //
 // State changes flow through a single execution path:
-//  1. IBS executes transactions using a NoopWriter / in-memory buffer (no per-tx writes to sd)
+//  1. TransactionState executes transactions using a NoopWriter / in-memory buffer (no per-tx writes to sd)
 //  2. the builder applies the assembler's per-phase write sets to sd
 //  3. ComputeCommitment(sd) produces the state root
 //  4. sd writes are discarded when Builder.Build returns (tx is read-only, sd is never flushed)

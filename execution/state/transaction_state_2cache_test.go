@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-// Package-level baseline tests for the 2-cache IBS refactor (issue #19623).
+// Package-level baseline tests for the 2-cache TransactionState refactor (issue #19623).
 // Phase 1: tests only, no production code changes.
 // These tests document current invariants and will catch regressions across
 // subsequent phases.
@@ -49,7 +49,7 @@ func addrWriteIndex(writes *WriteSet, addr accounts.Address) map[AccountKey]any 
 // VersionedWrites with the same value.
 //
 // This is the fundamental invariant that allows Phase 2 to derive StateUpdates
-// directly from VersionedWrites without reconstructing an IBS.
+// directly from VersionedWrites without reconstructing a TransactionState.
 func TestVersionedWritesMatchStateObjects(t *testing.T) {
 	t.Parallel()
 
@@ -227,43 +227,43 @@ func TestCommittedStateWithVersionMap(t *testing.T) {
 	val2 := *uint256.NewInt(222)
 
 	// — tx0 (txIndex 0) — writes val1, flushes to versionMap —
-	ibs0 := NewWithVersionMap(reader, mvhm)
-	defer ibs0.Close()
-	ibs0.WithTxContext(1, 0)
+	ts0 := NewWithVersionMap(reader, mvhm)
+	defer ts0.Close()
+	ts0.WithTxContext(1, 0)
 
-	err := ibs0.SetState(addr, key, val1)
+	err := ts0.SetState(addr, key, val1)
 	require.NoError(t, err)
 
 	// Capture and flush before FinalizeTx (journal.dirties still populated).
-	writes0 := ibs0.Writes()
+	writes0 := ts0.Writes()
 	mvhm.FlushWrites(writes0, true)
 
 	// — tx1 (txIndex 1) — reads committed state before modifying —
-	ibs1 := NewWithVersionMap(reader, mvhm)
-	defer ibs1.Close()
-	ibs1.WithTxContext(1, 1)
+	ts1 := NewWithVersionMap(reader, mvhm)
+	defer ts1.Close()
+	ts1.WithTxContext(1, 1)
 
 	// Before tx1 writes anything, committed state must be val1.
-	committed, err := ibs1.GetCommittedState(addr, key)
+	committed, err := ts1.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, val1, committed, "GetCommittedState must return pre-tx value (val1) before any tx1 write")
 
 	// tx1 now writes val2 to the same slot.
-	err = ibs1.SetState(addr, key, val2)
+	err = ts1.SetState(addr, key, val2)
 	require.NoError(t, err)
 
 	// Even after writing val2, committed state must still be val1.
-	committed2, err := ibs1.GetCommittedState(addr, key)
+	committed2, err := ts1.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, val1, committed2, "GetCommittedState must continue to return val1 after tx1 writes val2")
 
 	// Current (non-committed) state must be val2.
-	current, err := ibs1.GetState(addr, key)
+	current, err := ts1.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, val2, current, "GetState must return the current tx1 value (val2)")
 }
 
-// TestCrossBlockStateReadConsistency verifies that a new IBS created for
+// TestCrossBlockStateReadConsistency verifies that a new TransactionState created for
 // block N+1 correctly reads state written by block N through SharedDomains.
 //
 // This is the baseline cross-block read correctness test. It must pass
@@ -297,19 +297,19 @@ func TestCrossBlockStateReadConsistency(t *testing.T) {
 		require.NoError(t, ApplyWrites(writes, domains, tx, 1, 2, false))
 	}
 
-	// — Block N+1: fresh IBS reads state that block N wrote to domains —
-	ibsN1 := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsN1.Close()
+	// — Block N+1: fresh TransactionState reads state that block N wrote to domains —
+	tsN1 := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	defer tsN1.Close()
 
-	gotBal, err := ibsN1.GetBalance(addr)
+	gotBal, err := tsN1.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, wantBalance, &gotBal, "block N+1 must read block N's committed balance")
 
-	gotNonce, err := ibsN1.GetNonce(addr)
+	gotNonce, err := tsN1.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, wantNonce, gotNonce, "block N+1 must read block N's committed nonce")
 
-	gotStorage, err := ibsN1.GetState(addr, key)
+	gotStorage, err := tsN1.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, wantStorage, gotStorage, "block N+1 must read block N's committed storage")
 }

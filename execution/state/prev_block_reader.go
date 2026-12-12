@@ -10,7 +10,7 @@ import (
 // PrevBlockReader is a per-worker committed-base reader whose prev-block chain is
 // swapped per task via SetBlock, so one long-lived reader serves every block: it
 // holds a stable raw base and layers the finalized-but-not-yet-committed prior
-// blocks in front of it for the task's block. The IBS holds one stable
+// blocks in front of it for the task's block. The TransactionState holds one stable
 // PrevBlockReader, so switching blocks never rebuilds it.
 type PrevBlockReader struct {
 	base  StateReader
