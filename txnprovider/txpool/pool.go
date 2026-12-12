@@ -133,7 +133,7 @@ type TxPool struct {
 	_stateCache            kvcache.Cache
 	poolDB                 kv.RwDB
 	lock                   sync.Mutex
-	recentlyConnectedPeers *recentlyConnectedPeers // all txns will be propagated to this peers eventually, and clear list
+	recentlyConnectedPeers *recentlyConnectedPeers // peers waiting for the new-peer sync
 	senders                *sendersBatch
 	// Batching remote transactions reduces database transactions, peer notifications,
 	// and lock contention. A batch in progress still counts toward the queue limits
@@ -786,15 +786,16 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-// AppendNewPeerAnnouncements appends up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then
-// base-fee txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped:
-// promote announces them when they first enter pending. It returns false without appending while the state view is
-// stale, because a failed block update can leave the sub-pools out of order.
-func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte, bool) {
+// announcementsForNewPeers returns up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then base-fee
+// txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped. promote announces
+// a txn when it first enters pending, but not when it returns from queued, so a peer that connects while a txn is
+// queued does not get that hash from this node. It returns false while the state view is stale, because a failed
+// block update can leave the sub-pools out of order.
+func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	if p.stateViewStale {
-		return types, sizes, hashes, false
+		return nil, nil, nil, false
 	}
 	pending, baseFee := p.pending.best, p.baseFee.best
 	slots := len(pending.ms) + len(baseFee.ms)
@@ -804,7 +805,7 @@ func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes
 	bestPending := bestOfSlice(pending.ms, pending.pendingBaseFee, min(slots, len(pending.ms)))
 	bestBaseFee := bestOfHeap(baseFee.ms, baseFee.pendingBaseFee, slots-len(bestPending))
 	n := len(bestPending) + len(bestBaseFee)
-	types, sizes, hashes = slices.Grow(types, n), slices.Grow(sizes, n), slices.Grow(hashes, n*len(common.Hash{}))
+	types, sizes, hashes = make([]byte, 0, n), make([]uint32, 0, n), make([]byte, 0, n*len(common.Hash{}))
 	for _, txns := range [][]*metaTxn{bestPending, bestBaseFee} {
 		for _, txn := range txns {
 			types = append(types, txn.TxnSlot.TxType())
@@ -3596,9 +3597,11 @@ func (p *TxPool) syncNewPeers() {
 		return
 	}
 	t := time.Now()
-	types, sizes, hashes, ok := p.AppendNewPeerAnnouncements(nil, nil, nil)
+	types, sizes, hashes, ok := p.announcementsForNewPeers()
 	if !ok {
-		p.recentlyConnectedPeers.AddPeers(newPeers)
+		for _, peer := range newPeers {
+			p.recentlyConnectedPeers.AddPeer(peer)
+		}
 		return
 	}
 	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)

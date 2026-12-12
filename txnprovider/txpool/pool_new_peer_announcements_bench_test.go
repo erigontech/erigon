@@ -25,7 +25,7 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
-func BenchmarkAppendNewPeerAnnouncementsFullBaseFee(b *testing.B) {
+func BenchmarkAnnouncementsForNewPeersFullBaseFee(b *testing.B) {
 	const baseFeeTxns = 30_000
 	rng := rand.New(rand.NewPCG(1, 2))
 	for _, limit := range []uint64{1, 4096, 0} {
@@ -41,7 +41,7 @@ func BenchmarkAppendNewPeerAnnouncementsFullBaseFee(b *testing.B) {
 		b.Run(fmt.Sprintf("limit=%d", limit), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				p.AppendNewPeerAnnouncements(nil, nil, nil)
+				p.announcementsForNewPeers()
 			}
 		})
 	}

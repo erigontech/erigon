@@ -17,15 +17,19 @@
 package txpool
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -36,8 +40,11 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -48,7 +55,7 @@ func newAnnouncementTestPool(t *testing.T, cfg txpoolcfg.Config) (context.Contex
 	return ctx, pool, senders[0]
 }
 
-// newAnnouncementTestPoolWithSenders funds senderCount senders at nonce 5.
+// newAnnouncementTestPoolWithSenders funds senderCount senders.
 func newAnnouncementTestPoolWithSenders(t *testing.T, cfg txpoolcfg.Config, senderCount int) (context.Context, *TxPool, [][20]byte) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -58,20 +65,25 @@ func newAnnouncementTestPoolWithSenders(t *testing.T, cfg txpoolcfg.Config, send
 	require.NoError(t, err)
 	pool.started.Store(true)
 
-	acc := accounts.Account{Nonce: 5, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
 	senders := make([][20]byte, senderCount)
 	changes := make([]*remoteproto.AccountChange, senderCount)
 	for i := range senders {
 		senders[i][0] = 0x42
 		senders[i][1] = byte(i)
-		changes[i] = &remoteproto.AccountChange{
-			Action:  remoteproto.Action_UPSERT,
-			Address: gointerfaces.ConvertAddressToH160(senders[i]),
-			Data:    accounts.SerialiseV3(&acc),
-		}
+		changes[i] = fundedAccountChange(senders[i])
 	}
 	require.NoError(t, pool.OnNewBlock(ctx, announcementTestBlock(0, 1_000_000, changes...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	return ctx, pool, senders
+}
+
+// fundedAccountChange funds sender at nonce 5.
+func fundedAccountChange(sender [20]byte) *remoteproto.AccountChange {
+	acc := accounts.Account{Nonce: 5, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+	return &remoteproto.AccountChange{
+		Action:  remoteproto.Action_UPSERT,
+		Address: gointerfaces.ConvertAddressToH160(sender),
+		Data:    accounts.SerialiseV3(&acc),
+	}
 }
 
 func announcementTestBlock(height, gasLimit uint64, changes ...*remoteproto.AccountChange) *remoteproto.StateChangeBatch {
@@ -87,7 +99,7 @@ func announcementTestBlock(height, gasLimit uint64, changes ...*remoteproto.Acco
 }
 
 func announcedHashes(t *testing.T, pool *TxPool) [][32]byte {
-	_, _, hashes, ok := pool.AppendNewPeerAnnouncements(nil, nil, nil)
+	_, _, hashes, ok := pool.announcementsForNewPeers()
 	require.True(t, ok)
 	announced := make([][32]byte, 0, len(hashes)/32)
 	for i := 0; i < len(hashes); i += 32 {
@@ -343,17 +355,12 @@ func TestNewPeerAnnouncementsWaitForFailedBlockUpdate(t *testing.T) {
 	}
 	require.Equal(t, [][32]byte{large.IDHash}, announcedHashes(t, pool))
 
-	acc := accounts.Account{Nonce: 5, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
-	change := announcementTestBlock(1, 999_500, &remoteproto.AccountChange{
-		Action:  remoteproto.Action_UPSERT,
-		Address: gointerfaces.ConvertAddressToH160(senders[1]),
-		Data:    accounts.SerialiseV3(&acc),
-	})
+	change := announcementTestBlock(1, 999_500, fundedAccountChange(senders[1]))
 	readErr := errors.New("account read failed")
 	cache := pool._stateCache
 	pool._stateCache = failingReadCache{Cache: cache, err: readErr}
 	require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), readErr)
-	types, sizes, hashes, ok := pool.AppendNewPeerAnnouncements(nil, nil, nil)
+	types, sizes, hashes, ok := pool.announcementsForNewPeers()
 	require.False(t, ok)
 	require.Empty(t, types)
 	require.Empty(t, sizes)
@@ -364,15 +371,47 @@ func TestNewPeerAnnouncementsWaitForFailedBlockUpdate(t *testing.T) {
 	require.Equal(t, [][32]byte{small.IDHash}, announcedHashes(t, pool))
 }
 
+// A peer waits while the state view is stale and gets the announcement once after recovery, even if it reconnected.
 func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
-	ctx, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
-	peer := gointerfaces.ConvertHashToH512([64]byte{1})
-	pool.recentlyConnectedPeers.AddPeer(peer)
+	ctx, pool, sender := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	pending := addAnnouncementTestTxns(t, ctx, pool, sender, 1, 0)
+	sentryServer := sentryproto.NewMockSentryServer(gomock.NewController(t))
+	var sent []*sentryproto.SendMessageByIdRequest
+	sentryServer.EXPECT().SendMessageById(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
+			sent = append(sent, r)
+			return &sentryproto.SentPeers{}, nil
+		}).AnyTimes()
+	sentryServer.EXPECT().PeerById(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, r *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
+			return &sentryproto.PeerByIdReply{Peer: &typesproto.PeerInfo{Id: r.PeerId.String(), Caps: []string{"eth/68"}}}, nil
+		}).AnyTimes()
+	sentryClient, err := direct.NewSentryClientDirect(direct.ETH68, NewMockSentry(ctx, sentryServer))
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	pool.p2pSender = NewSend(ctx, []sentryproto.SentryClient{sentryClient}, log.New(), WithP2PSenderWg(&wg))
+
+	peerID := [64]byte{1}
+	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(peerID))
 	pool.MarkStateStale()
 	pool.syncNewPeers()
-	require.Equal(t, []PeerID{peer}, pool.recentlyConnectedPeers.peers)
+	require.Len(t, pool.recentlyConnectedPeers.peers, 1, "kept while the state view is stale")
+	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(peerID))
+	require.Len(t, pool.recentlyConnectedPeers.peers, 1, "a reconnect while waiting")
 
-	require.NoError(t, pool.OnNewBlock(ctx, announcementTestBlock(1, 1_000_000), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.NoError(t, pool.OnNewBlock(ctx, announcementTestBlock(1, 1_000_000, fundedAccountChange(sender)), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	wg.Add(1)
 	pool.syncNewPeers()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the new-peer sync sent nothing")
+	}
+	require.Len(t, sent, 1)
+	require.Equal(t, peerID, gointerfaces.ConvertH512ToHash(sent[0].PeerId))
+	require.Equal(t, sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, sent[0].Data.Id)
+	require.True(t, bytes.Contains(sent[0].Data.Data, pending[0][:]))
 	require.Empty(t, pool.recentlyConnectedPeers.peers)
 }
