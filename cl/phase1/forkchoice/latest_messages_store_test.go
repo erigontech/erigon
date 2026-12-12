@@ -295,10 +295,12 @@ func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
 	}
 	readPass := func() {
 		assert.LessOrEqual(t, l.latestMessagesCount(), n)
+		runtime.Gosched()
 		for i := 0; i < n; i += 37 {
 			if got, ok := l.get(i); ok {
 				assert.Equal(t, msg(i), got)
 			}
+			runtime.Gosched()
 		}
 		l.mu.RLock()
 		defer l.mu.RUnlock()
@@ -314,8 +316,6 @@ func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
 	started.Add(readers)
 	for range readers {
 		wg.Go(func() {
-			readPass()
-			reads.Add(1)
 			started.Done()
 			for {
 				select {
@@ -329,10 +329,9 @@ func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
 		})
 	}
 	started.Wait()
-	for i := range n {
-		l.set(i, msg(i))
-	}
-	for reads.Load() < readers*minReads {
+	reads.Store(0)
+	for i := 0; i < n || reads.Load() < readers*minReads; i++ {
+		l.set(i%n, msg(i%n))
 		runtime.Gosched()
 	}
 	close(done)
