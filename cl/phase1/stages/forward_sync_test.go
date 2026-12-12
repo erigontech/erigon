@@ -27,6 +27,7 @@ import (
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -101,6 +102,30 @@ func TestForwardSyncFlushesBlockCollectorAfterInsertion(t *testing.T) {
 			require.Equal(t, test.wantFlushes, collector.flushCalls)
 		})
 	}
+}
+
+func TestForwardSyncStartSlot(t *testing.T) {
+	require.EqualValues(t, 700, forwardSyncStartSlot(1000, 64, 63, false), "maxReorgRange below the highest seen slot")
+	require.EqualValues(t, 100, forwardSyncStartSlot(200, 64, 100, false), "not below the anchor")
+	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, true), "a chain-tip gap starts at the finalized slot")
+}
+
+// A ForwardSync run takes a recorded chain-tip gap and starts the throttle when it returns.
+func TestForwardSyncTakesTheChainTipGap(t *testing.T) {
+	cfg, _, _, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	anchorSlot := cfg.forkChoice.AnchorSlot()
+	cfg.beaconCfg.GloasForkEpoch = anchorSlot/cfg.beaconCfg.SlotsPerEpoch + 1
+	cfg.beaconCfg.InitializeForkSchedule()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(anchorSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(anchorSlot).AnyTimes()
+	cfg.ethClock = clock
+	cfg.chainTipGapParent = common.Hash{1}
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
+
+	require.Zero(t, cfg.chainTipGapParent)
+	require.Equal(t, anchorSlot, cfg.chainTipGapForwardSyncSlot)
 }
 
 // Forward sync imports blocks without their columns, so it asks for a backfill of the range it

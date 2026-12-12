@@ -105,7 +105,8 @@ const (
 	maxAncestorLookupRequests = 4
 )
 
-// errAncestorsNotInWindow is a peer answer for the whole lookup window that does not link the orphan to a known block.
+// errAncestorsNotInWindow is a peer answer for the rest of the lookup window that does not link the orphan to a known
+// block: an empty answer or blocks that do not link.
 var errAncestorsNotInWindow = errors.New("window does not link the orphan to a known block")
 
 // fetchBlocksFromReqResp requests blocks for a slot range, retrying on error while the context is active.
@@ -330,24 +331,48 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 			cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
 		}
 		if errors.Is(err, errAncestorsNotInWindow) && start > floor {
-			handChainTipGapToForwardSync(cfg, orphan.Block.Slot, start)
+			handChainTipGapToForwardSync(cfg, orphan, start)
 		}
 		return batch.Data
 	}
 	return append(ancestors, batch.Data...)
 }
 
-// handChainTipGapToForwardSync makes ChainTipSync go to ForwardSync next, at most once per epoch.
-func handChainTipGapToForwardSync(cfg *Cfg, orphanSlot, windowStart uint64) {
-	if cfg.forwardSyncForChainTipGap {
-		return
-	}
+// handChainTipGapToForwardSync records the parent of an orphan that the lookup window does not link, so ChainTipSync
+// goes to ForwardSync next, at most once per epoch.
+func handChainTipGapToForwardSync(cfg *Cfg, orphan *cltypes.SignedBeaconBlock, windowStart uint64) {
 	if last := cfg.chainTipGapForwardSyncSlot; last != 0 && cfg.ethClock.GetCurrentSlot() < last+cfg.beaconCfg.SlotsPerEpoch {
 		return
 	}
-	log.Info("[chainTipSync] a chain-tip block links only below the ancestor lookup window, running forward sync",
-		"orphanSlot", orphanSlot, "windowStart", windowStart)
-	cfg.forwardSyncForChainTipGap = true
+	log.Info("[chainTipSync] the ancestor lookup window does not link a chain-tip block, running forward sync from the finalized slot",
+		"orphanSlot", orphan.Block.Slot, "windowStart", windowStart)
+	cfg.chainTipGapParent = orphan.Block.ParentRoot
+}
+
+// chainTipGapOpen reports whether a recorded chain-tip gap still waits for ForwardSync. It drops the gap once fork
+// choice knows the orphan's parent.
+func chainTipGapOpen(cfg *Cfg) bool {
+	if cfg.chainTipGapParent == (common.Hash{}) {
+		return false
+	}
+	if _, known := cfg.forkChoice.GetHeader(cfg.chainTipGapParent); known {
+		cfg.chainTipGapParent = common.Hash{}
+		return false
+	}
+	return true
+}
+
+// takeChainTipGap is called when ForwardSync starts. It reports whether a chain-tip gap is open and clears it, because
+// this run covers it.
+func takeChainTipGap(cfg *Cfg) bool {
+	open := chainTipGapOpen(cfg)
+	cfg.chainTipGapParent = common.Hash{}
+	return open
+}
+
+// endChainTipGapForwardSync starts the throttle when a ForwardSync for a chain-tip gap returns.
+func endChainTipGapForwardSync(cfg *Cfg) {
+	cfg.chainTipGapForwardSyncSlot = cfg.ethClock.GetCurrentSlot()
 }
 
 // fetchLinkedAncestors requests slots from start through the slot before the orphan.

@@ -2794,26 +2794,50 @@ func (*chainTipBatchEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto
 }
 
 // gapBelowTheLookupWindow returns an orphan whose parent links to the node's chain only through a block older
-// than the ancestor lookup window, and makes the peer serve that chain.
-func (f *ancestorLookupFixture) gapBelowTheLookupWindow() *cltypes.SignedBeaconBlock {
+// than the ancestor lookup window, and makes the peer serve that chain. It also returns the orphan's ancestors.
+func (f *ancestorLookupFixture) gapBelowTheLookupWindow() (*cltypes.SignedBeaconBlock, []*cltypes.SignedBeaconBlock) {
 	older, _ := f.child(f.parent, f.parent.Block.Slot+1)
 	inWindow, _ := f.child(older, older.Block.Slot+ancestorLookupWindow)
 	tip, _ := f.child(inWindow, inWindow.Block.Slot+1)
 	f.sentinel.serve = servingChain(0, older, inWindow)
-	return tip
+	return tip, []*cltypes.SignedBeaconBlock{older, inWindow}
 }
 
-// A parent older than the lookup window is out of chain-tip reach, so the stage hands the gap to ForwardSync once.
+// runGapForwardSync does what ForwardSync does with a recorded chain-tip gap when it starts and returns.
+func (f *ancestorLookupFixture) runGapForwardSync() bool {
+	gap := takeChainTipGap(f.cfg)
+	if gap {
+		endChainTipGapForwardSync(f.cfg)
+	}
+	return gap
+}
+
+// A parent older than the lookup window is out of chain-tip reach, so the stage hands the gap to ForwardSync until a
+// ForwardSync run takes it.
 func TestChainTipAncestorLookupHandsAGapBelowTheWindowToForwardSync(t *testing.T) {
 	f := newAncestorLookupFixture(t)
-	tip := f.gapBelowTheLookupWindow()
+	tip, _ := f.gapBelowTheLookupWindow()
 	f.tickTo(tip.Block.Slot)
 
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 
 	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+	require.True(t, f.runGapForwardSync())
 	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil))
+}
+
+// An empty answer for the rest of the window does not link the orphan either.
+func TestChainTipAncestorLookupHandsAGapToForwardSyncOnAnEmptyWindow(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	f.sentinel.serve = servingChain(0)
+	f.tickTo(tip.Block.Slot)
+
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	require.NotEmpty(t, f.sentinel.requests)
+	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ChainTipSync].TransitionFunc(f.cfg, Args{}, nil))
 }
 
 // When the window already reaches the lowest slot fork choice admits, ForwardSync could not reach further.
@@ -2834,7 +2858,7 @@ func TestChainTipAncestorLookupKeepsChainTipSyncWhenTheWindowReachesTheFloor(t *
 // A peer that does not answer says nothing about where the parent is.
 func TestChainTipAncestorLookupKeepsChainTipSyncWhenThePeerFails(t *testing.T) {
 	f := newAncestorLookupFixture(t)
-	tip := f.gapBelowTheLookupWindow()
+	tip, _ := f.gapBelowTheLookupWindow()
 	f.sentinel.serve = nil
 	f.tickTo(tip.Block.Slot)
 
@@ -2847,12 +2871,13 @@ func TestChainTipAncestorLookupKeepsChainTipSyncWhenThePeerFails(t *testing.T) {
 // A peer can serve unlinked chains at will, so it can send the node into ForwardSync at most once per epoch.
 func TestChainTipAncestorLookupHandsAGapToForwardSyncOncePerEpoch(t *testing.T) {
 	f := newAncestorLookupFixture(t)
-	tip := f.gapBelowTheLookupWindow()
+	tip, _ := f.gapBelowTheLookupWindow()
 	slot := tip.Block.Slot
 	f.pinCurrentSlot(&slot)
 	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+	require.True(t, f.runGapForwardSync())
 
 	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
@@ -2866,7 +2891,7 @@ func TestChainTipAncestorLookupHandsAGapToForwardSyncOncePerEpoch(t *testing.T) 
 // Only ForkChoice publishes a pending safe-block update, so the gap waits for the next ChainTipSync pass.
 func TestChainTipGapHandoverWaitsForAPendingSafeUpdate(t *testing.T) {
 	f := newAncestorLookupFixture(t)
-	tip := f.gapBelowTheLookupWindow()
+	tip, _ := f.gapBelowTheLookupWindow()
 	f.tickTo(tip.Block.Slot)
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
@@ -2878,22 +2903,60 @@ func TestChainTipGapHandoverWaitsForAPendingSafeUpdate(t *testing.T) {
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
 }
 
-// The throttle counts from the handover, so a handover delayed by a safe update is not followed by another one soon after.
-func TestChainTipGapThrottleCountsFromTheDelayedHandover(t *testing.T) {
+// Validators use the published head, so a head imported in the same pass is published before ForwardSync.
+func TestChainTipGapHandoverPublishesTheImportedHeadFirst(t *testing.T) {
 	f := newAncestorLookupFixture(t)
-	tip := f.gapBelowTheLookupWindow()
+	tip, _ := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	args := Args{peers: 1, hasDownloaded: true, seenSlot: tip.Block.Slot - 1, targetSlot: tip.Block.Slot, headUnpublished: true}
+
+	require.Equal(t, ForkChoice, transition(f.cfg, args, nil))
+
+	args.headUnpublished = false
+	require.Equal(t, ForwardSync, transition(f.cfg, args, nil))
+}
+
+// A gap that fork choice links by other means, such as a ForwardSync entered from another stage or a later import,
+// sends the node into no further ForwardSync.
+func TestChainTipGapIsDroppedOnceLinked(t *testing.T) {
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	t.Run("forward sync from another stage", func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		tip, _ := f.gapBelowTheLookupWindow()
+		f.tickTo(tip.Block.Slot)
+		f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+		require.True(t, f.runGapForwardSync())
+		require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil))
+	})
+	t.Run("parent imported", func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		tip, ancestors := f.gapBelowTheLookupWindow()
+		f.tickTo(tip.Block.Slot)
+		f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+		f.process(tip.Block.Slot, make(map[common.Hash]error), ancestors...)
+		require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil))
+		require.False(t, f.runGapForwardSync())
+	})
+}
+
+// The throttle counts from the end of the gap's ForwardSync, so a long run is not followed by another one soon after.
+func TestChainTipGapThrottleCountsFromTheEndOfForwardSync(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
 	slot := tip.Block.Slot
 	f.pinCurrentSlot(&slot)
 	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
-
-	f.cfg.safeUpdatePending = true
-	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
-	require.Equal(t, ForkChoice, transition(f.cfg, Args{}, nil))
-	f.cfg.safeUpdatePending = false
 	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+
+	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
+	require.True(t, f.runGapForwardSync())
 
 	slot += 2
 	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
-	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil), "a gap two slots after the handover")
+	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil), "a gap two slots after the forward sync returned")
 }

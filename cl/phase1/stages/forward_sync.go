@@ -181,6 +181,17 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
+// forwardSyncStartSlot starts maxReorgRange slots below the highest seen slot to cover reorgs, but not below the
+// finalized slot or the anchor. A chain-tip gap can fork further back, so its ForwardSync starts at that bound.
+func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, chainTipGap bool) uint64 {
+	const maxReorgRange = 300
+	var start uint64
+	if !chainTipGap && highestSeen > maxReorgRange {
+		start = highestSeen - maxReorgRange
+	}
+	return max(start, finalizedSlot, anchorSlot)
+}
+
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
@@ -189,18 +200,13 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		logTicker     = time.NewTicker(time.Duration(secsPerLog) * time.Second)              // Ticker for logging progress
 		downloader    = network2.NewForwardBeaconDownloader(ctx, cfg.rpc, cfg.beaconCfg)     // Initialize a new forward beacon downloader
 		currentSlot   atomic.Uint64                                                          // Atomic variable to track the current slot
-		startSlot     = cfg.forkChoice.HighestSeen()
-		maxReorgRange = uint64(300) // if node falls too much out of sync, we allow a maximum reorg range of 300 slots
+		chainTipGap   = takeChainTipGap(cfg)
+		finalizedSlot = cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
+		startSlot     = forwardSyncStartSlot(cfg.forkChoice.HighestSeen(), finalizedSlot, cfg.forkChoice.AnchorSlot(), chainTipGap)
 	)
-	// Start forwardsync a little bit behind the highest seen slot (account for potential reorgs)
-	if startSlot < maxReorgRange {
-		startSlot = 0
-	} else {
-		startSlot -= maxReorgRange
+	if chainTipGap {
+		defer endChainTipGapForwardSync(cfg)
 	}
-
-	finalizedSlot := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
-	startSlot = max(startSlot, finalizedSlot, cfg.forkChoice.AnchorSlot()) // we cap how low we go with the finalized slot and anchor slot
 
 	// [New in Gloas:EIP7732] Before starting forward sync, ensure the anchor's envelope
 	// is on disk if the anchor was a FULL block. This must happen before any blocks are
