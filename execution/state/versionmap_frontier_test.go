@@ -121,6 +121,46 @@ func TestFrontier_LatestTxIndexSkipsAbandonedWrite(t *testing.T) {
 	require.False(t, ok, "abandoned balance write is below the frontier; LatestTxIndex skips it")
 }
 
+// Validation is subsumed by the read gate: a read bound to a cell that a later run of the writing
+// tx superseded clashes, because validation re-reads through the same gated floor read and the
+// recorded version no longer matches. No validation-specific frontier check is needed.
+func TestFrontier_ValidationClashesOnSupersededRead(t *testing.T) {
+	t.Parallel()
+	x := accounts.InternAddress(common.HexToAddress("0x5a1e"))
+	baseAcc := accounts.NewAccount()
+	baseAcc.Balance = *uint256.NewInt(5)
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{x: &baseAcc}}
+	vm := NewVersionMap(nil)
+	vm.InitStamps(5)
+
+	w0 := &WriteSet{}
+	w0.SetBalance(x, &VersionedWrite[uint256.Int]{
+		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 1, Incarnation: 0}, valStatus: ValueChanged},
+		Val:         *uint256.NewInt(7),
+	})
+	vm.FlushWrites(w0, false)
+	vm.MarkWritesValidated(w0, nil)
+
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 3)
+	bal, err := ts.GetBalance(x)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(7), bal)
+	reads := *ts.Reads()
+	require.Equal(t, VersionValid, vm.ValidateReadSet(3, reads, validateEqualVersion, false, ""))
+
+	w1 := &WriteSet{}
+	w1.SetNonce(x, &VersionedWrite[uint64]{
+		WriteHeader: WriteHeader{Address: x, Path: NoncePath, Version: Version{TxIndex: 1, Incarnation: 1}, valStatus: ValueChanged},
+		Val:         1,
+	})
+	vm.FlushWrites(w1, false)
+
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, reads, validateEqualVersion, false, ""),
+		"the balance read bound to the superseded incarnation clashes")
+}
+
 // A balance an earlier run wrote and the re-run drops: non-BAL falls through to base (absent here).
 func TestCharacterize_DroppedBalanceFallsThroughToBase(t *testing.T) {
 	t.Parallel()

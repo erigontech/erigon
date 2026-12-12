@@ -1987,7 +1987,7 @@ func (vm *VersionMap) FindDoneSelfDestructInRange(addr accounts.Address, lo, hi 
 	if e == nil {
 		return Version{}, false
 	}
-	return findDoneSelfDestructLocked(e, lo, hi, target)
+	return findDoneSelfDestructLocked(vm, e, lo, hi, target)
 }
 
 // selfDestructInRange is FindDoneSelfDestructInRange but also counts a Validated
@@ -2010,7 +2010,7 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		if k < lo {
@@ -2030,14 +2030,14 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 // callers already holding e.mu. Estimate cells do not count: a verdict drawn from
 // one is published before the round that retracts it, and the reconstruction
 // readers consume it there without recording a read.
-func findDoneSelfDestructLocked(e *AccountEntry, lo, hi int, target bool) (Version, bool) {
+func findDoneSelfDestructLocked(vm *VersionMap, e *AccountEntry, lo, hi int, target bool) (Version, bool) {
 	if e.AccountValues.Len() == 0 || hi <= lo {
 		return Version{}, false
 	}
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		if k < lo {
