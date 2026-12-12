@@ -509,7 +509,7 @@ func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.Execut
 			if err != nil {
 				return err
 			}
-			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, validator.PublicKey()
+			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, [48]byte(validator.PublicKeyBytes())
 		} else {
 			if !state.IsActiveBuilder(head, envelope.BuilderIndex) {
 				return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)

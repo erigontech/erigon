@@ -533,7 +533,7 @@ func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchor
 		if err != nil {
 			return fmt.Errorf("proposer validator: %w", err)
 		}
-		pk = validator.PublicKey()
+		pk = [48]byte(validator.PublicKeyBytes())
 	} else {
 		builders := anchorState.GetBuilders()
 		if builders == nil {

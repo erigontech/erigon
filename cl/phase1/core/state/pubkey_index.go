@@ -20,9 +20,27 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
+// maxPubKeySize bounds the key sizes a validator record can carry today.
+const maxPubKeySize = 64
+
+// pubKeyKey is a comparable map key for a variable-length public key.
+type pubKeyKey struct {
+	n uint8
+	b [maxPubKeySize]byte
+}
+
+func makePubKeyKey(key []byte) (pubKeyKey, bool) {
+	if len(key) > maxPubKeySize {
+		return pubKeyKey{}, false
+	}
+	k := pubKeyKey{n: uint8(len(key))}
+	copy(k.b[:], key)
+	return k, true
+}
+
 // pubkeyIndexBase is immutable after construction and shared by a state and its copies.
 type pubkeyIndexBase struct {
-	entries map[[48]byte]uint64
+	entries map[pubKeyKey]uint64
 	length  int
 }
 
@@ -31,14 +49,16 @@ type pubkeyIndexBase struct {
 type pubkeyIndex struct {
 	base  *pubkeyIndexBase
 	limit int
-	delta map[[48]byte]uint64
+	delta map[pubKeyKey]uint64
 }
 
 func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 	length := validators.Length()
-	entries := make(map[[48]byte]uint64, length)
+	entries := make(map[pubKeyKey]uint64, length)
 	for index, validator := range validators.All(0, length) {
-		entries[validator.PublicKey()] = uint64(index)
+		if key, ok := makePubKeyKey(validator.PublicKeyBytes()); ok {
+			entries[key] = uint64(index)
+		}
 	}
 	return pubkeyIndex{base: &pubkeyIndexBase{entries: entries, length: length}, limit: length}
 }
@@ -51,29 +71,41 @@ func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkey
 	}
 	copied := pubkeyIndex{base: src.base, limit: from}
 	if deltaLength := validators.Length() - from; deltaLength > 0 {
-		copied.delta = make(map[[48]byte]uint64, deltaLength)
+		copied.delta = make(map[pubKeyKey]uint64, deltaLength)
 	}
 	for index, validator := range validators.All(from, validators.Length()) {
-		copied.delta[validator.PublicKey()] = uint64(index)
+		key, ok := makePubKeyKey(validator.PublicKeyBytes())
+		if !ok {
+			continue
+		}
+		copied.delta[key] = uint64(index)
 	}
 	return copied
 }
 
-func (p *pubkeyIndex) add(key [48]byte, index uint64) {
-	if p.delta == nil {
-		p.delta = make(map[[48]byte]uint64)
+func (p *pubkeyIndex) add(key []byte, index uint64) {
+	k, ok := makePubKeyKey(key)
+	if !ok {
+		return
 	}
-	p.delta[key] = index
+	if p.delta == nil {
+		p.delta = make(map[pubKeyKey]uint64)
+	}
+	p.delta[k] = index
 }
 
-func (p *pubkeyIndex) get(key [48]byte) (uint64, bool) {
-	if index, ok := p.delta[key]; ok {
+func (p *pubkeyIndex) get(key []byte) (uint64, bool) {
+	k, ok := makePubKeyKey(key)
+	if !ok {
+		return 0, false
+	}
+	if index, ok := p.delta[k]; ok {
 		return index, true
 	}
 	if p.base == nil {
 		return 0, false
 	}
-	if index, ok := p.base.entries[key]; ok && index < uint64(p.limit) {
+	if index, ok := p.base.entries[k]; ok && index < uint64(p.limit) {
 		return index, true
 	}
 	return 0, false

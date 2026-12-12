@@ -6755,7 +6755,7 @@ func (c *MockBeaconStateValidatorInactivityScoreCall) DoAndReturn(f func(int) (u
 }
 
 // ValidatorIndexByPubkey mocks base method.
-func (m *MockBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
+func (m *MockBeaconState) ValidatorIndexByPubkey(key []byte) (uint64, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidatorIndexByPubkey", key)
 	ret0, _ := ret[0].(uint64)

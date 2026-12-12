@@ -326,5 +326,5 @@ func verifySyncCommitteeMessageSignature(s *state.CachingBeaconState, msg *cltyp
 		return nil, nil, nil, err
 	}
 	signingRoot := crypto.Sha256(msg.BeaconBlockRoot[:], domain)
-	return msg.Signature[:], signingRoot[:], publicKey[:], nil
+	return msg.Signature[:], signingRoot[:], publicKey, nil
 }

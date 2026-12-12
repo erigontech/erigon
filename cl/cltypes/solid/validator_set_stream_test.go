@@ -76,7 +76,7 @@ func TestValidatorSetDecodeSSZFromMatchesDecodeSSZ(t *testing.T) {
 				require.NoError(t, want.DecodeSSZ(encoded, 0))
 				got := NewValidatorSet(1 << 20)
 				got.SetProgressiveHashing(progressive)
-				require.NoError(t, got.DecodeSSZFrom(bytes.NewReader(encoded), len(encoded)))
+				require.NoError(t, got.DecodeSSZFrom(bytes.NewReader(encoded), len(encoded), 0))
 
 				require.Equal(t, want.Length(), got.Length())
 				require.Equal(t, want.phase0Data, got.phase0Data)
@@ -100,17 +100,17 @@ func TestValidatorSetDecodeSSZFromRejectsBadInput(t *testing.T) {
 
 	t.Run("short input", func(t *testing.T) {
 		set := NewValidatorSet(1 << 20)
-		require.Error(t, set.DecodeSSZFrom(bytes.NewReader(encoded[:len(encoded)-1]), len(encoded)))
+		require.Error(t, set.DecodeSSZFrom(bytes.NewReader(encoded[:len(encoded)-1]), len(encoded), 0))
 	})
 	t.Run("not rounded", func(t *testing.T) {
 		set := NewValidatorSet(1 << 20)
-		err := set.DecodeSSZFrom(bytes.NewReader(encoded), len(encoded)-1)
+		err := set.DecodeSSZFrom(bytes.NewReader(encoded), len(encoded)-1, 0)
 		require.ErrorIs(t, err, ssz.ErrBufferNotRounded)
 	})
 	t.Run("over limit is rejected before reading", func(t *testing.T) {
 		set := NewValidatorSet(10)
 		r := &countingReader{r: bytes.NewReader(encoded)}
-		require.Error(t, set.DecodeSSZFrom(r, len(encoded)))
+		require.Error(t, set.DecodeSSZFrom(r, len(encoded), 0))
 		require.Zero(t, r.n)
 		require.Zero(t, set.Length())
 	})
@@ -123,7 +123,7 @@ func TestValidatorSetDecodeSSZFromRejectsNonBooleanSlashed(t *testing.T) {
 		t.Run(fmt.Sprint(b), func(t *testing.T) {
 			buf := bytes.Clone(encoded)
 			buf[slashedAt] = b
-			err := NewValidatorSet(1<<20).DecodeSSZFrom(bytes.NewReader(buf), len(buf))
+			err := NewValidatorSet(1<<20).DecodeSSZFrom(bytes.NewReader(buf), len(buf), 0)
 			if b <= 1 {
 				require.NoError(t, err)
 			} else {
@@ -163,7 +163,7 @@ func TestValidatorSetDecodeSSZFromKeepsStateOnError(t *testing.T) {
 			before, err := live.set.EncodeSSZ(nil)
 			require.NoError(t, err)
 
-			require.Error(t, live.set.DecodeSSZFrom(c.r, c.n))
+			require.Error(t, live.set.DecodeSSZFrom(c.r, c.n, 0))
 
 			after, err := live.set.EncodeSSZ(nil)
 			require.NoError(t, err)

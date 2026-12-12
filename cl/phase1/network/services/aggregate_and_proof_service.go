@@ -501,7 +501,7 @@ func AggregateAndProofSignature(
 	}
 	slotRoot := merkle_tree.Uint64Root(slot)
 	signingRoot := crypto.Sha256(slotRoot[:], domain)
-	return aggregate.SelectionProof[:], signingRoot[:], publicKey[:], nil
+	return aggregate.SelectionProof[:], signingRoot[:], publicKey, nil
 }
 
 func AggregatorSignature(
@@ -521,7 +521,7 @@ func AggregatorSignature(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return aggregate.Signature[:], signingRoot[:], publicKey[:], nil
+	return aggregate.Signature[:], signingRoot[:], publicKey, nil
 }
 
 func AggregateMessageSignature(

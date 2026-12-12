@@ -58,7 +58,8 @@ func TestGetSyncDutiesHistoricalPeriod(t *testing.T) {
 			committeeOf := func(validatorIndex int) *solid.SyncCommittee {
 				pk, err := postState.ValidatorPublicKey(validatorIndex)
 				require.NoError(t, err)
-				return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{pk}, int(cfg.SyncCommitteeSize)), pk)
+				key := common.Bytes48(pk)
+				return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{key}, int(cfg.SyncCommitteeSize)), key)
 			}
 			tx, err := db.BeginRw(t.Context())
 			require.NoError(t, err)

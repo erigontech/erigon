@@ -1333,7 +1333,7 @@ func (a *ApiHandler) produceBlock(
 			if options != nil && options.builderConfig != nil && a.builderClient != nil {
 				proposerPubkey, pubkeyErr := baseState.ValidatorPublicKey(int(proposerIndex))
 				if pubkeyErr == nil {
-					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, proposerPubkey, selfBid, options.builderConfig.Builders)...)
+					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, common.Bytes48(proposerPubkey), selfBid, options.builderConfig.Builders)...)
 				}
 			}
 			selected := selectGloasBid(localExecValue, candidates)
@@ -1766,7 +1766,7 @@ func (a *ApiHandler) getBuilderPayload(
 		return nil, nil, err
 	}
 	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
-	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, pubKey)
+	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, common.Bytes48(pubKey))
 	if err != nil {
 		return nil, nil, err
 	} else if header == nil {

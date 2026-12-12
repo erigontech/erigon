@@ -40,7 +40,7 @@ func (r *InMemoryPublicKeysRegistry) ResetAnchor(s abstract.BeaconState) {
 	r.statesRegistry = make(map[solid.Checkpoint][]common.Bytes48)        // reset the registry
 	r.basePublicKeyRegistry = make([]common.Bytes48, s.ValidatorLength()) // reset the public keys registry
 	for i, v := range s.ValidatorSet().All(0, s.ValidatorLength()) {
-		r.basePublicKeyRegistry[i] = v.PublicKey()
+		r.basePublicKeyRegistry[i] = [48]byte(v.PublicKeyBytes())
 	}
 }
 
@@ -78,7 +78,7 @@ func (r *InMemoryPublicKeysRegistry) AddState(checkpoint solid.Checkpoint, s abs
 	defer r.mu.Unlock()
 	statePublicKeys := make([]common.Bytes48, s.ValidatorLength()-len(r.basePublicKeyRegistry))
 	for i, v := range s.ValidatorSet().All(len(r.basePublicKeyRegistry), s.ValidatorLength()) {
-		statePublicKeys[i-len(r.basePublicKeyRegistry)] = v.PublicKey()
+		statePublicKeys[i-len(r.basePublicKeyRegistry)] = [48]byte(v.PublicKeyBytes())
 	}
 	r.statesRegistry[checkpoint] = statePublicKeys
 }

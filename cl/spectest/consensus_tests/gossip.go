@@ -192,7 +192,7 @@ func validateGossipSyncCommitteeMessage(
 		return "reject"
 	}
 	signingRoot := crypto.Sha256(message.BeaconBlockRoot[:], domain)
-	valid, err := bls.Verify(message.Signature[:], signingRoot[:], publicKey[:])
+	valid, err := bls.Verify(message.Signature[:], signingRoot[:], publicKey)
 	if err != nil || !valid {
 		return "reject"
 	}
@@ -281,7 +281,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	aggregatorPublicKey, err := beaconState.ValidatorPublicKey(int(message.AggregatorIndex))
-	if err != nil || !slices.Contains(subcommitteePublicKeys, aggregatorPublicKey) {
+	if err != nil || !slices.Contains(subcommitteePublicKeys, common.Bytes48(aggregatorPublicKey)) {
 		return "reject"
 	}
 	contributionKey := syncContributionKey{contribution.Slot, contribution.BeaconBlockRoot, contribution.SubcommitteeIndex}
@@ -300,7 +300,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	signingRoot, err := fork.ComputeSigningRoot(selectionData, domain)
-	if err != nil || !gossipSignatureValid(message.SelectionProof[:], signingRoot[:], aggregatorPublicKey[:]) {
+	if err != nil || !gossipSignatureValid(message.SelectionProof[:], signingRoot[:], aggregatorPublicKey) {
 		return "reject"
 	}
 	domain, err = beaconState.GetDomain(beaconState.BeaconConfig().DomainContributionAndProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
@@ -308,7 +308,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	signingRoot, err = fork.ComputeSigningRoot(message, domain)
-	if err != nil || !gossipSignatureValid(signedContribution.Signature[:], signingRoot[:], aggregatorPublicKey[:]) {
+	if err != nil || !gossipSignatureValid(signedContribution.Signature[:], signingRoot[:], aggregatorPublicKey) {
 		return "reject"
 	}
 	participantPublicKeys := make([][]byte, 0, len(subcommitteePublicKeys))
@@ -626,7 +626,7 @@ func validateProposerSlashing(
 		if err != nil {
 			return "reject"
 		}
-		pk := proposer.PublicKey()
+		pk := [48]byte(proposer.PublicKeyBytes())
 		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
 		if err != nil || !valid {
 			return "reject"

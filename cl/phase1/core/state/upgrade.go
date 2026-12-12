@@ -200,7 +200,7 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 	b.ValidatorSet().Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.ActivationEpoch() == b.BeaconConfig().FarFutureEpoch {
 			validators = append(validators, tempValidator{
-				pubkey:      v.PublicKey(),
+				pubkey:      [48]byte(v.PublicKeyBytes()),
 				creds:       v.WithdrawalCredentials(),
 				eligibility: v.ActivationEligibilityEpoch(),
 				index:       uint64(i),
@@ -423,7 +423,7 @@ func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 			return err
 		}
 		if !IsBuilderPubkey(b, deposit.PubKey) {
-			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey[:]); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
 				newPendingDeposits.Append(deposit)
 			}
 		}

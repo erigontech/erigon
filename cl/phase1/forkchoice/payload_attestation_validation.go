@@ -226,7 +226,7 @@ func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconSta
 		if err != nil {
 			return nil, fmt.Errorf("failed to get PTC validator %d: %w", validatorIndex, err)
 		}
-		validationContext.publicKeys[validatorIndex] = validator.PublicKey()
+		validationContext.publicKeys[validatorIndex] = common.Bytes48(validator.PublicKeyBytes())
 	}
 	return validationContext, nil
 }

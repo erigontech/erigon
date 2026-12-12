@@ -183,7 +183,7 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 	publicKey := deposit.Data.PubKey
 	amount := deposit.Data.Amount
 	// Check if pub key is in validator set
-	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey)
+	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey[:])
 	if !has {
 		// Check if the deposit is valid
 		if valid, err := statechange.IsValidDepositSignature(deposit.Data, s.BeaconConfig()); err != nil {
@@ -1020,7 +1020,7 @@ func (imp *impl) processSyncAggregate(
 	currPubKeyIndex := 0
 	for i := range syncAggregateBits {
 		for bit := 1; bit <= 128; bit *= 2 {
-			vIdx, exists := s.ValidatorIndexByPubkey(committeeKeys[currPubKeyIndex])
+			vIdx, exists := s.ValidatorIndexByPubkey(committeeKeys[currPubKeyIndex][:])
 			// Impossible scenario.
 			if !exists {
 				return nil, fmt.Errorf(
@@ -1714,7 +1714,7 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 		return nil
 	}
 	// Verify pubkey exists (check validators first, then builders)
-	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey)
+	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey[:])
 	if !exist {
 		return nil
 	}
@@ -1824,7 +1824,7 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error {
 	if isValidSwitchToCompoundingRequest(s, consolidationRequest) {
 		// source index
-		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 		if !exist {
 			log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 			return nil
@@ -1847,12 +1847,12 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		return nil
 	}
 	// source/target index and validator
-	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 		return nil
 	}
-	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey)
+	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for target pubkey", "pubkey", consolidationRequest.TargetPubKey)
 		return nil
@@ -1920,7 +1920,7 @@ func isValidSwitchToCompoundingRequest(s abstract.BeaconState, request *solid.Co
 		return false
 	}
 	// Verify pubkey exists
-	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey)
+	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey[:])
 	if !exist {
 		return false
 	}

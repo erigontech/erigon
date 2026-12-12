@@ -121,11 +121,11 @@ func TestReplayStateSharesRegistryWithSyncedHead(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, wantRoot, gotRoot)
 			for index := range shareTestValidators {
-				gotIndex, ok := got.ValidatorIndexByPubkey(shareTestValidator(uint64(index)).PublicKey())
+				gotIndex, ok := got.ValidatorIndexByPubkey(shareTestValidator(uint64(index)).PublicKeyBytes())
 				require.True(t, ok)
 				require.Equal(t, uint64(index), gotIndex)
 			}
-			_, ok := got.ValidatorIndexByPubkey(shareTestValidator(10_000).PublicKey())
+			_, ok := got.ValidatorIndexByPubkey(shareTestValidator(10_000).PublicKeyBytes())
 			require.False(t, ok, "a validator the replayed state does not hold")
 			shared := sharedValidatorChunksCounter.GetValueUint64() - before
 			if testCase.wantShared {

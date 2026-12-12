@@ -267,7 +267,7 @@ func TestValidatorSetParallelFanOutIsBoundedByDirtyChunks(t *testing.T) {
 
 func TestValidatorRootMatchesSerialReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	var chunks [8][32]byte
+	var chunks [16][32]byte
 	for range 1_000 {
 		validator := make(Validator, ValidatorSize)
 		_, err := rng.Read(validator)

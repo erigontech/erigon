@@ -399,7 +399,7 @@ func (b *CachingBeaconState) ComputeNextSyncCommittee() (*solid.SyncCommittee, e
 			if err != nil {
 				return nil, err
 			}
-			pubKeys = append(pubKeys, validator.PublicKey())
+			pubKeys = append(pubKeys, common.Bytes48(validator.PublicKeyBytes()))
 		}
 		// Compute aggregate pubkey
 		formattedKeys := make([][]byte, len(pubKeys))
@@ -474,12 +474,12 @@ func (b *CachingBeaconState) ComputeNextSyncCommittee() (*solid.SyncCommittee, e
 			offset := (i % 16) * 2
 			randomValue := binary.LittleEndian.Uint16(cachedHash[offset : offset+2])
 			if validator.EffectiveBalance()*math.MaxUint16 >= maxEffectiveBalance*uint64(randomValue) {
-				syncCommitteePubKeys = append(syncCommitteePubKeys, validator.PublicKey())
+				syncCommitteePubKeys = append(syncCommitteePubKeys, common.Bytes48(validator.PublicKeyBytes()))
 			}
 		} else {
 			randomByte := uint64(cachedHash[i%32])
 			if validator.EffectiveBalance()*math.MaxUint8 >= maxEffectiveBalance*randomByte {
-				syncCommitteePubKeys = append(syncCommitteePubKeys, validator.PublicKey())
+				syncCommitteePubKeys = append(syncCommitteePubKeys, common.Bytes48(validator.PublicKeyBytes()))
 			}
 		}
 		i++

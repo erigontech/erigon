@@ -662,7 +662,7 @@ func (s *dataColumnSidecarService) verifyProposerSignature(proposerIndex uint64,
 		if err != nil {
 			return fmt.Errorf("unable to get domain: %w", err)
 		}
-		pk = proposer.PublicKey()
+		pk = [48]byte(proposer.PublicKeyBytes())
 		signingRoot, err = computeSigningRoot(signedBlockHeader.Header, domain)
 		if err != nil {
 			return fmt.Errorf("unable to compute signing root: %w", err)

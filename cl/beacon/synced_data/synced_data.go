@@ -351,7 +351,11 @@ func (s *SyncedDataManager) ValidatorPublicKeyByIndex(index int) (common.Bytes48
 	if s.headState == nil {
 		return common.Bytes48{}, ErrNotSynced
 	}
-	return s.headState.ValidatorPublicKey(index)
+	pk, err := s.headState.ValidatorPublicKey(index)
+	if err != nil {
+		return common.Bytes48{}, err
+	}
+	return common.Bytes48(pk), nil
 }
 
 func (s *SyncedDataManager) ValidatorIndexByPublicKey(pubkey common.Bytes48) (uint64, bool, error) {
@@ -360,7 +364,7 @@ func (s *SyncedDataManager) ValidatorIndexByPublicKey(pubkey common.Bytes48) (ui
 	if s.headState == nil {
 		return 0, false, ErrNotSynced
 	}
-	ret, found := s.headState.ValidatorIndexByPubkey(pubkey)
+	ret, found := s.headState.ValidatorIndexByPubkey(pubkey[:])
 	return ret, found, nil
 }
 

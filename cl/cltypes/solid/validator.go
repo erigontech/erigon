@@ -19,29 +19,20 @@ package solid
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/common/ssz"
 )
-
-// PublicKey 48
-// WithdrawalCredentials 32
-// EffectiveBalance 8
-// Slashed 1
-// ActivationEligibilityEpoch 8
-// ActivationEpoch 8
-// ExitEpoch 8
-// WithdrawableEpoch 8
-//
-// total: 121
-const ValidatorSize = 48 + 32 + 8 + 1 + 8 + 8 + 8 + 8
 
 // The Validator type represents an Ethereum 2.0 validator.
 // It is stored as a flat buffer, which is a serialized representation of the struct.
 // A flat buffer enables efficient read and write operations, as well as memory storage, without the need for serialization or deserialization.
+// The buffer length selects its layout through LayoutForRecordLen.
 type Validator []byte
 
 // ValidatorView is a read-only window onto registry storage. It aliases the
@@ -64,13 +55,15 @@ func (v ValidatorView) EncodeSSZ(dst []byte) ([]byte, error) {
 	return append(dst, v.b...), nil
 }
 
-func (v ValidatorView) PublicKey() [48]byte {
-	return Validator(v.b).PublicKey()
-}
-
 // PublicKeyBytes aliases the registry: callers must not write to it, and it is valid only until the state is next written.
 func (v ValidatorView) PublicKeyBytes() []byte {
-	return v.b[:48:48]
+	return slices.Clip(Validator(v.b).PublicKeyBytes())
+}
+
+// PublicKey returns the key of a BLS record. It panics on any other layout:
+// layout-generic callers must use PublicKeyBytes.
+func (v ValidatorView) PublicKey() [48]byte {
+	return Validator(v.b).PublicKey()
 }
 
 func (v ValidatorView) WithdrawalCredentials() common.Hash {
@@ -117,7 +110,7 @@ func NewValidator() Validator {
 	return make([]byte, ValidatorSize)
 }
 
-// NewValidatorFromParameters creates a new Validator object from the provided parameters.
+// NewValidatorFromParameters creates a new BLS Validator object from the provided parameters.
 // It is represented as a flat buffer.
 func NewValidatorFromParameters(
 	publicKey [48]byte,
@@ -129,8 +122,49 @@ func NewValidatorFromParameters(
 	exitEpoch uint64,
 	withdrawableEpoch uint64,
 ) Validator {
-	v := NewValidator()
-	v.SetPublicKey(publicKey)
+	return newValidatorWithLayout(blsValidatorLayout, publicKey[:], withdrawalCredentials, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
+}
+
+// NewValidatorWithKey creates a Validator whose layout follows the public key
+// length: 48 bytes selects BLS, 32 bytes selects the PQ layout with a vrf root.
+func NewValidatorWithKey(
+	publicKey []byte,
+	withdrawalCredentials [32]byte,
+	effectiveBalance uint64,
+	slashed bool,
+	activationEligibilityEpoch uint64,
+	activationEpoch uint64,
+	exitEpoch uint64,
+	withdrawableEpoch uint64,
+) Validator {
+	var layout ValidatorLayout
+	switch len(publicKey) {
+	case blsValidatorLayout.PubKeySize:
+		layout = blsValidatorLayout
+	case pqValidatorLayout.PubKeySize:
+		layout = pqValidatorLayout
+	default:
+		panic(fmt.Sprintf("unsupported validator public key size %d", len(publicKey)))
+	}
+	return newValidatorWithLayout(layout, publicKey, withdrawalCredentials, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
+}
+
+func newValidatorWithLayout(
+	layout ValidatorLayout,
+	publicKey []byte,
+	withdrawalCredentials [32]byte,
+	effectiveBalance uint64,
+	slashed bool,
+	activationEligibilityEpoch uint64,
+	activationEpoch uint64,
+	exitEpoch uint64,
+	withdrawableEpoch uint64,
+) Validator {
+	if len(publicKey) != layout.PubKeySize {
+		panic(fmt.Sprintf("validator public key size %d does not match layout %d", len(publicKey), layout.PubKeySize))
+	}
+	v := make(Validator, layout.RecordSize())
+	v.SetPublicKeyBytes(publicKey)
 	v.SetWithdrawalCredentials(withdrawalCredentials)
 	v.SetEffectiveBalance(effectiveBalance)
 	v.SetSlashed(slashed)
@@ -141,16 +175,44 @@ func NewValidatorFromParameters(
 	return v
 }
 
+// Layout returns the record layout of v. An empty or unknown-length record is
+// an error; nothing about it identifies a layout.
+func (v Validator) Layout() (ValidatorLayout, error) {
+	layout, ok := LayoutForRecordLen(len(v))
+	if !ok {
+		return ValidatorLayout{}, fmt.Errorf("%w: %d bytes", errUnknownValidatorLen, len(v))
+	}
+	return layout, nil
+}
+
+// Validate reports whether the record length matches a registered layout.
+func (v Validator) Validate() error {
+	_, err := v.Layout()
+	return err
+}
+
+// PubKeySize returns the public key size for v's layout, or 0 if the length is unknown.
+func (v Validator) PubKeySize() int {
+	layout, ok := LayoutForRecordLen(len(v))
+	if !ok {
+		return 0
+	}
+	return layout.PubKeySize
+}
+
 func (v Validator) CopyTo(dst Validator) {
 	copy(dst[:], v[:])
 }
 
 func (v Validator) HashSSZ() ([32]byte, error) {
-	hashBuffer := make([]byte, 8*32)
+	layout, err := v.Layout()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	hashBuffer := make([]byte, layout.HashLeafCount()*32)
 	if err := v.CopyHashBufferTo(hashBuffer); err != nil {
 		return [32]byte{}, err
 	}
-	hashBuffer = hashBuffer[:(8 * 32)]
 	if err := merkle_tree.MerkleRootFromFlatLeaves(hashBuffer, hashBuffer); err != nil {
 		return [32]byte{}, err
 	}
@@ -162,108 +224,225 @@ func (v Validator) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (v Validator) DecodeSSZ(buf []byte, _ int) error {
-	if len(buf) < v.EncodingSizeSSZ() {
-		return ssz.ErrLowBufferSize
+	if len(v) == 0 {
+		return fmt.Errorf("validator decode: empty record buffer")
+	}
+	if len(buf) != len(v) {
+		return fmt.Errorf("validator decode: buffer size %d does not match record size %d", len(buf), len(v))
 	}
 	copy(v[:], buf)
 	return nil
 }
 
+// Clone returns an empty record of the same width. A zero value has no layout,
+// so it clones as a BLS record: the generic list decoders allocate elements by
+// cloning the zero value before decoding into them.
 func (v Validator) Clone() clonable.Clonable {
-	return NewValidator()
+	if len(v) == 0 {
+		return NewValidator()
+	}
+	return make(Validator, len(v))
 }
 
 func (v Validator) EncodingSizeSSZ() int {
-	return 121
+	return len(v)
 }
 
+// PublicKeyBytes aliases v's public key. An unknown record length yields nil.
+func (v Validator) PublicKeyBytes() []byte {
+	layout, ok := LayoutForRecordLen(len(v))
+	if !ok {
+		return nil
+	}
+	return v[:layout.PubKeySize]
+}
+
+// PublicKey returns the key of a BLS record. It panics on any other layout:
+// layout-generic callers must use PublicKeyBytes.
 func (v Validator) PublicKey() (o [48]byte) {
-	copy(o[:], v[:48])
-	return
+	key := v.PublicKeyBytes()
+	if len(key) != len(o) {
+		panic(fmt.Sprintf("validator public key size %d is not BLS", len(key)))
+	}
+	copy(o[:], key)
+	return o
+}
+
+// SetPublicKey writes a BLS key. It panics on any other layout.
+func (v Validator) SetPublicKey(o [48]byte) {
+	v.SetPublicKeyBytes(o[:])
 }
 
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
-	copy(o[:], v[48:80])
-	return
+	layout, ok := LayoutForRecordLen(len(v))
+	if !ok {
+		return o
+	}
+	off := layout.PubKeySize + layout.vrfRootSize()
+	copy(o[:], v[off:off+32])
+	return o
 }
 
 func (v Validator) EffectiveBalance() uint64 {
-	return binary.LittleEndian.Uint64(v[80:88])
+	off, ok := v.tailOffset(32)
+	if !ok {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(v[off : off+8])
 }
 
 func (v Validator) Slashed() bool {
-	return v[88] != 0
+	off, ok := v.tailOffset(40)
+	if !ok {
+		return false
+	}
+	return v[off] != 0
 }
 
 func (v Validator) ActivationEligibilityEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[89:97])
+	return v.epochAt(41)
 }
 
 func (v Validator) ActivationEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[97:105])
+	return v.epochAt(49)
 }
 
 func (v Validator) ExitEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[105:113])
+	return v.epochAt(57)
 }
 
 func (v Validator) WithdrawableEpoch() uint64 {
-	return binary.LittleEndian.Uint64(v[113:121])
+	return v.epochAt(65)
 }
 
-func (v Validator) CopyHashBufferTo(o []byte) error {
-	for i := range 64 {
-		o[i] = 0
+func (v Validator) epochAt(offset int) uint64 {
+	off, ok := v.tailOffset(offset)
+	if !ok {
+		return 0
 	}
-	copy(o[:64], v[:48])
-	err := merkle_tree.InPlaceRoot(o[:64])
+	return binary.LittleEndian.Uint64(v[off : off+8])
+}
+
+func (v Validator) tailOffset(offset int) (int, bool) {
+	layout, ok := LayoutForRecordLen(len(v))
+	if !ok {
+		return 0, false
+	}
+	return layout.PubKeySize + layout.vrfRootSize() + offset, true
+}
+
+// CopyHashBufferTo writes one 32-byte leaf per Validator field into o.
+// len(o) must be at least layout.HashLeafCount()*32.
+func (v Validator) CopyHashBufferTo(o []byte) error {
+	layout, err := v.Layout()
 	if err != nil {
 		return err
 	}
-	copy(o[32:64], v[48:80])
-	copy(o[64:96], v[80:88])
-	o[96] = v[88]
-	copy(o[128:160], v[89:97])
-	copy(o[160:192], v[97:105])
-	copy(o[192:224], v[105:113])
-	copy(o[224:256], v[113:121])
+	if len(o) < layout.HashLeafCount()*32 {
+		return errShortHashBuffer
+	}
+
+	var pos, dst int
+	if layout.PubKeySize == 48 {
+		clear(o[:64])
+		copy(o[:48], v[:48])
+		if err := merkle_tree.InPlaceRoot(o[:64]); err != nil {
+			return err
+		}
+		pos, dst = 48, 32
+	} else {
+		clear(o[:32])
+		copy(o[:32], v[:layout.PubKeySize])
+		pos, dst = layout.PubKeySize, 32
+	}
+	if layout.HasVrfRoot {
+		clear(o[dst : dst+32])
+		copy(o[dst:dst+32], v[pos:pos+32])
+		pos, dst = pos+32, dst+32
+	}
+
+	clear(o[dst : dst+32])
+	copy(o[dst:dst+32], v[pos:pos+32])
+	pos, dst = pos+32, dst+32
+
+	clear(o[dst : dst+32])
+	copy(o[dst:dst+8], v[pos:pos+8])
+	pos, dst = pos+8, dst+32
+
+	clear(o[dst : dst+32])
+	o[dst] = v[pos]
+	pos, dst = pos+1, dst+32
+
+	for range 4 {
+		clear(o[dst : dst+32])
+		copy(o[dst:dst+8], v[pos:pos+8])
+		pos, dst = pos+8, dst+32
+	}
 	return nil
 }
 
-func (v Validator) SetPublicKey(o [48]byte) {
-	copy(v[:48], o[:])
+// SetPublicKeyBytes writes key into v. The key length must match v's layout.
+func (v Validator) SetPublicKeyBytes(key []byte) {
+	layout, err := v.Layout()
+	if err != nil {
+		panic(err)
+	}
+	if len(key) != layout.PubKeySize {
+		panic(fmt.Sprintf("validator public key size %d does not match layout %d", len(key), layout.PubKeySize))
+	}
+	copy(v[:layout.PubKeySize], key)
 }
 
 func (v Validator) SetWithdrawalCredentials(o common.Hash) {
-	copy(v[48:80], o[:])
+	off, ok := v.tailOffset(0)
+	if !ok {
+		panic(errUnknownValidatorLen)
+	}
+	copy(v[off:off+32], o[:])
 }
 
 func (v Validator) SetEffectiveBalance(i uint64) {
-	binary.LittleEndian.PutUint64(v[80:88], i)
+	off, ok := v.tailOffset(32)
+	if !ok {
+		panic(errUnknownValidatorLen)
+	}
+	binary.LittleEndian.PutUint64(v[off:off+8], i)
 }
 
 func (v Validator) SetSlashed(b bool) {
+	off, ok := v.tailOffset(40)
+	if !ok {
+		panic(errUnknownValidatorLen)
+	}
 	if b {
-		v[88] = 1
+		v[off] = 1
 		return
 	}
-	v[88] = 0
+	v[off] = 0
 }
 
 func (v Validator) SetActivationEligibilityEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[89:97], i)
+	v.setEpochAt(41, i)
 }
 
 func (v Validator) SetActivationEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[97:105], i)
+	v.setEpochAt(49, i)
 }
 
 func (v Validator) SetExitEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[105:113], i)
+	v.setEpochAt(57, i)
 }
 
 func (v Validator) SetWithdrawableEpoch(i uint64) {
-	binary.LittleEndian.PutUint64(v[113:121], i)
+	v.setEpochAt(65, i)
+}
+
+func (v Validator) setEpochAt(offset int, i uint64) {
+	off, ok := v.tailOffset(offset)
+	if !ok {
+		panic(errUnknownValidatorLen)
+	}
+	binary.LittleEndian.PutUint64(v[off:off+8], i)
 }
 
 // Active returns if validator is active for given epoch
@@ -277,16 +456,16 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 
 func (v Validator) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		PublicKey                  common.Bytes48 `json:"pubkey"`
-		WithdrawalCredentials      common.Hash    `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64         `json:"effective_balance,string"`
-		Slashed                    bool           `json:"slashed"`
-		ActivationEligibilityEpoch uint64         `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64         `json:"activation_epoch,string"`
-		ExitEpoch                  uint64         `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64         `json:"withdrawable_epoch,string"`
+		PublicKey                  hexutil.Bytes `json:"pubkey"`
+		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
+		EffectiveBalance           uint64        `json:"effective_balance,string"`
+		Slashed                    bool          `json:"slashed"`
+		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
+		ActivationEpoch            uint64        `json:"activation_epoch,string"`
+		ExitEpoch                  uint64        `json:"exit_epoch,string"`
+		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
 	}{
-		PublicKey:                  v.PublicKey(),
+		PublicKey:                  v.PublicKeyBytes(),
 		WithdrawalCredentials:      v.WithdrawalCredentials(),
 		EffectiveBalance:           v.EffectiveBalance(),
 		Slashed:                    v.Slashed(),
@@ -299,18 +478,25 @@ func (v Validator) MarshalJSON() ([]byte, error) {
 
 func (v *Validator) UnmarshalJSON(input []byte) error {
 	var tmp struct {
-		PublicKey                  common.Bytes48 `json:"pubkey"`
-		WithdrawalCredentials      common.Hash    `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64         `json:"effective_balance,string"`
-		Slashed                    bool           `json:"slashed"`
-		ActivationEligibilityEpoch uint64         `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64         `json:"activation_epoch,string"`
-		ExitEpoch                  uint64         `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64         `json:"withdrawable_epoch,string"`
+		PublicKey                  hexutil.Bytes `json:"pubkey"`
+		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
+		EffectiveBalance           uint64        `json:"effective_balance,string"`
+		Slashed                    bool          `json:"slashed"`
+		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
+		ActivationEpoch            uint64        `json:"activation_epoch,string"`
+		ExitEpoch                  uint64        `json:"exit_epoch,string"`
+		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
 	}
 	if err := json.Unmarshal(input, &tmp); err != nil {
 		return err
 	}
-	*v = NewValidatorFromParameters(tmp.PublicKey, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
+	key := tmp.PublicKey
+	if len(key) == 0 {
+		key = make([]byte, blsValidatorLayout.PubKeySize)
+	}
+	if len(key) != blsValidatorLayout.PubKeySize && len(key) != pqValidatorLayout.PubKeySize {
+		return fmt.Errorf("validator json: unsupported public key size %d", len(key))
+	}
+	*v = NewValidatorWithKey(key, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
 	return nil
 }
