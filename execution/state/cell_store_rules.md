@@ -384,6 +384,26 @@ tests only for genuine gaps. Representative existing coverage per rule:
   panics on a non-flush mutation at runtime. Status: SPEC; the surface-narrowing is the code
   migration — consolidating the scattered write surface is what makes R11/R12 checkable at all.
 
+- **R14 the BAL is a read-only input; execution never writes it** — the Block Access List is an
+  input to execution, invariant throughout. It seeds the version map **exactly once**, at block
+  setup (`SeedEmptyRemovals`/`SeedAdoptedCode`/BAL pre-population: BAL + pre-block base → origin
+  cells). Thereafter it is a read-only **validation oracle** (`validateAccountAtSeed` compares
+  execution output to it per index); no execution-phase path writes BAL-derived values into the
+  version map. `resetToSeed` violates this: it runs during execution (from `DropWrite`) and re-reads
+  the BAL (`ac.BalanceChanges`/`NonceChanges`/`CodeChanges`, `derivedRemovals`, `seededStorage`,
+  `adoptedCode`) to re-inject a per-tx value into a dropped cell — a second, mid-execution
+  consumption of the input. This is strictly worse than `deleteCell`: beyond the reader-side
+  mutation (R13), it couples the input oracle into the mutable execution path, so execution stops
+  being a pure function of (seeded origin state, txs) and depends on re-reading the BAL on each
+  drop. The one-time seed (R11) is exactly what makes it unnecessary: on a drop the read falls
+  through (R12) to the origin seed cell the seed phase already placed, recovering the BAL value by
+  **reading** the one-time seed, never re-consuming the input. "BAL is a one-time write" (R11) and
+  "BAL is a read-only input" are the same statement from two sides. Enforcement: BAL→versionMap
+  writes occur only in the `Seed*` functions (seed phase); a ruleguard/assert flags any BAL read
+  (`balAccount`/`seededStorage`/`derivedRemovals`/`adoptedCode`) reached from an execution-phase
+  mutator as `spec:R14`. Status: SPEC; removing `resetToSeed` + moving BAL seeding to the one-time
+  origin write is the code migration.
+
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its
   committed base again; a content-less bare marker left behind reads as a removal. The create and
