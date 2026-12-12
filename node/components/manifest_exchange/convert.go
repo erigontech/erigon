@@ -200,11 +200,10 @@ func domainKindFromV2(s string) snapshot.FileKind {
 // non-canonical name.
 func parseBlockFileRange(name string) (uint64, uint64) {
 	// Strip the extension and the role segment.
-	extIdx := strings.LastIndexByte(name, '.')
-	if extIdx < 0 {
+	base, _, ok := strings.CutLast(name, ".")
+	if !ok {
 		return 0, 0
 	}
-	base := name[:extIdx]
 
 	// "v1.0-000000-000500-headers" → split on '-'.
 	parts := strings.Split(base, "-")

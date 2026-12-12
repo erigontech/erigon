@@ -1475,12 +1475,10 @@ func (o *Orchestrator) RequeueForDownload(name string) bool {
 //     segment immediately before the extension is alphabetic, it is part
 //     of the role.
 func fileRole(name string) string {
-	extIdx := strings.LastIndexByte(name, '.')
-	if extIdx < 0 {
+	base, ext, ok := strings.CutLast(name, ".")
+	if !ok {
 		return name
 	}
-	ext := name[extIdx+1:]
-	base := name[:extIdx]
 
 	// State names put the type before the dotted range
 	// (v3.0-logaddrs.330-331.ef), so the dash scan below reads a range
@@ -1491,11 +1489,10 @@ func fileRole(name string) string {
 		return info.TypeString + "." + ext
 	}
 
-	dashIdx := strings.LastIndexByte(base, '-')
-	if dashIdx < 0 {
+	_, lastSeg, ok := strings.CutLast(base, "-")
+	if !ok {
 		return ext
 	}
-	lastSeg := base[dashIdx+1:]
 	if isAlphabetic(lastSeg) {
 		return lastSeg + "." + ext
 	}
