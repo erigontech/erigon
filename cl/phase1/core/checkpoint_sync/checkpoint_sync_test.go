@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,7 +143,7 @@ func TestRemoteCheckpointSyncTimeout(t *testing.T) {
 
 	// Only slow HTTP servers, so we must get a timeout
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond}
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, net: chainspec.MainnetChainID, timeout: 50 * time.Millisecond}
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 	require.Nil(t, currentState)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -179,7 +180,7 @@ func TestRemoteCheckpointSyncPossiblyAfterTimeout(t *testing.T) {
 
 	// 3 slow + 1 OK HTTP servers, so we may get some timeout(s) with probability 0.75 but will eventually succeed
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL, mockServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second}
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, net: chainspec.MainnetChainID, timeout: time.Second}
 	actualState, err := syncer.GetLatestBeaconState(ctx)
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -191,6 +192,33 @@ func TestRemoteCheckpointSyncPossiblyAfterTimeout(t *testing.T) {
 	actualRoot, err := actualState.HashSSZ()
 	require.NoError(t, err)
 	assert.Equal(t, expectedRoot, actualRoot)
+}
+
+// A fresh datadir has no local finalized state to fall back on, so one
+// transient failure on the only configured endpoint must not be the end of
+// checkpoint sync.
+func TestRemoteCheckpointSyncRetriesTransientFailure(t *testing.T) {
+	_, expectedState, _ := tests.GetPhase0Random()
+	enc, err := expectedState.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(enc)
+	}))
+	defer server.Close()
+
+	setCheckpointURLs(t, server.URL)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID)
+	actualState, err := syncer.GetLatestBeaconState(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, actualState)
+	require.Equal(t, int32(2), calls.Load())
 }
 
 func TestNormalizeCheckpointURL(t *testing.T) {
@@ -251,7 +279,7 @@ func TestRemoteCheckpointSyncRejectsPreGloasEnvelopeVersion(t *testing.T) {
 		_, _ = w.Write(encoded)
 	}))
 	defer server.Close()
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second}
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, net: chainspec.MainnetChainID, timeout: time.Second}
 
 	_, err = syncer.fetchEnvelope(context.Background(), server.URL+beaconStatePath)
 	require.ErrorContains(t, err, "consensus version")

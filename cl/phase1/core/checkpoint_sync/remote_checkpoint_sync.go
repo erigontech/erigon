@@ -19,6 +19,12 @@ import (
 const (
 	CheckpointHttpTimeout = 60 * time.Second
 
+	// A checkpoint state is tens of megabytes, so the timeout covers a transfer
+	// that a healthy endpoint can still lose to a slow moment. On a fresh
+	// datadir there is no local finalized state to fall back on and the node
+	// does not start, so one pass over the endpoints is not enough.
+	checkpointSyncAttempts = 3
+
 	// beaconStatePath is the standard Beacon API path for fetching the finalized state.
 	// Users commonly provide just the checkpoint base URL (e.g. https://checkpoint-sync.example.io)
 	// without this suffix, which results in fetching an HTML page instead of SSZ data.
@@ -30,6 +36,7 @@ type RemoteCheckpointSync struct {
 	beaconConfig *clparams.BeaconChainConfig
 	net          clparams.NetworkType
 	timeout      time.Duration
+	retryBackoff time.Duration
 }
 
 func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType) CheckpointSyncer {
@@ -37,6 +44,7 @@ func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clpar
 		beaconConfig: beaconConfig,
 		net:          net,
 		timeout:      CheckpointHttpTimeout,
+		retryBackoff: time.Second,
 	}
 }
 
@@ -111,18 +119,28 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		return beaconState, nil
 	}
 
-	// Try all uris until one succeeds
+	// Try all uris until one succeeds, then the whole list again
 	var err error
 	var beaconState *state.CachingBeaconState
-	for _, uri := range uris {
-		beaconState, err = fetchBeaconState(uri)
-		if err == nil {
-			return beaconState, nil
+	for attempt := 1; attempt <= checkpointSyncAttempts; attempt++ {
+		for _, uri := range uris {
+			beaconState, err = fetchBeaconState(uri)
+			if err == nil {
+				return beaconState, nil
+			}
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			log.Warn("[Checkpoint Sync] Failed to fetch beacon state",
+				"uri", uri, "err", err, "attempt", attempt, "of", checkpointSyncAttempts)
 		}
-		if errors.Is(err, context.Canceled) {
-			return nil, err
+		if attempt < checkpointSyncAttempts {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(r.retryBackoff):
+			}
 		}
-		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
 	}
 	return nil, err
 }
