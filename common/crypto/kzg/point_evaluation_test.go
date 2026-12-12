@@ -51,9 +51,11 @@ func TestVerifyKZGProofMatchesGoEthKZG(t *testing.T) {
 		constant[i] = 7
 	}
 	one := goethkzg.SerializeScalar(fr.One())
-	valid := []opening{open(randBlob(), randFieldElement()), open(randBlob(), randFieldElement()),
+	valid := []opening{
+		open(randBlob(), randFieldElement()), open(randBlob(), randFieldElement()),
 		open(randBlob(), goethkzg.Scalar{}), open(randBlob(), one), open(constant, randFieldElement()),
-		open(goethkzg.Blob{}, randFieldElement())}
+		open(goethkzg.Blob{}, randFieldElement()),
+	}
 
 	var cases []opening
 	for i, o := range valid {

@@ -116,7 +116,7 @@ func initSetupPoints(setup *goethkzg.JSONTrustedSetup) error {
 		if err != nil {
 			return err
 		}
-		if err = bls12381.NewDecoder(bytes.NewReader(b), bls12381.NoSubgroupChecks()).Decode(&g2[i]); err != nil {
+		if err := bls12381.NewDecoder(bytes.NewReader(b), bls12381.NoSubgroupChecks()).Decode(&g2[i]); err != nil {
 			return err
 		}
 	}
