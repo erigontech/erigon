@@ -24,7 +24,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/erigontech/erigon/node/app/workerpool"
+	"github.com/gammazero/workerpool"
 	"github.com/stretchr/testify/assert"
 )
 

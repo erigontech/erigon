@@ -330,7 +330,6 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			}
 			blockHash = header.Hash()
 			timestamp = header.Time
-			blockCount++
 		}
 		if isSystemTxn {
 			continue
@@ -366,8 +365,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			continue
 		}
 
-		if len(blockLogs) == 0 {
-			continue
+		if len(rpcLogs) == 0 || uint64(rpcLogs[len(rpcLogs)-1].BlockNumber) != blockNum {
+			blockCount++
 		}
 
 		for _, log := range filtered {
