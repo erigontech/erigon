@@ -919,7 +919,11 @@ func (pe *parallelExecutor) logVerdictReadFrontiers(tx kv.TemporalRwTx) {
 		return
 	}
 	args := []any{"viewID", tx.ViewID()}
-	for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
+	// Only the state domains. DomainVisibleEnd cannot answer for a domain whose
+	// history is disabled, and returns the same zero/false it uses for a
+	// frontier that really is behind — so including commitment here prints a
+	// constant that reads exactly like the fault being looked for.
+	for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 		end, ok := tx.Debug().DomainVisibleEnd(d)
 		args = append(args, d.String()+"End", end, d.String()+"Ok", ok)
 	}
