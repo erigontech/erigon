@@ -27,8 +27,10 @@ import (
 func TestInverseMatchesGnark(t *testing.T) {
 	p := fp.Modulus()
 	var xs []fp.Element
-	for _, v := range []*big.Int{big.NewInt(0), big.NewInt(1), big.NewInt(2), new(big.Int).Sub(p, big.NewInt(1)),
-		new(big.Int).Rsh(p, 1), new(big.Int).Lsh(big.NewInt(1), 380), new(big.Int).Lsh(big.NewInt(1), 62)} {
+	for _, v := range []*big.Int{
+		big.NewInt(0), big.NewInt(1), big.NewInt(2), new(big.Int).Sub(p, big.NewInt(1)),
+		new(big.Int).Rsh(p, 1), new(big.Int).Lsh(big.NewInt(1), 380), new(big.Int).Lsh(big.NewInt(1), 62),
+	} {
 		var x fp.Element
 		x.SetBigInt(v)
 		xs = append(xs, x)
