@@ -1459,20 +1459,6 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		return txpoolcfg.GasLimitTooHigh, nil
 	}
 
-	// An unwind can return a transaction when the sender is already above its
-	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
-	// transactions and leave others queued behind the missing nonce.
-	if !unwinding && !isLocal {
-		penalty := view.bySender[txn.SenderID]
-		slots := p.all.count(txn.SenderID) - penalty.count
-		if uint64(slots) > p.cfg.AccountSlots && !penalty.retains(p.byHash[string(txn.IDHash[:])]) {
-			if txn.Traced {
-				p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
-			}
-			return txpoolcfg.Spammer, nil
-		}
-	}
-
 	// Check nonce and balance
 	senderNonce, senderBalance, senderCodeHash, err := p.senders.info(view.state, txn.SenderID)
 	if err != nil {
@@ -1512,7 +1498,37 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		}
 	}
 	if txn.HasBlobs() {
-		return p.validateBlobTxn(txn, isLocal, view), nil
+		if reason := p.validateBlobTxn(txn, isLocal, view); reason != txpoolcfg.Success {
+			return reason, nil
+		}
+	}
+
+	// A Spammer result charges the sender a penalty that evicts up to half of its pooled
+	// transactions. Any peer can relay any transaction that the sender ever signed, including
+	// ones that the pool would reject anyway. So a transaction counts as spam only if it passes
+	// the checks above and checkInsertion, and would take a new slot: no pooled transaction of
+	// the sender has its nonce, or an earlier penalty in the batch evicts that transaction.
+	// Keep this check after the other checks in this function.
+	//
+	// For a SetCode or blob transaction, the precheck reaches this check before signer recovery
+	// and sidecar verification, so spam skips that expensive work. It counts as spam even if its
+	// authorizations or sidecar would fail later.
+	//
+	// An unwind can return a transaction when the sender is already above its per-account slot
+	// limit. Rejecting it as spam would evict some higher-nonce transactions and leave others
+	// queued behind the missing nonce, so unwinding skips this check.
+	if !unwinding && !isLocal {
+		penalty := view.bySender[txn.SenderID]
+		slots := p.all.count(txn.SenderID) - penalty.count
+		if uint64(slots) > p.cfg.AccountSlots && !penalty.retains(p.all.get(txn.SenderID, txn.Nonce)) {
+			if reason := p.checkInsertion(txn, nil); reason != txpoolcfg.NotSet {
+				return reason, nil
+			}
+			if txn.Traced {
+				p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
+			}
+			return txpoolcfg.Spammer, nil
+		}
 	}
 	return txpoolcfg.Success, nil
 }
@@ -1947,12 +1963,18 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			if !a.needsPreparation {
 				continue
 			}
-			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType && p.byHash[string(a.txn.IDHash[:])] != nil {
-				// An earlier penalty can evict the original, so the ordered pass must
-				// check the copy's slots before its proof. Leave the rest of the batch
-				// for that pass because a bad proof can skip later inputs from the same peer.
-				initial = batch.txns[:i]
-				break
+			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType {
+				// Only a penalty from an earlier input of the same sender can evict the pooled
+				// transaction with this nonce, and the blob then takes a new slot. So the ordered
+				// pass, which knows the planned penalties, must apply the slot limit before checking
+				// the blob's proof. Leave the rest of the batch for that pass because a bad proof can
+				// skip later inputs from the same peer. Do not use the sender's slot count here: an
+				// unwind can change it before admission.
+				id, ok := p.senders.getID(a.sender)
+				if ok && p.all.get(id, a.txn.Nonce) != nil && hasSender(batch.txns[:i], a.sender) {
+					initial = batch.txns[:i]
+					break
+				}
 			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)
@@ -1969,6 +1991,16 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	return batch, nil
+}
+
+// hasSender reports whether any of txns comes from sender.
+func hasSender(txns []txnAdmission, sender common.Address) bool {
+	for i := range txns {
+		if txns[i].sender == sender {
+			return true
+		}
+	}
+	return false
 }
 
 // Check whether the nonce, balance and pool limits allow expensive preparation.
@@ -2196,13 +2228,14 @@ type senderPenalty struct {
 }
 
 // retains reports whether an entry for this sender survives the planned evictions.
-// A remote copy is exempt from sender slot limits only while its original stays pooled.
 func (s senderPenalty) retains(mt *metaTxn) bool {
 	return mt != nil && (s.lowest == nil || SortByNonceLess(mt, s.lowest))
 }
 
-// In an all-remote batch, only a pooled duplicate can pass the slot check
-// for an over-limit sender. Such a duplicate leaves the pooled entry in place.
+// planSenderPenalty records one penalty on the sender in the view, so later inputs in the
+// batch are checked as if it had applied, but it does not change the pool. It returns the
+// planned entries. Insertion evicts the transactions that hold their nonces when it reaches
+// the input that caused the penalty.
 func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) []*metaTxn {
 	removed := v.bySender[senderID]
 	count := (p.all.count(senderID) - removed.count) / 2
@@ -2365,12 +2398,20 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		a := &txns[i]
 		txn := a.txn
 		if a.reason != txpoolcfg.NotSet {
-			for _, mt := range a.evictions {
-				// The sender index deletes by nonce, so a second discard can remove the replacement.
-				if mt.discardReason == txpoolcfg.NotSet {
-					p.removeFromSubPool(mt, "punishSpammer")
-					p.discardLocked(mt, txpoolcfg.Spammer)
+			for _, planned := range a.evictions {
+				// An earlier input in the batch can replace an entry that this penalty plans to
+				// evict. Evict the entry that holds the nonce now, so the penalty frees every slot
+				// that validation counted as freed. Like planning, stop at a local entry to keep
+				// its nonce chain.
+				mt, _ := p.all.tree.Get(planned)
+				if mt == nil {
+					continue
 				}
+				if mt.subPool&IsLocal != 0 {
+					break
+				}
+				p.removeFromSubPool(mt, "punishSpammer")
+				p.discardLocked(mt, txpoolcfg.Spammer)
 			}
 			continue
 		}
@@ -2579,37 +2620,8 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 
-	// Don't add blob txn to queued if it's less than current pending blob base fee
-	if mt.TxnSlot.HasBlobs() && mt.TxnSlot.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
-		return txpoolcfg.FeeTooLow
-	}
-
-	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
-	senderAddr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]
-	if !ok {
-		p.logger.Info("senderID not registered, discarding transaction for safety")
-		return txpoolcfg.InvalidSender
-	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; !mt.keyedNonce && ok && owner != found {
-		return txpoolcfg.ErrAuthorityReserved
-	}
-
-	// Check if we have txn with same authorization in the pool
-	if mt.TxnSlot.TxType() == SetCodeTxnType {
-		for _, a := range mt.TxnSlot.AuthAndNonces {
-			// Self authorization nonce should be senderNonce + 1
-			if a.authority == senderAddr && a.nonce != mt.TxnSlot.Nonce+1 {
-				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", a.authority, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				// This pool rule is stricter than execution. Its rejection depends only on
-				// the transaction, so cache it to avoid repeating authorization recovery.
-				p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
-				return txpoolcfg.InvalidAuthorizationNonce
-			}
-			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
-				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				return txpoolcfg.ErrAuthorityReserved
-			}
-		}
+	if reason := p.checkInsertion(mt.TxnSlot, found); reason != txpoolcfg.NotSet {
+		return reason
 	}
 
 	if found != nil {
@@ -2691,6 +2703,52 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 			delete(p.auths, a)
 		}
 	}
+}
+
+// checkInsertion runs the checks that addLocked makes before it inserts txn, after the frame admission
+// and replacement checks. found is the pooled transaction that txn would replace, or nil when txn takes
+// a new slot. It returns NotSet if txn can be inserted. It requires the pool lock and leaves pool state
+// unchanged, except that it caches a rejection that depends only on txn.
+func (p *TxPool) checkInsertion(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
+	// A blob transaction that cannot pay the pending blob base fee is rejected, not queued.
+	if txn.HasBlobs() && txn.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
+		return txpoolcfg.FeeTooLow
+	}
+
+	senderAddr, ok := p.senders.senderID2Addr[txn.SenderID]
+	if !ok {
+		p.logger.Info("senderID not registered, discarding transaction for safety")
+		return txpoolcfg.InvalidSender
+	}
+
+	// A pooled authorization from the sender reserves the sender's account nonce, unless txn replaces
+	// the transaction that holds the authorization. Authorizations cannot reserve keyed nonces.
+	if !txn.hasKeyedNonce() {
+		if owner, ok := p.auths[AuthAndNonce{senderAddr, txn.Nonce}]; ok && owner != found {
+			return txpoolcfg.ErrAuthorityReserved
+		}
+	}
+
+	// A SetCode transaction cannot carry a self-authorization for the wrong nonce, or an
+	// authorization that another pooled transaction holds.
+	if txn.TxType() == SetCodeTxnType {
+		for _, a := range txn.AuthAndNonces {
+			// Execution increments the sender's nonce before it applies authorizations, so a
+			// self-authorization is valid only for the nonce after the transaction's own.
+			if a.authority == senderAddr && a.nonce != txn.Nonce+1 {
+				p.logger.Debug("Self authorization nonce should be senderNonce + 1", "authority", a.authority, "txn", fmt.Sprintf("%x", txn.IDHash))
+				// This pool rule is stricter than execution. Its rejection depends only on
+				// the transaction, so cache it to avoid repeating authorization recovery.
+				p.discardReasonsLRU.Add(string(txn.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
+				return txpoolcfg.InvalidAuthorizationNonce
+			}
+			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
+				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", txn.IDHash))
+				return txpoolcfg.ErrAuthorityReserved
+			}
+		}
+	}
+	return txpoolcfg.NotSet
 }
 
 // sweepDormantQueued evicts a sender's queued transactions once its dormancy timer expires.

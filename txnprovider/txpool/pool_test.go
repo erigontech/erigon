@@ -4142,6 +4142,148 @@ func TestRemoteSpammerKeepsLocalTransactions(t *testing.T) {
 	}
 }
 
+// Any peer can relay a transaction that its sender signed earlier, so the sender is punished
+// only for a transaction that passes the other checks and would take a new slot.
+func TestRemoteTxnPunishesSenderOnlyForNewSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		nonce       uint64 // the account nonce is 1, and nonces 1 to 17 are pooled
+		tip, feeCap uint64 // the pooled transactions have tip 1 and fee cap 2
+		want        txpoolcfg.DiscardReason
+		kept        int // of the 17 pooled transactions; the penalty evicts 8
+	}{
+		{name: "mined", nonce: 0, tip: 1, feeCap: 2, want: txpoolcfg.NonceTooLow, kept: 17},
+		{name: "unaffordable", nonce: 18, tip: 1, feeCap: common.Ether, want: txpoolcfg.InsufficientFunds, kept: 17},
+		{name: "replaced", nonce: 17, tip: 1, feeCap: 1, want: txpoolcfg.NotReplaced, kept: 17},
+		{name: "fee bump", nonce: 17, tip: 2, feeCap: 4, want: txpoolcfg.Success, kept: 17},
+		{name: "next nonce", nonce: 18, tip: 1, feeCap: 2, want: txpoolcfg.Spammer, kept: 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 16
+			change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+			change.ChangeBatch[0].BlockHeight = 1
+			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			var pooled []*TxnSlot
+			for nonce := uint64(1); nonce <= 17; nonce++ {
+				pooled = append(pooled, newTestSenderTxnSlot(t, sender, nonce))
+			}
+			submitRemoteTxns(t, pool, sender, pooled...)
+			require.Len(t, pool.byHash, 17)
+
+			replay := encodeRemoteTxn(t, newTestTxnSlot(tc.nonce, 0, tc.tip, tc.feeCap, 100_000))
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, sender, replay))
+			require.Len(t, pool.byHash, tc.kept)
+		})
+	}
+}
+
+// A penalty applies when insertion reaches the transaction that caused it, and it evicts the
+// transactions that hold its nonces at that point. So a replacement earlier in the batch still
+// needs the price bump, and the penalty evicts a successful one, as if each arrived alone.
+func TestRemoteReplacementBeforePenalty(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tip, feeCap uint64 // the pooled transaction with nonce 16 has tip 1 and fee cap 2
+		want        txpoolcfg.DiscardReason
+	}{
+		{name: "fee too low", tip: 1, feeCap: 1, want: txpoolcfg.NotReplaced},
+		{name: "fee bump", tip: 2, feeCap: 4, want: txpoolcfg.Spammer}, // replaces nonce 16, then the penalty evicts it
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 16
+			seedRemoteNonceChain(t, pool, sender, 17)
+
+			replacement := encodeRemoteTxn(t, newTestTxnSlot(16, 0, tc.tip, tc.feeCap, 100_000))
+			reasons := submitRemoteTxns(t, pool, sender, replacement, newTestSenderTxnSlot(t, sender, 17))
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.want, txpoolcfg.Spammer}, reasons)
+			require.NotContains(t, pool.byHash, string(replacement.IDHash[:]))
+			require.Len(t, pool.byHash, 9, "the penalty evicts 8 of the 17 pooled transactions")
+		})
+	}
+}
+
+// A penalty stops before a local transaction to keep its nonce chain. That includes a local
+// replacement made earlier in the same batch.
+func TestRemotePenaltyKeepsLocalReplacement(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 16
+	seedRemoteNonceChain(t, pool, sender, 17)
+
+	// A local fee bump replaces the highest nonce, which the remote nonce 17's penalty plans to evict.
+	bump := encodeRemoteTxn(t, newTestTxnSlot(16, 0, 2, 4, 100_000))
+	var txns TxnSlots
+	txns.Append(bump, sender[:], true)
+	txns.Append(newTestSenderTxnSlot(t, sender, 17), sender[:], false)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
+	require.Contains(t, pool.byHash, string(bump.IDHash[:]))
+	require.Len(t, pool.byHash, 17, "the penalty stops at the local transaction")
+}
+
+// A pooled authorization reserves its authority's nonce. The authority's own transaction for that
+// nonce is rejected without a penalty, even when the authority is above its slot limit.
+func TestRemoteTxnForReservedNonceIsNotSpam(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 16
+	seedRemoteNonceChain(t, pool, sender, 16)
+
+	// The SetCode transaction with nonce 16 authorizes the next nonce of its own sender.
+	auth, err := types.SignAuthorization(key, pool.chainID, common.Address{2}, 17)
+	require.NoError(t, err)
+	setCode := newTestSetCodeTxnSlot(16, 0, 1, 2, 100_000)
+	setCode.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, encodeRemoteTxn(t, setCode)))
+
+	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 17))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, reasons)
+	require.Len(t, pool.byHash, 17)
+}
+
+// A blob transaction counts as spam only if it takes a new slot and passes the blob limits and the
+// blob fee cap, which are checked before the sender slot limit.
+func TestRemoteBlobTxnPunishesSenderOnlyForNewSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		nonce      uint64 // nonces 0 to 16 are pooled
+		blobSlots  uint64 // 0 keeps the default
+		lowBlobFee bool
+		want       txpoolcfg.DiscardReason
+		kept       int // of the 17 pooled transactions; the penalty evicts 8
+	}{
+		{name: "over blob slots", nonce: 17, blobSlots: 1, want: txpoolcfg.BlobSlotsOverflow, kept: 17},
+		{name: "below blob fee", nonce: 17, lowBlobFee: true, want: txpoolcfg.FeeTooLow, kept: 17},
+		{name: "replacement", nonce: 16, want: txpoolcfg.Success, kept: 17},
+		{name: "next nonce", nonce: 17, want: txpoolcfg.Spammer, kept: 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := seedBlobKZGTestPool(t, t.Context())
+			pool.cfg.AccountSlots = 16
+			if tc.blobSlots > 0 {
+				pool.cfg.BlobSlots = tc.blobSlots
+			}
+			sender := common.Address{1}
+			seedRemoteNonceChain(t, pool, sender, 17)
+
+			blob := makeBlobSlot(0x80, false)
+			blob.Nonce = tc.nonce
+			blob.Txn.(*types.BlobTx).Nonce = tc.nonce
+			if tc.lowBlobFee {
+				blob.Txn.(*types.BlobTx).MaxFeePerBlobGas.SetUint64(pool.pendingBlobFee.Load() - 1)
+			}
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, sender, &blob))
+			require.Len(t, pool.byHash, tc.kept)
+		})
+	}
+}
+
 func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	pool.cfg.AccountSlots = 2
@@ -4185,7 +4327,7 @@ func TestRemoteCopiesBetweenSenderPenalties(t *testing.T) {
 	require.NotContains(t, pool.byHash, string(copyB.IDHash[:]))
 }
 
-func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
+func TestPlannedEvictionRemovesReplacement(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	original := seedRemoteNonceChain(t, pool, sender, 2)[1]
 	replacement := encodeRemoteTxn(t, newTestTxnSlot(original.Nonce, 0, 2, 4, 100_000))
@@ -4202,9 +4344,8 @@ func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
 		return err
 	})
 	require.NoError(t, err)
-	installed := pool.byHash[string(replacement.IDHash[:])]
-	require.NotNil(t, installed)
-	require.Same(t, installed, pool.all.get(replacement.SenderID, replacement.Nonce))
+	require.NotContains(t, pool.byHash, string(replacement.IDHash[:]))
+	require.Nil(t, pool.all.get(replacement.SenderID, replacement.Nonce))
 }
 
 func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
