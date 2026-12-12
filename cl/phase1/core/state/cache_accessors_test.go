@@ -26,7 +26,10 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
+	"github.com/erigontech/erigon/common"
 )
 
 // TestComputeNextSyncCommittee_ZeroActiveValidators verifies that computing the
@@ -164,4 +167,96 @@ func TestGetActiveValidatorsIndicesIsExactLength(t *testing.T) {
 	got := s.GetActiveValidatorsIndices(1)
 	require.Equal(t, want, got)
 	require.Equal(t, len(got), cap(got))
+}
+
+func useFreshShuffledCaches(t *testing.T) {
+	t.Helper()
+	prevMain := caches.ShuffledIndiciesCacheGlobal
+	prevLookahead := caches.LookaheadShuffledIndiciesCacheGlobal
+	caches.ShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("shuffled_indicies", caches.MaxShuffledIndiciesCacheSize)
+	caches.LookaheadShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("lookahead_shuffled_indicies", caches.MaxLookaheadShuffledIndiciesCacheSize)
+	t.Cleanup(func() {
+		caches.ShuffledIndiciesCacheGlobal = prevMain
+		caches.LookaheadShuffledIndiciesCacheGlobal = prevLookahead
+	})
+}
+
+func newComputeCommitteeTestState(t *testing.T, minSeedLookahead uint64, atDecisionSlot bool) (*state.CachingBeaconState, uint64, uint64, []uint32, common.Hash, common.Hash, common.Hash) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = minSeedLookahead
+
+	s := state.New(&cfg)
+	const validatorCount = 64
+	indicies := make([]uint32, validatorCount)
+	for i := range validatorCount {
+		indicies[i] = uint32(i)
+	}
+
+	epoch := uint64(2)
+	targetSlot := epoch * cfg.SlotsPerEpoch
+	decisionSlot := (epoch-1)*cfg.SlotsPerEpoch - 1
+	decisionIndex := int(decisionSlot % cfg.SlotsPerHistoricalRoot)
+	mixPosition := int((epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector)
+	mix := common.Hash{0x42, byte(minSeedLookahead)}
+	require.NoError(t, s.SetRandaoMixAt(mixPosition, mix))
+
+	var decisionRoot, lookaheadRoot common.Hash
+	if atDecisionSlot {
+		require.NoError(t, s.SetSlot(decisionSlot))
+		header := s.LatestBlockHeader()
+		header.Slot = decisionSlot
+		header.Root = common.Hash{0x77}
+		s.SetLatestBlockHeader(&header)
+		root, err := header.HashSSZ()
+		require.NoError(t, err)
+		decisionRoot = common.Hash(root)
+		lookaheadRoot = common.Hash{0x88}
+		require.NoError(t, s.SetBlockRootAt(decisionIndex, decisionRoot))
+		require.NoError(t, s.SetStateRootAt(decisionIndex, lookaheadRoot))
+	} else {
+		require.NoError(t, s.SetSlot(targetSlot))
+		decisionRoot = common.Hash{0x55}
+		require.NoError(t, s.SetBlockRootAt(decisionIndex, decisionRoot))
+	}
+
+	return s, epoch, targetSlot, indicies, mix, decisionRoot, lookaheadRoot
+}
+
+func TestComputeCommitteeSharedShuffleCacheGate(t *testing.T) {
+	cases := []struct {
+		name             string
+		minSeedLookahead uint64
+		lookaheadCache   bool
+	}{
+		{name: "MinSeedLookahead 0 main cache", minSeedLookahead: 0, lookaheadCache: false},
+		{name: "MinSeedLookahead 0 lookahead cache", minSeedLookahead: 0, lookaheadCache: true},
+		{name: "MinSeedLookahead 1 main cache", minSeedLookahead: 1, lookaheadCache: false},
+		{name: "MinSeedLookahead 1 lookahead cache", minSeedLookahead: 1, lookaheadCache: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFreshShuffledCaches(t)
+			s, epoch, targetSlot, indicies, mix, decisionRoot, lookaheadRoot := newComputeCommitteeTestState(t, tc.minSeedLookahead, tc.lookaheadCache)
+			planted := make([]uint32, len(indicies))
+			for i := range planted {
+				planted[i] = uint32(len(planted) - 1 - i)
+			}
+			if tc.lookaheadCache {
+				caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, planted)
+			} else {
+				caches.ShuffledIndiciesCacheGlobal.Put(epoch, decisionRoot, planted)
+			}
+
+			want := planted
+			if tc.minSeedLookahead == 0 {
+				want = shuffling.ComputeShuffledIndicies(s.BeaconConfig(), mix, make([]uint32, len(indicies)), indicies, targetSlot)
+				require.NotEqual(t, want, planted)
+			}
+
+			got, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
 }
