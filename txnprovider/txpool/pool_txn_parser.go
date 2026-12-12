@@ -174,12 +174,21 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 			return nil, types.ErrBlobTxnEmptyBlobs
 		}
 	case *types.FrameTransaction:
-		// Invalid nonce keys make the gossip packet malformed even if the frame also fails pool policy.
-		if err := tx.ValidateNonceKeys(); err != nil {
+		// Classify an exhausted nonce as malformed gossip before checking pool policy.
+		if err := tx.ValidateNonce(); err != nil {
 			return nil, err
 		}
 	}
 	return txn, nil
+}
+
+// A frame transaction's ID commits to its signing hash and ordered proof digests.
+// Other transaction types use the Keccak-256 hash of their encoded bytes.
+func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
+	if tx.Type() == FrameTxnType {
+		return tx.Hash()
+	}
+	return crypto.Keccak256Hash(encoded)
 }
 
 func PeekTransactionType(serialized []byte) (byte, error) {
@@ -317,7 +326,7 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, fmt.Errorf("%w: %s", ErrParseTxn, err) //nolint
 		}
 		// The hash covers only the inner tx, so a known txn is rejected before its blobs are copied.
-		slot.IDHash = crypto.Keccak256Hash(innerTxBytes)
+		slot.IDHash = parsedTransactionHash(txn, innerTxBytes)
 		if validateHash != nil {
 			err = validateHash(slot.IDHash[:])
 			if err != nil {
@@ -450,14 +459,12 @@ func (ctx *TxnParseContext) parseTransaction(
 		return 0, fmt.Errorf("%w: %s, %s (expected %s)", ErrParseTxn, "invalid chainID", chainID, &ctx.chainID)
 	}
 
-	// Step 5: Store the decoded transaction and compute hash.
-	// Compute hash directly from raw RLP bytes (avoids re-encoding the transaction
-	// which txn.Hash() would do via rlpHash/prefixedRlpHash + reflection).
-	// Wrapped transactions were hashed in step 3, over the type byte and inner body.
+	// Step 5: Store the decoded transaction and compute its ID if it has no wrapper.
+	// Wrapped transactions already have the inner transaction's ID from step 3.
 	slot.Txn = txn
 	slot.AuthAndNonces = nil
 	if innerTxBytes == nil {
-		slot.IDHash = crypto.Keccak256Hash(txBytes)
+		slot.IDHash = parsedTransactionHash(txn, txBytes)
 		if validateHash != nil {
 			err = validateHash(slot.IDHash[:])
 			if err != nil {

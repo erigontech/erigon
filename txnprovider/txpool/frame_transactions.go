@@ -97,11 +97,6 @@ var errFrameStateChanged = errors.New("frame validation state changed")
 // cannot exhaust later budgets.
 const frameValidationTimeout = 5 * time.Second
 
-func (tx *TxnSlot) hasKeyedNonce() bool {
-	frame, ok := tx.Txn.(*types.FrameTransaction)
-	return ok && !frame.UsesLegacyNonce()
-}
-
 // Restore frames before ordinary transactions so their parked entries protect
 // nonce successors until validation finishes outside the pool lock.
 // The caller must hold the pool lock to read the local transaction history.
@@ -156,9 +151,9 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 	return parked
 }
 
-func (p *TxPool) hasParkedLegacyFrame(senderID uint64) bool {
+func (p *TxPool) hasParkedFrame(senderID uint64) bool {
 	frame := p.all.senderIDFrameTxn[senderID]
-	return frame != nil && !frame.keyedNonce && frame.currentSubPool == 0
+	return frame != nil && frame.currentSubPool == 0
 }
 
 func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
@@ -166,7 +161,7 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 		return txpoolcfg.TypeNotActivated
 	}
 	frame := txn.Txn.(*types.FrameTransaction)
-	// Bound validation work before checking attacker-supplied signatures.
+	// Check the validation-prefix gas budget before running any native verifier.
 	if err := protocol.ValidateFrameTransactionPrefix(frame); err != nil {
 		return txpoolcfg.InvalidFrame
 	}
@@ -287,7 +282,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
-		if result.senderConflict && !txn.hasKeyedNonce() {
+		if result.senderConflict {
 			// A consumed account nonce takes precedence over sender policy, including
 			// cached conflicts. Use the same state view as the rest of admission.
 			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
@@ -434,15 +429,14 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
 }
 
-// checkFrameSender requires the pool lock. A matching nonce and key set may replace the existing frame.
+// checkFrameSender requires the pool lock. A replacement must match the nonce
+// of the sender's pooled frame, even if that frame is parked.
 func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.DiscardReason {
 	pooled := p.all.senderIDFrameTxn[senderID]
 	if pooled == nil {
 		return txpoolcfg.Success
 	}
-	pooledFrame := pooled.TxnSlot.Txn.(*types.FrameTransaction)
-	candidateFrame := txn.Txn.(*types.FrameTransaction)
-	if pooled.TxnSlot.Nonce != txn.Nonce || !slices.Equal(pooledFrame.NonceKeys, candidateFrame.NonceKeys) {
+	if pooled.TxnSlot.Nonce != txn.Nonce {
 		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{blocker: pooled.TxnSlot.IDHash, reason: txpoolcfg.InvalidFrame})
 		return txpoolcfg.InvalidFrame
 	}
@@ -630,14 +624,12 @@ func (p *TxPool) refreshFrameAccounts(cacheView kvcache.CacheView) error {
 	return nil
 }
 
-// Parked frames keep their reservations and nonce indexes. Refresh legacy-nonce
-// senders so their successors also stop being selectable until validation succeeds.
+// Parked frames keep their reservations and nonce indexes. Refresh their senders
+// so nonce successors also stop being selectable until validation succeeds.
 func (p *TxPool) parkFrameLocked(mt *metaTxn, reason string) {
 	p.removeFromSubPool(mt, reason)
 	frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
-	if frame.UsesLegacyNonce() {
-		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
-	}
+	p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 }
 
 // invalidateFrames drops expired transactions and parks those whose validation may be stale.
@@ -651,7 +643,6 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	touched := make(map[common.Address]struct{})
 	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
-	nonceSlots := make(map[common.Hash]struct{})
 	for _, batch := range changes.ChangeBatch {
 		for _, change := range batch.Changes {
 			address := gointerfaces.ConvertH160toAddress(change.Address)
@@ -664,11 +655,6 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
-			}
-			if address == types.FrameNonceManager {
-				for _, storage := range change.StorageChanges {
-					nonceSlots[gointerfaces.ConvertH256ToHash(storage.Location)] = struct{}{}
-				}
 			}
 		}
 	}
@@ -685,17 +671,15 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		affected := mt.currentSubPool == 0 || frame.GetBlobGas() != 0
 		// The signed deadline needs only a timestamp check. Changes to the verifier's
 		// code still trigger validation through its recorded dependency below.
-		if frame.Frames[0].IsExpiryVerifier() && previous.Deadline < pendingTime {
+		if previous.Deadline < pendingTime && frame.ExpiryFrame() != nil {
 			p.removeFromSubPool(mt, "frame expired")
 			p.discardLocked(mt, txpoolcfg.FrameStateChanged)
 			continue
 		}
-		keyedNonce := !frame.UsesLegacyNonce()
 		// Helpers depend on every code change; signers depend only on whether their
 		// code is allowed. Keep these dependencies separate so an address used in both
 		// roles still triggers revalidation on every code change.
-		// Sender and payer state can also affect approval or funding. Storage slots
-		// and creation nonces are checked separately below.
+		// Sender and payer state can also affect approval or funding.
 		for _, dependency := range previous.Dependencies {
 			var changed bool
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
@@ -728,12 +712,6 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 					break
 				}
 			}
-		}
-		if !affected && keyedNonce && len(nonceSlots) > 0 {
-			affected = slices.ContainsFunc(frame.NonceKeys, func(key uint256.Int) bool {
-				_, changed := nonceSlots[types.FrameNonceSlot(frame.SenderAddress, key)]
-				return changed
-			})
 		}
 		if !affected {
 			continue
@@ -776,10 +754,7 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			p.reserveFrame(mt.TxnSlot)
 			p.addQueued(mt, "frame revalidated")
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
-			// Blob fees change the sender's fee classification even when another account pays.
-			if frame.UsesLegacyNonce() || frame.GetBlobGas() != 0 {
-				p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
-			}
+			p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 		} else {
 			p.discardLocked(mt, txpoolcfg.FrameStateChanged)
 		}

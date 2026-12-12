@@ -129,10 +129,7 @@ func assertHash(t *testing.T, name string, got, want common.Hash) {
 	}
 }
 
-// TestFrameHashMatchesMarshalBinary checks the hash against the full wire encoding,
-// including the type byte. Both paths use the same RLP encoder, so this checks their
-// consistency but cannot detect encoding errors shared by both paths.
-func TestFrameHashMatchesMarshalBinary(t *testing.T) {
+func TestFrameHashWithoutWitnesses(t *testing.T) {
 	t.Parallel()
 	tr := NewTRand()
 	for range 100 {
@@ -141,8 +138,9 @@ func TestFrameHashMatchesMarshalBinary(t *testing.T) {
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
 		}
-		if got, want := tx.Hash(), crypto.Keccak256Hash(buf.Bytes()); got != want {
-			t.Fatalf("Frame Hash %x != keccak(MarshalBinary) %x", got, want)
+		signing, witness := crypto.Keccak256Hash(buf.Bytes()), crypto.Keccak256Hash(nil)
+		if got, want := tx.Hash(), prefixedRlpHash(FrameTxType, []common.Hash{signing, witness}); got != want {
+			t.Fatalf("Frame Hash %x != signature and empty witness hash %x", got, want)
 		}
 	}
 }

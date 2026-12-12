@@ -111,13 +111,31 @@ func newBogotaInstructionSet() JumpTable {
 	instructionSet[FRAMEDATALOAD] = operation{execute: opFrameDataLoad, constantGas: 3, numPop: 2, numPush: 1}
 	instructionSet[FRAMEDATACOPY] = operation{execute: opFrameDataCopy, constantGas: 3, dynamicGas: gasCallDataCopy, memorySize: memoryCallDataCopy, numPop: 4}
 	instructionSet[FRAMEPARAM] = operation{execute: opFrameParam, constantGas: 2, numPop: 2, numPush: 1}
-	instructionSet[SIGPARAM] = operation{execute: opSigParam, constantGas: 2, numPop: 2, numPush: 1}
-	instructionSet[SIGDATACOPY] = operation{execute: opSigDataCopy, constantGas: 3, dynamicGas: gasCallDataCopy, memorySize: memoryCallDataCopy, numPop: 4}
-	instructionSet[TXTRACE] = operation{execute: opTxTrace, constantGas: params.WarmStorageReadCostEIP2929, numPop: 2, numPush: 1}
-	instructionSet[EVENTDATACOPY] = operation{execute: opEventDataCopy, constantGas: 3, dynamicGas: gasExtCodeCopy, memorySize: memoryExtCodeCopy, numPop: 4}
+	instructionSet[HASCLAIM] = operation{execute: opHasClaim, constantGas: 3, numPop: 3, numPush: 1}
 	validateAndFillMaxStack(&instructionSet)
 	return instructionSet
 }
+
+// A contract verifier can compute on its input and call pure precompiles.
+// New opcodes must opt in before they become available to verifiers.
+var proofInstructionSet = func() JumpTable {
+	table := bogotaInstructionSet
+	for i := range table {
+		op := OpCode(i)
+		switch {
+		case op <= SIGNEXTEND, op >= LT && op <= CLZ, op == KECCAK256,
+			op >= CALLVALUE && op <= CODECOPY, op == RETURNDATASIZE, op == RETURNDATACOPY,
+			op >= POP && op <= MSTORE8, op >= JUMP && op <= JUMPDEST, op == MCOPY,
+			op >= PUSH0 && op <= SWAP16, op == DUPN, op == SWAPN, op == EXCHANGE,
+			op == RETURN, op == REVERT:
+		case op == STATICCALL:
+			table[op].dynamicGas = gasProofStaticCall
+		default:
+			table[op] = table[INVALID]
+		}
+	}
+	return table
+}()
 
 func newAmsterdamInstructionSet() JumpTable {
 	instructionSet := newOsakaInstructionSet()

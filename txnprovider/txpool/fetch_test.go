@@ -304,7 +304,7 @@ func TestOnNewBlock(t *testing.T) {
 		EXPECT().
 		StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *remoteproto.StateChangeRequest, _ ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error) {
-			assert.True(t, request.WithStorage, "frame nonce revalidation needs changed storage slots")
+			assert.True(t, request.WithStorage, "frame validation may read the sender's storage")
 			return stream, nil
 		})
 
@@ -474,7 +474,7 @@ func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
 }
 
 func TestFetchDisconnectParksFrames(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	frame := framePoolSlot(t, sender, 1, 1)
@@ -635,7 +635,7 @@ func TestFetchRefreshesSupersededSnapshot(t *testing.T) {
 }
 
 func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -1120,6 +1120,8 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	ordinary := tpEncodeTests[1].txns
 	txns := [][]byte{ordinary[0], encoded.Bytes(), ordinary[1]}
 
@@ -1132,7 +1134,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().Started().Return(true)
 			pool.EXPECT().IdHashKnown(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-			pool.EXPECT().RejectFramePrefix(crypto.Keccak256Hash(encoded.Bytes()))
+			pool.EXPECT().RejectFramePrefix(hash)
 			pool.EXPECT().AddRemoteTxns(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, slots TxnSlots, _ PeerID, _ sentryproto.SentryClient) {
 					require.Len(t, slots.Txns, len(ordinary))
@@ -1165,7 +1167,8 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	ctrl := gomock.NewController(t)
 	sentry := sentryproto.NewMockSentryServer(ctrl)
 	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
@@ -1204,7 +1207,7 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 }
 
 func TestFrameSignerLimitRejectionCache(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = 100_000_000
@@ -1314,7 +1317,8 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 		oversizedTxns[i] = txn
 	}
 	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
+	proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
+	frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 	var invalidFrame bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&invalidFrame))
 	key, err := crypto.GenerateKey()
@@ -1344,12 +1348,12 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 			data: []byte{0xff, 0xfe},
 		},
 		{
-			name: "invalid frame signature Transactions66",
+			name: "invalid frame proof Transactions66",
 			id:   sentryproto.MessageId_TRANSACTIONS_66,
 			data: EncodeTransactions([][]byte{invalidFrame.Bytes()}, nil),
 		},
 		{
-			name: "invalid frame signature PooledTransactions66",
+			name: "invalid frame proof PooledTransactions66",
 			id:   sentryproto.MessageId_POOLED_TRANSACTIONS_66,
 			data: EncodePooledTransactions66([][]byte{invalidFrame.Bytes()}, 1, nil),
 		},
@@ -2233,12 +2237,12 @@ func TestHasBlobTxnBareFrame(t *testing.T) {
 func TestHasBlobTxnBareFrameFieldLimit(t *testing.T) {
 	// A type-6 body of many empty strings followed by a nonempty list is not a
 	// valid frame body; the scan must give up instead of walking every field.
-	body := bytes.Repeat([]byte{0x80}, frameTxnBodyFields)
+	body := bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields)
 	body = append(body, 0xc1, 0x01)
 	rlpList := func(b []byte) []byte { return append([]byte{0xc0 + byte(len(b))}, b...) }
 	require.False(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
-	// Exactly frameTxnBodyFields fields with a nonempty last list is a blob frame.
-	body = append(bytes.Repeat([]byte{0x80}, frameTxnBodyFields-1), 0xc1, 0x01)
+	// A full frame body with a nonempty final list carries blobs.
+	body = append(bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields-1), 0xc1, 0x01)
 	require.True(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
 }
 

@@ -46,19 +46,26 @@ func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
 	return crypto.Keccak256Hash(rawRlpData)
 }
 
-// TransactionHashFromEncoding returns the hash of a transaction in any encoding DecodeTransaction accepts.
+// TransactionHashFromEncoding returns the ID of a binary or RLP-wrapped transaction.
+// Frame transactions need decoding because their hash input depends on the proof fields.
 func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	binary, err := BinaryFromStoredTxn(enc)
 	if err != nil {
 		return common.Hash{}, err
 	}
+	if binary[0] == FrameTxType {
+		txn, err := DecodeTransaction(binary)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		return txn.Hash(), nil
+	}
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
-// the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
-// the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
-// without one, SumMany256 is a Sum256 loop, so each encoding is hashed when it is added, uncopied.
+// TxnEncodings caches the IDs of a block's decoded transactions. For ordinary transactions,
+// it hashes the stored binary encodings in batches when a four-lane Keccak kernel is available.
+// With a single lane it hashes each encoding as it is added, without copying it.
 type TxnEncodings struct {
 	batch  bool
 	buf    []byte
@@ -66,9 +73,9 @@ type TxnEncodings struct {
 	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
 }
 
-// txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
-// the txns of almost every mainnet block (p99 366 KiB, 6 of the last 10,000 blocks above 512 KiB),
-// so a block is hashed in one call, and small enough to stay in L2. buf grows to at most this plus one txn.
+// txnEncodingsBatch is the target size for one SumMany256 call. Most mainnet blocks
+// of ordinary transactions fit in one batch (p99 366 KiB, 6 of 10,000 above 512 KiB).
+// The target fits in L2 cache. The buffer can exceed it by up to one transaction.
 const txnEncodingsBatch = 512 << 10
 
 // maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one huge
@@ -109,9 +116,16 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// only its RLP string wrapper, if any, is removed, its fields are not checked again.
-func (e *TxnEncodings) Add(stored []byte) error {
+// Add takes the stored bytes and the transaction decoded from them.
+func (e *TxnEncodings) Add(stored []byte, txn Transaction) error {
+	if txn.Type() == FrameTxType {
+		// CacheHashes assigns IDs by position. Finish earlier transactions before appending this frame's ID.
+		if len(e.msgs) > 0 {
+			e.hashBatch()
+		}
+		e.hashes = append(e.hashes, txn.Hash())
+		return nil
+	}
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
 		var err error
@@ -141,7 +155,7 @@ func (e *TxnEncodings) hashBatch() {
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
 }
 
-// CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
+// CacheHashes sets the cached hash of txs[i] to the ID of the i-th transaction passed to Add.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
 	if len(e.msgs) > 0 {
 		e.hashBatch()

@@ -122,7 +122,7 @@ func FrameValidationTime(config *chain.Config, headTime uint64) uint64 {
 }
 
 // ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
-// without verifying signatures or accessing state.
+// without verifying proofs or accessing state.
 func ValidateFrameTransactionPrefix(tx *types.FrameTransaction) error {
 	_, err := parseFrameValidationPrefix(tx)
 	return err
@@ -139,7 +139,7 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	if err != nil {
 		return nil, err
 	}
-	if tx.Frames[0].IsExpiryVerifier() && prefix.deadline < evm.Context.Time {
+	if prefix.deadline < evm.Context.Time && tx.ExpiryFrame() != nil {
 		return nil, errors.New("expired frame transaction")
 	}
 	validation := &frameValidationTracer{
@@ -151,10 +151,6 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	config, txContext := evm.Config(), evm.TxContext
 	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
 	validation.dependencies = map[common.Address]struct{}{tx.SenderAddress: {}}
-	if !tx.UsesLegacyNonce() {
-		// Keyed nonces depend on the manager account as well as their selected storage slots.
-		validation.dependencies[types.FrameNonceManager] = struct{}{}
-	}
 	config.Tracer = &tracing.Hooks{
 		OnOpcodeV2:    validation.onOpcode,
 		OnEnterV2:     validation.onEnter,
@@ -184,17 +180,21 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	return &validation.FrameValidation, nil
 }
 
-// parseFrameValidationPrefix recognizes optional expiry and deployment
-// frames followed by sender approval and, if separate, payer approval.
-// To bound unpaid validation work, the pool simulates only through payment
-// approval. The parser still rejects any VERIFY frame after that approval.
+// parseFrameValidationPrefix recognizes zero or more leading PROOF frames, then
+// optional expiry and deployment frames in that order. The sender
+// VERIFY frame comes next, followed by a payer VERIFY frame if approval is split.
+// The pool caps the total gas of this prefix and rejects any later VERIFY or PROOF.
 func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
 	if len(tx.Frames) == 0 {
 		return framePrefix{}, errFrameValidationPrefix
 	}
 	prefix := framePrefix{deploymentFrame: -1}
 	i := 0
-	if f := &tx.Frames[0]; f.IsExpiryVerifier() {
+	for i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameProof {
+		i++
+	}
+	if i < len(tx.Frames) && tx.Frames[i].IsExpiryVerifier() {
+		f := &tx.Frames[i]
 		if len(f.Data) != 8 || f.Flags != 0 || f.Limits.State != 0 {
 			return framePrefix{}, errFrameValidationPrefix
 		}
@@ -224,15 +224,9 @@ func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error)
 	}
 	prefix.paymentFrame = i
 	var execution, state uint64
-	for _, sig := range tx.Signatures {
-		execution += sig.VerificationGas()
-		if execution > maxFrameValidationExecutionGas {
-			return framePrefix{}, errors.New("frame signature validation exceeds gas limit")
-		}
-	}
 	for j, frame := range tx.Frames {
 		if j > prefix.paymentFrame {
-			if frame.Mode == types.FrameVerify {
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
 				return framePrefix{}, errFrameValidationPrefix
 			}
 			continue
@@ -276,7 +270,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		return
 	}
 	if delegated, ok := types.ParseDelegation(code.Bytes); ok {
-		if !top || !sender {
+		if !top || !sender || ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
@@ -290,7 +284,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		if _, nested := types.ParseDelegation(code.Bytes); nested {
 			return
 		}
-	} else if top && sender {
+	} else if top && sender && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameProof {
 		return
 	}
 	if code.IsEmpty() {
@@ -346,6 +340,9 @@ func (v *frameValidationTracer) beforeFrame() error {
 	ctx := v.evm.FrameContext
 	f := &ctx.Transaction.Frames[ctx.Index]
 	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
+	if f.Mode == types.FrameProof && v.evm.IsProtocolVerifier(target) {
+		return nil
+	}
 	v.checkTarget(target, true)
 	if ctx.Index == v.paymentFrame {
 		// APPROVE debits MaxCost. Reservations need the payer's balance before
@@ -430,8 +427,11 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		banned = true
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]
-		banned = ctx.Index != 0 || !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
+		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
 	case vm.GAS:
+		if ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
+			break
+		}
 		code := scope.Code()
 		banned = pc+1 >= uint64(len(code))
 		if !banned {

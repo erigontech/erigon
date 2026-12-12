@@ -635,36 +635,12 @@ func TestFetcherFetchBodiesPreservesEmptyBlobHashesForValidation(t *testing.T) {
 	})
 }
 
-func TestFetcherFetchBodiesPreservesInvalidFrameNonceKeysForValidation(t *testing.T) {
+func TestFetcherFetchBodiesPreservesExhaustedFrameNonceForValidation(t *testing.T) {
 	t.Parallel()
 	peerID := PeerIdFromUint64(1)
 	const requestID = uint64(1234)
-	keys := func(vals ...uint64) []uint256.Int {
-		out := make([]uint256.Int, len(vals))
-		for i, v := range vals {
-			out[i].SetUint64(v)
-		}
-		return out
-	}
-	tooMany := make([]uint64, types.FrameMaxNonceKeys+1)
-	for i := range tooMany {
-		tooMany[i] = uint64(i + 1)
-	}
-	cases := []struct {
-		nonceKeys []uint256.Int
-		nonce     uint64
-		wantErr   string
-	}{
-		{keys(2, 1), 0, "nonce keys not strictly increasing"},
-		{keys(1, 1), 0, "nonce keys not strictly increasing"},
-		{keys(tooMany...), 0, "invalid nonce key count"},
-		{nil, math.MaxUint64, "nonce has max value"},
-	}
-	txns := make([]types.Transaction, len(cases))
-	for i, tc := range cases {
-		txns[i] = &types.FrameTransaction{NonceKeys: tc.nonceKeys, Nonce: tc.nonce, Frames: []types.Frame{{}}}
-	}
-	body := &types.Body{Transactions: txns, Withdrawals: []*types.Withdrawal{}}
+	tx := &types.FrameTransaction{Nonce: math.MaxUint64, Frames: []types.Frame{{}}}
+	body := &types.Body{Transactions: []types.Transaction{tx}, Withdrawals: []*types.Withdrawal{}}
 	header := newMockHeaderForBody(1, body)
 	test := newFetcherTest(t, newMockRequestGenerator(requestID))
 	test.mockSentryStreams(requestResponseMock{
@@ -681,11 +657,9 @@ func TestFetcherFetchBodiesPreservesInvalidFrameNonceKeysForValidation(t *testin
 		require.NoError(t, err)
 		require.Len(t, result.Data, 1)
 		require.NoError(t, result.Data[0].MatchesHeader(header))
-		require.Len(t, result.Data[0].Transactions, len(cases))
-		for i, tc := range cases {
-			_, err = result.Data[0].Transactions[i].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
-			require.ErrorContains(t, err, tc.wantErr)
-		}
+		require.Len(t, result.Data[0].Transactions, 1)
+		_, err = result.Data[0].Transactions[0].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
+		require.ErrorContains(t, err, "nonce has max value")
 	})
 }
 

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -652,7 +653,7 @@ func TestParseTransactionRejectsEmptyBlobHashes(t *testing.T) {
 	}
 }
 
-func TestParseTransactionRejectsInvalidFrameNonceKeysBeforePoolPolicy(t *testing.T) {
+func TestParseTransactionRejectsExhaustedFrameNonceBeforePoolPolicy(t *testing.T) {
 	chainID := uint256.NewInt(1)
 	for _, tc := range []struct {
 		name    string
@@ -663,9 +664,9 @@ func TestParseTransactionRejectsInvalidFrameNonceKeysBeforePoolPolicy(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := &types.FrameTransaction{
-				ChainID:   *chainID,
-				NonceKeys: []uint256.Int{{2}, {1}},
-				Frames:    []types.Frame{{Mode: types.FrameSender}},
+				ChainID: *chainID,
+				Nonce:   math.MaxUint64,
+				Frames:  []types.Frame{{Mode: types.FrameSender}},
 			}
 			var encoded bytes.Buffer
 			if tc.wrapped {
@@ -681,7 +682,7 @@ func TestParseTransactionRejectsInvalidFrameNonceKeysBeforePoolPolicy(t *testing
 			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, true /* wrappedWithBlobs */, nil)
 			require.ErrorIs(t, err, ErrParseTxn)
 			require.NotErrorIs(t, err, ErrRejected)
-			require.ErrorContains(t, err, "nonce keys not strictly increasing")
+			require.ErrorContains(t, err, "nonce has max value")
 			require.Empty(t, slot.BlobBundles)
 		})
 	}

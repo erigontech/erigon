@@ -569,7 +569,9 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
-	if debug || trace || dbg.TraceDynamicGas {
+	// Contract proofs need runTraced even with tracing disabled. The generated
+	// loop executes some opcodes inline without consulting the restricted jump table.
+	if debug || trace || dbg.TraceDynamicGas || evm.pure {
 		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
 	}
 	return evm.run(&contract, gas, input, readOnly, false, false)
@@ -729,7 +731,8 @@ run:
 			var dynamicCost mdgas.MdGasCost
 			dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
 			if err != nil {
-				if !errors.Is(err, ErrOutOfGas) {
+				// Proof target checks run before the call's gas is calculated.
+				if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 					err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 				}
 				return nil, callContext.Gas(), mdgas.MdGasUsage{}, err

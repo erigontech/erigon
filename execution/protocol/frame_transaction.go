@@ -50,46 +50,16 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		return nil, err
 	}
 	sender := accounts.InternAddress(tx.SenderAddress)
-	nonce, err := st.state.GetNonce(sender)
-	if err != nil {
-		return nil, err
-	}
-	if !tx.UsesLegacyNonce() {
-		// EIP-8250 requires the manager to be predeployed. Otherwise nonce writes
-		// create an empty account that finalization deletes, allowing replay.
-		exists, err := st.state.Exist(accounts.InternAddress(types.FrameNonceManager))
+	if st.msg.CheckNonce() {
+		nonce, err := st.state.GetNonce(sender)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			return nil, errors.New("nonce manager does not exist")
-		}
-	}
-	if st.msg.CheckNonce() && tx.UsesLegacyNonce() {
 		if nonce < tx.Nonce {
 			return nil, &nonceError{ErrNonceTooHigh, sender, tx.Nonce, nonce}
 		}
 		if nonce > tx.Nonce {
 			return nil, &nonceError{ErrNonceTooLow, sender, tx.Nonce, nonce}
-		}
-	} else if st.msg.CheckNonce() {
-		for _, key := range tx.NonceKeys {
-			sequence, err := st.state.GetState(accounts.InternAddress(types.FrameNonceManager), accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key)))
-			if err != nil {
-				return nil, err
-			}
-			if tx.UsesSingleUseNonce() {
-				if !sequence.IsZero() {
-					return nil, fmt.Errorf("%w: single-use key %s is already used", ErrNonceTooLow, key.String())
-				}
-				continue
-			}
-			if sequence.LtUint64(tx.Nonce) {
-				return nil, fmt.Errorf("%w: key %s, tx: %d state: %s", ErrNonceTooHigh, key.String(), tx.Nonce, sequence.String())
-			}
-			if sequence.GtUint64(tx.Nonce) {
-				return nil, fmt.Errorf("%w: key %s, tx: %d state: %s", ErrNonceTooLow, key.String(), tx.Nonce, sequence.String())
-			}
 		}
 	}
 	baseFee, blobBaseFee := st.evm.Context.BaseFee, st.evm.Context.BlobBaseFee
@@ -110,13 +80,12 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 	snapshot := st.state.PushSnapshot()
 	defer st.state.PopSnapshot(snapshot)
 	ctx := st.state.NewFrameContext(tx, budget.MaxCost)
-	ctx.LegacyNonce = nonce
 	st.evm.FrameContext = ctx
 	defer func() {
 		st.evm.FrameContext = nil
 		// Transaction rejection and mempool simulation undo every frame's changes.
-		// A failure within an accepted transaction uses a frame, atomic batch or
-		// ASSERT body snapshot, preserving changes before that boundary.
+		// A failure within an accepted transaction rolls back to the start of
+		// the frame or its atomic batch.
 		if err != nil || validation != nil {
 			st.state.RevertToSnapshot(snapshot, err)
 		}
@@ -139,15 +108,8 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 			tracer.EmitExit(0, nil, gasUsed, vm.VMErrorFromErr(traceErr), err != nil)
 		}()
 	}
-	hasAssertions := len(tx.Frames) > 0 && tx.Frames[len(tx.Frames)-1].Mode == types.FrameAssert
 	var lastErr error
 	batchStart, batchSnapshot := -1, -1
-	bodyStart, bodySnapshot := -1, -1
-	defer func() {
-		if bodySnapshot >= 0 {
-			st.state.PopSnapshot(bodySnapshot)
-		}
-	}()
 	for i := 0; i < len(tx.Frames); i++ {
 		frame := &tx.Frames[i]
 		ctx.Index = i
@@ -188,9 +150,9 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 			ctx.Receipts[i].Logs = st.state.LogsSince(logStart)
 		} else {
 			lastErr = frameErr
-			// A failed VERIFY rejects the transaction. Other failures affect the
+			// A failed VERIFY or PROOF rejects the transaction. Other failures affect the
 			// receipts and the rollback boundary without invalidating the transaction.
-			if frame.Mode == types.FrameVerify {
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
 				return nil, fmt.Errorf("verification frame %d failed: %w", i, frameErr)
 			}
 		}
@@ -205,24 +167,6 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 				return nil, nil
 			}
 		}
-		if frame.Mode == types.FrameAssert && frameErr != nil {
-			if bodySnapshot < 0 {
-				return nil, errors.New("frame transaction without payment approval")
-			}
-			// Assertions preserve the complete payment-approval frame, including
-			// its state changes after APPROVE returns from a nested call.
-			st.state.RevertToSnapshot(bodySnapshot, frameErr)
-			// Revert removes the snapshot. Clear its reusable ID so deferred
-			// cleanup cannot pop a later snapshot.
-			bodySnapshot = -1
-			for j := bodyStart; j <= i; j++ {
-				ctx.Receipts[j].Logs = nil
-			}
-			for j := i + 1; j < len(tx.Frames); j++ {
-				st.skipFrame(j)
-			}
-			break
-		}
 		if batchStart >= 0 {
 			if frameErr != nil {
 				// The journal restores state-gas charges, including refills to earlier
@@ -234,16 +178,14 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 				// The first frame without the flag is still part of this batch.
 				for tx.Frames[i].Flags&types.FrameAtomicBatch != 0 {
 					i++
-					st.skipFrame(i)
+					ctx.Receipts[i].Status = types.ReceiptStatusSkipped
+					st.evm.TraceSkippedFrame(i)
 				}
 			}
 			if frameErr != nil || frame.Flags&types.FrameAtomicBatch == 0 {
 				st.state.PopSnapshot(batchSnapshot)
 				batchStart, batchSnapshot = -1, -1
 			}
-		}
-		if hasAssertions && bodySnapshot < 0 && !ctx.Payer.IsNil() {
-			bodyStart, bodySnapshot = i+1, st.state.PushSnapshot()
 		}
 	}
 	if ctx.Payer.IsNil() {
@@ -300,9 +242,4 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		st.evm.Context.PostApplyMessage(st.state, sender, st.evm.Context.Coinbase, result, rules)
 	}
 	return result, nil
-}
-
-func (st *TxnExecutor) skipFrame(index int) {
-	st.evm.FrameContext.Receipts[index].Status = types.ReceiptStatusSkipped
-	st.evm.TraceSkippedFrame(index)
 }
