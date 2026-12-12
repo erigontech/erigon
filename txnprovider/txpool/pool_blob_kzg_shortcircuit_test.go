@@ -897,6 +897,58 @@ func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 	}
 }
 
+func TestSkippedPenaltyKeepsValidatedAccountState(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 1
+	blobSender, overLimit, unfunded := common.Address{1}, common.Address{2}, common.Address{5}
+	chain := seedRemoteNonceChain(t, pool, overLimit, 4)
+	bad := badCopyOfPooledBlob(t, pool, blobSender, 11)
+	pool.blockGasLimit.Store(bad.GetGas() - 1)
+	replacement := makeBlobSlot(12, false)
+	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+	later := makeBlobSlot(13, false)
+	later.Txn.(*types.BlobTx).GasLimit = 100_000
+
+	// The first penalty leaves the sender over its limit. Whether the second
+	// penalty applies depends on the replacement decision at insertion.
+	var slots TxnSlots
+	slots.Append(newTestSenderTxnSlot(t, overLimit, 4), overLimit[:], false)
+	slots.Append(&replacement, blobSender[:], false)
+	slots.Append(bad, blobSender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, overLimit, 5), overLimit[:], false)
+	slots.Append(&later, unfunded[:], false)
+	// Before Prague the SetCode rejection precedes the sender slot check.
+	slots.Append(remoteSetCodeTxn(t, 6, 1), overLimit[:], false)
+	peer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
+	other := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
+	batch, err := pool.prepareTxns(ctx, slots, []remoteSource{other, other, peer, peer, other, other})
+	require.NoError(t, err)
+	admit := func() error {
+		return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
+			if err := pool.validateTxns(&batch, view); err != nil {
+				return err
+			}
+			// The coherent cache can publish a new balance into the open view.
+			// The blob failed validation, so its proof has not been checked.
+			require.Equal(t, txpoolcfg.InsufficientFunds, batch.txns[4].reason)
+			pool._stateCache.OnNewBlock(newBlockChangeForAccounts(common.Hash{1}, 0, unfunded))
+			_, err := pool.addTxns(view, &batch, false)
+			return err
+		})
+	}
+	require.ErrorIs(t, admit(), errPreparationRequired)
+	require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
+	require.NoError(t, admit())
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.Spammer, txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt,
+		txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.InsufficientFunds, txpoolcfg.TypeNotActivated,
+	}, batch.reasons())
+	require.Equal(t, 2, pool.all.count(chain[0].SenderID))
+	require.NotContains(t, pool.byHash, string(later.IDHash[:]))
+}
+
 func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

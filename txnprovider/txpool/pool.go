@@ -1389,7 +1389,9 @@ func poolIntrinsicGas(txn types.Transaction, isSelfTransfer, isShanghai, isPragu
 	})
 }
 
-func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admissionView, unwinding bool) (txpoolcfg.DiscardReason, error) {
+func (p *TxPool) validateOrdinaryTxn(a *txnAdmission, view *admissionView, unwinding bool) (txpoolcfg.DiscardReason, error) {
+	txn, isLocal := a.txn, a.local
+	a.checkedAccountSlots = false
 	isEIP3860 := p.isShanghai()
 	isPrague := p.isPrague()
 	isAmsterdam := p.isAmsterdam()
@@ -1466,16 +1468,9 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 	// An unwind can return a transaction when the sender is already above its
 	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
 	// transactions and leave others queued behind the missing nonce.
-	all, byHash := view.indexes(p)
-	if !unwinding && !isLocal {
-		penalty := view.bySender[txn.SenderID]
-		slots := all.count(txn.SenderID) - penalty.count
-		if uint64(slots) > p.cfg.AccountSlots && !penalty.retains(byHash[string(txn.IDHash[:])]) {
-			if txn.Traced {
-				p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
-			}
-			return txpoolcfg.Spammer, nil
-		}
+	a.checkedAccountSlots = !unwinding && !isLocal
+	if a.checkedAccountSlots && p.exceedsAccountSlots(txn, view) {
+		return txpoolcfg.Spammer, nil
 	}
 
 	// Check nonce and balance
@@ -1506,6 +1501,7 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		if blocksECDSATxns {
 			return txpoolcfg.InvalidSender, nil
 		}
+		all, _ := view.indexes(p)
 		penalty := view.bySender[txn.SenderID]
 		if !penalty.retains(all.get(txn.SenderID, txn.Nonce)) {
 			if all.count(txn.SenderID) > penalty.count {
@@ -1520,6 +1516,19 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		return p.validateBlobTxn(txn, isLocal, view), nil
 	}
 	return txpoolcfg.Success, nil
+}
+
+func (p *TxPool) exceedsAccountSlots(txn *TxnSlot, view *admissionView) bool {
+	all, byHash := view.indexes(p)
+	penalty := view.bySender[txn.SenderID]
+	slots := all.count(txn.SenderID) - penalty.count
+	if uint64(slots) <= p.cfg.AccountSlots || penalty.retains(byHash[string(txn.IDHash[:])]) {
+		return false
+	}
+	if txn.Traced {
+		p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
+	}
+	return true
 }
 
 // validateBlobTxn reads pooled transactions to check blob limits, so the caller must hold p.lock.
@@ -1886,6 +1895,7 @@ type txnAdmission struct {
 	fixedReason          txpoolcfg.DiscardReason // sidecar failure or SkippedAfterKZGFailure, preserved across retries
 	conditionalReason    txpoolcfg.DiscardReason // extra preparation result used only if the input qualifies at insertion
 	local                bool
+	checkedAccountSlots  bool // whether this pass reached the sender slot check
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	prepareExtra         bool // check a rejected input in case it is pooled or becomes eligible at insertion
 	pooledAtPrecheck     bool // the remote blob's original survives earlier planned penalties
@@ -2309,7 +2319,7 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 		}
 		return nil
 	}
-	reason, err := p.validateOrdinaryTxn(a.txn, a.local, view, unwinding)
+	reason, err := p.validateOrdinaryTxn(a, view, unwinding)
 	if err != nil {
 		if reason != txpoolcfg.ErrGetSenderInfo {
 			return err
@@ -2562,12 +2572,19 @@ func (p *TxPool) chainDB() (kv.TemporalRoDB, kvcache.Cache) {
 // Conditional preparation has already recovered signers and checked sidecars
 // for inputs that can qualify once the actual evictions are known.
 func (p *TxPool) recheckAfterSkippedPenalty(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
-	// Even a rejection such as insufficient funds can change. The slot
-	// check comes first and may now trigger a sender penalty.
 	if a.fixedReason != txpoolcfg.NotSet || a.reason == txpoolcfg.SkippedAfterKZGFailure {
 		return nil
 	}
 	a.evictions = nil
+	// A skipped eviction can turn a later rejection into Spammer, but it cannot
+	// fund an account or restore a spent nonce. A fresh account read could make
+	// an unprepared input eligible after insertion has already applied penalties.
+	if a.reason != txpoolcfg.NotSet && !a.mayQualifyAfterSkippedPenalty() {
+		if a.checkedAccountSlots && p.exceedsAccountSlots(a.txn, view) {
+			a.reason = txpoolcfg.Spammer
+		}
+		return nil
+	}
 	if err := p.precheckCandidate(a, batch, view); err != nil {
 		return err
 	}
@@ -4011,7 +4028,8 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 		isLocalTx := immediate.IsLocal[i]
 		txn.SenderID, txn.Traced = p.senders.getOrCreateID(addr, p.logger)
 
-		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, &view, false)
+		a := txnAdmission{txn: txn, local: isLocalTx}
+		reason, err := p.validateOrdinaryTxn(&a, &view, false)
 		if err != nil {
 			return frameRevalidationBatch{}, err
 		}
@@ -4024,7 +4042,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 			continue
 		}
 		p.recoverAuthorizations(txn)
-		txns = append(txns, txnAdmission{txn: txn, local: isLocalTx})
+		txns = append(txns, a)
 	}
 
 	if _, err := p.addTxns(cacheView, &admissionBatch{txns: txns, cellsByHash: cells}, true); err != nil {

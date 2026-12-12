@@ -2023,7 +2023,7 @@ func TestShanghaiValidateTxn(t *testing.T) {
 			view, err := cache.View(ctx, tx)
 			asrt.NoError(err)
 			pool.blockGasLimit.Store(30_000_000)
-			reason, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
+			reason, err := pool.validateOrdinaryTxn(&txnAdmission{txn: txn}, &admissionView{state: view}, false)
 			asrt.NoError(err)
 
 			if reason != test.expected {
@@ -2163,7 +2163,7 @@ func TestSetCodeTxnValidationWithLargeAuthorizationValues(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	result, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
+	result, err := pool.validateOrdinaryTxn(&txnAdmission{txn: txn}, &admissionView{state: view}, false)
 	require.NoError(t, err)
 	assert.Equal(t, txpoolcfg.Success, result)
 }
@@ -2199,7 +2199,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	reason, err := pool.validateOrdinaryTxn(txn, true, &admissionView{state: view}, false)
+	reason, err := pool.validateOrdinaryTxn(&txnAdmission{txn: txn, local: true}, &admissionView{state: view}, false)
 	require.Error(t, err)
 	require.Equal(t, txpoolcfg.ErrGetSenderInfo, reason)
 	require.ErrorContains(t, err, "validateTx: sender info")
