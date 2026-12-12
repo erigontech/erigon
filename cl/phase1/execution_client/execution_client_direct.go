@@ -166,7 +166,7 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
 		return nil, err
 	}
-	if _, err := cc.updateForkChoice(ctx, finalized, safe, head); err != nil {
+	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
 		return nil, err
 	}
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
@@ -180,10 +180,11 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 	return encodeDirectPayloadID(id), nil
 }
 
-// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
-// the chain up to it.
-func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, _ clparams.StateVersion) (bool, error) {
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
+// ForkChoiceUpdateHead reports whether the execution layer has validated the chain
+// through the requested block. It can confirm a canonical block below the finalized
+// height without moving the current head.
+func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
 	if err != nil {
 		return false, err
 	}
@@ -206,7 +207,7 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, final
 	}
 }
 
-func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
+func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (execmodule.ForkChoiceResult, error) {
 	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
 	if err != nil {
 		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
@@ -215,7 +216,23 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		return result, errors.New("bad block as forkchoice")
+		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
+			return result, errors.New("bad block as forkchoice")
+		}
+
+		parent := result.RejectedHeaders.ParentHash
+		var latestValidHash *common.Hash
+		// A matching LatestValidHash confirms the parent. Otherwise, check again
+		// because execution may have validated the parent since caching the rejection.
+		if result.LatestValidHash == parent {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
+		} else {
+			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
+		}
+		if err != nil {
+			return result, err
+		}
+		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}

@@ -19,6 +19,7 @@ package execution_client
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,11 +34,117 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		config                 *chain.Config
+		engine                 rules.Engine
+		parentValidAtRejection bool
+		wantZeroHash           bool
+	}{
+		{
+			name:                   "known proof-of-stake parent",
+			config:                 chain.AllProtocolChanges,
+			engine:                 merge.NewFaker(ethash.NewFaker()),
+			parentValidAtRejection: true,
+		},
+		{
+			name:         "proof-of-work parent validated after cleanup",
+			config:       chain.TestChainBerlinConfig,
+			engine:       ethash.NewFaker(),
+			wantZeroHash: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			resume := make(chan struct{})
+			engine := &execmoduletester.RejectingHeaderEngine{Engine: tc.engine, Resume: resume}
+			m := execmoduletester.New(t, execmoduletester.WithChainConfig(tc.config), execmoduletester.WithEngine(engine))
+			blocks, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			parent, rejected, head := blocks.Blocks[0], blocks.Blocks[1], blocks.Blocks[2]
+			_, err = m.InsertBlocks(ctx, blocks.Blocks)
+			require.NoError(t, err)
+			validateParent := func() {
+				result, err := m.UpdateForkChoice(ctx, parent.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+				m.ExecModule.WaitIdle(ctx)
+			}
+			if tc.parentValidAtRejection {
+				validateParent()
+			}
+
+			engine.RejectedHash = rejected.Hash()
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 0)
+			client, err := NewExecutionClientDirect(reader, nil)
+			require.NoError(t, err)
+			client.EnableFastConfirmation = true
+			update := func(ctx context.Context, hash common.Hash) error {
+				_, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
+				return err
+			}
+			deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, update(deadline, head.Hash()), ErrForkChoiceUpdateTimeout)
+			release()
+			m.ExecModule.WaitIdle(ctx)
+
+			branch := [...]common.Hash{head.Hash(), rejected.Hash()}
+			for _, hash := range branch {
+				header, err := reader.HeaderByHash(ctx, hash)
+				require.NoError(t, err)
+				require.Nil(t, header)
+			}
+			result, err := reader.UpdateForkChoiceResult(ctx, head.Hash(), common.Hash{}, common.Hash{})
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
+			m.ExecModule.WaitIdle(ctx)
+			if tc.parentValidAtRejection {
+				require.Equal(t, parent.Hash(), result.LatestValidHash)
+			} else {
+				require.Zero(t, result.LatestValidHash)
+				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
+				m.ExecModule.WaitIdle(ctx)
+				validateParent()
+			}
+
+			readErr := errors.New("parent header read failed")
+			failingModule := headerErrorExecutionModule{ExecutionModule: m.ExecModule, err: readErr}
+			client.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, failingModule, 0)
+			err = update(ctx, head.Hash())
+			require.ErrorIs(t, err, readErr)
+			require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			var invalid *InvalidPayloadError
+			require.NotErrorAs(t, err, &invalid)
+			m.ExecModule.WaitIdle(ctx)
+
+			client.chainRW = reader
+			for _, hash := range branch {
+				require.ErrorAs(t, update(ctx, hash), &invalid)
+				if tc.wantZeroHash {
+					require.Zero(t, invalid.LatestValidHash)
+				} else {
+					require.Equal(t, parent.Hash(), invalid.LatestValidHash)
+				}
+				m.ExecModule.WaitIdle(ctx)
+			}
+		})
+	}
+}
 
 type newPayloadModuleStub struct {
 	execmodule.ExecutionModule
