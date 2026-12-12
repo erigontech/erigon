@@ -648,6 +648,11 @@ func resolveExecTarget(block, limit, execProgress, sendersProgress uint64) (targ
 			target = to
 		}
 	}
+	// Exec stops at the Senders stage whatever it was asked for, and it stops
+	// without saying so. A target above that bound therefore becomes a batch
+	// that executes nothing, and a caller looping until it is reached never
+	// finishes.
+	target = min(target, sendersProgress)
 	return target, !(target > 0 && target <= execProgress)
 }
 
@@ -853,7 +858,7 @@ func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error
 	block, hasWork = resolveExecTarget(block, limit, execProgress, sendersProgress)
 	if !hasWork {
 		logger.Info("stage_exec: target block already reached, nothing to do",
-			"block", block, "stage.progress", execProgress)
+			"block", block, "stage.progress", execProgress, "senders.progress", sendersProgress)
 		tx.Rollback()
 		tx = nil
 		return nil

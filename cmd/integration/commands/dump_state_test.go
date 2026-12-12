@@ -589,6 +589,11 @@ func TestResolveExecTarget(t *testing.T) {
 		{name: "explicit block below the limit wins", block: 105, limit: 50, execProgress: 100, sendersProgress: 200, wantTarget: 105, wantWork: true},
 		{name: "limit below an explicit block wins", block: 190, limit: 5, execProgress: 100, sendersProgress: 200, wantTarget: 105, wantWork: true},
 		{name: "block past senders is clamped by limit", block: 900, limit: 5, execProgress: 100, sendersProgress: 200, wantTarget: 105, wantWork: true},
+		// Exec cannot pass the Senders stage, so a target beyond it is not work:
+		// accepting one leaves the caller's loop asking for a block exec is never
+		// allowed to reach.
+		{name: "block past senders is clamped without a limit", block: 900, execProgress: 100, sendersProgress: 200, wantTarget: 200, wantWork: true},
+		{name: "block past senders with exec at senders leaves nothing to do", block: 900, execProgress: 200, sendersProgress: 200, wantTarget: 200},
 		{name: "exec at senders leaves nothing to do", limit: 10, execProgress: 200, sendersProgress: 200, wantTarget: 200},
 		{name: "exec past senders leaves nothing to do", limit: 10, execProgress: 300, sendersProgress: 200, wantTarget: 200},
 		{name: "explicit block already reached", block: 50, execProgress: 100, sendersProgress: 200, wantTarget: 50},
