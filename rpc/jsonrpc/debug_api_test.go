@@ -1148,13 +1148,14 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	s.WriteObjectStart()
 	s.Field("txHash")
 	s.WriteString("0xdeadbeef")
-	err := rpc.WriteFieldOrErrorMessage(s, "result", func(*jsonstream.Stream) error {
+	err := rpc.WriteFieldOrRewind(s, "result", func(*jsonstream.Stream) error {
 		s.WriteObjectStart()
 		s.Field("from")
 		s.WriteString("0xabcd")
 		return errors.New("partial write error")
 	})
 	require.Error(t, err)
+	s.Field("error").WriteString(err.Error())
 	s.WriteObjectEnd()
 
 	s.WriteArrayEnd()
