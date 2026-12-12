@@ -782,6 +782,9 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 	if !r.any() {
 		return nil, nil, nil
 	}
+	if r.history.needMerge && !r.index.needMerge {
+		r.index = r.history
+	}
 	var indexIn, historyIn *FilesItem
 	var comp *seg.Compressor
 	var datPath, idxPath string

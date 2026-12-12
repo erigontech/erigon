@@ -39,6 +39,7 @@ type BeaconStateUpgradable interface {
 	UpgradeToElectra() error
 	UpgradeToFulu() error
 	UpgradeToGloas() error
+	UpgradeToHeze() error
 }
 
 type BeaconStateExtension interface {
@@ -47,6 +48,8 @@ type BeaconStateExtension interface {
 	InitiateBuilderExit(builderIndex uint64)
 	GetActiveValidatorsIndices(epoch uint64) (indicies []uint32)
 	GetTotalActiveBalance() uint64
+	CachedTargetBalances() (previous, current uint64, ok bool)
+	SetCachedTargetBalances(previous, current uint64)
 	ComputeCommittee(indicies []uint32, slot uint64, index, count uint64) ([]uint32, error)
 	GetBeaconProposerIndex() (uint64, error)
 	GetBeaconProposerIndices(epoch uint64) ([]uint64, error)
@@ -131,6 +134,7 @@ type BeaconStateMutator interface {
 	SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error
 	SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error
 	SetValidatorBalance(index int, balance uint64) error
+	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
 	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)

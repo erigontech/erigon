@@ -316,11 +316,11 @@ func EmbeddedServices(ctx context.Context,
 	case stateCacheCfg.CacheSize > 0:
 		// Remote RPCDaemon: use coherent cache fed by StateChanges stream.
 		stateCache = kvcache.New(stateCacheCfg)
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	default:
 		stateCache = kvcache.NewSnapshotBatchCache()
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	}
-
-	subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 
 	directClient := direct.NewEthBackendClientDirect(ethBackendServer)
 

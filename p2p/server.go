@@ -114,6 +114,7 @@ type Server struct {
 	delpeer                 chan peerDrop
 	checkpointPostHandshake chan *conn
 	checkpointAddPeer       chan *conn
+	replacementReady        chan *conn
 
 	// State of run loop and listenLoop.
 	inboundHistory expHeap
@@ -418,6 +419,7 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	srv.delpeer = make(chan peerDrop)
 	srv.checkpointPostHandshake = make(chan *conn)
 	srv.checkpointAddPeer = make(chan *conn)
+	srv.replacementReady = make(chan *conn)
 	srv.addtrusted = make(chan *enode.Node)
 	srv.removetrusted = make(chan *enode.Node)
 	srv.peerOp = make(chan peerOpFunc)
@@ -729,7 +731,24 @@ func (srv *Server) run() {
 		peers        = make(map[enode.ID]*Peer)
 		inboundCount = 0
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		// Connections waiting for the peer they supersede to be removed.
+		superseding = make(map[enode.ID]*conn)
+		// Replacements whose old peer has left peers; each keeps a MaxPeers slot.
+		waiting = 0
 	)
+	addPeer := func(c *conn) error {
+		if err := srv.postHandshakeChecks(peers, inboundCount, waiting, c); err != nil {
+			return err
+		}
+		p := srv.launchPeer(c, c.pubkey)
+		peers[c.node.ID()] = p
+		srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
+		srv.dialsched.peerAdded(c)
+		if p.Inbound() {
+			inboundCount++
+		}
+		return nil
+	}
 	// Put trusted nodes into a map to speed up checks.
 	// Trusted peers are loaded on startup or added via AddTrustedPeer RPC.
 	for _, n := range srv.TrustedNodes {
@@ -785,18 +804,31 @@ running:
 		case c := <-srv.checkpointAddPeer:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
-			err := srv.postHandshakeChecks(peers, inboundCount, c)
-			if err == nil {
-				// The handshakes are done and it passed all checks.
-				p := srv.launchPeer(c, c.pubkey)
-				peers[c.node.ID()] = p
-				srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
-				srv.dialsched.peerAdded(c)
-				if p.Inbound() {
-					inboundCount++
-				}
+			id := c.node.ID()
+			c.set(trustedConn, trusted[id])
+			if superseding[id] != nil {
+				c.cont <- DiscAlreadyConnected
+				continue
 			}
-			c.cont <- err
+			if old := peers[id]; old != nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, waiting, old, c) {
+				superseding[id] = c
+				if c.is(inboundConn) {
+					inboundCount++ // reserve the slot until the old peer is removed
+				}
+				// The old peer reads the request only once its Add event is published.
+				go old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
+				continue
+			}
+			c.cont <- addPeer(c)
+
+		case c := <-srv.replacementReady:
+			delete(superseding, c.node.ID())
+			waiting--
+			if c.is(inboundConn) {
+				inboundCount--
+			}
+			c.set(trustedConn, trusted[c.node.ID()])
+			c.cont <- addPeer(c)
 
 		case pd := <-srv.delpeer:
 			// A peer disconnected.
@@ -806,6 +838,22 @@ running:
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
 				inboundCount--
+			}
+			if c, ok := superseding[pd.ID()]; ok {
+				waiting++
+				// Subscribers track peers by node ID, so the replacement waits
+				// until the Drop event of the peer it replaces is published.
+				go func() {
+					select {
+					case <-pd.dropped:
+					case <-srv.quit:
+						return
+					}
+					select {
+					case srv.replacementReady <- c:
+					case <-srv.quit:
+					}
+				}()
 			}
 		case <-logTimer.C:
 			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
@@ -823,6 +871,9 @@ running:
 	if srv.discv5 != nil {
 		srv.discv5.Close()
 	}
+	for _, c := range superseding {
+		c.cont <- errServerStopped
+	}
 	// Disconnect all peers.
 	for _, p := range peers {
 		p.Disconnect(NewPeerError(PeerErrorDiscReason, DiscQuitting, nil, "Server.run() spindown"))
@@ -837,9 +888,31 @@ running:
 	}
 }
 
-func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+// dialledByLowerID reports whether c was dialled by whichever of the two nodes
+// has the lower ID. Both ends of a pair decide alike, so when they dial each
+// other at once they keep the same connection.
+func (srv *Server) dialledByLowerID(c *conn) bool {
+	local, remote := srv.localnode.ID(), c.node.ID()
+	if c.is(inboundConn) {
+		return bytes.Compare(remote[:], local[:]) < 0
+	}
+	return bytes.Compare(local[:], remote[:]) < 0
+}
+
+// canReplace reports whether c passes the admission checks once old is removed.
+func (srv *Server) canReplace(peers map[enode.ID]*Peer, inboundCount, waiting int, old *Peer, c *conn) bool {
+	id := c.node.ID()
+	delete(peers, id)
+	defer func() { peers[id] = old }()
+	if old.Inbound() {
+		inboundCount--
+	}
+	return srv.postHandshakeChecks(peers, inboundCount, waiting, c) == nil
+}
+
+func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount, waiting int, c *conn) error {
 	switch {
-	case !c.is(trustedConn) && len(peers) >= srv.MaxPeers:
+	case !c.is(trustedConn) && len(peers)+waiting >= srv.MaxPeers:
 		return DiscTooManyPeers
 	case !c.is(trustedConn) && c.is(inboundConn) && inboundCount >= srv.maxInboundConns():
 		return DiscTooManyPeers
@@ -1104,6 +1177,7 @@ func (srv *Server) runPeer(p *Peer) {
 		RemoteAddress: p.RemoteAddr().String(),
 		LocalAddress:  p.LocalAddr().String(),
 	})
+	close(p.dropped)
 }
 
 // NodeInfo represents a short summary of the information known about the host.

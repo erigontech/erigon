@@ -81,8 +81,17 @@ type ForkChoiceResult struct {
 	LatestValidHash common.Hash
 	ValidationError string
 	MissingHash     common.Hash
+	RejectedHeaders *RejectedHeaders
 	// UpdateInProgress distinguishes admitted asynchronous work from a Busy rejection.
 	UpdateInProgress bool
+}
+
+// RejectedHeaders lists consecutive block hashes from the requested head back to the
+// header that failed verification. ParentHash identifies the failed header's parent,
+// which may still be awaiting validation.
+type RejectedHeaders struct {
+	Hashes     []common.Hash
+	ParentHash common.Hash
 }
 
 // ForkChoiceState is the native return type for GetForkChoice.
@@ -139,9 +148,18 @@ type ExecutionModule interface {
 	// rejection (e.g. ExecutionStatusTooFarAway).
 	InsertBlocks(ctx context.Context, blocks []*types.Block) (ExecutionStatus, error)
 
+	// InsertBlockWithCheck runs check under the execution semaphore before any state changes.
+	// If check returns an error, the block is left untouched and the caller receives that error.
+	InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (ExecutionStatus, error)
+
 	AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery)
 
 	// --- Chain validation -------------------------------------------------
+
+	// ScheduleBadBlockPurge queues removal of a single noncanonical block. Call it only after
+	// verifying the block hash and finding an error in the block itself. A full queue or shutdown
+	// can skip cleanup. A later insertion can store the block again.
+	ScheduleBadBlockPurge(hash common.Hash, number uint64)
 
 	// ValidateChain validates the chain ending at block.
 	ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error)
@@ -161,7 +179,11 @@ type ExecutionModule interface {
 	// with UpdateInProgress set so the caller can poll with GetForkChoice.
 	// TooFarAway reports state ahead of the blocks; the canonical chain up to
 	// headHash is already committed when it is returned.
-	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (ForkChoiceResult, error)
+	// Header rejection callbacks run under the execution semaphore before cleanup,
+	// even if the caller's deadline has passed. If the worker cannot read execution
+	// progress to check the failed header's parent, callbacks receive the rejection
+	// and a waiting caller receives the read error.
+	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, reportRejected ...func(ForkChoiceResult)) (ForkChoiceResult, error)
 
 	// GetForkChoice returns the current fork choice state (head, safe,
 	// finalized).

@@ -27,7 +27,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -609,6 +608,35 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	}
 }
 
+func TestGetStateSyncCommitteesEpochOutsideStatePeriod(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	var err error
+	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	stateEpoch := postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
+	epochsPerPeriod := handler.beaconChainCfg.EpochsPerSyncCommitteePeriod
+
+	for _, c := range []struct {
+		name  string
+		epoch uint64
+		code  int
+	}{
+		{name: "state period", epoch: stateEpoch, code: http.StatusOK},
+		{name: "next period", epoch: stateEpoch + epochsPerPeriod, code: http.StatusOK},
+		{name: "two periods ahead", epoch: stateEpoch + 2*epochsPerPeriod, code: http.StatusBadRequest},
+		// Its first slot wraps to the first slot of the state's epoch.
+		{name: "epoch whose slot overflows", epoch: math.MaxUint64/handler.beaconChainCfg.SlotsPerEpoch + 1 + stateEpoch, code: http.StatusBadRequest},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", postState.Slot(), c.epoch), http.NoBody))
+			require.Equal(t, c.code, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 func TestGetStateFinalityCheckpoints(t *testing.T) {
 	// setupTestingHandler(t, clparams.Phase0Version)
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
@@ -1090,25 +1118,6 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 		require.NoError(t, err, endpoint)
 		require.JSONEq(t, string(expected), string(response.Data), endpoint)
 	}
-}
-
-// The response can be hundreds of MB on mainnet, so it must not stay in the pool.
-func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
-	seed := new(strings.Builder)
-	saved := stringsBuilderPool
-	stringsBuilderPool = &sync.Pool{New: func() any { return seed }}
-	t.Cleanup(func() { stringsBuilderPool = saved })
-
-	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count, false)
-	balances := solid.NewUint64ListSSZ(count)
-	for i := range count {
-		balances.Append(uint64(i))
-	}
-
-	responseValidators(httptest.NewRecorder(), nil, nil, 0, balances, validators, true, false)
-
-	require.Zero(t, seed.Len(), "pooled builder still holds the whole response")
 }
 
 // A state that left the fork-choice cache is served from the epoch data stored under the

@@ -426,18 +426,22 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	} else {
 		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, args.Genesis.Config)
 	}
-	if pool := ethBackend.TxPool(); pool != nil {
+	pool := ethBackend.TxPool()
+	if pool != nil {
 		blockReader, _ := ethBackend.BlockIO()
 		mockCl.waitForTxPool = func(ctx context.Context, parentHash common.Hash) error {
 			return txpoolwait.WaitForParent(ctx, ethBackend.ChainDB(), blockReader, pool, parentHash)
 		}
 	}
 	if !args.NoEmptyBlock1 {
-		// build 1 empty block before proceeding to properly initialise everything
+		// Execute block 1 so tests start with post-genesis state.
 		_, err = mockCl.BuildCanonicalBlock(ctx)
 		if err != nil {
 			return EngineApiTester{}, fmt.Errorf("build initial empty block 1: %w", err)
 		}
+	}
+	if err := txpoolwait.WaitForStartup(ctx, pool, 5*time.Second); err != nil {
+		return EngineApiTester{}, err
 	}
 	// Cancel runs as the FIRST cleanup on Close (cleanups are LIFO, so this
 	// must be appended last) — that way ctx-watching background goroutines

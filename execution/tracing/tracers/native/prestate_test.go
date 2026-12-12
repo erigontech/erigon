@@ -74,11 +74,12 @@ func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 // fakeOpContext is a minimal tracing.OpContext carrying only a stack and the
 // executing contract address, as seen by OnOpcode.
 type fakeOpContext struct {
-	stack []uint256.Int
-	addr  accounts.Address
+	stack  []uint256.Int
+	addr   accounts.Address
+	memory []byte
 }
 
-func (c *fakeOpContext) MemoryData() []byte          { return nil }
+func (c *fakeOpContext) MemoryData() []byte          { return c.memory }
 func (c *fakeOpContext) StackData() []uint256.Int    { return c.stack }
 func (c *fakeOpContext) Gas() mdgas.MdGas            { return mdgas.MdGas{} }
 func (c *fakeOpContext) Caller() accounts.Address    { return c.addr }
@@ -87,6 +88,7 @@ func (c *fakeOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (c *fakeOpContext) CallInput() []byte           { return nil }
 func (c *fakeOpContext) Code() []byte                { return nil }
 func (c *fakeOpContext) CodeHash() accounts.CodeHash { return accounts.EmptyCodeHash }
+func (c *fakeOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // TestPrestateTracerOnOpcodeFaultedSkipsLookup verifies that an opcode invoked
 // with a non-nil err (fault path, e.g. out-of-gas at the opcode itself) does not

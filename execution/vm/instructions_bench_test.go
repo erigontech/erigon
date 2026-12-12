@@ -565,7 +565,7 @@ func BenchmarkContextAddress(b *testing.B) {
 	}{{"address", opAddress}, {"caller", opCaller}, {"origin", opOrigin}, {"coinbase", opCoinbase}} {
 		b.Run(tc.name, func(b *testing.B) {
 			evm := &EVM{TxContext: evmtypes.TxContext{Origin: address}, Context: evmtypes.BlockContext{Coinbase: address}}
-			scope := evm.getCallContext(*NewContract(address, address, uint256.Int{}), nil, mdgas.MdGas{})
+			scope := evm.getCallContext(NewContract(address, address, uint256.Int{}), nil, mdgas.MdGas{})
 			defer evm.putCallContext(scope)
 			b.ReportAllocs()
 			for b.Loop() {

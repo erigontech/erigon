@@ -18,6 +18,7 @@ package pool
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -28,7 +29,7 @@ const lifeSpan = 30 * time.Minute
 type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
 	recentlySeen sync.Map         // map from K to time.Time
-	lastPruned   time.Time
+	lastPruned   atomic.Pointer[time.Time]
 }
 
 func NewOperationPool[K comparable, T any](capacity int, matricName string) *OperationPool[K, T] {
@@ -42,21 +43,29 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 	}
 }
 
-func (o *OperationPool[K, T]) Insert(k K, operation T) {
+// A key inserted within lifeSpan is skipped, even if the pool has dropped it since.
+func (o *OperationPool[K, T]) Insert(k K, operation T) (stored bool) {
+	// LoadOrStore boxes the key and the value even when the key is present; Load does not.
 	if _, ok := o.recentlySeen.Load(k); ok {
-		return
+		return false
+	}
+	now := time.Now()
+	if _, loaded := o.recentlySeen.LoadOrStore(k, now); loaded {
+		return false
 	}
 	o.pool.Add(k, operation)
-	o.recentlySeen.Store(k, time.Now())
-	if time.Since(o.lastPruned) > lifeSpan {
-		o.recentlySeen.Range(func(k, v any) bool {
-			if time.Since(v.(time.Time)) > lifeSpan {
-				o.recentlySeen.Delete(k)
-			}
-			return true
-		})
-		o.lastPruned = time.Now()
+	if last := o.lastPruned.Load(); last == nil || now.Sub(*last) > lifeSpan {
+		pruned := now // a copy, so only a due prune allocates: &now would move now to the heap on every insert
+		if o.lastPruned.CompareAndSwap(last, &pruned) {
+			o.recentlySeen.Range(func(k, v any) bool {
+				if now.Sub(v.(time.Time)) > lifeSpan {
+					o.recentlySeen.Delete(k)
+				}
+				return true
+			})
+		}
 	}
+	return true
 }
 
 func (o *OperationPool[K, T]) DeleteIfExist(k K) (removed bool) {

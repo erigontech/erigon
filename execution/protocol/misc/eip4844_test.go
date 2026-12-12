@@ -25,6 +25,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
@@ -125,4 +126,90 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 	parent := &types.Header{ExcessBlobGas: &excess, BlobGasUsed: &used, BaseFee: uint256.NewInt(1_000_000_000)}
 	target := config.GetTargetBlobsPerBlock(headerTime) * params.GasPerBlob
 	require.Equal(t, excess+used-target, CalcExcessBlobGas(config, parent, headerTime))
+}
+
+func TestValidateBlobHashesNilActualMatchesEmptyExpected(t *testing.T) {
+	require.NoError(t, ValidateBlobHashes(1, []common.Hash{}, nil))
+	require.ErrorIs(t, ValidateBlobHashes(1, nil, nil), ErrNilBlobHashes)
+}
+
+func TestValidateBlobHashesMatchesValidateBlobs(t *testing.T) {
+	h1 := common.Hash{0x01, 1}
+	h2 := common.Hash{0x01, 2}
+	h3 := common.Hash{0x01, 3}
+	badVer := common.Hash{0x02, 1}
+
+	for _, tc := range []struct {
+		name     string
+		maxBlobs uint64
+		expected []common.Hash
+		actual   []common.Hash
+		want     error
+	}{
+		{name: "nil expected", maxBlobs: 2, expected: nil, actual: []common.Hash{h1}, want: ErrNilBlobHashes},
+		{name: "empty", maxBlobs: 2, expected: []common.Hash{}, actual: []common.Hash{}},
+		{name: "empty nil actual", maxBlobs: 2, expected: []common.Hash{}, actual: nil},
+		{name: "equal", maxBlobs: 2, expected: []common.Hash{h1, h2}, actual: []common.Hash{h1, h2}},
+		{name: "mismatch", maxBlobs: 2, expected: []common.Hash{h1, h2}, actual: []common.Hash{h1, h3}, want: ErrMismatchBlobHashes},
+		{name: "bad version", maxBlobs: 2, expected: []common.Hash{badVer, h1}, actual: []common.Hash{badVer, h1}, want: ErrInvalidVersionedHash},
+		{name: "bad version before mismatch", maxBlobs: 2, expected: []common.Hash{badVer, h2}, actual: []common.Hash{badVer, h1}, want: ErrMismatchBlobHashes},
+		{name: "bad version after mismatch", maxBlobs: 2, expected: []common.Hash{h2, badVer}, actual: []common.Hash{h1, badVer}, want: ErrMismatchBlobHashes},
+		{name: "fewer actual than expected", maxBlobs: 3, expected: []common.Hash{h1, h2}, actual: []common.Hash{h1}, want: ErrMismatchBlobHashes},
+		{name: "more actual than expected", maxBlobs: 3, expected: []common.Hash{h1}, actual: []common.Hash{h1, h2}, want: ErrMismatchBlobHashes},
+		{name: "more than maxBlobsPerBlock", maxBlobs: 2, expected: []common.Hash{h1, h2, h3}, actual: []common.Hash{h1, h2, h3}, want: ErrMaxBlobGasUsed},
+		{name: "more than maxBlobsPerBlock with mismatch", maxBlobs: 2, expected: []common.Hash{h1, h2, h1}, actual: []common.Hash{h1, h2, h3}, want: ErrMismatchBlobHashes},
+		{name: "more than maxBlobsPerBlock with bad version", maxBlobs: 2, expected: []common.Hash{h1, badVer, h3}, actual: []common.Hash{h1, badVer, h3}, want: ErrInvalidVersionedHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var txs []types.Transaction
+			switch len(tc.actual) {
+			case 0:
+			case 1:
+				txs = []types.Transaction{&types.BlobTx{BlobVersionedHashes: tc.actual}}
+			default:
+				txs = []types.Transaction{
+					&types.BlobTx{BlobVersionedHashes: tc.actual[:1]},
+					&types.BlobTx{BlobVersionedHashes: tc.actual[1:]},
+				}
+			}
+
+			got := ValidateBlobHashes(tc.maxBlobs, tc.expected, tc.actual)
+			fromTxs := ValidateBlobs(tc.maxBlobs, tc.expected, txs)
+			require.Equal(t, fromTxs, got)
+			if tc.want == nil {
+				require.NoError(t, got)
+				return
+			}
+			require.ErrorIs(t, got, tc.want)
+		})
+	}
+}
+
+func TestValidateBlobsMismatchAfterInvalidVersion(t *testing.T) {
+	hashes := []common.Hash{{0x02}, {0x01, 1}}
+	expected := []common.Hash{hashes[0], {0x01, 2}}
+	txs := []types.Transaction{&types.BlobTx{BlobVersionedHashes: hashes}}
+
+	hashErr, blockErr := validateBlobs(1, nil, expected, txs)
+	require.ErrorIs(t, hashErr, ErrMismatchBlobHashes)
+	require.ErrorIs(t, blockErr, ErrInvalidVersionedHash)
+}
+
+func TestValidatePayloadBlobsDoesNotAllocate(t *testing.T) {
+	first, second := common.Hash{0x01, 1}, common.Hash{0x01, 2}
+	txs := []types.Transaction{
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{first}},
+		&types.BlobTx{BlobVersionedHashes: []common.Hash{second}},
+	}
+	for name, expected := range map[string][]common.Hash{"SSZ": nil, "JSON": {first, second}} {
+		t.Run(name, func(t *testing.T) {
+			var hashErr, blockErr error
+			allocs := testing.AllocsPerRun(100, func() {
+				hashErr, blockErr = ValidatePayloadBlobs(chain.TestChainOsakaConfig, 0, GetBlobGasUsed(2), expected, txs)
+			})
+			require.NoError(t, hashErr)
+			require.NoError(t, blockErr)
+			require.Zero(t, allocs)
+		})
+	}
 }
