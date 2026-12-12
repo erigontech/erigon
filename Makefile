@@ -255,9 +255,9 @@ test-short: test-filtered
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
-## test-unwind:                       execution and storage suites across unwind modes
+## test-unwind:                       execution suites affected by commitment batching
 .PHONY: test-unwind
-test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop ./execution/notifications ./execution/state ./execution/commitment ./db/state ./db/state/execctx ./db/rawdb/rawtemporaldb
+test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop
 test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
 test-unwind:
 	$(GOTEST)
