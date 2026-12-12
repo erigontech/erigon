@@ -850,7 +850,7 @@ func TestTraceFilterRewardsCountTowardsLimit(t *testing.T) {
 	require.EqualError(t, err, newTraceBudget(context.Background(), limit).err().Error())
 }
 
-// Without a tracer, the call output still counts towards the limit.
+// Without a tracer, the call output still counts towards the limit, and every result of trace_callMany counts too.
 func TestTraceCallCountsOutputWithoutTracer(t *testing.T) {
 	m := execmoduletester.New(t)
 	const limit = 100_000
@@ -862,6 +862,16 @@ func TestTraceCallCountsOutputWithoutTracer(t *testing.T) {
 	for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
 		_, err := api.Call(t.Context(), TraceCallParam{To: &returner}, traceTypes, nil, &cfg, nil)
 		require.Equal(t, newTraceBudget(context.Background(), limit).err(), err, "trace_call %v", traceTypes)
+	}
+
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	for _, tc := range []struct {
+		calls int
+		err   error
+	}{{1_000, nil}, {2_000, newTraceBudget(context.Background(), limit).err()}} {
+		calls := "[" + strings.Repeat(`[{},[]],`, tc.calls-1) + `[{},[]]]`
+		_, err := api.CallMany(t.Context(), json.RawMessage(calls), &latest, nil, nil)
+		require.Equal(t, tc.err, err, "trace_callMany of %d empty calls", tc.calls)
 	}
 }
 

@@ -358,6 +358,9 @@ const stateDiffAccountSize = 336
 // stateDiffSlotSize is the most a changed storage slot of a stateDiff takes encoded.
 const stateDiffSlotSize = 227
 
+// traceResultSize is the encoded size of a call's result without its output, stateDiff, trace and vmTrace.
+const traceResultSize = 64
+
 // traceBudget bounds the traces one request holds in memory to --rpc.trace.limit bytes, counted about as the result
 // encodes them; gas does not bound them, since many cheap calls can copy the same large memory or code. The requests of
 // a batch count together with its trace answers (rpc.BufferedAnswer). A nil budget has no limit.
@@ -418,12 +421,14 @@ func (b *traceBudget) exceeded() bool {
 	return b.refused.Load() != nil
 }
 
-// check counts a call's output when no tracer counted it, and returns the limit error once the request is over the
-// limit.
+// check counts a call's result, and its output when no tracer counted it, and returns the limit error once the
+// request is over the limit.
 func (b *traceBudget) check(traced bool, output []byte) error {
+	n := traceResultSize
 	if !traced {
-		b.reserve(2 * len(output))
+		n += 2 * len(output)
 	}
+	b.reserve(n)
 	if b.exceeded() {
 		return b.err()
 	}
