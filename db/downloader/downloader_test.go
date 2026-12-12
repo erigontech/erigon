@@ -1136,7 +1136,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{})
+			return d.seedKeptSnapshot(batch.seedCtx, name)
 		})
 	}
 
@@ -1246,7 +1246,7 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1289,7 +1289,7 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
 	}
 
 	done := make(chan error, 1)
@@ -1347,80 +1347,33 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
 }
 
-func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
+// A kept snapshot without a .torrent gets metainfo built with the configured layout and piece
+// length, whatever its preverified infohash was built with.
+func TestKeptLocalSnapshotWithoutMetainfoUsesConfiguredMetainfo(t *testing.T) {
 	for _, hybrid := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hybrid=%v", hybrid), func(t *testing.T) {
-			testKeptLocalSnapshotWithoutMetainfoPieceLength(t, hybrid)
-		})
-	}
-}
-
-func testKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T, hybrid bool) {
-	setHybridTorrents(t, hybrid)
-	setPieceSize(t, 16<<20)
-	for _, tc := range []struct {
-		name            string
-		publishedHybrid bool
-		publishedPieces int64
-		wantPieceLength int64
-	}{
-		{"published v1 with 2 MiB pieces", false, 2 << 20, 2 << 20},
-		{"published v1 with the configured pieces", false, 16 << 20, 16 << 20},
-		{"published hybrid with 2 MiB pieces", true, 2 << 20, 2 << 20},
-		{"published hybrid with the configured pieces", true, 16 << 20, 16 << 20},
-		{"local data differs from the published file", false, 0, 16 << 20},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
 			require := require.New(t)
+			setHybridTorrents(t, hybrid)
+			setPieceSize(t, 16<<20)
 			d, _, name, path := newLocalSnapshotTest(t)
 			markInitialDownloadComplete(t, d)
-			preverified := snaptype.Hex2InfoHash("aa")
-			if tc.publishedPieces != 0 {
-				published, err := newMetaInfoFromFile(path, name, tc.publishedHybrid, tc.publishedPieces)
-				require.NoError(err)
-				preverified = published.HashInfoBytes()
-			}
+			published, err := newMetaInfoFromFile(path, name, false, 2<<20)
+			require.NoError(err)
 
-			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), preverified, name))
+			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
 
 			mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
 			require.NoError(err)
 			info, err := mi.UnmarshalInfo()
 			require.NoError(err)
-			require.EqualValues(tc.wantPieceLength, info.PieceLength)
+			require.EqualValues(16<<20, info.PieceLength)
+			require.Equal(hybrid, info.HasV2())
 			d.lock.RLock()
 			tor, registered := d.torrentsByName[name]
 			d.lock.RUnlock()
 			require.True(registered)
 			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
-			if tc.publishedPieces != 0 {
-				require.Equal(preverified, mi.HashInfoBytes())
-			} else {
-				require.Equal(hybrid, info.HasV2(), "no published layout matched, so the configured one is used")
-			}
 		})
-	}
-}
-
-func TestKeptLocalSnapshotPublishedWithDefaultPieceSize(t *testing.T) {
-	for _, configured := range []int64{2 << 20, 4 << 20} {
-		for _, publishedHybrid := range []bool{false, true} {
-			t.Run(fmt.Sprintf("configured=%d/hybrid=%v", configured, publishedHybrid), func(t *testing.T) {
-				require := require.New(t)
-				setHybridTorrents(t, true)
-				setPieceSize(t, configured)
-				d, _, name, path := newLocalSnapshotTest(t)
-				markInitialDownloadComplete(t, d)
-				published, err := newMetaInfoFromFile(path, name, publishedHybrid, downloadercfg.DefaultPieceSize)
-				require.NoError(err)
-
-				require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
-
-				mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
-				require.NoError(err)
-				require.Equal(published.HashInfoBytes(), mi.HashInfoBytes())
-			})
-		}
 	}
 }
 
