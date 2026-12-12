@@ -17,6 +17,7 @@
 package compose
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -292,6 +293,23 @@ func TestSubmitRefuses(t *testing.T) {
 		require.ErrorIs(t, got.err, sequencer.ErrComposerUnavailable, row.name)
 	}
 	require.Empty(t, h.imported)
+}
+
+// TestSubmitRefusesABlockOverTheDABudget: a block whose transactions take
+// more DA bytes than a block may, over which its slot could not settle in
+// one batch, is refused.
+func TestSubmitRefusesABlockOverTheDABudget(t *testing.T) {
+	h := newHarness(t)
+	parent := testChain(1)[0]
+	h.heads.sign(parent)
+	c := h.composer(t, 1)
+	budget := sequencer.DABudget(6, sequencer.MaxBatchGas)
+	big := types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), testGasLimit, uint256.NewInt(1), bytes.Repeat([]byte{1}, budget))
+	done := h.build(t, parent, time.Second)
+	reply := c.answerBlock(t, c.ticket(t), child(parent, 1, 1, big))
+	require.Equal(t, composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, reply.GetRefused())
+	require.Contains(t, reply.GetDetail(), "DA bytes")
+	require.ErrorIs(t, wait(t, done).err, sequencer.ErrComposerUnavailable)
 }
 
 // TestSubmitLate: an answer to a ticket that closed early, on another

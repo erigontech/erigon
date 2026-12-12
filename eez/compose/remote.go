@@ -44,6 +44,10 @@ type RemoteConfig struct {
 	// Refused reports a transaction this sequencer refuses in a block on
 	// parent, a block's number.
 	Refused func(hash common.Hash, parent uint64) bool
+	// DABudget bounds the DA bytes of a Live, Future or plain Sync block's
+	// transactions (sequencer.DABudget), so that a slot settles in one
+	// batch; zero for no bound.
+	DABudget int
 	// Import imports block without moving the head, failing
 	// deriver.ErrRejected for a block the node refuses.
 	Import func(ctx context.Context, block *types.Block) error

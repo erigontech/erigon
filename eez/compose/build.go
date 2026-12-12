@@ -172,7 +172,8 @@ const maxReasonChars = 512
 // ticket that arrived as in, before it is ranked. It must decode with a body
 // that matches its header's roots (MALFORMED); carry the number, parent,
 // timestamp, gas limit and prevRandao the sequencer's header rule gives it
-// (INVALID); carry no system transaction (INVALID); and no transaction the
+// (INVALID); carry no system transaction and transactions within the DA
+// budget, over which its slot could not settle (INVALID); and no transaction the
 // sequencer refuses, a cross-chain user transaction of a Sync block it
 // dropped (REFUSED_TXS, the reply naming each): with no system transaction
 // it would run as a plain L2 call and spend the nonce its cross-chain retry
@@ -185,9 +186,17 @@ func (r *Remote) checkBlock(enc []byte, in arrived) (*types.Block, *composepb.Su
 	}
 	var refused [][]byte
 	var hashes []common.Hash
+	da := 0
 	for i, tx := range b.Transactions() {
 		if tx.Type() == protocol.SystemTxType {
 			return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("transaction %d is a system transaction", i))
+		}
+		if budget := r.cfg.DABudget; budget > 0 {
+			size := sequencer.DASize(tx)
+			if size > budget-da {
+				return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("the block's transactions take over the %d DA bytes a block may, from transaction %d", budget, i))
+			}
+			da += size
 		}
 		if hash := tx.Hash(); r.cfg.Refused != nil && r.cfg.Refused(hash, in.inputs.Number-1) {
 			refused, hashes = append(refused, hash[:]), append(hashes, hash)

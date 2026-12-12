@@ -459,6 +459,7 @@ func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez
 	l2ChainID := chainConfig.ChainID.Uint64()
 	remote := compose.NewRemote(compose.RemoteConfig{
 		RollupID: l2.RollupID, Timeout: c.TicketTimeout, Inputs: inputs, Refused: chain.Refusals().Refuses,
+		DABudget: daBudget(cfg, sequencerTiming(l2, cfg).K()),
 		Import: func(ctx context.Context, block *types.Block) error {
 			// Its witness is recorded once the sequencer commits it.
 			return f.Import(ctx, block, func(kv.TemporalTx, kv.TemporalGetter) error { return nil })

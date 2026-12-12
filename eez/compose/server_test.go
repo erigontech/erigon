@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/seqsig"
+	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -126,6 +127,7 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{heads: newTestHeads(), blocks: testBlocks{}, rejected: map[common.Hash]bool{}, refused: map[common.Hash]bool{}, headers: map[uint64]*types.Header{}}
 	h.remote = NewRemote(RemoteConfig{
 		RollupID: testConfig.RollupID, Timeout: 2 * time.Second, Inputs: inputs, L1ChainID: testL1ChainID, L2ChainID: testL2ChainID,
+		DABudget: sequencer.DABudget(6, sequencer.MaxBatchGas),
 		Header: func(_ context.Context, n uint64) (*types.Header, error) {
 			h.mu.Lock()
 			defer h.mu.Unlock()

@@ -66,9 +66,9 @@ func MaxTxnSize(budget int) uint64 {
 	return uint64(size)
 }
 
-// daSize is the bytes tx adds to a span: its encoding and that encoding's
+// DASize is the bytes tx adds to a span: its encoding and that encoding's
 // length as a uvarint.
-func daSize(tx types.Transaction) int {
+func DASize(tx types.Transaction) int {
 	var n counter
 	if err := tx.MarshalBinary(&n); err != nil {
 		return math.MaxInt
@@ -114,7 +114,7 @@ func newPoolTxns(pool txnprovider.TxnProvider, parent common.Hash, budget int, l
 // it is offered: one the builder sets aside for its nonce or drops spends
 // none of it.
 func (p *poolTxns) TxnsBudget() *exec.TxnsBudget {
-	return &exec.TxnsBudget{Size: daSize, Limit: p.budget}
+	return &exec.TxnsBudget{Size: DASize, Limit: p.budget}
 }
 
 // poolWait bounds the wait for the pool to see a block's parent.
