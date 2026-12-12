@@ -501,11 +501,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.safeUpdatePending {
 						return ForkChoice
 					}
-					x := catchUpPublishingHead(args)
-					if x != ForkChoice && chainTipGapOpen(cfg) {
+					if !args.headUnpublished && chainTipGapOpen(cfg) {
 						return ForwardSync
 					}
-					if x != "" {
+					if x := catchUpPublishingHead(args); x != "" {
 						return x
 					}
 					return ForkChoice
