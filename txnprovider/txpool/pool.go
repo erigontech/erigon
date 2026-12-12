@@ -716,17 +716,21 @@ func (p *TxPool) removeProcessedRemoteTxns(n int) {
 	p.hasUnprocessedRemoteTxns.Store(len(p.unprocessedRemoteTxns.Txns) > 0)
 }
 
-// kickKZGOffenders drops the devp2p peer that delivered each KZG-failed blob txn.
+// kickKZGOffenders disconnects each peer once, even if several of its proofs
+// failed before admission could decide which failures count.
 // Called with p.lock held; the actual PenalizePeer RPC is dispatched off-lock to
 // avoid blocking the pool on sentry I/O.
 func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
-	var offenders []remoteSource
+	var offenders map[[64]byte]remoteSource
 	for i := range txns {
 		src := txns[i].source
 		if txns[i].reason != txpoolcfg.UnmatchedBlobTxExt || src.peerID == nil || src.sentry == nil {
 			continue
 		}
-		offenders = append(offenders, src)
+		if offenders == nil {
+			offenders = make(map[[64]byte]remoteSource)
+		}
+		offenders[src.peerKey()] = src
 	}
 	if len(offenders) == 0 {
 		return
@@ -1883,6 +1887,7 @@ type txnAdmission struct {
 	conditionalReason    txpoolcfg.DiscardReason // extra preparation result used only if the input qualifies at insertion
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
+	prepareExtra         bool // check a rejected input in case it is pooled or becomes eligible at insertion
 	pooledAtPrecheck     bool // the remote blob's original survives earlier planned penalties
 	proofUsesEvictions   bool // proof eligibility depends on slots that a planned eviction would free
 	canReuseSidecarCheck bool
@@ -2042,10 +2047,10 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 }
 
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
-// lock at most once per input. With a stable state view, each preparation retry
-// finishes or skips that work for at least one more input.
+// lock. Retries reuse completed work until the proof format changes. With a
+// stable state view, each retry finishes or skips work for at least one more input.
 func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cells blobCells) error {
-	var offenders kzgOffenders
+	var offenders, deferred kzgOffenders
 	var needsNewPlan bool
 	for i := range txns {
 		a := &txns[i]
@@ -2054,28 +2059,37 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 			// slots it would have freed, so recheck them before preparing them.
 			needsNewPlan = true
 		}
-		if !a.needsPreparation {
-			// Restore fixed rejections even after a skipped penalty stops preparation.
-			// Admission recomputes state-dependent reasons against a fresh view.
-			a.reason = a.fixedReason
-		} else if !needsNewPlan && a.reason == txpoolcfg.NotSet {
+		eligible := a.needsPreparation && a.reason == txpoolcfg.NotSet
+		if (eligible || a.prepareExtra) && !needsNewPlan && (a.local || !deferred.skip(a.source)) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			a.needsPreparation = false
 			if !a.local && offenders.skip(a.source) {
 				a.reason = txpoolcfg.SkippedAfterKZGFailure
 			} else if a.conditionalReason == txpoolcfg.NotSet {
 				reason := p.prepareCandidate(a.txn, cells)
 				// Pool membership and slots freed by a planned eviction can change
 				// across retries. Apply these proof results only when the input qualifies.
-				if a.pooledAtPrecheck || a.proofUsesEvictions {
+				if a.prepareExtra || a.pooledAtPrecheck || a.proofUsesEvictions {
 					a.conditionalReason = reason
 				} else if reason != txpoolcfg.Success {
 					a.reason = reason
 				}
 			}
-			a.fixedReason = a.reason
+			if a.conditionalReason == txpoolcfg.UnmatchedBlobTxExt {
+				// Leave later inputs pending. The next locked pass may find
+				// that this copy no longer qualifies for a proof check.
+				deferred.add(a.source)
+			}
+			if eligible {
+				a.needsPreparation = false
+				a.fixedReason = a.reason
+			}
+		}
+		if !a.needsPreparation {
+			// Restore fixed rejections even after a skipped penalty stops preparation.
+			// Admission recomputes state-dependent reasons against a fresh view.
+			a.reason = a.fixedReason
 		}
 		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
@@ -2093,8 +2107,9 @@ func (p *TxPool) prepareCandidate(txn *TxnSlot, cells blobCells) txpoolcfg.Disca
 	return txpoolcfg.Success
 }
 
-// These rejections can change if a skipped penalty leaves its entries in the pool.
-func (a *txnAdmission) dependsOnPoolEntries() bool {
+// A skipped penalty can make these inputs eligible for preparation. Other
+// rejections may change to Spammer but still need no preparation.
+func (a *txnAdmission) mayQualifyAfterSkippedPenalty() bool {
 	switch a.reason {
 	case txpoolcfg.Spammer, txpoolcfg.BlobSlotsOverflow, txpoolcfg.BlobPoolOverflow, txpoolcfg.DelegatedTxnLimit, txpoolcfg.DelegatedNonceGap, txpoolcfg.NonceTooDistant:
 		return true
@@ -2105,24 +2120,26 @@ func (a *txnAdmission) dependsOnPoolEntries() bool {
 // Each hash occurs once in a gossip batch. A remote copy that fails pool policy
 // still needs a sidecar check if its original is pooled at insertion. During
 // preparation, mark proof checks that depend on a planned eviction. After validation,
-// collect extra inputs that would need preparation if that eviction is skipped.
-func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing bool) (pending []*txnAdmission) {
+// also prepare inputs that could qualify if that eviction is skipped.
+func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing bool) (pending bool) {
 	batch.conditionalPenalties = false
 	if !batch.needsInitialPrecheck && !batch.hasFrames {
-		return nil
+		return false
 	}
 	txns := batch.txns
 	var possibleOffenders kzgOffenders
 	for i := range txns {
 		a := &txns[i]
-		if a.local || a.fixedReason != txpoolcfg.NotSet {
+		a.prepareExtra = false
+		if a.local || a.fixedReason != txpoolcfg.NotSet || a.reason == txpoolcfg.SkippedAfterKZGFailure {
 			continue
 		}
-		if !preparing && a.reason != txpoolcfg.NotSet && a.conditionalReason == txpoolcfg.NotSet {
+		if a.reason != txpoolcfg.NotSet && a.conditionalReason == txpoolcfg.NotSet {
 			mayBePooled := a.pooledAtPrecheck || (batch.conditionalPenalties && a.txn.HasBlobs() && p.byHash[string(a.txn.IDHash[:])] != nil)
-			mayQualify := batch.conditionalPenalties && a.needsPreparation && a.dependsOnPoolEntries()
-			if mayBePooled || mayQualify {
-				pending = append(pending, a)
+			mayQualify := batch.conditionalPenalties && a.needsPreparation && a.mayQualifyAfterSkippedPenalty()
+			if mayBePooled || (!preparing && mayQualify) {
+				a.prepareExtra = true
+				pending = true
 			}
 		}
 		// Once a penalty might be skipped, later inputs must allow for a different
@@ -2139,7 +2156,7 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 			continue
 		}
 		knownBad := (a.pooledAtPrecheck || a.reason == txpoolcfg.NotSet) && a.conditionalReason == txpoolcfg.UnmatchedBlobTxExt
-		pendingProof := preparing && a.pooledAtPrecheck && a.needsPreparation && a.conditionalReason == txpoolcfg.NotSet
+		pendingProof := a.pooledAtPrecheck && a.conditionalReason == txpoolcfg.NotSet
 		if knownBad || pendingProof {
 			possibleOffenders.add(a.source)
 		}
@@ -2154,7 +2171,7 @@ type kzgOffenders struct {
 }
 
 func (o *kzgOffenders) skip(source remoteSource) bool {
-	return o.allRemote || (source.peerID != nil && slices.Contains(o.peers, source.peerKey()))
+	return o.allRemote || (len(o.peers) != 0 && source.peerID != nil && slices.Contains(o.peers, source.peerKey()))
 }
 
 func (o *kzgOffenders) add(source remoteSource) {
@@ -2163,6 +2180,38 @@ func (o *kzgOffenders) add(source remoteSource) {
 	} else {
 		o.allRemote = true
 	}
+}
+
+func (a *txnAdmission) needsPeerCheck(checkSidecar bool) bool {
+	return !a.local && a.fixedReason == txpoolcfg.NotSet &&
+		(checkSidecar || a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer)
+}
+
+// A conditional failure can stop preparation for this peer as soon as the
+// proof is required for the rest of this admission pass.
+func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, view *admissionView) bool {
+	if a.conditionalReason != txpoolcfg.UnmatchedBlobTxExt {
+		return false
+	}
+	// A copy can qualify on its own. A skipped eviction or the final nonce-gap
+	// check can still change that decision, even while we hold the pool lock.
+	if a.reason == txpoolcfg.NotSet && len(view.bySender) == 0 {
+		if reason, _ := p.discardReasonsLRU.Peek(string(a.txn.IDHash[:])); reason != txpoolcfg.NonceTooDistant {
+			return true
+		}
+	}
+	// Only an earlier blob at the same nonce can replace an original that
+	// survives the planned evictions. Leave that decision to insertion.
+	if !a.pooledAtPrecheck {
+		return false
+	}
+	for i := range earlier {
+		txn := earlier[i].txn
+		if txn.SenderID == a.txn.SenderID && txn.Nonce == a.txn.Nonce && txn.HasBlobs() {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
@@ -2184,10 +2233,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			// remaining eligible inputs and validate the batch after preparation.
 			continue
 		}
-		// A deferred input's Spammer result is provisional. If the peer's earlier
-		// proof failed, skip this input without planning a sender penalty.
-		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
-		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
+		// A pooled copy still needs its proof and a sender penalty is provisional.
+		// Skip both after a bad proof, but keep completed sidecar rejections.
+		if a.needsPeerCheck(a.pooledAtPrecheck) && offenders.skip(a.source) {
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
 			continue
 		}
@@ -2206,10 +2254,11 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if a.reason == txpoolcfg.Spammer {
 			a.evictions = view.planSenderPenalty(p, a.txn.SenderID)
-		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
+		} else if !a.local && (a.reason == txpoolcfg.UnmatchedBlobTxExt || p.proofFailureApplies(a, batch.txns[:i], &view)) {
 			offenders.add(a.source)
 		}
 	}
+	preparing := false
 	if batch.needsInitialPrecheck {
 		if (view.partial || len(view.bySender) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
 			// Even a later penalty can remove a predecessor needed by an earlier blob.
@@ -2222,14 +2271,13 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		// A nonce update can leave nothing to prepare. A pass that skipped validation
 		// or assumed remote proofs would pass must still retry before insertion.
-		if view.partial || slices.ContainsFunc(batch.txns, func(a txnAdmission) bool {
+		preparing = view.partial || slices.ContainsFunc(batch.txns, func(a txnAdmission) bool {
 			return a.needsPreparation && a.reason == txpoolcfg.NotSet
-		}) {
-			if len(view.bySender) != 0 {
-				p.planConditionalPreparation(batch, true)
-			}
-			return errPreparationRequired
-		}
+		})
+	}
+	extra := p.planConditionalPreparation(batch, preparing)
+	if preparing || extra {
+		return errPreparationRequired
 	}
 	return nil
 }
@@ -2457,7 +2505,6 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			needFrameSimulation = false
 		}
 		var reasons []txpoolcfg.DiscardReason
-		var conditional []*txnAdmission
 		err = p.withLockedState(ctx, &newTxns, func(cacheView kvcache.CacheView) error {
 			if batch.hasFrames {
 				if err := p.applyFrameValidation(simulationCtx, batch.txns, frameGeneration, cacheView); err != nil {
@@ -2466,10 +2513,6 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			}
 			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
-			}
-			conditional = p.planConditionalPreparation(&batch, false)
-			if len(conditional) != 0 {
-				return errPreparationRequired
 			}
 			if batch.legacyBlobProofs && p.isOsaka() {
 				return errBlobProofFormatChanged
@@ -2487,17 +2530,11 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		})
 		switch {
 		case errors.Is(err, errBlobProofFormatChanged):
-			// The proof format changes once. Recheck the whole batch because a
-			// different proof result can also change peer skips and sender penalties.
+			// Osaka changes the proof format for every blob transaction. Recheck
+			// the whole batch because peer skips and sender penalties can change too.
 			batch = newAdmissionBatch(newTxns, sources)
 			needFrameSimulation = batch.hasFrames
 		case errors.Is(err, errPreparationRequired):
-			for _, a := range conditional {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				a.conditionalReason = p.prepareCandidate(a.txn, batch.cellsByHash)
-			}
 			if err := p.prepareCandidates(ctx, batch.txns, batch.cellsByHash); err != nil {
 				return nil, err
 			}
@@ -2521,7 +2558,9 @@ func (p *TxPool) chainDB() (kv.TemporalRoDB, kvcache.Cache) {
 // Conditional preparation has already recovered signers and checked sidecars
 // for inputs that can qualify once the actual evictions are known.
 func (p *TxPool) recheckAfterSkippedPenalty(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
-	if a.fixedReason != txpoolcfg.NotSet || (a.reason != txpoolcfg.NotSet && !a.dependsOnPoolEntries()) {
+	// Even a rejection such as insufficient funds can change. The slot
+	// check comes first and may now trigger a sender penalty.
+	if a.fixedReason != txpoolcfg.NotSet || a.reason == txpoolcfg.SkippedAfterKZGFailure {
 		return nil
 	}
 	a.evictions = nil
@@ -2562,8 +2601,7 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 		found := p.byHash[string(txn.IDHash[:])]
 		conditionalSidecar := a.conditionalReason != txpoolcfg.NotSet && a.fixedReason == txpoolcfg.NotSet && a.hasRemoteBlobs()
 		useSidecar := conditionalSidecar && (found != nil || a.reason == txpoolcfg.NotSet)
-		needsPeerCheck := useSidecar || a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer || a.fixedReason != txpoolcfg.NotSet
-		if !a.local && needsPeerCheck && offenders.skip(a.source) {
+		if a.needsPeerCheck(useSidecar) && offenders.skip(a.source) {
 			recheckPolicy = recheckPolicy || len(a.evictions) != 0
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
 			continue
