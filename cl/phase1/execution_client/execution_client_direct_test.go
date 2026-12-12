@@ -44,20 +44,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-type delayedHeaderRejection struct {
-	rules.Engine
-	hash   common.Hash
-	resume chan struct{}
-}
-
-func (e *delayedHeaderRejection) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
-	if header.Hash() == e.hash {
-		<-e.resume
-		return rules.ErrInvalidBlock
-	}
-	return e.Engine.VerifyHeader(chain, header, seal)
-}
-
 func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -70,7 +56,8 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			engine := &delayedHeaderRejection{Engine: tc.engine, resume: make(chan struct{})}
+			resume := make(chan struct{})
+			engine := &execmoduletester.RejectingHeaderEngine{Engine: tc.engine, Resume: resume}
 			m := execmoduletester.New(t, execmoduletester.WithChainConfig(tc.config), execmoduletester.WithEngine(engine))
 			blocks, err := m.GenerateChain(3, nil)
 			require.NoError(t, err)
@@ -87,8 +74,8 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 				validateParent()
 			}
 
-			engine.hash = rejected.Hash()
-			release := sync.OnceFunc(func() { close(engine.resume) })
+			engine.RejectedHash = rejected.Hash()
+			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 0)
 			client, err := NewExecutionClientDirect(reader, nil)
