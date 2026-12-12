@@ -26,11 +26,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
-
 	"github.com/erigontech/erigon/common"
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -105,10 +104,6 @@ func NewEngineBlockDownloader(
 ) *EngineBlockDownloader {
 	var s atomic.Value
 	s.Store(Idle)
-	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](execmodule.BadHeaderCacheSize)
-	if err != nil {
-		panic(fmt.Errorf("failed to create badHeaders cache: %w", err))
-	}
 	// the block downloader has fcuTimeout=0 to avoid having to deal with async fcu
 	chainRW := chainreader.NewChainReaderEth1(config, executionClient, 0 /* fcuTimeout */)
 	return &EngineBlockDownloader{
@@ -120,7 +115,7 @@ func NewEngineBlockDownloader(
 		blockReader:   blockReader,
 		chainRW:       chainRW,
 		bbd:           bbd,
-		badHeaders:    badHeaders,
+		badHeaders:    lru.NewCache[common.Hash, BadHeaderEntry](execmodule.BadHeaderCacheSize),
 	}
 }
 

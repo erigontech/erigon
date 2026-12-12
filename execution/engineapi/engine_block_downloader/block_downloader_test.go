@@ -22,12 +22,12 @@ import (
 	"sync"
 	"testing"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -44,15 +44,12 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func newTestBadHeadersDownloader(t *testing.T) *EngineBlockDownloader {
-	t.Helper()
-	cache, err := lru.New[common.Hash, BadHeaderEntry](16)
-	require.NoError(t, err)
-	return &EngineBlockDownloader{badHeaders: cache}
+func newTestBadHeadersDownloader() *EngineBlockDownloader {
+	return &EngineBlockDownloader{badHeaders: lru.NewCache[common.Hash, BadHeaderEntry](16)}
 }
 
 func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -70,14 +67,14 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 }
 
 func TestBadHeader_MissDoesNotAllocate(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 	require.Zero(t, testing.AllocsPerRun(100, func() {
 		e.BadHeader(common.Hash{1})
 	}))
 }
 
 func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -91,7 +88,7 @@ func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 }
 
 func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -202,7 +199,7 @@ func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ 
 // A domain-ahead fork choice has already stored the batch's canonical markers
 // and TxNums, so the download must go on instead of dropping the run.
 func TestExecDownloadedBatch_DomainAheadOfBlocksKeepsDownloading(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 	e.logger = testlog.Logger(t, log.LvlCrit)
 	exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusTooFarAway}
 	e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
@@ -214,7 +211,7 @@ func TestExecDownloadedBatch_DomainAheadOfBlocksKeepsDownloading(t *testing.T) {
 func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	for _, status := range []execmodule.ExecutionStatus{execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusBadBlock} {
 		t.Run(status.String(), func(t *testing.T) {
-			e := newTestBadHeadersDownloader(t)
+			e := newTestBadHeadersDownloader()
 			e.logger = testlog.Logger(t, log.LvlCrit)
 			exec := &domainAheadExecStub{fcuStatus: status}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
@@ -261,7 +258,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newTestBadHeadersDownloader(t)
+			e := newTestBadHeadersDownloader()
 			e.logger = testlog.Logger(t, log.LvlCrit)
 			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, validated: tc.validated, headerErr: tc.lookupErr}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
