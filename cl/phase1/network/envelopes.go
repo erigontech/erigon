@@ -52,6 +52,48 @@ func RequestEnvelopesFrantically(
 	banPeer func(context.Context, string),
 	fullBlocks ...*cltypes.SignedBeaconBlock,
 ) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	return requestEnvelopesFrantically(ctx, r, roots, validate, banPeer, nil, fullBlocks)
+}
+
+// RequestEnvelopesFranticallyAttributed is RequestEnvelopesFrantically that also returns, per root,
+// the peer whose accepted envelope it is. Envelopes that were not accepted from a peer have no entry.
+func RequestEnvelopesFranticallyAttributed(
+	ctx context.Context,
+	r *rpc.BeaconRpcP2P,
+	roots [][32]byte,
+	validate EnvelopeValidator,
+	banPeer func(context.Context, string),
+	fullBlocks ...*cltypes.SignedBeaconBlock,
+) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
+	servedBy := make(map[common.Hash]string, len(roots))
+	envelopes, err := requestEnvelopesFrantically(ctx, r, roots, validate, banPeer, servedBy, fullBlocks)
+	return envelopes, servedBy, err
+}
+
+// BanOnce returns ban limited to one call per peer. It is not safe for concurrent use.
+func BanOnce(ban func(context.Context, string)) func(context.Context, string) {
+	var banned map[string]struct{}
+	return func(ctx context.Context, pid string) {
+		if _, ok := banned[pid]; ok {
+			return
+		}
+		if banned == nil {
+			banned = map[string]struct{}{}
+		}
+		banned[pid] = struct{}{}
+		ban(ctx, pid)
+	}
+}
+
+func requestEnvelopesFrantically(
+	ctx context.Context,
+	r *rpc.BeaconRpcP2P,
+	roots [][32]byte,
+	validate EnvelopeValidator,
+	banPeer func(context.Context, string),
+	servedBy map[common.Hash]string,
+	fullBlocks []*cltypes.SignedBeaconBlock,
+) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
 	requestCtx, cancelRequests := context.WithTimeout(ctx, requestEnvelopeBatchExpiration)
 	defer cancelRequests()
 
@@ -92,7 +134,7 @@ func RequestEnvelopesFrantically(
 		if byRootAttempts >= 3 && len(fullBlocks) > 0 && !byRangeAttempted {
 			byRangeAttempted = true
 			rangeCtx, cancelRange := context.WithTimeout(requestCtx, requestEnvelopeAttemptTimeout)
-			requestEnvelopesByRangeWithValidator(rangeCtx, r, fullBlocks, requestedRoots, received, validate, ban)
+			requestEnvelopesByRangeWithValidator(rangeCtx, r, fullBlocks, requestedRoots, received, servedBy, validate, ban)
 			cancelRange()
 			needed = filterReceived(needed, received)
 			if len(needed) == 0 {
@@ -101,7 +143,7 @@ func RequestEnvelopesFrantically(
 		}
 
 		attemptCtx, cancelAttempt := context.WithTimeout(requestCtx, requestEnvelopeAttemptTimeout)
-		err := requestEnvelopesByRoot(attemptCtx, r, needed, requestedRoots, received, validate, ban)
+		err := requestEnvelopesByRoot(attemptCtx, r, needed, requestedRoots, received, servedBy, validate, ban)
 		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && requestCtx.Err() == nil
 		cancelAttempt()
 		needed = filterReceived(needed, received)
@@ -164,6 +206,7 @@ func requestEnvelopesByRoot(
 	roots [][32]byte,
 	requestedRoots map[common.Hash]struct{},
 	received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+	servedBy map[common.Hash]string,
 	validate EnvelopeValidator,
 	banPeer func(string),
 ) error {
@@ -173,7 +216,7 @@ func requestEnvelopesByRoot(
 	}
 	for chunk := range slices.Chunk(roots, maxRoots) {
 		responses, pid, err := r.SendExecutionPayloadEnvelopesByRootReq(ctx, chunk)
-		acceptEnvelopeResponsesWithValidator(responses, err, requestedRoots, received, validate, pid, banPeer)
+		acceptEnvelopeResponsesWithValidator(responses, err, requestedRoots, received, servedBy, validate, pid, banPeer)
 		if err != nil {
 			return err
 		}
@@ -186,6 +229,7 @@ func acceptEnvelopeResponsesWithValidator(
 	responseErr error,
 	requestedRoots map[common.Hash]struct{},
 	received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+	servedBy map[common.Hash]string,
 	validate EnvelopeValidator,
 	pid string,
 	banPeer func(string),
@@ -208,6 +252,9 @@ func acceptEnvelopeResponsesWithValidator(
 		}
 		if _, ok := received[env.Message.BeaconBlockRoot]; !ok {
 			received[env.Message.BeaconBlockRoot] = env
+			if servedBy != nil {
+				servedBy[env.Message.BeaconBlockRoot] = pid
+			}
 		}
 	}
 	if rejected && banPeer != nil && pid != "" {
@@ -231,6 +278,7 @@ func requestEnvelopesByRangeWithValidator(
 	blocks []*cltypes.SignedBeaconBlock,
 	requestedRoots map[common.Hash]struct{},
 	received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+	servedBy map[common.Hash]string,
 	validate EnvelopeValidator,
 	banPeer func(string),
 ) {
@@ -249,7 +297,7 @@ func requestEnvelopesByRangeWithValidator(
 			return
 		}
 		envelopes, pid, err := r.SendExecutionPayloadEnvelopesByRangeReq(ctx, slotRange.start, slotRange.count)
-		acceptEnvelopeResponsesWithValidator(envelopes, err, requestedRoots, received, validate, pid, banPeer)
+		acceptEnvelopeResponsesWithValidator(envelopes, err, requestedRoots, received, servedBy, validate, pid, banPeer)
 		if err != nil {
 			log.Debug("envelope fetch: by-range error", "err", err)
 			return

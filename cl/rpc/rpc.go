@@ -453,6 +453,8 @@ func (b *BeaconRpcP2P) rewardPeer(ctx context.Context, pid string, items int) {
 }
 
 func (b *BeaconRpcP2P) BanPeerForInvalidData(ctx context.Context, pid string) {
+	ctx, cancel := boundReqRespContext(ctx)
+	defer cancel()
 	if _, err := b.sentinel.BanPeerForInvalidData(ctx, &sentinelproto.Peer{Pid: pid}); err != nil {
 		log.Debug("failed to ban peer for invalid data", "pid", pid, "err", err)
 	}

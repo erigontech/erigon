@@ -88,11 +88,30 @@ type chainTipBatchForkGraph struct {
 	envReads    map[common.Hash]int
 	anchorSlot  *uint64
 	dumpErr     error
+	replayMu    sync.Mutex
+	replayErr   error
+	replayTotal int
+	replayErrAt int
+	replayNil   bool
+	replayCalls map[common.Hash]int
+}
+
+func (g *chainTipBatchForkGraph) failReplayCall(n int, err error) {
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	g.replayErr, g.replayErrAt = err, n
+}
+
+func (g *chainTipBatchForkGraph) replayCount(root common.Hash) int {
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	return g.replayCalls[root]
 }
 
 type chainTipBatchEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
 	response  []byte
+	responses [][]byte
 	calls     int
 	onRequest func(context.Context) error
 	bans      *peerBanRecorder
@@ -105,6 +124,12 @@ type peerBanRecorder struct {
 
 func (s *chainTipBatchEnvelopeSentinel) recordBans() {
 	s.bans = &peerBanRecorder{}
+}
+
+func (s *chainTipBatchEnvelopeSentinel) banCalls() []string {
+	s.bans.mu.Lock()
+	defer s.bans.mu.Unlock()
+	return slices.Clone(s.bans.banned)
 }
 
 func (s *chainTipBatchEnvelopeSentinel) bannedPeers() []string {
@@ -120,7 +145,11 @@ func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, _ *sent
 			return nil, err
 		}
 	}
-	return &sentinelproto.ResponseData{Data: s.response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
+	response := s.response
+	if len(s.responses) > 0 {
+		response = s.responses[min(s.calls, len(s.responses))-1]
+	}
+	return &sentinelproto.ResponseData{Data: response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
 }
 
 func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
@@ -175,6 +204,23 @@ func (g *chainTipBatchForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeac
 }
 
 func (g *chainTipBatchForkGraph) ReplayState(root common.Hash) (*state2.CachingBeaconState, error) {
+	g.replayMu.Lock()
+	if g.replayCalls == nil {
+		g.replayCalls = map[common.Hash]int{}
+	}
+	g.replayCalls[root]++
+	g.replayTotal++
+	replayErr, replayNil := g.replayErr, g.replayNil
+	if g.replayErrAt != 0 && g.replayTotal != g.replayErrAt {
+		replayErr = nil
+	}
+	g.replayMu.Unlock()
+	if replayErr != nil {
+		return nil, replayErr
+	}
+	if replayNil {
+		return nil, nil
+	}
 	if _, ok := g.parents[root]; ok {
 		return g.parentState.Copy()
 	}
@@ -1090,10 +1136,10 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 
 		validateBlock := network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
 		var validationErr error
-		fetched, _ := fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+		fetched, _, _ := fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 			validationErr = validateBlock(envelope)
 			return validationErr
-		})
+		}, cfg.rpc.BanPeerForInvalidData)
 
 		require.Error(t, validationErr)
 		require.NotContains(t, fetched, unknownRoot)
