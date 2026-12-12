@@ -206,8 +206,8 @@ func (pt *poolTask) rerunAfterPredecessor() bool {
 	return pt.waitThen(t, psReexec)
 }
 
-// rerunStale re-runs a task whose read set failed validation: after its blocker validates, or after
-// tx-1 commits when the scan stopped at a check that names no writer.
+// rerunStale re-runs a task whose read set failed validation: after its blocker validates (and the
+// task is inside the ordinary dispatch window), or after tx-1 commits when no writer is named.
 func (pt *poolTask) rerunStale(blocker int, scanned bool) bool {
 	if !scanned {
 		return pt.rerunAfterPredecessor()
@@ -226,6 +226,9 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	for {
 		switch pt.next {
 		case psReexec:
+			if minFrontier := tv.Index - dispatchWindow(p.pe.workerCount); be.frontier() < minFrontier && be.requeueAt(tv.Index, minFrontier, pt, be.wakeAt) {
+				return
+			}
 			if !pt.bumpInc(p) {
 				return
 			}

@@ -2538,6 +2538,7 @@ type blockExecutor struct {
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
 	selfLoopDispatched map[int]bool
+	earlyHeavy         []int
 }
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
@@ -2611,9 +2612,67 @@ func pathBit(p state.AccountPath) uint16 { return 1 << p }
 
 func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 
-// dispatchWindow bounds how far past the commit frontier a block dispatches tasks.
+// dispatchWindow bounds how far past the commit frontier ordinary dispatch enqueues tasks.
 func dispatchWindow(workers int) int {
 	return min(128, max(32, 8*workers))
+}
+
+const (
+	heavyDispatchMinGasLimit = 4_000_000
+	heavyDispatchMaxTasks    = 4
+)
+
+func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
+	capTasks := min(heavyDispatchMaxTasks, workers/4)
+	if capTasks <= 0 || first >= len(be.tasks) {
+		return nil
+	}
+	blockGasLimit := be.tasks[0].BlockGasLimit()
+	if blockGasLimit < heavyDispatchMinGasLimit {
+		return nil
+	}
+	var top [heavyDispatchMaxTasks]int
+	var topGas [heavyDispatchMaxTasks]uint64
+	n := 0
+	for i := first; i < len(be.tasks); i++ {
+		txn := be.tasks[i].Tx()
+		if txn == nil || txn.Type() == types.FrameTxType {
+			continue
+		}
+		gl := txn.GetGasLimit()
+		if gl < heavyDispatchMinGasLimit || gl > blockGasLimit {
+			continue
+		}
+		var pos int
+		switch {
+		case n < capTasks:
+			pos = n
+			n++
+		case gl > topGas[capTasks-1]:
+			pos = capTasks - 1
+		default:
+			continue
+		}
+		for pos > 0 && gl > topGas[pos-1] {
+			top[pos] = top[pos-1]
+			topGas[pos] = topGas[pos-1]
+			pos--
+		}
+		top[pos] = i
+		topGas[pos] = gl
+	}
+	if n == 0 {
+		return nil
+	}
+	var usedGas uint64
+	kept := 0
+	for kept < n && topGas[kept] <= blockGasLimit-usedGas {
+		usedGas += topGas[kept]
+		kept++
+	}
+	out := make([]int, kept)
+	copy(out, top[:kept])
+	return out
 }
 
 // readersAbove returns the readers in the ascending list l that are > tx.
@@ -2972,7 +3031,7 @@ func (be *blockExecutor) frontier() int {
 	return int(be.committedFrontier.Load())
 }
 
-// dispatchLimit is the last task that dispatch may enqueue now. It is at most window tasks past
+// dispatchLimit is the last ordinary task that dispatch may enqueue now. It is at most window tasks past
 // the commit frontier, so results arrive close to block order and the per-result reader scans
 // stay short.
 func (be *blockExecutor) dispatchLimit(workers int) int {
@@ -3579,52 +3638,59 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}
+		be.earlyHeavy = be.selectEarlyHeavy(be.dispatchLimit(pe.workerCount)+1, pe.workerCount)
+	}
+
+	if be.execTasks.minPending() < 0 {
+		return
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
+	lastTx := be.dispatchLimit(pe.workerCount)
 
-	// Queue tasks within the dispatch window; later tasks stay pending until the
-	// committed frontier advances.
-	dispatch := func() (dispatched int) {
-		if be.execTasks.minPending() < 0 {
-			return 0
-		}
-		budget := len(be.tasks)
-		lastTx := be.dispatchLimit(pe.workerCount)
-		for {
-			nextTx := be.execTasks.minPending()
-			if nextTx < 0 || nextTx > lastTx {
-				break
-			}
-			if budget <= 0 {
-				break
-			}
-			be.execTasks.takeNextPending()
-			isNextValidated := nextTx == maxValidated+1
-
-			// Re-execution reuses the existing pool task, so the scheduler must not
-			// create another task for the same transaction.
-			if be.selfLoopDispatched[nextTx] {
-				be.cntExec++
-				dispatched++
-				continue
-			}
-			be.selfLoopDispatched[nextTx] = true
-			// The task is already fully configured at build (Index set; the shared
-			// BlockContext carries BlockState).
-			pe.dispatchPoolTask(be, be.tasks[nextTx])
-			budget--
-
-			if !isNextValidated {
-				be.cntSpecExec++
-			}
+	dispatchOne := func(nextTx int) {
+		isNextValidated := nextTx == maxValidated+1
+		// Re-execution reuses the existing pool task, so the scheduler must not
+		// create another task for the same transaction.
+		if be.selfLoopDispatched[nextTx] {
 			be.cntExec++
-			dispatched++
+			return
 		}
-		return dispatched
+		be.selfLoopDispatched[nextTx] = true
+		// The task is already fully configured at build (Index set; the shared
+		// BlockContext carries BlockState).
+		pe.dispatchPoolTask(be, be.tasks[nextTx])
+		if !isNextValidated {
+			be.cntSpecExec++
+		}
+		be.cntExec++
 	}
 
-	dispatch()
+	// Queue tasks within the dispatch window, plus at most one early run per
+	// selected large-gas-limit candidate past it within the block gas budget.
+	for {
+		nextTx := be.execTasks.minPending()
+		if nextTx < 0 || nextTx > lastTx {
+			break
+		}
+		be.execTasks.takeNextPending()
+		dispatchOne(nextTx)
+	}
+
+	kept := be.earlyHeavy[:0]
+	for _, tx := range be.earlyHeavy {
+		if tx <= lastTx {
+			continue
+		}
+		if be.execTasks.checkPending(tx) {
+			be.execTasks.clearPending(tx)
+			be.execTasks.setInProgress(tx)
+			dispatchOne(tx)
+			continue
+		}
+		kept = append(kept, tx)
+	}
+	be.earlyHeavy = kept
 }
 
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
