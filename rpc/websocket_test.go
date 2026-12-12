@@ -560,7 +560,7 @@ func TestWebsocketPingNotRearmedAfterClose(t *testing.T) {
 	}
 	wc := NewWebsocketCodec(conn, "", nil, "").(*websocketCodec)
 	wc.Close()
-	wc.resetPing() // a write or ping that finished before Close can reset after it
+	wc.armPing(wsPingInterval) // a ping that finished before Close can re-arm after it
 	if wc.pingTimer.Stop() {
 		t.Fatal("ping timer re-armed on a closed codec")
 	}
@@ -794,6 +794,72 @@ func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 		}
 		if string(data) != want {
 			t.Fatalf("message %d is %d bytes, want %d", i, len(data), len(want))
+		}
+	}
+}
+
+type deadlineCountingConn struct {
+	net.Conn
+	deadlines *atomic.Int64
+}
+
+func (c deadlineCountingConn) SetWriteDeadline(t time.Time) error {
+	c.deadlines.Add(1)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// The messages of a batch stay in heldConn until it is released, so only the write that reaches the
+// socket arms its deadline.
+func TestWebsocketCoalescedMessagesArmTheSocketDeadlineOnce(t *testing.T) {
+	t.Parallel()
+
+	var deadlines atomic.Int64
+	codecs := make(chan *websocketCodec, 1)
+	httpsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hw := &hijackRecorder{ResponseWriter: w}
+		conn, err := websocket.Accept(hw, r, nil)
+		if err != nil {
+			return
+		}
+		hw.conn.Conn = deadlineCountingConn{hw.conn.Conn, &deadlines}
+		wc := newWebsocketCodec(conn, hw.conn, nil, r.Host, r.Header, r.RemoteAddr)
+		defer wc.Close()
+		codecs <- wc
+		for {
+			if _, _, err := conn.Read(context.Background()); err != nil {
+				return
+			}
+		}
+	}))
+	defer httpsrv.Close()
+
+	conn, resp, err := websocket.Dial(t.Context(), "ws:"+strings.TrimPrefix(httpsrv.URL, "http:"), nil)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		t.Fatalf("can't dial: %v", err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	wc := <-codecs
+	before := deadlines.Load()
+	err = wc.coalesce(func() {
+		for i := range 3 {
+			if err := wc.WriteJSON(context.Background(), rawResponse(strconv.Itoa(i))); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deadlines.Load() - before; got != 2 {
+		t.Errorf("3 coalesced messages set the socket deadline %d times, want 2: set and cleared around the one socket write", got)
+	}
+	for i := range 3 {
+		if _, data, err := conn.Read(t.Context()); err != nil || string(data) != strconv.Itoa(i) {
+			t.Fatalf("message %d is %q, err %v", i, data, err)
 		}
 	}
 }

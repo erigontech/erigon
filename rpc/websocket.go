@@ -35,6 +35,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -319,16 +320,17 @@ func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // heldConn holds back its writes while a batch is open, so the batch leaves in one socket write.
 type heldConn struct {
 	net.Conn
-	mu      sync.Mutex
-	batches int
-	held    *bytes.Buffer
+	mu       sync.Mutex
+	batches  int
+	held     *bytes.Buffer
+	deadline time.Time // armed on the socket only around the writes that reach it
 }
 
 func (c *heldConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.batches == 0 {
-		return c.Conn.Write(p)
+		return c.writeSocket(p)
 	}
 	if len(p) >= heldWriteLimit { // holding it saves no socket write, only copies it
 		if c.held != nil {
@@ -336,7 +338,7 @@ func (c *heldConn) Write(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		return c.Conn.Write(p)
+		return c.writeSocket(p)
 	}
 	if c.held == nil {
 		c.held = pool.GetBuffer()
@@ -363,15 +365,30 @@ func (c *heldConn) release(deadline time.Time) error {
 	if c.held == nil {
 		return nil
 	}
-	if err := c.Conn.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	defer c.Conn.SetWriteDeadline(time.Time{}) //nolint:errcheck
+	c.deadline = deadline
+	defer func() { c.deadline = time.Time{} }()
 	return c.flushLocked()
 }
 
+// setWriteDeadline bounds the socket writes that follow; a write held back by a batch arms nothing.
+func (c *heldConn) setWriteDeadline(t time.Time) {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+}
+
+func (c *heldConn) writeSocket(p []byte) (int, error) {
+	if !c.deadline.IsZero() {
+		if err := c.Conn.SetWriteDeadline(c.deadline); err != nil {
+			return 0, err
+		}
+		defer c.Conn.SetWriteDeadline(time.Time{}) //nolint:errcheck
+	}
+	return c.Conn.Write(p)
+}
+
 func (c *heldConn) flushLocked() error {
-	_, err := c.Conn.Write(c.held.Bytes())
+	_, err := c.writeSocket(c.held.Bytes())
 	pool.PutBuffer(c.held)
 	c.held = nil
 	return err
@@ -408,10 +425,8 @@ func (a *wsConnAdapter) encode(v any) error {
 	ctx := context.Background()
 	if a.netConn != nil {
 		if !dl.IsZero() {
-			if err := a.netConn.SetWriteDeadline(dl); err != nil {
-				return err
-			}
-			defer a.netConn.SetWriteDeadline(time.Time{}) //nolint:errcheck
+			a.netConn.setWriteDeadline(dl)
+			defer a.netConn.setWriteDeadline(time.Time{})
 		}
 	} else if !dl.IsZero() {
 		var cancel context.CancelFunc
@@ -475,6 +490,7 @@ type websocketCodec struct {
 	info PeerInfo
 
 	pingTimer *time.Timer
+	lastWrite atomic.Int64 // unix nanoseconds of the last write; the ping timer checks it instead of each write resetting it
 }
 
 // NewWebsocketCodec wraps a coder websocket connection as a ServerCodec.
@@ -521,16 +537,20 @@ func (wc *websocketCodec) peerInfo() PeerInfo {
 }
 
 func (wc *websocketCodec) WriteJSON(ctx context.Context, v any) error {
-	wc.resetPing()
+	wc.lastWrite.Store(time.Now().UnixNano())
 	err := wc.jsonCodec.WriteJSON(ctx, v)
 	if err == nil {
-		wc.resetPing()
+		wc.lastWrite.Store(time.Now().UnixNano())
 	}
 	return err
 }
 
 // ping sends a ping frame once the connection has been idle for wsPingInterval.
 func (wc *websocketCodec) ping() {
+	if idle := time.Since(time.Unix(0, wc.lastWrite.Load())); idle < wsPingInterval {
+		wc.armPing(wsPingInterval - idle)
+		return
+	}
 	pingCtx, cancel := context.WithTimeout(context.Background(), wsPingWriteTimeout)
 	err := wc.conn.Ping(pingCtx)
 	cancel()
@@ -539,13 +559,13 @@ func (wc *websocketCodec) ping() {
 		_ = wc.conn.CloseNow()
 		return
 	}
-	wc.resetPing()
+	wc.armPing(wsPingInterval)
 }
 
-// resetPing checks closed after Reset: Close closes before its Stop, so a Reset
+// armPing checks closed after Reset: Close closes before its Stop, so a Reset
 // racing with Close is undone by one of the two Stops.
-func (wc *websocketCodec) resetPing() {
-	wc.pingTimer.Reset(wsPingInterval)
+func (wc *websocketCodec) armPing(d time.Duration) {
+	wc.pingTimer.Reset(d)
 	select {
 	case <-wc.closed():
 		wc.pingTimer.Stop()
