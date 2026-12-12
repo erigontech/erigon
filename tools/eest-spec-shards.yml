@@ -44,7 +44,7 @@
   max-allowed-failures: 0
 - shard: statetests-devnet-parallel
   workers: 12
-  max-allowed-failures: 668 # EIP-7851 delegation (#27615, #25241).
+  max-allowed-failures: 0
 - shard: transactiontests-stable-race
   workers: 12
   max-allowed-failures: 0
