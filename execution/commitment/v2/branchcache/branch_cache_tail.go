@@ -41,12 +41,14 @@ func newTailLRU(maxCapacity uint32) *tailLRU {
 	cachebudget.Global.Take(granted)
 	granted += cachebudget.Global.ReserveUpTo(int64(maxCapacity-minCapacity) * tailEntryBytes)
 	capacity := uint32(granted / tailEntryBytes)
-	if capacity >= branchCacheTailShards {
-		capacity -= capacity % branchCacheTailShards
+	shards := uint32(branchCacheTailShards)
+	for shards > 1 && capacity < 16*shards {
+		shards /= 16
 	}
+	capacity -= capacity % shards
 	reserved := int64(capacity) * tailEntryBytes
 	cachebudget.Global.Release(granted - reserved)
-	lru, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](branchCacheTailShards, capacity, capacity+capacity/4, u64ident)
+	lru, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](shards, capacity, capacity+capacity/4, u64ident)
 	if err != nil {
 		panic(fmt.Sprintf("BranchCache tail: NewShardedWithSize(%d): %s", capacity, err))
 	}

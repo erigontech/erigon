@@ -246,7 +246,7 @@ func NewBranchCache(tailCapacity int) *BranchCache {
 func (c *BranchCache) Close() {
 	if c.closed.CompareAndSwap(false, true) {
 		c.tailMu.Lock()
-		t := c.tail.Load()
+		t := c.tail.Swap(nil)
 		c.tailMu.Unlock()
 		if t != nil {
 			t.Close()
@@ -264,10 +264,10 @@ func (c *BranchCache) tailForWrite() *tailLRU {
 	if t := c.tail.Load(); t != nil {
 		return t
 	}
-	t := newTailLRU(c.tailCap)
 	if c.closed.Load() {
-		t.Close()
+		return nil
 	}
+	t := newTailLRU(c.tailCap)
 	c.tail.Store(t)
 	return t
 }
@@ -508,7 +508,9 @@ func (c *BranchCache) store(prefix []byte, entry *branchCacheEntry) {
 			return
 		}
 	}
-	c.tailForWrite().Add(maphash.Hash(prefix), entry)
+	if t := c.tailForWrite(); t != nil {
+		t.Add(maphash.Hash(prefix), entry)
+	}
 }
 
 // PinEntry copies data; safe to mutate the input after the call.
@@ -527,7 +529,9 @@ func (c *BranchCache) PinEntry(prefix []byte, data []byte, step, txN uint64) {
 	var nibBuf [4]byte
 	st, n, ok := c.storageRoute(prefix, true, &nibBuf)
 	if !ok {
-		c.tailForWrite().Add(maphash.Hash(prefix), entry)
+		if t := c.tailForWrite(); t != nil {
+			t.Add(maphash.Hash(prefix), entry)
+		}
 		return
 	}
 	if tail := c.tail.Load(); tail != nil {
