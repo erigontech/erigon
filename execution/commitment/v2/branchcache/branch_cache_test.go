@@ -17,6 +17,7 @@
 package branchcache
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/cachebudget"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -765,4 +767,43 @@ func TestBranchCache_ReadFillHasNoKnownWriteTime(t *testing.T) {
 	got, _, ok = c.Get(written)
 	require.True(t, ok)
 	require.Equal(t, []byte("written"), got)
+}
+
+func TestBranchCacheTailKeepsFillsBelowCapacity(t *testing.T) {
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(2 * DefaultBranchCacheTailCapacity * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+	c := NewBranchCache(DefaultBranchCacheTailCapacity)
+	t.Cleanup(c.Close)
+
+	const n = 4096
+	data := []byte("branch")
+	for i := range n {
+		c.Fill(binary.BigEndian.AppendUint64(nil, uint64(i)), data, 1, 1)
+	}
+	var lost int
+	for i := range n {
+		if _, _, ok := c.Get(binary.BigEndian.AppendUint64(nil, uint64(i))); !ok {
+			lost++
+		}
+	}
+	require.Zero(t, lost, "fills lost from a tail holding %d of %d", c.tailLen(), DefaultBranchCacheTailCapacity)
+}
+
+func TestBranchCacheTailStaysWithinBudget(t *testing.T) {
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(1024 * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+	c := NewBranchCache(DefaultBranchCacheTailCapacity)
+	t.Cleanup(c.Close)
+
+	key := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}
+	c.Fill(key, []byte("branch"), 1, 1)
+	got, _, ok := c.Get(key)
+	require.True(t, ok)
+	require.Equal(t, []byte("branch"), got)
+	require.LessOrEqual(t, cachebudget.Global.Used(), cachebudget.Global.Limit())
+
+	c.Clear()
+	require.Zero(t, cachebudget.Global.Used())
 }

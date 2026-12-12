@@ -18,8 +18,6 @@ package branchcache
 
 import (
 	"fmt"
-	"sync"
-	"sync/atomic"
 
 	"github.com/elastic/go-freelru"
 
@@ -27,102 +25,30 @@ import (
 )
 
 const (
-	tailStartCapacity = 512
-	tailGrowFactor    = 4
-	tailEntryBytes    = 512
+	tailMinCapacity = 512
+	tailEntryBytes  = 512
 )
 
-// Writes racing a resize may be dropped (benign cache miss; re-read from DB).
 type tailLRU struct {
-	cur    atomic.Pointer[freelru.ShardedLRU[uint64, *branchCacheEntry]]
-	maxCap uint32
-
-	resizeMu sync.Mutex
-	curCap   atomic.Uint32
+	*freelru.ShardedLRU[uint64, *branchCacheEntry]
 	reserved int64
 }
 
 func newTailLRU(maxCapacity uint32) *tailLRU {
-	start := min(uint32(tailStartCapacity), maxCapacity)
-	t := &tailLRU{maxCap: maxCapacity}
-	t.reserved = int64(start) * tailEntryBytes
-	cachebudget.Global.Take(t.reserved)
-	t.curCap.Store(start)
-	t.cur.Store(newTailShards(start))
-	return t
-}
-
-func newTailShards(capacity uint32) *freelru.ShardedLRU[uint64, *branchCacheEntry] {
-	lru, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](
-		branchCacheTailShards, capacity, capacity+capacity/4, u64ident,
-	)
+	minCapacity := min(maxCapacity, tailMinCapacity)
+	reserved := int64(minCapacity) * tailEntryBytes
+	cachebudget.Global.Take(reserved)
+	reserved += cachebudget.Global.ReserveUpTo(int64(maxCapacity-minCapacity) * tailEntryBytes)
+	capacity := uint32(reserved / tailEntryBytes)
+	lru, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](branchCacheTailShards, capacity, capacity+capacity/4, u64ident)
 	if err != nil {
 		panic(fmt.Sprintf("BranchCache tail: NewShardedWithSize(%d): %s", capacity, err))
 	}
-	return lru
-}
-
-func (t *tailLRU) Get(key uint64) (*branchCacheEntry, bool) {
-	return t.cur.Load().Get(key)
-}
-
-func (t *tailLRU) Add(key uint64, entry *branchCacheEntry) {
-	lru := t.cur.Load()
-	// Avoid lru.Len() locks once fully grown.
-	if curCap := t.curCap.Load(); curCap < t.maxCap && lru.Len() >= int(curCap) {
-		t.maybeGrow()
-		lru = t.cur.Load()
-	}
-	lru.Add(key, entry)
-}
-
-func (t *tailLRU) maybeGrow() {
-	t.resizeMu.Lock()
-	defer t.resizeMu.Unlock()
-
-	old := t.cur.Load()
-	curCap := t.curCap.Load()
-	if curCap >= t.maxCap || old.Len() < int(curCap) {
-		return
-	}
-	newCap := min(curCap*tailGrowFactor, t.maxCap)
-	delta := int64(newCap-curCap) * tailEntryBytes
-	if !cachebudget.Global.Reserve(delta) {
-		return
-	}
-	next := newTailShards(newCap)
-	for _, k := range old.Keys() {
-		if v, ok := old.Peek(k); ok {
-			next.Add(k, v)
-		}
-	}
-	t.cur.Store(next)
-	t.curCap.Store(newCap)
-	t.reserved += delta
-}
-
-func (t *tailLRU) Remove(key uint64) {
-	t.cur.Load().Remove(key)
-}
-
-func (t *tailLRU) reset() {
-	t.resizeMu.Lock()
-	defer t.resizeMu.Unlock()
-	start := min(uint32(tailStartCapacity), t.maxCap)
-	cachebudget.Global.Release(t.reserved - int64(start)*tailEntryBytes)
-	t.reserved = int64(start) * tailEntryBytes
-	t.curCap.Store(start)
-	t.cur.Store(newTailShards(start))
-}
-
-func (t *tailLRU) Len() int {
-	return t.cur.Load().Len()
+	return &tailLRU{ShardedLRU: lru, reserved: reserved}
 }
 
 // Call once; BranchCache.Close guards against double-release.
 func (t *tailLRU) Close() {
-	t.resizeMu.Lock()
-	defer t.resizeMu.Unlock()
 	cachebudget.Global.Release(t.reserved)
 	t.reserved = 0
 }

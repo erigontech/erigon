@@ -709,8 +709,8 @@ func (c *BranchCache) Clear() {
 	c.root.Store(nil)
 	c.clearTrunk()
 	c.pinned.Store(nil)
-	if tail := c.tail.Load(); tail != nil {
-		tail.reset()
+	if tail := c.tail.Swap(nil); tail != nil {
+		tail.Close()
 	}
 	c.rootHits.Store(0)
 	c.rootMisses.Store(0)
