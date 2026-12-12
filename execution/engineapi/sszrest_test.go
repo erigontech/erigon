@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
@@ -1464,6 +1465,66 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 			})
 		}
 	}
+}
+
+// An Amsterdam payload with too many transactions still has its block access list validated against the
+// transaction count before the parent is reported.
+func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.T) {
+	const txCount = 3
+	to := common.Address{0x1}
+	txs := make(types.Transactions, txCount)
+	for i := range txs {
+		txs[i] = &types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: 21_000}}
+	}
+	parent := makeParentHeader(100)
+	parentHash := parent.Hash()
+	// A slot both read and changed decodes but fails ValidateForBlock.
+	sidecar := types.NewBlockAccessListSidecar(types.BlockAccessList{{
+		Address: common.Address{0x2},
+		StorageChanges: []types.SlotChanges{{
+			Slot:    accounts.InternKey(common.Hash{0x1}),
+			Changes: []*types.StorageChange{{Index: 1}},
+		}},
+		StorageReads: []common.Hash{{0x1}},
+	}})
+	balBytes, err := sidecar.Bytes()
+	require.NoError(t, err)
+	balHash, err := sidecar.Hash()
+	require.NoError(t, err)
+
+	header := makeParentHeader(500)
+	header.ParentHash = parentHash
+	header.UncleHash = empty.UncleHash
+	header.GasLimit = 21_000
+	header.BlobGasUsed = new(uint64)
+	header.ExcessBlobGas = new(uint64)
+	header.ParentBeaconBlockRoot = &common.Hash{}
+	header.RequestsHash = (types.FlatRequests{}).Hash()
+	header.BlockAccessListHash = &balHash
+	header.SlotNumber = new(uint64)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
+	payload, err := engine_types.ExecutionPayloadFromBlock(block)
+	require.NoError(t, err)
+	payload.SSZVersion = clparams.GloasVersion
+	bal := hexutil.Bytes(balBytes)
+	payload.BlockAccessList = &bal
+	body, err := encodeNewPayloadEnvelope(clparams.GloasVersion, payload, common.Hash{}, nil)
+	require.NoError(t, err)
+	stub := &stubExecutionModule{
+		getHeaderFunc: getHeaderReturning(parentHash, parent),
+		isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+			return hash == parentHash, nil
+		},
+	}
+	srv := newBlobValidationTestServer(t, allForksConfig(), stub)
+	rec := httptest.NewRecorder()
+	srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", "amsterdam", body))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var status engine_types.PayloadStatus
+	require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.ErrorContains(t, status.ValidationError.Error(), types.ErrInvalidBlockAccessList.Error())
+	require.Nil(t, status.LatestValidHash)
 }
 
 func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {

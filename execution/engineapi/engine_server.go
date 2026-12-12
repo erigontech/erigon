@@ -63,6 +63,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/node/shards"
@@ -353,6 +354,12 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 // blob block error, the rejection is cached before cleanup and reports the latest valid ancestor, unless the blob
 // versioned hashes do not match, which the Cancun specification answers with a null latestValidHash.
 func (e *EngineServer) rejectOverGasLimitPayload(ctx context.Context, req *engine_types.ExecutionPayload, blockHash common.Hash, blockNumber uint64, version clparams.StateVersion, expectedBlobHashes []common.Hash, gasLimitErr error) (*engine_types.PayloadStatus, error) {
+	for _, transaction := range req.Transactions {
+		if err := checkTransactionEnvelope(transaction); err != nil {
+			e.logger.Warn("[NewPayload] invalid transaction encoding", "err", err)
+			return invalidPayloadStatus(err), nil
+		}
+	}
 	var hashErr error
 	if version >= clparams.DenebVersion {
 		var err error
@@ -368,6 +375,44 @@ func (e *EngineServer) rejectOverGasLimitPayload(ctx context.Context, req *engin
 	}
 	e.blockDownloader.ReportBadHeaderWithParent(blockHash, req.ParentHash, engine_block_downloader.ValidAncestor{}, gasLimitErr.Error())
 	return invalidPayloadStatus(hashErr), nil
+}
+
+// checkTransactionEnvelope checks, without allocating, the encoding of a transaction that the gas limit path does
+// not decode: an empty entry, a typed transaction marshalled as an RLP string, an unknown transaction type, a
+// payload that is not exactly one RLP list, or a legacy transaction without nine fields is invalid.
+func checkTransactionEnvelope(transaction []byte) error {
+	if len(transaction) == 0 {
+		return errors.New("empty transaction")
+	}
+	if types.TypedTransactionMarshalledAsRlpString(transaction) {
+		return errTypedTxnAsRlpString
+	}
+	body, legacy := transaction, transaction[0] >= 0xc0
+	if !legacy {
+		switch transaction[0] {
+		case types.AccessListTxType, types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType, types.FrameTxType:
+		default:
+			return fmt.Errorf("%w: %d", types.ErrTxTypeNotSupported, transaction[0])
+		}
+		body = transaction[1:]
+	}
+	kind, content, rest, err := rlp.Split(body)
+	if err != nil {
+		return fmt.Errorf("invalid transaction encoding: %w", err)
+	}
+	if kind != rlp.List || len(rest) != 0 {
+		return errors.New("invalid transaction encoding: not a single RLP list")
+	}
+	if legacy {
+		fields, err := rlp.CountValues(content)
+		if err != nil {
+			return fmt.Errorf("invalid transaction encoding: %w", err)
+		}
+		if fields != 9 {
+			return fmt.Errorf("invalid legacy transaction: %d fields, want 9", fields)
+		}
+	}
+	return nil
 }
 
 // overGasLimitBlobHashesErr returns misc.ErrMismatchBlobHashes when the blob versioned hashes of the transactions
@@ -620,6 +665,11 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return invalidPayloadStatus(blockAccessListErr), nil
 	}
 	if gasLimitErr != nil {
+		if blockAccessList != nil {
+			if err = blockAccessList.ValidateForBlock(header.GasLimit, len(req.Transactions)); err != nil {
+				return invalidPayloadStatus(err), nil
+			}
+		}
 		return e.rejectOverGasLimitPayload(ctx, req, blockHash, header.Number.Uint64(), version, expectedBlobHashes, gasLimitErr)
 	}
 	if sendersRecovery != nil {

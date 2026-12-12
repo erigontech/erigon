@@ -579,7 +579,11 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 		{name: "blob hashes on Prague", prague: true, blobHashes: []common.Hash{blobHash}, module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
 		{name: "wrong blob hash on Prague", prague: true, blobHashes: []common.Hash{{kzg.BlobCommitmentVersionKZG, 0x2}}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
 		{name: "missing blob hash on Prague", prague: true, blobHashes: []common.Hash{}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
-		{name: "malformed blob transaction on Prague", prague: true, blobHashes: []common.Hash{blobHash}, raw: []hexutil.Bytes{{0xc0}, {types.BlobTxType, 0xc0}}, module: validParent, wantErr: "rlp"},
+		{name: "empty transaction", raw: []hexutil.Bytes{{}, {}}, module: validParent, wantErr: "empty transaction"},
+		{name: "empty legacy list", raw: []hexutil.Bytes{{0xc0}, {0xc0}}, module: validParent, wantErr: "invalid legacy transaction: 0 fields"},
+		{name: "typed transaction as RLP string", raw: []hexutil.Bytes{{0x81, 0x02}, {0x81, 0x02}}, module: validParent, wantErr: "typed txn marshalled as RLP string"},
+		{name: "unknown transaction type", raw: []hexutil.Bytes{{0x7e, 0xc0}, {0x7e, 0xc0}}, module: validParent, wantErr: "transaction type not supported"},
+		{name: "malformed blob transaction on Prague", prague: true, blobHashes: []common.Hash{blobHash}, raw: []hexutil.Bytes{{0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}, {types.BlobTxType, 0xc0}}, module: validParent, wantErr: "rlp"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
