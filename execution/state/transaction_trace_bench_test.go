@@ -29,17 +29,17 @@ import (
 func BenchmarkTransactionTraceEvents(b *testing.B) {
 	for _, count := range []int{0, 1, 100} {
 		b.Run(fmt.Sprintf("logs=%d", count), func(b *testing.B) {
-			ibs := New(NewNoopReader())
-			b.Cleanup(ibs.Close)
-			ctx := ibs.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
+			ts := New(NewNoopReader())
+			b.Cleanup(ts.Close)
+			ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
 			log := &types.Log{Topics: make([]common.Hash, 4), Data: make([]byte, 1024)}
 			for range count {
-				ibs.AddLog(log)
+				ts.AddLog(log)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
 				ctx.trace = nil
-				if _, err := ctx.TransactionTrace(ibs); err != nil {
+				if _, err := ctx.TransactionTrace(ts); err != nil {
 					b.Fatal(err)
 				}
 			}

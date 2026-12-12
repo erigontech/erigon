@@ -363,8 +363,8 @@ func graffitiFromString(s string) common.Hash {
 
 type blockBuilderWindow struct {
 	firstGetAt time.Time
-	// earliestGetAt is the earliest collection that still gives the builder its minimum build time.
-	// Polling moves the first collection up to it once collectEarly is closed.
+	// earliestGetAt is the first collection once collectEarly is closed: after the builder's minimum build time, but
+	// never after firstGetAt, so a late start can give the builder less.
 	earliestGetAt time.Time
 	pollUntil     time.Time
 	collectEarly  <-chan struct{}

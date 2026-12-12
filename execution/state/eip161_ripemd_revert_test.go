@@ -56,16 +56,16 @@ func touchThenRevertRemoves(t *testing.T, addr accounts.Address) bool {
 	reader := &emptyAccountReader{addr: addr, acc: &empty}
 
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.AddBalance(addr, uint256.Int{}, 0))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, uint256.Int{}, 0))
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
+	writes := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
 	bal, ok := writes.GetBalance(addr)
 	return ok && bal.Deletes()
 }

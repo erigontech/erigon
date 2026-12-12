@@ -133,8 +133,8 @@ default: all
 
 ## go-version:                        print and verify go version
 go-version:
-	@if [ $(shell $(GO) version | cut -c 16-17) -lt 26 ]; then \
-		echo "minimum required Golang version is 1.26"; \
+	@if [ $(shell $(GO) version | cut -c 16-17) -lt 27 ]; then \
+		echo "minimum required Golang version is 1.27"; \
 		exit 1 ;\
 	fi
 

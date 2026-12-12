@@ -54,7 +54,7 @@ var (
 	//
 	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
-	ErrTransactionStateFailed = errors.New("ibs fatal error")
+	ErrTransactionStateFailed = errors.New("ts fatal error")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less

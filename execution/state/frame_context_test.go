@@ -26,14 +26,14 @@ import (
 )
 
 func TestFrameContextLazyHashes(t *testing.T) {
-	ibs := New(NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := New(NewNoopReader())
+	t.Cleanup(ts.Close)
 	tx := &types.FrameTransaction{
 		NonceKeys:  []uint256.Int{{1}, {2}},
 		Frames:     []types.Frame{{Data: []byte{3}}},
 		Signatures: []types.FrameSignature{{Signature: []byte{4}}},
 	}
-	ctx := ibs.NewFrameContext(tx, uint256.Int{})
+	ctx := ts.NewFrameContext(tx, uint256.Int{})
 	require.Zero(t, ctx.signingHash, "construction must not compute the signing hash")
 	require.Zero(t, ctx.nonceKeysHash, "construction must not compute the nonce-keys hash")
 

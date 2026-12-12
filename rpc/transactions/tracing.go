@@ -97,7 +97,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 // ComputeTxContext returns the execution environment of a certain transaction.
 func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
 	txn := block.Transactions()[txIndex]
-	statedb.SetTxContext(block.NumberU64(), txIndex)
+	statedb.WithTxContext(block.NumberU64(), txIndex)
 	msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
 		return nil, evmtypes.TxContext{}, fmt.Errorf("convert transaction at index %d (%s) to message: %w", txIndex, txn.Hash(), err)
@@ -117,7 +117,7 @@ func TraceTx(
 	blockNumber *uint256.Int,
 	blockHash common.Hash,
 	txnIndex int,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,
@@ -147,7 +147,7 @@ func TraceTx(
 		txnGasUsage = result.TxnGasUsage
 		return result, err
 	}
-	err = ExecuteTraceTx(blockCtx, txCtx, ibs, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
+	err = ExecuteTraceTx(blockCtx, txCtx, ts, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
 	return txnGasUsage, err
 }
 
@@ -219,7 +219,7 @@ func AssembleTracer(
 func ExecuteTraceTx(
 	blockCtx evmtypes.BlockContext,
 	txCtx evmtypes.TxContext,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,
@@ -229,10 +229,10 @@ func ExecuteTraceTx(
 	execCb func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error),
 ) error {
 	// Set the tracer hooks to the intra-block state before execute, so the OnLog hook may be set correctly.
-	ibs.SetHooks(tracer.Hooks)
+	ts.SetHooks(tracer.Hooks)
 	// Run the transaction with tracing enabled.
 	vmConfig := vm.Config{Tracer: tracer.Hooks, NoBaseFee: true, NoBAL: true}
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ts, chainConfig, vmConfig)
 	refunds := true
 	if config != nil && config.NoRefunds != nil && *config.NoRefunds {
 		refunds = false

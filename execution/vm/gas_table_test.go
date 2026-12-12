@@ -102,7 +102,7 @@ func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.Transac
 	t.Helper()
 	versionMap := state.NewVersionMap(nil)
 	seed := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
-	seed.SetTxContext(0, 0)
+	seed.WithTxContext(0, 0)
 	seedFn(seed)
 	writes, err := seed.FinalizedWrites(rules)
 	require.NoError(t, err)
@@ -110,7 +110,7 @@ func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.Transac
 	seed.Close()
 
 	s := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
-	s.SetTxContext(0, 1)
+	s.WithTxContext(0, 1)
 	return s
 }
 
@@ -262,7 +262,7 @@ func TestEIP7928SStoreReadRequiresAffordableAccess(t *testing.T) {
 			reader := state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader())
 			statedb := state.NewWithVersionMap(reader, versionMap)
 			defer statedb.Close()
-			statedb.SetTxContext(1, 0)
+			statedb.WithTxContext(1, 0)
 			contract := accounts.InternAddress(common.HexToAddress("0x1000"))
 			slot := accounts.InternKey(common.HexToHash("0x01"))
 			require.NoError(t, statedb.CreateAccount(contract, true))
@@ -307,7 +307,7 @@ func TestEIP7928SystemCallReadsAbsentTarget(t *testing.T) {
 	reader := state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader())
 	statedb := state.NewWithVersionMap(reader, versionMap)
 	defer statedb.Close()
-	statedb.SetTxContext(1, -1)
+	statedb.WithTxContext(1, -1)
 	target := accounts.InternAddress(common.HexToAddress("0x1000"))
 	vmenv := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, statedb, chain.AllProtocolChanges, vm.Config{})
 	_, _, _, err := vmenv.Call(
@@ -497,7 +497,7 @@ func TestCreate2OntoStorageOnlyAccountChargesNewAccountAndClearsStorage(t *testi
 			check.Close()
 
 			s := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
-			s.SetTxContext(0, 1)
+			s.WithTxContext(0, 1)
 			defer s.Close()
 
 			createFrames := 0

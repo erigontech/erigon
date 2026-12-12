@@ -46,26 +46,26 @@ func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint6
 		return mdgas.MdGasCost{}, ErrWriteProtection
 	}
 	source := scope.peekAddress(evm)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	tracer := evm.Config().Tracer
-	cost := mdgas.MdGasCost{Execution: codeAccessGas(ibs, source, tracer)}
+	cost := mdgas.MdGasCost{Execution: codeAccessGas(ts, source, tracer)}
 	if available.Execution < cost.Execution {
 		return cost, ErrOutOfGas
 	}
-	recordCodeAccess(ibs, source, tracer)
+	recordCodeAccess(ts, source, tracer)
 	scope.adoption, scope.writeAdoption = accounts.Code{}, false
-	code, err := ibs.ResolveCode(source, false)
+	code, err := ts.ResolveCode(source, false)
 	if err != nil {
 		return cost, err
 	}
-	if code.IsEmpty() || code.Bytes[0] == 0xef || ibs.ContractCreatedInTx(source) {
+	if code.IsEmpty() || code.Bytes[0] == 0xef || ts.ContractCreatedInTx(source) {
 		return cost, nil
 	}
 	cost.Execution += params.WarmStorageReadCostEIP2929
 	if available.Execution < cost.Execution {
 		return cost, ErrOutOfGas
 	}
-	current, err := ibs.GetCodeHash(scope.Address())
+	current, err := ts.GetCodeHash(scope.Address())
 	if err != nil {
 		return cost, err
 	}
@@ -102,7 +102,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			stateCreate = 0
 		}
 
-		ibs := evm.TransactionState()
+		ts := evm.TransactionState()
 		cached := -1
 		if callContext.slots.on {
 			cached = callContext.lookupSlot(evm)
@@ -114,9 +114,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			slot = callContext.slots.key[cached]
 		} else {
 			slot = callContext.peekStorageKey(evm)
-			slotPresent = ibs.SlotKnownWarm(callContext.Address(), slot)
+			slotPresent = ts.SlotKnownWarm(callContext.Address(), slot)
 			if !slotPresent {
-				_, slotPresent = ibs.SlotInAccessList(callContext.Address(), slot)
+				_, slotPresent = ts.SlotInAccessList(callContext.Address(), slot)
 			}
 		}
 		if !slotPresent {
@@ -126,7 +126,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			return mdgas.MdGasCost{}, ErrOutOfGas
 		}
 		if !slotPresent {
-			ibs.AddSlotToAccessList(callContext.Address(), slot)
+			ts.AddSlotToAccessList(callContext.Address(), slot)
 		}
 		var value uint256.Int
 		value.Set(callContext.Stack.back(1))
@@ -135,9 +135,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			current = callContext.slots.val[cached]
 		} else {
 			word := *callContext.Stack.peek()
-			current, _ = ibs.GetState(callContext.Address(), slot)
+			current, _ = ts.GetState(callContext.Address(), slot)
 			if callContext.slots.on {
-				stamp, _ := ibs.ReadStamp()
+				stamp, _ := ts.ReadStamp()
 				callContext.slots.put(stamp, word, slot, current)
 			}
 		}

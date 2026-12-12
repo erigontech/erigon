@@ -56,7 +56,6 @@ const (
 	PrefixValStorageMode // TODO: change name
 	StepValueStorageMode
 	StepKeyStorageMode
-	ValueOffset8StorageMode // txNum at val[8:16], used by TxLookup
 )
 
 const logPollEvery = 1024
@@ -253,8 +252,6 @@ func TableScanningPrune(
 			return kv.Step(^binary.BigEndian.Uint64(key[len(key)-8:])).ToTxNum(stepSize)
 		case DefaultStorageMode:
 			return binary.BigEndian.Uint64(val)
-		case ValueOffset8StorageMode:
-			return binary.BigEndian.Uint64(val[8:])
 		default:
 			return 0
 		}

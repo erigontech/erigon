@@ -42,8 +42,8 @@ type gasChange struct {
 	reason tracing.GasChangeReason
 }
 
-func gasTracingEVM(ibs *state.TransactionState, cfg *chain.Config, changes *[]gasChange) *vm.EVM {
-	return vm.NewEVM(evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}, evmtypes.TxContext{}, ibs, cfg, vm.Config{
+func gasTracingEVM(ts *state.TransactionState, cfg *chain.Config, changes *[]gasChange) *vm.EVM {
+	return vm.NewEVM(evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}, evmtypes.TxContext{}, ts, cfg, vm.Config{
 		NoBaseFee: true, Tracer: &tracing.Hooks{OnGasChangeV2: func(old, new mdgas.MdGas, reason tracing.GasChangeReason) {
 			*changes = append(*changes, gasChange{old: old, new: new, reason: reason})
 		}},
@@ -51,8 +51,8 @@ func gasTracingEVM(ibs *state.TransactionState, cfg *chain.Config, changes *[]ga
 }
 
 func TestFrameV2RuntimeFailure(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	initial := mdgas.MdGas{Execution: 100, State: 50}
 	remaining := mdgas.MdGas{Execution: 10, State: 20}
 	var entered []mdgas.MdGas
@@ -71,7 +71,7 @@ func TestFrameV2RuntimeFailure(t *testing.T) {
 			exited = append(exited, gasUsed)
 		},
 	}
-	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: hooks})
+	evm := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: hooks})
 	gasUsed := HandleRuntimeFailure(evm, vm.CALL, accounts.ZeroAddress, accounts.InternAddress(common.HexToAddress("0x04")), nil, initial, &remaining, uint256.Int{}, vm.ErrRuntimeOutOfGas)
 	require.Equal(t, []mdgas.MdGas{initial}, entered)
 	require.Equal(t, mdgas.MdGasUsage{Execution: initial.Execution}, gasUsed)
@@ -80,15 +80,15 @@ func TestFrameV2RuntimeFailure(t *testing.T) {
 }
 
 func TestGasChangeV2RuntimeCharges(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	auth, authority := eip2780TestAuthorization()
-	require.NoError(t, ibs.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
 	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2000"))
-	require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	var changes []gasChange
-	evm := gasTracingEVM(ibs, eip2780TestConfig(t), &changes)
+	evm := gasTracingEVM(ts, eip2780TestConfig(t), &changes)
 	msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(1), 500_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
 	msg.SetAuthorizations([]types.Authorization{auth})
@@ -107,10 +107,10 @@ func TestGasChangeV2RuntimeCharges(t *testing.T) {
 }
 
 func TestGasChangeV2TopLevelRefund(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var changes []gasChange
-	evm := gasTracingEVM(ibs, chain.AllProtocolChanges, &changes)
+	evm := gasTracingEVM(ts, chain.AllProtocolChanges, &changes)
 	msg := types.NewMessage(accounts.ZeroAddress, accounts.NilAddress, 0, uint256.NewInt(0), 500_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}, nil, false, false, true, false, nil)
 	result, err := NewTxnExecutor(evm, msg, NewGasPool(30_000_000, 0)).Execute(true, false)
@@ -126,14 +126,14 @@ func TestGasChangeV2TopLevelRefund(t *testing.T) {
 }
 
 func TestGasChangeV2RuntimeRollback(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	auth, authority := eip2780TestAuthorization()
-	require.NoError(t, ibs.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
 	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	var changes []gasChange
-	evm := gasTracingEVM(ibs, eip2780TestConfig(t), &changes)
+	evm := gasTracingEVM(ts, eip2780TestConfig(t), &changes)
 	msg := types.NewMessage(sender, accounts.InternAddress(common.HexToAddress("0x2000")), 0, uint256.NewInt(1), 100_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
 	msg.SetAuthorizations([]types.Authorization{auth})

@@ -32,6 +32,8 @@ type BalanceChange struct {
 
 // TransactionTrace exposes net changes from transaction prestate to ASSERT,
 // including payment escrow and nonce consumption, before final fee settlement.
+// Nonces contains account nonce changes. Consuming a keyed nonce writes to the
+// nonce manager's storage, so the change appears in Slots.
 // State tables are sorted by address (then key for storage); events keep emission order.
 type TransactionTrace struct {
 	Balances []BalanceChange
@@ -62,7 +64,7 @@ type NonceChange struct {
 // reused after body rollback.
 // It relies on EIP-8253 preventing creation over non-empty storage, so the first
 // journaled slot value is its transaction prestate: https://eips.ethereum.org/EIPS/eip-8253
-func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTrace, error) {
+func (ctx *FrameContext) TransactionTrace(ts *TransactionState) (*TransactionTrace, error) {
 	if ctx.trace != nil {
 		return ctx.trace, nil
 	}
@@ -71,7 +73,7 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 	nonces := make(map[accounts.Address]struct{})
 	slots := make(map[frameStorageSlot]uint256.Int)
 	codes := make(map[accounts.Address]accounts.CodeHash)
-	for _, entry := range ibs.journal.entries[ctx.journalStart:] {
+	for _, entry := range ts.journal.entries[ctx.journalStart:] {
 		switch entry.kind {
 		case kindBalance, kindSelfdestruct:
 			if _, ok := balances[entry.account]; !ok {
@@ -95,7 +97,7 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 		}
 	}
 	for address, before := range balances {
-		after, err := ibs.GetBalance(address)
+		after, err := ts.GetBalance(address)
 		if err != nil {
 			return nil, err
 		}
@@ -106,11 +108,11 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 	for address := range nonces {
 		// Parallel nonce writes can journal an older base-account value. Resolve
 		// the transaction prestate through the versioned reader and retain its dependency.
-		before, _, _, err := readNonce(ibs, address, true)
+		before, _, _, err := readNonce(ts, address, true)
 		if err != nil {
 			return nil, err
 		}
-		after, err := ibs.GetNonce(address)
+		after, err := ts.GetNonce(address)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +121,7 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 		}
 	}
 	for slot, before := range slots {
-		after, err := ibs.GetState(slot.address, slot.key)
+		after, err := ts.GetState(slot.address, slot.key)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +130,7 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 		}
 	}
 	for address, before := range codes {
-		after, err := ibs.GetCodeHash(address)
+		after, err := ts.GetCodeHash(address)
 		if err != nil {
 			return nil, err
 		}
@@ -148,7 +150,7 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 	})
 	slices.SortFunc(trace.Codes, func(a, b CodeChange) int { return a.Address.Cmp(b.Address) })
 	slices.SortFunc(trace.Nonces, func(a, b NonceChange) int { return a.Address.Cmp(b.Address) })
-	trace.Events = ibs.logs.entries[ctx.logStart:]
+	trace.Events = ts.logs.entries[ctx.logStart:]
 	ctx.trace = trace
 	return trace, nil
 }

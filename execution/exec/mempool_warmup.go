@@ -209,15 +209,15 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			if v3Paths != nil {
 				stats[worker].branchPaths = make(map[string]struct{})
 			}
-			ibs := state.New(state.NewReaderV3(getter))
-			defer ibs.Close()
-			ibs.SetTxContext(child.Number.Uint64(), 0)
+			ts := state.New(state.NewReaderV3(getter))
+			defer ts.Close()
+			ts.WithTxContext(child.Number.Uint64(), 0)
 			blockHash := func(number uint64) (common.Hash, error) {
 				hash, _, err := reader.CanonicalHash(workerCtx, tx, number)
 				return hash, err
 			}
 			blockCtx := protocol.NewEVMBlockContext(child, blockHash, engine, accounts.InternAddress(child.Coinbase), config)
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, config, vm.Config{NoBAL: true})
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
 			gp := protocol.NewGasPool(0, 0)
 
 			for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
@@ -243,15 +243,15 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if msg.Gas() > mempoolWarmupTxGas {
 					msg.ChangeGas(0, mempoolWarmupTxGas)
 				}
-				ibs.Reset()
-				ibs.SetNoConflictDetection()
+				ts.Reset()
+				ts.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
-					if err := ibs.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
+					if err := ts.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
 						return err
 					}
 				}
 				gp.Reset(child.GasLimit, txn.GetBlobGas())
-				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
+				evm.Reset(protocol.NewEVMTxContext(msg), ts)
 				stop := context.AfterFunc(workerCtx, evm.Cancel)
 				// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
 				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
@@ -261,7 +261,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if errors.Is(applyErr, protocol.ErrExecPanic) {
 					return applyErr
 				}
-				if err := ibs.StateReadError(); err != nil {
+				if err := ts.StateReadError(); err != nil {
 					return err
 				}
 			}

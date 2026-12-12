@@ -332,7 +332,6 @@ func (t *StateTest) RunNoVerify(sd *execctx.SharedDomains, tx kv.TemporalRwTx, s
 	r := rpchelper.NewLatestStateReader(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	w := rpchelper.NewLatestStateWriter(tx, sd, (*freezeblocks.BlockReader)(nil), writeBlockNr)
 	statedb = state.New(r)
-	statedb.SetTxContext(0, 0)
 
 	var baseFee *uint256.Int
 	if config.IsLondon(0) {
@@ -466,9 +465,8 @@ func MakePreState(rules *chain.Rules, db kv.TemporalRoDB, tx kv.TemporalRwTx, al
 func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.TemporalRwTx, alloc types.GenesisAlloc, blockNr uint64) (*state.TransactionState, error) {
 	// Read through sd.AsStateGetter so SetCode/SetBalance see prior pre-state held in sd.mem.
 	r := rpchelper.NewLatestStateReader(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-	statedb := state.New(r)
+	statedb := state.New(r).WithTxContext(blockNr, 0)
 	defer statedb.Close()
-	statedb.SetTxContext(blockNr, 0)
 	for addr, a := range alloc {
 		address := accounts.InternAddress(addr)
 		if err := statedb.SetCode(address, a.Code, tracing.CodeChangeGenesis); err != nil {
@@ -517,9 +515,8 @@ func MakePreStateInto(rules *chain.Rules, sd *execctx.SharedDomains, tx kv.Tempo
 		return nil, err
 	}
 	// The pre-state is in sd now: the caller's run reads it through r on a state of its own.
-	run := state.New(r)
+	run := state.New(r).WithTxContext(blockNr, 0)
 	run.SetNoConflictDetection()
-	run.SetTxContext(blockNr, 0)
 	return run, nil
 }
 

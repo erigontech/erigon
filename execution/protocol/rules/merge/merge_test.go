@@ -170,7 +170,7 @@ func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 	}
 	logger := log.New()
 	chainReader := consensuschain.NewReader(chainConfig, nil, nil, logger) // tx and blockReader don't care
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		return nil, nil
 	}
 	var intraBlockState state.TransactionState // don't care
@@ -206,7 +206,7 @@ func TestFinalizeWithdrawalStateErrorPropagates(t *testing.T) {
 	}
 	recipient := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	boom := errors.New("domain read failed")
-	ibs := state.New(withdrawalErrReader{
+	ts := state.New(withdrawalErrReader{
 		StateReader: state.NewNoopReader(),
 		fail:        accounts.InternAddress(recipient),
 		err:         boom,
@@ -218,7 +218,7 @@ func TestFinalizeWithdrawalStateErrorPropagates(t *testing.T) {
 	withdrawals := []*types.Withdrawal{{Index: 7, Address: recipient, Amount: 1_000}}
 	syscall := func(accounts.Address, []byte) ([]byte, error) { return nil, nil }
 
-	_, err := mergeEngine.Finalize(chainConfig, header, ibs, nil, nil, withdrawals,
+	_, err := mergeEngine.Finalize(chainConfig, header, ts, nil, nil, withdrawals,
 		consensuschain.NewReader(chainConfig, nil, nil, logger), syscall, false, logger)
 
 	require.ErrorIs(t, err, boom)
@@ -311,11 +311,11 @@ func TestInitializeTracesHistoryStorageCall(t *testing.T) {
 		OnSystemCallStart: func() { t.Fatal("legacy hook called when V2 is available") },
 		OnSystemCallEnd:   func() { callOrder = append(callOrder, "end") },
 	}
-	syscall := func(addr accounts.Address, data []byte, ibs *state.TransactionState, gotHeader *types.Header, constCall bool) ([]byte, error) {
+	syscall := func(addr accounts.Address, data []byte, ts *state.TransactionState, gotHeader *types.Header, constCall bool) ([]byte, error) {
 		callOrder = append(callOrder, "call")
 		require.Equal(t, params.HistoryStorageAddress, addr)
 		require.Equal(t, header.ParentHash[:], data)
-		require.Same(t, &intraBlockState, ibs)
+		require.Same(t, &intraBlockState, ts)
 		require.Same(t, header, gotHeader)
 		require.False(t, constCall)
 		return nil, errors.New("system call failed")

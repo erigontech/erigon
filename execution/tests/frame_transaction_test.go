@@ -91,12 +91,12 @@ func TestFrameTransactionInsertChain(t *testing.T) {
 			}
 			require.NoError(t, m.InsertChain(pack))
 			require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				ibs := state.New(m.NewStateReader(tx))
-				defer ibs.Close()
-				nonce, err := ibs.GetNonce(accounts.InternAddress(sender))
+				ts := state.New(m.NewStateReader(tx))
+				defer ts.Close()
+				nonce, err := ts.GetNonce(accounts.InternAddress(sender))
 				require.NoError(t, err)
 				require.Equal(t, uint64(2), nonce)
-				value, err := ibs.GetState(accounts.InternAddress(target), accounts.ZeroKey)
+				value, err := ts.GetState(accounts.InternAddress(target), accounts.ZeroKey)
 				require.NoError(t, err)
 				require.Equal(t, uint256.NewInt(1), &value)
 				return nil

@@ -168,11 +168,11 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 
 	// Check whether the genesis block is already written.
 	if genesis != nil {
-		block, ibs, err1 := GenesisToBlock(genesis)
+		block, ts, err1 := GenesisToBlock(genesis)
 		if err1 != nil {
 			return genesis.Config, nil, err1
 		}
-		ibs.Close()
+		ts.Close()
 		hash := block.Hash()
 		if hash != storedHash {
 			return genesis.Config, block, &GenesisMismatchError{Stored: storedHash, New: hash}
@@ -465,7 +465,6 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 // state's version map.
 func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
 	statedb := state.New(state.NewNoopReader())
-	statedb.SetTxContext(0, 0)
 	statedb.SetTrace(false)
 
 	hasConstructorAllocation := false

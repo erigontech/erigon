@@ -35,9 +35,11 @@ const (
 	// that doesn't validate block content, just that snapshots aren't corrupted.
 	Blocks Check = "Blocks"
 
-	// HeaderNoGaps verifies canonical block header chain has no gaps. Ensures every block
-	// number from 1 to the tip has a header and body in the database. Detects missing blocks
-	// or orphaned blocks in the canonical chain.
+	// HeaderNoGaps checks the header numbers the block reader returns for the first and last block of
+	// each visible frozen header segment, then verifies the canonical chain in the database, from the
+	// first block above the frozen files to the block below the Headers stage progress: each block
+	// has a header and a body whose txns are stored under consecutive ids and match the header's
+	// TxHash. A sender row may be absent or empty; otherwise it holds one sender per txn.
 	HeaderNoGaps Check = "HeaderNoGaps"
 
 	// BlocksTxnID verifies transaction ID consistency in block snapshots. Checks that

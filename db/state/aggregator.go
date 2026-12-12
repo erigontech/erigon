@@ -117,6 +117,8 @@ type Aggregator struct {
 
 	// To keep DB small - need move data to small files ASAP.
 	// It means goroutine which creating small files - can't be locked by merge or indexing.
+	// A build that starts a merge sets mergingFiles before it clears buildingFiles, so
+	// WaitForBuildAndMerge never sees both flags clear while a merge is still to start.
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
@@ -1142,13 +1144,16 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 	go func() {
 		defer close(res)
 
-		chkEvery := time.NewTicker(3 * time.Second)
+		chkEvery := time.NewTicker(50 * time.Millisecond)
 		defer chkEvery.Stop()
+		logEvery := time.NewTicker(3 * time.Second)
+		defer logEvery.Stop()
 		for a.buildingFiles.Load() || a.mergingFiles.Load() {
 			select {
 			case <-ctx.Done():
 				return
 			case <-chkEvery.C:
+			case <-logEvery.C:
 				a.logger.Trace("[agg] waiting for files",
 					"buildingFiles", a.buildingFiles.Load(),
 					"mergingFiles", a.mergingFiles.Load())
@@ -1588,12 +1593,14 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			// IntegrateDirtyFiles with the step's built file paths.
 		}
 
-		if doMerge {
-			a.background.TryGo(func() {
-				if err := a.mergeLoop(ctx); err != nil {
+		if doMerge && a.tryStartMerge() {
+			if !a.background.TryGo(func() {
+				if err := a.runMergeLoop(ctx); err != nil {
 					panic(err)
 				}
-			})
+			}) {
+				a.mergingFiles.Store(false)
+			}
 		}
 	})
 	if !started {
@@ -1641,22 +1648,30 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 		return nil
 	}
 	defer a.background.Done()
-	return a.mergeLoop(ctx)
-}
-
-func (a *Aggregator) mergeLoop(ctx context.Context) (err error) {
-	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
-		return nil // currently merging or merge is prohibited
-	}
-	// Mode-B unwind gate: mergeLoop is spawned from inside
-	// buildFilesInBackground after a successful build, so a goroutine
-	// past the entry gate can still emit merged files mid-tx.
-	if a.unwindInProgress.Load() {
-		a.mergingFiles.Store(false)
-		a.logger.Debug("[snapshots] mergeLoop: skipped (mode-B unwind in progress)")
+	if !a.tryStartMerge() {
 		return nil
 	}
+	return a.runMergeLoop(ctx)
+}
 
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off.
+func (a *Aggregator) tryStartMerge() bool {
+	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
+		return false
+	}
+	// A build starts a merge from inside buildFilesInBackground, past its own
+	// gate, so a caller that has already been admitted can still emit merged
+	// files mid-tx. The unwind check belongs here, where every caller passes.
+	if a.unwindInProgress.Load() {
+		a.mergingFiles.Store(false)
+		a.logger.Debug("[snapshots] merge: skipped (mode-B unwind in progress)")
+		return false
+	}
+	return true
+}
+
+// runMergeLoop must be called after a successful tryStartMerge and clears mergingFiles on return.
+func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	// Pin worker counts for the duration of the merge; mergeFiles reads
 	// per-domain CompressorCfg.Workers that ExecV3's Preset* calls would race.
 	a.LockWorkersEditing()
@@ -3251,13 +3266,13 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			// Notification already fired inside buildFiles →
 			// IntegrateDirtyFiles with the step's built file paths.
 		}
-		if !doMerge {
+		if !doMerge || !a.tryStartMerge() {
 			close(fin)
 			return
 		}
 		merged := a.background.TryGo(func() {
 			defer close(fin)
-			if err := a.mergeLoop(a.ctx); err != nil {
+			if err := a.runMergeLoop(a.ctx); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					return
 				}
@@ -3265,6 +3280,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		})
 		if !merged {
+			a.mergingFiles.Store(false)
 			close(fin)
 			return
 		}

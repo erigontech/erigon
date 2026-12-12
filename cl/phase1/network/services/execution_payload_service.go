@@ -109,7 +109,6 @@ type executionPayloadService struct {
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
-	pendingBySigner       map[envelopeSigner]signerPending
 	pendingLookupRetryAt  sync.Map
 	backgroundImportBytes *semaphore.Weighted
 	now                   func() time.Time
@@ -139,7 +138,6 @@ func NewExecutionPayloadService(
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
-		pendingBySigner:       make(map[envelopeSigner]signerPending),
 		now:                   time.Now,
 	}
 	s.pending = s.newPendingQueue(ctx)
@@ -490,7 +488,10 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
-	if err := s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ())); err != nil {
+	s.pendingMu.Lock()
+	err = s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ()))
+	s.pendingMu.Unlock()
+	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
@@ -528,33 +529,28 @@ func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.Execut
 	return signer, pk, domain, err
 }
 
-// signerPending is the load one signer puts on the pending queue. The byte limit keeps the
-// global byte budget from being filled by a few signers.
-type signerPending struct {
-	entries int
-	bytes   uint64
-}
-
 var (
 	errSignerEntryCap  = errors.New("pending envelope entry cap of the signer reached")
 	errSignerByteLimit = errors.New("pending envelope byte limit of the signer reached")
 )
 
-func (p signerPending) admit(addBytes uint64) error {
-	if p.entries >= maxPendingEnvelopesPerSigner {
-		return errSignerEntryCap
-	}
-	if addBytes > maxPendingEnvelopeBytesPerSigner || p.bytes > maxPendingEnvelopeBytesPerSigner-addBytes {
-		return errSignerByteLimit
-	}
-	return nil
-}
-
+// signerPendingAdmit checks the load the signer puts on the pending queue. The byte limit keeps
+// the global byte budget from being filled by a few signers. The caller holds pendingMu, which
+// every insertion of a signer's job holds, so the scan never counts a job inserted after it began.
 func (s *executionPayloadService) signerPendingAdmit(signer envelopeSigner, addBytes uint64) error {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	if err := s.pendingBySigner[signer].admit(addBytes); err != nil {
-		return fmt.Errorf("%w: signer %+v", err, signer)
+	entries, bytes := 0, uint64(0)
+	s.pending.jobs.Range(func(_, value any) bool {
+		if job := value.(*pendingJob[*pendingEnvelopeJob]).msg; job.signer != nil && *job.signer == signer {
+			entries++
+			bytes += job.ownedBytes
+		}
+		return true
+	})
+	if entries >= maxPendingEnvelopesPerSigner {
+		return fmt.Errorf("%w: signer %+v", errSignerEntryCap, signer)
+	}
+	if addBytes > maxPendingEnvelopeBytesPerSigner || bytes > maxPendingEnvelopeBytesPerSigner-addBytes {
+		return fmt.Errorf("%w: signer %+v", errSignerByteLimit, signer)
 	}
 	return nil
 }
@@ -580,8 +576,8 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 		return false, nil
 	}
 	if signer != nil {
-		if err := s.pendingBySigner[*signer].admit(ownedBytes64); err != nil {
-			return false, fmt.Errorf("%w: signer %+v", err, *signer)
+		if err := s.signerPendingAdmit(*signer, ownedBytes64); err != nil {
+			return false, err
 		}
 	}
 	currentBytes := s.pendingBytes.Load()
@@ -592,10 +588,6 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 		return false, fmt.Errorf("pending execution payload envelope capacity reached: %w", errPendingJobQueueFull)
 	}
 	s.pendingBytes.Store(currentBytes + ownedBytes64)
-	if signer != nil {
-		pending := s.pendingBySigner[*signer]
-		s.pendingBySigner[*signer] = signerPending{entries: pending.entries + 1, bytes: pending.bytes + ownedBytes64}
-	}
 	job := &pendingEnvelopeJob{
 		signer:     signer,
 		envelope:   envelope,
@@ -632,14 +624,6 @@ func (s *executionPayloadService) releasePendingEnvelopeAccounting(job *pendingE
 		s.pendingBytes.Store(0)
 	} else {
 		s.pendingBytes.Store(currentBytes - job.ownedBytes)
-	}
-	if job.signer != nil {
-		pending := s.pendingBySigner[*job.signer]
-		if pending.entries <= 1 {
-			delete(s.pendingBySigner, *job.signer)
-		} else {
-			s.pendingBySigner[*job.signer] = signerPending{entries: pending.entries - 1, bytes: pending.bytes - min(pending.bytes, job.ownedBytes)}
-		}
 	}
 }
 

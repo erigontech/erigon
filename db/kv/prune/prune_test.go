@@ -62,18 +62,10 @@ func makeTxHash(i uint64) []byte {
 	return k
 }
 
-// makeTxLookupValue encodes blockNum||txNum as TxLookup does.
-func makeTxLookupValue(blockNum, txNum uint64) []byte {
-	v := make([]byte, 16)
-	binary.BigEndian.PutUint64(v[0:8], blockNum)
-	binary.BigEndian.PutUint64(v[8:16], txNum)
-	return v
-}
-
 func insertEntries(tb testing.TB, tx kv.RwTx, count int, txNumBase uint64) {
 	tb.Helper()
 	for i := uint64(0); i < uint64(count); i++ {
-		require.NoError(tb, tx.Put(testTxLookupTable, makeTxHash(i), makeTxLookupValue(i, txNumBase+i)))
+		require.NoError(tb, tx.Put(testTxLookupTable, makeTxHash(txNumBase+i), []byte{1}))
 	}
 }
 
@@ -129,7 +121,7 @@ func TestTableScanningPrune_Basic(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		t.Context(), "test", "txlookup",
 		5, 15, 1, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.ValueOffset8StorageMode,
+		nil, cur, &prune.Stat{}, prune.KeyStorageMode,
 	)
 	require.NoError(t, err)
 	require.Equal(t, prune.Done, stat.ValueProgress)
@@ -178,7 +170,7 @@ func TestTableScanningPrune_RollingCursor(t *testing.T) {
 	stat1, err := prune.TableScanningPrune(
 		t.Context(), "test", "txlookup",
 		0, 8, 1, logEvery, log.New(),
-		nil, cur, prevStat, prune.ValueOffset8StorageMode,
+		nil, cur, prevStat, prune.KeyStorageMode,
 	)
 	cur.Close()
 	require.NoError(t, err)
@@ -201,7 +193,7 @@ func TestTableScanningPrune_RollingCursor(t *testing.T) {
 	stat2, err := prune.TableScanningPrune(
 		t.Context(), "test", "txlookup",
 		0, 10, 1, logEvery, log.New(),
-		nil, cur, newRotStat, prune.ValueOffset8StorageMode,
+		nil, cur, newRotStat, prune.KeyStorageMode,
 	)
 	cur.Close()
 	require.NoError(t, err)
@@ -241,7 +233,7 @@ func TestTableScanningPrune_CtxCancelOnOutOfRange(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		ctx, "test", "txlookup",
 		0, 5, 1, logEvery, log.New(),
-		nil, cur, &prune.Stat{}, prune.ValueOffset8StorageMode,
+		nil, cur, &prune.Stat{}, prune.KeyStorageMode,
 	)
 	require.NoError(t, err)
 
