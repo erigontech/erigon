@@ -1,6 +1,7 @@
 package stages
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -50,10 +51,6 @@ func testProposerKey(t *testing.T) *bls.PrivateKey {
 	key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 	require.NoError(t, err)
 	return key
-}
-
-func halfSlot(cfg *clparams.BeaconChainConfig) time.Duration {
-	return time.Duration(cfg.SecondsPerSlot) * time.Second / 2
 }
 
 type envelopeGateFixture struct {
@@ -148,17 +145,17 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 	}
 
 	t.Run("signed by the expected proposer", func(t *testing.T) {
-		err, ok := childProposerSignature(cfg, st, newChild(0, true))
+		ok, err := childProposerSignature(cfg, st, newChild(0, true))()
 		require.NoError(t, err)
 		require.True(t, ok)
 	})
 	t.Run("wrong proposer index", func(t *testing.T) {
-		err, ok := childProposerSignature(cfg, st, newChild(1, true))
+		ok, err := childProposerSignature(cfg, st, newChild(1, true))()
 		require.ErrorIs(t, err, errUnexpectedProposerSignature)
 		require.True(t, ok)
 	})
 	t.Run("signature that does not decode", func(t *testing.T) {
-		err, ok := childProposerSignature(cfg, st, newChild(0, false))
+		ok, err := childProposerSignature(cfg, st, newChild(0, false))()
 		require.ErrorIs(t, err, errUnexpectedProposerSignature)
 		require.True(t, ok)
 	})
@@ -167,7 +164,7 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		require.NoError(t, err)
 		child := newChild(0, false)
 		signTestBlock(t, st, other, child)
-		err, ok := childProposerSignature(cfg, st, child)
+		ok, err := childProposerSignature(cfg, st, child)()
 		require.ErrorIs(t, err, errUnexpectedProposerSignature)
 		require.True(t, ok)
 	})
@@ -175,7 +172,7 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		s, err := st.Copy()
 		require.NoError(t, err)
 		setProposerLookahead(s, slot, 5)
-		err, ok := childProposerSignature(cfg, s, newChild(5, false))
+		ok, err := childProposerSignature(cfg, s, newChild(5, false))()
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
@@ -183,7 +180,7 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		s, err := st.Copy()
 		require.NoError(t, err)
 		setProposerLookahead(s, slot, 5)
-		err, ok := childProposerSignature(cfg, s, newChild(5, true))
+		ok, err := childProposerSignature(cfg, s, newChild(5, true))()
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
@@ -191,13 +188,13 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		s, err := st.Copy()
 		require.NoError(t, err)
 		setProposerLookahead(s, slot, 1<<40)
-		err, ok := childProposerSignature(cfg, s, newChild(1<<40, false))
+		ok, err := childProposerSignature(cfg, s, newChild(1<<40, false))()
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
 	t.Run("child two epochs ahead", func(t *testing.T) {
 		child := f.childOf(f.parent, slot+2*cfg.SlotsPerEpoch, true)
-		err, ok := childProposerSignature(cfg, st, child)
+		ok, err := childProposerSignature(cfg, st, child)()
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
@@ -209,7 +206,7 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		require.NoError(t, err)
 		s.SetVersion(clparams.FuluVersion)
 		child := f.childOf(f.parent, slot+cfg.SlotsPerEpoch, true)
-		err, ok := childProposerSignature(&other, s, child)
+		ok, err := childProposerSignature(&other, s, child)()
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
@@ -239,7 +236,7 @@ func TestChainTipBatchFetchesParentEnvelopeForSignedFullChild(t *testing.T) {
 	require.NotErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
 	require.Equal(t, 1, f.graph.added[rootOf(t, f.full)])
 	for _, d := range f.sentinel.deadlines {
-		require.Greater(t, d, halfSlot(f.cfg.beaconCfg))
+		require.Greater(t, d, uncheckedEnvelopeFetchBudget(f.cfg))
 	}
 }
 
@@ -274,7 +271,7 @@ func TestChainTipBatchShortensFetchWhenParentStateIsNotCurrent(t *testing.T) {
 	require.Equal(t, 1, f.sentinel.calls)
 	require.NotErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
 	require.Equal(t, 1, f.graph.added[rootOf(t, f.full)])
-	requireAllDeadlinesAtMost(t, f.sentinel.deadlines, halfSlot(f.cfg.beaconCfg))
+	requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
 }
 
 func TestChainTipBatchFallsBackWhenProposerKeyIsMissing(t *testing.T) {
@@ -297,7 +294,7 @@ func TestChainTipBatchFallsBackWhenProposerKeyIsMissing(t *testing.T) {
 
 			require.Equal(t, 1, f.sentinel.calls)
 			require.NotErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
-			requireAllDeadlinesAtMost(t, f.sentinel.deadlines, halfSlot(f.cfg.beaconCfg))
+			requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
 		})
 	}
 }
@@ -379,7 +376,7 @@ func TestChainTipBatchSiblingsGateIndependently(t *testing.T) {
 
 		require.Equal(t, 1, f.sentinel.calls)
 		for _, d := range f.sentinel.deadlines {
-			require.Greater(t, d, halfSlot(f.cfg.beaconCfg))
+			require.Greater(t, d, uncheckedEnvelopeFetchBudget(f.cfg))
 		}
 		require.ErrorIs(t, rejected[rootOf(t, forged)], errUnexpectedProposerSignature)
 		require.Equal(t, 1, f.graph.added[rootOf(t, signed)])
@@ -443,7 +440,7 @@ func TestChainTipBatchUsesParentBranchNotHeadState(t *testing.T) {
 	require.Equal(t, 1, f.sentinel.calls)
 	require.NotErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
 	for _, d := range f.sentinel.deadlines {
-		require.Greater(t, d, halfSlot(f.cfg.beaconCfg))
+		require.Greater(t, d, uncheckedEnvelopeFetchBudget(f.cfg))
 	}
 }
 
@@ -459,7 +456,7 @@ func TestChainTipBatchFullBudgetWhenAnyChildIsChecked(t *testing.T) {
 
 	require.Equal(t, 1, f.sentinel.calls)
 	for _, d := range f.sentinel.deadlines {
-		require.Greater(t, d, halfSlot(f.cfg.beaconCfg))
+		require.Greater(t, d, uncheckedEnvelopeFetchBudget(f.cfg))
 	}
 }
 
@@ -468,6 +465,7 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 	beaconCfg := *f.cfg.beaconCfg
 	beaconCfg.SecondsPerSlot = 2
 	f.cfg.beaconCfg = &beaconCfg
+	require.Equal(t, time.Second, uncheckedEnvelopeFetchBudget(f.cfg))
 	f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
 	f.graph.insertOnAdd = true
 
@@ -488,11 +486,11 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 
 	first := f.sentinel.requests[0]
 	require.Equal(t, 2, first.roots)
-	require.LessOrEqual(t, f.sentinel.deadlines[0], halfSlot(&beaconCfg))
+	require.LessOrEqual(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
 	var later bool
 	for _, request := range f.sentinel.requests[1:] {
 		require.Equal(t, 1, request.roots)
-		later = later || request.at.Sub(first.at) > halfSlot(&beaconCfg)
+		later = later || request.at.Sub(first.at) > uncheckedEnvelopeFetchBudget(f.cfg)
 	}
 	require.True(t, later)
 	require.NotErrorIs(t, rejected[rootOf(t, uncheckedParent)], errUnexpectedProposerSignature)
@@ -595,4 +593,53 @@ func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {
 
 	require.Zero(t, f.sentinel.calls)
 	require.ErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
+}
+
+func TestChainTipBatchRequestsUncheckedRootWhenCheckedChunkStalls(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	beaconCfg := *f.cfg.beaconCfg
+	beaconCfg.SecondsPerSlot = 2
+	beaconCfg.MaxRequestPayloads = 1
+	f.cfg.beaconCfg = &beaconCfg
+	f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
+	f.graph.insertOnAdd = true
+
+	slot := f.full.Block.Slot
+	f.cfg.forkChoice.OnTick((slot + 2) * beaconCfg.SecondsPerSlot * 1000 * 6)
+	setProposerLookahead(f.graph.parentState, slot, 5)
+	uncheckedParent := f.childOf(f.parent, slot, true)
+	uncheckedParent.Block.ProposerIndex = 5
+	uncheckedParent.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xdd}
+	checkedChild := f.childOf(uncheckedParent, slot+1, true)
+	f.sign(t, checkedChild)
+	checkedRoot := rootOf(t, uncheckedParent)
+
+	var uncheckedRequested bool
+	f.sentinel.onRequest = func(ctx context.Context) error {
+		if bytes.Contains(f.sentinel.lastData, checkedRoot[:]) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if bytes.Contains(f.sentinel.lastData, f.parentRoot[:]) {
+			uncheckedRequested = true
+		}
+		return nil
+	}
+
+	fetchCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2},
+		[]*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+
+	require.True(t, uncheckedRequested, "unchecked root was never requested")
+}
+
+func TestForgedCopyDoesNotBlockAncestorLookup(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	forged := f.full
+	_, rejected := f.run(t, 5*time.Second, forged)
+	require.ErrorIs(t, rejected[rootOf(t, forged)], errUnexpectedProposerSignature)
+
+	grandchild := f.childOf(forged, forged.Block.Slot+1, false)
+	require.Same(t, grandchild, firstBlockWithMissingParent(f.cfg, []*cltypes.SignedBeaconBlock{grandchild}, rejected))
 }

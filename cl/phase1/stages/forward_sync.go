@@ -446,7 +446,7 @@ func ensureAnchorEnvelope(ctx context.Context, cfg *Cfg, child *cltypes.SignedBe
 	}
 	if env == nil {
 		if child != nil {
-			if err, ok := childProposerSignature(cfg.beaconCfg, anchorState, child); ok && err != nil {
+			if ok, err := childProposerSignature(cfg.beaconCfg, anchorState, child)(); ok && err != nil {
 				return err
 			}
 		}

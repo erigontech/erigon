@@ -99,6 +99,7 @@ type chainTipBatchEnvelopeSentinel struct {
 	banned    []string
 	deadlines []time.Duration
 	requests  []chainTipBatchEnvelopeRequest
+	lastData  []byte
 }
 
 type chainTipBatchEnvelopeRequest struct {
@@ -108,6 +109,7 @@ type chainTipBatchEnvelopeRequest struct {
 
 func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, req *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	s.calls++
+	s.lastData = req.Data
 	size, _ := binary.Uvarint(req.Data)
 	s.requests = append(s.requests, chainTipBatchEnvelopeRequest{roots: int(size) / 32, at: time.Now()})
 	if deadline, ok := ctx.Deadline(); ok {

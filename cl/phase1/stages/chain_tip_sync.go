@@ -9,6 +9,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -16,7 +17,6 @@ import (
 	network "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -56,30 +56,41 @@ func canValidateGloasPayloads(cfg *Cfg) bool {
 
 var errUnexpectedProposerSignature = errors.New("block is not signed by its slot's proposer")
 
-// childProposerSignature reports whether child is signed by the proposer that the branch state s
-// expects; ok is false when s cannot tell.
-func childProposerSignature(beaconCfg *clparams.BeaconChainConfig, s *state.CachingBeaconState, child *cltypes.SignedBeaconBlock) (err error, ok bool) {
+// childProposerSignature reads from the branch state s what the check of child needs and returns
+// the check itself, which does not touch s. The check reports whether child is signed by the
+// proposer that s expects; ok is false when s cannot tell.
+func childProposerSignature(beaconCfg *clparams.BeaconChainConfig, s *state.CachingBeaconState, child *cltypes.SignedBeaconBlock) func() (ok bool, err error) {
+	unknown := func() (bool, error) { return false, nil }
 	if beaconCfg.GetCurrentStateVersion(child.Block.Slot/beaconCfg.SlotsPerEpoch) != s.Version() {
-		return nil, false
+		return unknown
 	}
 	expected, found := s.ProposerIndexFromLookahead(child.Block.Slot)
 	if !found {
-		return nil, false
+		return unknown
 	}
 	if child.Block.ProposerIndex != expected {
-		return errUnexpectedProposerSignature, true
+		return func() (bool, error) { return true, errUnexpectedProposerSignature }
 	}
-	valid, err := eth2.VerifyBlockSignature(s, child)
-	if errors.Is(err, bls.ErrDeserializeSignature) || errors.Is(err, bls.ErrNotGroupSignature) {
-		return errUnexpectedProposerSignature, true
-	}
+	proposer, err := s.ValidatorForValidatorIndex(int(child.Block.ProposerIndex))
 	if err != nil {
-		return nil, false
+		return unknown
 	}
-	if !valid {
-		return errUnexpectedProposerSignature, true
+	domain, err := s.GetDomain(beaconCfg.DomainBeaconProposer, state.GetEpochAtSlot(beaconCfg, child.Block.Slot))
+	if err != nil {
+		return unknown
 	}
-	return nil, true
+	pk := proposer.PublicKey()
+	return func() (bool, error) {
+		signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
+		if err != nil {
+			return false, nil
+		}
+		valid, err := bls.Verify(child.Signature[:], signingRoot[:], pk[:])
+		if errors.Is(err, bls.ErrDeserializeSignature) || errors.Is(err, bls.ErrNotGroupSignature) || (err == nil && !valid) {
+			return true, errUnexpectedProposerSignature
+		}
+		return err == nil, nil
+	}
 }
 
 // uncheckedEnvelopeFetchBudget bounds a fetch that no checked child asked for.
@@ -89,20 +100,24 @@ func uncheckedEnvelopeFetchBudget(cfg *Cfg) time.Duration {
 
 // checkChildProposerSignature checks child against the fork graph's current state at the first
 // ancestor of child that is outside the batch.
-func checkChildProposerSignature(cfg *Cfg, batchBlockByRoot map[common.Hash]*cltypes.SignedBeaconBlock, child *cltypes.SignedBeaconBlock) (err error, ok bool) {
+func checkChildProposerSignature(cfg *Cfg, batchBlockByRoot map[common.Hash]*cltypes.SignedBeaconBlock, child *cltypes.SignedBeaconBlock) (ok bool, err error) {
 	root := common.Hash(child.Block.ParentRoot)
 	for range len(batchBlockByRoot) + 1 {
 		parent, inBatch := batchBlockByRoot[root]
 		if !inBatch {
+			var check func() (bool, error)
 			_ = cfg.forkChoice.ViewCurrentStateAtBlockRoot(root, func(s *state.CachingBeaconState) error {
-				err, ok = childProposerSignature(cfg.beaconCfg, s, child)
+				check = childProposerSignature(cfg.beaconCfg, s, child)
 				return nil
 			})
-			return err, ok
+			if check == nil {
+				return false, nil
+			}
+			return check()
 		}
 		root = common.Hash(parent.Block.ParentRoot)
 	}
-	return nil, false
+	return false, nil
 }
 
 // admitParentEnvelopeFetches splits roots into those with a child whose proposer signature passed
@@ -120,7 +135,7 @@ func admitParentEnvelopeFetches(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, r
 			if child == nil || child.Block == nil || child.Block.ParentRoot != root || !parentEnvelopeRequired(child, parent) {
 				continue
 			}
-			err, ok := checkChildProposerSignature(cfg, batchBlockByRoot, child)
+			ok, err := checkChildProposerSignature(cfg, batchBlockByRoot, child)
 			switch {
 			case !ok:
 				unknown = true
@@ -482,7 +497,7 @@ func firstBlockWithMissingParent(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, 
 	}
 	for _, block := range blocks {
 		parentRoot := block.Block.ParentRoot
-		if _, ok := inBatch[parentRoot]; ok || rejected[parentRoot] != nil {
+		if _, ok := inBatch[parentRoot]; ok || rejected[parentRoot] != nil && !errors.Is(rejected[parentRoot], errUnexpectedProposerSignature) {
 			continue
 		}
 		if _, ok := cfg.forkChoice.GetHeader(parentRoot); !ok {
@@ -515,7 +530,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
 		} else {
 			shortCtx, cancelShort := context.WithTimeout(budgetCtx, uncheckedEnvelopeFetchBudget(cfg))
-			fetchParentEnvelopes(shortCtx, cfg, append(checked, unchecked...), envelopes, validateEnvelope)
+			fetchParentEnvelopes(shortCtx, cfg, append(slices.Clone(unchecked), checked...), envelopes, validateEnvelope)
 			cancelShort()
 			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
 		}
