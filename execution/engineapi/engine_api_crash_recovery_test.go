@@ -335,22 +335,12 @@ func readCrashRecoveryTx(t *testing.T, tx kv.TemporalTx) crashRecoveryState {
 		ForkchoiceHead: rawdb.ReadForkchoiceHead(tx),
 		ForkchoiceSafe: rawdb.ReadForkchoiceSafe(tx),
 		Finalized:      rawdb.ReadForkchoiceFinalized(tx),
-		Canonical:      make([]common.Hash, lastBlock+1),
-		TxNums:         make([]uint64, lastBlock+1),
 		StageProgress:  make(map[stages.SyncStage]uint64),
 		Domains:        make(map[kv.Domain]map[string]string),
-		TxLookup:       make(map[string]string),
+		TxLookup:       temporaltest.ReadTxLookup(t, tx),
 		History:        make(map[kv.Domain][]temporaltest.HistoryEntry),
 	}
-	for block := uint64(0); block <= lastBlock; block++ {
-		state.Canonical[block], err = rawdb.ReadCanonicalHash(tx, block)
-		require.NoError(t, err)
-		state.TxNums[block], err = rawdbv3.TxNums.Max(t.Context(), tx, block)
-		require.NoError(t, err)
-	}
-	nextHash, err := rawdb.ReadCanonicalHash(tx, lastBlock+1)
-	require.NoError(t, err)
-	require.Zero(t, nextHash, "canonical hashes must not extend beyond TxNums")
+	state.Canonical, state.TxNums = temporaltest.ReadCanonicalChain(t, tx, lastBlock)
 	for _, stage := range []stages.SyncStage{
 		stages.Headers, stages.BlockHashes, stages.Bodies, stages.Senders,
 		stages.Execution, stages.TxLookup, stages.Finish,
@@ -371,10 +361,6 @@ func readCrashRecoveryTx(t *testing.T, tx kv.TemporalTx) crashRecoveryState {
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain, kv.ReceiptDomain, kv.RCacheDomain} {
 		state.Domains[domain] = temporaltest.ReadDomain(t, tx, domain)
 	}
-	require.NoError(t, tx.ForEach(kv.TxLookup, nil, func(key, value []byte) error {
-		state.TxLookup[hex.EncodeToString(key)] = hex.EncodeToString(value)
-		return nil
-	}))
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.ReceiptDomain, kv.RCacheDomain} {
 		state.History[domain] = temporaltest.ReadHistory(t, tx, domain)
 	}
@@ -464,14 +450,20 @@ func runUnwindCrashChild(t *testing.T) {
 	transitions := newStateTransitionController()
 	clientTimeout := time.Until(request.Deadline)
 	require.Positive(t, clientTimeout)
+	holdCycle := func(cycle int) *stateTransitionHold {
+		t.Helper()
+		seen := 0
+		hold := transitions.holdMatching(t, request.Point, 1, func(context.Context) bool {
+			seen++
+			return seen == cycle
+		})
+		// Abort before cleanup can release the crash barrier, even on failure.
+		t.Cleanup(func() { os.Exit(crashRecoveryFailureExitCode) })
+		return hold
+	}
 	var startupBoundary *stateTransitionHold
 	if request.StartupCycle > 0 {
-		seen := 0
-		startupBoundary = transitions.holdMatching(t, request.Point, 1, func(context.Context) bool {
-			seen++
-			return seen == request.StartupCycle
-		})
-		t.Cleanup(func() { os.Exit(crashRecoveryFailureExitCode) })
+		startupBoundary = holdCycle(request.StartupCycle)
 	}
 	// Node lifetime belongs to the process. Test cancellation must not release
 	// a pre-commit barrier and let shutdown persist the parked transaction.
@@ -548,18 +540,12 @@ func runUnwindCrashChild(t *testing.T) {
 			}
 			return nil
 		}))
-		seen := 0
-		boundary = transitions.holdMatching(t, request.Point, 1, func(context.Context) bool {
-			seen++
-			return seen == request.CatchupCycle
-		})
+		boundary = holdCycle(request.CatchupCycle)
 	} else {
 		insertCrashRecoveryPayloads(ctx, t, eat, request.Replacement)
 		replacementHead = request.Replacement[len(request.Replacement)-1].ExecutionPayload.BlockHash
-		boundary = transitions.hold(t, request.Point, 1)
+		boundary = holdCycle(1)
 	}
-	// Abort before cleanup can release the crash barrier, even on failure.
-	t.Cleanup(func() { os.Exit(crashRecoveryFailureExitCode) })
 	response := startForkchoice(replacementHead)
 	t.Logf("waiting for replacement transition %d", request.Point)
 	// A prevalidated tip FCU may return VALID before its commit. Bulk import

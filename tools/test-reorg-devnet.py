@@ -114,12 +114,15 @@ def run(enclave):
                 return int(entry["weight"])
         raise RPCUnavailable(f"node {node}: fork choice has no block {block_hash}")
 
-    def converged(minimum):
+    def blocks_at_common_height(minimum):
         height = min(int(block(node)["number"], 16) for node in node_ids) - 2
         if height < minimum:
             return None
-        blocks = [block(node, hex(height)) for node in node_ids]
-        return blocks if same_block(blocks) and blocks[0]["transactions"] else None
+        return [block(node, hex(height)) for node in node_ids]
+
+    def converged(minimum):
+        blocks = blocks_at_common_height(minimum)
+        return blocks if blocks and same_block(blocks) and blocks[0]["transactions"] else None
 
     def check_state(blocks):
         height = blocks[0]["number"]
@@ -188,10 +191,9 @@ def run(enclave):
         print(json.dumps({"phase": "partition", "groups": [left, right], "split_at": start}), flush=True)
 
         def split_heads():
-            height = min(int(block(node)["number"], 16) for node in node_ids) - 2
-            if height < start + 3:
+            heads = blocks_at_common_height(start + 3)
+            if heads is None:
                 return None
-            heads = [block(node, hex(height)) for node in node_ids]
             if not all(same_block([heads[node-1] for node in group]) for group in (left, right)):
                 return None
             if heads[branch_a_node-1]["hash"] == heads[branch_b_node-1]["hash"]:

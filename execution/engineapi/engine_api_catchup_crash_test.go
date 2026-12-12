@@ -167,6 +167,20 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 		require.Less(t, checkpoint, replacement.state.CommitmentBlock, "catch-up checkpoint %d must be intermediate", cycle)
 	}
 
+	// Inspect persisted state before node initialization can change it.
+	assertCheckpoint := func(t *testing.T, dataDir string, committedCycles int) {
+		t.Helper()
+		want := canonical.state
+		if committedCycles > 0 {
+			want = catchupRecoveryCheckpoint(checkpoints[committedCycles-1], canonical.state, replacement.state)
+		}
+		inspectCrashRecoveryDataDir(t, dataDir, func(db kv.TemporalRoDB) {
+			assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryCheckpoint(t, db))
+			blocks := readCrashRecoveryBlocks(t, db, replacement.payloads)
+			require.Equal(t, downloaded, blocks, "bulk-imported blocks and BALs must survive every crash")
+		})
+	}
+
 	for cycle := 1; cycle <= 2; cycle++ {
 		t.Run(fmt.Sprintf("cycle_%d", cycle), func(t *testing.T) {
 			for _, window := range []struct {
@@ -192,16 +206,7 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 					if window.committed {
 						committedCycles++
 					}
-					want := canonical.state
-					if committedCycles > 0 {
-						want = catchupRecoveryCheckpoint(checkpoints[committedCycles-1], canonical.state, replacement.state)
-					}
-					// Inspect persisted state before node initialization can change it.
-					inspectCrashRecoveryDataDir(t, request.DataDir, func(db kv.TemporalRoDB) {
-						assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryCheckpoint(t, db))
-						blocks := readCrashRecoveryBlocks(t, db, replacement.payloads)
-						require.Equal(t, downloaded, blocks, "bulk-imported blocks and BALs must survive every crash")
-					})
+					assertCheckpoint(t, request.DataDir, committedCycles)
 
 					if committedCycles > 0 {
 						for _, recovery := range []struct {
@@ -219,11 +224,7 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 							if recovery.point == execmodule.StateTransitionStartupCommitReady {
 								committedCycles--
 							}
-							want = catchupRecoveryCheckpoint(checkpoints[committedCycles-1], canonical.state, replacement.state)
-							inspectCrashRecoveryDataDir(t, request.DataDir, func(db kv.TemporalRoDB) {
-								assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryCheckpoint(t, db))
-								require.Equal(t, downloaded, readCrashRecoveryBlocks(t, db, replacement.payloads))
-							})
+							assertCheckpoint(t, request.DataDir, committedCycles)
 						}
 					}
 					var startupCommits atomic.Uint64

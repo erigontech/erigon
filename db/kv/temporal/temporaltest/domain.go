@@ -22,8 +22,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 )
 
 type HistoryEntry struct {
@@ -68,4 +71,33 @@ func ReadHistory(tb testing.TB, tx kv.TemporalTx, domain kv.Domain) []HistoryEnt
 		})
 	}
 	return history
+}
+
+// ReadCanonicalChain returns each block's hash and last transaction number,
+// indexed by block number. The canonical hashes must stop at lastBlock.
+func ReadCanonicalChain(tb testing.TB, tx kv.Tx, lastBlock uint64) ([]common.Hash, []uint64) {
+	tb.Helper()
+	hashes := make([]common.Hash, lastBlock+1)
+	txNums := make([]uint64, lastBlock+1)
+	for block := uint64(0); block <= lastBlock; block++ {
+		var err error
+		hashes[block], err = rawdb.ReadCanonicalHash(tx, block)
+		require.NoError(tb, err)
+		txNums[block], err = rawdbv3.TxNums.Max(tb.Context(), tx, block)
+		require.NoError(tb, err)
+	}
+	next, err := rawdb.ReadCanonicalHash(tx, lastBlock+1)
+	require.NoError(tb, err)
+	require.Zero(tb, next, "canonical hashes must not extend beyond block %d", lastBlock)
+	return hashes, txNums
+}
+
+func ReadTxLookup(tb testing.TB, tx kv.Tx) map[string]string {
+	tb.Helper()
+	entries := make(map[string]string)
+	require.NoError(tb, tx.ForEach(kv.TxLookup, nil, func(key, value []byte) error {
+		entries[hex.EncodeToString(key)] = hex.EncodeToString(value)
+		return nil
+	}))
+	return entries
 }

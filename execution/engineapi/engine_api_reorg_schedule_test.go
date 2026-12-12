@@ -345,9 +345,9 @@ func payloadTransactionHashes(t *testing.T, payloads []*engineapitester.MockClPa
 	var hashes []common.Hash
 	for _, payload := range payloads {
 		for _, raw := range payload.ExecutionPayload.Transactions {
-			txn, err := types.DecodeTransaction(raw)
+			hash, err := types.TransactionHashFromEncoding(raw)
 			require.NoError(t, err)
-			hashes = append(hashes, txn.Hash())
+			hashes = append(hashes, hash)
 		}
 	}
 	return hashes

@@ -17,7 +17,6 @@
 package stagedsync_test
 
 import (
-	"encoding/hex"
 	"math/big"
 	"slices"
 	"strings"
@@ -186,14 +185,14 @@ func buildRecoveryChain(t *testing.T, m *execmoduletester.ExecModuleTester, leng
 }
 
 func corruptRecoveryBranch(blocks []*types.Block, badAt int) []*types.Block {
-	branch := append([]*types.Block(nil), blocks...)
+	branch := slices.Clone(blocks)
 	for i := badAt - 1; i < len(branch); i++ {
 		header := branch[i].Header()
 		header.ParentHash = branch[i-1].Hash()
 		if i == badAt-1 {
 			header.Root[0] ^= 1
 		}
-		branch[i] = types.NewBlockFromNetwork(header, branch[i].Body(), branch[i].BlockAccessListSidecar())
+		branch[i] = branch[i].WithSeal(header)
 	}
 	return branch
 }
@@ -292,28 +291,17 @@ func readRecoveryState(t *testing.T, m *execmoduletester.ExecModuleTester) recov
 		require.Empty(t, tx.Debug().DomainFiles(domain), "fixture must remain fully unwindable: %s files", domain)
 	}
 	result := recoveryState{
-		Head: head, Canonical: make([]common.Hash, blockNum+1), TxNums: make([]uint64, blockNum+1),
-		Domains: make(map[kv.Domain]map[string]string), TxLookup: make(map[string]string),
-		History: make(map[kv.Domain][]temporaltest.HistoryEntry),
+		Head:     head,
+		Domains:  make(map[kv.Domain]map[string]string),
+		TxLookup: temporaltest.ReadTxLookup(t, tx),
+		History:  make(map[kv.Domain][]temporaltest.HistoryEntry),
 	}
-	for block := range result.Canonical {
-		result.Canonical[block], err = rawdb.ReadCanonicalHash(tx, uint64(block))
-		require.NoError(t, err)
-		result.TxNums[block], err = rawdbv3.TxNums.Max(t.Context(), tx, uint64(block))
-		require.NoError(t, err)
-	}
-	next, err := rawdb.ReadCanonicalHash(tx, blockNum+1)
-	require.NoError(t, err)
-	require.Zero(t, next, "canonical chain must end at the recovered head")
+	result.Canonical, result.TxNums = temporaltest.ReadCanonicalChain(t, tx, lastBlock)
+	require.NotEmpty(t, result.TxLookup)
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain, kv.ReceiptDomain} {
 		result.Domains[domain] = temporaltest.ReadDomain(t, tx, domain)
 		require.NotEmpty(t, result.Domains[domain], "%s latest state must be exercised", domain)
 	}
-	require.NoError(t, tx.ForEach(kv.TxLookup, nil, func(key, value []byte) error {
-		result.TxLookup[hex.EncodeToString(key)] = hex.EncodeToString(value)
-		return nil
-	}))
-	require.NotEmpty(t, result.TxLookup)
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.ReceiptDomain} {
 		result.History[domain] = temporaltest.ReadHistory(t, tx, domain)
 		require.NotEmpty(t, result.History[domain], "%s history must be exercised", domain)
