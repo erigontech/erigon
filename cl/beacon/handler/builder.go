@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -207,6 +208,22 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 		return nil, err
 	}
 	defer tx.Rollback()
+	if empty, err := emptySlotFromStateId(tx, stateID); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.GloasVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a gloas state"))
+		}
+		st, err := a.emptySlotState(r.Context(), tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		data, err := stateBuildersResponse(st, indices, pubkeys, statuses)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(data, empty), nil
+	}
 	root, statusCode, err := a.blockRootFromStateId(tx, stateID)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
@@ -270,6 +287,32 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 			return nil, err
 		}
 		return response, nil
+	}
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.CapellaVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a capella state"))
+		}
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		// A block built on the state is in the next slot. On the way there only
+		// an epoch transition changes what the withdrawals are computed from.
+		if next := empty.slot + 1; next%a.beaconChainCfg.SlotsPerEpoch == 0 {
+			if st, err = st.Copy(); err != nil {
+				return nil, err
+			}
+			if err := transition.DefaultMachine.ProcessSlots(st, next); err != nil {
+				return nil, err
+			}
+		}
+		expectedWithdrawals, err := state.GetExpectedWithdrawals(st, state.Epoch(st))
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(expectedWithdrawals.Withdrawals, empty), nil
 	}
 	root, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
@@ -344,7 +387,7 @@ func (a *ApiHandler) memoizedExpectedWithdrawals(requestedRoot *common.Hash) (*b
 }
 
 func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	registerReq, err := decodeJSONList[cltypes.ValidatorRegistration](r.Body)
+	registerReq, err := decodeValidatorObjectList[cltypes.ValidatorRegistration](w, r, maxValidatorRegistrationRequestSize)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}

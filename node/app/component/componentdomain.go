@@ -22,10 +22,11 @@ import (
 	"runtime"
 	"strconv"
 
+	"github.com/gammazero/workerpool"
+
 	"github.com/erigontech/erigon/node/app"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/app/util"
-	"github.com/erigontech/erigon/node/app/workerpool"
 )
 
 var rootComponentDomain *componentDomain

@@ -371,12 +371,8 @@ func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) 
 	if !config.IsCancun(header.Time) {
 		return misc.VerifyAbsenceOfCancunHeaderFields(header)
 	}
-	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
+	if err := misc.VerifyCancunHeaderFields(config, parent, header); err != nil {
 		return err
-	}
-	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
-	if *header.ExcessBlobGas != expectedExcessBlobGas {
-		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 	}
 
 	// Verify existence / non-existence of requestsHash
@@ -440,20 +436,6 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 ) error {
 	if !misc.IsPoSHeader(header) {
 		return s.eth1Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
-	}
-
-	if len(config.ZeroNonceStorageAccounts) > 0 && config.IsBogota(header.Time) && header.Number.Sign() != 0 {
-		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-		if parent == nil {
-			return rules.ErrUnknownAncestor
-		}
-		if !config.IsBogota(parent.Time) {
-			for _, address := range config.ZeroNonceStorageAccounts {
-				if err := state.SetNonce(accounts.InternAddress(address), 1, tracing.NonceChangeUnspecified); err != nil {
-					return err
-				}
-			}
-		}
 	}
 
 	// See https://hackmd.io/@filoozom/rycoQITlWl

@@ -91,7 +91,7 @@ func TestHistoryTaskSeedsTheFirstTaskOrigin(t *testing.T) {
 				Index:   txIndex - c.firstTask,
 			}
 			reader.SetTxNum(task.TxNum)
-			require.NoError(t, task.Reset(&vm.EVM{}, ts, nil))
+			require.NoError(t, task.Reset(&vm.EVM{}, ts))
 			nonce, err := ts.GetNonce(addr)
 			require.NoError(t, err)
 			_, err = ts.FinalizedWrites(&chain.Rules{})

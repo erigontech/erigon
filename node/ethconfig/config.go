@@ -110,7 +110,6 @@ var Defaults = Config{
 	},
 	FcuTimeout:         1 * time.Second,
 	FcuBackgroundPrune: true,
-	ExperimentalBAL:    false,
 	WarmupKzgCtxOnInit: true,
 }
 
@@ -244,8 +243,6 @@ type Config struct {
 	RPCTxFeeCap float64 `toml:",omitempty"`
 
 	StateStream bool
-
-	ExperimentalBAL bool
 
 	// Ethstats service
 	Ethstats string

@@ -112,7 +112,7 @@ type EthAPI interface {
 	GetBalance(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*hexutil.U256, error)
 	GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*hexutil.Uint64, error)
 	GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHash *rpc.BlockNumberOrHash) (common.Hash, error)
-	GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
+	GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
 	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error
 
 	// System related (see ./eth_system.go)
@@ -425,10 +425,6 @@ func (api *BaseAPI) txnIndexInBlock(ctx context.Context, tx kv.Tx, blockNum, txN
 }
 
 func (api *BaseAPI) blockByNumberWithSenders(ctx context.Context, tx kv.Tx, number uint64) (*types.Block, error) {
-	return api.readBlockByNumber(ctx, tx, number, false)
-}
-
-func (api *BaseAPI) readBlockByNumber(ctx context.Context, tx kv.Tx, number uint64, txnHashes bool) (*types.Block, error) {
 	hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, number)
 	if err != nil {
 		return nil, err
@@ -436,7 +432,7 @@ func (api *BaseAPI) readBlockByNumber(ctx context.Context, tx kv.Tx, number uint
 	if !ok {
 		return nil, nil
 	}
-	return api.readBlock(ctx, tx, hash, number, txnHashes)
+	return api.readBlock(ctx, tx, hash, number, false)
 }
 
 func (api *BaseAPI) blockByHashWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash) (*types.Block, error) {
@@ -1346,6 +1342,9 @@ type APIImpl struct {
 	gasOracleLogger             log.Logger
 	headLogs                    atomic.Pointer[headBlockLogs]
 	headLogsFill                singleflight.Group
+	headBlockFull               atomic.Pointer[ethapi.RPCBlock]
+	headBlockHashes             atomic.Pointer[ethapi.RPCBlock]
+	headBlockFill               singleflight.Group
 }
 
 // NewEthAPI returns APIImpl instance

@@ -62,6 +62,8 @@ type DataColumnSidecarService interface {
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
 	// ClaimColumns marks the unseen columns of one block as seen and returns a function that publishes them.
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
+	// SetELColumnsImport sets the function called with each accepted Fulu column. Call it before the service runs.
+	SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar))
 }
 
 //go:generate mockgen -typed=true -destination=./mock_services/attester_slashing_service_mock.go -package=mock_services . AttesterSlashingService
