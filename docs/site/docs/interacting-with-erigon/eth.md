@@ -343,7 +343,9 @@ Accepted:
 
 * a `0x`-prefixed hex string without leading zeros — `"0x3"`, `"0x2ed119"`
 * a bare, unquoted JSON integer — `3`
-* the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`
+* the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`.
+  `"earliest"` is the lowest block the node keeps: block 0 unless blocks are pruned,
+  the first retained block otherwise. `"0x0"` always names genesis.
 * `null`, only for an **optional** parameter: the selector is left unset and the
   method's own default applies, `latest` for most. A **required** parameter, of either
   type, rejects `null` with `-32602` (`missing value for required argument N`). This

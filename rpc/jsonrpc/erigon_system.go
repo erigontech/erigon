@@ -77,7 +77,10 @@ func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.Bloc
 			return 0, err
 		}
 	case rpc.EarliestBlockNumber:
-		blockNum = 0
+		blockNum, err = api.earliestBlockNumber(ctx)
+		if err != nil {
+			return 0, err
+		}
 	case rpc.SafeBlockNumber:
 		blockNum, err = rpchelper.GetSafeBlockNumber(tx)
 		if err != nil {
@@ -101,4 +104,15 @@ func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.Bloc
 	}
 
 	return hexutil.Uint64(blockNum), nil
+}
+
+// earliestBlockNumber needs a temporal tx: the block floor is read from the
+// block files, which the plain tx of the head lookups does not pin.
+func (api *ErigonImpl) earliestBlockNumber(ctx context.Context) (uint64, error) {
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	return rpchelper.ResolveEarliestBlock(ctx, tx, api._blockReader)
 }

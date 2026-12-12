@@ -260,7 +260,7 @@ func (oracle *Oracle) resolveBlockRange(ctx context.Context, lastBlock rpc.Block
 		lastBlock = headBlock
 	} else if lastBlock < 0 {
 		// we have known reserved values for special block markers that can be negative
-		if lastBlock < rpc.LatestExecutedBlockNumber {
+		if lastBlock < rpc.EarliestBlockNumber {
 			return nil, nil, 0, 0, fmt.Errorf("invalid block number %d", lastBlock)
 		}
 		lastBlockHeader, err := oracle.backend.HeaderByNumber(ctx, lastBlock)
