@@ -17,9 +17,7 @@
 package types
 
 import (
-	"crypto/elliptic"
 	"fmt"
-	"math/big"
 	"slices"
 
 	"github.com/holiman/uint256"
@@ -27,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/leansphincs"
-	"github.com/erigontech/erigon/common/crypto/secp256r1"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -35,9 +32,7 @@ import (
 
 var (
 	FrameSecp256k1Verifier   = common.HexToAddress("0x81a1")
-	FrameP256Verifier        = common.HexToAddress("0x81a2")
 	FrameLeanSphincsVerifier = common.HexToAddress("0x81a3")
-	frameP256HalfN           = new(big.Int).Rsh(elliptic.P256().Params().N, 1)
 )
 
 // FrameProofHeaderSize covers the claim key and message that precede the witness.
@@ -76,8 +71,6 @@ func FrameVerifierGas(verifier common.Address) uint64 {
 	switch verifier {
 	case FrameSecp256k1Verifier:
 		return params.Secp256k1VerifyGasEIP8141
-	case FrameP256Verifier:
-		return params.P256VerifyGasEIP8141
 	case FrameLeanSphincsVerifier:
 		return params.LeanSphincsVerifyGas
 	}
@@ -147,17 +140,18 @@ func (claim FrameClaim) verify(proof []byte) bool {
 		s.SetBytes(proof[33:])
 		signer, err := recoverSignerFromHash(claim.Message, proof[0], r, s)
 		return err == nil && common.BytesToHash(signer[:]) == claim.Key
-	case FrameP256Verifier:
-		if len(proof) != 128 {
-			return false
-		}
-		r, s := new(big.Int).SetBytes(proof[:32]), new(big.Int).SetBytes(proof[32:64])
-		if s.Cmp(frameP256HalfN) > 0 || claim.Key != common.BytesToHash(crypto.Keccak256(proof[64:])[12:]) {
-			return false
-		}
-		return secp256r1.Verify(claim.Message[:], r, s, new(big.Int).SetBytes(proof[64:96]), new(big.Int).SetBytes(proof[96:]))
 	case FrameLeanSphincsVerifier:
-		return leansphincs.Verify(claim.Key[:], claim.Message[:], proof)
+		if len(proof) != leansphincs.PublicKeySize+leansphincs.SignatureSize {
+			return false
+		}
+		pub := proof[:leansphincs.PublicKeySize]
+		if crypto.Keccak256Hash(pub) != claim.Key {
+			return false
+		}
+		// EIP-8141 right-pads the 32-byte claim message with four zero bytes.
+		var message [leansphincs.MessageSize]byte
+		copy(message[:], claim.Message[:])
+		return leansphincs.Verify(pub, message[:], proof[leansphincs.PublicKeySize:])
 	default:
 		panic("not a protocol verifier")
 	}

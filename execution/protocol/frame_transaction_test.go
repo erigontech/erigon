@@ -151,7 +151,7 @@ func applyFrameTest(t testing.TB, evm *vm.EVM, tx *types.FrameTransaction) (*evm
 }
 
 func TestContractProof(t *testing.T) {
-	verifier := common.HexToAddress("0x4545")
+	verifier := common.HexToAddress("0x81a2")
 	key := common.HexToHash("0x1234")
 	for _, tc := range []struct {
 		name    string
@@ -196,9 +196,14 @@ func TestContractProof(t *testing.T) {
 }
 
 func TestLeanSphincsProof(t *testing.T) {
-	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/ethlib-known-answer.bin")
+	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/top-leaf.bin")
 	require.NoError(t, err)
-	claim := types.FrameClaim{Verifier: types.FrameLeanSphincsVerifier, Key: common.Hash(input[:32]), Message: common.Hash(input[32:64])}
+	require.Len(t, input, 36+36+5646)
+	claim := types.FrameClaim{
+		Verifier: types.FrameLeanSphincsVerifier,
+		Key:      crypto.Keccak256Hash(input[36:72]),
+		Message:  common.Hash(input[:32]),
+	}
 	evm, tx := frameTestEnv(t)
 	ibs := evm.TransactionState()
 	authorize := program.New().Push(claim.Message).Push(claim.Key).Push(claim.Verifier).Op(vm.HASCLAIM).AssertEq(1).
@@ -206,7 +211,7 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		claim.ProofFrame(input[64:], 13_300),
+		claim.ProofFrame(input[36:], 21_300),
 		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
@@ -222,9 +227,16 @@ func TestLeanSphincsProof(t *testing.T) {
 	tx.Frames[0].Limits.Execution--
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: insufficient execution gas")
 	tx.Frames[0].Limits.Execution++
-	tx.Frames[0].Data[64] ^= 1
+	tx.Frames[0].Data[0] ^= 1
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
+	tx.Frames[0].Data[0] ^= 1
+	proof := tx.Frames[0].Data[types.FrameProofHeaderSize:]
+	for _, i := range []int{0, len(proof) - 1} {
+		proof[i] ^= 1
+		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
+		proof[i] ^= 1
+	}
 }
 
 func TestProofRestrictions(t *testing.T) {
@@ -237,7 +249,7 @@ func TestProofRestrictions(t *testing.T) {
 	}{
 		{"missing verifier", contract, nil, 10_000},
 		{"precompile", common.HexToAddress("0x04"), nil, 10_000},
-		{"delegation", contract, types.AddressToDelegation(accounts.InternAddress(types.FrameP256Verifier)), 10_000},
+		{"delegation", contract, types.AddressToDelegation(accounts.InternAddress(types.FrameSecp256k1Verifier)), 10_000},
 		{"cold entry even for sender", common.HexToAddress("0x1000"), []byte{byte(vm.STOP)}, params.ColdAccountAccessCostEIP8038 - 1},
 		{"execution after cold entry", contract, []byte{byte(vm.PUSH0)}, params.ColdAccountAccessCostEIP8038 + 1},
 		{"revert", contract, program.New().Push0().Push0().Op(vm.REVERT).Bytes(), 10_000},
@@ -320,6 +332,12 @@ func TestProtocolVerifierCalls(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, ret)
 	require.Equal(t, gas, left)
+
+	ordinary := accounts.InternAddress(common.HexToAddress("0x81a2"))
+	require.NoError(t, ibs.SetCode(ordinary, program.New().ReturnData([]byte{42}).Bytes(), tracing.CodeChangeUnspecified))
+	ret, _, _, err = evm.StaticCall(from, ordinary, nil, gas)
+	require.NoError(t, err)
+	require.Equal(t, []byte{42}, ret)
 }
 
 func TestProtocolVerifierBeforeBogota(t *testing.T) {
@@ -337,7 +355,7 @@ func TestProtocolVerifierBeforeBogota(t *testing.T) {
 
 func TestSenderFrameToProtocolVerifier(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: &types.FrameP256Verifier, Limits: mdgas.MdGas{Execution: 5000}}}
+	tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: &types.FrameLeanSphincsVerifier, Limits: mdgas.MdGas{Execution: 5000}}}
 	evm.FrameContext = evm.TransactionState().NewFrameContext(tx, uint256.Int{})
 	_, left, err := evm.ExecuteTransactionFrame()
 	require.ErrorIs(t, err, vm.ErrProtocolVerifierCall)
@@ -345,7 +363,7 @@ func TestSenderFrameToProtocolVerifier(t *testing.T) {
 }
 
 func TestDelegationToProtocolVerifierRecordsAccess(t *testing.T) {
-	for _, verifier := range []common.Address{types.FrameSecp256k1Verifier, types.FrameP256Verifier, types.FrameLeanSphincsVerifier} {
+	for _, verifier := range []common.Address{types.FrameSecp256k1Verifier, types.FrameLeanSphincsVerifier} {
 		t.Run(verifier.Hex(), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			ibs := evm.TransactionState()
@@ -364,7 +382,7 @@ func TestDelegationToProtocolVerifierRecordsAccess(t *testing.T) {
 }
 
 func TestProtocolVerifierIgnoresStoredDelegation(t *testing.T) {
-	verifier := accounts.InternAddress(types.FrameP256Verifier)
+	verifier := accounts.InternAddress(types.FrameLeanSphincsVerifier)
 	delegate := accounts.InternAddress(common.HexToAddress("0x1234"))
 	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
 		t.Run(op.String(), func(t *testing.T) {

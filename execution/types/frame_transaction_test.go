@@ -18,9 +18,6 @@ package types
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"math"
 	"math/big"
@@ -220,71 +217,47 @@ func TestFrameTransactionConstraints(t *testing.T) {
 	}
 }
 
-func signedFrameTransaction(t testing.TB, verifier common.Address, data []byte) (*FrameTransaction, []byte) {
+func signedFrameTransaction(t testing.TB, data []byte) (*FrameTransaction, []byte) {
 	t.Helper()
-	tx := &FrameTransaction{ChainID: *uint256.NewInt(1), Frames: []Frame{{}, {Data: data}}}
-	setProof := func(size int, gas uint64) {
-		tx.Frames[0] = (FrameClaim{Verifier: verifier, Key: common.BytesToHash(tx.SenderAddress[:])}).ProofFrame(make([]byte, size), gas)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	claim := FrameClaim{Verifier: FrameSecp256k1Verifier, Key: common.BytesToHash(sender[:])}
+	tx := &FrameTransaction{
+		ChainID: *uint256.NewInt(1), SenderAddress: sender,
+		Frames: []Frame{claim.ProofFrame(make([]byte, crypto.SignatureLength), 3100), {Data: data}},
 	}
-	var highS []byte
-	if verifier == FrameSecp256k1Verifier {
-		key, err := crypto.GenerateKey()
-		require.NoError(t, err)
-		tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
-		setProof(65, 3100)
-		hash := tx.SigningHash(nil)
-		sig, err := crypto.Sign(hash[:], key)
-		require.NoError(t, err)
-		copy(tx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
-		highS = bytes.Clone(tx.Frames[0].Data[64:])
-		new(big.Int).Sub(key.Curve.Params().N, new(big.Int).SetBytes(sig[32:64])).FillBytes(highS[33:])
-	} else {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		require.NoError(t, err)
-		pub := make([]byte, 64)
-		key.X.FillBytes(pub[:32])
-		key.Y.FillBytes(pub[32:])
-		tx.SenderAddress = common.BytesToAddress(crypto.Keccak256(pub)[12:])
-		setProof(128, 7000)
-		hash := tx.SigningHash(nil)
-		r, s, err := ecdsa.Sign(rand.Reader, key, hash[:])
-		require.NoError(t, err)
-		n := key.Curve.Params().N
-		if s.Cmp(new(big.Int).Rsh(new(big.Int).Set(n), 1)) > 0 {
-			s.Sub(n, s)
-		}
-		sig := make([]byte, 128)
-		r.FillBytes(sig[:32])
-		s.FillBytes(sig[32:64])
-		copy(sig[64:], pub)
-		copy(tx.Frames[0].Data[64:], sig)
-		highS = bytes.Clone(sig)
-		new(big.Int).Sub(n, s).FillBytes(highS[32:64])
-	}
+	hash := tx.SigningHash(nil)
+	sig, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	witness := tx.Frames[0].Data[FrameProofHeaderSize:]
+	witness[0] = sig[crypto.RecoveryIDOffset]
+	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
+	highS := bytes.Clone(witness)
+	// Negating s also flips the recovery bit. Keep the signer the same.
+	highS[0] ^= 1
+	new(big.Int).Sub(key.Curve.Params().N, new(big.Int).SetBytes(sig[32:64])).FillBytes(highS[33:])
 	return tx, highS
 }
 
 func TestFrameTransactionSignatureValidation(t *testing.T) {
 	t.Parallel()
 	rules := &chain.Rules{IsBogota: true, ChainID: uint256.NewInt(1)}
-	for _, scheme := range []common.Address{FrameSecp256k1Verifier, FrameP256Verifier} {
-		t.Run(scheme.Hex(), func(t *testing.T) {
-			tx, highS := signedFrameTransaction(t, scheme, nil)
-			tx.Hash()
-			_, err := tx.AsMessage(Signer{}, nil, rules)
-			require.NoError(t, err)
-			valid := bytes.Clone(tx.Frames[0].Data[64:])
-			copy(tx.Frames[0].Data[64:], highS)
-			_, err = tx.AsMessage(Signer{}, nil, rules)
-			require.Error(t, err, "high-s signatures must fail")
-			copy(tx.Frames[0].Data[64:], valid)
-			_, err = tx.AsMessage(Signer{}, nil, rules)
-			require.NoError(t, err)
-			tx.Frames[0].Limits.Execution--
-			_, err = tx.AsMessage(Signer{}, nil, rules)
-			require.ErrorContains(t, err, "verification frame 0 failed: insufficient execution gas")
-		})
-	}
+	tx, highS := signedFrameTransaction(t, nil)
+	tx.Hash()
+	_, err := tx.AsMessage(Signer{}, nil, rules)
+	require.NoError(t, err)
+	witness := tx.Frames[0].Data[FrameProofHeaderSize:]
+	valid := bytes.Clone(witness)
+	copy(witness, highS)
+	_, err = tx.AsMessage(Signer{}, nil, rules)
+	require.Error(t, err, "high-s signatures must fail")
+	copy(witness, valid)
+	_, err = tx.AsMessage(Signer{}, nil, rules)
+	require.NoError(t, err)
+	tx.Frames[0].Limits.Execution--
+	_, err = tx.AsMessage(Signer{}, nil, rules)
+	require.ErrorContains(t, err, "verification frame 0 failed: insufficient execution gas")
 }
 
 func TestFrameTransactionSignatureValidationAfterMutation(t *testing.T) {
@@ -298,7 +271,7 @@ func TestFrameTransactionSignatureValidationAfterMutation(t *testing.T) {
 		"signature bytes": func(tx *FrameTransaction) { tx.Frames[0].Data[64] ^= 1 },
 	} {
 		t.Run(name, func(t *testing.T) {
-			tx, _ := signedFrameTransaction(t, FrameSecp256k1Verifier, nil)
+			tx, _ := signedFrameTransaction(t, nil)
 			tx.Hash()
 			require.NoError(t, tx.Validate())
 			mutate(tx)
@@ -308,56 +281,48 @@ func TestFrameTransactionSignatureValidationAfterMutation(t *testing.T) {
 }
 
 func TestFrameTransactionConcurrentValidation(t *testing.T) {
-	for _, scheme := range []common.Address{FrameSecp256k1Verifier, FrameP256Verifier} {
-		t.Run(scheme.Hex(), func(t *testing.T) {
-			tx, _ := signedFrameTransaction(t, scheme, nil)
+	tx, _ := signedFrameTransaction(t, nil)
+	for range 8 {
+		t.Run("reader", func(t *testing.T) {
+			t.Parallel()
 			for range 8 {
-				t.Run("reader", func(t *testing.T) {
-					t.Parallel()
-					for range 8 {
-						require.NoError(t, tx.Validate())
-						_, err := tx.Sender(*LatestSignerForChainID(&tx.ChainID))
-						require.NoError(t, err)
-						_, err = tx.AsMessage(Signer{}, nil, &chain.Rules{IsBogota: true, ChainID: &tx.ChainID})
-						require.NoError(t, err)
-					}
-				})
+				require.NoError(t, tx.Validate())
+				_, err := tx.Sender(*LatestSignerForChainID(&tx.ChainID))
+				require.NoError(t, err)
+				_, err = tx.AsMessage(Signer{}, nil, &chain.Rules{IsBogota: true, ChainID: &tx.ChainID})
+				require.NoError(t, err)
 			}
 		})
 	}
 }
 
 func TestFrameTransactionExplicitSignatureMutation(t *testing.T) {
-	for _, scheme := range []common.Address{FrameSecp256k1Verifier, FrameP256Verifier} {
-		t.Run(scheme.Hex(), func(t *testing.T) {
-			tx, _ := signedFrameTransaction(t, scheme, nil)
-			hash := tx.SigningHash(nil)
-			copy(tx.Frames[0].Data[32:64], hash[:])
-			require.NoError(t, tx.Validate())
-			tx.Frames[0].Data[31] ^= 1
-			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-			tx.Frames[0].Data[31] ^= 1
-			tx.Nonce++
-			require.NoError(t, tx.Validate(), "explicit-message signatures do not bind the transaction nonce")
-			tx.Frames[0].Data[32] ^= 1
-			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-			tx.Frames[0].Data[32] ^= 1
-			require.NoError(t, tx.Validate())
-			tx.Frames[0].Data[64] ^= 1
-			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-		})
-	}
+	tx, _ := signedFrameTransaction(t, nil)
+	hash := tx.SigningHash(nil)
+	copy(tx.Frames[0].Data[32:64], hash[:])
+	require.NoError(t, tx.Validate())
+	tx.Frames[0].Data[31] ^= 1
+	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
+	tx.Frames[0].Data[31] ^= 1
+	tx.Nonce++
+	require.NoError(t, tx.Validate(), "explicit-message signatures do not bind the transaction nonce")
+	tx.Frames[0].Data[32] ^= 1
+	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
+	tx.Frames[0].Data[32] ^= 1
+	require.NoError(t, tx.Validate())
+	tx.Frames[0].Data[64] ^= 1
+	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 }
 
 func TestFrameTransactionNativeProofCache(t *testing.T) {
-	explicitProof := func(verifier common.Address) Frame {
-		tx, _ := signedFrameTransaction(t, verifier, nil)
+	explicitProof := func() Frame {
+		tx, _ := signedFrameTransaction(t, nil)
 		message := tx.SigningHash(nil)
 		copy(tx.Frames[0].Data[32:64], message[:])
 		return tx.Frames[0]
 	}
 	contractProof := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
-	tx := &FrameTransaction{Frames: []Frame{explicitProof(FrameSecp256k1Verifier), contractProof}}
+	tx := &FrameTransaction{Frames: []Frame{explicitProof(), contractProof}}
 	require.NoError(t, tx.Validate())
 	allocs := testing.AllocsPerRun(100, func() {
 		tx.Frames[1].Data[64]++
@@ -367,7 +332,7 @@ func TestFrameTransactionNativeProofCache(t *testing.T) {
 	})
 	require.Zero(t, allocs, "a contract witness change should reuse the verified native proof")
 
-	tx.Frames = append(tx.Frames, explicitProof(FrameP256Verifier))
+	tx.Frames = append(tx.Frames, explicitProof())
 	require.NoError(t, tx.Validate())
 	last := &tx.Frames[2]
 	last.Limits.Execution--
@@ -405,10 +370,10 @@ func TestMalformedProofFrames(t *testing.T) {
 			require.ErrorContains(t, tx.Validate(), "mode or flags")
 		})
 	}
-	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameP256Verifier, FrameLeanSphincsVerifier} {
+	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameLeanSphincsVerifier} {
 		t.Run(verifier.Hex(), func(t *testing.T) {
 			claim := FrameClaim{Verifier: verifier, Key: common.Hash{1}}
-			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 20_000)}}
+			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 21_300)}}
 			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 		})
 	}
@@ -548,7 +513,7 @@ func TestFrameTransactionSigner(t *testing.T) {
 
 func TestFrameTransactionSenderDoesNotValidateSignatures(t *testing.T) {
 	t.Parallel()
-	tx, highS := signedFrameTransaction(t, FrameSecp256k1Verifier, nil)
+	tx, highS := signedFrameTransaction(t, nil)
 	copy(tx.Frames[0].Data[64:], highS)
 	signer := LatestSignerForChainID(&tx.ChainID)
 

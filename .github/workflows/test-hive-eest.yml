@@ -139,8 +139,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 14237
-              wirex-max-failures: 28454 # Includes frame decoding failures (#26421) and intermittent BAL timeouts (#26703).
+              max-failures: 14197
+              wirex-max-failures: 28374 # Includes frame decoding failures (#26421) and intermittent BAL timeouts (#26703).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
@@ -148,8 +148,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 21697
-              wirex-max-failures: 43362
+              max-failures: 21694
+              wirex-max-failures: 43356
         shell: bash
         run: |
           skip_devnet=$(yq '.env.SKIP_DEVNET_SHARDS' .github/workflows/test-eest-spec.yml)

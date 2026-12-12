@@ -5,10 +5,10 @@
     "size": 1025048557
   },
   "eest_devnet": {
-    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-hegota-devnet%40v0.0.0/fixtures_hegota-devnet.tar.gz",
-    "sha256": "8200e0a921f5b2bf76d0aaa0b753818748ef27ac370cd4d3bfca7932d4d47ffb",
-    "size": 1864846814,
-    "ref": "tests-hegota-devnet@v0.0.0"
+    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-hegota-devnet%40v0.1.0/fixtures_hegota-devnet.tar.gz",
+    "sha256": "481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39",
+    "size": 1863606261,
+    "ref": "tests-hegota-devnet@v0.1.0"
   },
   "eest_stable": {
     "url": "https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz",

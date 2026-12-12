@@ -19,14 +19,10 @@ package txpool
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -184,7 +180,7 @@ func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 			frame.Frames[0].Limits = tc.limits
 			proofs := make([]types.Frame, tc.proofs)
 			for i := range proofs {
-				proofs[i] = (types.FrameClaim{Verifier: types.FrameP256Verifier, Key: common.Hash{1}}).ProofFrame(nil, 7000)
+				proofs[i] = (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(nil, 7000)
 			}
 			frame.Frames = slices.Concat(proofs, frame.Frames)
 			var encoded bytes.Buffer
@@ -257,27 +253,17 @@ func TestFramePoolPrecheckPanicReleasesLock(t *testing.T) {
 
 func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	pub := make([]byte, 64)
-	key.X.FillBytes(pub[:32])
-	key.Y.FillBytes(pub[32:])
-	signer := common.BytesToAddress(crypto.Keccak256(pub)[12:])
-	message := common.Hash{1}
-	r, s, err := ecdsa.Sign(rand.Reader, key, message[:])
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(signer[:]), Message: common.Hash{1}}
+	sig, err := crypto.Sign(claim.Message[:], key)
 	require.NoError(t, err)
-	n := key.Curve.Params().N
-	if s.Cmp(new(big.Int).Rsh(new(big.Int).Set(n), 1)) > 0 {
-		s.Sub(n, s)
-	}
-	signature := make([]byte, 128)
-	r.FillBytes(signature[:32])
-	s.FillBytes(signature[32:64])
-	copy(signature[64:], pub)
+	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
 	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
 	proofs := make([]types.Frame, 15)
 	for i := range proofs {
-		proofs[i] = (types.FrameClaim{Verifier: types.FrameP256Verifier, Key: common.BytesToHash(signer[:]), Message: message}).ProofFrame(signature, 7000)
+		proofs[i] = claim.ProofFrame(witness, 7000)
 	}
 	frame.Frames = slices.Concat(proofs, frame.Frames)
 	require.NoError(t, frame.Validate())
