@@ -30,7 +30,7 @@ func referenceBlobHashes(txs [][]byte) ([]common.Hash, error) {
 	if err != nil {
 		return nil, err
 	}
-	hashes := []common.Hash{}
+	var hashes []common.Hash
 	for _, txn := range decoded {
 		hashes = append(hashes, txn.GetBlobHashes()...)
 	}
@@ -158,9 +158,6 @@ func FuzzBlobHashesFromTransactionsBinaryMatchesDecoder(f *testing.F) {
 			return
 		}
 		require.NoError(t, gotErr)
-		require.Equal(t, len(want), len(got))
-		for i := range want {
-			require.Equal(t, want[i], got[i])
-		}
+		require.Equal(t, want, got)
 	})
 }
