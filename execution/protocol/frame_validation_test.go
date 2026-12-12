@@ -283,11 +283,14 @@ func TestFrameValidationSignerShares(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
+	disabledDelegation := types.AddressToDelegation(accounts.ZeroAddress)
+	disabledDelegation[2] = 1
 	for _, tc := range []struct {
 		name                                            string
 		canonical, paymaster, sender, rejected, invalid bool
 		deploy, revert                                  bool
 		gas                                             uint64
+		code                                            []byte
 	}{
 		{name: "other digest", gas: 6100},
 		{name: "canonical digest", canonical: true, gas: 6100},
@@ -296,7 +299,9 @@ func TestFrameValidationSignerShares(t *testing.T) {
 		{name: "sender excluded", sender: true, gas: 6100},
 		{name: "deployment canonical", deploy: true, canonical: true, gas: 6100},
 		{name: "reverted helper", revert: true, gas: 6100},
-		{name: "rejected code", rejected: true, gas: 6100},
+		{name: "rejected code", rejected: true, gas: 6100, code: []byte{byte(vm.STOP)}},
+		{name: "delegation", gas: 6100, code: types.AddressToDelegation(accounts.ZeroAddress)},
+		{name: "ECDSA-disabled delegation", rejected: true, gas: 6100, code: disabledDelegation},
 		{name: "unpaid read", gas: 6099},
 		{name: "invalid recovery", invalid: true, gas: 6100},
 	} {
@@ -340,8 +345,8 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			if tc.invalid {
 				input[63] = 0
 			}
-			if tc.rejected {
-				require.NoError(t, ibs.SetCode(accounts.InternAddress(owner), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			if tc.code != nil {
+				require.NoError(t, ibs.SetCode(accounts.InternAddress(owner), tc.code, tracing.CodeChangeUnspecified))
 			}
 			code := program.New().Mstore(input, 0)
 			for range 2 {

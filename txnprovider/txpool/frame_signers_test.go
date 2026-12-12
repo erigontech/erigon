@@ -89,6 +89,8 @@ func TestFramePoolSignerLimits(t *testing.T) {
 }
 
 func TestFramePoolSignerCodeClass(t *testing.T) {
+	disabledDelegation := types.AddressToDelegation(accounts.InternAddress(common.Address{19: 1}))
+	disabledDelegation[2] = 1
 	for _, tc := range []struct {
 		name                    string
 		initialCodeAllowed      bool
@@ -103,6 +105,10 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 		{name: "helper changes during reorg", helper: true, unwind: true, reapply: true, action: remoteproto.Action_CODE, wantRevalidation: true},
 		{name: "account removed", action: remoteproto.Action_REMOVE, wantRevalidation: true},
 		{name: "delegation", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress)},
+		{name: "disable ECDSA", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: disabledDelegation, wantRevalidation: true},
+		{name: "disable ECDSA unwind", unwind: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress), wantRevalidation: true},
+		{name: "ECDSA-disabled delegate rotation", action: remoteproto.Action_CODE, code: disabledDelegation},
+		{name: "ECDSA-disabled helper rotation", helper: true, action: remoteproto.Action_CODE, code: disabledDelegation, wantRevalidation: true},
 		{name: "empty code", initialCodeAllowed: true, action: remoteproto.Action_CODE},
 		{name: "other rejected code", action: remoteproto.Action_CODE, code: []byte{1}},
 		{name: "helper retains code dependency", initialCodeAllowed: true, helper: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress), wantRevalidation: true},

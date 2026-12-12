@@ -271,6 +271,35 @@ func TestProofRestrictions(t *testing.T) {
 	}
 }
 
+func TestProofPrecompiles(t *testing.T) {
+	for _, precompile := range vm.ActivePrecompiles(&chain.Rules{IsBogota: true}) {
+		t.Run(precompile.Value().String(), func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			verifier := common.HexToAddress("0x4545")
+			// Ignoring the call result distinguishes an opcode halt from a failed precompile call.
+			code := program.New().StaticCall(uint256.NewInt(50_000), precompile.Value(), 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+			approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{
+				(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+			}
+			_, validationErr := ValidateFrameTransaction(evm, tx)
+			result, err := applyFrameTest(t, evm, tx)
+			if precompile.Value() == (common.Address{19: 1}) {
+				require.ErrorContains(t, validationErr, "verification frame 0 failed")
+				require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
+				return
+			}
+			require.NoError(t, validationErr)
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+			require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[0].Status)
+		})
+	}
+}
+
 func TestProofContextInstructions(t *testing.T) {
 	for _, group := range []struct {
 		ops     []vm.OpCode
@@ -932,6 +961,46 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 	stored, err := ts.GetState(addr, accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.True(t, stored.IsZero())
+}
+
+func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	var input [128]byte
+	signature, err := crypto.Sign(input[:32], key)
+	require.NoError(t, err)
+	input[63] = signature[64] + 27
+	copy(input[64:], signature[:64])
+	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input[:])
+
+	// Both frames use the same contract to call ECRECOVER and log its exact output.
+	reader := common.HexToAddress("0x2000")
+	recoverAndLog := program.New().Mstore(input[:], 0).
+		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
+		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
+	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reader), recoverAndLog.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(signer), vouchAndCall.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
+
+	budget := mdgas.MdGas{Execution: 50_000}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+		{Mode: types.FrameSender, Target: &signer, Limits: budget},
+		{Mode: types.FrameSender, Target: &reader, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.Len(t, result.FrameReceipts[1].Logs, 1)
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[1].Logs[0].Data, "the vouch must apply in the frame that wrote it")
+	require.Len(t, result.FrameReceipts[2].Logs, 1)
+	require.Empty(t, result.FrameReceipts[2].Logs[0].Data, "the same input must return empty output in the next frame")
 }
 
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
