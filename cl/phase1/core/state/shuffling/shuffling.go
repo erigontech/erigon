@@ -26,9 +26,12 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
+// ErrEmptyProposerIndices is returned when a proposer is computed from an empty index list.
+var ErrEmptyProposerIndices = errors.New("ComputeProposerIndex: indices must not be empty")
+
 func ComputeProposerIndex[T uint32 | uint64](b *raw.BeaconState, indices []T, seed [32]byte) (uint64, error) {
 	if len(indices) == 0 {
-		return 0, nil
+		return 0, ErrEmptyProposerIndices
 	}
 	if b.Version() >= clparams.ElectraVersion {
 		return computeProposerIndexElectra(b, indices, seed)

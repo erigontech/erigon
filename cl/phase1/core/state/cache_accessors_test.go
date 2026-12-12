@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 )
 
 // TestComputeNextSyncCommittee_ZeroActiveValidators verifies that computing the
@@ -55,6 +56,30 @@ func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
 			require.ErrorContains(t, err, "cannot compute next sync committee")
 		})
 	}
+}
+
+// TestGetBeaconProposerIndex_ZeroActiveValidators verifies that an empty active
+// set fails every proposer lookup instead of caching validator 0 after the first error.
+func TestGetBeaconProposerIndex_ZeroActiveValidators(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	for i := range 4 {
+		var pk [48]byte
+		binary.BigEndian.PutUint64(pk[:], uint64(i))
+		v := solid.NewValidator()
+		v.SetActivationEpoch(0)
+		v.SetExitEpoch(0) // already exited, so not active at any epoch
+		v.SetPublicKey(pk)
+		v.SetEffectiveBalance(32000000000)
+		require.NoError(t, s.AddValidator(v, 32000000000))
+	}
+	require.NoError(t, s.SetSlot(64))
+
+	for range 2 {
+		_, err := s.GetBeaconProposerIndex()
+		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+	}
+	_, err := s.GetBeaconProposerIndexForSlot(65)
+	require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
 }
 
 func TestProposerIndexFromLookahead(t *testing.T) {
