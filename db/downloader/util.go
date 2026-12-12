@@ -28,6 +28,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -180,47 +181,75 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 	}
 
 	fPath := filepath.Join(root, fName)
-	mi, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.PieceSize)
+	var mi *metainfo.MetaInfo
+	if published == (metainfo.Hash{}) {
+		mi, err = newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.PieceSize)
+	} else {
+		mi, err = metaInfoForPublished(ctx, fPath, fName, hybrid, published)
+	}
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-	}
-	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published {
-		match, err := metaInfoMatchingPublished(ctx, fPath, fName, hybrid, published)
-		if err != nil {
-			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-		}
-		if match != nil {
-			mi = match
-		}
 	}
 	return torrentFiles.Create(fName, mi)
 }
 
-// metaInfoMatchingPublished tries the other layouts a published file may use: v1 or hybrid, with
-// the configured or the legacy piece length. It returns nil if none gives the published infohash.
-func metaInfoMatchingPublished(ctx context.Context, fPath, name string, hybrid bool, published metainfo.Hash) (*metainfo.MetaInfo, error) {
-	pieceLengths := []int64{downloadercfg.PieceSize}
-	if downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
-		pieceLengths = append(pieceLengths, downloadercfg.LegacyPieceSize)
-	}
-	for _, h := range []bool{hybrid, !hybrid} {
-		for _, pieceLength := range pieceLengths {
-			if h == hybrid && pieceLength == downloadercfg.PieceSize {
-				continue
-			}
-			if ctx.Err() != nil {
-				return nil, context.Cause(ctx)
-			}
-			mi, err := newMetaInfoFromFile(fPath, name, h, pieceLength)
-			if err != nil {
-				return nil, err
-			}
+// metaInfoForPublished returns the v1 or hybrid metainfo that gives the published infohash, trying
+// each piece length that snapshots are published with. If none matches, it returns the configured
+// layout and piece length.
+func metaInfoForPublished(ctx context.Context, fPath, name string, hybrid bool, published metainfo.Hash) (*metainfo.MetaInfo, error) {
+	var configured *metainfo.MetaInfo
+	for _, pieceLength := range publishedPieceLengths() {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		hybridMi, err := newMetaInfoFromFile(fPath, name, true, pieceLength)
+		if err != nil {
+			return nil, err
+		}
+		v1Mi, err := withoutV2(hybridMi)
+		if err != nil {
+			return nil, err
+		}
+		for _, mi := range []*metainfo.MetaInfo{v1Mi, hybridMi} {
 			if mi.HashInfoBytes() == published {
 				return mi, nil
 			}
 		}
+		if pieceLength == downloadercfg.PieceSize {
+			configured = v1Mi
+			if hybrid {
+				configured = hybridMi
+			}
+		}
 	}
-	return nil, nil
+	return configured, nil
+}
+
+// publishedPieceLengths ends with downloadercfg.PieceSize.
+func publishedPieceLengths() []int64 {
+	lengths := slices.DeleteFunc([]int64{downloadercfg.LegacyPieceSize, downloadercfg.DefaultPieceSize}, func(l int64) bool {
+		return l == downloadercfg.PieceSize
+	})
+	return append(lengths, downloadercfg.PieceSize)
+}
+
+// withoutV2 returns the v1 metainfo of a single-file hybrid one: the v1 piece hashes are the same,
+// so only the v2 fields go.
+func withoutV2(hybrid *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
+	info, err := hybrid.UnmarshalInfo()
+	if err != nil {
+		return nil, err
+	}
+	info.MetaVersion = 0
+	info.FileTree = metainfo.FileTree{}
+	infoBytes, err := bencode.Marshal(&info)
+	if err != nil {
+		return nil, err
+	}
+	v1 := *hybrid
+	v1.InfoBytes = infoBytes
+	v1.PieceLayers = nil
+	return &v1, nil
 }
 
 func newMetaInfoFromFile(fPath, name string, hybrid bool, pieceLength int64) (*metainfo.MetaInfo, error) {

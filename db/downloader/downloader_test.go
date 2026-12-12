@@ -1368,7 +1368,7 @@ func testKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T, hybrid bool) 
 		{"published v1 with the configured pieces", false, 16 << 20, 16 << 20},
 		{"published hybrid with 2 MiB pieces", true, 2 << 20, 2 << 20},
 		{"published hybrid with the configured pieces", true, 16 << 20, 16 << 20},
-		{"local data differs from the published file", hybrid, 0, 16 << 20},
+		{"local data differs from the published file", false, 0, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require := require.New(t)
@@ -1395,8 +1395,32 @@ func testKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T, hybrid bool) 
 			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
 			if tc.publishedPieces != 0 {
 				require.Equal(preverified, mi.HashInfoBytes())
+			} else {
+				require.Equal(hybrid, info.HasV2(), "no published layout matched, so the configured one is used")
 			}
 		})
+	}
+}
+
+func TestKeptLocalSnapshotPublishedWithDefaultPieceSize(t *testing.T) {
+	for _, configured := range []int64{2 << 20, 4 << 20} {
+		for _, publishedHybrid := range []bool{false, true} {
+			t.Run(fmt.Sprintf("configured=%d/hybrid=%v", configured, publishedHybrid), func(t *testing.T) {
+				require := require.New(t)
+				setHybridTorrents(t, true)
+				setPieceSize(t, configured)
+				d, _, name, path := newLocalSnapshotTest(t)
+				markInitialDownloadComplete(t, d)
+				published, err := newMetaInfoFromFile(path, name, publishedHybrid, downloadercfg.DefaultPieceSize)
+				require.NoError(err)
+
+				require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
+
+				mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
+				require.NoError(err)
+				require.Equal(published.HashInfoBytes(), mi.HashInfoBytes())
+			})
+		}
 	}
 }
 
