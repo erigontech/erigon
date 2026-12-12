@@ -26,17 +26,27 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	network2 "github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/spf13/afero"
 )
 
@@ -159,7 +169,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		fc.StateAtBlockRootVal[finalizedRoot] = st
 		var savedRoot common.Hash
 
-		require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 
 		got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
 		require.NoError(t, err)
@@ -178,7 +188,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		var savedRoot common.Hash
 
 		onCadence := beaconCfg.SlotsPerEpoch * 5
-		require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, onCadence, &savedRoot))
+		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, onCadence, &savedRoot)
 
 		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
 		require.NoError(t, err)
@@ -192,7 +202,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		var savedRoot common.Hash
 
 		offCadence := beaconCfg.SlotsPerEpoch*5 + 1
-		require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, offCadence, &savedRoot))
+		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, offCadence, &savedRoot)
 
 		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
 		require.Error(t, err)
@@ -204,7 +214,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3, Root: common.Hash{0xbb}}
 		var savedRoot common.Hash
 
-		require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 
 		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
 		require.Error(t, err)
@@ -269,9 +279,9 @@ func TestSaveFinalizedStateSkipsUnchangedFinalizedRoot(t *testing.T) {
 	}
 	var savedRoot common.Hash
 
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.NoError(t, dir.RemoveFile(finalizedStateFilePath(dirs)))
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 
 	require.Equal(t, 1, fetches)
 	requireNoFinalizedStateFile(t, dirs)
@@ -288,12 +298,12 @@ func TestSaveFinalizedStateSavesWhenFinalizedRootChanges(t *testing.T) {
 	var savedRoot common.Hash
 
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3, Root: root1}
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.NoError(t, dir.RemoveFile(finalizedStateFilePath(dirs)))
 
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 4, Root: root2}
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 }
 
@@ -309,11 +319,11 @@ func TestSaveFinalizedStateRetriesAfterWriteError(t *testing.T) {
 
 	require.NoError(t, dir.RemoveAll(dirs.CaplinLatest))
 	require.NoError(t, os.WriteFile(dirs.CaplinLatest, nil, 0o644))
-	require.Error(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, common.Hash{}, savedRoot)
 
 	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.Equal(t, finalizedRoot, savedRoot)
 }
@@ -338,13 +348,13 @@ func TestSaveFinalizedStateRetriesAfterFailedLookup(t *testing.T) {
 			}
 			var savedRoot common.Hash
 
-			require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+			saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 			requireNoFinalizedStateFile(t, dirs)
 			require.Equal(t, common.Hash{}, savedRoot)
 
 			fc.GetStateAtBlockRootFn = nil
 			fc.StateAtBlockRootVal[finalizedRoot] = st
-			require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+			saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 			require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 		})
 	}
@@ -361,12 +371,12 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 	fc := &finalizedCheckpointSequence{ForkChoiceStorageMock: mock, roots: []common.Hash{root1, root2}}
 	var savedRoot common.Hash
 
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, 1, fc.reads)
 	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.Equal(t, root1, savedRoot)
 
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot))
+	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, 2, fc.reads)
 	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.Equal(t, root2, savedRoot)
@@ -384,6 +394,131 @@ func TestDownloadHistoricalBlocksContinuesAfterSaveError(t *testing.T) {
 	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
 
 	require.NoError(t, dir.RemoveFile(cfg.dirs.CaplinLatest))
-	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, 0, &cfg.savedFinalizedRoot))
+	saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, 0, &cfg.savedFinalizedRoot)
 	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
+}
+
+// postForkchoiceOperations runs inside the fork choice transaction, so returning the save error would
+// roll back the head's writes (the canonical chain and the highest finalized slot) for a file that is
+// only a restart aid.
+func TestPostForkchoiceOperationsContinuesAfterSaveError(t *testing.T) {
+	fixture := newLockOrderFixture(t, clparams.MainnetBeaconConfig.SlotsPerEpoch*5)
+	fixture.cfg.blobDownloader = &network2.BlobHistoryDownloader{}
+	fixture.cfg.attestationDataProducer = noOpAttestationDataProducer{}
+	fixture.cfg.syncedData = fixture.syncedData
+	fixture.cfg.dirs = datadir.New(t.TempDir())
+	require.NoError(t, dir.RemoveAll(fixture.cfg.dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(fixture.cfg.dirs.CaplinLatest, nil, 0o644))
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+
+	require.NoError(t, postForkchoiceOperations(tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot))
+	require.Equal(t, common.Hash{}, fixture.cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
+}
+
+// newForwardSyncCadenceFixture returns a forward sync fixture whose block lands on both the state dump
+// cadence (2 epochs) and the finalized-state save cadence (5 epochs), with CaplinLatest blocked by a
+// file so the save fails.
+func newForwardSyncCadenceFixture(t *testing.T) (*Cfg, *chainTipBatchForkGraph, *cltypes.SignedBeaconBlock, uint64) {
+	t.Helper()
+	cfg, graph, block, _ := newForwardSyncPersistenceFixture(t)
+	cfg.blockCollector = &gloasCollectorTest{}
+	cfg.dirs = datadir.New(t.TempDir())
+	cadence := cfg.beaconCfg.SlotsPerEpoch * 10
+	parentSlot := graph.parentState.Slot() - 1
+	block.Block.Slot = (block.Block.Slot/cadence + 1) * cadence
+	require.NoError(t, graph.parentState.SetSlot(block.Block.Slot))
+	var err error
+	block.Block.StateRoot, err = graph.parentState.HashSSZ()
+	require.NoError(t, err)
+	cfg.forkChoice.OnTick((graph.parentState.GenesisTime() + block.Block.Slot*cfg.beaconCfg.SecondsPerSlot) * 1000)
+	require.NoError(t, dir.RemoveAll(cfg.dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(cfg.dirs.CaplinLatest, nil, 0o644))
+	return cfg, graph, block, parentSlot
+}
+
+// A failed save is a local disk error, so forward sync must not return it to the downloader, which
+// bans the peer that served the batch for any error not marked as ErrUnattributableProcess.
+func TestForwardSyncContinuesAfterSaveError(t *testing.T) {
+	cfg, _, block, parentSlot := newForwardSyncCadenceFixture(t)
+
+	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
+}
+
+type failingDumpForkGraph struct {
+	fork_graph.ForkGraph
+	err error
+}
+
+func (g failingDumpForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingBeaconState, bool) error {
+	return g.err
+}
+
+// The periodic state dump is a local disk write too: its error must not ban the peer that served the block.
+// Pre-Gloas and Gloas blocks both reach the dump, so both are covered.
+func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
+	dumpErr := errors.New("disk full")
+
+	t.Run("pre-Gloas", func(t *testing.T) {
+		cfg, graph, block, parentSlot := newForwardSyncCadenceFixture(t)
+		graph.ForkGraph = failingDumpForkGraph{ForkGraph: graph.ForkGraph, err: dumpErr}
+
+		_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		require.ErrorIs(t, err, dumpErr)
+		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+	})
+
+	t.Run("Gloas", func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		clparams.ApplyMinimalPreset(&beaconCfg)
+		beaconCfg.AltairForkEpoch = 0
+		beaconCfg.BellatrixForkEpoch = 0
+		beaconCfg.CapellaForkEpoch = 0
+		beaconCfg.DenebForkEpoch = 0
+		beaconCfg.ElectraForkEpoch = 0
+		beaconCfg.FuluForkEpoch = 0
+		beaconCfg.GloasForkEpoch = 0
+		beaconCfg.GloasForkVersion = 0x80000038
+		beaconCfg.InitializeForkSchedule()
+
+		// A Gloas anchor block on the dump cadence (every 2 epochs).
+		block := cltypes.NewSignedBeaconBlock(&beaconCfg, clparams.GloasVersion)
+		block.Block.Slot = beaconCfg.SlotsPerEpoch * 2 * 4
+		bodyRoot, err := block.Block.Body.HashSSZ()
+		require.NoError(t, err)
+		anchorState := state.New(&beaconCfg)
+		anchorState.SetVersion(clparams.GloasVersion)
+		require.NoError(t, anchorState.SetSlot(block.Block.Slot))
+		anchorState.SetGenesisValidatorsRoot(common.HexToHash("0x01"))
+		anchorState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{
+			Slot:          block.Block.Slot,
+			ProposerIndex: block.Block.ProposerIndex,
+			ParentRoot:    block.Block.ParentRoot,
+			BodyRoot:      bodyRoot,
+		})
+		// The block's state root must match the anchor state, so the block's root is the anchor root.
+		block.Block.StateRoot, err = anchorState.HashSSZ()
+		require.NoError(t, err)
+		baseGraph, err := fork_graph.NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+		require.NoError(t, err)
+		store, err := forkchoice.NewForkChoiceStore(nil, anchorState, nil, pool.NewOperationsPool(&beaconCfg),
+			failingDumpForkGraph{ForkGraph: baseGraph, err: dumpErr}, beaconevents.NewEventEmitter(), nil, nil,
+			public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+		require.NoError(t, err)
+		cfg := &Cfg{
+			beaconCfg:      &beaconCfg,
+			forkChoice:     store,
+			indiciesDB:     mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+			blockCollector: &gloasCollectorTest{},
+			dirs:           datadir.New(t.TempDir()),
+		}
+
+		_, err = processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		require.ErrorIs(t, err, dumpErr)
+		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+	})
 }
