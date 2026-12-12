@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -41,6 +42,7 @@ type blsToExecutionChangeTestContext struct {
 	operationsPool *pool.OperationsPool
 	syncedData     *synced_data.SyncedDataManager
 	beaconCfg      *clparams.BeaconChainConfig
+	clock          *eth_clock.MockEthereumClock
 
 	service   BLSToExecutionChangeService
 	mockFuncs *mockFuncs
@@ -85,6 +87,7 @@ func setupBLSToExecutionChangeTest(t *testing.T) (*blsToExecutionChangeTestConte
 		operationsPool: operationsPool,
 		syncedData:     syncedData,
 		beaconCfg:      &clparams.MainnetBeaconConfig,
+		clock:          clock,
 		service:        NewBLSToExecutionChangeService(*operationsPool, beaconevents.NewEventEmitter(), syncedData, &clparams.MainnetBeaconConfig, clock, batchSignatureVerifier),
 		mockFuncs:      mockFuncs,
 	}, st
@@ -148,13 +151,29 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 			wantInPool: true,
 		},
 		{
-			name: "gossip ignores a pre-Capella head",
+			name: "gossip ignores a change before the Capella epoch",
+			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, _ *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
+				msg.ImmediateVerification = false
+				testCtx.clock.EXPECT().Now().Return(time.Unix(0, 0)).Times(1)
+				testCtx.clock.EXPECT().GetSlotByTime(gomock.Any()).Return(uint64(0)).Times(1)
+				testCtx.clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(testCtx.beaconCfg.CapellaForkEpoch - 1).Times(1)
+			},
+			wantErr: ErrIgnore,
+		},
+		{
+			name: "gossip accepts a change while the head is still pre-Capella",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, _ *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
 				msg.ImmediateVerification = false
 				_, bellatrixState, _ := tests.GetBellatrixRandom()
+				bellatrixState.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
 				syncHeadState(t, testCtx.syncedData, bellatrixState)
+				testCtx.clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
+				testCtx.clock.EXPECT().GetSlotByTime(gomock.Any()).Return(uint64(0)).AnyTimes()
+				testCtx.clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(testCtx.beaconCfg.CapellaForkEpoch).AnyTimes()
+				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).AnyTimes()
+				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
 			},
-			wantErr: ErrIgnore,
+			// Gossip verification is asynchronous; the change is only stored after the batch verifier runs.
 		},
 		{
 			name: "unable to retrieve validator",
@@ -202,9 +221,11 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 			wantInPool: true,
 		},
 		{
-			name: "immediate verification ignores a verified change for a seen validator",
+			name: "immediate verification ignores a different change for a seen validator",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, st *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
-				testCtx.service.(*blsToExecutionChangeService).seen.Add(validatorIndex, struct{}{})
+				accepted := *msg.SignedBLSToExecutionChange
+				accepted.Signature = [96]byte{9}
+				testCtx.service.(*blsToExecutionChangeService).seen.Add(validatorIndex, &accepted)
 				st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
 				syncHeadState(t, testCtx.syncedData, st)
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
@@ -293,6 +314,23 @@ func TestBlsToExecutionChangeIgnoresVerifiedChangeThePoolSkips(t *testing.T) {
 	require.True(t, testCtx.gomockCtrl.Satisfied())
 }
 
+func TestBlsToExecutionChangeRepublishesAnAcceptedChangeAfterPoolEviction(t *testing.T) {
+	const validatorIndex = uint64(1)
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	msg := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
+	syncHeadState(t, testCtx.syncedData, st)
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(2)
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+	require.NoError(t, testCtx.service.ProcessMessage(context.Background(), nil, msg))
+
+	// The pool is smaller than the validator cache, so it can drop a change the service still holds.
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.DeleteIfExist(msg.SignedBLSToExecutionChange.Signature))
+
+	require.NoError(t, testCtx.service.ProcessMessage(context.Background(), nil, msg))
+	require.True(t, testCtx.gomockCtrl.Satisfied())
+}
+
 func TestBlsToExecutionChangeGossipNotAcceptedBeforeSignatureVerification(t *testing.T) {
 	const validatorIndex = uint64(1)
 	testCtx, st := setupBLSToExecutionChangeTest(t)
@@ -303,6 +341,9 @@ func TestBlsToExecutionChangeGossipNotAcceptedBeforeSignatureVerification(t *tes
 		matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From),
 	)
 	syncHeadState(t, testCtx.syncedData, st)
+	testCtx.clock.EXPECT().Now().Return(time.Unix(0, 0)).Times(1)
+	testCtx.clock.EXPECT().GetSlotByTime(gomock.Any()).Return(uint64(0)).Times(1)
+	testCtx.clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(testCtx.beaconCfg.CapellaForkEpoch).Times(1)
 	testCtx.gomockCtrl.RecordCall(
 		testCtx.mockFuncs,
 		"ComputeSigningRoot",
