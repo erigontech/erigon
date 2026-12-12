@@ -45,6 +45,10 @@ type frameReservation struct {
 	paymasters uint64
 }
 
+func limitedPaymaster(v *protocol.FrameValidation) bool {
+	return v.Paymaster && !v.CanonicalPaymaster
+}
+
 // Rejections without a blocker expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
@@ -392,6 +396,12 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		Paymaster:    reply.Paymaster,
 		Deadline:     reply.Deadline,
 	}
+	if v.CanonicalPaymaster = reply.CanonicalPaymaster; v.CanonicalPaymaster {
+		if reply.PendingWithdrawal.GetHi() == nil || reply.PendingWithdrawal.GetLo() == nil {
+			return frameValidationResult{}, errors.New("invalid frame validation reply")
+		}
+		v.PendingWithdrawal = *gointerfaces.ConvertH256ToUint256Int(reply.PendingWithdrawal)
+	}
 	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
 	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
 	for _, dependency := range reply.Dependencies {
@@ -492,17 +502,20 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	reserved := p.frameReservations[v.Payer]
 	if old != nil && old.Payer == v.Payer {
 		reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
-		if old.Paymaster {
+		if limitedPaymaster(old) {
 			reserved.paymasters--
 		}
 	}
-	// All coded paymasters use the non-canonical pool policy: one pending frame
-	// transaction per paymaster, even when its balance could cover more.
-	if v.Paymaster && reserved.paymasters != 0 {
+	if limitedPaymaster(v) && reserved.paymasters != 0 {
 		return txpoolcfg.InvalidFrame
 	}
-	var total uint256.Int
-	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
+	// A pending withdrawal leaves a canonical paymaster only after a delay, but
+	// the pool must not promise those funds to transactions that may outlive it.
+	var available, total uint256.Int
+	if _, underflow := available.SubOverflow(&v.PayerBalance, &v.PendingWithdrawal); underflow {
+		return txpoolcfg.InsufficientFunds
+	}
+	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&available) {
 		return txpoolcfg.InsufficientFunds
 	}
 	// Ordinary transactions spend the same balance. Include their pooled costs,
@@ -514,7 +527,7 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 				return true
 			}
 			_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
-			funded = !overflow && !total.Gt(&v.PayerBalance)
+			funded = !overflow && !total.Gt(&available)
 			return funded
 		})
 	}
@@ -578,7 +591,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Add(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
+	if limitedPaymaster(v) {
 		r.paymasters++
 	}
 	p.frameReservations[v.Payer] = r
@@ -600,7 +613,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
+	if limitedPaymaster(v) {
 		r.paymasters--
 	}
 	if r.cost.IsZero() && r.paymasters == 0 {
@@ -640,6 +653,22 @@ func (p *TxPool) parkFrameLocked(mt *metaTxn, reason string) {
 	}
 }
 
+// A canonical paymaster approves by its code and storage alone, and a balance that
+// did not fall still covers the reservations made against it.
+func canonicalPaymasterFunded(v *protocol.FrameValidation, codeChanged map[common.Address]bool, storageChanged map[common.Address]struct{}, data []byte) bool {
+	if !v.CanonicalPaymaster || len(data) == 0 {
+		return false
+	}
+	if _, ok := codeChanged[v.Payer]; ok {
+		return false
+	}
+	if _, ok := storageChanged[v.Payer]; ok {
+		return false
+	}
+	var account accounts.Account
+	return accounts.DeserialiseV3(&account, data) == nil && !account.Balance.Lt(&v.PayerBalance)
+}
+
 // invalidateFrames drops expired transactions and parks those whose validation may be stale.
 // The caller holds the pool lock; revalidateFrames performs the EVM work later.
 func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*metaTxn {
@@ -651,6 +680,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	touched := make(map[common.Address]struct{})
 	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
+	storageChanged := make(map[common.Address]struct{})
 	nonceSlots := make(map[common.Hash]struct{})
 	for _, batch := range changes.ChangeBatch {
 		for _, change := range batch.Changes {
@@ -664,6 +694,9 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
+			}
+			if len(change.StorageChanges) > 0 {
+				storageChanged[address] = struct{}{}
 			}
 			if address == types.FrameNonceManager {
 				for _, storage := range change.StorageChanges {
@@ -703,10 +736,14 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			} else {
 				_, changed = codeAllowedAfterChange[dependency]
 			}
-			if changed {
-				affected = true
-				break
+			if !changed {
+				continue
 			}
+			if dependency == previous.Payer && canonicalPaymasterFunded(previous, codeAllowedAfterChange, storageChanged, accountChanges[dependency]) {
+				continue
+			}
+			affected = true
+			break
 		}
 		if !affected {
 			for _, signer := range previous.Signers {
