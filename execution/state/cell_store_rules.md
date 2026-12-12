@@ -402,7 +402,11 @@ tests only for genuine gaps. Representative existing coverage per rule:
   writes occur only in the `Seed*` functions (seed phase); a ruleguard/assert flags any BAL read
   (`balAccount`/`seededStorage`/`derivedRemovals`/`adoptedCode`) reached from an execution-phase
   mutator as `spec:R14`. Status: SPEC; removing `resetToSeed` + moving BAL seeding to the one-time
-  origin write is the code migration.
+  origin write is the code migration. **Source: this rule ENCODES EIP-7928, it does not define it —
+  the BAL-as-read-only-input semantics are the EIP's, and the executable conformance oracle is the
+  EEST `tests-bal` fixtures run by `make eest-devnet` (CI `eest_devnet` shards). Unlike R11–R13 (our
+  own version-map model, proven in Lean), R14–R15 are faithful encodings of an external contract;
+  they must trace to EIP-7928, not to recollection.**
 
 - **R15 with a BAL each tx runs exactly once; published writes equal the BAL; intermediate values
   are unconstrained** — a validated BAL carries the full access list and every tx's post-state
@@ -422,7 +426,8 @@ tests only for genuine gaps. Representative existing coverage per rule:
   other's published last write, never intermediate values, so no tx's correctness depends on
   another's internal churn — the one thing the BAL leaves free is the one thing no other tx can
   observe. Status: SPEC; run-once BAL execution (seed + validate, no speculative re-run in BAL mode)
-  is the code migration.
+  is the code migration. **Source: EIP-7928 (last-write-per-tx is the EIP's, not ours); conformance
+  oracle = EEST `tests-bal` via `make eest-devnet`. See R14's provenance note.**
 
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its
