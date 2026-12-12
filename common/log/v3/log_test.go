@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"runtime"
@@ -153,6 +154,58 @@ func TestJSONMap(t *testing.T) {
 	checkMap("name", mv["name"])
 	checkMap("age", mv["age"])
 	checkMap("language", mv["language"])
+}
+
+func TestJSONFormatMarshalErrorLineSeparation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		lineSeparated bool
+	}{
+		{"separated", true},
+		{"not separated", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, buf := testFormatter(JsonFormatEx(false, tc.lineSeparated))
+			l.Info("invalid value", "value", math.NaN())
+
+			if got := bytes.HasSuffix(buf.Bytes(), []byte("\n")); got != tc.lineSeparated {
+				t.Fatalf("newline suffix: got %v, want %v (output: %q)", got, tc.lineSeparated, buf.Bytes())
+			}
+			if !json.Valid(bytes.TrimSpace(buf.Bytes())) {
+				t.Fatalf("invalid fallback JSON: %s", buf.Bytes())
+			}
+		})
+	}
+}
+
+func TestJSONFormatMarshalErrorDoesNotJoinNextRecord(t *testing.T) {
+	t.Parallel()
+
+	l, buf := testFormatter(JsonFormat())
+	l.Info("invalid value", "value", math.Inf(1))
+	l.Info("next record")
+
+	lines := bytes.Split(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("got %d log lines, want 2 (output: %q)", len(lines), buf.Bytes())
+	}
+	for i, line := range lines {
+		if !json.Valid(line) {
+			t.Errorf("line %d is not valid JSON: %s", i, line)
+		}
+	}
+	if !bytes.Contains(lines[0], []byte(errorKey)) {
+		t.Errorf("first line does not contain %q: %s", errorKey, lines[0])
+	}
+	var v map[string]any
+	if err := json.Unmarshal(lines[1], &v); err != nil {
+		t.Fatalf("second line is not decodable: %v (output: %q)", err, lines[1])
+	}
+	if v["msg"] != "next record" {
+		t.Errorf("second line msg: got %v, want %q", v["msg"], "next record")
+	}
 }
 
 type testtype struct {
