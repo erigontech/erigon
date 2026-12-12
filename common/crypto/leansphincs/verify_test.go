@@ -24,17 +24,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEthLibKnownAnswer(t *testing.T) {
-	// The vector stores the public key, message and signature in verification order.
-	input, err := os.ReadFile("testdata/ethlib-known-answer.bin")
+func TestTopLeaf(t *testing.T) {
+	// The top_leaf_3ffff vector uses the last leaf of the 18-bit top tree.
+	input, err := os.ReadFile("testdata/top-leaf.bin")
 	require.NoError(t, err)
-	require.Len(t, input, PublicKeySize+MessageSize+SignatureSize)
-	key, message, signature := input[:32], input[32:64], input[64:]
+	require.Len(t, input, 36+36+5646)
+	message, key, signature := input[:36], input[36:72], input[72:]
 	require.True(t, Verify(key, message, signature))
 	require.False(t, Verify(message, message, signature))
 	require.False(t, Verify(key, key, signature))
+	require.False(t, Verify(key, message[:32], signature))
+	require.False(t, Verify(key[:32], message, signature))
 	require.False(t, Verify(key, message, signature[:len(signature)-1]))
-	for _, offset := range []int{0, sigForsOffset, sigLayersOffset, len(signature) - 1} {
+	for _, offset := range []int{0, n, n + forsSigSize, len(signature) - 1} {
 		changed := bytes.Clone(signature)
 		changed[offset] ^= 1
 		require.False(t, Verify(key, message, changed), "signature byte %d", offset)
@@ -43,11 +45,9 @@ func TestEthLibKnownAnswer(t *testing.T) {
 
 func TestWotsCodewordDigitSum(t *testing.T) {
 	var h hasher
-	digits, valid := h.encode(0, 0, 0, node{}, make([]byte, counterLen))
-	var sum int
-	for _, d := range digits {
-		sum += int(d)
-	}
-	require.Equal(t, 89, sum)
+	var sig [wotsSigSize]byte
+	_, sum := h.digits(0, 0, 0, &node{}, sig[:counterLen])
+	require.Equal(t, 327, sum)
+	_, valid := h.wotsPkFromSig(0, 0, 0, &node{}, sig[:])
 	require.False(t, valid)
 }

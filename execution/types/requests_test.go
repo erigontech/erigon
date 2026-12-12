@@ -36,3 +36,15 @@ func TestEmptyRequestsHashCalculation(t *testing.T) {
 		t.Errorf("Requests Hash calculation error for empty hash, expected: %v, got: %v", testH, h)
 	}
 }
+
+func TestRequestsHashSkipsEmptyPayloads(t *testing.T) {
+	requests := FlatRequests{
+		{Type: DepositRequestType, RequestData: []byte{0xaa, 0xbb}},
+		{Type: WithdrawalRequestType},
+		{Type: ConsolidationRequestType, RequestData: []byte{0xcc}},
+	}
+	const want = "0x9f59a8fbc1af19a5f51373edb7534e2b2e3932210bd5fa3641799e5a7c56c265"
+	if got := requests.Hash(); got == nil || got.Hex() != want {
+		t.Fatalf("requests hash = %v, want %s", got, want)
+	}
+}

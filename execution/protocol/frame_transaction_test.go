@@ -153,29 +153,39 @@ func TestDefaultSetDelegate(t *testing.T) {
 	const writeGas = 9000
 	const entryGas = 100
 	for _, tc := range []struct {
-		name       string
-		data       []byte
-		wrongHash  bool
-		newAccount bool
-		budget     mdgas.MdGas
-		wantErr    error
+		name         string
+		data         []byte
+		wrongHash    bool
+		newAccount   bool
+		emptyAccount bool
+		budget       mdgas.MdGas
+		wantErr      error
 	}{
 		{name: "first delegation", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}},
 		{name: "new sender", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
+		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
 		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
 		{name: "selector without address", data: setDelegate[:4], budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
+		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
 		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
 		{name: "insufficient execution gas", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas - 1, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
 		{name: "insufficient state gas", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase - 1}, wantErr: vm.ErrOutOfGas},
+		{name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			if tc.newAccount {
+			if tc.newAccount || tc.emptyAccount {
 				tx.SenderAddress = common.HexToAddress("0x3333")
 			}
 			sender := accounts.InternAddress(tx.SenderAddress)
 			tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: tc.data, Limits: tc.budget}}
 			ts := evm.TransactionState()
+			if tc.emptyAccount {
+				require.NoError(t, ts.CreateAccount(sender, false))
+				exists, err := ts.Exist(sender)
+				require.NoError(t, err)
+				require.True(t, exists)
+			}
 			ts.AddAddressToAccessList(sender)
 			ctx := ts.NewFrameContext(tx, uint256.Int{})
 			evm.FrameContext = ctx
@@ -203,6 +213,56 @@ func TestDefaultSetDelegate(t *testing.T) {
 			}
 			require.False(t, ts.AccessedAddr(accounts.InternAddress(wallet)))
 			require.False(t, ts.AddressInAccessList(accounts.InternAddress(wallet)))
+		})
+	}
+}
+
+func TestDefaultSetDelegateDispatch(t *testing.T) {
+	wallet := common.HexToAddress("0x2222")
+	other := common.HexToAddress("0x4444")
+	setDelegate := setDelegateInput(wallet)
+	anotherSelector := setDelegateInput(wallet)
+	anotherSelector[3]++
+	budget := mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase}
+	for _, tc := range []struct {
+		name       string
+		target     *common.Address
+		data       []byte
+		senderCode []byte
+	}{
+		{name: "another account without code", target: &other, data: setDelegate},
+		{name: "another selector", data: anotherSelector},
+		{name: "sender with an EIP-7702 delegation", data: setDelegate, senderCode: types.AddressToDelegation(accounts.InternAddress(other))},
+		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToDisabledDelegation(accounts.InternAddress(other))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			if tc.senderCode != nil {
+				require.NoError(t, ts.SetCode(sender, tc.senderCode, tracing.CodeChangeUnspecified))
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: tc.target, Data: tc.data, Limits: budget}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			for _, account := range []common.Address{tx.SenderAddress, other} {
+				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(account[:]), Message: ctx.SigningHash()})
+			}
+			_, _, err := evm.ExecuteTransactionFrame()
+			require.NoError(t, err, "the frame runs the target's code, or empty code")
+			code, err := ts.GetCode(sender)
+			require.NoError(t, err)
+			if tc.senderCode == nil {
+				require.Empty(t, code)
+			} else {
+				require.Equal(t, tc.senderCode, code)
+			}
+			code, err = ts.GetCode(accounts.InternAddress(other))
+			require.NoError(t, err)
+			require.Empty(t, code)
+			require.Equal(t, budget.State, ctx.StateGasLeft())
 		})
 	}
 }
@@ -247,7 +307,7 @@ func applyFrameTest(t testing.TB, evm *vm.EVM, tx *types.FrameTransaction) (*evm
 }
 
 func TestContractProof(t *testing.T) {
-	verifier := common.HexToAddress("0x4545")
+	verifier := common.HexToAddress("0x81a2")
 	key := common.HexToHash("0x1234")
 	for _, tc := range []struct {
 		name    string
@@ -292,9 +352,14 @@ func TestContractProof(t *testing.T) {
 }
 
 func TestLeanSphincsProof(t *testing.T) {
-	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/ethlib-known-answer.bin")
+	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/top-leaf.bin")
 	require.NoError(t, err)
-	claim := types.FrameClaim{Verifier: types.FrameLeanSphincsVerifier, Key: common.Hash(input[:32]), Message: common.Hash(input[32:64])}
+	require.Len(t, input, 36+36+5646)
+	claim := types.FrameClaim{
+		Verifier: types.FrameLeanSphincsVerifier,
+		Key:      crypto.Keccak256Hash(input[36:72]),
+		Message:  common.Hash(input[:32]),
+	}
 	evm, tx := frameTestEnv(t)
 	ibs := evm.TransactionState()
 	authorize := program.New().Push(claim.Message).Push(claim.Key).Push(claim.Verifier).Op(vm.HASCLAIM).AssertEq(1).
@@ -302,7 +367,7 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		claim.ProofFrame(input[64:], 13_300),
+		claim.ProofFrame(input[36:], 21_300),
 		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
@@ -318,9 +383,16 @@ func TestLeanSphincsProof(t *testing.T) {
 	tx.Frames[0].Limits.Execution--
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: insufficient execution gas")
 	tx.Frames[0].Limits.Execution++
-	tx.Frames[0].Data[64] ^= 1
+	tx.Frames[0].Data[0] ^= 1
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
+	tx.Frames[0].Data[0] ^= 1
+	proof := tx.Frames[0].Data[types.FrameProofHeaderSize:]
+	for _, i := range []int{0, len(proof) - 1} {
+		proof[i] ^= 1
+		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
+		proof[i] ^= 1
+	}
 }
 
 func TestProofRestrictions(t *testing.T) {
@@ -333,7 +405,7 @@ func TestProofRestrictions(t *testing.T) {
 	}{
 		{"missing verifier", contract, nil, 10_000},
 		{"precompile", common.HexToAddress("0x04"), nil, 10_000},
-		{"delegation", contract, types.AddressToDelegation(accounts.InternAddress(types.FrameP256Verifier)), 10_000},
+		{"delegation", contract, types.AddressToDelegation(accounts.InternAddress(types.FrameSecp256k1Verifier)), 10_000},
 		{"cold entry even for sender", common.HexToAddress("0x1000"), []byte{byte(vm.STOP)}, params.ColdAccountAccessCostEIP8038 - 1},
 		{"execution after cold entry", contract, []byte{byte(vm.PUSH0)}, params.ColdAccountAccessCostEIP8038 + 1},
 		{"revert", contract, program.New().Push0().Push0().Op(vm.REVERT).Bytes(), 10_000},
@@ -445,6 +517,12 @@ func TestProtocolVerifierCalls(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, ret)
 	require.Equal(t, gas, left)
+
+	ordinary := accounts.InternAddress(common.HexToAddress("0x81a2"))
+	require.NoError(t, ibs.SetCode(ordinary, program.New().ReturnData([]byte{42}).Bytes(), tracing.CodeChangeUnspecified))
+	ret, _, _, err = evm.StaticCall(from, ordinary, nil, gas)
+	require.NoError(t, err)
+	require.Equal(t, []byte{42}, ret)
 }
 
 func TestProtocolVerifierBeforeBogota(t *testing.T) {
@@ -462,7 +540,7 @@ func TestProtocolVerifierBeforeBogota(t *testing.T) {
 
 func TestSenderFrameToProtocolVerifier(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: &types.FrameP256Verifier, Limits: mdgas.MdGas{Execution: 5000}}}
+	tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: &types.FrameLeanSphincsVerifier, Limits: mdgas.MdGas{Execution: 5000}}}
 	evm.FrameContext = evm.TransactionState().NewFrameContext(tx, uint256.Int{})
 	_, left, err := evm.ExecuteTransactionFrame()
 	require.ErrorIs(t, err, vm.ErrProtocolVerifierCall)
@@ -470,7 +548,7 @@ func TestSenderFrameToProtocolVerifier(t *testing.T) {
 }
 
 func TestDelegationToProtocolVerifierRecordsAccess(t *testing.T) {
-	for _, verifier := range []common.Address{types.FrameSecp256k1Verifier, types.FrameP256Verifier, types.FrameLeanSphincsVerifier} {
+	for _, verifier := range []common.Address{types.FrameSecp256k1Verifier, types.FrameLeanSphincsVerifier} {
 		t.Run(verifier.Hex(), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			ibs := evm.TransactionState()
@@ -489,7 +567,7 @@ func TestDelegationToProtocolVerifierRecordsAccess(t *testing.T) {
 }
 
 func TestProtocolVerifierIgnoresStoredDelegation(t *testing.T) {
-	verifier := accounts.InternAddress(types.FrameP256Verifier)
+	verifier := accounts.InternAddress(types.FrameLeanSphincsVerifier)
 	delegate := accounts.InternAddress(common.HexToAddress("0x1234"))
 	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
 		t.Run(op.String(), func(t *testing.T) {

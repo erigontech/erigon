@@ -56,19 +56,19 @@ func (r FlatRequests) Hash() *common.Hash {
 	if r == nil {
 		return nil
 	}
-	sha := sha256.New()
-	for i, t := range r {
-		if len(t.RequestData) == 0 {
+	outer := sha256.New()
+	var digest common.Hash
+	for _, req := range r {
+		if len(req.RequestData) == 0 {
 			continue
 		}
-		buf := make([]byte, 1+len(r[i].RequestData))
-		buf[0] = t.Type
-		copy(buf[1:], r[i].RequestData)
-		hi := sha256.Sum256(buf)
-		sha.Write(hi[:])
+		inner := sha256.New()
+		inner.Write([]byte{req.Type})
+		inner.Write(req.RequestData)
+		outer.Write(inner.Sum(digest[:0]))
 	}
-	h := common.BytesToHash(sha.Sum(nil))
-	return &h
+	outer.Sum(digest[:0])
+	return &digest
 }
 
 func (r FlatRequests) Len() int { return len(r) }
