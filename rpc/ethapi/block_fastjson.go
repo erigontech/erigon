@@ -34,6 +34,10 @@ func (b *RPCBlock) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		s.WriteNil()
 		return nil
 	}
+	if b.encoded != nil {
+		s.WriteRawBytes(b.encoded)
+		return nil
+	}
 
 	// An `any` field holding a type with no fast path falls back to the reflection encoder.
 	// That is done up front: the contract is that a marshaller reports failure before its
@@ -92,6 +96,17 @@ func (b *RPCBlock) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		s.WriteArrayEnd()
 	}
 	s.WriteObjectEnd()
+	return nil
+}
+
+// PreEncode keeps the JSON of the block, written from then on in place of its fields, so a block
+// served many times is encoded once. The fields must not change after it.
+func (b *RPCBlock) PreEncode() error {
+	enc, err := jsonstream.Marshal(b)
+	if err != nil {
+		return err
+	}
+	b.encoded = enc
 	return nil
 }
 

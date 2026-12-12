@@ -100,6 +100,9 @@ jobs:
           find . -name '*.sh' -not -path './.git/*' -not -path '*/node_modules/*' -print0 \
             | xargs -0 shellcheck --severity=warning
 
+      - name: Test the protected-paths script
+        run: make test-protected-paths
+
       - name: Test Kurtosis setup
         run: make test-kurtosis-setup
 

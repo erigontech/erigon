@@ -342,6 +342,9 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		}
 	}
 
+	if cfg.WaitPublicIp != nil {
+		cfg.WaitPublicIp()
+	}
 	m, torrentClient, err := newTorrentClient(cfg.Dirs.Snap, cfg.ClientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
@@ -724,7 +727,7 @@ func (d *Downloader) VerifyData(
 			return fmt.Errorf("%v: missing torrent info", t.Name())
 		}
 		if len(whiteList) > 0 {
-			name := t.Name()
+			name := snapshotFileName(t.Info())
 			exactOrPartialMatch := slices.ContainsFunc(whiteList, func(s string) bool {
 				return name == s || strings.HasSuffix(name, s) || strings.HasPrefix(name, s)
 			})
@@ -831,8 +834,12 @@ func (d *Downloader) VerifyData(
 // have .torrent no .seg => get .seg file from .torrent
 // have .seg no .torrent => get .torrent from .seg
 func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error {
+	return d.addNewSeedableFile(ctx, name, metainfo.Hash{})
+}
+
+func (d *Downloader) addNewSeedableFile(ctx context.Context, name string, published metainfo.Hash) error {
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
+	_, err := buildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS, dbg.DownloaderHybridTorrents, published)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
@@ -1280,12 +1287,12 @@ func (d *Downloader) prepareLocalDataForDownload(
 // none is on disk. Must run without d.lock: addCompleteTorrent takes it and the lock is not
 // reentrant, so calling this under it deadlocks. Deriving also hashes the whole file. A ctx-caused
 // failure is returned but not logged; the batch counts those into one drop total.
-func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string) error {
+func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, published metainfo.Hash) error {
 	if err := d.removeMalformedMetainfo(name); err != nil {
 		d.log(log.LvlWarn, "cannot remove malformed metainfo", "err", err, "name", name)
 		return err
 	}
-	err := d.AddNewSeedableFile(ctx, name)
+	err := d.addNewSeedableFile(ctx, name, published)
 	if err != nil && ctx.Err() == nil {
 		d.log(log.LvlWarn, "cannot seed kept local snapshot", "err", err, "name", name)
 	}
@@ -1538,8 +1545,9 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 
 func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 	mi := t.Metainfo()
+	mi.AnnounceList = Trackers
 	// This checks for existence last I checked, which isn't really what we want.
-	created, err := d.torrentFS.CreateWithMetaInfo(t.Info(), &mi)
+	created, err := d.torrentFS.Create(t.Info().Name, &mi)
 	if err == nil && !created {
 		err = fs.ErrExist
 	}

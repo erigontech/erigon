@@ -426,20 +426,29 @@ func (l *Log) DecodeRLP(s *rlp.Stream) error {
 // buffer rather than one per entry.
 func RlpHashLogs(logs Logs) common.Hash {
 	return rlpPayloadHash(func(w io.Writer, b []byte) error {
-		payloadSize := 0
-		for _, l := range logs {
-			payloadSize += l.encodingSize()
-		}
-		if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
+		return logs.encodeRLP(logs.payloadSize(), w, b)
+	})
+}
+
+func (logs Logs) payloadSize() int {
+	n := 0
+	for _, l := range logs {
+		n += l.encodingSize()
+	}
+	return n
+}
+
+// encodeRLP writes the logs as one RLP list; payloadSize must be logs.payloadSize().
+func (logs Logs) encodeRLP(payloadSize int, w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
+		return err
+	}
+	for _, l := range logs {
+		if err := l.encodeRLP(w, b); err != nil {
 			return err
 		}
-		for _, l := range logs {
-			if err := l.encodeRLP(w, b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // Copy creates a deep copy of the Log. Nil Topics and Data become empty, which

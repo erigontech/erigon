@@ -51,11 +51,12 @@ import (
 	"github.com/erigontech/erigon/rpc/requests"
 )
 
-// NewEngineXTestRunner builds a runner that lazily creates engine-api testers
-// per fork, pre-state and account list. The supplied ctx is forwarded to each tester
-// at construction time. Options may be passed to customise the runner's
-// behaviour (see EngineXTestRunnerOption). The caller must call Close on the
-// returned runner to release the underlying testers and temp directories.
+// NewEngineXTestRunner creates a runner that shares a node among fixtures with
+// the same fork and pre-allocation hash (preHash). Before submitting a fixture's
+// payloads, the runner resets the node's canonical head to genesis.
+//
+// Nodes start on demand with the supplied context and options. Call Close to
+// release the cached nodes and their temporary directories.
 func NewEngineXTestRunner(ctx context.Context, logger log.Logger, preAllocsDir string, opts ...EngineXTestRunnerOption) (*EngineXTestRunner, error) {
 	preAllocs := make(map[PreAllocHash]*PreAlloc)
 	err := filepath.WalkDir(preAllocsDir, func(path string, info os.DirEntry, err error) error {
@@ -84,7 +85,7 @@ func NewEngineXTestRunner(ctx context.Context, logger log.Logger, preAllocsDir s
 		ctx:       ctx,
 		logger:    logger,
 		preAllocs: preAllocs,
-		testers:   make(map[testerGroupKey]testerGroup),
+		testers:   make(map[testerGroupKey]testerEntry),
 	}
 	for _, opt := range opts {
 		opt(runner)
@@ -114,7 +115,7 @@ type EngineXTestRunner struct {
 	logger             log.Logger
 	preAllocs          map[PreAllocHash]*PreAlloc
 	mu                 sync.Mutex
-	testers            map[testerGroupKey]testerGroup
+	testers            map[testerGroupKey]testerEntry
 	profileHook        RequestProfileHook
 	warmupKzgCtxOnInit bool
 }
@@ -144,48 +145,32 @@ type testerGroupKey struct {
 	preAllocHash PreAllocHash
 }
 
-// Each account list needs its own node within a fixture group.
-type testerGroup map[string]testerEntry
-
-func (group testerGroup) close() error {
-	errs := make([]error, 0, len(group))
-	for key := range group {
-		errs = append(errs, group[key].close())
-	}
-	return errors.Join(errs...)
-}
-
-func (test EngineXTestDefinition) accountListKey() string {
-	var addresses strings.Builder
-	for _, address := range test.Config.ZeroNonceStorageAccounts {
-		addresses.Write(address[:])
-	}
-	return addresses.String()
-}
-
 // Close releases all cached testers and their temp directories.
 func (extr *EngineXTestRunner) Close() error {
 	extr.mu.Lock()
-	groups := extr.testers
+	entries := extr.testers
 	extr.testers = nil
 	extr.mu.Unlock()
 
-	errs := make([]error, 0, len(groups))
-	for _, group := range groups {
-		errs = append(errs, group.close())
+	errs := make([]error, 0, len(entries))
+	for key := range entries {
+		errs = append(errs, entries[key].close())
 	}
 	return errors.Join(errs...)
 }
 
-// Evict releases a finished fixture group. Closing its nodes outside the lock
+// Evict releases a finished fixture group. Closing its tester outside the lock
 // lets other workers continue using the cache.
 func (extr *EngineXTestRunner) Evict(fork Fork, preAllocHash PreAllocHash) error {
 	key := testerGroupKey{fork, preAllocHash}
 	extr.mu.Lock()
-	group := extr.testers[key]
+	entry, ok := extr.testers[key]
 	delete(extr.testers, key)
 	extr.mu.Unlock()
-	return group.close()
+	if !ok {
+		return nil
+	}
+	return entry.close()
 }
 
 // testNameKey is the unexported context key callers use to attach a test name
@@ -211,23 +196,22 @@ func testNameFromContext(ctx context.Context) string {
 }
 
 func (extr *EngineXTestRunner) Run(ctx context.Context, test EngineXTestDefinition) error {
-	tester, err := extr.getOrCreateTester(test)
+	tester, err := extr.getOrCreateTester(test.Fork, test.PreAllocHash)
 	if err != nil {
 		return err
 	}
 	return extr.execute(ctx, tester, test)
 }
 
-// EnsureTester pre-creates the tester for the given test's fork, pre-state and account list.
-// Call before benchmark timing to exclude setup costs.
+// EnsureTester starts the fixture's node on a cache miss. Call it before
+// benchmark timing to exclude setup costs.
 func (extr *EngineXTestRunner) EnsureTester(test EngineXTestDefinition) error {
-	_, err := extr.getOrCreateTester(test)
+	_, err := extr.getOrCreateTester(test.Fork, test.PreAllocHash)
 	return err
 }
 
 func (extr *EngineXTestRunner) execute(ctx context.Context, tester EngineApiTester, test EngineXTestDefinition) error {
 	name := testNameFromContext(ctx)
-	// reset back to genesis before test new payloads
 	var fcuVersion string
 	if len(test.NewPayloads) > 0 {
 		fcuVersion = test.NewPayloads[0].FcuVersion
@@ -354,55 +338,46 @@ func engineXStorageRoot(storage map[common.Hash]common.Hash) common.Hash {
 
 // Nodes start outside the cache lock so different fixture groups can start in
 // parallel. If two callers create the same tester, both use the first one cached.
-func (extr *EngineXTestRunner) getOrCreateTester(test EngineXTestDefinition) (EngineApiTester, error) {
-	groupKey := testerGroupKey{test.Fork, test.PreAllocHash}
-	listKey := test.accountListKey()
+func (extr *EngineXTestRunner) getOrCreateTester(fork Fork, preAllocHash PreAllocHash) (EngineApiTester, error) {
+	key := testerGroupKey{fork, preAllocHash}
 	extr.mu.Lock()
-	if entry, ok := extr.testers[groupKey][listKey]; ok {
+	if entry, ok := extr.testers[key]; ok {
 		extr.mu.Unlock()
 		return entry.tester, nil
 	}
 	extr.mu.Unlock()
 
-	entry, err := extr.createTester(test)
+	entry, err := extr.createTester(fork, preAllocHash)
 	if err != nil {
 		return EngineApiTester{}, err
 	}
 
 	extr.mu.Lock()
-	group := extr.testers[groupKey]
-	if group == nil {
-		group = make(testerGroup)
-		extr.testers[groupKey] = group
-	} else if existing, ok := group[listKey]; ok {
+	if existing, ok := extr.testers[key]; ok {
 		extr.mu.Unlock()
 		_ = entry.close()
 		return existing.tester, nil
 	}
-	group[listKey] = entry
+	extr.testers[key] = entry
 	extr.mu.Unlock()
 	return entry.tester, nil
 }
 
 // createTester starts a tester in its own temporary directory. The caller
 // must either cache the returned entry or close it.
-func (extr *EngineXTestRunner) createTester(test EngineXTestDefinition) (testerEntry, error) {
-	fork, preAllocHash := test.Fork, test.PreAllocHash
-	forkConfig, err := test.Config.ChainConfig(fork.String())
-	if err != nil {
-		return testerEntry{}, err
+func (extr *EngineXTestRunner) createTester(fork Fork, preAllocHash PreAllocHash) (testerEntry, error) {
+	forkConfig, ok := testforks.Forks[fork.String()]
+	if !ok {
+		return testerEntry{}, testforks.UnsupportedForkError{Name: fork.String()}
 	}
 	alloc, ok := extr.preAllocs[preAllocHash]
 	if !ok {
 		return testerEntry{}, fmt.Errorf("pre_alloc %s not found", preAllocHash)
 	}
-	var genesis types.Genesis
-	if alloc.Environment.GasLimit != 0 {
+	genesis := alloc.Genesis
+	if env := alloc.Environment; env.GasLimit != 0 {
 		// Earlier builder format stores genesis inputs as environment fields.
-		env := alloc.Environment
 		genesis = types.Genesis{
-			Config:     forkConfig,
-			Alloc:      alloc.Alloc,
 			ExtraData:  []byte{0},
 			Coinbase:   env.Coinbase,
 			GasLimit:   uint64(env.GasLimit),
@@ -424,12 +399,9 @@ func (extr *EngineXTestRunner) createTester(test EngineXTestDefinition) (testerE
 			v := uint64(*env.SlotNumber)
 			genesis.SlotNumber = &v
 		}
-	} else {
-		// Final pre-allocation groups contain the genesis header directly.
-		genesis = alloc.Genesis
-		genesis.Alloc = alloc.Alloc
-		genesis.Config = forkConfig
 	}
+	genesis.Config = forkConfig.Copy()
+	genesis.Alloc = alloc.Alloc
 	dataDir, err := os.MkdirTemp("", "enginex-tester-*")
 	if err != nil {
 		return testerEntry{}, fmt.Errorf("create temp data dir: %w", err)
@@ -593,7 +565,6 @@ func processFcu(ctx context.Context, tester EngineApiTester, head common.Hash, v
 }
 
 type EngineXTestDefinition struct {
-	Config        testforks.FixtureConfig `json:"config"`
 	Fork          Fork                    `json:"network"`
 	PreAllocHash  PreAllocHash            `json:"preHash"`
 	LastBlockHash *common.Hash            `json:"lastblockhash"`

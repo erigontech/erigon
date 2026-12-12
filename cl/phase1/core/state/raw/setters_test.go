@@ -18,6 +18,7 @@ package raw
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -477,4 +478,122 @@ func TestBeaconState_ResetEpochParticipation_HookErrorLeavesStateUnchanged(t *te
 	assert.Same(t, oldPrevious, state.previousEpochParticipation)
 	assert.False(t, state.isLeafDirty(CurrentEpochParticipationLeafIndex))
 	assert.False(t, state.isLeafDirty(PreviousEpochParticipationLeafIndex))
+}
+
+func balanceBatch(state *BeaconState) (indices, balances []uint64) {
+	for i := 0; i < state.ValidatorLength(); i += 3 {
+		indices = append(indices, uint64(i))
+		balances = append(balances, 1_000_000+uint64(i)*17)
+	}
+	return indices, balances
+}
+
+func TestBeaconState_SetValidatorBalancesMatchesSetValidatorBalance(t *testing.T) {
+	want, got := GetTestState(), GetTestState()
+	indices, balances := balanceBatch(want)
+	require.Greater(t, len(indices), 1)
+	_, err := want.HashSSZ()
+	require.NoError(t, err)
+	_, err = got.HashSSZ()
+	require.NoError(t, err)
+
+	for k, i := range indices {
+		require.NoError(t, want.SetValidatorBalance(int(i), balances[k]))
+	}
+	require.NoError(t, got.SetValidatorBalances(indices, balances))
+
+	wantRoot, err := want.HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+}
+
+func TestBeaconState_SetValidatorBalancesCallsHookInOrder(t *testing.T) {
+	state := GetTestState()
+	indices, balances := balanceBatch(state)
+	var seenIndices, seenBalances []uint64
+	state.SetEvents(Events{OnNewValidatorBalance: func(index int, balance uint64) error {
+		seenIndices = append(seenIndices, uint64(index))
+		seenBalances = append(seenBalances, balance)
+		return nil
+	}})
+
+	require.NoError(t, state.SetValidatorBalances(indices, balances))
+
+	require.Equal(t, indices, seenIndices)
+	require.Equal(t, balances, seenBalances)
+	for k, i := range indices {
+		balance, err := state.ValidatorBalance(int(i))
+		require.NoError(t, err)
+		require.Equal(t, balances[k], balance)
+	}
+}
+
+func TestBeaconState_SetValidatorBalancesReturnsHookError(t *testing.T) {
+	state := GetTestState()
+	indices, balances := balanceBatch(state)
+	hookErr := errors.New("hook failed")
+	calls := 0
+	state.SetEvents(Events{OnNewValidatorBalance: func(int, uint64) error {
+		calls++
+		if calls == 2 {
+			return hookErr
+		}
+		return nil
+	}})
+
+	require.ErrorIs(t, state.SetValidatorBalances(indices, balances), hookErr)
+	require.Equal(t, 2, calls)
+}
+
+func TestBeaconState_SetValidatorBalancesRejectsInvalidIndex(t *testing.T) {
+	state := GetTestState()
+	before, err := state.ValidatorBalance(0)
+	require.NoError(t, err)
+	err = state.SetValidatorBalances([]uint64{0, uint64(state.ValidatorLength())}, []uint64{before + 1, 1})
+	require.ErrorIs(t, err, ErrInvalidValidatorIndex)
+	after, err := state.ValidatorBalance(0)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestBeaconState_SetValidatorBalancesRejectsInvalidInputWithoutMutating(t *testing.T) {
+	n := uint64(GetTestState().ValidatorLength())
+	cases := []struct {
+		name     string
+		indices  []uint64
+		balances []uint64
+		wantErr  error
+	}{
+		{"fewer balances", []uint64{0, 1}, []uint64{1_000_001}, errBalancesLengthMismatch},
+		{"more balances", []uint64{0}, []uint64{1_000_001, 2}, errBalancesLengthMismatch},
+		{"out of range not last", []uint64{0, n, n - 1}, []uint64{1_000_001, 2, 3}, ErrInvalidValidatorIndex},
+		{"last out of range", []uint64{0, n}, []uint64{1_000_001, 2}, ErrInvalidValidatorIndex},
+		{"descending", []uint64{1, 0}, []uint64{1_000_001, 1_000_002}, ErrInvalidValidatorIndex},
+		{"duplicate", []uint64{0, 0}, []uint64{1_000_001, 1_000_002}, ErrInvalidValidatorIndex},
+	}
+	for _, withHook := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/hook=%v", tc.name, withHook), func(t *testing.T) {
+				state := GetTestState()
+				hookCalls := 0
+				if withHook {
+					state.SetEvents(Events{OnNewValidatorBalance: func(int, uint64) error {
+						hookCalls++
+						return nil
+					}})
+				}
+				before, err := state.ValidatorBalance(0)
+				require.NoError(t, err)
+
+				require.ErrorIs(t, state.SetValidatorBalances(tc.indices, tc.balances), tc.wantErr)
+
+				after, err := state.ValidatorBalance(0)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+				require.Zero(t, hookCalls)
+			})
+		}
+	}
 }

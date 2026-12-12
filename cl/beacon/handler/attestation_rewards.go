@@ -73,7 +73,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	req := []string{}
 	// read the entire body
-	jsonBytes, err := io.ReadAll(r.Body)
+	jsonBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
@@ -187,7 +187,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, lastSlot)
 	if err != nil {
-		return nil, err
+		return nil, historicalValidatorsError(err)
 	}
 	if validatorSet == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no validator set found for this epoch"))
@@ -277,10 +277,11 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 
 	rewardDenominator := (totalActiveBalance / a.beaconChainCfg.EffectiveBalanceIncrement) * a.beaconChainCfg.WeightDenominator
 	var response *attestationsRewardsResponse
+	indices := sortedIndicesBelow(filterIndicies, validatorSet.Length())
 	if len(filterIndicies) > 0 {
 		response = &attestationsRewardsResponse{
-			IdealRewards: make([]IdealReward, 0, len(filterIndicies)),
-			TotalRewards: make([]TotalReward, 0, len(filterIndicies)),
+			IdealRewards: make([]IdealReward, 0, len(indices)),
+			TotalRewards: make([]TotalReward, 0, len(indices)),
 		}
 	} else {
 		response = &attestationsRewardsResponse{
@@ -339,7 +340,7 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 	}
 
 	if len(filterIndicies) > 0 {
-		for _, index := range filterIndicies {
+		for _, index := range indices {
 			if err := fn(index, validatorSet.Get(int(index))); err != nil {
 				return nil, err
 			}
@@ -365,10 +366,11 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	if epoch > 0 {
 		prevEpoch = epoch - 1
 	}
+	indices := sortedIndicesBelow(filterIndicies, validatorSet.Length())
 	if len(filterIndicies) > 0 {
 		response = &attestationsRewardsResponse{
-			IdealRewards: make([]IdealReward, 0, len(filterIndicies)),
-			TotalRewards: make([]TotalReward, 0, len(filterIndicies)),
+			IdealRewards: make([]IdealReward, 0, len(indices)),
+			TotalRewards: make([]TotalReward, 0, len(indices)),
 		}
 	} else {
 		response = &attestationsRewardsResponse{
@@ -486,7 +488,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		return nil
 	}
 	if len(filterIndicies) > 0 {
-		for _, index := range filterIndicies {
+		for _, index := range indices {
 			v := validatorSet.Get(int(index))
 			if err := fn(index, v); err != nil {
 				return nil, err

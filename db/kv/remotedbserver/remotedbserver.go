@@ -526,6 +526,10 @@ func (s *KvServer) SendStateChanges(_ context.Context, sc *remoteproto.StateChan
 	s.stateChangeStreams.Pub(sc)
 }
 
+func (s *KvServer) HasStateChangeSubscribers() bool {
+	return s.stateChangeStreams.Len() > 0
+}
+
 func (s *KvServer) Snapshots(_ context.Context, _ *remoteproto.SnapshotsRequest) (reply *remoteproto.SnapshotsReply, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {

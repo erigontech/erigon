@@ -23,7 +23,7 @@ import (
 )
 
 // validatorVotes records, per target epoch, the validators that already have a valid attestation on gossip. It keeps
-// the newest epochs that the propagation range can still admit; a vote for an older epoch is never new.
+// the newest epochs that the gossip slot window can still admit; a vote for an older epoch is never new.
 type validatorVotes struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64][]uint64 // target epoch -> bitset by validator index
@@ -31,9 +31,12 @@ type validatorVotes struct {
 	epochs   uint64
 }
 
-// validatorVoteEpochs is the most target epochs that the slots of the propagation range can span.
+// validatorVoteEpochs is the most target epochs that the gossip window can admit at one instant. Before Deneb that is
+// the slots of the propagation range plus one slot for MAXIMUM_GOSSIP_CLOCK_DISPARITY; the disparity is shorter than
+// half a slot, so it widens the window at one end or the other, never both. From Deneb the window is the previous and
+// the current epoch, and the disparity at an epoch boundary adds a third, whatever the range.
 func validatorVoteEpochs(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig) uint64 {
-	return (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch-1)/beaconCfg.SlotsPerEpoch + 1
+	return max(3, (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch)/beaconCfg.SlotsPerEpoch+1)
 }
 
 func newValidatorVotes(epochs uint64) *validatorVotes {

@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 )
 
 // --- memStore unit tests (behavior parity with MDBX) ---
@@ -649,21 +651,108 @@ func TestMemStore_EmptyTable(t *testing.T) {
 	assert.Nil(t, v)
 }
 
-func TestMemStore_DataIsolation(t *testing.T) {
-	// Verify returned slices are copies (not references to internal data)
+// Every read returns stored slices clipped to their length, so a caller's append reallocates
+// instead of writing into the store's spare capacity.
+func TestMemStore_ReadsReturnClippedSlices(t *testing.T) {
 	s := newMemStore()
-	require.NoError(t, s.Put("test", []byte("key"), []byte("original")))
+	dup := kv.TblAccountHistoryVals
+	// 5 bytes: bytes.Clone in Put rounds the capacity up, so an unclipped slice has spare room
+	require.NoError(t, s.Put("test", []byte("key01"), []byte("val01")))
+	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val01")))
+	require.NoError(t, s.Put(dup, []byte("key01"), []byte("val02")))
+	require.NoError(t, s.Put("test", []byte("key02"), []byte("val02")))
+	require.NoError(t, s.Put(dup, []byte("key02"), []byte("val01")))
 
-	v, err := s.GetOne("test", []byte("key"))
+	c, err := s.Cursor("test")
 	require.NoError(t, err)
-
-	// Mutate the returned slice
-	v[0] = 'X'
-
-	// Original should be unchanged
-	v2, err := s.GetOne("test", []byte("key"))
+	defer c.Close()
+	dc, err := s.CursorDupSort(dup)
 	require.NoError(t, err)
-	assert.Equal(t, []byte("original"), v2)
+	defer dc.Close()
+	dups, err := s.RangeDupSort(dup, []byte("key01"), nil, nil, order.Asc, -1)
+	require.NoError(t, err)
+	_, vals, err := stream.ToArrayKV(dups)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("val01"), []byte("val02")}, vals)
+	next := func(it stream.KV, err error) ([]byte, []byte, error) {
+		require.NoError(t, err)
+		return it.Next()
+	}
+	walk := func(f func(walker func(k, v []byte) error) error) ([]byte, []byte, error) {
+		var k, v []byte
+		err := f(func(wk, wv []byte) error { k, v = wk, wv; return nil })
+		return k, v, err
+	}
+	onlyV := func(v []byte, err error) ([]byte, []byte, error) { return nil, v, err }
+
+	for name, read := range map[string]func() ([]byte, []byte, error){
+		"First":     c.First,
+		"Last":      c.Last,
+		"Seek":      func() ([]byte, []byte, error) { return c.Seek([]byte("key")) },
+		"SeekExact": func() ([]byte, []byte, error) { return c.SeekExact([]byte("key01")) },
+		"Current": func() ([]byte, []byte, error) {
+			if _, _, err := c.First(); err != nil {
+				return nil, nil, err
+			}
+			return c.Current()
+		},
+		"Next": func() ([]byte, []byte, error) {
+			if _, _, err := c.First(); err != nil {
+				return nil, nil, err
+			}
+			return c.Next()
+		},
+		"Prev": func() ([]byte, []byte, error) {
+			if _, _, err := c.Last(); err != nil {
+				return nil, nil, err
+			}
+			return c.Prev()
+		},
+		"GetOne": func() ([]byte, []byte, error) { return onlyV(s.GetOne("test", []byte("key01"))) },
+		"Range":  func() ([]byte, []byte, error) { return next(s.Range("test", nil, nil, order.Asc, -1)) },
+		"Prefix": func() ([]byte, []byte, error) { return next(s.Prefix("test", []byte("key"))) },
+		"ForEach": func() ([]byte, []byte, error) {
+			return walk(func(w func(k, v []byte) error) error { return s.ForEach("test", nil, w) })
+		},
+		"ForAmount": func() ([]byte, []byte, error) {
+			return walk(func(w func(k, v []byte) error) error { return s.ForAmount("test", nil, 1, w) })
+		},
+		"RangeDupSort": func() ([]byte, []byte, error) {
+			return next(s.RangeDupSort(dup, []byte("key01"), nil, nil, order.Asc, -1))
+		},
+		"FirstDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return onlyV(dc.FirstDup())
+		},
+		"LastDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return onlyV(dc.LastDup())
+		},
+		"NextDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return dc.NextDup()
+		},
+		"NextNoDup": func() ([]byte, []byte, error) {
+			if _, _, err := dc.First(); err != nil {
+				return nil, nil, err
+			}
+			return dc.NextNoDup()
+		},
+		"SeekBothExact": func() ([]byte, []byte, error) { return dc.SeekBothExact([]byte("key01"), []byte("val02")) },
+		"SeekBothRange": func() ([]byte, []byte, error) { return onlyV(dc.SeekBothRange([]byte("key01"), []byte("val"))) },
+	} {
+		k, v, err := read()
+		require.NoError(t, err, name)
+		require.NotEmpty(t, v, name)
+		assert.Equal(t, len(k), cap(k), "%s key", name)
+		assert.Equal(t, len(v), cap(v), "%s value", name)
+	}
 }
 
 // --- Concurrent access tests ---

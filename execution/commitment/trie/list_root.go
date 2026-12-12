@@ -1,0 +1,188 @@
+// Copyright 2019 The go-ethereum Authors
+// (original work)
+// Copyright 2024 The Erigon Authors
+// (modifications)
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package trie
+
+import (
+	"bytes"
+
+	keccak "github.com/erigontech/fastkeccak"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/rlp"
+)
+
+const maxListIndexBytes = 9
+
+// A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
+// kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes;
+// the byte bound caps the chunk's memory and fits four leaves of up to 1 MiB, so larger leaves
+// leave lanes empty. A leaf of listOwnLeafBytes or more gets a buffer of its exact size:
+// growing one shared buffer to the byte bound would allocate about twice the chunk.
+const (
+	listChunk        = 64
+	listChunkBytes   = 4 << 20
+	listOwnLeafBytes = 32 << 10
+)
+
+type listKey struct {
+	n   int
+	hex [2*maxListIndexBytes + 1]byte
+}
+
+func (k *listKey) set(index int) {
+	var indexBuf [maxListIndexBytes]byte
+	n := rlp.EncodeU64ToBuf(uint64(index), indexBuf[:])
+	k.n = 2*n + 1
+	nibbles.Expand(indexBuf[:n], k.hex[:k.n])
+	k.hex[k.n-1] = nibbles.Terminator
+}
+
+func (k *listKey) bytes() []byte { return k.hex[:k.n] }
+
+// listIndex maps a leaf position in key order to its list index:
+// RLP encodes zero as 0x80, so indices 1 through 127 sort before it.
+func listIndex(pos, size int) int {
+	zeroPos := min(size-1, 127)
+	switch {
+	case pos < zeroPos:
+		return pos + 1
+	case pos == zeroPos:
+		return 0
+	}
+	return pos
+}
+
+// DeriveListRoot computes the trie root of a list keyed by RLP-encoded indices.
+// It calls encodeIndex in lexicographic key order. The callback appends the item's encoded
+// bytes to the buffer and must not reset or read it; the builder stores them as an RLP
+// string in the leaf.
+func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
+	if size <= 0 {
+		return empty.RootHash
+	}
+	// keys[i] and depths[i] belong to leaf first+i. depths[i] is where leaves i-1 and i
+	// branch; a missing neighbor has depth -1, keys with no shared prefix branch at depth 0.
+	var keys [listChunk + 1]listKey
+	var depths [listChunk + 1]int
+	var spans [listChunk][2]int
+	var own [listChunk][]byte // large leaves; spans index buf for the others
+	var msgs [listChunk][]byte
+	var hashes [listChunk][32]byte
+	var h listHasher
+	var buf, value bytes.Buffer
+	keys[0].set(listIndex(0, size))
+	depths[0] = -1
+	for first := 0; first < size; {
+		maxN := min(listChunk, size-first)
+		for i := 1; i <= maxN; i++ {
+			depths[i] = -1
+			if first+i < size {
+				keys[i].set(listIndex(first+i, size))
+				depths[i] = nibbles.CommonPrefixLen(keys[i-1].bytes(), keys[i].bytes())
+			}
+		}
+
+		buf.Reset()
+		n, chunkBytes := 0, 0
+		for n < maxN && chunkBytes < listChunkBytes {
+			value.Reset()
+			encodeIndex(listIndex(first+n, size), &value)
+			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
+			payload := rlp.StringLen(compact) + rlp.StringLen(value.Bytes())
+			w := &buf
+			if value.Len() >= listOwnLeafBytes {
+				w = bytes.NewBuffer(make([]byte, 0, rlp.ListPrefixLen(payload)+payload))
+			}
+			start := w.Len()
+			_ = rlp.EncodeListPrefix(payload, w, h.prefix[:])
+			_ = rlp.EncodeString(compact, w, h.prefix[:])
+			_ = rlp.EncodeString(value.Bytes(), w, h.prefix[:])
+			spans[n], own[n] = [2]int{start, w.Len()}, nil
+			if w != &buf {
+				own[n] = w.Bytes()
+			}
+			chunkBytes += w.Len() - start
+			n++
+		}
+
+		all := buf.Bytes()
+		leafAt := func(i int) []byte {
+			if own[i] != nil {
+				return own[i]
+			}
+			return all[spans[i][0]:spans[i][1]]
+		}
+		hashed := 0
+		for i := range n {
+			if leaf := leafAt(i); len(leaf) >= length.Hash {
+				msgs[hashed] = leaf
+				hashed++
+			}
+		}
+		keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+		clear(msgs[:hashed])
+
+		hashed = 0
+		for i := range n {
+			var ref trieRef
+			if node := leafAt(i); len(node) >= length.Hash {
+				ref[0] = rlp.EmptyStringCode + length.Hash
+				copy(ref[1:], hashes[hashed][:])
+				hashed++
+			} else {
+				copy(ref[:], node)
+			}
+			h.stack = append(h.stack, ref)
+			h.closeBranches(keys[i].bytes(), depths[i], depths[i+1])
+		}
+		clear(own[:n])
+		keys[0], depths[0] = keys[n], depths[n]
+		first += n
+	}
+	return h.stack[0].hash()
+}
+
+type listHasher struct {
+	hashBuilder
+	groups [2 * maxListIndexBytes]uint16 // child masks for open branches, indexed by nibble depth
+}
+
+// closeBranches closes the branches that the next key, which branches at nextDepth, leaves
+// after the leaf at key, and joins them to their parents.
+func (h *listHasher) closeBranches(key []byte, depth, nextDepth int) {
+	for depth > nextDepth {
+		h.branch(h.groups[depth] | 1<<key[depth])
+		h.groups[depth] = 0
+		parent := depth - 1
+		for parent > nextDepth && h.groups[parent] == 0 {
+			parent--
+		}
+		if parent+1 < depth {
+			h.extension(key[parent+1 : depth])
+		}
+		depth = parent
+	}
+	if nextDepth >= 0 {
+		h.groups[nextDepth] |= 1 << key[nextDepth]
+	}
+}
