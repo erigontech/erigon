@@ -221,6 +221,43 @@ func TestRemoteCheckpointSyncRetriesTransientFailure(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 }
 
+// A checkpoint state is hundreds of megabytes, so a transfer that keeps
+// delivering bytes must not be cut off for outlasting a single bound. Only a
+// stall is a failure.
+func TestRemoteCheckpointSyncAcceptsSlowButSteadyTransfer(t *testing.T) {
+	_, expectedState, _ := tests.GetPhase0Random()
+	enc, err := expectedState.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	const chunks = 10
+	const chunkGap = 60 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		chunkSize := (len(enc) + chunks - 1) / chunks
+		for off := 0; off < len(enc); off += chunkSize {
+			if _, err := w.Write(enc[off:min(off+chunkSize, len(enc))]); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			time.Sleep(chunkGap)
+		}
+	}))
+	defer server.Close()
+
+	setCheckpointURLs(t, server.URL)
+	// Every gap is well inside the bound, but the transfer as a whole outlasts
+	// it several times over.
+	syncer := &RemoteCheckpointSync{
+		beaconConfig: &clparams.MainnetBeaconConfig,
+		net:          chainspec.MainnetChainID,
+		timeout:      200 * time.Millisecond,
+		retryBackoff: time.Millisecond,
+	}
+	actualState, err := syncer.GetLatestBeaconState(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, actualState)
+}
+
 func TestNormalizeCheckpointURL(t *testing.T) {
 	tests := []struct {
 		input, want string

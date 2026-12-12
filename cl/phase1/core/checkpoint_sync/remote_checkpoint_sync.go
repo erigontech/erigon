@@ -17,6 +17,9 @@ import (
 )
 
 const (
+	// A checkpoint state runs to hundreds of megabytes, so no single bound can
+	// cover the whole download without failing healthy endpoints. This bounds
+	// how long the transfer may make no progress at all.
 	CheckpointHttpTimeout = 60 * time.Second
 
 	// A checkpoint state is tens of megabytes, so the timeout covers a transfer
@@ -57,11 +60,22 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	fetchBeaconState := func(uri string) (*state.CachingBeaconState, error) {
 		uri = normalizeCheckpointURL(uri)
 
-		ctxWithTimeout, cancel := context.WithTimeout(ctx, r.timeout)
+		reqCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		// The deadline restarts whenever bytes arrive, so it bounds a stall
+		// rather than the transfer's length: a slow but live endpoint is not cut
+		// off, while a silent one still is.
+		stall := time.AfterFunc(r.timeout, cancel)
+		defer stall.Stop()
+		asStall := func(err error) error {
+			if err != nil && ctx.Err() == nil && reqCtx.Err() != nil {
+				return fmt.Errorf("no progress for %s: %w", r.timeout, context.DeadlineExceeded)
+			}
+			return err
+		}
 
 		log.Info("[Checkpoint Sync] Requesting beacon state", "uri", uri)
-		req, err := http.NewRequestWithContext(ctxWithTimeout, http.MethodGet, uri, nil)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, uri, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -69,7 +83,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		req.Header.Set("Accept", "application/octet-stream")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, asStall(err)
 		}
 		defer func() {
 			err = resp.Body.Close()
@@ -83,9 +97,9 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			return nil, fmt.Errorf("checkpoint sync returned unexpected content-type %q (expected application/octet-stream); verify the URL includes the beacon state API path", ct)
 		}
 
-		marshaled, err := io.ReadAll(resp.Body)
+		marshaled, err := io.ReadAll(&progressReader{r: resp.Body, onProgress: func() { stall.Reset(r.timeout) }})
 		if err != nil {
-			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
+			return nil, fmt.Errorf("checkpoint sync read failed: %w", asStall(err))
 		}
 
 		slot, err := utils.ExtractSlotFromSerializedBeaconState(marshaled)
@@ -143,6 +157,21 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		}
 	}
 	return nil, err
+}
+
+// progressReader reports each read that delivered bytes, so a caller can hold a
+// deadline against a stall instead of against the transfer's total length.
+type progressReader struct {
+	r          io.Reader
+	onProgress func()
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.onProgress()
+	}
+	return n, err
 }
 
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
