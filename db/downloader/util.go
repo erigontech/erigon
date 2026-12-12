@@ -184,19 +184,43 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
-	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published && downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
-		if ctx.Err() != nil {
-			return false, context.Cause(ctx)
-		}
-		legacy, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.LegacyPieceSize)
+	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published {
+		match, err := metaInfoMatchingPublished(ctx, fPath, fName, hybrid, published)
 		if err != nil {
 			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 		}
-		if legacy.HashInfoBytes() == published {
-			mi = legacy
+		if match != nil {
+			mi = match
 		}
 	}
 	return torrentFiles.Create(fName, mi)
+}
+
+// metaInfoMatchingPublished tries the other layouts a published file may use: v1 or hybrid, with
+// the configured or the legacy piece length. It returns nil if none gives the published infohash.
+func metaInfoMatchingPublished(ctx context.Context, fPath, name string, hybrid bool, published metainfo.Hash) (*metainfo.MetaInfo, error) {
+	pieceLengths := []int64{downloadercfg.PieceSize}
+	if downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
+		pieceLengths = append(pieceLengths, downloadercfg.LegacyPieceSize)
+	}
+	for _, h := range []bool{hybrid, !hybrid} {
+		for _, pieceLength := range pieceLengths {
+			if h == hybrid && pieceLength == downloadercfg.PieceSize {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			mi, err := newMetaInfoFromFile(fPath, name, h, pieceLength)
+			if err != nil {
+				return nil, err
+			}
+			if mi.HashInfoBytes() == published {
+				return mi, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 func newMetaInfoFromFile(fPath, name string, hybrid bool, pieceLength int64) (*metainfo.MetaInfo, error) {

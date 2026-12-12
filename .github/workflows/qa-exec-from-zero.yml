@@ -230,6 +230,7 @@ jobs:
       if: ${{ steps.test_step.outputs.TEST_RESULT == 'success' }}
       env:
         DOWNLOADER_PIECE_SIZE: 2MB
+        DOWNLOADER_HYBRID_TORRENTS: false
       run: |
         set +e # Disable exit on error
 
