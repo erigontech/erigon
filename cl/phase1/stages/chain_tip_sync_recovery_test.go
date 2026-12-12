@@ -2792,3 +2792,108 @@ func TestChainTipSlowEnvelopesUseFetchDeadline(t *testing.T) {
 func (*chainTipBatchEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
 }
+
+// gapBelowTheLookupWindow returns an orphan whose parent links to the node's chain only through a block older
+// than the ancestor lookup window, and makes the peer serve that chain.
+func (f *ancestorLookupFixture) gapBelowTheLookupWindow() *cltypes.SignedBeaconBlock {
+	older, _ := f.child(f.parent, f.parent.Block.Slot+1)
+	inWindow, _ := f.child(older, older.Block.Slot+ancestorLookupWindow)
+	tip, _ := f.child(inWindow, inWindow.Block.Slot+1)
+	f.sentinel.serve = servingChain(0, older, inWindow)
+	return tip
+}
+
+// A parent older than the lookup window is out of chain-tip reach, so the stage hands the gap to ForwardSync once.
+func TestChainTipAncestorLookupHandsAGapBelowTheWindowToForwardSync(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil))
+}
+
+// When the window already reaches the lowest slot fork choice admits, ForwardSync could not reach further.
+func TestChainTipAncestorLookupKeepsChainTipSyncWhenTheWindowReachesTheFloor(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	inWindow, _ := f.child(f.parent, f.parent.Block.Slot+2)
+	inWindow.Block.ParentRoot = common.Hash{0xde, 0xad}
+	tip, _ := f.child(inWindow, inWindow.Block.Slot+1)
+	f.sentinel.serve = servingChain(0, inWindow)
+	f.tickTo(tip.Block.Slot)
+
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	require.Len(t, f.sentinel.requests, 1)
+	require.NotEqual(t, ForwardSync, ConsensusClStages().Stages[ChainTipSync].TransitionFunc(f.cfg, Args{}, nil))
+}
+
+// A peer that does not answer says nothing about where the parent is.
+func TestChainTipAncestorLookupKeepsChainTipSyncWhenThePeerFails(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	f.sentinel.serve = nil
+	f.tickTo(tip.Block.Slot)
+
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	require.Len(t, f.sentinel.requests, 1)
+	require.NotEqual(t, ForwardSync, ConsensusClStages().Stages[ChainTipSync].TransitionFunc(f.cfg, Args{}, nil))
+}
+
+// A peer can serve unlinked chains at will, so it can send the node into ForwardSync at most once per epoch.
+func TestChainTipAncestorLookupHandsAGapToForwardSyncOncePerEpoch(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+
+	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil), "a second gap in the same epoch")
+
+	slot++
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+}
+
+// Only ForkChoice publishes a pending safe-block update, so the gap waits for the next ChainTipSync pass.
+func TestChainTipGapHandoverWaitsForAPendingSafeUpdate(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+
+	f.cfg.safeUpdatePending = true
+	require.Equal(t, ForkChoice, transition(f.cfg, Args{}, nil))
+
+	f.cfg.safeUpdatePending = false
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+}
+
+// The throttle counts from the handover, so a handover delayed by a safe update is not followed by another one soon after.
+func TestChainTipGapThrottleCountsFromTheDelayedHandover(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+	transition := ConsensusClStages().Stages[ChainTipSync].TransitionFunc
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+
+	f.cfg.safeUpdatePending = true
+	slot += f.cfg.beaconCfg.SlotsPerEpoch - 1
+	require.Equal(t, ForkChoice, transition(f.cfg, Args{}, nil))
+	f.cfg.safeUpdatePending = false
+	require.Equal(t, ForwardSync, transition(f.cfg, Args{}, nil))
+
+	slot += 2
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.NotEqual(t, ForwardSync, transition(f.cfg, Args{}, nil), "a gap two slots after the handover")
+}

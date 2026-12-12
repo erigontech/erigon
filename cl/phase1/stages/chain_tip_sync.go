@@ -105,6 +105,9 @@ const (
 	maxAncestorLookupRequests = 4
 )
 
+// errAncestorsNotInWindow is a peer answer for the whole lookup window that does not link the orphan to a known block.
+var errAncestorsNotInWindow = errors.New("window does not link the orphan to a known block")
+
 // fetchBlocksFromReqResp requests blocks for a slot range, retrying on error while the context is active.
 // It returns the blocks with the responding peer's ID, or nil for an empty reply.
 func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count uint64) (*peers.PeeredObject[[]*cltypes.SignedBeaconBlock], error) {
@@ -312,7 +315,8 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 		return batch.Data
 	}
 	finalizedStart := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
-	start := max(max(orphan.Block.Slot, ancestorLookupWindow)-ancestorLookupWindow, finalizedStart+1, cfg.forkChoice.AnchorSlot()+1)
+	floor := max(finalizedStart+1, cfg.forkChoice.AnchorSlot()+1)
+	start := max(max(orphan.Block.Slot, ancestorLookupWindow)-ancestorLookupWindow, floor)
 	if start >= orphan.Block.Slot {
 		return batch.Data
 	}
@@ -325,9 +329,25 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 		if !cfg.safeUpdatePending || ctx.Err() == nil {
 			cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
 		}
+		if errors.Is(err, errAncestorsNotInWindow) && start > floor {
+			handChainTipGapToForwardSync(cfg, orphan.Block.Slot, start)
+		}
 		return batch.Data
 	}
 	return append(ancestors, batch.Data...)
+}
+
+// handChainTipGapToForwardSync makes ChainTipSync go to ForwardSync next, at most once per epoch.
+func handChainTipGapToForwardSync(cfg *Cfg, orphanSlot, windowStart uint64) {
+	if cfg.forwardSyncForChainTipGap {
+		return
+	}
+	if last := cfg.chainTipGapForwardSyncSlot; last != 0 && cfg.ethClock.GetCurrentSlot() < last+cfg.beaconCfg.SlotsPerEpoch {
+		return
+	}
+	log.Info("[chainTipSync] a chain-tip block links only below the ancestor lookup window, running forward sync",
+		"orphanSlot", orphanSlot, "windowStart", windowStart)
+	cfg.forwardSyncForChainTipGap = true
 }
 
 // fetchLinkedAncestors requests slots from start through the slot before the orphan.
@@ -345,7 +365,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			next += count
 			continue
 		case len(blocks) == 0:
-			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
+			return nil, fmt.Errorf("%w: empty response, blocks fetched before: %d", errAncestorsNotInWindow, len(fetched))
 		}
 		fetched = append(fetched, blocks...)
 		if linked, ok := linkedAncestors(cfg, fetched, orphan.Block.ParentRoot); ok {
@@ -356,7 +376,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 	if next < end {
 		return nil, fmt.Errorf("request cap of %d reached", maxAncestorLookupRequests)
 	}
-	return nil, errors.New("window does not link the orphan to a known block")
+	return nil, errAncestorsNotInWindow
 }
 
 // linkedAncestors returns the blocks that chain by parent root from missing down to a block fork
