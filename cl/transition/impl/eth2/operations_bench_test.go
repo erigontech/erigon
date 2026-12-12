@@ -107,3 +107,67 @@ func BenchmarkBuilderPQRegistrationBatch(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkValidatorPQRegistrationBatchIneligible(b *testing.B) {
+	const (
+		existing = 1_000_000
+		batch    = 1024
+	)
+	cfg := clparams.MainnetBeaconConfig
+	base := hezeStateWith(b, &cfg, solid.NewValidatorFromParameters([48]byte{1}, compoundingCredentials(&cfg, 0xaa), 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch))
+	registrations := base.GetValidatorPQRegistrations()
+	for i := range existing {
+		registration := &solid.ValidatorPQRegistration{ValidatorIndex: uint64(batch + i)}
+		binary.LittleEndian.PutUint32(registration.PQData[:], uint32(i))
+		registrations.Append(registration)
+	}
+	base.SetValidatorPQRegistrations(registrations)
+
+	reqs := make([]*solid.ValidatorPQRegistrationRequest, batch)
+	for i := range reqs {
+		reqs[i] = &solid.ValidatorPQRegistrationRequest{}
+		binary.LittleEndian.PutUint32(reqs[i].ValidatorPubkey[:], uint32(1000+i))
+		binary.LittleEndian.PutUint32(reqs[i].PQData[:], uint32(existing+i))
+	}
+	requests := validatorPQBatch(&cfg, reqs...)
+	for b.Loop() {
+		b.StopTimer()
+		s, err := base.Copy()
+		require.NoError(b, err)
+		b.StartTimer()
+		require.NoError(b, ProcessValidatorPQRegistrations(s, requests))
+	}
+}
+
+func BenchmarkBuilderPQRegistrationBatchIneligible(b *testing.B) {
+	const (
+		existing = 1_000_000
+		batch    = 1024
+	)
+	cfg := clparams.MainnetBeaconConfig
+	builder := &cltypes.Builder{Pubkey: common.Bytes48{1}, Balance: 100, WithdrawableEpoch: cfg.FarFutureEpoch}
+	base := hezeStateWithBuilder(b, &cfg, builder)
+	registrations := base.GetBuilderPQRegistrations()
+	for i := range existing {
+		registration := &solid.BuilderPQRegistration{}
+		binary.LittleEndian.PutUint32(registration.BuilderPubkey[:], uint32(batch+i))
+		binary.LittleEndian.PutUint32(registration.PQData[:], uint32(i))
+		registrations.Append(registration)
+	}
+	base.SetBuilderPQRegistrations(registrations)
+
+	reqs := make([]*solid.BuilderPQRegistrationRequest, batch)
+	for i := range reqs {
+		reqs[i] = &solid.BuilderPQRegistrationRequest{}
+		binary.LittleEndian.PutUint32(reqs[i].BuilderPubkey[:], uint32(1000+i))
+		binary.LittleEndian.PutUint32(reqs[i].PQData[:], uint32(existing+i))
+	}
+	requests := builderPQBatch(&cfg, reqs...)
+	for b.Loop() {
+		b.StopTimer()
+		s, err := base.Copy()
+		require.NoError(b, err)
+		b.StartTimer()
+		require.NoError(b, ProcessBuilderPQRegistrations(s, requests))
+	}
+}

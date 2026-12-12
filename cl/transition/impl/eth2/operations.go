@@ -1830,18 +1830,29 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 	if requests.Len() == 0 {
 		return nil
 	}
+	cfg := s.BeaconConfig()
 	named := make(map[uint64]struct{}, requests.Len())
 	namedPrefixes := make(map[[36]byte]struct{}, requests.Len())
-	requests.Range(func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) bool {
+	pending := false
+	if err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
 		if req == nil {
-			return true
+			pending = true
+			return nil
 		}
-		if validatorIndex, ok := s.ValidatorIndexByPubkey(req.ValidatorPubkey); ok {
-			named[validatorIndex] = struct{}{}
+		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
+		if err != nil || !ok {
+			return err
 		}
+		pending = true
+		named[validatorIndex] = struct{}{}
 		namedPrefixes[[36]byte(req.PQData[:36])] = struct{}{}
-		return true
-	})
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
 	registrations := s.GetValidatorPQRegistrations()
 	position := make(map[uint64]int, len(named))
 	prefixOwner := make(map[[36]byte]uint64, len(namedPrefixes))
@@ -1856,26 +1867,14 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 		return true
 	})
 
-	cfg := s.BeaconConfig()
 	changed := false
 	err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
 		if req == nil {
 			return errors.New("ProcessValidatorPQRegistrations: nil request")
 		}
-		validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
-		if !exist {
-			return nil
-		}
-		validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
-		if err != nil {
+		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
+		if err != nil || !ok {
 			return err
-		}
-		if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasExecutionWithdrawalCredential(validator, cfg) {
-			return nil
-		}
-		withdrawalCredentials := validator.WithdrawalCredentials()
-		if !bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]) {
-			return nil
 		}
 		prefix := [36]byte(req.PQData[:36])
 		if owner, taken := prefixOwner[prefix]; taken && owner != validatorIndex {
@@ -1899,35 +1898,75 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 	return err
 }
 
+// eligibleValidatorForPQRegistration applies the spec checks that read only the validator
+// registry, which a batch never changes.
+func eligibleValidatorForPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconChainConfig, req *solid.ValidatorPQRegistrationRequest) (uint64, bool, error) {
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	if !exist {
+		return 0, false, nil
+	}
+	validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
+	if err != nil {
+		return 0, false, err
+	}
+	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasExecutionWithdrawalCredential(validator, cfg) {
+		return 0, false, nil
+	}
+	withdrawalCredentials := validator.WithdrawalCredentials()
+	return validatorIndex, bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]), nil
+}
+
 // ProcessBuilderPQRegistrations is the builder counterpart: at most one entry per builder pubkey
 // and per PQ data value.
 func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]) error {
 	if requests.Len() == 0 {
 		return nil
 	}
-	namedPubkeys := make(map[common.Bytes48]struct{}, requests.Len())
-	namedData := make(map[common.Bytes36]struct{}, requests.Len())
+	requested := make(map[common.Bytes48]struct{}, requests.Len())
 	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
 		if req != nil {
-			namedPubkeys[req.BuilderPubkey] = struct{}{}
-			namedData[req.PQData] = struct{}{}
+			requested[req.BuilderPubkey] = struct{}{}
 		}
 		return true
 	})
 	builders := s.GetBuilders()
-	builderIndex := make(map[common.Bytes48]int, len(namedPubkeys))
+	builderIndex := make(map[common.Bytes48]int, len(requested))
 	if builders != nil {
 		builders.Range(func(i int, builder *cltypes.Builder, _ int) bool {
 			if builder == nil {
 				return true
 			}
-			if _, named := namedPubkeys[builder.Pubkey]; named {
+			if _, ok := requested[builder.Pubkey]; ok {
 				if _, seen := builderIndex[builder.Pubkey]; !seen {
 					builderIndex[builder.Pubkey] = i
 				}
 			}
-			return len(builderIndex) < len(namedPubkeys)
+			return len(builderIndex) < len(requested)
 		})
+	}
+	eligible := func(req *solid.BuilderPQRegistrationRequest) bool {
+		index, ok := builderIndex[req.BuilderPubkey]
+		if !ok {
+			return false
+		}
+		builder := builders.Get(index)
+		return builder.WithdrawableEpoch == s.BeaconConfig().FarFutureEpoch && builder.ExecutionAddress == req.SourceAddress
+	}
+	namedPubkeys := make(map[common.Bytes48]struct{}, requests.Len())
+	namedData := make(map[common.Bytes36]struct{}, requests.Len())
+	pending := false
+	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
+		if req == nil {
+			pending = true
+		} else if eligible(req) {
+			pending = true
+			namedPubkeys[req.BuilderPubkey] = struct{}{}
+			namedData[req.PQData] = struct{}{}
+		}
+		return true
+	})
+	if !pending {
+		return nil
 	}
 	registrations := s.GetBuilderPQRegistrations()
 	position := make(map[common.Bytes48]int, len(namedPubkeys))
@@ -1947,13 +1986,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		if req == nil {
 			return errors.New("ProcessBuilderPQRegistrations: nil request")
 		}
-		index, ok := builderIndex[req.BuilderPubkey]
-		if !ok {
-			return nil
-		}
-		builder := builders.Get(index)
-		if builder.WithdrawableEpoch != s.BeaconConfig().FarFutureEpoch ||
-			builder.ExecutionAddress != req.SourceAddress {
+		if !eligible(req) {
 			return nil
 		}
 		if _, duplicate := registeredData[req.PQData]; duplicate {

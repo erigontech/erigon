@@ -286,3 +286,53 @@ func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst36Bytes(t *testing
 		})
 	}
 }
+
+// A state that cached its leaf hashes must see the registration lists change after a batch. The
+// expected root comes from a state decoded from the encoded post-state, which has no cache.
+func TestPQRegistrationBatchInvalidatesCachedRoot(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	independentRoot := func(s *state.CachingBeaconState) common.Hash {
+		encoded, err := s.EncodeSSZ(nil)
+		require.NoError(t, err)
+		decoded := state.New(&cfg)
+		require.NoError(t, decoded.DecodeSSZ(encoded, int(s.Version())))
+		root, err := decoded.HashSSZ()
+		require.NoError(t, err)
+		return root
+	}
+	requireRootMatches := func(t *testing.T, s *state.CachingBeaconState) {
+		root, err := s.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, independentRoot(s), common.Hash(root))
+	}
+
+	t.Run("validators", func(t *testing.T) {
+		s := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
+		require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 1, 1))))
+		_, err := s.HashSSZ()
+		require.NoError(t, err)
+
+		require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 2, 1))))
+		require.Equal(t, []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData72(2, 1)}}, validatorRegistrations(s))
+		requireRootMatches(t, s)
+
+		require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(2, 0xaa, 3, 1))))
+		require.Len(t, validatorRegistrations(s), 2)
+		requireRootMatches(t, s)
+	})
+
+	t.Run("builders", func(t *testing.T) {
+		s := hezeStateWithBuilder(t, &cfg, pqBatchBuilders(&cfg)...)
+		require.NoError(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, builderPQRequest(1, 0xaa, 1))))
+		_, err := s.HashSSZ()
+		require.NoError(t, err)
+
+		require.NoError(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, builderPQRequest(1, 0xaa, 2))))
+		require.Equal(t, []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{1}, PQData: pqData36(2)}}, builderRegistrations(s))
+		requireRootMatches(t, s)
+
+		require.NoError(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, builderPQRequest(2, 0xaa, 3))))
+		require.Len(t, builderRegistrations(s), 2)
+		requireRootMatches(t, s)
+	})
+}

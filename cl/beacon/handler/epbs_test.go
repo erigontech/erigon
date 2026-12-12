@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -5124,4 +5125,41 @@ func TestPostExecutionPayloadEnvelopePublishesOnTheEnvelopeSlotFork(t *testing.T
 	handler.ServeHTTP(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+type readFailsBody struct{ t *testing.T }
+
+func (b readFailsBody) Read([]byte) (int, error) {
+	b.t.Error("request body was read")
+	return 0, io.EOF
+}
+
+func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	for _, tc := range []struct {
+		name    string
+		target  string
+		headers map[string]string
+		want    string
+	}{
+		{"missing blob data header", "/eth/v1/beacon/execution_payload_envelope", nil, "Eth-Blob-Data-Included header is required"},
+		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelope", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
+		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelope?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
+		{"invalid version header", "/eth/v1/beacon/execution_payload_envelope", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", "gloas")
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), tc.want)
+		})
+	}
 }

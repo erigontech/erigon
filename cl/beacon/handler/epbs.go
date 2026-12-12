@@ -1029,8 +1029,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Eth-Consensus-Version header is required")).WriteTo(w)
 		return
 	}
-	version, body, err := a.executionPayloadEnvelopeRequestVersion(w, r, contentType)
-	if err != nil {
+	if _, _, err := envelopeRequestHeaderVersion(r); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -1052,6 +1051,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
+	}
+	version, body, err := a.executionPayloadEnvelopeRequestVersion(w, r, contentType)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
 	}
 	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobDataIncluded, version)
 	if err != nil {
@@ -1510,20 +1514,34 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	})
 }
 
+// envelopeRequestHeaderVersion parses the Eth-Consensus-Version header without reading the body.
+func envelopeRequestHeaderVersion(r *http.Request) (version clparams.StateVersion, present bool, err error) {
+	header := r.Header.Get("Eth-Consensus-Version")
+	if header == "" {
+		return 0, false, nil
+	}
+	if version, err = cltypes.ParseExecutionPayloadEnvelopeVersion(header); err != nil {
+		return 0, true, fmt.Errorf("invalid Eth-Consensus-Version: %w", err)
+	}
+	if err := cltypes.ValidateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return 0, true, err
+	}
+	return version, true, nil
+}
+
 // executionPayloadEnvelopeRequestVersion reads the request body and returns the envelope version
 // together with the body. Without an Eth-Consensus-Version header, the version is the fork of the
 // block the envelope refers to.
 func (a *ApiHandler) executionPayloadEnvelopeRequestVersion(w http.ResponseWriter, r *http.Request, contentType string) (clparams.StateVersion, []byte, error) {
+	version, hasHeader, err := envelopeRequestHeaderVersion(r)
+	if err != nil {
+		return 0, nil, err
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
 	if err != nil {
 		return 0, nil, err
 	}
-	var version clparams.StateVersion
-	if header := r.Header.Get("Eth-Consensus-Version"); header != "" {
-		if version, err = cltypes.ParseExecutionPayloadEnvelopeVersion(header); err != nil {
-			return 0, nil, fmt.Errorf("invalid Eth-Consensus-Version: %w", err)
-		}
-	} else {
+	if !hasHeader {
 		slot := a.ethClock.GetCurrentSlot()
 		if blockSlot, ok := a.envelopeBlockSlot(contentType, body); ok {
 			slot = blockSlot
