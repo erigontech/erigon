@@ -59,6 +59,10 @@ func (g *Generator) PrefetchReceipts(ctx context.Context, cfg *chain.Config, db 
 			return
 		}
 		if receipts, err := rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, g.txNumReader); err == nil {
+			// eth_getBlockReceipts renders every bloom: derive them here, off the request path.
+			for _, r := range receipts {
+				r.LogsBloom()
+			}
 			p.receipts = receipts
 		}
 	}()

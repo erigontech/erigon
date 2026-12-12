@@ -1421,8 +1421,8 @@ func WriteReceiptCacheV2(tx kv.TemporalPutDel, receipt *types.Receipt, txNum uin
 	return w.Append(tx, receipt, txNum)
 }
 
-// ReadBlockReceiptsCacheV2 reads and decodes the RCacheV2 receipts of blockNum, with their blooms,
-// without the block. A gap returns nil, and a missing tail returns a shorter list.
+// ReadBlockReceiptsCacheV2 reads and decodes the RCacheV2 receipts of blockNum without the block.
+// Their Bloom stays unset: LogsBloom derives it on demand. A gap returns nil, and a missing tail returns a shorter list.
 func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (res types.Receipts, err error) {
 	minTxNum, err := txNumReader.Min(ctx, tx, blockNum)
 	if err != nil {
@@ -1451,7 +1451,6 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 		if int(x.TransactionIndex) != len(res) {
 			return nil, nil
 		}
-		x.Bloom = types.CreateBloom(types.Receipts{x})
 		res = append(res, x)
 	}
 	return res, nil

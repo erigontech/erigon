@@ -637,6 +637,33 @@ func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {
 	require.Equal(t, Bloom{1}, *withBloom.LogsBloom())
 }
 
+func TestReceiptEncodingsDeriveMissingBloom(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []byte{LegacyTxType, DynamicFeeTxType} {
+		logs := Logs{{Address: common.Address{1}, Topics: []common.Hash{{2}}, Data: []byte{}}}
+		withBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+		withBloom.Bloom = CreateBloom(Receipts{withBloom})
+		withoutBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+
+		wantBin, err := withBloom.MarshalBinary()
+		require.NoError(t, err)
+		gotBin, err := withoutBloom.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, wantBin, gotBin, "MarshalBinary, type %d", typ)
+
+		wantRLP, err := rlp.EncodeToBytes(withBloom)
+		require.NoError(t, err)
+		gotRLP, err := rlp.EncodeToBytes(withoutBloom)
+		require.NoError(t, err)
+		require.Equal(t, wantRLP, gotRLP, "EncodeRLP, type %d", typ)
+
+		var wantIdx, gotIdx bytes.Buffer
+		Receipts{withBloom}.EncodeIndex(0, &wantIdx)
+		Receipts{withoutBloom}.EncodeIndex(0, &gotIdx)
+		require.Equal(t, wantIdx.Bytes(), gotIdx.Bytes(), "EncodeIndex, type %d", typ)
+	}
+}
+
 func TestReceiptDecodeClearsDerivedBloom(t *testing.T) {
 	t.Parallel()
 	next := &Receipt{
