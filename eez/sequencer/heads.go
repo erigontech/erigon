@@ -80,6 +80,8 @@ type HeadSigner struct {
 	// pending is the newest head handed and not yet taken.
 	pending *common.Hash
 	wake    chan struct{}
+	// signed is closed once a head is signed, then replaced.
+	signed chan struct{}
 
 	latest atomic.Pointer[seqsig.Envelope]
 	// outbox is the envelope the publisher has not taken yet.
@@ -101,6 +103,7 @@ func NewHeadSigner(cfg SignerConfig, logger log.Logger) (*HeadSigner, error) {
 		address: crypto.PubkeyToAddress(cfg.Key.PublicKey),
 		logger:  logger,
 		wake:    make(chan struct{}, 1),
+		signed:  make(chan struct{}),
 		publish: make(chan struct{}, 1),
 	}
 	s.epochMs.Store(cfg.EpochMs)
@@ -134,6 +137,15 @@ func (s *HeadSigner) Latest() (seqsig.Envelope, bool) {
 		return seqsig.Envelope{}, false
 	}
 	return *e, true
+}
+
+// Watch returns the envelope of the latest head signed, false before the
+// first, and a channel closed once a newer one is signed.
+func (s *HeadSigner) Watch() (seqsig.Envelope, bool, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.Latest()
+	return e, ok, s.signed
 }
 
 // Start runs the signer in the background.
@@ -186,7 +198,11 @@ func (s *HeadSigner) run(ctx context.Context) {
 			continue
 		}
 		last = head
+		s.mu.Lock()
 		s.latest.Store(&e)
+		close(s.signed)
+		s.signed = make(chan struct{})
+		s.mu.Unlock()
 		if s.cfg.Publisher != nil {
 			s.queue(&e)
 		}

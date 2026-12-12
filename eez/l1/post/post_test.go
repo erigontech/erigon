@@ -142,7 +142,6 @@ func TestSign(t *testing.T) {
 	}{
 		{"funded", 5 * gwei, uint256.NewInt(1 << 62), 20 * gwei},
 		{"no base fee", 0, uint256.NewInt(1 << 62), 10 * gwei},
-		{"underfunded", 5 * gwei, uint256.NewInt(1), 20 * gwei},
 		{"balance unknown", 5 * gwei, nil, 20 * gwei},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -164,11 +163,23 @@ func TestSign(t *testing.T) {
 			require.Equal(t, p.From(), from.Value())
 		})
 	}
+	t.Run("underfunded", func(t *testing.T) {
+		// 20 gwei for each of 1,000,000 gas, one wei short.
+		need := new(uint256.Int).Mul(uint256.NewInt(20*gwei), uint256.NewInt(1_000_000))
+		n := &node{nonce: 7, baseFee: uint256.NewInt(5 * gwei), balance: new(uint256.Int).SubUint64(need, 1)}
+		p := poster(t, n, "")
+		_, err := p.Sign(t.Context(), input, 1_000_000)
+		require.ErrorIs(t, err, ErrUnderfunded)
+		require.Zero(t, p.last, "no posting recorded at its nonce")
+		n.balance = need
+		_, err = p.Sign(t.Context(), input, 1_000_000)
+		require.NoError(t, err)
+	})
 	t.Run("fee cap saturates", func(t *testing.T) {
 		half := new(uint256.Int).Rsh(new(uint256.Int).SetAllOne(), 1)
 		// Twice the first overflows; twice the second does not, the tip on it does.
 		for _, base := range []*uint256.Int{new(uint256.Int).AddUint64(half, 1), new(uint256.Int).Sub(half, uint256.NewInt(gwei))} {
-			n := &node{baseFee: base, balance: uint256.NewInt(1)}
+			n := &node{baseFee: base}
 			tx, err := poster(t, n, "").Sign(t.Context(), input, 1_000_000)
 			require.NoError(t, err)
 			require.Equal(t, new(uint256.Int).SetAllOne(), tx.GetFeeCap())

@@ -305,6 +305,6 @@ begun=$(sessions begun) resumed=$(sessions resumed) fallbacks=$(sessions fallbac
 [ "$begun" = 1 ] && [ "$resumed" -gt 0 ] && [ "$fallbacks" = 0 ] \
 	|| fail "eez attester sessions: $begun begun, $resumed resumed, $fallbacks fallbacks"
 log "eez attester sessions: 1 begun, $resumed resumed, no fallback"
-failed=$(grep -c 'event=eez.composer.bundle.observed .*verdict=failed' "$OUT/erigon.log" || true)
+failed=$(grep -cE 'event=eez.composer.bundle.observed .*verdict=(failed|dropped)' "$OUT/erigon.log" || true)
 posted=$(grep -c 'event=eez.composer.bundle.observed' "$OUT/erigon.log" || true)
 log "pass: blocks 0..$safe settled under a threshold-2 manager and equal the reference follower's; $failed of $posted bundles failed"

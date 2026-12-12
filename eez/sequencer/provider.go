@@ -66,9 +66,9 @@ func MaxTxnSize(budget int) uint64 {
 	return uint64(size)
 }
 
-// daSize is the bytes tx adds to a span: its encoding and that encoding's
+// DASize is the bytes tx adds to a span: its encoding and that encoding's
 // length as a uvarint.
-func daSize(tx types.Transaction) int {
+func DASize(tx types.Transaction) int {
 	var n counter
 	if err := tx.MarshalBinary(&n); err != nil {
 		return math.MaxInt
@@ -96,8 +96,12 @@ type poolTxns struct {
 	parent common.Hash
 	budget int
 	// held, when set, reports a transaction the composer holds.
-	held   func(common.Hash) bool
-	logger log.Logger
+	held func(common.Hash) bool
+	// refused, when set, reports a transaction refused in a block on the
+	// parent, of number.
+	refused func(hash common.Hash, parent uint64) bool
+	number  uint64
+	logger  log.Logger
 }
 
 // newPoolTxns returns a provider of pool transactions for one block on
@@ -110,7 +114,7 @@ func newPoolTxns(pool txnprovider.TxnProvider, parent common.Hash, budget int, l
 // it is offered: one the builder sets aside for its nonce or drops spends
 // none of it.
 func (p *poolTxns) TxnsBudget() *exec.TxnsBudget {
-	return &exec.TxnsBudget{Size: daSize, Limit: p.budget}
+	return &exec.TxnsBudget{Size: DASize, Limit: p.budget}
 }
 
 // poolWait bounds the wait for the pool to see a block's parent.
@@ -189,6 +193,9 @@ func (p *poolTxns) keep(txs []types.Transaction) []types.Transaction {
 		reason := refused(tx)
 		if reason == "" && p.held != nil && p.held(tx.Hash()) {
 			reason = "held by the composer"
+		}
+		if reason == "" && p.refused != nil && p.refused(tx.Hash(), p.number) {
+			reason = "cross-chain transaction of a dropped block"
 		}
 		if reason != "" {
 			p.logger.Debug("[eez] pool transaction refused", "event", "eez.sequencer.pool.refused", "tx", tx.Hash(), "reason", reason)

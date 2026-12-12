@@ -17,6 +17,7 @@
 package composer
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -52,6 +53,8 @@ type Held struct {
 	Hash common.Hash
 	// Attempts counts the bundles that carried it and failed for it.
 	Attempts uint32
+	// Exclusions counts the bundles that carried it and missed their target.
+	Exclusions uint32
 	// Deferred counts the compositions it waited out since it last composed:
 	// its nonce ahead of its sender's on its network, or no room behind the
 	// window.
@@ -333,9 +336,10 @@ func (p *HeldPool) held(k chainKey) int {
 func (tx *Held) chainKey() chainKey { return chainKey{tx.Sender, tx.Direction} }
 
 // PushFront returns recovered, drained earlier, to the front in their order,
-// releasing their reservations. A replacement of one of them, queued or in
-// flight, wins: that one and the rest of its chain are dropped. One sent
-// again since and in flight or settled belongs to that copy, which keeps it.
+// releasing their reservations; a chain queued behind them keeps its nonces
+// ascending. A replacement of one of them, queued or in flight, wins: that
+// one and the rest of its chain are dropped. One sent again since and in
+// flight or settled belongs to that copy, which keeps it.
 func (p *HeldPool) PushFront(recovered []*Held) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -357,6 +361,36 @@ func (p *HeldPool) PushFront(recovered []*Held) {
 		front = append(front, tx)
 	}
 	p.txs = append(front, p.txs...)
+	p.order(front)
+}
+
+// order puts the queued transactions of each chain of txs in nonce order,
+// in the places the chain holds: a batch recovered after a later one of its
+// chain, or after a replacement of its nonces taken while it was released,
+// would otherwise queue ahead of it.
+func (p *HeldPool) order(txs []*Held) {
+	if len(txs) == 0 {
+		return
+	}
+	chains := map[chainKey][]int{}
+	for _, tx := range txs {
+		chains[tx.chainKey()] = nil
+	}
+	for i, tx := range p.txs {
+		if at, ok := chains[tx.chainKey()]; ok {
+			chains[tx.chainKey()] = append(at, i)
+		}
+	}
+	for _, at := range chains {
+		chain := make([]*Held, len(at))
+		for j, i := range at {
+			chain[j] = p.txs[i]
+		}
+		slices.SortStableFunc(chain, func(a, b *Held) int { return cmp.Compare(a.Nonce, b.Nonce) })
+		for j, i := range at {
+			p.txs[i] = chain[j]
+		}
+	}
 }
 
 // resubmitted reports whether tx's hash is queued, sent again while tx was
@@ -399,27 +433,6 @@ func (p *HeldPool) replaced(txs []*Held) map[chainKey]uint64 {
 		}
 	}
 	return conflict
-}
-
-// Reserve takes back the reservations of txs, released when derivation
-// passed their settlement, which an L1 reorg rolled out: while its posting
-// may land again, their nonces stay theirs. A replacement queued or drained
-// since wins, as in PushFront: that one of txs and the rest of its chain
-// stay released.
-func (p *HeldPool) Reserve(txs []*Held) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	conflict := p.replaced(txs)
-	for _, tx := range txs {
-		if n, ok := conflict[tx.chainKey()]; ok && tx.Nonce >= n {
-			p.tomb(tx.Hash, tx.chainKey(), tx.Nonce, tx.sync)
-			continue
-		}
-		if p.resubmitted(tx) || p.yieldToLater(tx) {
-			continue
-		}
-		p.inFlight[tx.Hash] = reservation{tx.chainKey(), tx.Nonce, slotsOf(tx.Raw), tx.Cost, tx.sync, tx}
-	}
 }
 
 // yieldToLater reports whether a copy of tx sent again since holds its

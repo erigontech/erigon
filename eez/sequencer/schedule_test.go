@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/sequencer"
@@ -41,7 +42,7 @@ func TestSchedule(t *testing.T) {
 	require.False(t, ok)
 
 	// Sync timestamp 1000+120+12 = 1132, height 66, trigger at 1126.
-	require.Nil(t, s.Head(l1.Header{Number: 7, Time: genesis + 120}))
+	require.Nil(t, s.Head(l1.Header{Number: 7, Hash: common.Hash{7}, Time: genesis + 120}))
 	at, ok := s.Next()
 	require.True(t, ok)
 	require.Equal(t, time.Unix(genesis+126, 0), at)
@@ -50,8 +51,8 @@ func TestSchedule(t *testing.T) {
 	require.Equal(t, sequencer.LiveTick{SyncHeight: 66}, tick)
 
 	stale := s.Head(l1.Header{Number: 8, Time: genesis + 132})
-	require.Equal(t, &sequencer.SyncSlot{Height: 66, Time: genesis + 132, L1Head: 7}, stale)
-	require.Equal(t, sequencer.SyncSlot{Height: 72, Time: genesis + 144, L1Head: 8}, s.Fire())
+	require.Equal(t, &sequencer.SyncSlot{Height: 66, Time: genesis + 132, L1Head: sequencer.L1Ref{Number: 7, Hash: common.Hash{7}, Time: genesis + 120}}, stale)
+	require.Equal(t, sequencer.SyncSlot{Height: 72, Time: genesis + 144, L1Head: sequencer.L1Ref{Number: 8, Time: genesis + 132}}, s.Fire())
 	_, ok = s.Next()
 	require.False(t, ok, "fired")
 	tick, _ = s.Tick()
@@ -61,7 +62,7 @@ func TestSchedule(t *testing.T) {
 	// multiples.
 	s = sequencer.NewSchedule(mainnet(), genesis+2)
 	s.Head(l1.Header{Number: 7, Time: genesis + 120})
-	require.Equal(t, sequencer.SyncSlot{Height: 65, Time: genesis + 132, L1Head: 7}, s.Fire())
+	require.Equal(t, sequencer.SyncSlot{Height: 65, Time: genesis + 132, L1Head: sequencer.L1Ref{Number: 7, Time: genesis + 120}}, s.Fire())
 }
 
 // TestScheduleRun: a late head's trigger fires at once, and Live ticks
@@ -84,7 +85,7 @@ func TestScheduleRun(t *testing.T) {
 			return nil
 		}
 	}
-	require.Equal(t, sequencer.SyncSlot{Height: 92, Time: now - 8, L1Head: 3}, next())
+	require.Equal(t, sequencer.SyncSlot{Height: 92, Time: now - 8, L1Head: sequencer.L1Ref{Number: 3, Time: now - 10}}, next())
 	require.Equal(t, sequencer.LiveTick{SyncHeight: 92}, next())
 }
 

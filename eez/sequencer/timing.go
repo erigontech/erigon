@@ -112,6 +112,52 @@ func (t Timing) ProofWindowOpen() time.Duration {
 // slot's batch must reach L1.
 func (t Timing) SubmissionDeadline() time.Duration { return t.L1 - t.Slack }
 
+// SyncPrepareMargin is the time kept between a Sync block's compose deadline
+// and its proof start, to import and re-execute the block.
+const SyncPrepareMargin = 200 * time.Millisecond
+
+// MinTicket is the least time a ticket gets: a composer yet to adopt the
+// parent could answer a shorter one only that it is not ready.
+const MinTicket = 100 * time.Millisecond
+
+// syncBlockShares is how many blocks the Sync block counts for in Share:
+// composing it takes longer than building a block.
+const syncBlockShares = 2
+
+// Share is the time one block may wait for composers' answers at now when
+// blocks, this one included, are still to make before the Sync block at ts:
+// the time left to its compose deadline, SyncPrepareMargin before its proof
+// start, divided by blocks plus the Sync block's shares, in whole
+// milliseconds. Zero from the compose deadline to the proof start; false
+// past it, when the slot posts nothing this block could delay.
+func (t Timing) Share(now time.Time, ts, blocks uint64) (time.Duration, bool) {
+	start := time.Unix(int64(ts), 0).Add(-t.Slack - t.Proof)
+	if now.After(start) {
+		return 0, false
+	}
+	left := max(start.Add(-SyncPrepareMargin).Sub(now), 0).Milliseconds()
+	return time.Duration(left/int64(blocks+syncBlockShares)) * time.Millisecond, true
+}
+
+// SyncComposeTime is the time from a slot's trigger to its Sync block's
+// compose deadline, SyncPrepareMargin before the proof start: the most a
+// rich Sync ticket gets. Zero when the margin takes all of it.
+func (t Timing) SyncComposeTime() time.Duration {
+	return max(t.L1-t.ProofWindowOpen()-t.Proof-t.Slack-SyncPrepareMargin, 0)
+}
+
+// CheckSyncComposeTime reports a timing whose trigger leaves a rich Sync
+// ticket under MinTicket: no composer could compose a cross-chain block.
+func (t Timing) CheckSyncComposeTime() error {
+	left := t.SyncComposeTime()
+	if left >= MinTicket {
+		return nil
+	}
+	need := SyncPrepareMargin + MinTicket
+	return fmt.Errorf("%w: proof time %s and submission slack %s on %s L2 blocks leave %s from the Sync trigger to the Sync block's compose deadline, %s before the proof start, under the %s a rich Sync ticket needs; their sum must be at least %s below a whole multiple of the L2 block time, such as %s",
+		ErrTiming, t.Proof, t.Slack, t.L2, left, SyncPrepareMargin, MinTicket, need, t.L1-t.ProofWindowOpen()-need)
+}
+
 // Shape is the kind of a trigger's Composition.
 type Shape uint8
 

@@ -1,0 +1,189 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package composer
+
+import (
+	"math"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+// answered has a Local of a pool holding txs answer them in a rich Sync
+// block at height 8, drained.
+func answered(t *testing.T, txs ...*Held) (*Local, *types.Block) {
+	t.Helper()
+	pool := NewHeldPool()
+	for _, tx := range txs {
+		push(t, pool, tx, 0)
+	}
+	l := NewLocal(pool, log.New())
+	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil)
+	l.answer(block, pool.PopN(math.MaxInt))
+	return l, block
+}
+
+func outcome(block *types.Block, o *composepb.Outcome) *composepb.Outcome {
+	n, hash := block.NumberU64(), block.Hash()
+	o.Block = &composepb.BlockRef{Number: &n, Hash: hash[:]}
+	return o
+}
+
+func disposed(b *composepb.BatchDisposition, how map[*Held]composepb.TxDisposition, txs ...*Held) *composepb.Dispose {
+	for _, tx := range txs {
+		b.Txs = append(b.Txs, &composepb.DisposedTx{Hash: tx.Hash[:], Disposition: how[tx]})
+	}
+	return &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}}
+}
+
+// TestLocalOutcome: Staged keeps a block's transactions in flight; any
+// other outcome returns them to the pool, charged or with a culprit's nonce
+// chain evicted as it says. One naming another block at the height is not
+// the composer's.
+func TestLocalOutcome(t *testing.T) {
+	yes, no := true, false
+	a, b := addr(0xa), addr(0xb)
+	for _, c := range []struct {
+		name string
+		o    *composepb.Outcome
+		// culprit, when set, is the held transaction Rejected names.
+		culprit bool
+		other   bool
+		// queued are the transactions requeued, by sender, with their
+		// attempts.
+		queued map[common.Address]uint32
+	}{
+		{name: "staged", o: &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}},
+		{name: "not posted", o: &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}, queued: map[common.Address]uint32{a: 0, b: 0}},
+		{name: "block refused", o: &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
+		{name: "prover failed, charged", o: &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &yes}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
+		{name: "prover failed, uncharged", o: &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &no}}}, queued: map[common.Address]uint32{a: 0, b: 0}},
+		{name: "rejected for a culprit", o: &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}, culprit: true, queued: map[common.Address]uint32{b: 0}},
+		{name: "rejected", o: &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}, queued: map[common.Address]uint32{a: 1, b: 1}},
+		{name: "another block", o: &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}, other: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			culprit, other := held(a, 0, Outbound, 1), held(b, 0, Inbound, 2)
+			behind := held(a, 1, Outbound, 3)
+			l, block := answered(t, culprit, other)
+			push(t, l.pool, behind, 0)
+			if c.culprit {
+				c.o.GetRejected().Culprit = culprit.Hash[:]
+			}
+			if c.other {
+				block = types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8), Extra: []byte{1}}, nil)
+			}
+			l.Outcome(outcome(block, c.o))
+			got := map[common.Address]uint32{}
+			for _, tx := range l.pool.PopN(math.MaxInt) {
+				if tx != behind {
+					got[tx.Sender] = tx.Attempts
+				}
+			}
+			require.Equal(t, len(c.queued), len(got), "%v", got)
+			for sender, attempts := range c.queued {
+				require.Equal(t, attempts, got[sender], sender)
+			}
+			if c.queued == nil {
+				require.Contains(t, l.answered, uint64(8), "in flight")
+			} else {
+				require.Empty(t, l.answered)
+			}
+			require.Equal(t, c.culprit, !l.pool.Holds(behind.Hash), "a culprit's chain goes with it")
+		})
+	}
+}
+
+// TestLocalStagedMarksComposed: a staged answer's transactions are marked
+// held by the Sync block that commits next.
+func TestLocalStagedMarksComposed(t *testing.T) {
+	tx := held(addr(0xa), 0, Outbound, 1)
+	l, block := answered(t, tx)
+	other := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8), Extra: []byte{1}}, nil)
+	l.Outcome(outcome(other, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	require.Zero(t, tx.sync, "another block")
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	require.Equal(t, uint64(8), tx.sync)
+}
+
+// TestLocalDispose: a staged batch's dispositions release, charge, requeue
+// and forget its transactions; released bodies are kept while the ledger
+// holds them. A batch not staged here is not the composer's.
+func TestLocalDispose(t *testing.T) {
+	const (
+		release = composepb.TxDisposition_TX_DISPOSITION_RELEASE
+		requeue = composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+		charged = composepb.TxDisposition_TX_DISPOSITION_CHARGE
+		forget  = composepb.TxDisposition_TX_DISPOSITION_FORGET
+		exclude = composepb.TxDisposition_TX_DISPOSITION_EXCLUDE
+	)
+	a, b := addr(0xa), addr(0xb)
+	post := common.Hash{0xf}
+	staged := func(t *testing.T, txs ...*Held) *Local {
+		l, block := answered(t, txs...)
+		l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}}))
+		return l
+	}
+	t.Run("a failed batch", func(t *testing.T) {
+		spent, x, y := held(a, 0, Inbound, 1), held(a, 1, Inbound, 2), held(b, 0, Outbound, 3)
+		l := staged(t, spent, x, y)
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:]}, map[*Held]composepb.TxDisposition{spent: release, x: charged, y: exclude}, spent, x, y))
+		require.Equal(t, []*Held{x, y}, l.pool.PopN(math.MaxInt))
+		require.Equal(t, []uint32{0, 1, 0}, []uint32{spent.Attempts, x.Attempts, y.Attempts})
+		require.Empty(t, l.answered)
+		require.Empty(t, l.staged)
+		l.pool.mu.Lock()
+		require.NotContains(t, l.pool.inFlight, spent.Hash)
+		l.pool.mu.Unlock()
+	})
+	t.Run("exclusions run out", func(t *testing.T) {
+		x, behind := held(a, 0, Inbound, 1), held(a, 1, Inbound, 2)
+		x.Exclusions = maxExclusions - 1
+		l := staged(t, x)
+		push(t, l.pool, behind, 0)
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:]}, map[*Held]composepb.TxDisposition{x: exclude}, x))
+		require.Zero(t, l.pool.Len(), "evicted with its chain")
+		require.Zero(t, x.Attempts)
+	})
+	t.Run("a staged batch released, then final", func(t *testing.T) {
+		tx := held(a, 0, Outbound, 1)
+		l := staged(t, tx)
+		keep := true
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:], KeepReleased: &keep}, map[*Held]composepb.TxDisposition{tx: release}, tx))
+		require.True(t, l.pool.Holds(tx.Hash), "settled short of finality")
+		l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post[:]}, map[*Held]composepb.TxDisposition{tx: forget}, tx))
+		require.False(t, l.pool.Holds(tx.Hash))
+		require.Empty(t, l.answered)
+		require.Empty(t, l.staged)
+	})
+	t.Run("a batch not staged here", func(t *testing.T) {
+		tx := held(a, 0, Inbound, 1)
+		l := staged(t, tx)
+		n := uint64(8)
+		for _, d := range []*composepb.BatchDisposition{{BatchId: []byte{0xe}}, {RefuseAt: &n}} {
+			l.Dispose(disposed(d, map[*Held]composepb.TxDisposition{tx: requeue}, tx))
+		}
+		require.Zero(t, l.pool.Len())
+		require.Contains(t, l.answered, uint64(8))
+	})
+}

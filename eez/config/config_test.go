@@ -314,6 +314,13 @@ func TestValidateChain(t *testing.T) {
 	require.NoError(t, v01.ValidateChain(cfg))
 }
 
+// TestCheckGenesisGasLimit: every block's gas limit is the genesis one.
+func TestCheckGenesisGasLimit(t *testing.T) {
+	l2 := &L2Config{BlockGasLimit: 30_000_000}
+	require.NoError(t, l2.CheckGenesisGasLimit(30_000_000))
+	require.ErrorIs(t, l2.CheckGenesisGasLimit(29_000_000), ErrInvalid)
+}
+
 func TestCheckGenesis(t *testing.T) {
 	c, err := FromJSON([]byte(eezDevL2))
 	require.NoError(t, err)

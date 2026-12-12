@@ -23,14 +23,16 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/l1"
@@ -38,6 +40,8 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -47,8 +51,8 @@ var errOverBudget = errors.New("posting over the gas limit")
 // DefaultL1Read is the default of Config.L1Read.
 const DefaultL1Read = 2 * time.Second
 
-// Chain is the local chain a composer settles; a height without a canonical
-// block reads as nil.
+// Chain is the local chain; a height without a canonical block reads as
+// nil.
 type Chain interface {
 	BlockByNumber(ctx context.Context, number uint64) (*types.Block, error)
 	HeaderByNumber(ctx context.Context, number uint64) (*types.Header, error)
@@ -72,14 +76,11 @@ type Prevalidator interface {
 
 // Poster signs postings and sends them to L1.
 type Poster interface {
-	// From is the postings' sender; Tip, the priority fee they pay.
-	From() common.Address
-	Tip() uint256.Int
 	Sign(ctx context.Context, input []byte, gas uint64) (types.Transaction, error)
 	Send(ctx context.Context, txs []types.Transaction, target post.Target) (post.Sent, error)
 }
 
-// Config sets a composer.
+// Config sets a settlement.
 type Config struct {
 	Batcher *Batcher
 	// K is the number of blocks between Sync blocks.
@@ -95,16 +96,23 @@ type Config struct {
 	// that stops answering does not hold block production; zero is
 	// DefaultL1Read.
 	L1Read time.Duration
-	// Poster is the address the composer posts from; ExpectExternal
+	// Poster is the address the settlement posts from; ExpectExternal
 	// reports settlements from other posters as expected, not as errors.
 	Poster         common.Address
 	ExpectExternal bool
+	// MaxTxs bounds the held transactions a rich Sync block takes; zero is
+	// defaultMaxTxs.
+	MaxTxs int
+	// L2Config and Engine are the rollup's rules, under which a rich Sync
+	// block's deliveries are read.
+	L2Config *chain.Config
+	Engine   rules.Engine
 }
 
-// Composer settles the sequencer's blocks on L1 with anchor-only batches:
-// one batch in flight at a time, from derivation's cursor to an empty Sync
-// block, or to an empty grid block when the backlog exceeds MaxBlocks.
-type Composer struct {
+// Settlement settles the sequencer's blocks on L1: one batch in flight at a
+// time, from derivation's cursor to a Sync block, rich when its composer
+// answers one, or to an empty grid block when the backlog exceeds MaxBlocks.
+type Settlement struct {
 	cfg       Config
 	chain     Chain
 	witnesses Witnesses
@@ -116,19 +124,25 @@ type Composer struct {
 	cursor, finalized, l1Finalized func() uint64
 	// headTo moves the head back to a block.
 	headTo func(ctx context.Context, hash common.Hash) error
-	// pool holds the cross-chain transactions; substitute replaces a failed
-	// Sync block with an empty one.
-	pool       *HeldPool
+	// composer, when set, answers rich Sync tickets in steady slots and
+	// takes the outcomes and dispositions of their held transactions;
+	// substitute replaces a failed Sync block with an empty one.
+	composer   compose.Composer
 	substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)
-	// x, when set, composes cross-chain effects in steady slots.
-	x      *CrossChain
-	logger log.Logger
+	logger     log.Logger
 	// now times a composition against its slot's proof start.
 	now func() time.Time
 
-	ledger *Ledger[*Held]
+	ledger *Ledger[BatchTx]
 	// pending is the posting ComposeSyncSlot decided for SyncCommitted.
 	pending emission
+	// tickets counts the tickets issued.
+	tickets uint64
+	// importBlock imports a rich Sync block and records its witness without
+	// committing it; importing is the block being proven, which reads of
+	// its height serve.
+	importBlock func(ctx context.Context, block *types.Block) error
+	importing   atomic.Pointer[types.Block]
 	// last is the cursor RecoverFailed saw last.
 	last uint64
 	// settlements returns derivation's settlements of a range of blocks.
@@ -148,70 +162,78 @@ type Composer struct {
 	closing bool
 }
 
-var _ sequencer.SyncSlotComposer = (*Composer)(nil)
+var _ sequencer.SyncSlotComposer = (*Settlement)(nil)
 
-// New returns a composer of chain, whose sends and observers run until
-// Close. headTo rewinds the chain below a block with no witness, which no
-// batch can prove.
-func New(cfg Config, chain Chain, witnesses Witnesses, prover Prover, poster Poster, observer *Observer, cursor, finalized, l1Finalized func() uint64, headTo func(context.Context, common.Hash) error, logger log.Logger) *Composer {
+// NewSettlement returns the settlement of chain, whose sends and observers
+// run until Close. headTo rewinds the chain below a block with no witness,
+// which no batch can prove.
+func NewSettlement(cfg Config, chain Chain, witnesses Witnesses, prover Prover, poster Poster, observer *Observer, cursor, finalized, l1Finalized func() uint64, headTo func(context.Context, common.Hash) error, logger log.Logger) *Settlement {
 	if cfg.L1Read == 0 {
 		cfg.L1Read = DefaultL1Read
 	}
+	if cfg.MaxTxs <= 0 {
+		cfg.MaxTxs = defaultMaxTxs
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Composer{
+	return &Settlement{
 		cfg: cfg, chain: chain, witnesses: witnesses, prover: prover, poster: poster, observer: observer,
 		cursor: cursor, finalized: finalized, l1Finalized: l1Finalized, headTo: headTo, logger: logger,
-		ledger: NewLedger[*Held](), ctx: ctx, cancel: cancel, now: time.Now,
+		ledger: NewLedger[BatchTx](), ctx: ctx, cancel: cancel, now: time.Now,
 	}
 }
 
-// Recover sets what a failed batch carrying held transactions is recovered
-// with: the pool that holds them, and the sequencer's substitution of its
-// Sync block.
-func (c *Composer) Recover(pool *HeldPool, substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)) {
-	c.pool, c.substitute = pool, substitute
+// ComposeWith has steady slots carry the effects of the held transactions
+// c composes.
+func (s *Settlement) ComposeWith(c compose.Composer) {
+	s.composer = c
+}
+
+// Recover sets the sequencer's substitution of the Sync block of a failed
+// batch carrying held transactions.
+func (s *Settlement) Recover(substitute func(ctx context.Context, failed *types.Header) (*types.Header, error)) {
+	s.substitute = substitute
 }
 
 // Settlements sets derivation's index of settlements, which returns those
 // that settled blocks from..to in order, and attributes each one
 // derivation passes to its poster.
-func (c *Composer) Settlements(settlements func(from, to uint64) []deriver.Record) {
-	c.settlements = settlements
+func (s *Settlement) Settlements(settlements func(from, to uint64) []deriver.Record) {
+	s.settlements = settlements
 }
 
 // Close stops the observers and prevalidations.
-func (c *Composer) Close() {
-	c.closeMu.Lock()
-	c.closing = true
-	c.closeMu.Unlock()
-	c.cancel()
-	c.wg.Wait()
+func (s *Settlement) Close() {
+	s.closeMu.Lock()
+	s.closing = true
+	s.closeMu.Unlock()
+	s.cancel()
+	s.wg.Wait()
 }
 
 // Prevalidate offers block h, whose witness the node just recorded, to the
 // provers' sessions without waiting; a session begins at the settled cursor.
-func (c *Composer) Prevalidate(h *types.Header) {
-	p, ok := c.prover.(Prevalidator)
+func (s *Settlement) Prevalidate(h *types.Header) {
+	p, ok := s.prover.(Prevalidator)
 	if !ok {
 		return
 	}
-	c.closeMu.Lock()
-	defer c.closeMu.Unlock()
-	if c.closing {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closing {
 		return
 	}
 	n, hash := h.Number.Uint64(), h.Hash()
-	c.wg.Go(func() {
-		p.Prevalidate(c.ctx, c.cfg.Batcher.RollupID, n, func(ctx context.Context) (*types.Header, *types.Block, *prove.Witness, error) {
-			cursor := c.cursor()
+	s.wg.Go(func() {
+		p.Prevalidate(s.ctx, s.cfg.Batcher.RollupID, n, func(ctx context.Context) (*types.Header, *types.Block, *prove.Witness, error) {
+			cursor := s.cursor()
 			if n <= cursor {
 				return nil, nil, nil, nil
 			}
-			anchor, err := c.header(ctx, cursor)
+			anchor, err := s.header(ctx, cursor)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			b, wit, err := c.windowBlock(ctx, n)
+			b, wit, err := s.windowBlock(ctx, n)
 			// A block replaced since is not offered.
 			if err != nil || b.Hash() != hash {
 				return nil, nil, nil, err
@@ -239,8 +261,13 @@ type emission struct {
 	cursor, sync uint64
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
-	// fx, with emitEffects, is the Sync block's composition.
-	fx *effects
+	// block, with emitEffects, is the Sync block's hash and re the rich Sync
+	// block as the settlement read it; batch, proven, and bundle, its signed
+	// posting then its triggers, are staged for the block's commit.
+	block  common.Hash
+	re     *richEffects
+	batch  *protocol.ProofSystemBatch
+	bundle []types.Transaction
 }
 
 // decide returns the posting of the Sync slot at sync on cursor: none while
@@ -249,11 +276,11 @@ type emission struct {
 // is the L1 block the sequencer aims the slot at, zero for any. A catch-up
 // anchor aims at target too: an idle builder bids on no bundle queued before
 // its block's building started, as one for a later block is.
-func (c *Composer) decide(cursor, sync, ts, target uint64, mode sequencer.Mode, inFlight bool) emission {
+func (s *Settlement) decide(cursor, sync, ts, target uint64, mode sequencer.Mode, inFlight bool) emission {
 	switch {
 	case inFlight:
 		return emission{}
-	case sync-cursor > c.cfg.MaxBlocks:
+	case sync-cursor > s.cfg.MaxBlocks:
 		return emission{kind: emitChunk, cursor: cursor, sync: sync, target: post.Target{Block: target}}
 	case mode == sequencer.ModeEmpty:
 		return emission{}
@@ -263,97 +290,202 @@ func (c *Composer) decide(cursor, sync, ts, target uint64, mode sequencer.Mode, 
 	return emission{kind: emitAnchor, cursor: cursor, sync: sync, target: post.Target{Block: target, Time: ts}}
 }
 
-// ComposeSyncSlot answers the Sync block's transactions in a steady slot
-// that composes held transactions, else an empty Sync block: an
-// anchor-only batch carries no actions, from which derivation would rebuild
-// its transactions.
-func (c *Composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, target uint64, mode sequencer.Mode) sequencer.Composed {
-	c.abandon()
-	c.logger.Info("[eez] Sync slot", "event", "eez.composer.sync_slot.invoked", "timestamp", ts, "mode", mode, "target", target)
-	cursor := c.settle(ctx)
+// ComposeSyncSlot answers the sealed Sync block in a steady slot that
+// composes held transactions, else an empty Sync block: an anchor-only
+// batch carries no actions, from which derivation would rebuild its
+// transactions. A composition whose block fails to assemble waits, uncharged.
+func (s *Settlement) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref, mode sequencer.Mode) sequencer.Composed {
+	target := l1Parent.Number + 1
+	if mode == sequencer.ModeEmpty {
+		target = 0
+	}
+	s.abandon()
+	s.logger.Info("[eez] Sync slot", "event", "eez.composer.sync_slot.invoked", "timestamp", ts, "mode", mode, "target", target)
+	cursor := s.settle(ctx)
 	sync := parent.Number.Uint64() + 1
-	at, inFlight := c.ledger.Blocking(cursor)
+	at, inFlight := s.ledger.Blocking(cursor)
 	if inFlight {
 		lvl := log.LvlInfo
-		if sync-cursor > 2*c.cfg.MaxBlocks {
+		if sync-cursor > 2*s.cfg.MaxBlocks {
 			lvl = log.LvlWarn
 		}
-		c.logger.Log(lvl, "[eez] batch in flight, Sync slot posts nothing", "event", "eez.composer.sync_slot.bundle_in_flight",
+		s.logger.Log(lvl, "[eez] batch in flight, Sync slot posts nothing", "event", "eez.composer.sync_slot.bundle_in_flight",
 			"sync", sync, "cursor", cursor, "inFlight", at)
 	}
-	c.pending = c.decide(cursor, sync, ts, target, mode, inFlight)
-	if e := &c.pending; c.x != nil && e.kind == emitAnchor && e.target.Time != 0 {
-		// Its L1 reads end when the slot's proof must start.
-		cctx, cancel := context.WithTimeout(ctx, time.Unix(int64(ts), 0).Add(-c.cfg.Slack-c.cfg.Proof).Sub(c.now()))
-		fx := c.compose(cctx, cursor, parent, target, ts)
-		cancel()
-		if fx != nil {
-			e.kind, e.fx = emitEffects, fx
-			return sequencer.Composed{Txs: fx.txs}
+	s.pending = s.decide(cursor, sync, ts, target, mode, inFlight)
+	if e := &s.pending; s.composer != nil && e.kind == emitAnchor && e.target.Time != 0 {
+		// The block is imported and re-executed before its proof starts.
+		left := time.Unix(int64(ts), 0).Add(-s.cfg.Slack - s.cfg.Proof - sequencer.SyncPrepareMargin).Sub(s.now())
+		if left < sequencer.MinTicket {
+			s.logger.Warn("[eez] no rich Sync block from a composer: too little time to its compose deadline", "event", "eez.sequencer.composer.unavailable",
+				"sync", e.sync, "timestamp", ts, "left", left, "min", sequencer.MinTicket)
+		} else {
+			a := s.composer.Ticket(ctx, s.syncTicket(e, parent, ts, l1Parent, left))
+			if rich := a.GetRich(); rich != nil {
+				return s.takeAnswer(ctx, e, rich, ts)
+			}
+			if reason := a.GetFailed(); reason != "" {
+				// What failed the composers would fail any batch of the
+				// slot: its Sync block is a plain one, and it posts nothing.
+				s.logger.Warn("[eez] no rich Sync block, the slot posts nothing", "event", "eez.composer.sync_slot.failed",
+					"sync", e.sync, "reason", reason)
+				s.pending = emission{}
+				return sequencer.Composed{}
+			}
 		}
 	}
 	return sequencer.Composed{Empty: true}
 }
 
+// syncTicket returns the rich Sync ticket of e, the slot of the Sync block on
+// parent at ts, its bundle built on l1Parent, answered within left, the time
+// to the Sync block's compose deadline.
+func (s *Settlement) syncTicket(e *emission, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref, left time.Duration) *composepb.Ticket {
+	s.tickets++
+	id, leftMs := s.tickets, uint64(max(left, 0).Milliseconds())
+	return &composepb.Ticket{
+		Id: &id, Parent: blockRef(parent.Number.Uint64(), parent.Hash()), Timestamp: &ts, TimeLeftMs: &leftMs,
+		Kind: &composepb.Ticket_Sync{Sync: &composepb.SyncTicket{
+			L1Parent: &composepb.L1BlockRef{Number: &l1Parent.Number, Hash: l1Parent.Hash[:], Timestamp: &l1Parent.Time},
+			Target:   &composepb.BundleTarget{Kind: &composepb.BundleTarget_Exact{Exact: &composepb.ExactTarget{Block: &e.target.Block, Timestamp: &e.target.Time}}},
+			Budget:   s.budget(),
+			Cursor:   &e.cursor,
+		}},
+	}
+}
+
+// budget is the batch budget of a rich Sync ticket.
+func (s *Settlement) budget() *composepb.BatchBudget {
+	return syncBudget(s.cfg.MaxTxs, s.cfg.MaxGas, len(s.cfg.Batcher.ProofSystems))
+}
+
+// syncBudget is the batch budget of a rich Sync ticket: maxTxs held
+// transactions, a posting of maxGas, attesters proof systems that may
+// attest it, its data in calldata.
+func syncBudget(maxTxs int, maxGas uint64, attesters int) *composepb.BatchBudget {
+	txs, proofSystems := uint64(maxTxs), uint64(attesters)
+	return &composepb.BatchBudget{MaxUserTxs: &txs, MaxGas: &maxGas, Attesters: &proofSystems, Blob: &composepb.BatchBudget_Calldata{Calldata: &composepb.Unit{}}}
+}
+
+// takeAnswer takes rich, the answer to e's rich Sync ticket, for the slot
+// of the Sync block at ts, and proves it before the sequencer commits it:
+// staged, e becomes its emission. One the settlement refuses or cannot
+// post is told so at once, and the block the composer offers in its place
+// is taken next; with none, the slot answers an empty Sync block.
+func (s *Settlement) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
+	for rich != nil {
+		answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: richHash(rich)}
+		err := s.stage(ctx, &answered, rich, ts)
+		if err == nil {
+			post := answered.bundle[0].Hash()
+			s.outcome(answered, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
+			*e = answered
+			return sequencer.Composed{Block: answered.re.block}
+		}
+		s.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
+			"sync", e.sync, "held", len(rich.GetTxs()), "err", err)
+		rich = s.outcome(answered, failed(err))
+	}
+	return sequencer.Composed{Empty: true}
+}
+
+// stage takes rich into e, imports its block and stages its batch.
+func (s *Settlement) stage(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) error {
+	re, err := s.take(*e, rich, ts)
+	if err != nil {
+		return err
+	}
+	e.re = re
+	if s.importBlock == nil {
+		return errors.New("no import of rich Sync blocks")
+	}
+	s.importing.Store(re.block)
+	defer s.importing.Store(nil)
+	if err := s.importBlock(ctx, re.block); err != nil {
+		return err
+	}
+	return s.stageEffects(ctx, e)
+}
+
+// ImportWith has the settlement import a rich Sync block through f, which
+// records its witness, before the sequencer commits it.
+func (s *Settlement) ImportWith(f func(ctx context.Context, block *types.Block) error) {
+	s.importBlock = f
+}
+
 // SyncCommitted posts what ComposeSyncSlot decided for sync.
-func (c *Composer) SyncCommitted(ctx context.Context, sync *types.Header) {
-	e := c.pending
-	c.pending = emission{}
+func (s *Settlement) SyncCommitted(ctx context.Context, sync *types.Header) {
+	e := s.pending
+	s.pending = emission{}
 	if e.kind == emitNone {
 		return
 	}
 	if n := sync.Number.Uint64(); n != e.sync {
-		c.logger.Warn("[eez] committed Sync block is not the composed one", "event", "eez.composer.sync.mismatch", "number", n, "composed", e.sync)
-		c.pending = e
-		c.abandon()
+		s.logger.Warn("[eez] committed Sync block is not the composed one", "event", "eez.composer.sync.mismatch", "number", n, "composed", e.sync)
+		s.pending = e
+		s.abandon()
 		return
 	}
 	if e.kind == emitEffects {
-		c.x.Pool.Composed(e.fx.held, e.sync)
-		c.postEffects(ctx, e, sync)
+		if sync.Hash() != e.block {
+			s.logger.Warn("[eez] committed Sync block is not the staged one", "event", "eez.composer.sync.mismatch", "number", e.sync, "hash", sync.Hash(), "staged", e.block)
+			s.pending = e
+			s.abandon()
+			return
+		}
+		s.send(emitEffects, e.cursor, sync, e.batch, e.bundle, e.target, batchTxs(e.re.txs))
 		return
 	}
 	var unproven *missingWitness
 	if e.kind == emitAnchor {
-		start, per := time.Now().Add(c.cfg.Proof), time.Duration(0)
+		start, per := time.Now().Add(s.cfg.Proof), time.Duration(0)
 		if e.target.Time != 0 {
-			start, per = time.Unix(int64(e.target.Time), 0).Add(-c.cfg.Slack-c.cfg.Proof), c.cfg.Proof
+			start, per = time.Unix(int64(e.target.Time), 0).Add(-s.cfg.Slack-s.cfg.Proof), s.cfg.Proof
 		}
-		err := c.post(ctx, emitAnchor, e.cursor, sync, e.target, start, per)
+		err := s.post(ctx, emitAnchor, e.cursor, sync, e.target, start, per)
 		if err == nil {
 			return
 		}
 		errors.As(err, &unproven)
-		c.logger.Warn("[eez] anchor batch not posted, posting a chunk", "event", "eez.composer.anchor.failed",
+		s.logger.Warn("[eez] anchor batch not posted, posting a chunk", "event", "eez.composer.anchor.failed",
 			"cursor", e.cursor, "sync", e.sync, "err", err)
-		e.cursor, e.target = c.cursor(), post.Target{Block: e.target.Block}
+		e.cursor, e.target = s.cursor(), post.Target{Block: e.target.Block}
 	}
-	if err := c.chunk(ctx, e.cursor, e.sync, e.target); err != nil {
+	if err := s.chunk(ctx, e.cursor, e.sync, e.target); err != nil {
 		if unproven == nil {
 			errors.As(err, &unproven)
 		}
-		c.logger.Warn("[eez] historical chunk not posted", "event", "eez.composer.chunk.failed",
+		s.logger.Warn("[eez] historical chunk not posted", "event", "eez.composer.chunk.failed",
 			"cursor", e.cursor, "sync", e.sync, "err", err)
 	}
 	if unproven != nil {
 		// Rebuilt, the block's witness is captured again.
-		err := c.headTo(ctx, unproven.parent)
-		c.logger.Error("[eez] block has no witness, head moved back to rebuild it", "event", "eez.composer.witness.missing",
+		err := s.headTo(ctx, unproven.parent)
+		s.logger.Error("[eez] block has no witness, head moved back to rebuild it", "event", "eez.composer.witness.missing",
 			"number", unproven.number, "err", err)
 	}
 }
 
-// abandon returns the transactions of a composition whose Sync block never
-// committed to the pool.
-func (c *Composer) abandon() {
-	e := c.pending
-	c.pending = emission{}
-	if e.fx == nil {
+// abandon disposes of a staged batch whose Sync block never committed, its
+// bundle never sent: its transactions return to the pool uncharged.
+func (s *Settlement) abandon() {
+	e := s.pending
+	s.pending = emission{}
+	if e.kind != emitEffects {
 		return
 	}
-	c.logger.Warn("[eez] composed Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
-		"sync", e.sync, "held", len(e.fx.held))
-	c.x.Pool.PushFront(e.fx.held)
+	s.logger.Warn("[eez] staged Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
+		"sync", e.sync, "held", len(e.re.txs))
+	s.dispose(Posted[BatchTx]{Height: e.sync, Post: e.bundle[0].Hash(), Txs: batchTxs(e.re.txs)}, false, func(BatchTx) composepb.TxDisposition {
+		return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+	})
+}
+
+// outcome sends o, what became of e's Sync block, and returns the rich
+// Sync block the composer offers in its place.
+func (s *Settlement) outcome(e emission, o *composepb.Outcome) *composepb.RichSyncBlock {
+	o.Block = blockRef(e.sync, e.block)
+	return s.composer.Outcome(o)
 }
 
 // missingWitness reports a block whose witness the store lacks.
@@ -366,12 +498,12 @@ func (e *missingWitness) Error() string { return fmt.Sprintf("no witness of bloc
 
 // chunk posts the largest batch from cursor to an empty grid block below
 // sync within MaxBlocks and the gas limit.
-func (c *Composer) chunk(ctx context.Context, cursor, sync uint64, target post.Target) error {
-	boundary, err := ChunkBoundary(cursor, sync, c.cfg.K, c.cfg.MaxBlocks)
+func (s *Settlement) chunk(ctx context.Context, cursor, sync uint64, target post.Target) error {
+	boundary, err := ChunkBoundary(cursor, sync, s.cfg.K, s.cfg.MaxBlocks)
 	if err != nil {
 		return err
 	}
-	blocks, err := c.blocks(ctx, cursor, boundary)
+	blocks, err := s.blocks(ctx, cursor, boundary)
 	if err != nil {
 		return err
 	}
@@ -379,13 +511,13 @@ func (c *Composer) chunk(ctx context.Context, cursor, sync uint64, target post.T
 	for i, b := range blocks {
 		down[len(blocks)-1-i] = b.Header()
 	}
-	ends := EmptyBoundaries(down, c.cfg.K)
+	ends := EmptyBoundaries(down, s.cfg.K)
 	// A chunk's gas grows with its terminal: the highest within the limit is
 	// found without pricing every one above it.
 	lo, hi := 0, len(ends)
 	for lo < hi {
 		m := (lo + hi) / 2
-		fits, err := c.fits(blocks[:ends[m]-cursor])
+		fits, err := s.fits(blocks[:ends[m]-cursor])
 		if err != nil {
 			return err
 		}
@@ -398,25 +530,30 @@ func (c *Composer) chunk(ctx context.Context, cursor, sync uint64, target post.T
 	if lo == len(ends) {
 		return fmt.Errorf("no empty grid block above cursor %d within the gas limit", cursor)
 	}
-	return c.postBlocks(ctx, emitChunk, cursor, blocks[:ends[lo]-cursor], target, time.Now().Add(c.cfg.Proof), 0)
+	return s.postBlocks(ctx, emitChunk, cursor, blocks[:ends[lo]-cursor], target, time.Now().Add(s.cfg.Proof), 0)
 }
 
 // fits reports whether the anchor-only batch of blocks posts within the gas
 // limit.
-func (c *Composer) fits(blocks []*types.Block) (bool, error) {
-	batch, err := c.cfg.Batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
+func (s *Settlement) fits(blocks []*types.Block) (bool, error) {
+	batch, err := s.cfg.Batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
 	if err != nil {
 		return false, err
 	}
 	gas, err := PostBatchGas(batch)
-	return gas <= c.cfg.MaxGas, err
+	return gas <= s.cfg.MaxGas, err
 }
 
 // blocks returns the blocks cursor+1..to.
-func (c *Composer) blocks(ctx context.Context, cursor, to uint64) ([]*types.Block, error) {
+func (s *Settlement) blocks(ctx context.Context, cursor, to uint64) ([]*types.Block, error) {
+	return blockRange(ctx, cursor, to, s.block)
+}
+
+// blockRange returns blocks cursor+1..to, each read by block.
+func blockRange(ctx context.Context, cursor, to uint64, block func(context.Context, uint64) (*types.Block, error)) ([]*types.Block, error) {
 	blocks := make([]*types.Block, 0, to-cursor)
 	for n := cursor + 1; n <= to; n++ {
-		b, err := c.block(ctx, n)
+		b, err := block(ctx, n)
 		if err != nil {
 			return nil, err
 		}
@@ -437,24 +574,24 @@ func blockHashes(blocks []*types.Block) []common.Hash {
 // post proves, signs and sends the anchor-only batch of cursor+1..terminal,
 // an anchor or a chunk by kind, proving with start and per as ProveBy takes
 // them, and watches it.
-func (c *Composer) post(ctx context.Context, kind emitKind, cursor uint64, terminal *types.Header, target post.Target, start time.Time, per time.Duration) error {
-	blocks, err := c.blocks(ctx, cursor, terminal.Number.Uint64())
+func (s *Settlement) post(ctx context.Context, kind emitKind, cursor uint64, terminal *types.Header, target post.Target, start time.Time, per time.Duration) error {
+	blocks, err := s.blocks(ctx, cursor, terminal.Number.Uint64())
 	if err != nil {
 		return err
 	}
 	if last := blocks[len(blocks)-1].Hash(); last != terminal.Hash() {
 		return fmt.Errorf("block %d is %x, not the terminal %x", terminal.Number.Uint64(), last, terminal.Hash())
 	}
-	return c.postBlocks(ctx, kind, cursor, blocks, target, start, per)
+	return s.postBlocks(ctx, kind, cursor, blocks, target, start, per)
 }
 
 // postBlocks proves, signs and sends the anchor-only batch of blocks, the
 // chain from the cursor's child, and watches it.
-func (c *Composer) postBlocks(ctx context.Context, kind emitKind, cursor uint64, blocks []*types.Block, target post.Target, start time.Time, per time.Duration) error {
+func (s *Settlement) postBlocks(ctx context.Context, kind emitKind, cursor uint64, blocks []*types.Block, target post.Target, start time.Time, per time.Duration) error {
 	terminal := blocks[len(blocks)-1].Header()
 	to := terminal.Number.Uint64()
 	// The window's blocks are canonical, so the first one's parent is the cursor.
-	batch, err := c.cfg.Batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
+	batch, err := s.cfg.Batcher.AnchorBatch(blocks[0].ParentHash(), blocks)
 	if err != nil {
 		return err
 	}
@@ -462,15 +599,15 @@ func (c *Composer) postBlocks(ctx context.Context, kind emitKind, cursor uint64,
 	if err != nil {
 		return err
 	}
-	if gas > c.cfg.MaxGas {
-		return fmt.Errorf("%w: %d over %d", errOverBudget, gas, c.cfg.MaxGas)
+	if gas > s.cfg.MaxGas {
+		return fmt.Errorf("%w: %d over %d", errOverBudget, gas, s.cfg.MaxGas)
 	}
-	anchor, err := c.anchor(ctx, blocks[0])
+	anchor, err := s.anchor(ctx, blocks[0])
 	if err != nil {
 		return err
 	}
-	w := &prove.Window{RollupID: c.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: cursor + 1, To: to, Hashes: blockHashes(blocks), Block: c.windowBlock}
-	atts, err := c.prover.ProveBy(ctx, w, start, per)
+	w := &prove.Window{RollupID: s.cfg.Batcher.RollupID, Batch: batch, Anchor: anchor, From: cursor + 1, To: to, Hashes: blockHashes(blocks), Block: s.windowBlock}
+	atts, err := s.prover.ProveBy(ctx, w, start, per)
 	if err != nil {
 		return fmt.Errorf("prove %d..%d: %w", cursor+1, to, err)
 	}
@@ -479,16 +616,16 @@ func (c *Composer) postBlocks(ctx context.Context, kind emitKind, cursor uint64,
 	if err != nil {
 		return err
 	}
-	if floor := FloorGas(input); floor > c.cfg.MaxGas {
-		return fmt.Errorf("%w: calldata floor %d over %d", errOverBudget, floor, c.cfg.MaxGas)
+	if floor := FloorGas(input); floor > s.cfg.MaxGas {
+		return fmt.Errorf("%w: calldata floor %d over %d", errOverBudget, floor, s.cfg.MaxGas)
 	}
-	sctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
-	tx, err := c.poster.Sign(sctx, input, c.cfg.MaxGas)
+	sctx, cancel := context.WithTimeout(ctx, s.cfg.L1Read)
+	tx, err := s.poster.Sign(sctx, input, s.cfg.MaxGas)
 	cancel()
 	if err != nil {
 		return err
 	}
-	c.send(kind, cursor, terminal, batch, []types.Transaction{tx}, target, nil)
+	s.send(kind, cursor, terminal, batch, []types.Transaction{tx}, target, nil)
 	return nil
 }
 
@@ -502,37 +639,39 @@ var dispatched = map[emitKind]string{
 // send records the posting bundle[0] of batch, cursor+1..terminal, carrying
 // held, then sends bundle for target and watches it, off the sequencer's
 // goroutine: a builder that hangs holds the verdict, not the chain.
-func (c *Composer) send(kind emitKind, cursor uint64, terminal *types.Header, batch *protocol.ProofSystemBatch, bundle []types.Transaction, target post.Target, held []*Held) {
+func (s *Settlement) send(kind emitKind, cursor uint64, terminal *types.Header, batch *protocol.ProofSystemBatch, bundle []types.Transaction, target post.Target, held []BatchTx) {
 	to, hash := terminal.Number.Uint64(), bundle[0].Hash()
 	judged := *batch
 	judged.CallData, judged.Proofs = nil, nil
-	watch := c.ledger.Begin(Posted[*Held]{Height: to, Post: hash, Terminal: terminal, Batch: &judged, Txs: held})
-	c.wg.Go(func() {
-		sent, err := c.poster.Send(c.ctx, bundle, target)
+	watch := s.ledger.Begin(Posted[BatchTx]{Height: to, Post: hash, Terminal: terminal, Batch: &judged, Txs: held})
+	s.wg.Go(func() {
+		sent, err := s.poster.Send(s.ctx, bundle, target)
+		unsure := errors.Is(err, post.ErrUnsure)
 		switch {
-		case errors.Is(err, post.ErrUnsure):
+		case unsure:
 			// Failing it would have the next posting take the following nonce
-			// from the same cursor while this one may still land.
-			c.logger.Warn("[eez] batch may have been sent, watching it", "event", "eez.composer.batch.unsure", "to", to, "post", hash,
+			// from the same cursor while this one may still land; no builder
+			// accepted it, so its failure is not charged.
+			s.logger.Warn("[eez] batch may have been sent, watching it", "event", "eez.composer.batch.unsure", "to", to, "post", hash,
 				"l1Block", sent.Block, "err", err)
 		case err != nil:
 			// A bundle the builder refused may be refused for what it holds.
-			c.ledger.Report(to, hash, watch, Failed, !errors.Is(err, post.ErrBundleRefused))
-			c.logger.Warn("[eez] batch not sent", "event", "eez.composer.bundle.observe_failed", "to", to, "post", hash, "err", err)
+			s.ledger.Report(to, hash, watch, Failed, !errors.Is(err, post.ErrBundleRefused))
+			s.logger.Warn("[eez] batch not sent", "event", "eez.composer.bundle.observe_failed", "to", to, "post", hash, "err", err)
 			return
 		default:
-			c.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
+			s.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
 				"l1Block", sent.Block, "pinned", sent.Time != 0, "triggers", len(bundle)-1)
 		}
-		c.observe(to, hash, watch, batch, terminal, sent, false)
+		s.observe(to, hash, watch, batch, terminal, sent, unsure)
 	})
 }
 
 // anchor returns the header of first's parent, the block a window
 // starting at first settles from.
-func (c *Composer) anchor(ctx context.Context, first *types.Block) (*types.Header, error) {
+func (s *Settlement) anchor(ctx context.Context, first *types.Block) (*types.Header, error) {
 	n := first.NumberU64() - 1
-	h, err := c.header(ctx, n)
+	h, err := s.header(ctx, n)
 	if err != nil {
 		return nil, err
 	}
@@ -546,35 +685,50 @@ func (c *Composer) anchor(ctx context.Context, first *types.Block) (*types.Heade
 // batch, sent as sent, whose terminal block is terminal. A failure is not
 // owed to the batch's transactions when free, or when the slot it was
 // pinned to went missed.
-func (c *Composer) observe(to uint64, hash common.Hash, watch uint64, batch *protocol.ProofSystemBatch, terminal *types.Header, sent post.Sent, free bool) {
-	verdict, err := c.observer.Watch(c.ctx, hash, batch, terminal.Hash(), sent)
+func (s *Settlement) observe(to uint64, hash common.Hash, watch uint64, batch *protocol.ProofSystemBatch, terminal *types.Header, sent post.Sent, free bool) {
+	verdict, err := s.observer.Watch(s.ctx, hash, batch, terminal.Hash(), sent)
 	if err != nil {
 		return
 	}
-	c.ledger.Report(to, hash, watch, verdict, verdict == Failed && (free || c.missed(sent)))
+	failed := verdict == Failed || verdict == Dropped
+	s.ledger.Report(to, hash, watch, verdict, failed && (free || s.missed(sent)))
 	lvl := log.LvlInfo
-	switch verdict {
-	case SettledPartial:
+	switch {
+	case verdict == SettledPartial:
 		lvl = log.LvlWarn
-	case Failed:
+	case failed:
 		lvl = log.LvlError
 	}
-	c.logger.Log(lvl, "[eez] batch verdict", "event", "eez.composer.bundle.observed", "to", to, "post", hash, "verdict", verdict)
+	s.logger.Log(lvl, "[eez] batch verdict", "event", "eez.composer.bundle.observed", "to", to, "post", hash, "verdict", verdict)
 }
 
 // block returns block n, failing when it is not canonical: the follower may
 // have rewound the chain since the slot was decided.
-func (c *Composer) block(ctx context.Context, n uint64) (*types.Block, error) {
-	b, err := c.chain.BlockByNumber(ctx, n)
+func (s *Settlement) block(ctx context.Context, n uint64) (*types.Block, error) {
+	if b := s.importing.Load(); b != nil && b.NumberU64() == n {
+		return b, nil
+	}
+	return canonical(ctx, s.chain, n)
+}
+
+// header returns the header of block n, failing as block does.
+func (s *Settlement) header(ctx context.Context, n uint64) (*types.Header, error) {
+	return canonicalHeader(ctx, s.chain, n)
+}
+
+// canonical returns block n of chain, failing when it is not canonical.
+func canonical(ctx context.Context, chain Chain, n uint64) (*types.Block, error) {
+	b, err := chain.BlockByNumber(ctx, n)
 	if err == nil && b == nil {
 		err = fmt.Errorf("no canonical block %d", n)
 	}
 	return b, err
 }
 
-// header returns the header of block n, failing as block does.
-func (c *Composer) header(ctx context.Context, n uint64) (*types.Header, error) {
-	h, err := c.chain.HeaderByNumber(ctx, n)
+// canonicalHeader returns the header of block n of chain, failing as
+// canonical does.
+func canonicalHeader(ctx context.Context, chain Chain, n uint64) (*types.Header, error) {
+	h, err := chain.HeaderByNumber(ctx, n)
 	if err == nil && h == nil {
 		err = fmt.Errorf("no canonical block %d", n)
 	}
@@ -583,23 +737,23 @@ func (c *Composer) header(ctx context.Context, n uint64) (*types.Header, error) 
 
 // missed reports a posting pinned to an L1 slot no block took: the block
 // of its number has another time, or reads none.
-func (c *Composer) missed(sent post.Sent) bool {
+func (s *Settlement) missed(sent post.Sent) bool {
 	if sent.Time == 0 {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.L1Read)
 	defer cancel()
-	h, err := c.observer.Node.HeaderByNumber(ctx, sent.Block)
+	h, err := s.observer.Node.HeaderByNumber(ctx, sent.Block)
 	return err != nil || h == nil || h.Time != sent.Time
 }
 
 // windowBlock returns block n with its witness from the store.
-func (c *Composer) windowBlock(ctx context.Context, n uint64) (*types.Block, *prove.Witness, error) {
-	b, err := c.block(ctx, n)
+func (s *Settlement) windowBlock(ctx context.Context, n uint64) (*types.Block, *prove.Witness, error) {
+	b, err := s.block(ctx, n)
 	if err != nil {
 		return nil, nil, err
 	}
-	raw, err := c.witnesses.Get(ctx, n, b.Hash())
+	raw, err := s.witnesses.Get(ctx, n, b.Hash())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -626,173 +780,132 @@ func plain(in []hexutil.Bytes) [][]byte {
 // RecoverFailed applies derivation's cursor and finality to the ledger. An
 // anchor-only batch that failed is dropped: its blocks stay, and the next
 // slot posts them again.
-func (c *Composer) RecoverFailed(ctx context.Context) {
-	c.settle(ctx)
-	if p, ok := c.ledger.TakeFailed(c.last); ok {
+func (s *Settlement) RecoverFailed(ctx context.Context) {
+	s.settle(ctx)
+	if p, ok := s.ledger.TakeFailed(s.last); ok {
 		if len(p.Txs) == 0 {
-			c.logger.Warn("[eez] batch failed on L1, the next Sync slot posts again", "event", "eez.composer.batch.failed",
+			s.logger.Warn("[eez] batch failed on L1, the next Sync slot posts again", "event", "eez.composer.batch.failed",
 				"to", p.Height, "post", p.Post)
 		} else {
-			c.logger.Warn("[eez] batch failed on L1, its Sync block is replaced", "event", "eez.composer.recovery.rolled_back",
+			s.logger.Warn("[eez] batch failed on L1, its Sync block is replaced", "event", "eez.composer.recovery.rolled_back",
 				"to", p.Height, "post", p.Post, "txs", len(p.Txs))
-			c.recoverHeld(ctx, p)
+			s.recoverHeld(ctx, p)
 		}
 	}
-	l1Final := c.l1Finalized()
-	for _, p := range c.ledger.TakeFinalized(c.finalized(), l1Final) {
-		c.wg.Go(func() { c.audit(p, l1Final) })
+	l1Final := s.l1Finalized()
+	for _, p := range s.ledger.TakeFinalized(s.finalized(), l1Final) {
+		s.wg.Go(func() { s.audit(p, l1Final) })
 	}
 }
-
-// maxAttempts is how many failed bundles a held transaction is carried in.
-const maxAttempts = 3
 
 // recoverHeld undoes p, a failed batch carrying held transactions: its Sync
 // block is replaced by an empty one, the triggers that landed on L1 are let
 // go, the rest go back to the front of the pool.
-func (c *Composer) recoverHeld(ctx context.Context, p Posted[*Held]) {
+func (s *Settlement) recoverHeld(ctx context.Context, p Posted[BatchTx]) {
 	// An outbound transaction lands in the Sync block replaced.
-	landed, _, err := c.landed(ctx, bundled(p.Txs))
+	landed, _, err := s.landed(ctx, bundled(p.Txs))
 	if err != nil {
-		c.ledger.ReinsertFailed(p)
+		s.ledger.ReinsertFailed(p)
 		return
 	}
-	_, err = c.substitute(ctx, p.Terminal)
+	_, err = s.substitute(ctx, p.Terminal)
 	switch {
 	case errors.Is(err, follower.ErrBelowSafe):
 		// L1 settled the height after all: once derivation passes it, the
 		// batch is disposed of by what ran.
-		c.ledger.ReinsertFailed(p)
+		s.ledger.ReinsertFailed(p)
 		return
 	case err != nil && !errors.Is(err, follower.ErrNotCanonical):
 		// Derivation moving the head between the rollback and the sibling
 		// (ErrStaleParent) may have settled the block after all: the next
 		// trigger finds it below safe, or replaced.
-		c.ledger.ReinsertFailed(p)
+		s.ledger.ReinsertFailed(p)
 		return
 	}
-	ran := func(tx *Held) bool { _, ok := landed[tx.Hash]; return ok }
-	var keep, spent []*Held
+	ran := func(tx BatchTx) bool { _, ok := landed[tx.Hash]; return ok }
+	var spent []BatchTx
 	for _, tx := range p.Txs {
 		if ran(tx) {
 			spent = append(spent, tx)
-			continue
 		}
-		keep = append(keep, tx)
 	}
-	c.burned(spent)
-	c.pool.Release(spent)
-	switch {
-	case p.Culprit != nil && ran(p.Culprit):
-		// The refused trigger ran on L1 anyway: its nonce is spent, the
-		// rest of its chain stands.
-	case p.Culprit != nil:
-		keep = c.eject(keep, p.Culprit)
-	case !p.SlotSkipped:
-		keep = c.charge(c.pool, keep)
-	}
-	c.pool.PushFront(keep)
+	s.burned(spent)
+	s.dispose(p, false, func(tx BatchTx) composepb.TxDisposition {
+		switch {
+		case ran(tx):
+			return composepb.TxDisposition_TX_DISPOSITION_RELEASE
+		case p.SlotSkipped:
+			return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+		case p.Excluded:
+			return composepb.TxDisposition_TX_DISPOSITION_EXCLUDE
+		}
+		return composepb.TxDisposition_TX_DISPOSITION_CHARGE
+	})
 }
 
-// eject evicts culprit, the transaction the provers refused a batch for,
-// and the rest of its nonce chain, among txs, the batch's recovered
-// transactions, and in the pool. The others of txs are returned uncharged:
-// the refusal is not theirs.
-func (c *Composer) eject(txs []*Held, culprit *Held) []*Held {
-	in := func(tx *Held) bool { return tx.chainKey() == culprit.chainKey() && tx.Nonce >= culprit.Nonce }
-	rest := slices.DeleteFunc(slices.Clone(txs), in)
-	c.logger.Error("[eez] held transaction evicted: the provers refused its batch for it", "event", "eez.composer.prover.poison_ejected",
-		"hash", culprit.Hash, "sender", culprit.Sender, "direction", culprit.Direction, "nonce", culprit.Nonce, "retrying", len(rest))
-	for _, tx := range txs {
-		if tx != culprit && in(tx) {
-			c.logger.Error("[eez] held transaction evicted behind a refused one", "event", "eez.composer.prover.poison_in_flight_evicted",
-				"hash", tx.Hash, "sender", tx.Sender, "direction", tx.Direction, "nonce", tx.Nonce, "gapAt", culprit.Nonce)
+// dispose sends the dispositions of p's transactions, how returning each
+// one's; none leaves it with the ledger. The batch is named by its posting.
+// keepReleased keeps the bodies of those released, which the ledger still
+// holds.
+func (s *Settlement) dispose(p Posted[BatchTx], keepReleased bool, how func(BatchTx) composepb.TxDisposition) {
+	if s.composer == nil || len(p.Txs) == 0 || p.Post == (common.Hash{}) {
+		return
+	}
+	d := &composepb.BatchDisposition{BatchId: p.Post[:], KeepReleased: &keepReleased}
+	for _, tx := range p.Txs {
+		if disposition := how(tx); disposition != composepb.TxDisposition_TX_DISPOSITION_UNSPECIFIED {
+			d.Txs = append(d.Txs, &composepb.DisposedTx{Hash: tx.Hash[:], Disposition: disposition})
 		}
 	}
-	for _, tx := range c.pool.Evict(culprit.Sender, culprit.Direction, culprit.Nonce) {
-		c.logger.Error("[eez] queued transaction evicted behind a refused one", "event", "eez.composer.prover.poison_queued_evicted",
-			"hash", tx.Hash, "sender", tx.Sender, "direction", tx.Direction, "nonce", tx.Nonce, "gapAt", culprit.Nonce)
-	}
-	return rest
+	s.composer.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{d}})
 }
 
-// charge counts a failed attempt against each of charged, by default all of
-// txs, and returns those of txs left: one at maxAttempts is evicted from
-// pool with the rest of its nonce chain.
-func (c *Composer) charge(pool *HeldPool, txs []*Held, charged ...*Held) []*Held {
-	type root struct {
-		sender    common.Address
-		direction Direction
-		nonce     uint64
+// release has the transactions of each of ps, batches derivation settled,
+// released; the ledger keeps them until finality.
+func (s *Settlement) release(ps []Posted[BatchTx]) {
+	for _, p := range ps {
+		s.dispose(p, true, func(BatchTx) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_RELEASE })
 	}
-	if len(charged) == 0 {
-		charged = txs
-	}
-	var roots []root
-	for _, tx := range charged {
-		tx.Attempts++
-		if tx.Attempts >= maxAttempts {
-			roots = append(roots, root{tx.Sender, tx.Direction, tx.Nonce})
-		}
-	}
-	keep := txs[:0]
-	for _, tx := range txs {
-		if !slices.ContainsFunc(roots, func(r root) bool {
-			return r.sender == tx.Sender && r.direction == tx.Direction && tx.Nonce >= r.nonce
-		}) {
-			keep = append(keep, tx)
-		}
-	}
-	for _, r := range roots {
-		evicted := pool.Evict(r.sender, r.direction, r.nonce)
-		c.logger.Error("[eez] held transaction evicted after failed bundles", "event", "eez.composer.recovery.poison_evicted",
-			"sender", r.sender, "direction", r.direction, "nonce", r.nonce)
-		if len(evicted) > 0 {
-			c.logger.Error("[eez] held transactions evicted behind it", "event", "eez.composer.recovery.nonce_chain_evicted",
-				"sender", r.sender, "direction", r.direction, "nonce", r.nonce, "queued", len(evicted))
-		}
-	}
-	return keep
 }
 
 // settle applies derivation's cursor to the ledger and returns it. A
 // settlement whose posting left L1, rolled out by an L1 reorg that moved the
-// cursor back or dropped before derivation saw it, is watched again with
-// its transactions reserved: back in the node's pool, the posting may land
+// cursor back or dropped before derivation saw it, is watched again, its
+// transactions left released: back in the node's pool, the posting may land
 // again on the nonce the next posting would take; if it does not, recovery
 // requeues them uncharged. One derivation has yet to see fails, uncharged,
 // once L1 includes its posting again without the settlement.
-func (c *Composer) settle(ctx context.Context) uint64 {
-	cursor := c.cursor()
-	if cursor < c.last {
-		for _, p := range c.ledger.RolledOut(cursor) {
-			c.rewatch(p)
+func (s *Settlement) settle(ctx context.Context) uint64 {
+	cursor := s.cursor()
+	if cursor < s.last {
+		for _, p := range s.ledger.RolledOut(cursor) {
+			s.rewatch(p)
 		}
 	}
-	c.last = cursor
-	c.attribute(cursor)
-	rctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
+	s.last = cursor
+	s.attribute(cursor)
+	rctx, cancel := context.WithTimeout(ctx, s.cfg.L1Read)
 	defer cancel()
-	for _, p := range c.ledger.SettledAbove(cursor) {
-		r, err := c.observer.Node.Receipt(rctx, p.Post)
+	for _, p := range s.ledger.SettledAbove(cursor) {
+		r, err := s.observer.Node.Receipt(rctx, p.Post)
 		switch {
 		case err != nil:
 		case r == nil:
-			c.rewatch(p)
+			s.rewatch(p)
 		default:
-			if v, ok := c.observer.verdict(rctx, r, p.Post, p.Batch, p.Terminal.Hash()); ok && v == Failed && c.ledger.Unsettle(p.Height, p.Post) {
-				c.logger.Warn("[eez] settled batch's posting is on L1 again without the settlement", "event", "eez.composer.batch.unsettled",
+			if v, ok := s.observer.verdict(rctx, r, p.Post, p.Batch, p.Terminal.Hash()); ok && v == Failed && s.ledger.Unsettle(p.Height, p.Post) {
+				s.logger.Warn("[eez] settled batch's posting is on L1 again without the settlement", "event", "eez.composer.batch.unsettled",
 					"to", p.Height, "post", p.Post)
 			}
 		}
 	}
-	c.release(c.ledger.ResolveBelowCursor(cursor))
+	s.release(s.ledger.ResolveBelowCursor(cursor))
 	for {
-		p, ok := c.ledger.PartialToDispose(cursor)
+		p, ok := s.ledger.PartialToDispose(cursor)
 		if !ok {
 			break
 		}
-		if !c.disposePartial(ctx, p) {
+		if !s.disposePartial(ctx, p) {
 			break
 		}
 	}
@@ -800,70 +913,66 @@ func (c *Composer) settle(ctx context.Context) uint64 {
 }
 
 // rewatch has p, a settlement whose posting left L1, pending again under a
-// new watch, as a posting the node may hold in its pool from L1's head on,
-// its transactions reserved again. The watch waits for that head: its grace
-// counts from it.
-func (c *Composer) rewatch(p Posted[*Held]) {
-	watch, ok := c.ledger.Repend(p.Height, p.Post)
+// new watch, as a posting the node may hold in its pool from L1's head on.
+// The watch waits for that head: its grace counts from it.
+func (s *Settlement) rewatch(p Posted[BatchTx]) {
+	watch, ok := s.ledger.Repend(p.Height, p.Post)
 	if !ok {
 		return
 	}
-	if c.pool != nil {
-		c.pool.Reserve(p.Txs)
-	}
-	c.logger.Warn("[eez] settled batch's posting left L1, watching it again", "event", "eez.composer.batch.rolled_out", "to", p.Height, "post", p.Post)
-	c.wg.Go(func() {
-		if from, ok := c.head(); ok {
-			c.observe(p.Height, p.Post, watch, p.Batch, p.Terminal, post.Sent{Block: from, Pooled: true}, true)
+	s.logger.Warn("[eez] settled batch's posting left L1, watching it again", "event", "eez.composer.batch.rolled_out", "to", p.Height, "post", p.Post)
+	s.wg.Go(func() {
+		if from, ok := s.head(); ok {
+			s.observe(p.Height, p.Post, watch, p.Batch, p.Terminal, post.Sent{Block: from, Pooled: true}, true)
 		}
 	})
 }
 
 // head reads L1's head, each read within L1Read, until one answers or the
-// composer closes.
-func (c *Composer) head() (uint64, bool) {
+// settlement closes.
+func (s *Settlement) head() (uint64, bool) {
 	for {
-		ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
-		h, err := c.observer.Node.Head(ctx)
+		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.L1Read)
+		h, err := s.observer.Node.Head(ctx)
 		cancel()
 		if err == nil {
 			return h.Number, true
 		}
 		select {
-		case <-c.ctx.Done():
+		case <-s.ctx.Done():
 			return 0, false
-		case <-time.After(c.observer.Every):
+		case <-time.After(s.observer.Every):
 		}
 	}
 }
 
 // attribute logs the poster of each settlement derivation passed up to
-// cursor since the last call: this composer, by the posting its ledger
+// cursor since the last call: this node, by the posting its ledger
 // recorded or, for one posted before a restart, by its address; else
 // another poster, an error unless ExpectExternal. A settlement an L1 reorg
 // replaced is attributed again with those after it, whether or not the
 // cursor was seen to move back. Settlements before the first call are not
 // attributed.
-func (c *Composer) attribute(cursor uint64) {
-	if c.settlements == nil {
+func (s *Settlement) attribute(cursor uint64) {
+	if s.settlements == nil {
 		return
 	}
-	if !c.attributionStarted {
-		c.attributionStarted, c.attributedTo = true, cursor
+	if !s.attributionStarted {
+		s.attributionStarted, s.attributedTo = true, cursor
 		return
 	}
-	for _, r := range c.settlements(c.lastAttributedBlock(cursor)+1, cursor) {
+	for _, r := range s.settlements(s.lastAttributedBlock(cursor)+1, cursor) {
 		// A settlement derivation has yet to pass whole waits for a later
 		// call.
 		if r.LastL2Block > cursor {
 			break
 		}
-		c.attributed = append(c.attributed, r)
-		if c.ledger.Posts(r.LastL2Block, r.TxHash) {
-			c.confirmed(r)
+		s.attributed = append(s.attributed, r)
+		if s.ledger.Posts(r.LastL2Block, r.TxHash) {
+			s.confirmed(r)
 			continue
 		}
-		c.wg.Go(func() { c.attributeByReceipt(r) })
+		s.wg.Go(func() { s.attributeByReceipt(r) })
 	}
 }
 
@@ -874,70 +983,63 @@ func (c *Composer) attribute(cursor uint64) {
 // it. Finality, not a settlement missing below the cursor, marks one final:
 // derivation drops those a reorg retreats from before it moves the cursor
 // back.
-func (c *Composer) lastAttributedBlock(cursor uint64) uint64 {
-	finalized := c.finalized()
-	for len(c.attributed) > 0 && c.attributed[0].LastL2Block <= finalized {
-		c.attributedTo, c.attributed = c.attributed[0].LastL2Block, c.attributed[1:]
+func (s *Settlement) lastAttributedBlock(cursor uint64) uint64 {
+	finalized := s.finalized()
+	for len(s.attributed) > 0 && s.attributed[0].LastL2Block <= finalized {
+		s.attributedTo, s.attributed = s.attributed[0].LastL2Block, s.attributed[1:]
 	}
-	for len(c.attributed) > 0 {
-		r := c.attributed[len(c.attributed)-1]
-		if now, ok := c.settledBy(r.LastL2Block); ok && now == r && r.LastL2Block <= cursor {
+	for len(s.attributed) > 0 {
+		r := s.attributed[len(s.attributed)-1]
+		if now, ok := s.settledBy(r.LastL2Block); ok && now == r && r.LastL2Block <= cursor {
 			return r.LastL2Block
 		}
-		c.attributed = c.attributed[:len(c.attributed)-1]
+		s.attributed = s.attributed[:len(s.attributed)-1]
 	}
-	c.attributedTo = min(c.attributedTo, cursor)
-	return c.attributedTo
+	s.attributedTo = min(s.attributedTo, cursor)
+	return s.attributedTo
 }
 
 // attributeByReceipt attributes r, a settlement the ledger did not post, by
 // the sender of its posting.
-func (c *Composer) attributeByReceipt(r deriver.Record) {
-	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
+func (s *Settlement) attributeByReceipt(r deriver.Record) {
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.L1Read)
 	defer cancel()
-	receipt, err := c.observer.Node.Receipt(ctx, r.TxHash)
+	receipt, err := s.observer.Node.Receipt(ctx, r.TxHash)
 	switch {
 	case err != nil || receipt == nil:
-		c.logger.Warn("[eez] settlement's poster unknown", "event", "eez.composer.batch.unattributed", "to", r.LastL2Block, "post", r.TxHash, "err", err)
-	case receipt.From == c.cfg.Poster:
-		c.confirmed(r)
-	case c.cfg.ExpectExternal:
-		c.logger.Info("[eez] another poster settled the chain", "event", "eez.composer.batch.external",
+		s.logger.Warn("[eez] settlement's poster unknown", "event", "eez.composer.batch.unattributed", "to", r.LastL2Block, "post", r.TxHash, "err", err)
+	case receipt.From == s.cfg.Poster:
+		s.confirmed(r)
+	case s.cfg.ExpectExternal:
+		s.logger.Info("[eez] another poster settled the chain", "event", "eez.composer.batch.external",
 			"to", r.LastL2Block, "post", r.TxHash, "poster", receipt.From, "l1Block", r.L1Block)
 	default:
-		c.logger.Error("[eez] another poster settled the chain, which no composer expects", "event", "eez.composer.batch.external.unexpected",
+		s.logger.Error("[eez] another poster settled the chain, which no composer expects", "event", "eez.composer.batch.external.unexpected",
 			"to", r.LastL2Block, "post", r.TxHash, "poster", receipt.From, "l1Block", r.L1Block)
 	}
 }
 
-func (c *Composer) confirmed(r deriver.Record) {
-	c.logger.Info("[eez] settlement confirmed", "event", "eez.composer.batch.confirmed", "to", r.LastL2Block, "post", r.TxHash, "l1Block", r.L1Block)
+func (s *Settlement) confirmed(r deriver.Record) {
+	s.logger.Info("[eez] settlement confirmed", "event", "eez.composer.batch.confirmed", "to", r.LastL2Block, "post", r.TxHash, "l1Block", r.L1Block)
 }
 
 // superseded reports whether another posting than p's settled its height.
-func (c *Composer) superseded(p Posted[*Held]) bool {
-	r, ok := c.settledBy(p.Height)
+func (s *Settlement) superseded(p Posted[BatchTx]) bool {
+	r, ok := s.settledBy(p.Height)
 	return ok && r.TxHash != p.Post
 }
 
 // burned logs txs, whose nonces a failed or partial batch spent: they do
 // not return to the pool, and one that reverted must be sent again.
-func (c *Composer) burned(txs []*Held) {
+func (s *Settlement) burned(txs []BatchTx) {
 	for _, tx := range txs {
-		c.logger.Warn("[eez] held transaction's nonce spent, not requeued", "event", "eez.composer.recovery.nonce_burned",
+		s.logger.Warn("[eez] held transaction's nonce spent, not requeued", "event", "eez.composer.recovery.nonce_burned",
 			"hash", tx.Hash, "sender", tx.Sender, "direction", tx.Direction, "nonce", tx.Nonce)
 	}
 }
 
-// release ends the reservations of txs, which a batch settled.
-func (c *Composer) release(txs []*Held) {
-	if c.pool != nil && len(txs) > 0 {
-		c.pool.Release(txs)
-	}
-}
-
 // audit settles the transactions of p, a batch whose height L1 finalized.
-// A posting of the composer's that landed and is no longer on L1, which no
+// A posting of this node's that landed and is no longer on L1, which no
 // other settlement superseded, is a reorg the follower did not see: all of
 // p returns to the pool for the next drain to revalidate, as it does when L1
 // or the chain cannot be read. Otherwise the final chain decides, whichever
@@ -949,66 +1051,66 @@ func (c *Composer) release(txs []*Held) {
 // audit once L1 finalizes the receipt's block, which finds it final, moved
 // or gone; when that audit cannot read L1, p keeps it for one once L1
 // finality advances, as requeued it would no longer be tracked.
-func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
-	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.L1Read)
+func (s *Settlement) audit(p Posted[BatchTx], l1Final uint64) {
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.L1Read)
 	defer cancel()
 	requeue := func(event, msg string, args ...any) {
-		c.logger.Error(msg, append([]any{"event", event, "to", p.Height, "post", p.Post, "held", len(p.Txs)}, args...)...)
-		if c.pool != nil {
-			c.pool.PushFront(p.Txs)
-		}
+		s.logger.Error(msg, append([]any{"event", event, "to", p.Height, "post", p.Post, "held", len(p.Txs)}, args...)...)
+		s.dispose(p, false, func(BatchTx) composepb.TxDisposition { return composepb.TxDisposition_TX_DISPOSITION_REQUEUE })
 	}
 	checkFailed := func(err error) {
 		if p.AuditAt > 0 {
-			c.logger.Warn("[eez] finality audit failed, retried once L1 finality advances", "event", "eez.composer.finality_audit.check_failed",
+			s.logger.Warn("[eez] finality audit failed, retried once L1 finality advances", "event", "eez.composer.finality_audit.check_failed",
 				"to", p.Height, "post", p.Post, "held", len(p.Txs), "err", err)
 			p.AuditAt = l1Final + 1
-			c.ledger.ReinsertFinalized(p)
+			s.ledger.ReinsertFinalized(p)
 			return
 		}
 		requeue("eez.composer.finality_audit.check_failed", "[eez] finality audit failed, its transactions are requeued", "err", err)
 	}
 	if p.Landed {
-		r, err := c.observer.Node.Receipt(ctx, p.Post)
+		r, err := s.observer.Node.Receipt(ctx, p.Post)
 		switch {
 		case err != nil:
 			checkFailed(err)
 			return
-		case r == nil && !p.Superseded && !c.superseded(p):
+		case r == nil && !p.Superseded && !s.superseded(p):
 			requeue("eez.composer.finality_audit.rolled_out", "[eez] finalized settlement's posting is not on L1")
 			return
 		}
 	}
-	if c.pool == nil || len(p.Txs) == 0 {
+	if s.composer == nil || len(p.Txs) == 0 {
 		return
 	}
-	at, _, err := c.ranAt(ctx, p.Txs, p.Height)
+	at, _, err := s.ranAt(ctx, p.Txs, p.Height)
 	if err != nil {
 		checkFailed(err)
 		return
 	}
-	var ran, unfinal, rest []*Held
-	var auditAt uint64
+	how := map[common.Hash]composepb.TxDisposition{}
+	var unfinal []BatchTx
+	var auditAt, requeued uint64
 	for _, tx := range p.Txs {
 		switch b, ok := at[tx.Hash]; {
 		case !ok:
-			rest = append(rest, tx)
+			how[tx.Hash] = composepb.TxDisposition_TX_DISPOSITION_REQUEUE
+			requeued++
 		case b > l1Final:
 			unfinal = append(unfinal, tx)
 			auditAt = max(auditAt, b)
 		default:
-			ran = append(ran, tx)
+			how[tx.Hash] = composepb.TxDisposition_TX_DISPOSITION_FORGET
 		}
 	}
-	if len(rest) > 0 {
-		c.logger.Warn("[eez] finalized height left transactions out, requeued", "event", "eez.composer.finality_audit.requeued",
-			"to", p.Height, "post", p.Post, "requeued", len(rest))
-		c.pool.PushFront(rest)
+	if requeued > 0 {
+		s.logger.Warn("[eez] finalized height left transactions out, requeued", "event", "eez.composer.finality_audit.requeued",
+			"to", p.Height, "post", p.Post, "requeued", requeued)
 	}
-	c.pool.Forget(ran)
+	// The ledger keeps the batch for the triggers L1 has yet to finalize.
+	s.dispose(p, len(unfinal) > 0, func(tx BatchTx) composepb.TxDisposition { return how[tx.Hash] })
 	if len(unfinal) > 0 {
-		p.Txs, p.Landed, p.Culprit, p.AuditAt = unfinal, false, nil, auditAt
-		c.ledger.ReinsertFinalized(p)
+		p.Txs, p.Landed, p.AuditAt = unfinal, false, auditAt
+		s.ledger.ReinsertFinalized(p)
 	}
 }
 
@@ -1016,13 +1118,13 @@ func (c *Composer) audit(p Posted[*Held], l1Final uint64) {
 // height, each with the L1 block holding it: the outbound ones the block
 // derivation rebuilt there holds, at 0, the triggers L1 has a receipt of,
 // at the receipt's block; and whether one of those triggers reverted.
-func (c *Composer) ranAt(ctx context.Context, txs []*Held, height uint64) (map[common.Hash]uint64, bool, error) {
-	at, reverted, err := c.landed(ctx, bundled(txs))
+func (s *Settlement) ranAt(ctx context.Context, txs []BatchTx, height uint64) (map[common.Hash]uint64, bool, error) {
+	at, reverted, err := s.landed(ctx, bundled(txs))
 	if err != nil {
 		return nil, false, err
 	}
-	if slices.ContainsFunc(txs, func(tx *Held) bool { return tx.Direction == Outbound }) {
-		b, err := c.block(ctx, height)
+	if slices.ContainsFunc(txs, func(tx BatchTx) bool { return tx.Direction == Outbound }) {
+		b, err := s.block(ctx, height)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1046,8 +1148,8 @@ const receiptReads = 16
 // and whether one of those reverted, read receiptReads at a time, all
 // within one L1Read: the sequencer waits on L1 for one L1Read at most, and
 // a node answering each read in time is not held to all of them.
-func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uint64, bool, error) {
-	rctx, cancel := context.WithTimeout(ctx, c.cfg.L1Read)
+func (s *Settlement) landed(ctx context.Context, txs []BatchTx) (map[common.Hash]uint64, bool, error) {
+	rctx, cancel := context.WithTimeout(ctx, s.cfg.L1Read)
 	defer cancel()
 	g, gctx := errgroup.WithContext(rctx)
 	g.SetLimit(receiptReads)
@@ -1055,7 +1157,7 @@ func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uin
 	for i, tx := range txs {
 		g.Go(func() error {
 			var err error
-			receipts[i], err = c.observer.Node.Receipt(gctx, tx.Hash)
+			receipts[i], err = s.observer.Node.Receipt(gctx, tx.Hash)
 			return err
 		})
 	}
@@ -1075,8 +1177,8 @@ func (c *Composer) landed(ctx context.Context, txs []*Held) (map[common.Hash]uin
 
 // bundled returns the transactions of txs a bundle carries to L1: an
 // outbound one is the rollup's, in the Sync block.
-func bundled(txs []*Held) []*Held {
-	var out []*Held
+func bundled(txs []BatchTx) []BatchTx {
+	var out []BatchTx
 	for _, tx := range txs {
 		if tx.Direction != Outbound {
 			out = append(out, tx)
@@ -1087,9 +1189,9 @@ func bundled(txs []*Held) []*Held {
 
 // settledBy returns derivation's settlement record covering block n, if it
 // holds one.
-func (c *Composer) settledBy(n uint64) (deriver.Record, bool) {
-	if c.settlements != nil {
-		if rs := c.settlements(n, n); len(rs) > 0 {
+func (s *Settlement) settledBy(n uint64) (deriver.Record, bool) {
+	if s.settlements != nil {
+		if rs := s.settlements(n, n); len(rs) > 0 {
 			return rs[0], true
 		}
 	}
@@ -1099,43 +1201,39 @@ func (c *Composer) settledBy(n uint64) (deriver.Record, bool) {
 // partialCulprit returns the transaction where L1 stopped a partial batch of
 // txs, given those spent: its first unspent outbound transaction, else its
 // first inbound one when unspent, as one behind a spent trigger may only be
-// stuck behind it. Nil names none.
-func partialCulprit(txs []*Held, spent func(*Held) bool) *Held {
+// stuck behind it. False names none.
+func partialCulprit(txs []BatchTx, spent func(BatchTx) bool) (BatchTx, bool) {
 	for _, tx := range txs {
 		if tx.Direction == Outbound && !spent(tx) {
-			return tx
+			return tx, true
 		}
 	}
 	for _, tx := range txs {
 		if tx.Direction == Inbound {
-			if spent(tx) {
-				return nil
-			}
-			return tx
+			return tx, !spent(tx)
 		}
 	}
-	return nil
+	return BatchTx{}, false
 }
 
 // disposePartial disposes of p, a batch L1 kept part of, by what ran: the
 // outbound transactions in the block derivation rebuilt at its height and
 // the triggers L1 has are spent and let go, kept with p for a later reorg;
 // the rest return to the pool, the one where L1 stopped charged when the
-// composer's own posting settled the batch: another posting, or a
+// node's own posting settled the batch: another posting, or a
 // settlement record derivation no longer holds, names no culprit. A batch
-// the provers refused was never posted: its culprit, unless it ran, is
-// ejected instead, and no other is charged. A batch its own posting settled
-// whole, derivation passing it before its verdict, is only released. False
+// its own posting settled whole, derivation passing it before its verdict,
+// is only released. False
 // leaves p for the next call, a read having failed or derivation having
 // replaced or rolled out the settlement during the reads.
-func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
-	settlement, derived := c.settledBy(p.Height)
-	spent, reverted, err := c.ranAt(ctx, p.Txs, p.Height)
+func (s *Settlement) disposePartial(ctx context.Context, p Posted[BatchTx]) bool {
+	settlement, derived := s.settledBy(p.Height)
+	spent, reverted, err := s.ranAt(ctx, p.Txs, p.Height)
 	if err != nil {
 		return false
 	}
-	isSpent := func(tx *Held) bool { _, ok := spent[tx.Hash]; return ok }
-	var ran, rest []*Held
+	isSpent := func(tx BatchTx) bool { _, ok := spent[tx.Hash]; return ok }
+	var ran, rest []BatchTx
 	for _, tx := range p.Txs {
 		if isSpent(tx) {
 			ran = append(ran, tx)
@@ -1143,40 +1241,38 @@ func (c *Composer) disposePartial(ctx context.Context, p Posted[*Held]) bool {
 			rest = append(rest, tx)
 		}
 	}
-	if now, ok := c.settledBy(p.Height); c.cursor() < p.Height || ok != derived || now != settlement {
+	if now, ok := s.settledBy(p.Height); s.cursor() < p.Height || ok != derived || now != settlement {
 		return false
 	}
 	own := derived && settlement.TxHash == p.Post
 	// A reorg during the reads may have taken the batch and requeued it, or
 	// the verdict settled it whole, for the cursor to release.
-	if !c.ledger.ClaimPartial(p.Height, p.Post, ran, derived && !own) {
+	if !s.ledger.ClaimPartial(p.Height, p.Post, ran, derived && !own) {
 		return true
+	}
+	release := func(tx BatchTx) composepb.TxDisposition {
+		if isSpent(tx) {
+			return composepb.TxDisposition_TX_DISPOSITION_RELEASE
+		}
+		return composepb.TxDisposition_TX_DISPOSITION_REQUEUE
 	}
 	if own && len(rest) == 0 && !reverted {
 		// Derivation passed the batch before its verdict: it settled whole.
-		c.release(ran)
+		s.dispose(p, true, release)
 		return true
 	}
-	var culprit *Held
-	if p.Culprit == nil && own {
-		culprit = partialCulprit(p.Txs, isSpent)
-	}
-	charged := common.Hash{}
-	if culprit != nil {
+	var charged common.Hash
+	if culprit, ok := partialCulprit(p.Txs, isSpent); own && ok {
 		charged = culprit.Hash
 	}
-	c.logger.Info("[eez] partial settlement disposed of", "event", "eez.composer.recovery.settled_partial",
+	s.logger.Info("[eez] partial settlement disposed of", "event", "eez.composer.recovery.settled_partial",
 		"to", p.Height, "post", p.Post, "txs", len(p.Txs), "spent", len(ran), "charged", charged)
-	c.burned(ran)
-	c.release(ran)
-	switch {
-	case p.Culprit != nil && !isSpent(p.Culprit):
-		rest = c.eject(rest, p.Culprit)
-	case culprit != nil:
-		rest = c.charge(c.pool, rest, culprit)
-	}
-	if len(rest) > 0 {
-		c.pool.PushFront(rest)
-	}
+	s.burned(ran)
+	s.dispose(p, true, func(tx BatchTx) composepb.TxDisposition {
+		if charged != (common.Hash{}) && tx.Hash == charged {
+			return composepb.TxDisposition_TX_DISPOSITION_CHARGE
+		}
+		return release(tx)
+	})
 	return true
 }

@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
@@ -272,9 +274,81 @@ func TestOnL2Head(t *testing.T) {
 	requireHanded(b4.Block.Hash())
 }
 
-// TestExtend: Extend builds on the head a block of exactly the transactions
-// it is given, in order, or none.
-func TestExtend(t *testing.T) {
+// TestImport: Import executes a block on the head without making it the
+// head, its view reading the executed block; Insert then makes it the head.
+// A block execution refuses, or one off the head, fails.
+func TestImport(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	n := newNode(t, c.L1)
+	n.run(t)
+	ctx := t.Context()
+	genesis, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	txs := provide(t, c.Transfer(bob, 1)).txs
+	built, err := n.follower.Assemble(ctx, inputs(genesis), txs)
+	require.NoError(t, err)
+	b1 := built.Block
+
+	bad := types.CopyHeader(b1.Header())
+	bad.Root = common.Hash{0xba, 0xd}
+	err = n.follower.Import(ctx, b1.WithSeal(bad), func(kv.TemporalTx, kv.TemporalGetter) error { return nil })
+	require.ErrorIs(t, err, deriver.ErrRejected)
+
+	var viewed bool
+	require.NoError(t, n.follower.Import(ctx, b1, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
+		h, err := rawdb.ReadHeaderByHash(blockTx, b1.Hash())
+		viewed = err == nil && h != nil
+		return err
+	}))
+	require.True(t, viewed, "the view reads the executed block")
+	head, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, genesis.Hash(), head.Hash(), "not the head")
+
+	require.NoError(t, n.follower.Insert(ctx, []*types.Block{b1}, nil))
+	head, err = n.chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, b1.Hash(), head.Hash())
+	err = n.follower.Import(ctx, b1, func(kv.TemporalTx, kv.TemporalGetter) error { return nil })
+	require.ErrorIs(t, err, follower.ErrStaleParent)
+}
+
+// stuckAssembly assembles nothing until its context ends.
+type stuckAssembly struct{ deriver.Chain }
+
+func (stuckAssembly) Assemble(ctx context.Context, _ deriver.HeaderInputs, _ []types.Transaction) (*types.BlockWithReceipts, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestAssembleEndsAtItsCallersDeadline: an assembly ends at its caller's
+// deadline, though the follower runs it.
+func TestAssembleEndsAtItsCallersDeadline(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	_, exec := derivertest.NewL2(t)
+	n := (&node{dir: t.TempDir()}).restart(t, c.L1, stuckAssembly{exec})
+	n.run(t)
+	genesis, err := exec.Head(t.Context())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.follower.Assemble(ctx, inputs(genesis), nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the assembly outlived its caller's deadline")
+	}
+}
+
+// TestAssemble: Assemble builds on the head a block of exactly the
+// transactions it is given, in order, without committing it; Insert
+// commits it.
+func TestAssemble(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	n := newNode(t, c.L1)
 	n.run(t)
@@ -282,31 +356,25 @@ func TestExtend(t *testing.T) {
 	genesis, err := n.chain.Head(ctx)
 	require.NoError(t, err)
 	txs := provide(t, c.Transfer(bob, 1), c.Transfer(bob, 2)).txs
-	var hookHead, committed common.Hash
-	b1, err := n.follower.Extend(ctx, inputs(genesis), txs, func() func(*types.Header) {
-		h, err := n.chain.Head(ctx)
-		require.NoError(t, err)
-		hookHead = h.Hash()
-		return func(h *types.Header) { committed = h.Hash() }
-	})
+	built, err := n.follower.Assemble(ctx, inputs(genesis), txs)
 	require.NoError(t, err)
-	require.Equal(t, genesis.Hash(), hookHead)
-	require.Equal(t, b1.Block.Hash(), committed)
-	got := b1.Block.Transactions()
+	b1 := built.Block
+	require.Len(t, built.Receipts, 2)
+	got := b1.Transactions()
 	require.Len(t, got, 2)
 	require.Equal(t, txs[0].Hash(), got[0].Hash())
 	require.Equal(t, txs[1].Hash(), got[1].Hash())
 	head, err := n.chain.Head(ctx)
 	require.NoError(t, err)
-	require.Equal(t, b1.Block.Hash(), head.Hash())
-	require.Equal(t, follower.HeadSequencer, n.follower.Status().HeadSource)
+	require.Equal(t, genesis.Hash(), head.Hash(), "not committed")
 
-	_, err = n.follower.Extend(ctx, inputs(genesis), nil, nil)
-	require.ErrorIs(t, err, follower.ErrStaleParent)
-	// A transaction the block cannot take fails the block.
-	_, err = n.follower.Extend(ctx, inputs(b1.Block.Header()), txs[:1], nil)
-	require.Error(t, err)
+	require.NoError(t, n.follower.Insert(ctx, []*types.Block{b1}, nil))
 	head, err = n.chain.Head(ctx)
 	require.NoError(t, err)
-	require.Equal(t, b1.Block.Hash(), head.Hash())
+	require.Equal(t, b1.Hash(), head.Hash())
+	_, err = n.follower.Assemble(ctx, inputs(genesis), nil)
+	require.ErrorIs(t, err, follower.ErrStaleParent)
+	// A transaction the block cannot take fails the block.
+	_, err = n.follower.Assemble(ctx, inputs(b1.Header()), txs[:1])
+	require.Error(t, err)
 }

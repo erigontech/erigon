@@ -201,3 +201,15 @@ func (w *HeadWitnesses) Build(ctx context.Context, pin *WitnessPin, hash common.
 	}
 	return w.api.buildWitnessResultHeadCapture(ctx, tx, pin.pin, nil, info, witnessModeLegacy)
 }
+
+// Validated builds the witness of hash, a block validated but not committed,
+// from blockTx, a view holding the block and its executed state, reading its
+// parent's commitment from parentState: the witness Build gives once the
+// block commits on that parent.
+func (w *HeadWitnesses) Validated(ctx context.Context, blockTx kv.TemporalTx, parentState kv.TemporalGetter, hash common.Hash) (*ExecutionWitnessResult, error) {
+	info, err := w.api.resolveWitnessBlock(ctx, blockTx, rpc.BlockNumberOrHashWithHash(hash, false))
+	if err != nil {
+		return nil, err
+	}
+	return w.api.buildWitnessResult(ctx, blockTx, &headCaptureSource{pinnedParentTx: parentState}, info, witnessModeLegacy)
+}

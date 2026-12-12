@@ -22,9 +22,32 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/types"
 )
+
+// BatchTx is a held transaction as the settlement's ledger keeps it: what
+// compose.v1's BatchTx carries.
+type BatchTx struct {
+	Hash      common.Hash
+	Sender    common.Address
+	Direction Direction
+	Nonce     uint64
+}
+
+// batchTxs returns txs, a rich Sync block's, as the ledger keeps them.
+func batchTxs(txs []*composepb.BatchTx) []BatchTx {
+	out := make([]BatchTx, len(txs))
+	for i, tx := range txs {
+		d := Outbound
+		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND {
+			d = Inbound
+		}
+		out[i] = BatchTx{Hash: common.BytesToHash(tx.GetHash()), Sender: common.BytesToAddress(tx.GetSender()), Direction: d, Nonce: tx.GetNonce()}
+	}
+	return out
+}
 
 // Resolution is what is known of a posted batch.
 type Resolution uint8
@@ -40,6 +63,9 @@ const (
 	// SettledPartial is a batch L1 kept part of: its height stays canonical
 	// and its transactions await disposal.
 	SettledPartial
+	// Dropped is a verdict, recorded as Failed: a posting that can no longer
+	// land, with no receipt.
+	Dropped
 )
 
 func (r Resolution) String() string {
@@ -50,6 +76,8 @@ func (r Resolution) String() string {
 		return "failed"
 	case SettledPartial:
 		return "settled partially"
+	case Dropped:
+		return "dropped"
 	}
 	return "pending"
 }
@@ -69,11 +97,11 @@ type Posted[T any] struct {
 	Txs []T
 	// SlotSkipped reports a failure not owed to Txs.
 	SlotSkipped bool
+	// Excluded reports a failure owed to Txs as an exclusion: the bundle was
+	// sent and missed its target, not landing.
+	Excluded bool
 	// Landed reports a posting whose receipt showed it settling.
 	Landed bool
-	// Culprit, when set, is the one of Txs the provers refused the batch
-	// for.
-	Culprit T
 	// Superseded reports a batch another posting settled: no posting of it
 	// is looked for at finality.
 	Superseded bool
@@ -124,7 +152,7 @@ func (l *Ledger[T]) heights(from, to uint64) []uint64 {
 func (l *Ledger[T]) Begin(p Posted[T]) uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	p.SlotSkipped, p.Landed = false, false
+	p.SlotSkipped, p.Excluded, p.Landed = false, false, false
 	l.watches++
 	l.entries[p.Height] = &entry[T]{Posted: p, watch: l.watches}
 	return l.watches
@@ -144,23 +172,22 @@ func (l *Ledger[T]) Blocking(cursor uint64) (uint64, bool) {
 // ResolveBelowCursor applies derivation's cursor, which outranks any
 // verdict: a batch at or below it is Settled when L1 settled it, else
 // SettledPartial, as the cursor confirms the height and not which
-// transactions ran. It returns the transactions of the Settled batches it
-// confirms first.
-func (l *Ledger[T]) ResolveBelowCursor(cursor uint64) []T {
+// transactions ran. It returns the Settled batches it confirms first.
+func (l *Ledger[T]) ResolveBelowCursor(cursor uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var released []T
+	var confirmed []Posted[T]
 	for _, h := range l.heights(0, cursor) {
 		e := l.entries[h]
 		if e.resolution == Pending || e.resolution == Failed {
 			e.resolution = SettledPartial
 		}
 		if e.resolution == Settled && !e.confirmed {
-			released = append(released, e.Txs...)
+			confirmed = append(confirmed, e.Posted)
 			e.confirmed = true
 		}
 	}
-	return released
+	return confirmed
 }
 
 // find returns the entry of post at height, or nil.
@@ -225,9 +252,9 @@ func (e *entry[T]) mark(r Resolution, slotSkipped bool) {
 		if e.resolution == Pending {
 			e.resolution = SettledPartial
 		}
-	case Failed:
+	case Failed, Dropped:
 		if e.resolution == Pending {
-			e.resolution, e.SlotSkipped = Failed, slotSkipped
+			e.resolution, e.SlotSkipped, e.Excluded = Failed, slotSkipped, r == Dropped && !slotSkipped
 		}
 	}
 }
@@ -260,8 +287,7 @@ func (l *Ledger[T]) ClaimPartial(height uint64, post common.Hash, spent []T, sup
 	if e == nil || e.resolution != SettledPartial {
 		return false
 	}
-	var none T
-	e.Txs, e.Culprit, e.resolution, e.confirmed, e.Superseded = spent, none, Settled, true, superseded
+	e.Txs, e.resolution, e.confirmed, e.Superseded = spent, Settled, true, superseded
 	return true
 }
 

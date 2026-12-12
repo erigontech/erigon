@@ -63,6 +63,18 @@ func (k Kind) String() string {
 	return "live"
 }
 
+// ErrComposerUnavailable reports a block no composer gave.
+var ErrComposerUnavailable = errors.New("no block from a composer")
+
+// BlockBuilder asks composers for the Live, Future and plain Sync blocks.
+type BlockBuilder interface {
+	// Build returns the kind child of parent at ts, imported without moving
+	// the head. within, when positive, is the most it waits for composers,
+	// which may be less than it would otherwise wait. It fails
+	// ErrComposerUnavailable when no composer gave a block it took.
+	Build(ctx context.Context, kind Kind, parent *types.Header, ts uint64, within time.Duration) (*types.Block, error)
+}
+
 // Mode is how a Sync slot is composed.
 type Mode uint8
 
@@ -92,21 +104,17 @@ func (m Mode) String() string {
 type Composed struct {
 	// Block, when set, is the Sync block.
 	Block *types.Block
-	// Txs, when non-nil without Block, are the Sync block's transactions,
-	// none when empty.
-	Txs []types.Transaction
-	// Empty, without Block or Txs, has the sequencer build an empty Sync
-	// block; with none, it fills the block from the pool, empty in a late
-	// slot.
+	// Empty, without Block, has the sequencer build an empty Sync block;
+	// with neither, it fills the block from the pool, empty in a late slot.
 	Empty bool
 }
 
 // SyncSlotComposer composes the Sync blocks of a sequencer's slots.
 type SyncSlotComposer interface {
 	// ComposeSyncSlot answers for the Sync block on parent with timestamp
-	// ts, its batch aimed at L1 block target, zero for the next one
-	// available.
-	ComposeSyncSlot(ctx context.Context, parent *types.Header, ts, target uint64, mode Mode) Composed
+	// ts, its batch built on L1 block l1Parent and aimed at the next one,
+	// or in ModeEmpty at the next one available.
+	ComposeSyncSlot(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) Composed
 	// SyncCommitted takes the Sync block committed for the slot composed
 	// last, on the sequencer's goroutine before its next trigger and outside
 	// the follower's loop; the composer posts its batch here. The block's
@@ -130,10 +138,6 @@ type Committer interface {
 	// Insert makes blocks, the first a child of the head, the head, running
 	// hook when set. follower.ErrStaleParent reports a head that has moved.
 	Insert(ctx context.Context, blocks []*types.Block, hook follower.CommitHook) error
-	// Extend builds the block of inputs in on the head from exactly txs and
-	// makes it the head, running hook when set. follower.ErrStaleParent
-	// reports a head that has moved.
-	Extend(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction, hook follower.CommitHook) (*types.BlockWithReceipts, error)
 	// HeadBefore moves the head back to the parent of block and returns it;
 	// follower.ErrBelowSafe reports a block at or below the safe block,
 	// follower.ErrNotCanonical one another block has replaced.
@@ -181,10 +185,17 @@ type Config struct {
 	Announcements Announcements
 	// Composer, when set, composes the Sync blocks.
 	Composer SyncSlotComposer
+	// Builder, when set, asks composers for the other blocks; the sequencer
+	// builds a block itself from the pool when none gives one.
+	Builder BlockBuilder
 	// Held, when set, reports a transaction the composer holds: blocks take
 	// it only from the composer, though a replaced block returned it to the
 	// pool.
 	Held func(common.Hash) bool
+	// Refused, when set, reports a cross-chain transaction of a block a fork
+	// choice dropped, which no block on parent, of that number, carries
+	// within its window (deriver.RefusedBlocks).
+	Refused func(hash common.Hash, parent uint64) bool
 }
 
 // Sequencer produces an EEZ chain's blocks from the pool on the triggers of
@@ -199,6 +210,8 @@ type Sequencer struct {
 	now         func() time.Time
 	// offGrid counts consecutive Sync blocks skipped off the grid.
 	offGrid int
+	// fallbacks counts the blocks built since a composer's last.
+	fallbacks uint64
 	// replacing is a substitution whose sibling failed to build, kept in
 	// memory as the composer's recovery is.
 	replacing *replacement
@@ -321,7 +334,7 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 	}
 	c := s.cfg.Timing.Compose(head.Number.Uint64(), slot.Height, MaxCatchup)
 	s.logger.Info("[eez] Sync slot", "event", "eez.sequencer.sync_slot.composition", "head", head.Number.Uint64(), "height", slot.Height,
-		"time", slot.Time, "l1Head", slot.L1Head, "shape", c.Shape, "live", c.Live, "future", c.Future)
+		"time", slot.Time, "l1Head", slot.L1Head.Number, "shape", c.Shape, "live", c.Live, "future", c.Future)
 	s.statusMu.Lock()
 	s.status.SyncHeight = slot.Height
 	s.statusMu.Unlock()
@@ -332,12 +345,14 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 		if head, err = s.catchup(ctx, head, c.Live); err != nil {
 			return err
 		}
-		return s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head+1, ModeCatchup)
+		return s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head, ModeCatchup)
 	case Slot:
-		if head, err = s.produceN(ctx, Live, head, c.Live, true); err != nil || head == nil {
+		// Each block may wait its share of the time left to the Sync block's
+		// compose deadline.
+		if head, err = s.produceN(ctx, Live, head, c.Live, slot.Time, c.Future); err != nil || head == nil {
 			return err
 		}
-		if head, err = s.produceN(ctx, Future, head, c.Future, true); err != nil || head == nil {
+		if head, err = s.produceN(ctx, Future, head, c.Future, slot.Time, 0); err != nil || head == nil {
 			return err
 		}
 		if s.paused(head) {
@@ -349,13 +364,13 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 			s.offGridSkip("parent + L2 block time is not the slot's timestamp", "head", head.Number.Uint64(), "expected", next, "time", slot.Time)
 			return nil
 		}
-		mode, target := ModeSteady, slot.L1Head+1
+		mode := ModeSteady
 		if s.late(slot.Time) {
-			mode, target = ModeEmpty, 0
+			mode = ModeEmpty
 			s.logger.Warn("[eez] Sync slot too late for the next L1 block", "event", "eez.sequencer.sync_slot.deferred_late",
-				"height", slot.Height, "time", slot.Time, "l1Head", slot.L1Head)
+				"height", slot.Height, "time", slot.Time, "l1Head", slot.L1Head.Number)
 		}
-		return s.syncBlock(ctx, head, slot.Time, target, mode)
+		return s.syncBlock(ctx, head, slot.Time, slot.L1Head, mode)
 	}
 	return nil
 }
@@ -438,11 +453,11 @@ func (s *Sequencer) late(ts uint64) bool {
 // syncBlock commits the Sync block on parent: the composer's, else one from
 // the pool, empty when the composer asks or for a slot too late, and hands it
 // to the composer.
-func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts, target uint64, mode Mode) error {
+func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) error {
 	var answer Composed
 	c := s.cfg.Composer
 	if c != nil {
-		answer = c.ComposeSyncSlot(ctx, parent, ts, target, mode)
+		answer = c.ComposeSyncSlot(ctx, parent, ts, l1Parent, mode)
 	}
 	var (
 		sync *types.Header
@@ -451,9 +466,7 @@ func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts, tar
 	switch {
 	case answer.Block != nil:
 		sync, err = s.insert(ctx, Sync, answer.Block)
-	case len(answer.Txs) > 0:
-		sync, err = s.extend(ctx, Sync, parent, answer.Txs)
-	case answer.Txs != nil || answer.Empty || mode == ModeEmpty:
+	case answer.Empty || mode == ModeEmpty:
 		sync, err = s.build(ctx, Sync, parent, noTxns{})
 	default:
 		sync, err = s.produce(ctx, Sync, parent)
@@ -491,25 +504,72 @@ func (s *Sequencer) fill(ctx context.Context, kind Kind, parent *types.Header, s
 	return s.produce(ctx, kind, parent)
 }
 
-// produceN produces n blocks of kind on head and returns the new head; nil
-// when capped stops it.
-func (s *Sequencer) produceN(ctx context.Context, kind Kind, head *types.Header, n uint64, capped bool) (*types.Header, error) {
-	for range n {
-		if capped && s.paused(head) {
+// produceN produces n blocks of kind on head, followed by after more before
+// the Sync block at slot, and returns the new head; nil when the depth
+// pauses it.
+func (s *Sequencer) produceN(ctx context.Context, kind Kind, head *types.Header, n, slot, after uint64) (*types.Header, error) {
+	for i := range n {
+		if s.paused(head) {
 			return nil, nil
 		}
 		var err error
-		if head, err = s.produce(ctx, kind, head); err != nil {
+		share, ok := s.cfg.Timing.Share(s.now(), slot, n-i+after)
+		if head, err = s.compose(ctx, kind, head, share, ok); err != nil {
 			return nil, err
 		}
 	}
 	return head, nil
 }
 
-// produce builds the block of kind after parent from the pool.
+// produce builds the block of kind after parent: a composer's, else its own.
 func (s *Sequencer) produce(ctx context.Context, kind Kind, parent *types.Header) (*types.Header, error) {
+	return s.compose(ctx, kind, parent, 0, false)
+}
+
+// compose commits the block of kind after parent that a composer gives, else
+// one it builds from the pool. With bounded, a composer gets within, and
+// none is asked with less than MinTicket.
+func (s *Sequencer) compose(ctx context.Context, kind Kind, parent *types.Header, within time.Duration, bounded bool) (*types.Header, error) {
+	b := s.cfg.Builder
+	if b == nil {
+		return s.own(ctx, kind, parent)
+	}
+	if bounded && within < MinTicket {
+		head, err := s.own(ctx, kind, parent)
+		if err == nil {
+			s.logger.Info("[eez] too little time for a ticket, block built from the pool", "event", "eez.sequencer.block.built_without_ticket",
+				"kind", kind, "number", head.Number.Uint64(), "hash", head.Hash(), "givenMs", within.Milliseconds())
+		}
+		return head, err
+	}
+	block, err := b.Build(ctx, kind, parent, s.Inputs(parent).Time, within)
+	switch {
+	case err == nil:
+		s.fallbacks = 0
+		return s.insert(ctx, kind, block)
+	case !errors.Is(err, ErrComposerUnavailable):
+		return nil, err
+	}
+	head, ownErr := s.own(ctx, kind, parent)
+	if ownErr != nil {
+		return nil, ownErr
+	}
+	s.fallbacks++
+	lvl := log.LvlWarn
+	// A composer that misses a Sync trigger's shorter tickets but serves the
+	// other blocks stays under one slot's blocks.
+	if s.fallbacks >= s.cfg.Timing.K() {
+		lvl = log.LvlError
+	}
+	s.logger.Log(lvl, "[eez] no block from a composer, built from the pool", "event", "eez.sequencer.block.fallback",
+		"kind", kind, "number", head.Number.Uint64(), "hash", head.Hash(), "inARow", s.fallbacks, "reason", err)
+	return head, nil
+}
+
+// own builds the block of kind after parent from the pool.
+func (s *Sequencer) own(ctx context.Context, kind Kind, parent *types.Header) (*types.Header, error) {
 	txs := newPoolTxns(s.pool, parent.Hash(), s.cfg.DABudget, s.logger)
-	txs.held = s.cfg.Held
+	txs.held, txs.refused, txs.number = s.cfg.Held, s.cfg.Refused, parent.Number.Uint64()
 	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
 		return nil, err
 	}
@@ -521,18 +581,6 @@ func (s *Sequencer) build(ctx context.Context, kind Kind, parent *types.Header, 
 	in := s.Inputs(parent)
 	return s.commit(ctx, kind, in.Number, func(ctx context.Context, hook follower.CommitHook) (*types.Block, error) {
 		built, err := s.committer.Produce(ctx, in, txs, hook)
-		if err != nil {
-			return nil, err
-		}
-		return built.Block, nil
-	})
-}
-
-// extend builds the block of kind after parent from exactly txs.
-func (s *Sequencer) extend(ctx context.Context, kind Kind, parent *types.Header, txs []types.Transaction) (*types.Header, error) {
-	in := s.Inputs(parent)
-	return s.commit(ctx, kind, in.Number, func(ctx context.Context, hook follower.CommitHook) (*types.Block, error) {
-		built, err := s.committer.Extend(ctx, in, txs, hook)
 		if err != nil {
 			return nil, err
 		}

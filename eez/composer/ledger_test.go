@@ -207,7 +207,7 @@ func TestLedger(t *testing.T) {
 		l.Report(10, posting(0xa), watch, Settled, false)
 		require.False(t, l.ClaimPartial(p.Height, p.Post, []int{1}, false))
 		require.Empty(t, l.TakeFinalized(10, 0), "the audit does not release")
-		require.Equal(t, []int{1, 2}, l.ResolveBelowCursor(10))
+		require.Equal(t, []int{1, 2}, txsOf(l.ResolveBelowCursor(10)))
 		require.Len(t, l.TakeFinalized(10, 0), 1)
 	})
 	t.Run("a partial settlement waits for derivation", func(t *testing.T) {
@@ -264,7 +264,7 @@ func TestLedger(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa, 1, 2)
 		l.MarkSettled(10, posting(0xa))
-		require.Equal(t, []int{1, 2}, l.ResolveBelowCursor(10))
+		require.Equal(t, []int{1, 2}, txsOf(l.ResolveBelowCursor(10)))
 		require.Empty(t, l.ResolveBelowCursor(10))
 	})
 	t.Run("a reorg rolls out only settlements", func(t *testing.T) {
@@ -309,7 +309,7 @@ func TestLedger(t *testing.T) {
 		l.MarkSettledPartial(11, posting(0xc))
 		begin(l, 15, 0xb, 2)
 		require.Empty(t, l.TakeFinalized(12, 0), "the cursor releases it first")
-		require.Equal(t, []int{1}, l.ResolveBelowCursor(12))
+		require.Equal(t, []int{1}, txsOf(l.ResolveBelowCursor(12)))
 		final := l.TakeFinalized(12, 0)
 		require.Len(t, final, 1)
 		require.Equal(t, uint64(10), final[0].Height)
@@ -359,7 +359,7 @@ func TestLedgerInvariants(t *testing.T) {
 			case 3:
 				if gated {
 					cursor = gate
-					release(l.ResolveBelowCursor(cursor))
+					release(txsOf(l.ResolveBelowCursor(cursor)))
 					for {
 						p, ok := l.PartialToDispose(cursor)
 						if !ok {
@@ -402,4 +402,13 @@ func heightsOf(ps []Posted[int]) []uint64 {
 		out[i] = p.Height
 	}
 	return out
+}
+
+// txsOf returns the transactions of ps in order.
+func txsOf[T any](ps []Posted[T]) []T {
+	var txs []T
+	for _, p := range ps {
+		txs = append(txs, p.Txs...)
+	}
+	return txs
 }

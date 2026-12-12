@@ -255,6 +255,15 @@ func (c *L2Config) ValidateChain(cc *chain.Config) error {
 	return nil
 }
 
+// CheckGenesisGasLimit checks gasLimit, the L2 genesis block's, against
+// blockGasLimit: every block's gas limit is the genesis one.
+func (c *L2Config) CheckGenesisGasLimit(gasLimit uint64) error {
+	if gasLimit != c.BlockGasLimit {
+		return fmt.Errorf("%w: genesis gas limit %d, blockGasLimit %d", ErrInvalid, gasLimit, c.BlockGasLimit)
+	}
+	return nil
+}
+
 // CheckGenesis checks the genesis against the schedule: block 0, a whole
 // number of slots after the L1 reference, the reference prevRandao as
 // mixHash. Under v0.1 the reference precedes genesis by a slot at least,

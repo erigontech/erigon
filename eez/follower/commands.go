@@ -23,6 +23,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider"
 )
@@ -93,34 +94,40 @@ func (f *Follower) Produce(ctx context.Context, in deriver.HeaderInputs, txs txn
 	return built, err
 }
 
-// Extend builds the block of inputs in on the head from exactly txs, in
-// order, and makes it the head, running hook when set. A transaction the
-// block cannot take fails it; a head other than in's parent fails it with
-// ErrStaleParent.
-func (f *Follower) Extend(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction, hook CommitHook) (*types.BlockWithReceipts, error) {
+// Assemble builds the block of inputs in on the head from exactly txs, in
+// order, without committing it. A transaction the block cannot take fails
+// it; a head other than in's parent fails it with ErrStaleParent.
+func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 	var built *types.BlockWithReceipts
+	deadline, bounded := ctx.Deadline()
 	err := f.do(ctx, func(ctx context.Context) error {
+		// An assembly commits nothing: it ends at its caller's deadline.
+		if bounded {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		if err := f.requireHead(ctx, in.ParentHash); err != nil {
 			return err
 		}
-		parent, err := f.chain.Head(ctx)
-		if err != nil {
-			return err
-		}
-		safe, finalized, err := f.deriver.Anchors(ctx)
-		if err != nil {
-			return err
-		}
-		var committed func(*types.Header)
-		if hook != nil {
-			committed = hook()
-		}
-		if built, err = f.chain.Extend(ctx, parent, in, txs, safe, finalized); err == nil && committed != nil {
-			committed(built.Block.Header())
-		}
+		var err error
+		built, err = f.chain.Assemble(ctx, in, txs)
 		return err
 	})
 	return built, err
+}
+
+// Import stores block, a child of the head, and executes it without making
+// it the head, view reading its executed state. A block execution refuses
+// fails it with deriver.ErrRejected; a head other than its parent with
+// ErrStaleParent.
+func (f *Follower) Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error {
+	return f.do(ctx, func(ctx context.Context) error {
+		if err := f.requireHead(ctx, block.ParentHash()); err != nil {
+			return err
+		}
+		return f.chain.Import(ctx, block, view)
+	})
 }
 
 // Insert stores blocks, the first a child of the head, and makes the last

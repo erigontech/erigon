@@ -205,6 +205,10 @@ func (c *Client) exchange(ctx context.Context, a *attachment, id []byte, epoch u
 			}
 			p, err := next(lctx, i)
 			if err != nil {
+				// A recv awaiting an earlier reply fails with err, not a
+				// charged DeadlineExceeded.
+				err = &buildError{err}
+				a.end(err)
 				failed <- err
 				return
 			}
@@ -256,6 +260,12 @@ func (c *Client) exchange(ctx context.Context, a *attachment, id []byte, epoch u
 	}
 	return out, nil
 }
+
+// buildError is the client's failure to build a request, not the stream's.
+type buildError struct{ err error }
+
+func (e *buildError) Error() string { return e.err.Error() }
+func (e *buildError) Unwrap() error { return e.err }
 
 // ended is the cause of a stream ended by its request's end.
 func ended(ctx context.Context) error {
@@ -513,8 +523,9 @@ func (c *Client) reconcile(ctx context.Context, a *attachment, w *Window) (uint6
 	return target.number + 1, nil
 }
 
-// prove has the session validate w's blocks from from and finalize w.
-func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint64, settlement *provepb.SettlementInput) (outcome, error) {
+// prove has the session validate w's blocks from from and finalize w, by
+// start unless it is zero.
+func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint64, settlement *provepb.SettlementInput, start time.Time) (outcome, error) {
 	s := c.sess
 	if from <= w.To {
 		s.keep(from - 1)
@@ -526,8 +537,17 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 	if c.lockstep {
 		width = 1
 	}
+	// Between two requests the pipeline waits for the prover's replies: the
+	// prover's delay, not the node's.
+	var waited time.Duration
+	last := time.Now()
 	return c.exchange(ctx, a, s.id, s.epoch, width, n, func(ctx context.Context, i int) (*pending, error) {
+		waited += time.Since(last)
+		defer func() { last = time.Now() }()
 		if i == n-1 {
+			if late := time.Since(start) - waited; !start.IsZero() && late > 0 {
+				return nil, fmt.Errorf("%w: blocks ready %v past it", ErrTooLate, late.Round(time.Millisecond))
+			}
 			return &pending{frame: &provepb.ClientFrame{Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
 				FromBlock: w.From, ToBlock: w.To, TerminalHash: terminal[:], Settlement: settlement,
 			}}}, finalize: true}, nil
@@ -555,7 +575,7 @@ func (c *Client) prove(ctx context.Context, a *attachment, w *Window, from uint6
 // one at w's anchor and backfills w, the same request (control-RPC SPEC §1,
 // §4).
 // It returns the proof with the number of blocks it sent.
-func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput) (*provepb.Proof, uint64, error) {
+func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *provepb.SettlementInput, start time.Time) (*provepb.Proof, uint64, error) {
 	for tries := 0; ; tries++ {
 		kept := c.sess != nil && c.sess.live != nil && c.sess.rollupID == w.RollupID
 		a, began, err := c.attach(ctx, w.RollupID, w.Anchor)
@@ -566,9 +586,10 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 		from, err := c.reconcile(ctx, a, w)
 		var out outcome
 		if err == nil {
-			out, err = c.prove(ctx, a, w, from, settlement)
+			out, err = c.prove(ctx, a, w, from, settlement, start)
 		}
 		retry := tries < 3
+		_, unbuilt := errors.AsType[*buildError](err)
 		switch {
 		case errors.Is(err, errFallback) && !began && retry:
 			c.discard()
@@ -579,7 +600,7 @@ func (c *Client) proveOnSession(ctx context.Context, w *Window, settlement *prov
 			return nil, 0, err
 		// The stream the session kept had ended at the prover's end: the
 		// session resumes on a new one.
-		case err != nil && kept && a.replies == replies && ctx.Err() == nil && retry:
+		case err != nil && !unbuilt && kept && a.replies == replies && ctx.Err() == nil && retry:
 			c.drop(a)
 			continue
 		case err != nil:

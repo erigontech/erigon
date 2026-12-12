@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"regexp"
@@ -41,8 +42,13 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/compose"
+	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/post"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
@@ -102,6 +108,10 @@ type crossFixture struct {
 	key    *ecdsa.PrivateKey
 	pool   *HeldPool
 	c      *Composer
+	// maxTxs and maxGas bound the held transactions a Sync block takes and
+	// the gas of its posting.
+	maxTxs int
+	maxGas uint64
 	// witnesses, when set, replaces the window's store; rewound records
 	// the heads the composer moves back to.
 	witnesses Witnesses
@@ -115,7 +125,19 @@ type crossFixture struct {
 	escrow        *uint256.Int
 	// escrowAt records the L1 block the escrow was read at.
 	escrowAt common.Hash
+	// assembleErr, when set, fails the Sync block's assembly.
+	assembleErr error
+	// failAt, when set, fails the assembled Sync block's receipt at it.
+	failAt *int
+	// onAssemble, when set, runs as the Sync block is assembled.
+	onAssemble func()
+	// importErr, when set, fails the import of a rich Sync block.
+	importErr error
 }
+
+// l1Parent is the L1 block window 468's bundle is built on, as the
+// fixture's L1Hash names it.
+var l1Parent = sequencer.L1Ref{Number: 100, Hash: common.Hash{0x1, 100}}
 
 func newCrossFixture(t *testing.T) *crossFixture {
 	t.Helper()
@@ -172,21 +194,29 @@ func newCrossFixture(t *testing.T) *crossFixture {
 	f.registerL1Proxy(t, l2Stingy)
 	pre := w.pre
 	pre.Reader = &overlay{StateReader: w.pre.Reader, m: f.l2}
-	posterKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	poster := &testPoster{key: posterKey}
-	poster.tip.SetUint64(2)
-	// The posting buys its gas.
-	f.l1.m.fund(poster.From(), 1e18)
-	none := func() uint64 { return 0 }
-	f.c = New(Config{MaxGas: MaxPostBatchGas, Batcher: devnetBatcher(w.batch.ProofSystems[0])}, nil, nil, nil, poster, nil, none, none, none, nil, log.New())
-	t.Cleanup(f.c.Close)
-	f.c.CrossChain(&CrossChain{
+	f.maxTxs, f.maxGas = defaultMaxTxs, MaxPostBatchGas
+	f.c = NewComposer(devnetBatcher(w.batch.ProofSystems[0]), nil, func() uint64 { return 0 }, &CrossChain{
 		Pool: f.pool, L1: f.l1, L1Config: chain.TestChainOsakaConfig, Manager: protocol.EEZL2Address,
 		L1Hash: func(_ context.Context, n uint64) (common.Hash, error) { return common.Hash{0x1, byte(n)}, nil },
 		L2:     func(_ context.Context, _ *types.Header, read func(PreState) error) error { return read(pre) },
 		Header: func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
 			return types.CopyHeader(w.sync.Header()), nil
+		},
+		L1Head: func(context.Context) (*l1.Header, error) {
+			return &l1.Header{Number: l1Parent.Number, Hash: l1Parent.Hash}, nil
+		},
+		Assemble: func(_ context.Context, _ *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
+			if f.assembleErr != nil {
+				return nil, f.assembleErr
+			}
+			if f.onAssemble != nil {
+				f.onAssemble()
+			}
+			block, receipts := f.assembled(t, txs)
+			if f.failAt != nil {
+				receipts[*f.failAt].Status = types.ReceiptStatusFailed
+			}
+			return &types.BlockWithReceipts{Block: block, Receipts: receipts}, nil
 		},
 		L2Config: w.config, Engine: w.engine, Sync: w.ctx(),
 		Escrow: func(_ context.Context, block common.Hash) (*uint256.Int, error) {
@@ -196,7 +226,7 @@ func newCrossFixture(t *testing.T) *crossFixture {
 			}
 			return f.escrow, nil
 		},
-	})
+	}, log.New())
 	return f
 }
 
@@ -205,14 +235,19 @@ func newCrossFixture(t *testing.T) *crossFixture {
 func (f *crossFixture) compose(t *testing.T) *effects {
 	t.Helper()
 	sync := f.w.sync.Header()
-	return f.c.compose(t.Context(), sync.Number.Uint64(), sync, 101, targetTime)
+	return f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
+}
+
+// budget is the batch budget of window 468's rich Sync ticket.
+func (f *crossFixture) budget() *composepb.BatchBudget {
+	return syncBudget(f.maxTxs, f.maxGas, len(f.c.batcher.ProofSystems))
 }
 
 // windowGas is the posting's projection at the standard rate of window 468's
 // anchor-only batch over blocks, the cursor's child to an empty Sync block.
 func (f *crossFixture) windowGas(t *testing.T, blocks ...*types.Block) uint64 {
 	t.Helper()
-	b, err := windowBudget(f.c.cfg.Batcher, MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(f.w.sync.Header(), nil)))
+	b, err := windowBudget(f.c.batcher, len(f.c.batcher.ProofSystems), MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(f.w.sync.Header(), nil)))
 	require.NoError(t, err)
 	return b.projected
 }
@@ -404,7 +439,7 @@ func TestComposeWaitsOnANonceGap(t *testing.T) {
 	})
 	t.Run("others compose behind a full drain of it", func(t *testing.T) {
 		f := newCrossFixture(t)
-		f.c.x.MaxTxs = 2
+		f.maxTxs = 2
 		key, err := crypto.GenerateKey()
 		require.NoError(t, err)
 		f.l1.m.fund(crypto.PubkeyToAddress(key.PublicKey), 1e18)
@@ -438,7 +473,7 @@ func TestComposeStopsAtItsDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, 101, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget()))
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	require.Zero(t, trigger.Attempts)
 	require.Zero(t, trigger.Deferred)
@@ -469,7 +504,7 @@ func TestComposeDropsALateComposition(t *testing.T) {
 	}))
 	f.c.logger = l
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, 101, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget()))
 	require.Equal(t, []*Held{first, next}, f.pool.PopN(math.MaxInt))
 	f.pool.mu.Lock()
 	defer f.pool.mu.Unlock()
@@ -508,7 +543,7 @@ func TestComposeBoundsThePostingGas(t *testing.T) {
 		f := newCrossFixture(t)
 		first := f.hold(t, 0, f.call.Source, f.call.Data)
 		second := f.hold(t, 1, f.call.Source, f.call.Data)
-		f.c.cfg.MaxGas = drainMargin + f.windowGas(t) + f.deliveryCost(t)
+		f.maxGas = drainMargin + f.windowGas(t) + f.deliveryCost(t)
 		fx := f.compose(t)
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{first}, fx.held)
@@ -520,7 +555,7 @@ func TestComposeBoundsThePostingGas(t *testing.T) {
 		f := newCrossFixture(t)
 		f.hold(t, 0, f.call.Source, f.call.Data)
 		f.hold(t, 1, f.call.Source, f.call.Data)
-		f.c.cfg.MaxGas = drainMargin + f.windowGas(t) + f.deliveryCost(t) - 1
+		f.maxGas = drainMargin + f.windowGas(t) + f.deliveryCost(t) - 1
 		require.Nil(t, f.compose(t))
 		require.Zero(t, f.pool.Len())
 		f.pool.mu.Lock()
@@ -539,14 +574,14 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 	heavy := func(t *testing.T, f *crossFixture) (chain *testChain, window, alone uint64) {
 		chain = newTestChain(t, 8, 1, 2, 3, 4, 5, 6, 7, 8)
 		f.c.chain = chain
-		f.c.cfg.Batcher = &Batcher{RollupID: 1, ProofSystems: f.c.cfg.Batcher.ProofSystems, Signer: testSigner}
+		f.c.batcher = &Batcher{RollupID: 1, ProofSystems: f.c.batcher.ProofSystems, Signer: testSigner}
 		sync := types.CopyHeader(f.w.sync.Header())
 		sync.ParentHash = chain.blocks[8].Hash()
 		f.c.x.Header = func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
 			return types.CopyHeader(sync), nil
 		}
 		budget := func(blocks ...*types.Block) uint64 {
-			b, err := windowBudget(f.c.cfg.Batcher, MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(sync, nil)))
+			b, err := windowBudget(f.c.batcher, len(f.c.batcher.ProofSystems), MaxPostBatchGas, 0, append(blocks, types.NewBlockWithHeader(sync, nil)))
 			require.NoError(t, err)
 			return b.projected
 		}
@@ -556,13 +591,13 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 		f := newCrossFixture(t)
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		chain, window, alone := heavy(t, f)
-		f.c.cfg.MaxGas = drainMargin + window + f.deliveryCost(t) - 1
-		require.GreaterOrEqual(t, f.c.cfg.MaxGas, drainMargin+alone+f.deliveryCost(t), "room behind the Sync block alone")
+		f.maxGas = drainMargin + window + f.deliveryCost(t) - 1
+		require.GreaterOrEqual(t, f.maxGas, drainMargin+alone+f.deliveryCost(t), "room behind the Sync block alone")
 		return f, chain, trigger
 	}
 	t.Run("waits", func(t *testing.T) {
 		f, chain, trigger := setup(t)
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), 101, targetTime))
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.budget()))
 		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 		require.Equal(t, uint32(1), trigger.Deferred)
 		require.Zero(t, trigger.Attempts)
@@ -583,8 +618,8 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 		small := other.hold(t, 0, f.call.Source, f.call.Data)
 		chain, window, alone := heavy(t, f)
 		block := alone + f.deliveryCost(t) + drainMargin + f.gas + (window-alone)/2
-		f.l1.gasLimit, f.c.cfg.MaxGas = block*1024/1023, block-3
-		fx := f.c.compose(t.Context(), 0, chain.header(8), 101, targetTime)
+		f.l1.gasLimit, f.maxGas = block*1024/1023, block-3
+		fx := f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.budget())
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{small}, fx.held)
 		require.Equal(t, []*Held{first, next}, f.pool.PopN(math.MaxInt))
@@ -593,7 +628,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 	})
 	t.Run("those set aside count against the drain", func(t *testing.T) {
 		f := newCrossFixture(t)
-		f.c.x.MaxTxs = 2
+		f.maxTxs = 2
 		// Two senders' triggers of 10,000,000 gas the window has no room for,
 		// then one of 1,000,000 it has.
 		var big []*Held
@@ -608,15 +643,15 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 		small := f.hold(t, 0, f.call.Source, f.call.Data)
 		chain, window, alone := heavy(t, f)
 		block := alone + f.deliveryCost(t) + drainMargin + 10_000_000 + (window-alone)/2
-		f.l1.gasLimit, f.c.cfg.MaxGas = block*1024/1023, block-3
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), 101, targetTime), "two simulations, the drain's")
+		f.l1.gasLimit, f.maxGas = block*1024/1023, block-3
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.budget()), "two simulations, the drain's")
 		require.Equal(t, append(big, small), f.pool.PopN(math.MaxInt))
 		require.Equal(t, []uint32{1, 1, 0}, []uint32{big[0].Deferred, big[1].Deferred, small.Deferred})
 	})
 	t.Run("composes behind a lighter window", func(t *testing.T) {
 		f, chain, trigger := setup(t)
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), 101, targetTime))
-		fx := f.c.compose(t.Context(), 8, chain.header(8), 101, targetTime)
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.budget()))
+		fx := f.c.compose(t.Context(), 8, chain.header(8), l1Parent, targetTime, f.budget())
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{trigger}, fx.held)
 		require.Zero(t, trigger.Deferred)
@@ -624,7 +659,7 @@ func TestComposeWaitsForALighterWindow(t *testing.T) {
 	t.Run("a window that stays too heavy evicts it", func(t *testing.T) {
 		f, chain, trigger := setup(t)
 		trigger.Deferred = maxDeferrals - 1
-		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), 101, targetTime))
+		require.Nil(t, f.c.compose(t.Context(), 0, chain.header(8), l1Parent, targetTime, f.budget()))
 		require.Zero(t, f.pool.Len())
 		f.pool.mu.Lock()
 		defer f.pool.mu.Unlock()
@@ -641,7 +676,7 @@ func TestComposeFitsTheL1Block(t *testing.T) {
 	// limit has the bundle's block take about want, within 2, and the
 	// posting's gas limit fit it.
 	limit := func(f *crossFixture, want uint64) {
-		f.l1.gasLimit, f.c.cfg.MaxGas = want*1024/1023, want-3
+		f.l1.gasLimit, f.maxGas = want*1024/1023, want-3
 	}
 	t.Run("the rest waits", func(t *testing.T) {
 		f := newCrossFixture(t)
@@ -732,19 +767,34 @@ func TestUncommittedCompositionRequeues(t *testing.T) {
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		c, _, _, chain := f.poster(t, nil)
 		ts := f.w.sync.Time()
-		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady).Txs, 1)
-		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
-		require.Len(t, composed.Txs, 1, "composed again")
-		require.Equal(t, []*Held{trigger}, c.pending.fx.held)
+		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady).Block.Transactions(), 1)
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+		require.Len(t, composed.Block.Transactions(), 1, "composed again")
+		require.Equal(t, asBatchTxs(trigger), batchTxs(c.pending.re.txs))
 	})
 	t.Run("another block", func(t *testing.T) {
 		f := newCrossFixture(t)
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		c, _, _, chain := f.poster(t, nil)
-		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady).Txs, 1)
+		require.Len(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady).Block.Transactions(), 1)
 		c.SyncCommitted(t.Context(), chain[467].Header())
 		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 	})
+}
+
+// TestUnassembledCompositionWaits: a composition whose Sync block fails to
+// assemble waits uncharged; the composer's failure makes the slot's Sync
+// block a plain one, and the slot posts nothing.
+func TestUnassembledCompositionWaits(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	f.assembleErr = errors.New("assembly failed")
+	c, _, _, chain := f.poster(t, nil)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{}, composed)
+	require.Equal(t, emitNone, c.pending.kind)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
 }
 
 // TestComposeLeavesTheEvictedChains: a composition stopped after an
@@ -760,7 +810,7 @@ func TestComposeLeavesTheEvictedChains(t *testing.T) {
 	first := other.hold(t, 0, f.call.Source, f.call.Data)
 	second := other.hold(t, 1, f.call.Source, f.call.Data)
 	f.hold(t, 1, f.call.Source, f.call.Data)
-	f.c.cfg.MaxGas = drainMargin + 551_000 + 2*postBatchEntryGas - 1
+	f.maxGas = drainMargin + 551_000 + 2*postBatchEntryGas - 1
 	fx := f.compose(t)
 	require.NotNil(t, fx)
 	require.Equal(t, []*Held{first}, fx.held)
@@ -867,27 +917,24 @@ func (m missingAt) Get(ctx context.Context, n uint64, hash common.Hash) (json.Ra
 	return m.syncWitness.Get(ctx, n, hash)
 }
 
-// TestComposedSyncBlockWithoutAWitness: a composed Sync block missing its
-// witness fails uncharged and has its head moved back to rebuild it.
+// TestComposedSyncBlockWithoutAWitness: a rich Sync block whose import
+// recorded no witness is not posted, unproven and uncharged.
 func TestComposedSyncBlockWithoutAWitness(t *testing.T) {
 	f := newCrossFixture(t)
-	f.hold(t, 0, f.call.Source, f.call.Data)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	f.witnesses = missingAt{syncWitness{f.w.witness}, 468}
 	c, prover, _, chain := f.poster(t, nil)
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	sync := f.sealed(t, composed.Txs)
-	chain[sync.NumberU64()] = sync
-	c.SyncCommitted(t.Context(), sync.Header())
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
 	require.Empty(t, prover.proven)
-	require.Equal(t, []common.Hash{sync.ParentHash()}, f.rewound)
-	p, ok := c.ledger.TakeFailed(0)
-	require.True(t, ok)
-	require.True(t, p.SlotSkipped)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
 }
 
 // TestComposedSyncBlockFailureCharges: a composition the prover refuses,
-// or cannot prove within its retries, fails charged; one whose proof the
-// node stops or whose attestation the node cannot check fails uncharged.
+// or cannot prove within its retries, fails charged; one whose batch cannot
+// be built, whose proof the node stops or whose attestation the node cannot
+// check fails uncharged.
 func TestComposedSyncBlockFailureCharges(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -898,14 +945,12 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		unread bool
 		// witnesses, when set, is the witness store.
 		witnesses Witnesses
-		// rewound has the Sync block replaced after its first read.
-		rewound bool
-		skipped bool
+		skipped   bool
 	}{
 		{name: "a refused proof", err: status.Error(codes.InvalidArgument, "window refused")},
 		{name: "a batch the batcher refuses", rollup: 2},
 		{name: "a posting over its gas", maxGas: 900_000},
-		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down")},
+		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down"), skipped: true},
 		{name: "a proof past its deadline", err: status.Error(codes.DeadlineExceeded, "too late")},
 		{name: "a proof too late to start", err: prove.ErrTooLate, skipped: true},
 		{name: "a cancelled proof", err: status.Error(codes.Canceled, "stopping"), skipped: true},
@@ -914,37 +959,31 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		{name: "a malformed attestation", err: prove.ErrAttestation, skipped: true},
 		{name: "an anchor header unread", unread: true, skipped: true},
 		{name: "a witness that does not execute", witnesses: emptyWitness{}, skipped: true},
-		{name: "a Sync block rewound while posting", rewound: true, skipped: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCrossFixture(t)
-			f.hold(t, 0, f.call.Source, f.call.Data)
+			trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 			f.witnesses = c.witnesses
 			comp, prover, _, chain := f.poster(t, nil)
 			prover.err = c.err
-			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-			if c.maxGas != 0 {
-				comp.cfg.MaxGas = c.maxGas
+			// Once composed, before the settlement stages it.
+			f.onAssemble = func() {
+				if c.maxGas != 0 {
+					comp.cfg.MaxGas = c.maxGas
+				}
+				if c.rollup != 0 {
+					b := *comp.cfg.Batcher
+					b.RollupID = c.rollup
+					comp.cfg.Batcher = &b
+				}
+				if c.unread {
+					delete(chain, 462)
+				}
 			}
-			if c.rollup != 0 {
-				b := *comp.cfg.Batcher
-				b.RollupID = c.rollup
-				comp.cfg.Batcher = &b
-			}
-			if c.unread {
-				delete(chain, 462)
-			}
-			sync := f.sealed(t, composed.Txs)
-			chain[sync.NumberU64()] = sync
-			if c.rewound {
-				h := sync.Header()
-				h.Extra = []byte{1}
-				comp.chain = &rewinding{windowChain: chain, at: sync.NumberU64(), then: types.NewBlockWithHeader(h, nil)}
-			}
-			comp.SyncCommitted(t.Context(), sync.Header())
-			p, ok := comp.ledger.TakeFailed(0)
-			require.True(t, ok)
-			require.Equal(t, c.skipped, p.SlotSkipped)
+			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+			require.Equal(t, sequencer.Composed{Empty: true}, composed, "never committed")
+			require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+			require.Equal(t, !c.skipped, trigger.Attempts == 1)
 		})
 	}
 }
@@ -1045,21 +1084,26 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 			trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 			first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
 			comp, prover, _, chain := f.poster(t, nil)
-			lines := captureLogs(comp)
+			lines := captureLogs(&comp.logger)
 			prover.err = c.err(first, second, trigger)
-			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-			require.Len(t, composed.Txs, 5)
-			sync := f.sealed(t, composed.Txs)
-			chain[sync.NumberU64()] = sync
-			comp.SyncCommitted(t.Context(), sync.Header())
-			p, ok := comp.ledger.TakeFailed(0)
-			require.True(t, ok)
-			require.False(t, p.SlotSkipped)
+			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+			require.Equal(t, sequencer.Composed{Empty: true}, composed, "never committed")
+			require.Equal(t, emitAnchor, comp.pending.kind)
 			var want *Held
 			if c.want != nil {
 				want = c.want(first, second, trigger)
 			}
-			require.Equal(t, want, p.Culprit)
+			got := f.pool.PopN(math.MaxInt)
+			for _, tx := range []*Held{first, second, trigger} {
+				evicted := want != nil && tx.chainKey() == want.chainKey() && tx.Nonce >= want.Nonce
+				require.Equal(t, !evicted, slices.Contains(got, tx), "%x", tx.Hash)
+				if !evicted {
+					require.Equal(t, want == nil, tx.Attempts == 1, "%x charged only when none is named", tx.Hash)
+				}
+			}
+			f.c.local.mu.Lock()
+			require.Empty(t, f.c.local.answered)
+			f.c.local.mu.Unlock()
 			if c.event != "" {
 				require.Regexp(t, `EROR.*event=eez.composer.prover.`+c.event, lines.String())
 			} else {
@@ -1069,11 +1113,29 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 	}
 }
 
+// TestComposedSyncBlockRefusedEvictsItsCulprit: a refusal naming a culprit
+// evicts it with the rest of its nonce chain before any commit, the others
+// requeued uncharged and none left reserved.
+func TestComposedSyncBlockRefusedEvictsItsCulprit(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+	comp, prover, _, chain := f.poster(t, nil)
+	prover.err = &prove.RefusedError{Refused: prove.Refused{Outbound: true, Index: 1, Hash: first.Hash}, Status: status.New(codes.FailedPrecondition, "effect refused")}
+	composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	f.pool.mu.Lock()
+	require.Empty(t, f.pool.inFlight)
+	f.pool.mu.Unlock()
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts+first.Attempts+second.Attempts)
+}
+
 // TestEffectsCulprit: a refused inbound entry resolves to the held
 // transaction its delivery was made for, however many deliveries each made.
 func TestEffectsCulprit(t *testing.T) {
-	out, first, second := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2), held(addr(0xc), 0, Inbound, 3)
-	fx := &effects{held: []*Held{out, first, second}, outbound: make([]protocol.ExecutionEntry, 1), owners: []*Held{first, first, second}}
+	first, second := held(addr(0xb), 0, Inbound, 2), held(addr(0xc), 0, Inbound, 3)
+	re := &richEffects{fx: Effects{Outbound: make([]protocol.ExecutionEntry, 1)}, inboundOf: []common.Hash{first.Hash, first.Hash, second.Hash}}
 	batch := &protocol.ProofSystemBatch{}
 	for i := range 5 {
 		batch.Entries = append(batch.Entries, protocol.ExecutionEntry{
@@ -1100,11 +1162,11 @@ func TestEffectsCulprit(t *testing.T) {
 		{index: 3, hash: hash(4)},
 		{index: 5, hash: hash(4)},
 	} {
-		got, err := fx.culprit(prove.Refused{Index: c.index, Hash: c.hash}, nil, batch)
+		got, err := re.culprit(prove.Refused{Index: c.index, Hash: c.hash}, batch)
 		switch {
 		case c.want != nil:
 			require.NoError(t, err, "entry %d", c.index)
-			require.Same(t, c.want, got, "entry %d", c.index)
+			require.Equal(t, c.want.Hash, got, "entry %d", c.index)
 		case c.err != nil:
 			require.ErrorIs(t, err, c.err, "entry %d", c.index)
 		default:
@@ -1115,8 +1177,8 @@ func TestEffectsCulprit(t *testing.T) {
 }
 
 // TestComposedEntriesNameTheirTrigger: a trigger making two deliveries owns
-// both of their entries in the batch, the next trigger the entry after
-// them; each resolves by its index and hash.
+// both of their entries in the batch, in one composition, the next trigger
+// the entry after them; each resolves by its index and hash.
 func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	f := newCrossFixture(t)
 	f.l2.deploy(l2Sink, []byte{0x60, 0x20, 0x5f, 0xf3})
@@ -1128,7 +1190,7 @@ func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	f.l1.m.deploy(f.call.Source, slices.Concat([]byte{0x36, 0x15, 0x60, skip, 0x57}, forwarded, []byte{0x5b}, callTo(sink), []byte{0x60, 0x20, 0x5f, 0xf3}))
 	first := f.hold(t, 0, f.call.Source, f.call.Data)
 	second := f.hold(t, 1, f.call.Source, nil)
-	lines := captureLogs(f.c)
+	lines := captureLogs(&f.c.logger)
 	fx := f.compose(t)
 	require.NotNil(t, fx, lines.String())
 	owners := []*Held{first, first, second}
@@ -1139,13 +1201,18 @@ func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	for _, d := range fx.deliveries {
 		batch.Entries = append(batch.Entries, inboundEntry(d.Sidecar))
 	}
+	rich, err := fx.richBlock(f.sealed(t, fx.txs), 1)
+	require.NoError(t, err)
+	require.Len(t, rich.Compositions, 2)
+	re, err := readRich(rich, 1)
+	require.NoError(t, err)
 	for i, want := range owners {
 		index := 1 + len(fx.outbound) + i
 		h, err := protocol.ExecutionEntryHash(&batch.Entries[index])
 		require.NoError(t, err)
-		got, err := fx.culprit(prove.Refused{Index: uint32(index), Hash: h}, nil, batch)
+		got, err := re.culprit(prove.Refused{Index: uint32(index), Hash: h}, batch)
 		require.NoError(t, err, "entry %d", index)
-		require.Same(t, want, got, "entry %d", index)
+		require.Equal(t, want.Hash, got, "entry %d", index)
 	}
 }
 
@@ -1210,10 +1277,10 @@ func TestComposedWindowPosts(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
 	c, prover, poster, chain := f.poster(t, nil)
-	lines := captureLogs(c)
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 5)
-	sync := f.sealed(t, composed.Txs)
+	lines := captureLogs(&c.logger)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Len(t, composed.Block.Transactions(), 5)
+	sync := composed.Block
 	require.Equal(t, f.w.sync.Hash(), sync.Hash())
 	chain[sync.NumberU64()] = sync
 	c.SyncCommitted(t.Context(), sync.Header())
@@ -1244,7 +1311,7 @@ func TestComposedWindowPosts(t *testing.T) {
 	e := c.ledger.entries[sync.NumberU64()]
 	c.ledger.mu.Unlock()
 	require.NotNil(t, e)
-	require.Equal(t, []*Held{first, second, trigger}, e.Txs)
+	require.Equal(t, asBatchTxs(first, second, trigger), e.Txs)
 }
 
 // TestComposeOutboundRefuses: an outbound transaction that cannot compose
@@ -1305,21 +1372,9 @@ func TestComposeOutboundRefuses(t *testing.T) {
 func TestComposeOutboundBoundsThePostingGas(t *testing.T) {
 	f := newCrossFixture(t)
 	f.holdOutbound(t, 0)
-	f.c.cfg.MaxGas = drainMargin + 551_000 + postBatchEntryGas
+	f.maxGas = drainMargin + 551_000 + postBatchEntryGas
 	require.Nil(t, f.compose(t))
 	require.Zero(t, f.pool.Len())
-}
-
-// TestComposeAfterThePosting: a trigger the poster signed composes on the
-// nonce after its posting's, though no outbound call opened the posting.
-func TestComposeAfterThePosting(t *testing.T) {
-	f := newCrossFixture(t)
-	poster := *f
-	poster.key = f.c.poster.(*testPoster).key
-	trigger := poster.holdOn(t, 1, 1, f.call.Source, f.call.Data)
-	fx := f.compose(t)
-	require.NotNil(t, fx)
-	require.Equal(t, []*Held{trigger}, fx.held)
 }
 
 // TestComposeOutboundPastTheDeadlineWaits: an outbound transaction whose
@@ -1336,7 +1391,7 @@ func TestComposeOutboundPastTheDeadlineWaits(t *testing.T) {
 	}
 	h := f.holdOut(t, 0, outboundProxies[1], 7, nil)
 	sync := f.w.sync.Header()
-	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, 101, targetTime))
+	require.Nil(t, f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget()))
 	require.Equal(t, []*Held{h}, f.pool.PopN(math.MaxInt), "not evicted")
 	require.Zero(t, h.Attempts)
 }
@@ -1425,8 +1480,8 @@ func TestComposeKeepsEachReturn(t *testing.T) {
 }
 
 // TestComposeOutboundSharesThePosting: a slot's outbound calls run on L1 as
-// the posting runs them, in one transaction from the poster at its price:
-// transient storage carries from one call to the next.
+// the posting runs them, in one transaction: transient storage carries from
+// one call to the next. Each is a fee-free call from the manager.
 func TestComposeOutboundSharesThePosting(t *testing.T) {
 	f := newCrossFixture(t)
 	f.holdOut(t, 0, tcounterProxy, 0, nil)
@@ -1438,9 +1493,7 @@ func TestComposeOutboundSharesThePosting(t *testing.T) {
 	for i := range 2 {
 		require.Equal(t, num(uint64(i)), fx.outbound[i].ReturnData, "count %d", i)
 	}
-	poster := f.c.poster.(*testPoster)
-	// The anchor's child has a base fee of 1.
-	require.Equal(t, slices.Concat(word(poster.From()), num(3)), fx.outbound[2].ReturnData)
+	require.Equal(t, slices.Concat(word(protocol.EEZL2Address), num(0)), fx.outbound[2].ReturnData)
 }
 
 // TestComposeUndoesARefusedTransactionOnL1: what a refused outbound
@@ -1468,74 +1521,78 @@ func TestComposeEvictsAnUndecodableTransaction(t *testing.T) {
 }
 
 // TestComposedWindowCountsTargetGas: a posting whose outbound calls take it
-// over its gas limit on L1 fails, charged.
+// over its gas limit on L1 is not posted, uncharged.
 func TestComposedWindowCountsTargetGas(t *testing.T) {
 	mined := *loadSyncWindow(t).batch
 	mined.BlockNumber = protocol.LiveBlockNumber
+	hold := func(f *crossFixture) []*Held {
+		return []*Held{f.hold(t, 0, f.call.Source, f.call.Data), f.holdOutbound(t, 0), f.holdOutbound(t, 1)}
+	}
+	twin := newCrossFixture(t)
+	hold(twin)
+	fx := twin.compose(t)
+	require.NotZero(t, fx.targetGas)
+	posting, err := postingGas(&mined, fx.targetGas)
+	require.NoError(t, err)
 	for _, over := range []bool{false, true} {
 		f := newCrossFixture(t)
-		f.hold(t, 0, f.call.Source, f.call.Data)
-		f.holdOutbound(t, 0)
-		f.holdOutbound(t, 1)
+		txs := hold(f)
 		c, prover, _, chain := f.poster(t, nil)
-		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-		require.NotZero(t, c.pending.fx.targetGas)
-		posting, err := postingGas(&mined, c.pending.fx.targetGas)
-		require.NoError(t, err)
-		c.cfg.MaxGas = posting
-		if over {
-			c.cfg.MaxGas--
+		f.onAssemble = func() {
+			c.cfg.MaxGas = posting
+			if over {
+				c.cfg.MaxGas--
+			}
 		}
-		sync := f.sealed(t, composed.Txs)
-		chain[sync.NumberU64()] = sync
-		c.SyncCommitted(t.Context(), sync.Header())
-		p, failed := c.ledger.TakeFailed(0)
-		require.Equal(t, over, failed)
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+		require.Equal(t, over, composed.Block == nil)
 		require.Equal(t, over, len(prover.proven) == 0)
 		if over {
-			require.False(t, p.SlotSkipped)
+			for _, tx := range txs {
+				require.Equal(t, uint32(1), tx.Attempts, "charged: every attempt would be over")
+			}
 		}
 	}
 }
 
-// TestSyncCommittedKeepsItsOutbound: the outbound transactions of a
-// committed Sync block stay the composer's once evicted: a replacement of
-// the block returns them to the rollup's pool. Those of a Sync block not
-// committed do not.
+// TestSyncCommittedKeepsItsOutbound: the outbound transactions of a staged
+// Sync block, which commits next, stay the composer's once evicted: a
+// replacement of the block returns them to the rollup's pool. Those of a
+// composition never staged do not.
 func TestSyncCommittedKeepsItsOutbound(t *testing.T) {
-	for _, committed := range []bool{false, true} {
+	for _, staged := range []bool{false, true} {
 		f := newCrossFixture(t)
 		out := f.holdOutbound(t, 0)
-		c, _, _, chain := f.poster(t, nil)
-		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-		require.Len(t, composed.Txs, 2)
-		if committed {
-			sync := f.sealed(t, composed.Txs)
-			chain[sync.NumberU64()] = sync
-			c.SyncCommitted(t.Context(), sync.Header())
+		c, prover, _, chain := f.poster(t, nil)
+		if !staged {
+			prover.err = status.Error(codes.InvalidArgument, "window refused")
 		}
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+		require.Equal(t, staged, composed.Block != nil)
 		f.pool.Evict(out.Sender, Outbound, out.Nonce)
-		require.Equal(t, committed, f.pool.Holds(out.Hash), "committed %v", committed)
+		require.Equal(t, staged, f.pool.Holds(out.Hash), "staged %v", staged)
 	}
 }
 
 // TestComposedOutboundRecoveredStaysHeld: the outbound transaction of a
-// committed Sync block whose batch failed, requeued, stays the composer's
+// committed Sync block whose bundle failed, requeued, stays the composer's
 // once a replacement takes its place: the Sync block's replacement returns
 // it to the rollup's pool.
 func TestComposedOutboundRecoveredStaysHeld(t *testing.T) {
 	f := newCrossFixture(t)
 	out := f.holdOutbound(t, 0)
-	comp, prover, _, chain := f.poster(t, nil)
-	comp.Recover(f.pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
-	prover.err = status.Error(codes.InvalidArgument, "window refused")
-	composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 2)
-	sync := f.sealed(t, composed.Txs)
+	comp, _, poster, chain := f.poster(t, nil)
+	comp.Recover(func(context.Context, *types.Header) (*types.Header, error) { return nil, nil })
+	poster.fail(fmt.Errorf("%w: simulation reverted", post.ErrBundleRefused))
+	composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Len(t, composed.Block.Transactions(), 2)
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	comp.SyncCommitted(t.Context(), sync.Header())
-	comp.RecoverFailed(t.Context())
-	require.Equal(t, 1, f.pool.Len(), "requeued")
+	require.Eventually(t, func() bool {
+		comp.RecoverFailed(t.Context())
+		return f.pool.Len() == 1
+	}, 5*time.Second, time.Millisecond, "requeued")
 	replacement := &Held{Raw: []byte{1}, Hash: common.Hash{0xee}, Sender: out.Sender, Nonce: out.Nonce, Direction: Outbound}
 	replacement.MaxFee.Mul(&out.MaxFee, uint256.NewInt(2))
 	replacement.Tip.Mul(&out.Tip, uint256.NewInt(2))
@@ -1620,6 +1677,13 @@ func (s syncWitness) Get(context.Context, uint64, common.Hash) (json.RawMessage,
 // sealed returns the sibling of window 468's Sync block that carries txs.
 func (f *crossFixture) sealed(t *testing.T, txs []types.Transaction) *types.Block {
 	t.Helper()
+	block, _ := f.assembled(t, txs)
+	return block
+}
+
+// assembled is sealed with the block's receipts.
+func (f *crossFixture) assembled(t *testing.T, txs []types.Transaction) (*types.Block, types.Receipts) {
+	t.Helper()
 	d, err := NewDraft(f.w.config, f.w.engine, f.w.sync.Header(), f.w.pre)
 	require.NoError(t, err)
 	for _, tx := range txs {
@@ -1635,12 +1699,16 @@ func (f *crossFixture) sealed(t *testing.T, txs []types.Transaction) *types.Bloc
 	require.NoError(t, err)
 	sealed := types.CopyHeader(h)
 	sealed.Root = res.StateRoot
-	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil)
+	receipts := make(types.Receipts, len(d.Receipts()))
+	for i, r := range d.Receipts() {
+		receipts[i] = r.Copy()
+	}
+	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil), receipts
 }
 
-// poster returns a composer of the window's chain, cursor at its first
+// poster returns a settlement of the window's chain, cursor at its first
 // block's parent, with sync as its Sync block when set.
-func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *testProver, *testPoster, windowChain) {
+func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Settlement, *testProver, *testPoster, windowChain) {
 	t.Helper()
 	fw, err := testfixtures.LoadWindow("captured-devnet-window-468")
 	require.NoError(t, err)
@@ -1665,8 +1733,10 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *test
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	prover, poster := &testProver{}, &testPoster{key: key}
-	f.l1.m.fund(poster.From(), 1e18)
-	cfg := Config{Batcher: devnetBatcher(f.w.batch.ProofSystems[0]), K: 6, MaxBlocks: 300, MaxGas: MaxPostBatchGas, Proof: time.Second, Slack: 100 * time.Millisecond}
+	cfg := Config{
+		Batcher: devnetBatcher(f.w.batch.ProofSystems[0]), K: 6, MaxBlocks: 300, MaxGas: MaxPostBatchGas, Proof: time.Second, Slack: 100 * time.Millisecond,
+		MaxTxs: f.maxTxs, L2Config: f.w.config, Engine: f.w.engine,
+	}
 	obs := &Observer{Node: quiet{}, RollupID: 1, EEZ: eezL1, Every: time.Millisecond, Logger: log.New()}
 	var witnesses Witnesses = syncWitness{f.w.witness}
 	if f.witnesses != nil {
@@ -1676,11 +1746,13 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Composer, *test
 		f.rewound = append(f.rewound, hash)
 		return nil
 	}
-	c := New(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, func() uint64 { return 0 }, headTo, log.New())
+	c := NewSettlement(cfg, chain, witnesses, prover, poster, obs, func() uint64 { return 462 }, func() uint64 { return 0 }, func() uint64 { return 0 }, headTo, log.New())
 	t.Cleanup(c.Close)
 	// The window's slot is a minute away.
 	c.now = func() time.Time { return time.Unix(int64(f.w.sync.Time())-60, 0) }
-	c.CrossChain(f.c.x)
+	f.c.chain = chain
+	c.ComposeWith(f.c)
+	c.ImportWith(func(context.Context, *types.Block) error { return f.importErr })
 	return c, prover, poster, chain
 }
 
@@ -1689,10 +1761,10 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, poster, chain := f.poster(t, nil)
 	ts := f.w.sync.Time()
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
-	fx := c.pending.fx
-	sync := f.sealed(t, composed.Txs)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Len(t, composed.Block.Transactions(), 1)
+	inbound := c.pending.re.fx.Inbound
+	sync := composed.Block
 	chain[sync.NumberU64()] = sync
 	target := post.Target{Block: 101, Time: ts}
 	c.SyncCommitted(t.Context(), sync.Header())
@@ -1708,7 +1780,7 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	require.Len(t, p.batch.Entries, 2)
 	require.Equal(t, sync.Hash(), p.batch.Entries[1].RollupUpdates[0].NewRoot)
 	require.Equal(t, f.output, p.batch.Entries[1].ReturnData)
-	require.Equal(t, fx.deliveries[0].Sidecar.ProxyEntryHash, p.batch.Entries[1].ProxyEntryHash)
+	require.Equal(t, inbound[0].ProxyEntryHash, p.batch.Entries[1].ProxyEntryHash)
 	require.Equal(t, uint64(1), p.batch.ImmediateEntryCount.Uint64())
 
 	bundles := func() [][]common.Hash {
@@ -1723,7 +1795,7 @@ func TestComposedSyncBlockPosts(t *testing.T) {
 	e := c.ledger.entries[sync.NumberU64()]
 	c.ledger.mu.Unlock()
 	require.NotNil(t, e)
-	require.Equal(t, []*Held{trigger}, e.Txs)
+	require.Equal(t, asBatchTxs(trigger), e.Txs)
 }
 
 // TestComposedSyncBlockWithinTheGasLimit: across gas limits around a window
@@ -1741,7 +1813,7 @@ func TestComposedSyncBlockWithinTheGasLimit(t *testing.T) {
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 		c, prover, _, chain := f.poster(t, nil)
 		c.cfg.MaxGas = drainMargin + seed + extra
-		got := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
+		got := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
 		if got.Empty {
 			require.Less(t, extra, one, "max gas %d", c.cfg.MaxGas)
 			require.Zero(t, trigger.Attempts)
@@ -1753,7 +1825,7 @@ func TestComposedSyncBlockWithinTheGasLimit(t *testing.T) {
 			continue
 		}
 		composed++
-		sync := f.sealed(t, got.Txs)
+		sync := got.Block
 		chain[sync.NumberU64()] = sync
 		c.SyncCommitted(t.Context(), sync.Header())
 		require.Len(t, prover.proven, 1, "max gas %d: posted within it", c.cfg.MaxGas)
@@ -1761,36 +1833,151 @@ func TestComposedSyncBlockWithinTheGasLimit(t *testing.T) {
 	require.NotZero(t, composed)
 }
 
-func TestComposedSyncBlockMismatch(t *testing.T) {
+// TestRichSyncBlockProvenBeforeCommit: a rich Sync block is proven and its
+// posting signed and staged before the sequencer commits it; its bundle is
+// sent once it commits.
+func TestRichSyncBlockProvenBeforeCommit(t *testing.T) {
 	f := newCrossFixture(t)
-	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-	fx := f.compose(t)
-	require.NotNil(t, fx)
-	c, prover, _, _ := f.poster(t, f.w.sync)
-	c.pending = emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: f.w.sync.Time()}, fx: fx}
-	c.SyncCommitted(t.Context(), f.w.sync.Header())
-	require.Empty(t, prover.proven)
-	failed, ok := c.ledger.TakeFailed(0)
-	require.True(t, ok, "the batch fails, for recovery to replace the block")
-	require.Equal(t, []*Held{trigger}, failed.Txs)
-	require.True(t, failed.SlotSkipped, "not the transactions' fault")
+	f.hold(t, 0, f.call.Source, f.call.Data)
+	c, prover, poster, chain := f.poster(t, nil)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.NotNil(t, composed.Block)
+	require.Len(t, prover.proven, 1, "proven before its commit")
+	poster.mu.Lock()
+	require.Zero(t, poster.sends, "nothing sent before its commit")
+	post := poster.txs[0].Hash()
+	poster.mu.Unlock()
+	f.c.local.mu.Lock()
+	require.Equal(t, uint64(468), f.c.local.staged[post])
+	f.c.local.mu.Unlock()
+	chain[468] = composed.Block
+	c.SyncCommitted(t.Context(), composed.Block.Header())
+	require.Eventually(t, func() bool {
+		poster.mu.Lock()
+		defer poster.mu.Unlock()
+		return poster.sends == 1
+	}, 5*time.Second, time.Millisecond)
+	require.True(t, c.ledger.Posts(468, post))
 }
 
-// TestComposedSyncBlockOfOtherTransactions: a committed block of the
-// composition's shape but other transactions is not posted.
-func TestComposedSyncBlockOfOtherTransactions(t *testing.T) {
+// TestStagedBlockNotCommittedWithholdsBundle: a staged Sync block the next
+// slot finds uncommitted never has its bundle sent: its batch is disposed of,
+// its transactions requeued uncharged.
+func TestStagedBlockNotCommittedWithholdsBundle(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, poster, chain := f.poster(t, nil)
+	require.NotNil(t, c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady).Block)
+	c.abandon()
+	require.Zero(t, poster.sends)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
+	f.c.local.mu.Lock()
+	defer f.c.local.mu.Unlock()
+	require.Empty(t, f.c.local.answered)
+}
+
+// TestRichSyncBlockImportRefused: a rich Sync block the node refuses to
+// import is refused unproven, its transactions charged; one the node fails
+// to import otherwise requeues them uncharged.
+func TestRichSyncBlockImportRefused(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		f := newCrossFixture(t)
+		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+		f.importErr = errors.New("node busy")
+		if refused {
+			f.importErr = fmt.Errorf("%w: bad block", deriver.ErrRejected)
+		}
+		c, prover, _, chain := f.poster(t, nil)
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+		require.Equal(t, sequencer.Composed{Empty: true}, composed)
+		require.Empty(t, prover.proven)
+		require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+		require.Equal(t, refused, trigger.Attempts == 1)
+	}
+}
+
+// offering is a composer that offers its first rich Sync block again, once,
+// in place of a refused one, and records the outcomes it is sent.
+type offering struct {
+	compose.Composer
+	first    *composepb.RichSyncBlock
+	outcomes []string
+}
+
+func (o *offering) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	a := o.Composer.Ticket(ctx, t)
+	o.first = a.GetRich()
+	return a
+}
+
+func (o *offering) Outcome(out *composepb.Outcome) *composepb.RichSyncBlock {
+	o.outcomes = append(o.outcomes, fmt.Sprintf("%T", out.GetKind()))
+	o.Composer.Outcome(out)
+	if len(o.outcomes) == 1 {
+		return o.first
+	}
+	return nil
+}
+
+// TestRichSyncBlockOfferedInPlace: the rich Sync block a composer offers in
+// place of a refused one is staged next, and answers the slot.
+func TestRichSyncBlockOfferedInPlace(t *testing.T) {
 	f := newCrossFixture(t)
 	f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
-	sync := f.sealed(t, composed.Txs)
-	chain[sync.NumberU64()] = sync
-	c.pending.fx.txs = []types.Transaction{f.w.sync.Transactions()[0]}
-	c.SyncCommitted(t.Context(), sync.Header())
-	require.Empty(t, prover.proven)
+	offer := &offering{Composer: f.c}
+	c.ComposeWith(offer)
+	imports := 0
+	c.ImportWith(func(context.Context, *types.Block) error {
+		if imports++; imports == 1 {
+			return fmt.Errorf("%w: bad block", deriver.ErrRejected)
+		}
+		return nil
+	})
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.NotNil(t, composed.Block)
+	require.Equal(t, richHash(offer.first), composed.Block.Hash())
+	require.Equal(t, []string{"*composepb.Outcome_BlockRefused", "*composepb.Outcome_Staged"}, offer.outcomes)
+	require.Len(t, prover.proven, 1)
+	require.Equal(t, emitEffects, c.pending.kind)
+}
+
+// TestComposedSyncBlockMismatch: a staged Sync block another block took
+// the place of is never posted: its batch is disposed of, its transactions
+// requeued uncharged.
+func TestComposedSyncBlockMismatch(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, poster, chain := f.poster(t, nil)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.NotNil(t, composed.Block)
+	other := types.CopyHeader(composed.Block.Header())
+	other.Extra = []byte{1}
+	c.SyncCommitted(t.Context(), other)
+	require.Zero(t, poster.sends)
+	_, failed := c.ledger.TakeFailed(0)
+	require.False(t, failed)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
+}
+
+// TestComposedSyncBlockOfOtherTransactions: a committed block of the
+// composition's shape but other transactions is not the staged one: no
+// bundle is sent.
+func TestComposedSyncBlockOfOtherTransactions(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, poster, chain := f.poster(t, nil)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Len(t, composed.Block.Transactions(), 1)
+	other := f.sealed(t, []types.Transaction{f.w.sync.Transactions()[0]})
+	chain[other.NumberU64()] = other
+	c.SyncCommitted(t.Context(), other.Header())
+	require.Zero(t, poster.sends)
 	_, ok := c.ledger.TakeFailed(0)
-	require.True(t, ok)
+	require.False(t, ok)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 }
 
 // TestComposeOnlySteadySlots: a catch-up slot carries no effects.
@@ -1798,9 +1985,161 @@ func TestComposeOnlySteadySlots(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, _, _, chain := f.poster(t, nil)
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeCatchup)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeCatchup)
 	require.Equal(t, sequencer.Composed{Empty: true}, composed)
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+}
+
+// ticketed records the tickets its composer is asked.
+type ticketed struct {
+	compose.Composer
+	tickets []*composepb.Ticket
+}
+
+func (r *ticketed) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	r.tickets = append(r.tickets, t)
+	return r.Composer.Ticket(ctx, t)
+}
+
+// TestTicketCarriesTheSlot: a steady slot's rich Sync ticket names its
+// parent and timestamp, the L1 parent, the exact target, the batch budget
+// and the cursor, its time left reaching the Sync block's compose deadline,
+// 200 ms before the proof start.
+func TestTicketCarriesTheSlot(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	asked := &ticketed{Composer: f.c}
+	c.ComposeWith(asked)
+	ts := f.w.sync.Time()
+	parent := chain[467].Header()
+	c.ComposeSyncSlot(t.Context(), parent, ts, l1Parent, sequencer.ModeSteady)
+	require.Len(t, asked.tickets, 1)
+	tk := asked.tickets[0]
+	require.Equal(t, uint64(1), tk.GetId())
+	require.Equal(t, func() []byte { h := parent.Hash(); return h[:] }(), tk.GetParent().GetHash())
+	require.Equal(t, uint64(467), tk.GetParent().GetNumber())
+	require.Equal(t, ts, tk.GetTimestamp())
+	s := tk.GetSync()
+	require.Equal(t, l1Parent.Hash[:], s.GetL1Parent().GetHash())
+	require.Equal(t, [2]uint64{101, ts}, [2]uint64{s.GetTarget().GetExact().GetBlock(), s.GetTarget().GetExact().GetTimestamp()})
+	require.Equal(t, uint64(462), s.GetCursor())
+	b := s.GetBudget()
+	require.Equal(t, [3]uint64{uint64(c.cfg.MaxTxs), c.cfg.MaxGas, uint64(len(c.cfg.Batcher.ProofSystems))}, [3]uint64{b.GetMaxUserTxs(), b.GetMaxGas(), b.GetAttesters()})
+	require.NotNil(t, b.GetCalldata())
+	require.Equal(t, uint64(60_000-100-1_000-200), tk.GetTimeLeftMs())
+}
+
+// TestNoTicketUnderMinTicket: a slot with under 100 ms to its Sync block's
+// compose deadline issues no rich Sync ticket, its held transactions left
+// queued, and posts its anchor; with 100 ms it issues one.
+func TestNoTicketUnderMinTicket(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	asked := &ticketed{Composer: f.c}
+	c.ComposeWith(asked)
+	lines := captureLogs(&c.logger)
+	ts := f.w.sync.Time()
+	deadline := time.Unix(int64(ts), 0).Add(-c.cfg.Slack - c.cfg.Proof - sequencer.SyncPrepareMargin)
+	c.now = func() time.Time { return deadline.Add(-sequencer.MinTicket + time.Millisecond) }
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Empty(t, asked.tickets)
+	require.Equal(t, emitAnchor, c.pending.kind)
+	require.Contains(t, lines.String(), "event=eez.sequencer.composer.unavailable")
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+
+	c.now = func() time.Time { return deadline.Add(-sequencer.MinTicket) }
+	c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Len(t, asked.tickets, 1)
+	require.Equal(t, uint64(sequencer.MinTicket.Milliseconds()), asked.tickets[0].GetTimeLeftMs())
+}
+
+// TestTicketBudgetBoundsTheDrain: the drain takes at most the ticket's
+// max_user_txs, the rest left queued.
+func TestTicketBudgetBoundsTheDrain(t *testing.T) {
+	f := newCrossFixture(t)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, time.Minute)
+	one := uint64(1)
+	tk.GetSync().GetBudget().MaxUserTxs = &one
+	rich := f.c.Ticket(t.Context(), tk).GetRich()
+	require.NotNil(t, rich)
+	require.Len(t, rich.GetTxs(), 1)
+	require.Equal(t, first.Hash[:], rich.GetTxs()[0].GetHash())
+	require.Equal(t, []*Held{second}, f.pool.PopN(math.MaxInt))
+}
+
+// TestTicketAnswers: nothing when no held transaction composes; failed for
+// a ticket the composer does not compose, or naming another parent.
+func TestTicketAnswers(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	sync := func() *composepb.Ticket {
+		return c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, time.Minute)
+	}
+	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing())
+	live := sync()
+	live.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
+	require.NotEmpty(t, f.c.Ticket(t.Context(), live).GetFailed())
+	other := sync()
+	other.Parent.Hash = []byte{0xe}
+	require.Contains(t, f.c.Ticket(t.Context(), other).GetFailed(), "not the parent")
+}
+
+// TestTicketBoundsTheAssembly: a ticket's assembly ends with its time left,
+// failing the ticket, so that a busy chain does not hold the sequencer past
+// it.
+func TestTicketBoundsTheAssembly(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	f.c.x.Assemble = func(ctx context.Context, _ *types.Header, _ []types.Transaction) (*types.BlockWithReceipts, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, 300*time.Millisecond)
+	done := make(chan *composepb.Answer, 1)
+	go func() { done <- f.c.Ticket(t.Context(), tk) }()
+	select {
+	case a := <-done:
+		require.Contains(t, a.GetFailed(), context.DeadlineExceeded.Error())
+	case <-time.After(3 * time.Second):
+		t.Fatal("the assembly outlived the ticket")
+	}
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt), "waits uncharged")
+	require.Zero(t, trigger.Attempts)
+}
+
+// TestComposeDrainsNothingOffTheL1Parent: a slot whose L1 parent is not the
+// L1 node's best block, another block at its height or its child, drains
+// nothing: its bundle would not land on its target. The slot posts its
+// anchor.
+func TestComposeDrainsNothingOffTheL1Parent(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		head l1.Header
+	}{
+		{name: "another block at its height", head: l1.Header{Number: l1Parent.Number, Hash: common.Hash{0xf}}},
+		{name: "its child", head: l1.Header{Number: l1Parent.Number + 1, Hash: common.Hash{0x1, 101}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCrossFixture(t)
+			trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+			comp, _, _, chain := f.poster(t, nil)
+			f.c.x.L1Head = func(context.Context) (*l1.Header, error) { return &c.head, nil }
+			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+			require.Equal(t, sequencer.Composed{Empty: true}, composed)
+			require.Equal(t, 1, f.pool.Len(), "not drained")
+			require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+			require.Zero(t, trigger.Attempts)
+			require.Equal(t, emitAnchor, comp.pending.kind)
+		})
+	}
 }
 
 // TestComposeOutlivesAHungL1: a composition whose L1 reads go unanswered
@@ -1811,13 +2150,15 @@ func TestComposeOutlivesAHungL1(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, _, _, chain := f.poster(t, nil)
 	c.now = time.Now
-	c.x.L1Hash = func(ctx context.Context, _ uint64) (common.Hash, error) {
+	f.c.x.L1Head = func(ctx context.Context) (*l1.Header, error) {
 		<-ctx.Done()
-		return common.Hash{}, ctx.Err()
+		return nil, ctx.Err()
 	}
 	ts := uint64(time.Now().Add(c.cfg.Slack + c.cfg.Proof + time.Second).Unix())
 	done := make(chan sequencer.Composed, 1)
-	go func() { done <- c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, 101, sequencer.ModeSteady) }()
+	go func() {
+		done <- c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	}()
 	select {
 	case composed := <-done:
 		require.Equal(t, sequencer.Composed{Empty: true}, composed)
@@ -1827,30 +2168,147 @@ func TestComposeOutlivesAHungL1(t *testing.T) {
 	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
 }
 
-// TestComposedSyncBlockWithAFailedDelivery: a Sync block whose delivery
-// failed is not posted.
+// TestComposedSyncBlockDroppedIsExcluded: a proven bundle an on-time target
+// block left out counts an exclusion against its transactions, not an
+// attempt.
+func TestComposedSyncBlockDroppedIsExcluded(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	c.observer.Node = slotted{times: map[uint64]uint64{101: ts}}
+	c.substitute = func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrNotCanonical }
+	for slot := range uint32(3) {
+		composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+		require.NotNil(t, composed.Block, "slot %d composes the trigger", slot)
+		chain[468] = composed.Block
+		c.SyncCommitted(t.Context(), composed.Block.Header())
+		require.Eventually(t, func() bool {
+			c.ledger.mu.Lock()
+			defer c.ledger.mu.Unlock()
+			e := c.ledger.entries[468]
+			return e != nil && e.resolution == Failed
+		}, 5*time.Second, time.Millisecond)
+		c.RecoverFailed(t.Context())
+		require.Equal(t, [2]uint32{0, slot + 1}, [2]uint32{trigger.Attempts, trigger.Exclusions})
+	}
+	require.Equal(t, 1, f.pool.Len(), "within its exclusions")
+}
+
+// TestComposedSyncBlockWithThePostersTrigger: a trigger the poster sent
+// never runs behind the posting, which takes the poster's nonce: the Sync
+// block is refused before its commit, the trigger evicted, the rest
+// requeued uncharged, and the slot posts its anchor.
+func TestComposedSyncBlockWithThePostersTrigger(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+	c, prover, _, chain := f.poster(t, nil)
+	c.cfg.Poster = trigger.Sender
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Equal(t, []*Held{first, second}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, first.Attempts+second.Attempts)
+	require.False(t, f.pool.Holds(trigger.Hash), "evicted")
+	require.Equal(t, emitAnchor, c.pending.kind)
+	require.Empty(t, prover.proven)
+}
+
+// TestComposeRefusesALateSyncBlock: a Sync block assembled past the slot's
+// proof start is refused before its commit, its transactions requeued
+// uncharged, and the slot posts its anchor.
+func TestComposeRefusesALateSyncBlock(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	f.onAssemble = func() { c.now = func() time.Time { return time.Unix(int64(ts), 0) } }
+	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
+	require.Equal(t, emitAnchor, c.pending.kind)
+	f.c.local.mu.Lock()
+	defer f.c.local.mu.Unlock()
+	require.Empty(t, f.c.local.answered)
+}
+
+// TestComposedSyncBlockWithAFailedDelivery: a rich Sync block whose
+// delivery failed cannot be posted: refused unproven, its transactions
+// charged.
 func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	f := newCrossFixture(t)
-	f.hold(t, 0, f.call.Source, f.call.Data)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
-	composed := c.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), 101, sequencer.ModeSteady)
-	require.Len(t, composed.Txs, 1)
+	ts := f.w.sync.Time()
+	fx := f.c.compose(t.Context(), 462, chain[467].Header(), l1Parent, ts, c.budget())
+	require.NotNil(t, fx)
 	// The same delivery claiming another output reverts.
-	d := c.pending.fx.deliveries[0]
-	wrong := *d.Call
+	wrong := *fx.deliveries[0].Call
 	wrong.ReturnData = []byte{1}
 	ds, err := NewDeliveries(f.w.ctx(), mustDraft(t, f))
 	require.NoError(t, err)
 	bad, err := ds.delivery(&wrong)
 	require.NoError(t, err)
 	sync := f.sealed(t, []types.Transaction{bad.Tx})
-	chain[sync.NumberU64()] = sync
-	c.pending.fx.txs = []types.Transaction{bad.Tx}
-	c.SyncCommitted(t.Context(), sync.Header())
+	rich, err := fx.richBlock(sync, c.cfg.Batcher.RollupID)
+	require.NoError(t, err)
+	re, err := readRich(rich, c.cfg.Batcher.RollupID)
+	require.NoError(t, err)
+	e := emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}, block: sync.Hash(), re: re}
+	f.c.local.answer(sync, fx.held)
+	c.importing.Store(sync)
+	err = c.stageEffects(t.Context(), &e)
+	c.importing.Store(nil)
+	require.ErrorIs(t, err, ErrFailedEffect)
 	require.Empty(t, prover.proven)
-	p, ok := c.ledger.TakeFailed(0)
-	require.True(t, ok)
-	require.False(t, p.SlotSkipped, "owed to the effect")
+	o := failed(err)
+	require.NotNil(t, o.GetRejected())
+	require.Empty(t, o.GetRejected().GetCulprit())
+	c.outcome(e, o)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Equal(t, uint32(1), trigger.Attempts)
+}
+
+// TestComposeEvictsAFailedEffect: a Sync block assembled with a failed
+// effect is not answered: the held transaction it carries is evicted, the
+// others return uncharged; a failed transaction carrying none charges all.
+func TestComposeEvictsAFailedEffect(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		at   int
+		// kept are the held transactions requeued, by their place in the
+		// batch: the outbound ones, one sender's chain, then the trigger.
+		kept    []int
+		charged bool
+	}{
+		{name: "an outbound transaction", at: 1, kept: []int{2}},
+		{name: "a delivery", at: 4, kept: []int{0, 1}},
+		{name: "a load", at: 0, kept: []int{0, 1, 2}, charged: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCrossFixture(t)
+			trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+			first, second := f.holdOutbound(t, 0), f.holdOutbound(t, 1)
+			f.failAt = &c.at
+			comp, _, _, chain := f.poster(t, nil)
+			composed := comp.ComposeSyncSlot(t.Context(), chain[467].Header(), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
+			require.Equal(t, sequencer.Composed{Empty: true}, composed)
+			batch := []*Held{first, second, trigger}
+			var want []*Held
+			for _, i := range c.kept {
+				want = append(want, batch[i])
+			}
+			got := f.pool.PopN(math.MaxInt)
+			require.ElementsMatch(t, want, got)
+			for _, tx := range got {
+				require.Equal(t, c.charged, tx.Attempts == 1, "charged only when none is named")
+			}
+			f.c.local.mu.Lock()
+			defer f.c.local.mu.Unlock()
+			require.Empty(t, f.c.local.answered)
+		})
+	}
 }
 
 func mustDraft(t *testing.T, f *crossFixture) *Draft {
@@ -1868,7 +2326,7 @@ func TestComposeOutboundBehindInboundWaits(t *testing.T) {
 	for name, composes := range map[string]bool{"composed": true, "evicted": false} {
 		t.Run(name, func(t *testing.T) {
 			f := newCrossFixture(t)
-			f.c.x.MaxTxs = 2
+			f.maxTxs = 2
 			to, data := f.call.Source, f.call.Data
 			if !composes {
 				// It makes no cross-chain call.
@@ -1903,7 +2361,7 @@ func TestComposeOutboundBehindInboundWaits(t *testing.T) {
 // behind a trigger counts against the drain, which pops no more for it.
 func TestComposeOutboundBehindInboundCounts(t *testing.T) {
 	f := newCrossFixture(t)
-	f.c.x.MaxTxs = 2
+	f.maxTxs = 2
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -1944,8 +2402,8 @@ func TestComposeDrainEvent(t *testing.T) {
 	for n := range uint64(3) {
 		f.hold(t, n, f.call.Source, f.call.Data)
 	}
-	f.c.x.MaxTxs = 2
-	lines := captureLogs(f.c)
+	f.maxTxs = 2
+	lines := captureLogs(&f.c.logger)
 	f.compose(t)
 	require.Regexp(t, `event=eez.composer.sync_slot.drain .*pool=3 drained=2`, lines.String())
 	require.Equal(t, 1, f.pool.Len(), "the third waits")

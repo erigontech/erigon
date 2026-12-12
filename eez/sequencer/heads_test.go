@@ -269,6 +269,34 @@ func TestHeadSignerSignsReadHead(t *testing.T) {
 	waitSigned(t, s, e.Hash(), 2)
 }
 
+// TestHeadSignerWatch: a watcher finds no head before the first is signed,
+// and its channel closes once one is; the next watch holds that head and
+// waits for the one after.
+func TestHeadSignerWatch(t *testing.T) {
+	d, e := kaBlock(1), kaBlock(2)
+	s := startSigner(t, sequencer.SignerConfig{Key: kaKey(t), Domain: kaDomain, Blocks: newBlockSet(d, e)})
+	_, ok, signed := s.Watch()
+	require.False(t, ok)
+	s.Moved(d.Hash())
+	select {
+	case <-signed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no head signed")
+	}
+	latest, ok, signed := s.Watch()
+	require.True(t, ok)
+	require.Equal(t, d.Hash(), latest.Head.BlockHash)
+	select {
+	case <-signed:
+		t.Fatal("no newer head")
+	default:
+	}
+	s.Moved(e.Hash())
+	<-signed
+	latest, _, _ = s.Watch()
+	require.Equal(t, e.Hash(), latest.Head.BlockHash)
+}
+
 // TestHeadSignerSkipsAHeadReplacedWhileUnreadable: a head whose block was not
 // readable, replaced by a newer head before the next read, is not signed,
 // although its block became readable in between.

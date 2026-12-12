@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
 	"github.com/erigontech/erigon/eez/follower"
@@ -95,6 +96,52 @@ func store(slot, value uint64) []byte {
 // with slots set, cleared then refilled, and cleared beside a new one,
 // replays to the header root and to a state root after each transaction on
 // the stateless executor; the store serves it by block and prunes what L1
+// TestRecordValidated: the witness kept from a block's validation, before it
+// commits, is the one kept once it commits.
+func TestRecordValidated(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	m, chain := derivertest.NewL2(t)
+	f, err := follower.New(c.L1, chain, derivertest.Config(), follower.DefaultConfig, log.New())
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = f.Run(ctx) }()
+	store := func() *witness.Store {
+		st, err := witness.Open(t.Context(), t.TempDir(), log.New())
+		require.NoError(t, err)
+		t.Cleanup(st.Close)
+		return st
+	}
+	validated, committed := store(), store()
+	builder := jsonrpc.NewHeadWitnesses(m.DB, m.BlockReader, m.Engine)
+	none := func() uint64 { return 0 }
+	early, late := witness.NewCapture(builder, validated, none), witness.NewCapture(builder, committed, none)
+	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
+	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing}, f, &pool{}, log.New())
+	require.NoError(t, err)
+
+	head, err := f.Head(ctx)
+	require.NoError(t, err)
+	u := &user{t: t}
+	built, err := f.Assemble(ctx, s.Inputs(head), []types.Transaction{u.tx(nil, common.FromHex("0x67602035600035550060005260086018f3"))})
+	require.NoError(t, err)
+	b := built.Block
+	require.NoError(t, f.Import(ctx, b, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+		return early.RecordValidated(ctx, blockTx, parentState, b.Header())
+	}))
+	pin, err := late.Pin(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.Insert(ctx, []*types.Block{b}, nil))
+	require.NoError(t, late.Record(ctx, pin, b.Header()))
+	pin.Close()
+	got, err := validated.Get(ctx, 1, b.Hash())
+	require.NoError(t, err)
+	want, err := committed.Get(ctx, 1, b.Hash())
+	require.NoError(t, err)
+	require.NotEmpty(t, got)
+	require.Equal(t, want, got)
+}
+
 // finality covers.
 func TestCapture(t *testing.T) {
 	c := derivertest.NewComposer(t)
