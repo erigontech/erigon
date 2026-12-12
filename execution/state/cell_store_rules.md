@@ -348,8 +348,25 @@ tests only for genuine gaps. Representative existing coverage per rule:
   on the current incarnation: a dropped write resolves to the access-list seed because the seed is
   a resolvable origin cell, not a splice. Formal: `spec/cellstore/CellStore.lean`
   `AppendOnly.dropped_write_resolves_to_seed` + `no_gate_reads_stale` (the gate is load-bearing) +
-  `reseed_is_redundant`. Status: SPEC states the invariant; the code (incarnation-gated read,
-  one-time origin seed, removal of the drop/reset machinery) follows it.
+  `reseed_is_redundant` + `delete_required_iff_read_is_blind` (adjudicates: the drop/reseed is
+  illegal iff the read is incarnation-gated, required iff it is blind — reducing the question to
+  one checkable fact about the Go read path). Status: SPEC states the invariant; the code
+  (incarnation-gated read, one-time origin seed, removal of the drop/reset machinery) follows it.
+
+- **R12 a floor read binds only to the writing tx's latest incarnation** — the single invariant R11
+  reduces to. A per-txIdx **frontier** `live(txIdx)` holds that tx's latest incarnation (monotone,
+  bumped on re-run, appended — it mutates no cell). `readFloor` returns a cell at writer W only when
+  its incarnation equals `live(W)`; a cell below the frontier is **superseded** and invisible, the
+  read falling through to the seed. Three consequences follow from this one rule — retraction
+  (a dropped write is invisible with nothing removed), **only estimates can be dropped** (a committed
+  Done cell is at its tx's live incarnation, so the frontier can never hide it; only in-flight
+  estimates are ever retracted — structural, not a remembered rule), and the **validation clash**
+  (a recorded read is invalid once `live(W)` moves past the incarnation it saw). This replaces the
+  reader-side mutation (`deleteCell` marking `flagDeleted` in place, which lock-free floor readers
+  race — the two `versionmap.go` panics) with a reader-side **read** of the frontier: it joins,
+  rather than re-opens, this PR's reader-side-mutation removal. Formal: `spec/cellstore/CellStore.lean`
+  `AppendOnly.superseded_invisible` + `done_never_hidden` (only-estimates) + `revalidate_clash_on_move`.
+  Status: SPEC; the frontier + gated `readFloor`/`validateReadImpl` is the code migration that follows.
 
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its

@@ -489,6 +489,64 @@ theorem delete_required_iff_read_is_blind :
     ∧ (∀ (v seed : Val), v ≠ seed → resolveNoGate (some ⟨false, v⟩) seed ≠ seed) :=
   ⟨fun _ _ => rfl, fun _ _ h => h⟩
 
+/-
+  **The floor-read invariant: a floor read binds only to the writing tx's LATEST incarnation.**
+
+  This one rule generates the whole retraction model. The frontier `live : tx → incarnation` is the
+  per-tx latest incarnation (monotone, bumped on re-run, appended never mutated — it touches no
+  published cell). A cell written by tx `t` at incarnation `i` is CURRENT iff `i = live t`, and
+  SUPERSEDED (retracted, invisible) iff `i < live t`. The floor read consults the frontier, not a
+  tombstone — so retraction is a read, never a reader-side mutation.
+
+  Three consequences, each a theorem below:
+    • retraction — `superseded_invisible`: a cell below its tx's live incarnation never shows its
+      value; the read falls through to the seed, exactly as if the write were dropped, with nothing
+      removed.
+    • only-estimates-droppable — `done_never_hidden`: a committed (Done) cell is at its tx's live
+      incarnation by definition, so the frontier can never hide it. Only not-at-live cells — in-flight
+      estimates — are ever retracted. "Only estimates can be dropped" is structural, not a rule to
+      remember.
+    • validation clash — `revalidate_clash_on_move`: once the writer's incarnation moves, re-reading
+      the floor returns something other than the originally-seen value, so the recorded read is
+      invalidated. Same floor==latest test, re-run at validation time.
+-/
+abbrev Incar := Nat
+abbrev Frontier := Nat → Incar
+
+structure Cell where
+  tx  : Nat
+  inc : Incar
+  val : Val
+
+/-- The floor read, gated by the frontier: a cell shows its value only at its tx's live incarnation;
+    a superseded cell is invisible and the read falls through to the seed. No cell is touched. -/
+def readFloorGated (f : Frontier) (c : Option Cell) (seed : Val) : Val :=
+  match c with
+  | some cell => if cell.inc = f cell.tx then cell.val else seed
+  | none      => seed
+
+/-- **Retraction without removal.** A cell below its writer's live incarnation never shows its value. -/
+theorem superseded_invisible (f : Frontier) (cell : Cell) (seed : Val)
+    (hsup : cell.inc ≠ f cell.tx) :
+    readFloorGated f (some cell) seed = seed := by
+  simp only [readFloorGated]; exact if_neg hsup
+
+/-- **Only estimates can be dropped (structural).** A Done cell — at its tx's live incarnation — is
+    never hidden by the frontier, so retraction only ever touches not-at-live (in-flight) cells. -/
+theorem done_never_hidden (f : Frontier) (cell : Cell) (seed : Val)
+    (hdone : cell.inc = f cell.tx) :
+    readFloorGated f (some cell) seed = cell.val := by
+  simp only [readFloorGated]; exact if_pos hdone
+
+/-- **Validation clash on an incarnation move.** Once the writer's incarnation moves past the one a
+    read recorded, re-reading the floor no longer returns the seen value — the read is invalidated. -/
+theorem revalidate_clash_on_move (f : Frontier) (cell : Cell) (seed : Val)
+    (hmoved : cell.inc ≠ f cell.tx) (hval : cell.val ≠ seed) :
+    readFloorGated f (some cell) seed ≠ cell.val := by
+  have hs : readFloorGated f (some cell) seed = seed := by
+    simp only [readFloorGated]; exact if_neg hmoved
+  rw [hs]; exact fun h => hval h.symm
+
 end AppendOnly
 
 /-
