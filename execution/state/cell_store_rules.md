@@ -71,8 +71,17 @@ by a write-side test.
   `account`-sourced read is valid iff the DB baseline is unchanged **and** no cell
   has appeared below the reader (the origin / `hasNoCells` rule). No re-probing of
   other paths.
-- **R8 — one value per version, per source** (the existing write-side invariant,
-  `markCellComplete`), enforced at write time so validation stands on version alone.
+- **R8 — one `(value, status)` per version, per source** (the existing write-side invariant,
+  `markCellComplete`), enforced at write time so validation stands on version alone. The versioned
+  payload is the pair: the **value**, and the **status** that discriminates a live cell
+  (`ValueChanged`) from a removal (`ValueDeleted`) at the same value — a live zero vs a destruct-wipe
+  zero. A write that keeps the value but changes the status re-versions (`flushCell`'s balance
+  re-version, tagged `spec:dependency_validation_sound`): else version-only validation could not tell
+  a touched-empty account from a removed one and would accept a stale read. Status is written by
+  execution **during a tx's single run** (a removal writes `ValueDeleted`, a touch `ValueChanged`);
+  it is the lifecycle discriminator, not a value the BAL lists — which is why R16's seed immutability
+  binds the **value** alone and a same-value status re-version is not an overwrite of a listed seed.
+  (Folds the #25330 `valStatus` fragment into R8, as this section's "Why" note says it should.)
 - **R9 — a balance cell carries a KIND flag that flips it between RELATIVE and ABSOLUTE**
   (mutually exclusive — never both), in the values base alongside the lifecycle indicators.
   A *relative* cell is a commutative delta on the read-only base (a transfer or fee credit);
@@ -94,7 +103,7 @@ the creation tx version (violating R1/R6), so a cell-served field read and an
 them apart. It is gone: a cell-less field read is served from the `ValuesPath` record and
 validated against it at the recorded version (`recordOverride`), and R5+R7 separate the two
 by recorded source alone. `#27103` then stops being a patch and becomes a consequence of
-R1/R5/R6/R7. The equal-value-flush (#26784) and valStatus (#25330) fixes are the same
+R1/R5/R6/R7. The equal-value-flush (#26784) and the now-folded valStatus (#25330, see R8) fixes are the same
 shape — rule-fragments that belong inside R7/R8.
 
 ## Method contract (names illustrative)
@@ -428,6 +437,43 @@ tests only for genuine gaps. Representative existing coverage per rule:
   observe. Status: SPEC; run-once BAL execution (seed + validate, no speculative re-run in BAL mode)
   is the code migration. **Source: EIP-7928 (last-write-per-tx is the EIP's, not ours); conformance
   oracle = EEST `tests-bal` via `make eest-devnet`. See R14's provenance note.**
+
+- **R16 a listed BAL value is immutable to execution; a differing flush is a stale estimate or a
+  block-invalidating mismatch, never an overwrite** — the access list LISTS a post-state value per
+  (account, path) at the tx that writes it (EIP-7928), and the seed phase publishes it as a Done cell
+  carrying the `seededCell` bit (set only in `WriteChanges`, for storage/balance/nonce/code/codeHash/
+  codeSize). That listed value is the tx's authoritative output (R15 last-write). Under R15 a BAL
+  block tx runs **exactly once** (seeding makes every read satisfiable on the first run), so a flush
+  that would write a DIFFERENT value to a listed seed is **not** a stale read that re-runs — BAL
+  blocks are not re-run — it is a **divergence from the BAL, and the block is rejected**: the mismatch
+  is caught by the computed-BAL hash, regenerated from the run's recorded writes (`built`/`vio`, i.e.
+  `TxOut`), NOT from the version-map cell (`execution/bal/process.go`). So the listed seed is never
+  legitimately overwritten; keeping it immutable means a divergent tx does not corrupt the value
+  downstream txs read — they keep reading the authoritative BAL value while the block-level hash
+  rejects the divergent block. This is why the drop/reset restoration machinery (`resetToSeed`, the
+  net-zero `resetCell`, `DropWrite`/`dropUnwritten`) is unnecessary: it exists only to reconstruct a
+  seed a re-running speculative run destroyed by overwriting it — a seed that is never overwritten,
+  on a block that never re-runs, never needs reconstruction. R16 (seeds immutable) and R15 (run-once)
+  are two halves of the same statement: together they make R14 (no mid-execution BAL re-consumption)
+  hold with no drop, no reset, and no re-read of the input.
+
+  **Exceptions — cells that are NOT listed values (`!seeded()`) and that execution legitimately
+  refines:**
+  1. **Existence markers** (`WriteAddressExists`: ValuesPath, `AccountFromBAL`, value
+     non-authoritative) — a placeholder asserting the account exists; the authoritative account record
+     replaces it.
+  2. **Derived removals** (`SeedEmptyRemovals`) — an EIP-161 emptiness INFERENCE, not a listed value;
+     execution refines it (a live balance-0 re-versions the inferred deleted balance-0).
+  3. **Same-value status re-version** (`eq(value)` true) — a removal re-versions a cell's status
+     without changing its value; permitted because the value — the thing the BAL lists — is unchanged.
+
+  The signal is `ci.seeded()`: all three exceptions lack the bit, so the guard
+  (`seeded() && value-differs → keep the listed value`) exempts them structurally, not by special
+  case. Enforcement: the sole flush site (`flushCell`) keeps a listed seed over a differing write; the
+  `!vm.HasBAL` exemption in `putCell`'s Done→Estimate assert becomes a true assert — a differing
+  overwrite of a listed seed never reaches `putCell`. **Source: ENCODES EIP-7928 (the listed value is
+  the tx's post-state, authoritative); conformance oracle = EEST `tests-bal` via `make eest-devnet`.
+  See R14's provenance note.**
 
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its

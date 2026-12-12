@@ -1147,6 +1147,49 @@ def allCodeModes : List CodeMode := [.normal, .adoption]
 theorem codeMode_exhaustive (m : CodeMode) : m ∈ allCodeModes := by
   cases m <;> simp [allCodeModes]
 
+/-
+  **R8 payload = (value, status); R16 a listed BAL value is immutable.**
+
+  EIP-7928 lists a post-state VALUE per (account, path). The version-map payload is the pair
+  `(value, status)`: the listed value, plus the status that discriminates a live cell
+  (`ValueChanged`) from a removal (`ValueDeleted`) at the SAME value — a live zero vs a destruct-wipe
+  zero. Status is written by execution during a tx's single run (a removal writes removed, a touch
+  writes live); the value is what the BAL lists. This folds the #25330 `valStatus` fragment into R8,
+  and is the payload R16 reasons about: immutability binds the value, the status re-versions.
+-/
+abbrev Status := Bool          -- live (true, ValueChanged) vs removed (false, ValueDeleted)
+abbrev Payload := Val × Status
+
+/-- **obs extended to the whole payload.** Version-only validation is sound for `(value, status)`
+    together — the generic `dependency_validation_sound` at `V := Payload`. An unchanged recorded
+    version forces an unchanged value AND status: R8's "one `(value, status)` per version", read side. -/
+theorem payload_validation_sound {S : Type}
+    (dep : S → Version) (obs : S → Payload) (g : Version → Payload)
+    (factors : ∀ s, obs s = g (dep s)) (orig committed : S)
+    (hdep : dep orig = dep committed) : obs orig = obs committed :=
+  dependency_validation_sound dep obs g factors orig committed hdep
+
+/-- **A status re-version is a new payload, not a value overwrite (R16 exception 3).** A same-value
+    status change is a DISTINCT payload — by R8 a new version — while the listed value (`.1`) is
+    identical. Exception 3 is exactly this: a status written during the tx's single run leaves the
+    value the BAL lists untouched, so it is not an overwrite of a listed seed. -/
+theorem status_reversion_is_new_payload (value : Val) (s₁ s₂ : Status) (h : s₁ ≠ s₂) :
+    ((value, s₁) : Payload) ≠ (value, s₂) ∧ ((value, s₁) : Payload).1 = ((value, s₂) : Payload).1 := by
+  refine ⟨fun heq => h (congrArg Prod.snd heq), rfl⟩
+
+/-- **R16 seed immutability, on the value.** A flush to a listed seed is admissible iff it preserves
+    the listed value (`.1`): a matching flush and a status re-version both keep it. -/
+def admissibleFlush (seed flush : Payload) : Prop := flush.1 = seed.1
+
+theorem reversion_admissible (value : Val) (s₁ s₂ : Status) :
+    admissibleFlush (value, s₁) (value, s₂) := rfl
+
+/-- The falsifiable half: a flush with a DIFFERENT value is INadmissible — on a run-once BAL block
+    (R15) it is a divergence from the BAL, so the block is rejected and the seed is never overwritten;
+    it is not a stale write the seed absorbs and restores. -/
+theorem differing_value_inadmissible (seed flush : Payload) (h : flush.1 ≠ seed.1) :
+    ¬ admissibleFlush seed flush := h
+
 end BAL
 
 end CellStore
