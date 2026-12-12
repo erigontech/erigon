@@ -472,6 +472,23 @@ func BenchmarkExpInterpreter(b *testing.B) {
 	}
 }
 
+func BenchmarkExpEvenBase(b *testing.B) {
+	for _, tc := range []struct{ name, base, exponent string }{
+		{"256^20", "0100", "14"},
+		{"256^31", "0100", "1f"},
+		{"4^100", "04", "64"},
+		{"6^300", "06", "012c"},
+		{"12^128", "0c", "80"},
+		{"large_even^max", "8a5e0b27221309b932be85af9c8a042a0b3ad21d2543c3646504dbb73cb57b3a", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+		{"10^18", "0a", "12"},
+		{"10^40", "0a", "28"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			opBenchmark(b, opExp, tc.exponent, tc.base)
+		})
+	}
+}
+
 func BenchmarkExpNegativeOne(b *testing.B) {
 	for _, tc := range []struct {
 		name           string
