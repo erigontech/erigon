@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -61,10 +62,30 @@ This is specially useful on devnets where there are network constraints (e.g. fe
 			SafeBlockHash:      hash,
 			FinalizedBlockHash: hash,
 		}
-		_, err = engineApiClient.ForkchoiceUpdatedV3(ctx, fcu, nil)
+		resp, err := engineApiClient.ForkchoiceUpdatedV3(ctx, fcu, nil)
 		if err != nil {
 			return fmt.Errorf("failed while sending forkChoiceUpdate: %w", err)
 		}
+		if err := fcuResult(resp); err != nil {
+			return err
+		}
+		logger.Info("forkChoiceUpdate accepted", "head", hash)
 		return nil
 	},
+}
+
+// fcuResult turns a forkchoice response into an outcome. A head the node
+// answered SYNCING or INVALID for executed nothing, so reporting it as success
+// hides the only thing the caller asked.
+func fcuResult(resp *engine_types.ForkChoiceUpdatedResponse) error {
+	if resp == nil || resp.PayloadStatus == nil {
+		return errors.New("forkChoiceUpdate returned no payload status")
+	}
+	if resp.PayloadStatus.Status == engine_types.ValidStatus {
+		return nil
+	}
+	if valErr := resp.PayloadStatus.ValidationError; valErr != nil && valErr.Error() != nil {
+		return fmt.Errorf("forkChoiceUpdate was not accepted: %s: %w", resp.PayloadStatus.Status, valErr.Error())
+	}
+	return fmt.Errorf("forkChoiceUpdate was not accepted: %s", resp.PayloadStatus.Status)
 }
