@@ -46,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -415,14 +414,9 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	})
 }
 
-// executionHashMarkedInvalid reports whether this execution payload is already known bad.
 func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.Hash) bool {
-	// invalidatedExecutionPayloads outlives the bounded status caches, so it has to be
-	// consulted too or the verdict is lost once the entry is evicted.
-	if f.invalidatedExecutionPayloads != nil {
-		if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
-			return true
-		}
+	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
+		return true
 	}
 	if f.inFlightInvalidPayloads != nil {
 		if _, invalidated := f.inFlightInvalidPayloads.Load(executionBlockHash); invalidated {
@@ -628,6 +622,7 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 				if _, headerErr := payload.RlpHeader(parentBlockRoot, requestsHash, nil); headerErr != nil {
 					return execution_client.PayloadStatusInvalidated, headerErr
 				}
+				execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, payload)
 			}
 			if blobErr != nil {
 				return execution_client.PayloadStatusInvalidated, blobErr
@@ -641,23 +636,9 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 // It returns misc.ErrMismatchBlobHashes for a mismatch, or a transaction decoding error.
 // Callers must authenticate the payload's block hash before recording either error as a terminal failure.
 func ValidatePayloadBlobHashes(payload *cltypes.Eth1Block, versionedHashes []common.Hash) error {
-	actualHashes := make([]common.Hash, 0, len(versionedHashes))
-	for _, raw := range payload.Transactions.UnderlyngReference() {
-		// Skip decoding transaction types that cannot contain blob hashes; the EL validates them.
-		if len(raw) > 0 {
-			if raw[0] >= rlp.EmptyListCode {
-				continue
-			}
-			switch raw[0] {
-			case types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType:
-				continue
-			}
-		}
-		transaction, err := types.UnmarshalTransactionFromBinary(raw, false)
-		if err != nil {
-			return err
-		}
-		actualHashes = append(actualHashes, transaction.GetBlobHashes()...)
+	actualHashes, err := types.BlobHashesFromTransactionsBinary(payload.Transactions.UnderlyngReference())
+	if err != nil {
+		return err
 	}
 	if !slices.Equal(actualHashes, versionedHashes) {
 		return misc.ErrMismatchBlobHashes
@@ -681,9 +662,13 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	var blobErr error
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
-		if blobErr != nil {
-			return cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.beaconCfg, block, signedEnvelope)
+		if blobErr == nil {
+			return nil
 		}
+		if err := cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.beaconCfg, block, signedEnvelope); err != nil {
+			return err
+		}
+		execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, envelope.Payload)
 		return nil
 	})
 	block, err = f.refreshEnvelopeBlockLocked(root)
@@ -884,28 +869,30 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	unreferenced := make(map[common.Hash]*optimisticPayload)
-	collect := func(hash, entry any) bool {
-		if p, ok := entry.(*optimisticPayload); ok {
-			unreferenced[hash.(common.Hash)] = p
+	linksToPrune := make(map[common.Hash]*optimisticPayload)
+	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
+	collect := func(key, entry any) bool {
+		hash := key.(common.Hash)
+		if link, ok := entry.(*optimisticPayload); ok {
+			linksToPrune[hash] = link
+		} else if entry == nil && len(f.executionPayloadRoots[hash]) == 0 {
+			hashOnlyVerdictsToPrune[hash] = struct{}{}
 		}
 		return true
 	}
 	f.optimisticPayloads.Range(collect)
-	if f.invalidatedExecutionPayloads != nil {
-		f.invalidatedExecutionPayloads.Range(collect)
-	}
-	if len(unreferenced) == 0 {
+	f.invalidatedExecutionPayloads.Range(collect)
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
-			p, ok := unreferenced[hash]
+			link, ok := linksToPrune[hash]
 			if !ok {
 				return
 			}
-			delete(unreferenced, hash)
-			hash = p.parentHash
+			delete(linksToPrune, hash)
+			hash = link.parentHash
 		}
 	}
 	if bid := f.anchorExecutionPayloadBid; bid != nil {
@@ -918,13 +905,14 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
 		} else if payload := block.Body.ExecutionPayload; payload != nil {
+			delete(hashOnlyVerdictsToPrune, payload.BlockHash)
 			keepChain(payload.BlockHash)
 			keepChain(payload.ParentHash)
 		}
 	})
 	if len(f.blockImportsInFlight) != 0 {
-		for hash, p := range unreferenced {
-			for root := range p.roots {
+		for hash, link := range linksToPrune {
+			for root := range link.roots {
 				if _, importing := f.blockImportsInFlight[root]; importing {
 					keepChain(hash)
 					break
@@ -932,14 +920,16 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 			}
 		}
 	}
-	for hash, p := range unreferenced {
+	for hash := range hashOnlyVerdictsToPrune {
+		f.invalidatedExecutionPayloads.Delete(hash)
+	}
+	for hash, link := range linksToPrune {
 		switch {
-		case p.roots != nil:
+		case link.roots != nil:
 			f.optimisticPayloads.Delete(hash)
 		case len(f.executionPayloadRoots[hash]) != 0:
-			// Drop the parent link but keep the verdict while a beacon root still carries the
-			// payload: an import of that root can be in flight, and the bounded status caches
-			// can evict it. Evicting the last root from verifiedExecutionPayloadHashes removes it.
+			// Drop the unreachable parent link. An in-flight import of a cached beacon
+			// root can still need the INVALID verdict.
 			f.invalidatedExecutionPayloads.Store(hash, nil)
 		default:
 			f.invalidatedExecutionPayloads.Delete(hash)

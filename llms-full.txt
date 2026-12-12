@@ -597,7 +597,7 @@ sudo apt install build-essential cmake -y
 
 **1.3 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -705,7 +705,7 @@ Git is a tool that helps download and manage the Erigon source code. To install 
 
 **1.4 Go Programming Language**
 
-Erigon utilizes Go (also known as Golang) version 1.27 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
+Erigon utilizes Go (also known as Golang) version 1.27.4 or newer for part of its development. It is recommended to have a fresh Go installation. If you have an older version, consider deleting the `/usr/local/go` folder (you may need to use `sudo`) and re-extract the new version in its place.
 
 To install the latest Go version, visit the official documentation at [https://golang.org/doc/install](https://golang.org/doc/install).
 
@@ -2376,9 +2376,6 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   - Default: the client version string
 
-- `--experimental.bal`: Generates block access lists.
-  - Default: `false`
-
 - `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   - Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
 
@@ -3274,6 +3271,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 - `DOWNLOADER_HTTP_READ_BUFFER_SIZE` - Read buffer for webseed HTTP responses, in bytes (default: `2097152`, i.e. 2 MiB)
 - `DOWNLOADER_TCP_READ_BUFFER_SIZE` - TCP read buffer size, in bytes (default: `0`, leaving the OS default in place)
 - `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
+
+`DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
 
 ### Memory and Debugging Variables
 
@@ -5644,7 +5643,7 @@ Proofs are then available for the blocks whose commitment history the node keeps
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| requests | OBJECT | Maps each account address to an array of 32-byte storage slot keys (hex-encoded) |
+| requests | OBJECT | Maps each account address to an array of storage slot keys of up to 32 bytes (hex-encoded) |
 | blockNumber | STRING or NUMBER | Optional. Block number, block hash or tag (`"latest"`, `"earliest"`, etc.). Defaults to `"latest"` |
 
 **Example**
@@ -6260,7 +6259,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 #### Performance Considerations
 
-- Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
+- Tracing methods (`debug_traceBlock`, `debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 - The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
 - Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 - Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats.
@@ -6281,6 +6280,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -6599,6 +6599,29 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 - A block that is not executed yet returns `block N is not executed (last executed: M)`.
 - In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`.
 
+### debug_traceBlock
+
+Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | DATA | RLP-encoded block |
+| config | Object (optional) | Trace configuration options |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array | Array of transaction trace objects |
+
 ### debug_traceBlockByHash
 
 Returns Geth style transaction traces for a block by hash.
@@ -6740,6 +6763,35 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+### debug_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block |
+| config | Object | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
 
 ### debug_setMemoryLimit
 
@@ -8854,7 +8906,7 @@ The Erigon node software is developed in the [erigontech/erigon](https://github.
    cd erigon
    ```
 
-2. Build the project (requires Go 1.27+ and a C++ compiler):
+2. Build the project (requires Go 1.27.4+ and a C++ compiler):
 
    ```bash
    make erigon

@@ -193,6 +193,8 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(nil), i.buf, i.compressor); err != nil {
 			return err
 		}
+	}
+	if state.Version().HasSyncCommittee() {
 		committeeSlot := i.beaconCfg.RoundSlotToSyncCommitteePeriod(slot)
 		committee := *state.CurrentSyncCommittee()
 		if err := i.currentSyncCommitteeCollector.Collect(base_encoding.Encode64ToBytes4(committeeSlot), committee.Bytes()); err != nil {

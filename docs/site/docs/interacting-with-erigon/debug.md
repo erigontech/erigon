@@ -23,7 +23,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 #### Performance Considerations
 
-* Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
+* Tracing methods (`debug_traceBlock`, `debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 * The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
 * Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 * Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats.
@@ -46,6 +46,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 * **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 * **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+* **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
@@ -376,6 +377,31 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 * A block that is not executed yet returns `block N is not executed (last executed: M)`.
 * In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`.
 
+### debug\_traceBlock
+
+Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+
+#### Parameters
+
+| Parameter | Type              | Description                 |
+| --------- | ----------------- | --------------------------- |
+| block     | DATA              | RLP-encoded block           |
+| config    | Object (optional) | Trace configuration options |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+
+
+#### Returns
+
+| Type  | Description                        |
+| ----- | ---------------------------------- |
+| Array | Array of transaction trace objects |
+
 ### debug\_traceBlockByHash
 
 Returns Geth style transaction traces for a block by hash.
@@ -517,6 +543,37 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+### debug\_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type           | Description                      |
+| --------- | -------------- | -------------------------------- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block        |
+| config    | Object         | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+
+
+#### Returns
+
+| Type                    | Description                                                              |
+| ----------------------- | ------------------------------------------------------------------------ |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
 
 ### debug\_setMemoryLimit
 
