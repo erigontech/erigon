@@ -499,7 +499,7 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 	require.ErrorIs(t, rejected[rootOf(t, checkedChild)], errParentEnvelopeUnavailable)
 }
 
-func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, common.Hash) {
+func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
 	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
@@ -522,7 +522,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	cfg.chainTipRejections.lastLog = time.Now()
 	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, full: child, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
-	return f, store, anchorRoot
+	return f, store, engine
 }
 
 func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
@@ -546,14 +546,14 @@ func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	err := ensureAnchorEnvelope(ctx, f.cfg, f.full)
+	err := ensureAnchorEnvelopeOnce(ctx, f.cfg, f.full)
 
 	require.ErrorIs(t, err, errUnexpectedProposerSignature)
 	require.Zero(t, f.sentinel.calls)
 	require.Zero(t, hits.Load())
 
 	f.cfg.caplinConfig.DisabledCheckpointSync = true
-	require.NoError(t, ensureAnchorEnvelope(ctx, f.cfg, nil))
+	require.NoError(t, ensureAnchorEnvelopeOnce(ctx, f.cfg, nil))
 	require.Equal(t, 1, f.sentinel.calls)
 }
 
@@ -564,7 +564,7 @@ func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	err := ensureAnchorEnvelope(ctx, f.cfg, f.full)
+	err := ensureAnchorEnvelopeOnce(ctx, f.cfg, f.full)
 
 	require.NotErrorIs(t, err, errUnexpectedProposerSignature)
 	require.Equal(t, 1, f.sentinel.calls)

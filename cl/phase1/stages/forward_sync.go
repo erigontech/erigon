@@ -72,7 +72,7 @@ func processDownloadedBlockBatches(
 				// Keep progress from earlier blocks while this child waits for its parent's envelope.
 				// The sync anchor's envelope is recovered separately from block batches.
 				if block.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
-					if recoveryErr := ensureAnchorEnvelope(ctx, cfg, block); recoveryErr != nil {
+					if recoveryErr := ensureAnchorEnvelopeOnce(ctx, cfg, block); recoveryErr != nil {
 						logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", recoveryErr)
 					}
 				}
@@ -206,7 +206,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	// is on disk if the anchor was a FULL block. This must happen before any blocks are
 	// processed (via forward sync OR gossip), because blocks built on a FULL parent need
 	// the parent's envelope on disk so ProcessParentExecutionPayload can resolve it.
-	if err := ensureAnchorEnvelopeOnce(ctx, cfg); err != nil {
+	if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
 		logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
 	}
 
@@ -382,11 +382,7 @@ func anchorEnvelopeMatches(env *cltypes.SignedExecutionPayloadEnvelope, anchorRo
 // ensureAnchorEnvelopeOnce recovers and validates the checkpoint anchor's envelope.
 // It reuses a stored envelope or fetches one through HTTP with P2P fallback.
 // Calls may be repeated; verified, rejected, or invalidated payloads return early.
-func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
-	return ensureAnchorEnvelope(ctx, cfg, nil)
-}
-
-func ensureAnchorEnvelope(ctx context.Context, cfg *Cfg, child *cltypes.SignedBeaconBlock) error {
+func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.SignedBeaconBlock) error {
 	anchorSlot := cfg.forkChoice.AnchorSlot()
 	epoch := anchorSlot / cfg.beaconCfg.SlotsPerEpoch
 	if cfg.beaconCfg.GetCurrentStateVersion(epoch) < clparams.GloasVersion {

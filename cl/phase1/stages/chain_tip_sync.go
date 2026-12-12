@@ -526,14 +526,12 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		var checked, unchecked [][32]byte
 		checked, unchecked, invalid = admitParentEnvelopeFetches(cfg, blocks, remaining, batchBlockByRoot)
 		budgetCtx, cancel := context.WithTimeout(fetchCtx, 30*time.Second)
-		if len(unchecked) == 0 {
-			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
-		} else {
+		if len(unchecked) > 0 {
 			shortCtx, cancelShort := context.WithTimeout(budgetCtx, uncheckedEnvelopeFetchBudget(cfg))
 			fetchParentEnvelopes(shortCtx, cfg, append(slices.Clone(unchecked), checked...), envelopes, validateEnvelope)
 			cancelShort()
-			fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
 		}
+		fetchParentEnvelopes(budgetCtx, cfg, checked, envelopes, validateEnvelope)
 		cancel()
 	}
 	storedReplayRoots := storedParentReplayRoots(
@@ -563,7 +561,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		blockRoot, _ := block.Block.HashSSZ() // Ignoring error as block would not process if HashSSZ failed
 		var anchorErr error
 		if !ensureAnchorEnvelopeForChild(fetchCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
-			anchorErr = ensureAnchorEnvelope(recoveryCtx, cfg, block)
+			anchorErr = ensureAnchorEnvelopeOnce(recoveryCtx, cfg, block)
 			return anchorErr
 		}, block) {
 			cause := errAnchorEnvelopeUnavailable
