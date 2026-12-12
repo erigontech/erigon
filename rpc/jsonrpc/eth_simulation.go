@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -274,6 +273,11 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	// SimulateV1 owns this SharedDomains on a single goroutine.
 	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
 	sharedDomains.SetDeferCommitmentUpdates(false)
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
+			return nil, err
+		}
+	}
 
 	// Iterate over each given SimulatedBlock
 	parent := sim.base
@@ -603,51 +607,6 @@ type (
 	keysByAccount map[accounts.Address]storageKeys
 )
 
-// writtenSlot returns the simulation's write of storage key k, empty if there is none: once a removal swept an
-// account's storage, only these writes hold values.
-func writtenSlot(sd *execctx.SharedDomains, k []byte) []byte {
-	enc, _, _ := sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
-	if enc == nil {
-		return []byte{}
-	}
-	return enc
-}
-
-// isSwept reports whether storage key k belongs to an account whose storage a removal swept.
-func isSwept(swept map[accounts.Address]struct{}, k []byte) bool {
-	if len(swept) == 0 {
-		return false
-	}
-	_, ok := swept[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]
-	return ok
-}
-
-// sweptStorageReader reads the storage of an account whose storage a removal swept from the simulation's writes only.
-type sweptStorageReader struct {
-	state.StateReader
-	swept map[accounts.Address]struct{}
-	sd    *execctx.SharedDomains
-}
-
-func (r sweptStorageReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	if _, swept := r.swept[address]; !swept {
-		return r.StateReader.ReadAccountStorage(address, key)
-	}
-	enc := writtenSlot(r.sd, dbutils.GenerateStoragePlainKey(address.Value(), key.Value()))
-	var v uint256.Int
-	v.SetBytes(enc)
-	return v, len(enc) > 0, nil
-}
-
-func (r sweptStorageReader) ReadAccountCodeSegmentTo(address accounts.Address, from uint64, dst []byte) (bool, error) {
-	if segmentReader, ok := r.StateReader.(interface {
-		ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error)
-	}); ok {
-		return segmentReader.ReadAccountCodeSegmentTo(address, from, dst)
-	}
-	return false, nil
-}
-
 var _ state.StateWriter = (*diffTrackingWriter)(nil)
 
 func newDiffTrackingWriter(tx kv.TemporalPutDel, txNum uint64, touchedKeys keysByAccount) *diffTrackingWriter {
@@ -728,24 +687,14 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 			replaced[string(key)] = struct{}{}
 			return len(replaced) <= budget
 		}
-		_, swept := s.sweptStorage[addr]
-		if swept && dropsStorageSubtrees(sd) {
-			// The head slots are already hidden; the removal deletes only the slots written since that hold a value.
-			for _, loc := range s.touchedKeys[addr] {
-				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 && !add(k) {
-					break
-				}
-			}
-		} else {
-			if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
-				return add(k), ctx.Err()
-			}); err != nil {
+		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
+			return add(k), ctx.Err()
+		}); err != nil {
+			return err
+		}
+		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
+			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
 				return err
-			}
-			if !latest && !swept && len(replaced) <= budget {
-				if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
-					return err
-				}
 			}
 		}
 		if len(replaced) > budget {
@@ -841,7 +790,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateReader = sweptStorageReader{StateReader: stateReader, swept: s.sweptStorage, sd: sharedDomains}
 	// Create a custom block context and apply any custom block overrides
 	blockCtx, err := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
@@ -1105,7 +1053,7 @@ func (s *simulator) computeSimulatedStateRoot(
 			// - commitmentAsOfTxNum = firstMinTxNum+1: trie branches from the base-parent commitment.
 			// - plainStateAsOfTxNum = firstMinTxNum: clean sibling accounts from the base-parent state.
 			sharedDomains.GetCommitmentContext().SetStateReader(
-				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum, s.sweptStorage),
+				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum),
 			)
 		}
 		stateRoot, err := sharedDomains.ComputeCommitment(ctx, tx, false, block.NumberU64(), commitTxNum, "eth_simulateV1", nil)
@@ -1375,7 +1323,6 @@ type simulationStateReader struct {
 	roTx                kv.TemporalTx
 	commitmentAsOfTxNum uint64
 	plainStateAsOfTxNum uint64
-	sweptStorage        map[accounts.Address]struct{}
 }
 
 func (r *simulationStateReader) WithHistory() bool { return false }
@@ -1387,7 +1334,7 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
-	if d == kv.StorageDomain && isSwept(r.sweptStorage, plainKey) {
+	if d == kv.StorageDomain && r.sd.StorageWiped(plainKey) {
 		return nil, kv.Step(asOf / stepSize), nil
 	}
 	if d == kv.CommitmentDomain {
@@ -1401,19 +1348,19 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 }
 
 func (r *simulationStateReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
 // CloneForWorker mirrors Clone. Both callers run commitment single-threaded
 // (no concurrent warmup), so worker metering isn't needed here.
 func (r *simulationStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
 func (r *simulationStateReader) BindsWorkerTx() bool { return true }
 
-func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
-	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum, sweptStorage: sweptStorage}
+func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64) commitmentdb.StateReader {
+	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum}
 }
 
 // simulationTransactionStateReader is a state.StateReader for the 2nd+ block of an eth_simulateV1
@@ -1426,7 +1373,8 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 //
 // Read routing:
 //   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
+//   - storage miss of an account wiped in memory: absent.
+//   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
@@ -1459,9 +1407,6 @@ type simulationPutDel struct {
 }
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if domain == kv.StorageDomain && isSwept(p.sweptStorage, k) {
-		return writtenSlot(p.view.sd, k), nil
-	}
 	if prevVal != nil || p.latest {
 		return prevVal, nil
 	}
@@ -1500,8 +1445,8 @@ func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix removes all of an account's storage. With commitment v3 only the slots the simulation wrote need a
-// tombstone: the trie drops the storage subtree and the readers see no other slot. The legacy trie needs a tombstone
+// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
+// EnableInMemStorageWipes. The legacy trie needs a tombstone
 // for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
 func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
@@ -1510,21 +1455,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
-	if dropsStorageSubtrees(p.view.sd) {
-		wipeStorageInCommitment(p.view.sd, address)
-		addr := address.Value()
-		for _, loc := range p.touched[address] {
-			k := dbutils.GenerateStoragePlainKey(addr, loc.Value())
-			if len(writtenSlot(p.view.sd, k)) == 0 {
-				continue
-			}
-			if err := p.DomainDel(kv.StorageDomain, k, txNum, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest {
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
 		return err
 	}
 	to, _ := kv.NextSubtree(prefix)
@@ -1553,22 +1484,16 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	return nil
 }
 
-// dropsStorageSubtrees reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// inMemStorageWipesSupported reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
 // collects the updates that carry this flag.
-func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
+func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
 	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
-}
-
-// wipeStorageInCommitment makes the next commitment drop address's storage subtree.
-func wipeStorageInCommitment(sd *execctx.SharedDomains, address accounts.Address) {
-	addr := address.Value()
-	sd.GetCommitmentContext().GetUpdates().TouchPlainKey(string(addr[:]), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 }
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
 	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
-	if ok {
+	if ok || domain == kv.StorageDomain && r.sd.StorageWiped(key) {
 		return enc, nil
 	}
 	enc, _, err := r.roTx.GetAsOf(domain, key, r.firstMinTxNum)
@@ -1641,7 +1566,7 @@ func (r *simulationTransactionStateReader) SetTrace(_ bool, _ string) {}
 func (r *simulationTransactionStateReader) Trace() bool               { return false }
 func (r *simulationTransactionStateReader) TracePrefix() string       { return "" }
 
-func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
+func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64) commitmentdb.StateReader {
 	// Commitment is read from the temporary SharedDomains, account/storage/code values from the simulation's view.
 	// We use CommitmentReplayStateReader (not a plain SplitStateReader) so that Clone() only propagates the new tx to
 	// the commitment (temp DB) reader, keeping the plain state (main DB) reader pointing at the original outer-DB tx.
@@ -1650,7 +1575,7 @@ func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomain
 	return &commitmentdb.CommitmentReplayStateReader{
 		SplitStateReader: commitmentdb.NewCommitmentSplitStateReader(
 			commitmentdb.NewLatestStateReader(ttx, tsd, commitmentdb.LatestStateReaderOptions{}),
-			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum, sweptStorage),
+			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum),
 			false,
 		),
 	}
@@ -1672,7 +1597,7 @@ func (s *simulator) computeCommitmentFromStateHistory(
 	// - use a custom state reader which uses both the primary db (tx, sd) and temporary commitment db (ttx, tsd)
 	// - touch the keys registered by diffTrackingWriter during TransactionState flush
 	simBlockComputeCommitment := func(ctx context.Context, ttx kv.TemporalTx, tsd *execctx.SharedDomains) ([]byte, error) {
-		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum, s.sweptStorage))
+		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum))
 		storageFullKey := make([]byte, length.Addr+length.Hash)
 		for address, locations := range touched {
 			addrValue := address.Value()
@@ -1692,10 +1617,11 @@ func (s *simulator) computeCommitmentFromStateHistory(
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
 			}
 		}
-		if dropsStorageSubtrees(tsd) {
+		if inMemStorageWipesSupported(tsd) {
 			// The replay starts from the base block, so every storage the request removed is removed again.
 			for address := range s.sweptStorage {
-				wipeStorageInCommitment(tsd, address)
+				addr := address.Value()
+				tsd.DeleteStorageSubtree(addr[:])
 			}
 		}
 
