@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -785,23 +786,95 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
+// AppendNewPeerAnnouncements appends up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then
+// base-fee txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped:
+// promote announces them when they first enter pending. It returns false without appending while the state view is
+// stale, because a failed block update can leave the sub-pools out of order.
+func (p *TxPool) AppendNewPeerAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte, bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	for hash, txn := range p.byHash {
-		types = append(types, txn.TxnSlot.TxType())
-		sizes = append(sizes, txn.TxnSlot.Size)
-		hashes = append(hashes, hash...)
+	if p.stateViewStale {
+		return types, sizes, hashes, false
 	}
-	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
-			continue
+	pending, baseFee := p.pending.best, p.baseFee.best
+	slots := len(pending.ms) + len(baseFee.ms)
+	if limit := p.cfg.NewPeerAnnouncementsLimit; limit != 0 {
+		slots = int(min(uint64(slots), limit))
+	}
+	bestPending := bestOfSlice(pending.ms, pending.pendingBaseFee, min(slots, len(pending.ms)))
+	bestBaseFee := bestOfHeap(baseFee.ms, baseFee.pendingBaseFee, slots-len(bestPending))
+	n := len(bestPending) + len(bestBaseFee)
+	types, sizes, hashes = slices.Grow(types, n), slices.Grow(sizes, n), slices.Grow(hashes, n*len(common.Hash{}))
+	for _, txns := range [][]*metaTxn{bestPending, bestBaseFee} {
+		for _, txn := range txns {
+			types = append(types, txn.TxnSlot.TxType())
+			sizes = append(sizes, txn.TxnSlot.Size)
+			hashes = append(hashes, txn.TxnSlot.IDHash[:]...)
 		}
-		types = append(types, txnSlot.TxType())
-		sizes = append(sizes, txnSlot.Size)
-		hashes = append(hashes, hash...)
 	}
-	return types, sizes, hashes
+	return types, sizes, hashes, true
+}
+
+func compareBest(pendingBaseFee uint256.Int) func(a, b *metaTxn) int {
+	return func(a, b *metaTxn) int {
+		switch {
+		case a.better(b, pendingBaseFee):
+			return -1
+		case b.better(a, pendingBaseFee):
+			return 1
+		}
+		return 0
+	}
+}
+
+// bestOfSlice returns the n best txns, best first, without reordering txns. The pending best slice is
+// usually sorted already, so a copy is sorted only when it is not.
+func bestOfSlice(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 {
+		return nil
+	}
+	cmp := compareBest(pendingBaseFee)
+	if !slices.IsSortedFunc(txns, cmp) {
+		txns = slices.Clone(txns)
+		slices.SortFunc(txns, cmp)
+	}
+	return txns[:n:n]
+}
+
+// bestOfHeap returns the n best txns of a best queue's heap, best first, without changing the heap. It pops
+// from a frontier that starts at the root and gains the children of each popped txn, so it costs O(n log n)
+// whatever the heap size. Sorting a copy is cheaper when all txns are wanted.
+func bestOfHeap(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 || n == len(txns) {
+		return bestOfSlice(txns, pendingBaseFee, n)
+	}
+	best := make([]*metaTxn, 0, n)
+	frontier := &heapFrontier{ms: make([]*metaTxn, 1, n+1), pendingBaseFee: pendingBaseFee}
+	frontier.ms[0] = txns[0]
+	for len(best) < n {
+		mt := heap.Pop(frontier).(*metaTxn)
+		best = append(best, mt)
+		for child := 2*mt.bestIndex + 1; child <= 2*mt.bestIndex+2 && child < len(txns); child++ {
+			heap.Push(frontier, txns[child])
+		}
+	}
+	return best
+}
+
+// heapFrontier is a best-first heap that, unlike BestQueue, leaves metaTxn.bestIndex unchanged.
+type heapFrontier struct {
+	ms             []*metaTxn
+	pendingBaseFee uint256.Int
+}
+
+func (f *heapFrontier) Len() int           { return len(f.ms) }
+func (f *heapFrontier) Less(i, j int) bool { return f.ms[i].better(f.ms[j], f.pendingBaseFee) }
+func (f *heapFrontier) Swap(i, j int)      { f.ms[i], f.ms[j] = f.ms[j], f.ms[i] }
+func (f *heapFrontier) Push(x any)         { f.ms = append(f.ms, x.(*metaTxn)) }
+func (f *heapFrontier) Pop() any {
+	last := f.ms[len(f.ms)-1]
+	f.ms = f.ms[:len(f.ms)-1]
+	return last
 }
 
 func (p *TxPool) idHashKnown(tx kv.Tx, hash []byte, hashS string) (bool, error) {
@@ -3505,24 +3578,31 @@ func (p *TxPool) Run(ctx context.Context) error {
 				p.p2pSender.AnnouncePooledTxns(remoteTxnTypes, remoteTxnSizes, remoteTxnHashes, remoteTxnsBroadcastMaxPeers*2)
 			}()
 		case <-syncToNewPeersEvery.C: // new peer
-			newPeers := p.recentlyConnectedPeers.GetAndClean()
-			if len(newPeers) == 0 {
-				continue
-			}
-			if p.cfg.NoGossip {
-				// avoid transaction gossiping for new peers
-				p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
-				continue
-			}
-			t := time.Now()
-			var hashes Hashes
-			var types []byte
-			var sizes []uint32
-			types, sizes, hashes = p.AppendAllAnnouncements(types, sizes, hashes[:0])
-			go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
-			propagateToNewPeerTimer.ObserveDuration(t)
+			p.syncNewPeers()
 		}
 	}
+}
+
+// syncNewPeers announces pooled txns to the peers connected since the last call. While the state view is stale,
+// it keeps the peers for the next call.
+func (p *TxPool) syncNewPeers() {
+	newPeers := p.recentlyConnectedPeers.GetAndClean()
+	if len(newPeers) == 0 {
+		return
+	}
+	if p.cfg.NoGossip {
+		// avoid transaction gossiping for new peers
+		p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
+		return
+	}
+	t := time.Now()
+	types, sizes, hashes, ok := p.AppendNewPeerAnnouncements(nil, nil, nil)
+	if !ok {
+		p.recentlyConnectedPeers.AddPeers(newPeers)
+		return
+	}
+	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
+	propagateToNewPeerTimer.ObserveDuration(t)
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {

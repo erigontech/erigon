@@ -46,6 +46,9 @@ type Config struct {
 	// Zero disables dormancy eviction.
 	QueuedDormancyDuration time.Duration
 
+	// NewPeerAnnouncementsLimit caps the hashes announced to a newly connected peer. Zero disables the limit.
+	NewPeerAnnouncementsLimit uint64
+
 	// regular batch tasks processing
 	SyncToNewPeersEvery    time.Duration
 	ProcessRemoteTxnsEvery time.Duration
@@ -69,7 +72,7 @@ var DefaultConfig = Config{
 
 	PendingSubPoolLimit: 10_000,
 	BaseFeeSubPoolLimit: 30_000,
-	QueuedSubPoolLimit:  30_000,
+	QueuedSubPoolLimit:  10_000,
 
 	MinFeeCap:          1,
 	AccountSlots:       16,   // TODO: to choose right value (16 to be compatible with Geth)
@@ -81,6 +84,8 @@ var DefaultConfig = Config{
 	MaxNonceGap: 64,
 
 	QueuedDormancyDuration: 3 * time.Hour,
+
+	NewPeerAnnouncementsLimit: 4096, // the devp2p soft limit per announcement message
 
 	NoGossip:     false,
 	MdbxWriteMap: false,

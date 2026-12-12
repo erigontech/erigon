@@ -39,6 +39,12 @@ func (l *recentlyConnectedPeers) AddPeer(p PeerID) {
 	l.peers = append(l.peers, p)
 }
 
+func (l *recentlyConnectedPeers) AddPeers(peers []PeerID) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.peers = append(l.peers, peers...)
+}
+
 func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
 	l.lock.Lock()
 	defer l.lock.Unlock()
