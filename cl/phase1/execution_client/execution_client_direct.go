@@ -180,8 +180,9 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 	return encodeDirectPayloadID(id), nil
 }
 
-// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
-// the chain up to it.
+// ForkChoiceUpdateHead reports whether the execution layer has validated the chain
+// through the requested block. It can confirm a canonical block below the finalized
+// height without moving the current head.
 func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
 	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
 	if err != nil {
@@ -218,6 +219,8 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 		if rejected := result.RejectedHeaders; version >= clparams.GloasVersion && rejected != nil {
 			parent := rejected.ParentHash
 			var latest *common.Hash
+			// A matching LatestValidHash confirms the parent. Otherwise, check again
+			// because execution may have validated the parent since caching the rejection.
 			if result.LatestValidHash == parent {
 				latest, err = cc.chainRW.LatestValidHash(ctx, parent)
 			} else {

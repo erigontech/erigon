@@ -72,8 +72,8 @@ func (e *ExecModule) replyForMissingHeader(blockHash common.Hash, outcomeCh chan
 }
 
 func (e *ExecModule) rememberRejectedBranch(result *ForkChoiceResult) {
-	// A direct caller can time out before it sees the verdict. Keep the failed
-	// header and its parent for retries, giving priority to hashes near the requested head.
+	// A caller may time out before seeing the rejection. For retries after cleanup,
+	// each cache entry on this branch records the hashes of the failed header and its parent.
 	hashes := result.RejectedHeaders.Hashes
 	cached := headerRejection{
 		failedHash:      hashes[len(hashes)-1],
@@ -81,6 +81,7 @@ func (e *ExecModule) rememberRejectedBranch(result *ForkChoiceResult) {
 		latestValidHash: result.LatestValidHash,
 		reason:          result.ValidationError,
 	}
+	// Keep the hashes closest to the requested head and insert the head last so it is the most recent entry.
 	recent := hashes[:min(len(hashes), BadHeaderCacheSize)]
 	for _, hash := range slices.Backward(recent) {
 		e.rejectedHeaders.Add(hash, cached)

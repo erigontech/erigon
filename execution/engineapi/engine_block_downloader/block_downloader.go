@@ -261,8 +261,9 @@ func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, paren
 		ancestor = e.reportBadHeaderLocked(hash, tip, ancestor, reason)
 		tip = hash
 	}
-	// The forkchoice head and the download target can both lie beyond the reported
-	// tip. Link them to it so a retry can find the ancestor after cleanup.
+	// The forkchoice head and download target may descend from the reported tip.
+	// Link them to it so retries can follow the rejection across gaps left by cleanup.
+	// A self-link would make ValidAncestorForBadPayload skip the validity check for the tip's parent.
 	ancestor.BadAncestorHash = tip
 	for _, hash := range descendants {
 		if hash != tip {

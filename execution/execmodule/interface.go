@@ -182,10 +182,11 @@ type ExecutionModule interface {
 	// with UpdateInProgress set so the caller can poll with GetForkChoice.
 	// TooFarAway reports state ahead of the blocks; the canonical chain up to
 	// headHash is already committed when it is returned.
-	// Header rejection callbacks run under the execution semaphore before cleanup,
-	// even if the caller's deadline has passed. If the worker cannot read execution
-	// progress to check the failed header's parent, callbacks receive the rejection
-	// and a waiting caller receives the read error.
+	// A fresh header rejection triggers callbacks under the execution semaphore
+	// before branch cleanup, even if the caller's deadline has passed. A cached
+	// rejection skips both the callbacks and branch cleanup.
+	// If the worker cannot read execution progress to check the failed header's
+	// parent, callbacks receive the rejection and a waiting caller receives the read error.
 	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, reportRejected ...func(ForkChoiceResult)) (ForkChoiceResult, error)
 
 	// GetForkChoice returns the current fork choice state (head, safe,
