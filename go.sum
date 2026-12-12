@@ -103,8 +103,8 @@ github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1/go.mod h1:21cUWer
 github.com/anacrolix/tagflag v0.0.0-20180109131632-2146c8d41bf0/go.mod h1:1m2U/K6ZT+JZG0+bdMK6qauP49QT4wE5pmhJXOKKCHw=
 github.com/anacrolix/tagflag v1.0.0/go.mod h1:1m2U/K6ZT+JZG0+bdMK6qauP49QT4wE5pmhJXOKKCHw=
 github.com/anacrolix/tagflag v1.1.0/go.mod h1:Scxs9CV10NQatSmbyjqmqmeQNwGzlNe0CMUMIxqHIG8=
-github.com/anacrolix/torrent v1.65.1-0.20261209063452-0712c22f84a1 h1:aXxDB5gEyQYSagg6nbjMHlneFdXXInlz8c0N9mk/8fQ=
-github.com/anacrolix/torrent v1.65.1-0.20261209063452-0712c22f84a1/go.mod h1:xsibxkH9rRRMGQ9rVflmWXQLKnUZxh+NG5bQO2xQ/Yk=
+github.com/anacrolix/torrent v1.66.1 h1:Gt/OHsCpbAGiU4x6AD8fesd5tKOkK7yYxMQMSdAkbmY=
+github.com/anacrolix/torrent v1.66.1/go.mod h1:CdCo+nMXysDa+/RPW9jcT5ZFOljKp94T6DZcYHc5OPw=
 github.com/anacrolix/upnp v0.1.4 h1:+2t2KA6QOhm/49zeNyeVwDu1ZYS9dB9wfxyVvh/wk7U=
 github.com/anacrolix/upnp v0.1.4/go.mod h1:Qyhbqo69gwNWvEk1xNTXsS5j7hMHef9hdr984+9fIic=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
@@ -231,8 +231,8 @@ github.com/emirpasic/gods v1.18.1 h1:FXtiHYKDGKCW2KzwZKx0iC0PQmdlorYgdFG9jPXJ1Bc
 github.com/emirpasic/gods v1.18.1/go.mod h1:8tpGGwCnJ5H4r6BWwaV6OrWmMoPhUl5jm/FMNAnJvWQ=
 github.com/erigontech/evmone_precompiles v0.26.0 h1:jFZ9XXnbgiUtRxXVMY/HPNOlm89YpzRr9RM4zh0Q0NY=
 github.com/erigontech/evmone_precompiles v0.26.0/go.mod h1:WQvAqmoairhdM5RFNFDKK9oT6dzuZEbWMJH+ZdRTjP0=
-github.com/erigontech/fastkeccak v1.1.1 h1:JfYFvQJQIoICtvXVHL51vl687hW/L9h8GDosLlzrp9k=
-github.com/erigontech/fastkeccak v1.1.1/go.mod h1:CwJFJVKFVWpQyKSfRrQyY56IqV16sR5xnQoFThGHiZA=
+github.com/erigontech/fastkeccak v1.2.0 h1:z3AEOZelUcRMQBTFVOUWjzZfbiXmWR4rm80JrhBPTj8=
+github.com/erigontech/fastkeccak v1.2.0/go.mod h1:CwJFJVKFVWpQyKSfRrQyY56IqV16sR5xnQoFThGHiZA=
 github.com/erigontech/mdbx-go v0.43.2 h1:7nkd671ddni165xetMf+LjIfhw+xD0RjvS1R+6WWYVk=
 github.com/erigontech/mdbx-go v0.43.2/go.mod h1:Ps2n0MMTlU+BgecMWznc/Z7oGJWDJX/EQk+gUCTSaRo=
 github.com/erigontech/secp256k1 v1.4.1 h1:LnD0xscr390TAiVzpiRGvibkLbqk5o6+sDNKxJjzOh0=
