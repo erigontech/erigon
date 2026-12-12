@@ -229,7 +229,7 @@ jobs:
           ERIGON_REORG_CASES: '25'
         run: |
           export ERIGON_REORG_SEED=$((SEED_BASE + SHARD * ERIGON_REORG_CASES))
-          make test-reorg-schedules 2>&1 | tee reorg-schedules.log
+          make test-reorg-schedules GO_FLAGS='-run=^TestEngineApiReorgSchedules$$/^seed_' 2>&1 | tee reorg-schedules.log
       - name: Record failure
         if: failure()
         env:

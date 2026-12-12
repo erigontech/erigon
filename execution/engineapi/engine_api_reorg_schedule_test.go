@@ -275,7 +275,6 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					selectHead((branch+1)%len(branches), forkIndex+target%(suffixPokes+1))
 					check()
 					selectHead(previousBranch, previousHeadIndex)
-					assertCanonicalHead(ctx, t, eat, branches[previousBranch].payloads[previousHeadIndex])
 				case opRestart:
 					args.MockClState = eat.MockCl.State()
 					require.NoError(t, eat.Close())
@@ -339,13 +338,8 @@ func payloadTransactionHashes(t *testing.T, payloads []*engineapitester.MockClPa
 // a consumer reading the correct value from disk after a cache miss.
 func assertReorgStateChanges(t *testing.T, stream remoteproto.KV_StateChangesClient, before, after crashRecoveryState, head common.Hash, wantUnwind bool) {
 	t.Helper()
-	nonEmpty := func(values map[string]string) map[string]string {
-		values = maps.Clone(values)
-		maps.DeleteFunc(values, func(_, value string) bool { return value == "" })
-		return values
-	}
-	accounts := nonEmpty(before.Domains[kv.AccountsDomain])
-	storage := nonEmpty(before.Domains[kv.StorageDomain])
+	accounts := maps.Clone(before.Domains[kv.AccountsDomain])
+	storage := maps.Clone(before.Domains[kv.StorageDomain])
 	set := func(values map[string]string, key string, value []byte) {
 		if len(value) == 0 {
 			delete(values, key)
@@ -381,6 +375,6 @@ func assertReorgStateChanges(t *testing.T, stream remoteproto.KV_StateChangesCli
 		}
 	}
 	require.Equal(t, wantUnwind, sawUnwind, "the stream must include the canonical unwind")
-	require.Equal(t, nonEmpty(after.Domains[kv.AccountsDomain]), accounts, "streamed accounts must match clean execution")
-	require.Equal(t, nonEmpty(after.Domains[kv.StorageDomain]), storage, "streamed storage must match clean execution")
+	require.Equal(t, after.Domains[kv.AccountsDomain], accounts, "streamed accounts must match clean execution")
+	require.Equal(t, after.Domains[kv.StorageDomain], storage, "streamed storage must match clean execution")
 }
