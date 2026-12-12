@@ -18,6 +18,7 @@ package branchcache
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/elastic/go-freelru"
 
@@ -31,24 +32,29 @@ const (
 
 type tailLRU struct {
 	*freelru.ShardedLRU[uint64, *branchCacheEntry]
-	reserved int64
+	reserved atomic.Int64
 }
 
 func newTailLRU(maxCapacity uint32) *tailLRU {
 	minCapacity := min(maxCapacity, tailMinCapacity)
-	reserved := int64(minCapacity) * tailEntryBytes
-	cachebudget.Global.Take(reserved)
-	reserved += cachebudget.Global.ReserveUpTo(int64(maxCapacity-minCapacity) * tailEntryBytes)
-	capacity := uint32(reserved / tailEntryBytes)
+	granted := int64(minCapacity) * tailEntryBytes
+	cachebudget.Global.Take(granted)
+	granted += cachebudget.Global.ReserveUpTo(int64(maxCapacity-minCapacity) * tailEntryBytes)
+	capacity := uint32(granted / tailEntryBytes)
+	if capacity >= branchCacheTailShards {
+		capacity -= capacity % branchCacheTailShards
+	}
+	reserved := int64(capacity) * tailEntryBytes
+	cachebudget.Global.Release(granted - reserved)
 	lru, err := freelru.NewShardedWithSize[uint64, *branchCacheEntry](branchCacheTailShards, capacity, capacity+capacity/4, u64ident)
 	if err != nil {
 		panic(fmt.Sprintf("BranchCache tail: NewShardedWithSize(%d): %s", capacity, err))
 	}
-	return &tailLRU{ShardedLRU: lru, reserved: reserved}
+	t := &tailLRU{ShardedLRU: lru}
+	t.reserved.Store(reserved)
+	return t
 }
 
-// Call once; BranchCache.Close guards against double-release.
 func (t *tailLRU) Close() {
-	cachebudget.Global.Release(t.reserved)
-	t.reserved = 0
+	cachebudget.Global.Release(t.reserved.Swap(0))
 }

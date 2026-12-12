@@ -18,15 +18,16 @@
 // application caches (state, code) to a fraction of the memory actually
 // available — system RAM, cgroup limit, or GOMEMLIMIT, whichever is lowest.
 //
-// Caches do not pre-commit their full configured size. They start small and
-// grow in steps, reserving each step's bytes from one shared envelope; a step
-// that would overflow the envelope is refused, so the cache stops growing and
-// evicts within its current size instead. A cache with a small working set (a
-// test fixture) therefore stays small regardless of its configured budget,
-// while a busy production cache grows into it — and the sum across every cache
-// instance in the process stays within the envelope. Release returns a cache's
-// reserved bytes when it is torn down or cleared. No cache is ever disabled and
-// there is no test-specific sizing.
+// Caches other than the commitment-branch tail, which takes what the envelope
+// grants at its first write, do not pre-commit their full configured size. They
+// start small and grow in steps, reserving each step's bytes from one shared
+// envelope; a step that would overflow the envelope is refused, so the cache
+// stops growing and evicts within its current size instead. A cache with a
+// small working set (a test fixture) therefore stays small regardless of its
+// configured budget, while a busy production cache grows into it — and the sum
+// across every cache instance in the process stays within the envelope. Release
+// returns a cache's reserved bytes when it is torn down or cleared. No cache is
+// ever disabled and there is no test-specific sizing.
 package cachebudget
 
 import (

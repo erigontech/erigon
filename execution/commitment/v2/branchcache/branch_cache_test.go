@@ -792,18 +792,37 @@ func TestBranchCacheTailKeepsFillsBelowCapacity(t *testing.T) {
 
 func TestBranchCacheTailStaysWithinBudget(t *testing.T) {
 	prev := cachebudget.Global
-	cachebudget.Global = cachebudget.New(1024 * tailEntryBytes)
+	cachebudget.Global = cachebudget.New(2049 * tailEntryBytes)
 	t.Cleanup(func() { cachebudget.Global = prev })
 	c := NewBranchCache(DefaultBranchCacheTailCapacity)
 	t.Cleanup(c.Close)
 
-	key := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}
-	c.Fill(key, []byte("branch"), 1, 1)
-	got, _, ok := c.Get(key)
-	require.True(t, ok)
-	require.Equal(t, []byte("branch"), got)
+	for i := range 8192 {
+		c.Fill(binary.BigEndian.AppendUint64(nil, uint64(i)), []byte("branch"), 1, 1)
+	}
 	require.LessOrEqual(t, cachebudget.Global.Used(), cachebudget.Global.Limit())
+	require.LessOrEqual(t, int64(c.tailLen())*tailEntryBytes, cachebudget.Global.Used())
 
 	c.Clear()
 	require.Zero(t, cachebudget.Global.Used())
+
+	c.Close()
+	c.Fill([]byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}, []byte("branch"), 1, 1)
+	require.Zero(t, cachebudget.Global.Used())
+}
+
+func TestBranchCacheTailReleasesBudgetOnce(t *testing.T) {
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(1024 * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+
+	for range 200 {
+		c := NewBranchCache(DefaultBranchCacheTailCapacity)
+		c.Fill([]byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}, []byte("branch"), 1, 1)
+		var wg sync.WaitGroup
+		wg.Go(c.Clear)
+		wg.Go(c.Close)
+		wg.Wait()
+		require.Zero(t, cachebudget.Global.Used())
+	}
 }

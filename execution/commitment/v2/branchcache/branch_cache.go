@@ -245,7 +245,10 @@ func NewBranchCache(tailCapacity int) *BranchCache {
 
 func (c *BranchCache) Close() {
 	if c.closed.CompareAndSwap(false, true) {
-		if t := c.tail.Load(); t != nil {
+		c.tailMu.Lock()
+		t := c.tail.Load()
+		c.tailMu.Unlock()
+		if t != nil {
 			t.Close()
 		}
 		activeBranchCaches.Add(-1)
@@ -262,6 +265,9 @@ func (c *BranchCache) tailForWrite() *tailLRU {
 		return t
 	}
 	t := newTailLRU(c.tailCap)
+	if c.closed.Load() {
+		t.Close()
+	}
 	c.tail.Store(t)
 	return t
 }
