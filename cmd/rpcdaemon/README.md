@@ -313,7 +313,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_uninstallFilter                        | Yes     |                                                       |
 | eth_getLogs                                | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_accounts                               | No      | deprecated                                            |
+| eth_accounts                               | Yes     | always empty: Erigon holds no keys                    |
 | eth_sendRawTransaction                     | Yes     | `remote`.                                             |
 | eth_sendRawTransactionSync                 | Yes     | `remote`.                                             |
 | eth_sendTransaction                        | -       | not yet implemented                                   |
