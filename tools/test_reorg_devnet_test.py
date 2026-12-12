@@ -138,6 +138,9 @@ class ReorgRecoveryTests(unittest.TestCase):
                 return {}
 
             node = int(service.split("-")[1]) - 1
+            witness_override = None
+            if restarted and node == 4 and restarted_witness_overrides:
+                witness_override = restarted_witness_overrides.get(operation)
             if url.endswith("/debug/fork_choice"):
                 return {"fork_choice_nodes": [{
                     "execution_block_hash": f"{branches[node]}-{split_height}",
@@ -148,7 +151,10 @@ class ReorgRecoveryTests(unittest.TestCase):
                 if restarted:
                     epoch = [5, 6, 7, 5, 6, 5][node] if finalized_reads < 6 else 8
                     finalized_reads += 1
-                return {"data": {"finalized": {"epoch": str(epoch)}}}
+                checkpoint = {"epoch": str(epoch), "root": f"0x{epoch:064x}"}
+                if witness_override:
+                    checkpoint = witness_override(checkpoint)
+                return {"data": {"finalized": checkpoint}}
 
             method, params = data["method"], data["params"]
             if method == "eth_getBlockByNumber":
@@ -174,8 +180,8 @@ class ReorgRecoveryTests(unittest.TestCase):
                 self.fail(f"unexpected RPC method: {method}")
             if rpc_overrides and method in rpc_overrides:
                 result = rpc_overrides[method](result)
-            if restarted and node == 4 and restarted_witness_overrides and method in restarted_witness_overrides:
-                result = restarted_witness_overrides[method](result)
+            if witness_override:
+                result = witness_override(result)
             return {"result": result}
 
         def sleep(seconds):
@@ -203,6 +209,14 @@ class ReorgRecoveryTests(unittest.TestCase):
         self.assertEqual("recovered", result["phase"])
         self.assertGreater(int(result["height"], 16), 110)
         self.assertEqual(int(result["height"], 16), checked_heights[-1])
+
+    def test_recovery_requires_a_common_finalized_checkpoint(self):
+        for field, change in {
+            "root": lambda checkpoint: dict(checkpoint, root="0x" + "ab" * 32),
+            "epoch": lambda checkpoint: dict(checkpoint, epoch=str(int(checkpoint["epoch"]) + 1)),
+        }.items():
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "Timed out: .*finalized"):
+                self.run_recovery([114] * 6, restarted_witness_overrides={"finality_checkpoints": change})
 
     def test_recovery_rejects_receipts_that_do_not_match_the_block(self):
         for name, change in {

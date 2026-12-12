@@ -33,12 +33,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/db/kv"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -89,20 +91,23 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 	type scheduleCase struct {
 		name         string
 		schedule     []byte
+		incremental  bool
 		wantRequeued []*engineapitester.MockClPayload
 	}
+	bounceRestart := []byte{
+		opExtend, 23,
+		opSelectBranch, 47,
+		opBounce, 7,
+		opRestart, 0,
+		opPrune, 0,
+		opInvalidPayload, 0,
+		opSelectBranch, 0,
+		opRestart, 0,
+		opExtend, 19,
+	}
 	cases := []scheduleCase{
-		{name: "bounce_restart", schedule: []byte{
-			opExtend, 23,
-			opSelectBranch, 47,
-			opBounce, 7,
-			opRestart, 0,
-			opPrune, 0,
-			opInvalidPayload, 0,
-			opSelectBranch, 0,
-			opRestart, 0,
-			opExtend, 19,
-		}},
+		{name: "bounce_restart", schedule: bounceRestart},
+		{name: "incremental_bounce_restart", schedule: bounceRestart, incremental: true},
 		{name: "prune_invalid", schedule: []byte{
 			opPrune, 0,
 			opSelectBranch, 71,
@@ -200,6 +205,12 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 	})
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
+			if test.incremental {
+				// Computing each root from its block access list bypasses cross-block batching.
+				previous := dbg.BALDrivenCommitment
+				dbg.BALDrivenCommitment = false
+				t.Cleanup(func() { dbg.BALDrivenCommitment = previous })
+			}
 			schedule := test.schedule
 
 			ctx := t.Context()
@@ -259,8 +270,13 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					return nil
 				}))
 			}
+			batchedBefore := stagedsync.BatchedBlockCountForTest()
 			selectHead(branch, headIndex)
 			require.Positive(t, catchupCommits.Load(), "the mode matrix must exercise multi-block catch-up")
+			if test.incremental {
+				batched := stagedsync.BatchedBlockCountForTest() > batchedBefore
+				require.Equal(t, dbg.BatchCommitments, batched, "cross-block commitment during initial catch-up")
+			}
 			check()
 			for i := 0; i+1 < len(schedule); i += 2 {
 				op, target := schedule[i]%opCount, int(schedule[i+1])
@@ -276,6 +292,9 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					check()
 					selectHead(previousBranch, previousHeadIndex)
 				case opRestart:
+					// A clean restart lets all domains finish the step. Closing the
+					// node mid-build can leave only some of their files on disk.
+					eat.StateAgg.WaitForFiles()
 					args.MockClState = eat.MockCl.State()
 					require.NoError(t, eat.Close())
 					eat, err = engineapitester.InitialiseEngineApiTester(ctx, args)

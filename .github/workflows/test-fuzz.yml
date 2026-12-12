@@ -238,13 +238,20 @@ jobs:
           python3 - <<'PYTHON'
           import os, pathlib, re
           log = pathlib.Path("reorg-schedules.log")
-          failures = sorted(set(re.findall(r"--- FAIL: TestEngineApiReorgSchedules/(seed_\d+)", log.read_text()))) if log.exists() else []
+          text = log.read_text() if log.exists() else ""
+          test = "TestEngineApiReorgSchedules"
+          results = {name: "seed" for name in re.findall(rf"--- FAIL: ({test}/seed_\d+)", text)}
+          # Go lists the active subtest separately when the shard exhausts its time budget.
+          running = text.partition("running tests:\n")[2].partition("\n\n")[0]
+          for name in re.findall(rf"(?m)^\s+({test}/seed_\d+) \(", running):
+              results.setdefault(name, "timeout")
+          if not results:
+              results[test] = "no-reproducer"
+          shard = f"engine-reorg-{os.environ['SHARD']}"
           directory = pathlib.Path("fuzz-failure")
           directory.mkdir(exist_ok=True)
-          rows = [f"engine-reorg-{os.environ['SHARD']}\texecution/engineapi\tTestEngineApiReorgSchedules/{seed}\tseed\n" for seed in failures]
-          if not rows:
-              rows = [f"engine-reorg-{os.environ['SHARD']}\texecution/engineapi\tTestEngineApiReorgSchedules\tno-reproducer\n"]
-          (directory / f"engine-reorg-{os.environ['SHARD']}.tsv").write_text("".join(rows))
+          rows = [f"{shard}\texecution/engineapi\t{name}\t{kind}\n" for name, kind in sorted(results.items())]
+          (directory / f"{shard}.tsv").write_text("".join(rows))
           PYTHON
       - uses: actions/upload-artifact@v7
         if: always()
@@ -293,9 +300,13 @@ jobs:
               if [ "$kind" = crash ]; then
                 list="${list}- \`${name}\` — ${fn} (${pkg}): **crash, reproducer attached** (artifact \`fuzz-crash-${name}\`)"$'\n'
                 crashes=$((crashes + 1))
-              elif [ "$kind" = seed ]; then
+              elif [ "$kind" = seed ] || [ "$kind" = timeout ]; then
                 seed=${fn##*/seed_}
-                list="${list}- \`${name}\` — ${fn} (${pkg}): replay with \`ERIGON_REORG_SEED=${seed} make test-reorg-schedules\`"$'\n'
+                note=""
+                if [ "$kind" = timeout ]; then
+                  note="**active at shard timeout** — "
+                fi
+                list="${list}- \`${name}\` — ${fn} (${pkg}): ${note}replay with \`ERIGON_REORG_SEED=${seed} make test-reorg-schedules\`"$'\n'
                 seeds=$((seeds + 1))
               else
                 list="${list}- \`${name}\` — ${fn} (${pkg}): **failed without a reproducer** — read the step log"$'\n'
@@ -366,13 +377,13 @@ jobs:
           SEEDS: ${{ steps.summary.outputs.seeds }}
           NOREPRO: ${{ steps.summary.outputs.norepro }}
         run: |
-          echo "::notice title=Nightly fuzz tracking issue::${ISSUE_URL} — ${CRASHES} crash(es), ${SEEDS} failing seed(s), ${NOREPRO} no-reproducer leg(s). See job summary for the target list."
+          echo "::notice title=Nightly fuzz tracking issue::${ISSUE_URL} — ${CRASHES} crash(es), ${SEEDS} reorg seed(s), ${NOREPRO} no-reproducer leg(s). See job summary for the target list."
           {
             echo "## Nightly fuzz failure"
             echo ""
             echo "Tracking issue: ${ISSUE_URL}"
             echo ""
-            echo "Crashes: ${CRASHES} · failing seeds: ${SEEDS} · no reproducer: ${NOREPRO}"
+            echo "Crashes: ${CRASHES} · reorg seeds: ${SEEDS} · no reproducer: ${NOREPRO}"
             echo ""
             echo "### Failed targets"
             echo ""
@@ -393,7 +404,7 @@ jobs:
             echo "DISCORD_WEBHOOK not set — skipping Discord notification."
             exit 0
           fi
-          msg=":x: **Nightly fuzz failure** — ${CRASHES} crash(es), ${SEEDS} failing seed(s), ${NOREPRO} no-reproducer leg(s).\nRun: ${RUN_URL}\nIssue: ${ISSUE_URL}\nSee the run summary for reproducer artifacts and seed replay commands."
+          msg=":x: **Nightly fuzz failure** — ${CRASHES} crash(es), ${SEEDS} reorg seed(s), ${NOREPRO} no-reproducer leg(s).\nRun: ${RUN_URL}\nIssue: ${ISSUE_URL}\nSee the run summary for reproducer artifacts and seed replay commands."
           payload=$(printf '{"content": "%s"}' "$msg")
           curl --max-time 30 -sS -f -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK" \
             && echo "Discord notified." \

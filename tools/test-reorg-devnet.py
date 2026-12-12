@@ -95,9 +95,17 @@ def run(enclave):
             raise RPCUnavailable(f"node {node}: block {number} is not available")
         return result
 
-    def finality():
-        return [int(request(url + "/eth/v1/beacon/states/head/finality_checkpoints")
-                    ["data"]["finalized"]["epoch"]) for url in consensus]
+    def finalized_checkpoints():
+        checkpoints = []
+        for url in consensus:
+            finalized = request(url + "/eth/v1/beacon/states/head/finality_checkpoints")["data"]["finalized"]
+            checkpoints.append((int(finalized["epoch"]), finalized["root"]))
+        return checkpoints
+
+    def common_finality(minimum_epoch):
+        checkpoints = finalized_checkpoints()
+        epochs = [epoch for epoch, _ in checkpoints]
+        return epochs if epochs[0] >= minimum_epoch and len(set(checkpoints)) == 1 else None
 
     def branch_weight(node, block_hash):
         nodes = request(consensus[node-1] + "/eth/v1/debug/fork_choice")["fork_choice_nodes"]
@@ -136,7 +144,7 @@ def run(enclave):
             account_proofs[address] = proofs[0]
         verify_account_proofs(blocks[0]["stateRoot"], account_proofs)
 
-    wait("initial finality on every CL", lambda: min(finality()) >= 2, timeout=1200)
+    wait("initial finality on every CL", lambda: common_finality(2), timeout=1200)
     partitioned = False
 
     def partition(groups):
@@ -271,15 +279,12 @@ def run(enclave):
     check_state(recovered)
     # Convergence trails the slowest node; require a block beyond every current EL head.
     head_after_recovery = retry("heads after recovery", lambda: max(int(block(node)["number"], 16) for node in node_ids))
-    finalized_after_recovery = max(retry("finality after recovery", finality))
+    finalized_after_recovery = max(epoch for epoch, _ in retry("finality after recovery", finalized_checkpoints))
     recovered = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))
     check_state(recovered)
 
-    def new_finality():
-        epochs = finality()
-        return epochs if min(epochs) > finalized_after_recovery else None
-
-    finalized = wait("new finalized epoch after recovery", new_finality, timeout=1200)
+    finalized = wait("common finalized checkpoint after recovery",
+                     lambda: common_finality(finalized_after_recovery + 1), timeout=1200)
     print(json.dumps({"phase": "recovered", "height": recovered[0]["number"], "finalized": finalized}), flush=True)
 
 

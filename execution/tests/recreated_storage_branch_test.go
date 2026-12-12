@@ -40,7 +40,7 @@ import (
 // next block must still be able to read and update the persisted branch.
 func TestRecreatedStorageBranchSurvivesNextBlock(t *testing.T) {
 	victimCode := common.FromHex("3615601d57366020146013576020355f3555005b5f35545f5260205ff35b33ff")
-	initCode := program.New().Sstore(0, 7).ReturnViaCodeCopy(victimCode).Bytes()
+	initCode := program.New().Sstore(0, 7).Push(0).Push(0).Op(vm.LOG0).ReturnViaCodeCopy(victimCode).Bytes()
 	factory := common.HexToAddress("0xfac1")
 	factoryCode := program.New().Create2(initCode, 0).Op(vm.STOP).Bytes()
 	victim := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
@@ -69,6 +69,12 @@ func TestRecreatedStorageBranchSurvivesNextBlock(t *testing.T) {
 		}
 	})
 	require.NoError(t, err)
+
+	// The factory transaction can succeed even when CREATE2 returns zero.
+	for _, receipt := range []*types.Receipt{chainPack.Receipts[0][0], chainPack.Receipts[1][1]} {
+		require.Len(t, receipt.Logs, 1, "the child constructor must run on both deployments")
+		require.Equal(t, victim, receipt.Logs[0].Address)
+	}
 
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]))
 	for blk := range len(blocks) {
