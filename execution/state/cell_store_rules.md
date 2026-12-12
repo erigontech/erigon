@@ -404,6 +404,26 @@ tests only for genuine gaps. Representative existing coverage per rule:
   mutator as `spec:R14`. Status: SPEC; removing `resetToSeed` + moving BAL seeding to the one-time
   origin write is the code migration.
 
+- **R15 with a BAL each tx runs exactly once; published writes equal the BAL; intermediate values
+  are unconstrained** — a validated BAL carries the full access list and every tx's post-state
+  writes, so seeding (R14) makes every read satisfiable on a tx's **first** run: each tx executes
+  **exactly once**, incarnation never bumps, and validation is simply *published writes == BAL*.
+  (An invalid BAL causes no re-run — the tx runs once against the seed, diverges, and the block is
+  **rejected**.) Consequence: in BAL mode the R12 frontier is constant, retraction never triggers,
+  and `DropWrite`/`resetToSeed` cannot legitimately fire — their existence as the BAL branch means
+  the current code re-executes in BAL mode and patches the fallout, exactly backwards. **Caveat —
+  the BAL publishes the LAST write** (EIP-7928 records the post-transaction value per (account,
+  path), not intermediate writes): a tx's intermediate internal values (repeated SSTORE to one slot,
+  intra-tx destruct/revive churn) are unconstrained by the BAL and are **tx-local** — they live in
+  the journal/dirty state and are **never published** to the version map, which holds only the last
+  write (= the BAL value, already how flush publishes the final write-set per R13). So "output ==
+  BAL" is **last-write** equivalence; two runs reaching the same last write per slot but differing
+  internally are both BAL-valid. Run-once is sound *because* of the caveat: txs read only each
+  other's published last write, never intermediate values, so no tx's correctness depends on
+  another's internal churn — the one thing the BAL leaves free is the one thing no other tx can
+  observe. Status: SPEC; run-once BAL execution (seed + validate, no speculative re-run in BAL mode)
+  is the code migration.
+
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its
   committed base again; a content-less bare marker left behind reads as a removal. The create and
