@@ -35,6 +35,7 @@ PUB_HTTP_PORT="${PUB_HTTP_PORT:-19845}"
 ITER="${ITER:-5}"
 RANDOMIZE_DEPTHS="${RANDOMIZE_DEPTHS:-true}"
 RESULTS_DIR="${RESULTS_DIR:-/erigon/tmp/continuous-soak-results}"
+MASTER_PUBLISHER_DATADIR="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}"
 
 mkdir -p "$RESULTS_DIR"
 
@@ -48,11 +49,38 @@ next_leg() {
 # Waiting out the bootstrap cap on it costs most of the cap for a run that was
 # already lost.
 publisher_rejects_its_own_chain() {
-  local log="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}/logs/erigon.log"
+  local log="$MASTER_PUBLISHER_DATADIR/logs/erigon.log"
   [[ -r "$log" ]] || return 1
   local hits
   hits=$(tail -n 2000 "$log" 2>/dev/null | grep -c "invalid block, block=" || true)
   (( hits >= 3 ))
+}
+
+# A publisher that has exited reads exactly like one still bootstrapping: no
+# RPC, no head. A wait that only watches progress therefore spends its whole
+# cap on a process that is gone, and reports the cap instead of the cause.
+#
+# Liveness is taken from who holds the datadir's MDBX lock, never from a
+# command line: a pattern broad enough to match the node also matches any
+# other process that merely mentions the datadir, which reads as alive
+# forever. Anything we cannot determine counts as alive — the progress
+# checks still cover that case.
+publisher_alive() {
+  local lck="$MASTER_PUBLISHER_DATADIR/chaindata/mdbx.lck"
+  command -v fuser >/dev/null 2>&1 || return 0
+  [[ -e "$lck" ]] || return 0
+  fuser "$lck" >/dev/null 2>&1
+}
+
+report_publisher_gone() {
+  echo "[continuous-soak] FAIL: publisher process is gone ($1)" >&2
+  local log="$MASTER_PUBLISHER_DATADIR/logs/erigon.log"
+  if [[ -r "$log" ]]; then
+    echo "[continuous-soak] last errors from $log:" >&2
+    grep -E '\[(EROR|CRIT)\]' "$log" | tail -n 5 >&2 || true
+  else
+    echo "[continuous-soak] no readable publisher log at $log" >&2
+  fi
 }
 
 wait_publisher_tip() {
@@ -80,6 +108,10 @@ wait_publisher_tip() {
       --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
       "http://127.0.0.1:${PUB_HTTP_PORT}" 2>/dev/null | jq -r '.result // empty' || true)
     if [[ -z "$cur" || "$cur" == "0x0" || "$cur" == "0x" ]]; then
+      if ! publisher_alive; then
+        report_publisher_gone "head unreadable at attempt $i / $MAX_WAIT_MIN"
+        return 1
+      fi
       echo "[continuous-soak] publisher head=0 still bootstrapping (attempt $i / $MAX_WAIT_MIN)"
       prev=""
       sleep "$POLL_INTERVAL"
@@ -149,6 +181,10 @@ sys.exit(0 if b"manifest" in base64.b64decode(b) else 1)
 ' "$enr" 2>/dev/null; then
       echo "[continuous-soak] publisher advertising its manifest after ${i}m"
       return 0
+    fi
+    if ! publisher_alive; then
+      report_publisher_gone "no manifest at attempt $i / $MANIFEST_WAIT_MIN"
+      return 1
     fi
     echo "[continuous-soak] publisher at tip but not advertising a manifest yet (attempt $i / $MANIFEST_WAIT_MIN)"
     sleep 60
@@ -243,7 +279,7 @@ assert_publisher_route_used() {
 # only a name that survives two measurements counts as stuck.
 assert_publisher_fully_seeded() {
   local out="$1"
-  local snap="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}/snapshots"
+  local snap="$MASTER_PUBLISHER_DATADIR/snapshots"
   if [[ ! -d "$snap" ]]; then
     echo "[continuous-soak] FAIL leg M: no publisher snapshots dir at $snap" | tee -a "$out/verdict.txt"
     return 2
