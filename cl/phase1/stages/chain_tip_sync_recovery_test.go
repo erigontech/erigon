@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -27,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	network "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -93,6 +95,22 @@ type chainTipBatchEnvelopeSentinel struct {
 	response  []byte
 	calls     int
 	onRequest func(context.Context) error
+	bans      *peerBanRecorder
+}
+
+type peerBanRecorder struct {
+	mu     sync.Mutex
+	banned []string
+}
+
+func (s *chainTipBatchEnvelopeSentinel) recordBans() {
+	s.bans = &peerBanRecorder{}
+}
+
+func (s *chainTipBatchEnvelopeSentinel) bannedPeers() []string {
+	s.bans.mu.Lock()
+	defer s.bans.mu.Unlock()
+	return slices.Compact(slices.Clone(s.bans.banned))
 }
 
 func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, _ *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
@@ -113,7 +131,12 @@ func (*chainTipBatchEnvelopeSentinel) BanPeer(context.Context, *sentinelproto.Pe
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (*chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	if s.bans != nil {
+		s.bans.mu.Lock()
+		defer s.bans.mu.Unlock()
+		s.bans.banned = append(s.bans.banned, peer.Pid)
+	}
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
@@ -800,11 +823,48 @@ func TestChainTipSyncReverifiesHeadEnvelopeReceivedAtTarget(t *testing.T) {
 	require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
 }
 
+func TestSelectedHeadAndFetchAndApplyBanBidMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *Cfg, common.Hash, *cltypes.SignedBeaconBlock)
+	}{
+		{name: "fetch and apply", run: func(ctx context.Context, cfg *Cfg, headRoot common.Hash, _ *cltypes.SignedBeaconBlock) {
+			fetchAndApplyEnvelopes(ctx, cfg, [][32]byte{headRoot})
+		}},
+		{name: "selected head", run: func(ctx context.Context, cfg *Cfg, _ common.Hash, headBlock *cltypes.SignedBeaconBlock) {
+			targetSlot := headBlock.Block.Slot
+			_ = chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot, targetSlot: targetSlot})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+				headBlock := graph.parents[headRoot]
+				envelope := graph.envelopes[headRoot]
+				delete(graph.parents, headRoot)
+				graph.insertOnAdd = true
+				require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
+				delete(graph.envelopes, headRoot)
+				peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, envelope))
+				cfg.rpc = peerRPC
+				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				defer cancel()
+
+				tc.run(ctx, cfg, headRoot, headBlock)
+
+				synctest.Wait()
+				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+			})
+		})
+	}
+}
+
 func newChainTipBatchEnvelopeRPC(t *testing.T, cfg *clparams.BeaconChainConfig, envelope *cltypes.SignedExecutionPayloadEnvelope) (*rpc.BeaconRpcP2P, *chainTipBatchEnvelopeSentinel) {
 	t.Helper()
 
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
 	sentinel := &chainTipBatchEnvelopeSentinel{response: encodeEnvelopeResponse(t, cfg, envelope)}
+	sentinel.recordBans()
 	return rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock), sentinel
 }
 
@@ -990,6 +1050,55 @@ func TestChainTipBatchRejectsFullChildOfRejectedAnchor(t *testing.T) {
 			require.Equal(t, 1, cfg.chainTipRejections.reasons["process block failed"].attempts)
 		})
 	}
+}
+
+func mismatchedEnvelope(t *testing.T, cfg *clparams.BeaconChainConfig, envelope *cltypes.SignedExecutionPayloadEnvelope) *cltypes.SignedExecutionPayloadEnvelope {
+	t.Helper()
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	bad := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	require.NoError(t, bad.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	bad.Message.Payload.BlockHash[0]++
+	return bad
+}
+
+func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
+	t.Run("known block", func(t *testing.T) {
+		cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot]))
+		cfg.rpc = peerRPC
+		delete(graph.envelopes, parentRoot)
+		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+
+		processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+
+		require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+	})
+
+	t.Run("unknown block", func(t *testing.T) {
+		cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+		unknownRoot := common.Hash{0xde, 0xad}
+		orphan := mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot])
+		orphan.Message.BeaconBlockRoot = unknownRoot
+		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, orphan)
+		cfg.rpc = peerRPC
+		_, known := cfg.forkChoice.GetBlock(unknownRoot)
+		require.False(t, known)
+		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+
+		validateBlock := network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
+		var validationErr error
+		fetched, _ := fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			validationErr = validateBlock(envelope)
+			return validationErr
+		})
+
+		require.Error(t, validationErr)
+		require.NotContains(t, fetched, unknownRoot)
+		require.Empty(t, sentinel.bannedPeers())
+	})
 }
 
 func TestChainTipBatchReplaysStoredParentPayload(t *testing.T) {

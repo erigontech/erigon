@@ -761,7 +761,7 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 			f.rpc,
 			fullRoots,
 			validate,
-			nil,
+			f.rpc.BanPeerForInvalidData,
 			blocks...,
 		)
 		if envErr != nil {

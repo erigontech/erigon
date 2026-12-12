@@ -9,7 +9,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -17,7 +16,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -453,7 +451,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg) error {
 		} else {
 			// Fall back to P2P (root-specific request)
 			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
-			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, nil)
+			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					err = cause
@@ -553,16 +551,8 @@ func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchor
 	if err != nil {
 		return fmt.Errorf("builder domain: %w", err)
 	}
-	signingRoot, err := fork.ComputeSigningRoot(env.Message, domain)
-	if err != nil {
-		return fmt.Errorf("builder signing root: %w", err)
-	}
-	valid, err := bls.Verify(env.Signature[:], signingRoot[:], pk[:])
-	if err != nil {
-		return fmt.Errorf("builder signature: %w", err)
-	}
-	if !valid {
-		return errors.New("invalid builder signature")
+	if err := forkchoice.VerifyEnvelopeSignature(env, domain, pk); err != nil {
+		return fmt.Errorf("invalid builder signature: %w", err)
 	}
 	return nil
 }

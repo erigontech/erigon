@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,12 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -598,7 +602,7 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 				case "ssz":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, rawEnvelopeSSZ{0}, digest[:]...))
 				case "framing":
-					_, err = invalidWire.Write(digest[:1])
+					_, err = invalidWire.Write(append(digest[:len(digest):len(digest)], bytes.Repeat([]byte{0xff}, 10)...))
 					require.NoError(t, err)
 				case "fork":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, invalid, 0, 0, 0, 0))
@@ -718,7 +722,7 @@ func TestAcceptEnvelopeResponsesBansInvalidDuplicate(t *testing.T) {
 		received,
 		func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 			if envelope.Signature != valid.Signature {
-				return errors.New("invalid signature")
+				return fmt.Errorf("%w: duplicate", eth2.ErrInvalidEnvelopeSignature)
 			}
 			return nil
 		},
@@ -728,6 +732,88 @@ func TestAcceptEnvelopeResponsesBansInvalidDuplicate(t *testing.T) {
 
 	require.Same(t, valid, received[root])
 	require.Equal(t, []string{"duplicate-peer"}, banned)
+}
+
+func TestAcceptEnvelopeResponsesBansOnlyPeerInvalid(t *testing.T) {
+	root := common.Hash{1}
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	envelope.Message.BeaconBlockRoot = root
+	for _, tc := range []struct {
+		name     string
+		validate EnvelopeValidator
+		wantBan  bool
+	}{
+		{name: "bid mismatch", validate: failWith(fmt.Errorf("%w: block hash", cltypes.ErrEnvelopeBidMismatch)), wantBan: true},
+		{name: "bad signature", validate: failWith(fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)), wantBan: true},
+		{name: "state replay failed", validate: failWith(fmt.Errorf("gossip validation: %w", forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed))},
+		{name: "state unavailable", validate: failWith(fmt.Errorf("gossip validation: %w", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable))},
+		{name: "forkchoice ignore", validate: failWith(forkchoice.ErrIgnore)},
+		{name: "services ignore", validate: failWith(services.ErrIgnore)},
+		{name: "unknown block", validate: NewEnvelopeBlockValidator(&clparams.MainnetBeaconConfig, blockLookup(nil))},
+		{name: "plain error", validate: failWith(errors.New("boom"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var banned []string
+			received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
+
+			acceptEnvelopeResponsesWithValidator(
+				[]*cltypes.SignedExecutionPayloadEnvelope{envelope},
+				nil,
+				map[common.Hash]struct{}{root: {}},
+				received,
+				tc.validate,
+				"peer",
+				func(pid string) { banned = append(banned, pid) },
+			)
+
+			require.Empty(t, received)
+			if tc.wantBan {
+				require.Equal(t, []string{"peer"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
+}
+
+func TestAcceptEnvelopeResponsesBansOnlyCompleteInvalidResponse(t *testing.T) {
+	root := common.Hash{1}
+	valid := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	valid.Message.BeaconBlockRoot = root
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantBan bool
+	}{
+		{name: "invalid response", err: fmt.Errorf("%w: unknown fork digest", rpc.ErrInvalidResponse), wantBan: true},
+		{name: "incomplete response", err: fmt.Errorf("%w: %w: read error", rpc.ErrInvalidResponse, rpc.ErrIncompleteResponse)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var banned []string
+			received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
+
+			acceptEnvelopeResponsesWithValidator(
+				[]*cltypes.SignedExecutionPayloadEnvelope{valid},
+				tc.err,
+				map[common.Hash]struct{}{root: {}},
+				received,
+				failWith(nil),
+				"peer",
+				func(pid string) { banned = append(banned, pid) },
+			)
+
+			require.Same(t, valid, received[root])
+			if tc.wantBan {
+				require.Equal(t, []string{"peer"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
+}
+
+func failWith(err error) EnvelopeValidator {
+	return func(*cltypes.SignedExecutionPayloadEnvelope) error { return err }
 }
 
 func TestRequestEnvelopesByRootRequestsChunksAfterInvalidEnvelope(t *testing.T) {
@@ -811,7 +897,7 @@ func TestAcceptEnvelopeResponsesRejectsInvalidCandidateBeforeProgress(t *testing
 	requested := map[common.Hash]struct{}{root: {}}
 	validate := func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 		if envelope.Message.Payload.BlockHash == (common.Hash{}) {
-			return errors.New("invalid candidate")
+			return fmt.Errorf("%w: invalid candidate", cltypes.ErrEnvelopeBidMismatch)
 		}
 		return nil
 	}
@@ -957,4 +1043,56 @@ func (*envelopeResponseSentinel) RewardPeer(context.Context, *sentinelproto.Peer
 
 func (*bogusThenValidEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestFetchEnvelopeByRootBansOnlyPeerInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mismatch     bool
+		validateErr  error
+		wantBan      bool
+		wantEnvelope bool
+	}{
+		{name: "bid mismatch", mismatch: true, wantBan: true},
+		{name: "bad signature", validateErr: fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature), wantBan: true},
+		{name: "state replay failed", validateErr: forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed},
+		{name: "state unavailable raw", validateErr: forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable},
+		{name: "state unavailable accepted", wantEnvelope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previousExpiration := requestEnvelopeBatchExpiration
+				previousRetryInterval := requestEnvelopeRetryInterval
+				requestEnvelopeBatchExpiration = 200 * time.Millisecond
+				requestEnvelopeRetryInterval = time.Millisecond
+				t.Cleanup(func() {
+					requestEnvelopeBatchExpiration = previousExpiration
+					requestEnvelopeRetryInterval = previousRetryInterval
+				})
+				cfg := gloasFromGenesisConfig()
+				cfg.InitializeForkSchedule()
+				clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+				digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
+				require.NoError(t, err)
+				block, envelope, root := makeFullGloasTipAndEnvelope(t, cfg, 10)
+				if tc.mismatch {
+					envelope.Message.Payload.BlockHash[0]++
+				}
+				var response bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+				sentinel := &envelopeResponseSentinel{response: response.Bytes()}
+				client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
+
+				got, err := FetchEnvelopeByRoot(t.Context(), client, cfg, blockLookup([]*cltypes.SignedBeaconBlock{block}), root, failWith(tc.validateErr))
+
+				require.NoError(t, err)
+				require.Equal(t, tc.wantEnvelope, got != nil)
+				if tc.wantBan {
+					require.NotEmpty(t, sentinel.banned)
+				} else {
+					require.Empty(t, sentinel.banned)
+				}
+			})
+		})
+	}
 }
