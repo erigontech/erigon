@@ -45,6 +45,9 @@ jobs:
   lint:
     uses: ./.github/workflows/lint.yml
 
+  cl-crypto-pq:
+    uses: ./.github/workflows/test-cl-crypto-pq.yml
+
   bench:
     uses: ./.github/workflows/test-bench.yml
     with:

@@ -1,0 +1,66 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package pq
+
+import (
+	"fmt"
+	"go/build"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestBuildConstraints(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch string
+		cgo          bool
+		tags         []string
+		leanvm       bool
+	}{
+		{"linux", "amd64", true, []string{"leanvm"}, true},
+		{"linux", "arm64", true, []string{"leanvm"}, true},
+		{"darwin", "amd64", true, []string{"leanvm"}, true},
+		{"darwin", "arm64", true, []string{"leanvm"}, true},
+		{"windows", "amd64", true, []string{"leanvm"}, true},
+		{"linux", "riscv64", true, []string{"leanvm"}, false},
+		{"linux", "386", true, []string{"leanvm"}, false},
+		{"linux", "arm", true, []string{"leanvm"}, false},
+		{"freebsd", "amd64", true, []string{"leanvm"}, false},
+		{"windows", "arm64", true, []string{"leanvm"}, false},
+		{"windows", "386", true, []string{"leanvm"}, false},
+		{"android", "arm64", true, []string{"leanvm"}, false},
+		{"android", "amd64", true, []string{"leanvm"}, false},
+		{"ios", "arm64", true, []string{"leanvm"}, false},
+		{"ios", "amd64", true, []string{"leanvm"}, false},
+		{"linux", "amd64", true, nil, false},
+		{"linux", "amd64", false, []string{"leanvm"}, false},
+	} {
+		t.Run(fmt.Sprint(tc.goos, "/", tc.goarch, "/cgo=", tc.cgo, "/", tc.tags), func(t *testing.T) {
+			bc := build.Default
+			bc.GOOS, bc.GOARCH, bc.CgoEnabled, bc.BuildTags = tc.goos, tc.goarch, tc.cgo, tc.tags
+			pkg, err := bc.ImportDir(".", 0)
+			require.NoError(t, err)
+
+			require.Contains(t, pkg.GoFiles, "pq.go")
+			require.Equal(t, tc.leanvm, slices.Contains(pkg.GoFiles, "leanvm.go"))
+			require.Equal(t, !tc.leanvm, slices.Contains(pkg.GoFiles, "unavailable.go"))
+			require.Equal(t, tc.leanvm, slices.Contains(pkg.TestGoFiles, "leanvm_test.go"))
+			require.Equal(t, !tc.leanvm, slices.Contains(pkg.TestGoFiles, "unavailable_test.go"))
+		})
+	}
+}
