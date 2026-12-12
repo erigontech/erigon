@@ -22,11 +22,19 @@ package vm
 import (
 	"bytes"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	secp256k1fp "github.com/consensys/gnark-crypto/ecc/secp256k1/fp"
+	secp256k1fr "github.com/consensys/gnark-crypto/ecc/secp256k1/fr"
+	p256fp "github.com/consensys/gnark-crypto/ecc/secp256r1/fp"
+	p256fr "github.com/consensys/gnark-crypto/ecc/secp256r1/fr"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -219,5 +227,38 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkModExpKnownPrimes(b *testing.B) {
+	inverse := func(p *big.Int, pad int) []byte {
+		mod := append(make([]byte, pad), p.Bytes()...)
+		return modExpInput(bytes.Repeat([]byte{0xa7}, 32), new(big.Int).Sub(p, big.NewInt(2)).Bytes(), mod)
+	}
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{"bn254_r", inverse(bn254fr.Modulus(), 0)},
+		{"bn254_r_padded", inverse(bn254fr.Modulus(), 32)},
+		{"bn254_p", inverse(bn254fp.Modulus(), 0)},
+		{"bls12381_r", inverse(fr.Modulus(), 0)},
+		{"secp256k1_p", inverse(secp256k1fp.Modulus(), 0)},
+		{"secp256k1_n", inverse(secp256k1fr.Modulus(), 0)},
+		{"p256_p", inverse(p256fp.Modulus(), 0)},
+		{"p256_n", inverse(p256fr.Modulus(), 0)},
+		{"other_odd_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), bytes.Repeat([]byte{0xc5}, 32))},
+		{"zero_mod_1024", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), make([]byte, 1024))},
+		{"exp3_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), []byte{3}, bytes.Repeat([]byte{0xc5}, 32))},
+	}
+	p := &bigModExp{eip2565: true, osaka: true}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				if _, err := p.Run(tc.input); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
