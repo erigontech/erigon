@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -42,35 +43,40 @@ var (
 	ErrInvalidVersionedHash = errors.New("invalid blob versioned hash, must start with VERSIONED_HASH_VERSION_KZG")
 )
 
+// RPC callers see this message verbatim. Forkchoice checks the wrapped error.
+type excessBlobGasMismatchError struct{ have, want uint64 }
+
+func (e excessBlobGasMismatchError) Error() string {
+	return fmt.Sprintf("invalid excessBlobGas: have %d, want %d", e.have, e.want)
+}
+
+func (excessBlobGasMismatchError) Unwrap() error { return rules.ErrInvalidBlock }
+
 var (
 	blobBaseCost = uint256.NewInt(params.BlobBaseCost)
 	gasPerBlob   = uint256.NewInt(params.GasPerBlob)
 )
 
-// CalcExcessBlobGas implements calc_excess_blob_gas from EIP-4844
-// Updated for EIP-7691: currentHeaderTime is used to determine the fork, and hence params
-// Also updated for EIP-7918: Blob base fee bounded by execution cost
+// CalcExcessBlobGas computes the child's excess blob gas from its parent, using
+// the blob schedule active at the child's timestamp.
 func CalcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeaderTime uint64) uint64 {
-	var parentExcessBlobGas, parentBlobGasUsed uint64
-	if parent.ExcessBlobGas != nil {
-		parentExcessBlobGas = *parent.ExcessBlobGas
-	}
-	if parent.BlobGasUsed != nil {
-		parentBlobGasUsed = *parent.BlobGasUsed
-	}
-	target := config.GetTargetBlobsPerBlock(currentHeaderTime)
-	targetBlobGas := target * params.GasPerBlob
+	return calcExcessBlobGas(config, parent, currentHeaderTime, common.Deref(config.GetBlobConfig(currentHeaderTime)))
+}
+
+func calcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeaderTime uint64, blobConfig params.BlobConfig) uint64 {
+	parentExcessBlobGas := common.Deref(parent.ExcessBlobGas)
+	parentBlobGasUsed := common.Deref(parent.BlobGasUsed)
+	targetBlobGas := blobConfig.Target * params.GasPerBlob
 
 	if parentExcessBlobGas+parentBlobGasUsed < targetBlobGas {
 		return 0
 	}
 	if config.IsOsaka(currentHeaderTime) {
 		// EIP-7918: Blob base fee bounded by execution cost
-		max := config.GetMaxBlobsPerBlock(currentHeaderTime)
 		// A blob base fee that overflows is far above the reserve price.
-		refBlobBaseFee, overflow := blobGasPrice(config, parentExcessBlobGas, currentHeaderTime)
+		refBlobBaseFee, overflow := blobGasPrice(config, parentExcessBlobGas, blobConfig.BaseFeeUpdateFraction)
 		if !overflow && uint256.NewInt(0).Mul(blobBaseCost, parent.BaseFee).Cmp(uint256.NewInt(0).Mul(gasPerBlob, &refBlobBaseFee)) > 0 {
-			return parentExcessBlobGas + parentBlobGasUsed*(max-target)/max
+			return parentExcessBlobGas + parentBlobGasUsed*(blobConfig.Max-blobConfig.Target)/blobConfig.Max
 		}
 	}
 	return parentExcessBlobGas + parentBlobGasUsed - targetBlobGas
@@ -98,6 +104,25 @@ func FakeExponential(factor, denom *uint256.Int, excessBlobGas uint64) (uint256.
 		}
 	}
 	return *output.Div(output, denom), false
+}
+
+// VerifyCancunHeaderFields checks the required fields and validates blob gas under the child header's schedule.
+func VerifyCancunHeaderFields(config *chain.Config, parent, header *types.Header) error {
+	if err := VerifyPresenceOfCancunHeaderFields(header); err != nil {
+		return err
+	}
+	blobConfig := common.Deref(config.GetBlobConfig(header.Time))
+	blobGasUsed := *header.BlobGasUsed
+	if maxBlobGas := blobConfig.Max * params.GasPerBlob; blobGasUsed > maxBlobGas {
+		return fmt.Errorf("%w: %w: blobGasUsed %d, max %d", rules.ErrInvalidBlock, ErrMaxBlobGasUsed, blobGasUsed, maxBlobGas)
+	}
+	if blobGasUsed%params.GasPerBlob != 0 {
+		return fmt.Errorf("%w: blobGasUsed %d must be a multiple of %d", rules.ErrInvalidBlock, blobGasUsed, params.GasPerBlob)
+	}
+	if want := calcExcessBlobGas(config, parent, header.Time, blobConfig); *header.ExcessBlobGas != want {
+		return excessBlobGasMismatchError{have: *header.ExcessBlobGas, want: want}
+	}
+	return nil
 }
 
 // VerifyPresenceOfCancunHeaderFields checks that the fields introduced in Cancun (EIP-4844, EIP-4788) are present.
@@ -129,15 +154,15 @@ func VerifyAbsenceOfCancunHeaderFields(header *types.Header) error {
 }
 
 func GetBlobGasPrice(config *chain.Config, excessBlobGas uint64, headerTime uint64) (uint256.Int, error) {
-	price, overflow := blobGasPrice(config, excessBlobGas, headerTime)
+	price, overflow := blobGasPrice(config, excessBlobGas, config.GetBlobGasPriceUpdateFraction(headerTime))
 	if overflow {
 		return uint256.Int{}, fmt.Errorf("blob gas price overflow: excessBlobGas %d", excessBlobGas)
 	}
 	return price, nil
 }
 
-func blobGasPrice(config *chain.Config, excessBlobGas uint64, headerTime uint64) (uint256.Int, bool) {
-	key := blobGasPriceKey{config.GetMinBlobGasPrice(), config.GetBlobGasPriceUpdateFraction(headerTime), excessBlobGas}
+func blobGasPrice(config *chain.Config, excessBlobGas, updateFraction uint64) (uint256.Int, bool) {
+	key := blobGasPriceKey{config.GetMinBlobGasPrice(), updateFraction, excessBlobGas}
 	if last := lastBlobGasPrice.Load(); last != nil && last.key == key {
 		return last.price, false
 	}

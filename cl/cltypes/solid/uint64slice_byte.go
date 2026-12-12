@@ -137,6 +137,36 @@ func (arr *byteBasedUint64Slice) Set(index int, v uint64) {
 	binary.LittleEndian.PutUint64(arr.list.write(index >> 2)[index&3*8:], v)
 }
 
+// SetAscending writes values[k] at indices[k] for strictly ascending indices.
+// Each touched chunk is copied at most once, and only if one of its values changes.
+func (arr *byteBasedUint64Slice) SetAscending(indices, values []uint64) {
+	ci, leaf := -1, -1
+	var ch *cowChunk
+	var private bool
+	for k, idx := range indices {
+		i := int(idx)
+		if uint(i) >= uint(arr.l) {
+			panic("index out of range")
+		}
+		c, off := arr.list.locate(i >> 2)
+		if c != ci {
+			ci, leaf, ch, private = c, -1, arr.list.chunks[c].Load(), false
+		}
+		pos := off*32 + i&3*8
+		if binary.LittleEndian.Uint64(ch.data[pos:]) == values[k] {
+			continue
+		}
+		if !private {
+			ch, private = arr.list.privateChunk(c), true
+		}
+		binary.LittleEndian.PutUint64(ch.data[pos:], values[k])
+		if off != leaf {
+			arr.list.markDirty(ch, off)
+			leaf = off
+		}
+	}
+}
+
 func (arr *byteBasedUint64Slice) Length() int {
 	return arr.l
 }

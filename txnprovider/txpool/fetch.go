@@ -1472,7 +1472,7 @@ func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.
 
 func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 	changes := f.pendingTxnChanges
-	var newChanges []txnChange
+	start := len(changes)
 	var hashes Hashes
 	for _, change := range req.ChangeBatch {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
@@ -1490,23 +1490,28 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				}
 				continue // 1 txn handling error must not stop batch processing
 			}
-			newChanges = append(newChanges, parsed)
+			changes = append(changes, parsed)
 			hashes = append(hashes, parsed.txn.IDHash[:]...)
 		}
 	}
 
-	if len(newChanges) > 0 {
+	if len(changes) > start {
+		kept := changes[:start]
 		for i, addr := range f.pool.PooledSenders(hashes) {
-			change := &newChanges[i]
+			change := &changes[start+i]
 			if !addr.IsNil() {
 				change.sender = addr.Value()
 				change.txn.Txn.SetSender(addr)
-			} else if err := f.stateChangesParseCtx.recoverSender(change.txn.Txn, change.sender[:]); err != nil {
+			} else if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
+				return parseContext.recoverSender(change.txn.Txn, change.sender[:])
+			}); err != nil {
 				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
 				continue
 			}
-			changes = append(changes, *change)
+			kept = append(kept, changes[start+i])
 		}
+		clear(changes[len(kept):])
+		changes = kept
 	}
 
 	// A transaction can be mined and unwound within one batch. Pool membership
