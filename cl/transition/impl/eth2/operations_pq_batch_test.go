@@ -35,13 +35,13 @@ func newPQRequests(cfg *clparams.BeaconChainConfig) *cltypes.ExecutionRequests {
 }
 
 func validatorPQRequest(pubkey, addr, first, last byte) *solid.ValidatorPQRegistrationRequest {
-	req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}, PQData: pqData64(first, last)}
+	req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}, PQData: pqData72(first, last)}
 	req.SourceAddress[0] = addr
 	return req
 }
 
 func builderPQRequest(pubkey, addr, data byte) *solid.BuilderPQRegistrationRequest {
-	req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: pqData32(data)}
+	req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: pqData36(data)}
 	req.SourceAddress[0] = addr
 	return req
 }
@@ -69,11 +69,15 @@ func pqBatchValidators(cfg *clparams.BeaconChainConfig) []solid.Validator {
 	}
 	vals := make([]solid.Validator, 0, 8)
 	for i := range byte(6) {
-		vals = append(vals, validator(i, compoundingCredentials(cfg, 0xaa), far))
+		credentials := compoundingCredentials(cfg, 0xaa)
+		if i == 3 {
+			credentials = eth1Credentials(cfg, 0xaa)
+		}
+		vals = append(vals, validator(i, credentials, far))
 	}
 	return append(vals,
 		validator(6, compoundingCredentials(cfg, 0xaa), 100),
-		validator(7, eth1Credentials(cfg, 0xaa), far),
+		validator(7, blsCredentials(cfg, 0xaa), far),
 	)
 }
 
@@ -96,11 +100,11 @@ func TestValidatorPQRegistrationBatchFreesTheOverwrittenPrefix(t *testing.T) {
 	requests.ValidatorPQRegistrations.Append(validatorPQRequest(1, 0xaa, 2, 1))
 	requests.ValidatorPQRegistrations.Append(validatorPQRequest(2, 0xaa, 1, 2))
 
-	require.NoError(t, processValidatorPQRegistrations(s, requests.ValidatorPQRegistrations))
+	require.NoError(t, ProcessValidatorPQRegistrations(s, requests.ValidatorPQRegistrations))
 
 	require.Equal(t, []solid.ValidatorPQRegistration{
-		{ValidatorIndex: 1, PQData: pqData64(2, 1)},
-		{ValidatorIndex: 2, PQData: pqData64(1, 2)},
+		{ValidatorIndex: 1, PQData: pqData72(2, 1)},
+		{ValidatorIndex: 2, PQData: pqData72(1, 2)},
 	}, validatorRegistrations(s))
 }
 
@@ -112,11 +116,11 @@ func TestBuilderPQRegistrationBatchFreesTheOverwrittenData(t *testing.T) {
 	requests.BuilderPQRegistrations.Append(builderPQRequest(1, 0xaa, 2))
 	requests.BuilderPQRegistrations.Append(builderPQRequest(2, 0xaa, 1))
 
-	require.NoError(t, processBuilderPQRegistrations(s, requests.BuilderPQRegistrations))
+	require.NoError(t, ProcessBuilderPQRegistrations(s, requests.BuilderPQRegistrations))
 
 	require.Equal(t, []solid.BuilderPQRegistration{
-		{BuilderPubkey: common.Bytes48{1}, PQData: pqData32(2)},
-		{BuilderPubkey: common.Bytes48{2}, PQData: pqData32(1)},
+		{BuilderPubkey: common.Bytes48{1}, PQData: pqData36(2)},
+		{BuilderPubkey: common.Bytes48{2}, PQData: pqData36(1)},
 	}, builderRegistrations(s))
 }
 
@@ -129,7 +133,7 @@ func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState,
 	validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
 	require.NoError(t, err)
 	cfg := s.BeaconConfig()
-	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasCompoundingWithdrawalCredential(validator, cfg) {
+	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasExecutionWithdrawalCredential(validator, cfg) {
 		return
 	}
 	withdrawalCredentials := validator.WithdrawalCredentials()
@@ -144,7 +148,7 @@ func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState,
 			overwrite = i
 			return true
 		}
-		if bytes.Equal(registration.PQData[:32], req.PQData[:32]) {
+		if bytes.Equal(registration.PQData[:36], req.PQData[:36]) {
 			duplicate = true
 			return false
 		}
@@ -210,10 +214,10 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 			return 0xaa
 		}
 		validatorRequest := func() *solid.ValidatorPQRegistrationRequest {
-			return validatorPQRequest(byte(rng.Intn(8)), address(), byte(rng.Intn(5)), byte(rng.Intn(2)))
+			return validatorPQRequest(byte(rng.Intn(10)), address(), byte(rng.Intn(5)), byte(rng.Intn(2)))
 		}
 		builderRequest := func() *solid.BuilderPQRegistrationRequest {
-			return builderPQRequest(byte(rng.Intn(7)), address(), byte(rng.Intn(5)))
+			return builderPQRequest(byte(rng.Intn(9)), address(), byte(rng.Intn(5)))
 		}
 
 		reference := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
@@ -240,8 +244,8 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 			referenceBuilderPQRegistration(referenceBuilders, req)
 			return true
 		})
-		require.NoError(t, processValidatorPQRegistrations(batched, requests.ValidatorPQRegistrations))
-		require.NoError(t, processBuilderPQRegistrations(batchedBuilders, requests.BuilderPQRegistrations))
+		require.NoError(t, ProcessValidatorPQRegistrations(batched, requests.ValidatorPQRegistrations))
+		require.NoError(t, ProcessBuilderPQRegistrations(batchedBuilders, requests.BuilderPQRegistrations))
 
 		require.Equal(t, validatorRegistrations(reference), validatorRegistrations(batched), "seed %d", seed)
 		require.Equal(t, builderRegistrations(referenceBuilders), builderRegistrations(batchedBuilders), "seed %d", seed)
@@ -255,5 +259,30 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 		batchedRoot, err = batchedBuilders.HashSSZ()
 		require.NoError(t, err)
 		require.Equal(t, refRoot, batchedRoot, "seed %d", seed)
+	}
+}
+
+func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst36Bytes(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	request := func(pubkey byte, pqIndex int) *solid.ValidatorPQRegistrationRequest {
+		req := validatorPQRequest(pubkey, 0xaa, 1, 0)
+		req.PQData[pqIndex] = 9
+		return req
+	}
+	tests := []struct {
+		name    string
+		pqIndex int
+		want    int
+	}{
+		{"differs after byte 36", 40, 1},
+		{"differs inside bytes 32 to 35", 34, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
+			batch := validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 1, 0), request(2, tt.pqIndex))
+			require.NoError(t, ProcessValidatorPQRegistrations(s, batch))
+			require.Len(t, validatorRegistrations(s), tt.want)
+		})
 	}
 }

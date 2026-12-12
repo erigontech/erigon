@@ -38,16 +38,16 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 	validatorRequest := &ValidatorPQRegistrationRequest{}
 	copy(validatorRequest.SourceAddress[:], filled(20, 1))
 	copy(validatorRequest.ValidatorPubkey[:], filled(48, 2))
-	copy(validatorRequest.PQData[:], filled(64, 3))
+	copy(validatorRequest.PQData[:], filled(72, 3))
 	builderRequest := &BuilderPQRegistrationRequest{}
 	copy(builderRequest.SourceAddress[:], filled(20, 4))
 	copy(builderRequest.BuilderPubkey[:], filled(48, 5))
-	copy(builderRequest.PQData[:], filled(32, 6))
+	copy(builderRequest.PQData[:], filled(36, 6))
 	validatorRegistration := &ValidatorPQRegistration{ValidatorIndex: 0x0102030405060708}
-	copy(validatorRegistration.PQData[:], filled(64, 7))
+	copy(validatorRegistration.PQData[:], filled(72, 7))
 	builderRegistration := &BuilderPQRegistration{}
 	copy(builderRegistration.BuilderPubkey[:], filled(48, 8))
-	copy(builderRegistration.PQData[:], filled(32, 9))
+	copy(builderRegistration.PQData[:], filled(36, 9))
 
 	tests := []struct {
 		name   string
@@ -58,22 +58,22 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 		encode []byte
 	}{
 		{
-			"ValidatorPQRegistrationRequest", 132, validatorRequest, &ValidatorPQRegistrationRequest{},
+			"ValidatorPQRegistrationRequest", 140, validatorRequest, &ValidatorPQRegistrationRequest{},
 			mustRoot(t, validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:]),
 			slices.Concat(validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:]),
 		},
 		{
-			"BuilderPQRegistrationRequest", 100, builderRequest, &BuilderPQRegistrationRequest{},
+			"BuilderPQRegistrationRequest", 104, builderRequest, &BuilderPQRegistrationRequest{},
 			mustRoot(t, builderRequest.SourceAddress[:], builderRequest.BuilderPubkey[:], builderRequest.PQData[:]),
 			slices.Concat(builderRequest.SourceAddress[:], builderRequest.BuilderPubkey[:], builderRequest.PQData[:]),
 		},
 		{
-			"ValidatorPQRegistration", 72, validatorRegistration, &ValidatorPQRegistration{},
+			"ValidatorPQRegistration", 80, validatorRegistration, &ValidatorPQRegistration{},
 			mustRoot(t, &validatorRegistration.ValidatorIndex, validatorRegistration.PQData[:]),
 			slices.Concat([]byte{8, 7, 6, 5, 4, 3, 2, 1}, validatorRegistration.PQData[:]),
 		},
 		{
-			"BuilderPQRegistration", 80, builderRegistration, &BuilderPQRegistration{},
+			"BuilderPQRegistration", 84, builderRegistration, &BuilderPQRegistration{},
 			mustRoot(t, builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:]),
 			slices.Concat(builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:]),
 		},
@@ -139,7 +139,7 @@ func TestPQRegistrationListsHashAsProgressiveLists(t *testing.T) {
 		list := NewBuilderPQRegistrationList(1 << 20)
 		for _, entries := range []int{0, 1} {
 			if entries == 1 {
-				list.Append(&BuilderPQRegistration{PQData: [32]byte{1}})
+				list.Append(&BuilderPQRegistration{PQData: [36]byte{1}})
 			}
 			got, err := list.HashSSZ()
 			require.NoError(t, err)

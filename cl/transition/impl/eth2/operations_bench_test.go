@@ -24,7 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 )
 
 func BenchmarkValidatorPQRegistrationBatch(b *testing.B) {
@@ -59,7 +61,48 @@ func BenchmarkValidatorPQRegistrationBatch(b *testing.B) {
 				s, err := base.Copy()
 				require.NoError(b, err)
 				b.StartTimer()
-				require.NoError(b, processValidatorPQRegistrations(s, requests))
+				require.NoError(b, ProcessValidatorPQRegistrations(s, requests))
+			}
+		})
+	}
+}
+
+func BenchmarkBuilderPQRegistrationBatch(b *testing.B) {
+	const (
+		builders = 100_000
+		maxBatch = 1024
+	)
+	cfg := clparams.MainnetBeaconConfig
+	registry := make([]*cltypes.Builder, builders)
+	for i := range registry {
+		var pubkey common.Bytes48
+		binary.LittleEndian.PutUint32(pubkey[:], uint32(i))
+		registry[i] = &cltypes.Builder{Pubkey: pubkey, Balance: 100, WithdrawableEpoch: cfg.FarFutureEpoch}
+		registry[i].ExecutionAddress[0] = 0xaa
+	}
+	base := hezeStateWithBuilder(b, &cfg, registry...)
+	reqs := make([]*solid.BuilderPQRegistrationRequest, maxBatch)
+	for i := range reqs {
+		// Every eighth request names an unknown builder.
+		known := (i * 97) % builders
+		if i%8 == 0 {
+			known = builders + i
+		}
+		reqs[i] = &solid.BuilderPQRegistrationRequest{}
+		binary.LittleEndian.PutUint32(reqs[i].BuilderPubkey[:], uint32(known))
+		reqs[i].SourceAddress[0] = 0xaa
+		binary.LittleEndian.PutUint32(reqs[i].PQData[:], uint32(i))
+	}
+
+	for _, batch := range []int{0, 2, maxBatch} {
+		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
+			requests := builderPQBatch(&cfg, reqs[:batch]...)
+			for b.Loop() {
+				b.StopTimer()
+				s, err := base.Copy()
+				require.NoError(b, err)
+				b.StartTimer()
+				require.NoError(b, ProcessBuilderPQRegistrations(s, requests))
 			}
 		})
 	}

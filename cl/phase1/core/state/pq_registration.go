@@ -19,28 +19,23 @@ package state
 import (
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
 
-// RemoveValidatorPQRegistration drops the PQ registration of the validator, if any.
-func RemoveValidatorPQRegistration(s abstract.BeaconState, validatorIndex uint64) {
-	if s.Version() < clparams.HezeVersion {
-		return
-	}
-	registrations := s.GetValidatorPQRegistrations()
-	if registrations.DeleteFunc(func(r *solid.ValidatorPQRegistration) bool { return r.ValidatorIndex == validatorIndex }) {
-		s.SetValidatorPQRegistrations(registrations)
-	}
-}
-
-// RemoveBuilderPQRegistration drops the PQ registration of the builder, if any.
+// RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
+// last entry into its place.
 func RemoveBuilderPQRegistration(s abstract.BeaconState, builderPubkey common.Bytes48) {
 	if s.Version() < clparams.HezeVersion {
 		return
 	}
 	registrations := s.GetBuilderPQRegistrations()
-	if registrations.DeleteFunc(func(r *solid.BuilderPQRegistration) bool { return r.BuilderPubkey == builderPubkey }) {
-		s.SetBuilderPQRegistrations(registrations)
+	for i := range registrations.Len() {
+		if registrations.Get(i).BuilderPubkey == builderPubkey {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			s.SetBuilderPQRegistrations(registrations)
+			return
+		}
 	}
 }

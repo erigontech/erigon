@@ -39,16 +39,16 @@ var (
 )
 
 const (
-	SizeValidatorPQRegistrationRequest = length.Addr + length.Bytes48 + length.Bytes64
-	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Hash
-	SizeValidatorPQRegistration        = 8 + length.Bytes64
-	SizeBuilderPQRegistration          = length.Bytes48 + length.Hash
+	SizeValidatorPQRegistrationRequest = length.Addr + length.Bytes48 + length.Bytes72
+	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Bytes36
+	SizeValidatorPQRegistration        = 8 + length.Bytes72
+	SizeBuilderPQRegistration          = length.Bytes48 + length.Bytes36
 )
 
 type ValidatorPQRegistrationRequest struct {
 	SourceAddress   common.Address `json:"source_address"`
 	ValidatorPubkey common.Bytes48 `json:"validator_pubkey"`
-	PQData          common.Bytes64 `json:"pq_data"`
+	PQData          common.Bytes72 `json:"pq_data"`
 }
 
 func (p *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int {
@@ -78,7 +78,7 @@ func (p *ValidatorPQRegistrationRequest) Static() bool {
 type BuilderPQRegistrationRequest struct {
 	SourceAddress common.Address `json:"source_address"`
 	BuilderPubkey common.Bytes48 `json:"builder_pubkey"`
-	PQData        common.Hash    `json:"pq_data"`
+	PQData        common.Bytes36 `json:"pq_data"`
 }
 
 func (p *BuilderPQRegistrationRequest) EncodingSizeSSZ() int {
@@ -107,7 +107,7 @@ func (p *BuilderPQRegistrationRequest) Static() bool {
 
 type ValidatorPQRegistration struct {
 	ValidatorIndex uint64         `json:"validator_index,string"`
-	PQData         common.Bytes64 `json:"pq_data"`
+	PQData         common.Bytes72 `json:"pq_data"`
 }
 
 func (p *ValidatorPQRegistration) EncodingSizeSSZ() int {
@@ -136,7 +136,7 @@ func (p *ValidatorPQRegistration) Static() bool {
 
 type BuilderPQRegistration struct {
 	BuilderPubkey common.Bytes48 `json:"builder_pubkey"`
-	PQData        common.Hash    `json:"pq_data"`
+	PQData        common.Bytes36 `json:"pq_data"`
 }
 
 func (p *BuilderPQRegistration) EncodingSizeSSZ() int {

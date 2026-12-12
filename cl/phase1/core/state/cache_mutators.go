@@ -155,7 +155,7 @@ func (b *CachingBeaconState) InitiateValidatorExit(index uint64) error {
 	if err := b.SetWithdrawableEpochForValidatorAtIndex(int(index), newWithdrawableEpoch); err != nil {
 		return err
 	}
-	RemoveValidatorPQRegistration(b, index)
+	b.RemoveValidatorPQRegistration(index)
 	return nil
 }
 

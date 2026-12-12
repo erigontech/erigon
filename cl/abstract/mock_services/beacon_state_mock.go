@@ -3672,6 +3672,42 @@ func (c *MockBeaconStateRandaoMixesCall) DoAndReturn(f func() solid.HashVectorSS
 	return c
 }
 
+// RemoveValidatorPQRegistration mocks base method.
+func (m *MockBeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RemoveValidatorPQRegistration", validatorIndex)
+}
+
+// RemoveValidatorPQRegistration indicates an expected call of RemoveValidatorPQRegistration.
+func (mr *MockBeaconStateMockRecorder) RemoveValidatorPQRegistration(validatorIndex any) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveValidatorPQRegistration", reflect.TypeOf((*MockBeaconState)(nil).RemoveValidatorPQRegistration), validatorIndex)
+	return &MockBeaconStateRemoveValidatorPQRegistrationCall{Call: call}
+}
+
+// MockBeaconStateRemoveValidatorPQRegistrationCall wrap *gomock.Call
+type MockBeaconStateRemoveValidatorPQRegistrationCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) Return() *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) Do(f func(uint64)) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) DoAndReturn(f func(uint64)) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ResetCurrentEpochAttestations mocks base method.
 func (m *MockBeaconState) ResetCurrentEpochAttestations() {
 	m.ctrl.T.Helper()

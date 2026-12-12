@@ -172,6 +172,7 @@ type BeaconStateMutator interface {
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
 	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
 	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
+	RemoveValidatorPQRegistration(validatorIndex uint64)
 
 	AddEth1DataVote(vote *cltypes.Eth1Data) error
 	AddValidator(validator solid.Validator, balance uint64) error
