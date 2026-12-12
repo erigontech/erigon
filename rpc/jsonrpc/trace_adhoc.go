@@ -418,6 +418,18 @@ func (b *traceBudget) exceeded() bool {
 	return b.refused.Load() != nil
 }
 
+// check counts a call's output when no tracer counted it, and returns the limit error once the request is over the
+// limit.
+func (b *traceBudget) check(traced bool, output []byte) error {
+	if !traced {
+		b.reserve(2 * len(output))
+	}
+	if b.exceeded() {
+		return b.err()
+	}
+	return nil
+}
+
 // err is the answer to a request whose budget is exceeded.
 func (b *traceBudget) err() error {
 	return clientLimitExceededError(fmt.Sprintf("trace exceeds the size limit (max %d bytes, set by --rpc.trace.limit)", b.limit))
@@ -1679,11 +1691,8 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 	}
-	if !traceTypeTrace && !traceTypeVmTrace {
-		ot.budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
-	}
-	if ot.budget.exceeded() {
-		return nil, ot.budget.err()
+	if err := ot.budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+		return nil, err
 	}
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 	if traceTypeStateDiff {
@@ -1983,12 +1992,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
-		if !traceTypeTrace && !traceTypeVmTrace {
-			budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
-		}
-		if budget.exceeded() {
+		if err := budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
 			state.ReleasePooled(cur)
-			return nil, nil, budget.err()
+			return nil, nil, err
 		}
 
 		chainRules := blockCtx.Rules(chainConfig)
@@ -2118,12 +2124,9 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
 	vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
-	if !traceTypeTrace && !traceTypeVmTrace {
-		budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
-	}
-	if budget.exceeded() {
+	if err := budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
 		state.ReleasePooled(cur)
-		return nil, budget.err()
+		return nil, err
 	}
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
@@ -2353,11 +2356,8 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 	}
-	if !traceTypeTrace && !traceTypeVmTrace {
-		ot.budget.reserve(2 * len(execResult.ReturnData)) // without a tracer nothing counted the output
-	}
-	if ot.budget.exceeded() {
-		return nil, ot.budget.err()
+	if err := ot.budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+		return nil, err
 	}
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
