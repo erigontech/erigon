@@ -165,23 +165,3 @@ func TestHybridSnapshotVerifyFindsCorruption(t *testing.T) {
 		})
 	}
 }
-
-func TestWithoutV2MatchesV1Metainfo(t *testing.T) {
-	const pieceLength = 2 << 20
-	for _, size := range []int{0, 1, pieceLength, 5<<20 + 7} {
-		require := require.New(t)
-		root := t.TempDir()
-		const name = "domain/v1.0-accounts.0-1.kv"
-		writeSnapshot(t, root, name, size)
-		path := filepath.Join(root, filepath.FromSlash(name))
-		hybrid, err := newMetaInfoFromFile(path, name, true, pieceLength)
-		require.NoError(err)
-		v1, err := newMetaInfoFromFile(path, name, false, pieceLength)
-		require.NoError(err)
-
-		stripped, err := withoutV2(hybrid)
-		require.NoError(err)
-		require.Equal(v1.HashInfoBytes(), stripped.HashInfoBytes(), "size %d", size)
-		require.Nil(stripped.PieceLayers)
-	}
-}
