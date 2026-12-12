@@ -183,7 +183,7 @@ func TestSetCodeDelegateAndClearInOneTx(t *testing.T) {
 	}))
 }
 
-func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
+func TestSelfdestructPreservesSelfDelegatedAuthority(t *testing.T) {
 	senderKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	authorityKey, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
@@ -191,10 +191,11 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
 	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
 	delegate := common.HexToAddress("0xd0d0")
-	template := common.HexToAddress("0x2020")
+	nextDelegate := common.HexToAddress("0x2020")
 	beneficiary := common.HexToAddress("0xb0b0")
-	adoptedCode := program.New().Push(42).Op(vm.POP, vm.STOP).Bytes()
-	delegateCode := program.New().Sstore(0, 1).Push(template).Op(vm.SETCODEFROM, vm.POP).
+	helper := common.HexToAddress("0xa0a0")
+	rotate := program.New().Push(nextDelegate).Op(vm.SETSELFDELEGATE).Bytes()
+	delegateCode := program.New().Sstore(0, 1).DelegateCall(nil, helper, 0, 0, 0, 0).AssertEq(1).
 		Push(beneficiary).Op(vm.SELFDESTRUCT).Bytes()
 
 	for _, tc := range []struct {
@@ -210,10 +211,11 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 			auth, err := types.SignAuthorization(authorityKey, *config.ChainID, delegate, 0)
 			require.NoError(t, err)
 			alloc := types.GenesisAlloc{
-				sender:      {Balance: big.NewInt(1_000_000_000_000_000_000)},
-				delegate:    {Code: delegateCode},
-				template:    {Code: adoptedCode},
-				beneficiary: {Code: []byte{byte(vm.STOP)}},
+				sender:       {Balance: big.NewInt(1_000_000_000_000_000_000)},
+				delegate:     {Code: delegateCode},
+				helper:       {Code: rotate},
+				nextDelegate: {Code: []byte{byte(vm.STOP)}},
+				beneficiary:  {Code: []byte{byte(vm.STOP)}},
 			}
 			if tc.initialBalance != 0 {
 				alloc[authority] = types.GenesisAccount{Balance: new(big.Int).SetUint64(tc.initialBalance)}
@@ -240,7 +242,7 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 				require.EqualValues(t, 1, nonce)
 				code, err := st.GetCode(addr)
 				require.NoError(t, err)
-				require.Equal(t, adoptedCode, code)
+				require.Equal(t, types.AddressToDisabledDelegation(accounts.InternAddress(nextDelegate)), code)
 				require.Equal(t, uint256.Int{1}, storageAt(t, st, authority, 0))
 				balance, err := st.GetBalance(addr)
 				require.NoError(t, err)

@@ -478,7 +478,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 					return nil, nil, err
 				}
 
-				_, isDelegated := types.ParseDelegation(code)
+				_, isDelegated := types.ParseECDSAEnabledDelegation(code)
 				isEoaCodeAllowed = isDelegated // non-empty code allowed for eoa if it points to delegation
 			}
 

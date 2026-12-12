@@ -67,9 +67,11 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
 
-An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
+Under EIP-7851, a delegated wallet can use `SETSELFDELEGATE` to retire the account's original ECDSA key. An account without code can retire its key when it installs its first wallet through an EIP-8141 frame transaction. The pool then rejects ordinary transactions signed by that key and evicts any it already holds. The wallet and accounts with deployed contract code can submit frame transactions.
 
-Frame validation can depend on a proxy whose code contains `DELEGATECALL` or `CALLCODE`. Erigon limits how many pooled frame transactions can depend on the same proxy across all senders. The limit is `--txpool.accountslots` (default 16), with a minimum of one. This is a pool admission rule.
+A pending EIP-7702 authorization signed by the retired key can still reserve the wallet's nonce. The pool rejects a frame transaction at that nonce while the reservation is active. [Nonce reservation issue](https://github.com/erigontech/erigon/issues/27708)
+
+The public pool rejects a frame transaction if its validation prefix attempts `SETSELFDELEGATE`.
 
 ## Flags explanation
 
@@ -125,7 +127,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one) (default 16)
+      --txpool.accountslots uint           Minimum executable slots guaranteed per account (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)

@@ -66,8 +66,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 	input, expected := common.FromHex(fixtures[index].Input), common.FromHex(fixtures[index].Expected)
 	signer := accounts.InternAddress(common.BytesToAddress(expected))
 	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
-	disabledDelegation := types.AddressToDelegation(accounts.ZeroAddress)
-	disabledDelegation[2] = 1
+	disabledDelegation := types.AddressToDisabledDelegation(accounts.ZeroAddress)
 	for _, fork := range []struct {
 		name   string
 		bogota bool
@@ -249,7 +248,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		{name: "reverted cold read", input: input, code: contractCode, gas: 6100, wantRead: true, revert: true},
 		{name: "reverted warm read", input: input, code: contractCode, gas: 3200, warm: true, wantRead: true, revert: true},
 		{name: "delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected},
-		{name: "ECDSA-disabled delegation", input: input, code: append([]byte{0xef, 0x01, 0x01}, delegationCode[3:]...), gas: 6100, wantRead: true},
+		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToDisabledDelegation(target), gas: 6100, wantRead: true},
 		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 6100, wantRead: true},
 		{name: "short delegation", input: input, code: delegationCode[:22], gas: 6100, wantRead: true},
 		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 6100, wantRead: true},

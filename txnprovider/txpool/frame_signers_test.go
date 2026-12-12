@@ -89,8 +89,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 }
 
 func TestFramePoolSignerCodeClass(t *testing.T) {
-	disabledDelegation := types.AddressToDelegation(accounts.InternAddress(common.Address{19: 1}))
-	disabledDelegation[2] = 1
+	disabledDelegation := types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 1}))
 	for _, tc := range []struct {
 		name                    string
 		initialCodeAllowed      bool
@@ -99,9 +98,9 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 		code                    []byte
 		wantRevalidation        bool
 	}{
-		{name: "code adoption", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: []byte{0}, wantRevalidation: true},
-		{name: "adoption unwind", unwind: true, action: remoteproto.Action_CODE, wantRevalidation: true},
-		{name: "adoption unwind and reapply", unwind: true, reapply: true, action: remoteproto.Action_CODE},
+		{name: "contract code", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: []byte{0}, wantRevalidation: true},
+		{name: "key retirement unwound", unwind: true, action: remoteproto.Action_CODE, wantRevalidation: true},
+		{name: "key retirement unwound and reapplied", unwind: true, reapply: true, action: remoteproto.Action_CODE},
 		{name: "helper changes during reorg", helper: true, unwind: true, reapply: true, action: remoteproto.Action_CODE, wantRevalidation: true},
 		{name: "account removed", action: remoteproto.Action_REMOVE, wantRevalidation: true},
 		{name: "delegation", initialCodeAllowed: true, action: remoteproto.Action_CODE, code: types.AddressToDelegation(accounts.ZeroAddress)},
@@ -142,7 +141,7 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 					BlockHeight: 1,
 					BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{2}),
 					Direction:   remoteproto.Direction_FORWARD,
-					Changes:     []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_CODE, Code: []byte{0}}},
+					Changes:     []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_CODE, Code: disabledDelegation}},
 				})
 			}
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))

@@ -86,6 +86,7 @@ type CallContext struct {
 	stateGasSpill     uint64
 	frameContext      *state.FrameContext
 	newAccountCharged bool
+	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	input             []byte
 	Memory            Memory
 
@@ -112,8 +113,6 @@ type CallContext struct {
 	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
-	adoption        accounts.Code
-	writeAdoption   bool
 	slots           frameSlots
 	callee          calleeMemo
 	Stack           Stack
@@ -267,7 +266,6 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
-	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
 	ctx.slots.memoGen = ^uint64(0)

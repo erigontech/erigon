@@ -532,7 +532,8 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-			for i, code := range []accounts.Code{testDelegation, accounts.NewCode([]byte{0})} {
+			retired := accounts.NewCode(types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{2})))
+			for i, code := range []accounts.Code{testDelegation, retired} {
 				version := uint64(i + 1)
 				update := newBlockChangeForAccounts(common.Hash{byte(version + 1)}, uint64(i), sender, other)
 				update.ChangeBatch[0].BlockHeight = version
@@ -557,20 +558,20 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 				if i == 0 {
 					require.Equal(t, 2, pool.pending.Len(), "delegation keeps the sender eligible")
 				} else {
-					require.Empty(t, pool.byHash, "adoption evicts the sender and the other account's nonce evicts its transaction")
+					require.Empty(t, pool.byHash, "retiring the key evicts the sender's transaction and the nonce change evicts the other transaction")
 				}
 			}
 		})
 	}
 }
 
-func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
+func TestBogotaEvictsTransactionsFromECDSADisabledSender(t *testing.T) {
 	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
-		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })
+		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsECDSADisabledSender(t, action) })
 	}
 }
 
-func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
+func testBogotaEvictsECDSADisabledSender(t *testing.T, action remoteproto.Action) {
 	config := *chain.AllProtocolChanges
 	config.BogotaTime = common.NewUint64(0)
 	ctx, pool, poolDB, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, &config)
@@ -599,7 +600,7 @@ func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 	}
 	changeSenderCode(1, 1, remoteproto.Direction_FORWARD, testDelegation.Bytes)
 	require.Contains(t, pool.byHash, string(first.IDHash[:]))
-	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, []byte{0})
+	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 	txns.Txns[0] = newTestTxnSlot(0, 0, 2, 3, 21_000)
 	txns.Txns[0].IDHash[0]++

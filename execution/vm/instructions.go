@@ -1450,16 +1450,17 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
-func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	if scope.adoption.IsEmpty() {
-		scope.Stack.peek().Clear()
-		return pc, nil, nil
+func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if !scope.hasDelegation {
+		return pc, nil, ErrSelfDelegateWithoutDelegation
 	}
-	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
+	if delegate == accounts.ZeroAddress {
+		return pc, nil, ErrSelfDelegateToZeroAddress
 	}
-	return pc, nil, nil
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

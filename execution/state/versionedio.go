@@ -22,7 +22,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -694,12 +693,11 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 
 // WriteHeader holds the metadata shared by all types of versioned write.
 type WriteHeader struct {
-	Address    accounts.Address
-	Key        accounts.StorageKey
-	Version    Version
-	Path       AccountPath
-	CodeReason tracing.CodeChangeReason // For CodePath, determines how the BAL represents the write.
-	valStatus  valueStatus
+	Address   accounts.Address
+	Key       accounts.StorageKey
+	Version   Version
+	Path      AccountPath
+	valStatus valueStatus
 }
 
 func (h WriteHeader) String() string {
@@ -2801,11 +2799,7 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			if tr, ok := rs.address[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
-			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
-			if w.CodeReason == tracing.CodeChangeAdoption {
-				change.Bytecode, change.CodeHash = nil, w.Val.Hash
-			}
-			account.code.recordWrite(change.Index, change)
+			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
@@ -2921,7 +2915,7 @@ type accountState struct {
 	changes             types.AccountChanges
 	balance             fieldTracker[uint256.Int]
 	nonce               fieldTracker[uint64]
-	code                fieldTracker[types.CodeChange]
+	code                fieldTracker[accounts.Code]
 	balanceValue        g.Option[uint256.Int]               // tracks latest seen balance
 	initialBalanceValue g.Option[uint256.Int]               // tracks pre-block balance for net-zero detection
 	storageReadValues   map[accounts.StorageKey]uint256.Int // original read values for net-zero detection
@@ -3024,24 +3018,26 @@ func applyToNonce(nt *fieldTracker[uint64], ac *types.AccountChanges) {
 	})
 }
 
-func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, initialCodeEmpty bool) {
+func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, initialCodeEmpty bool) {
 	// A first code change back to empty when pre-block code was already empty
 	// (e.g. an EIP-7702 delegation set then cleared in the same tx) is a net-zero
 	// change and is omitted, matching EELS's post-vs-pre code-hash diff.
 	firstFiltered := false
-	ct.changes.apply(func(_ uint32, value types.CodeChange) {
+	ct.changes.apply(func(idx uint32, value accounts.Code) {
 		if !firstFiltered {
 			firstFiltered = true
-			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
+			if initialCodeEmpty && len(value.Bytes) == 0 {
 				return
 			}
 		}
-		value.Bytecode = bytes.Clone(value.Bytecode)
-		ac.CodeChanges = append(ac.CodeChanges, &value)
+		ac.CodeChanges = append(ac.CodeChanges, &types.CodeChange{
+			Index:    idx,
+			Bytecode: bytes.Clone(value.Bytes),
+		})
 	})
 }
 
-// changeTracker keeps the last write at each block access index. Inline bytecode
+// changeTracker keeps the last write at each block access index. Bytecode
 // is borrowed here and copied by applyToCode so the block access list owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
@@ -3106,6 +3102,10 @@ func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint
 
 func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
+}
+
+func (account *accountState) applyWriteCode(val accounts.Code, accessIndex uint32) {
+	account.code.recordWrite(accessIndex, val)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {

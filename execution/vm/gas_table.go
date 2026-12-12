@@ -34,6 +34,33 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func gasSetSelfDelegate(evm *EVM, scope *CallContext, _ mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
+	if evm.readOnly {
+		return mdgas.MdGasCost{}, ErrWriteProtection
+	}
+	ts := evm.TransactionState()
+	code, err := ts.GetCode(scope.Address())
+	if err != nil {
+		return mdgas.MdGasCost{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	current, delegated := types.ParseDelegationForExecution(code, true)
+	scope.hasDelegation = delegated
+	delegate := scope.peekAddress(evm)
+	if !delegated || delegate == accounts.ZeroAddress {
+		return mdgas.MdGasCost{}, nil
+	}
+	// A pending indicator is always ECDSA-disabled. With no pending change,
+	// retiring an enabled key costs a write even when the delegate stays the same.
+	previous := ts.PendingDelegation(scope.Address())
+	if previous.IsNil() && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix) {
+		previous = current
+	}
+	if delegate == previous {
+		return mdgas.MdGasCost{}, nil
+	}
+	return mdgas.MdGasCost{Execution: params.AccountWriteCostEIP8038}, nil
+}
+
 func callValueTransferGas(rules *chain.Rules) uint64 {
 	if rules.IsAmsterdam {
 		return params.CallValueTransferGasEIP8038

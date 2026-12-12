@@ -68,7 +68,6 @@ type frameValidationBackend struct {
 	deadlines      []time.Time
 	onValidate     func()
 	dependencies   []*typesproto.H160
-	proxies        []*typesproto.H160
 	creationNonces []*remoteproto.FrameCreationNonce
 	signers        []*remoteproto.FrameSignerDependency
 }
@@ -96,15 +95,14 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		}
 	}
 	return &remoteproto.FrameValidationReply{
-		Valid:             b.valid,
-		Payer:             gointerfaces.ConvertAddressToH160(b.payer),
-		PayerBalance:      gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
-		Paymaster:         b.paymaster,
-		Deadline:          expiry,
-		Dependencies:      dependencies,
-		CreationNonces:    b.creationNonces,
-		ProxyDependencies: b.proxies,
-		Signers:           b.signers,
+		Valid:          b.valid,
+		Payer:          gointerfaces.ConvertAddressToH160(b.payer),
+		PayerBalance:   gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
+		Paymaster:      b.paymaster,
+		Deadline:       expiry,
+		Dependencies:   dependencies,
+		CreationNonces: b.creationNonces,
+		Signers:        b.signers,
 	}, nil
 }
 
@@ -3064,13 +3062,13 @@ func TestFramePoolReservationsAndReplacement(t *testing.T) {
 	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 1, 2), "replacement must release the old payer reservation")
 }
 
-func TestFramePoolProxyLimit(t *testing.T) {
+func TestFramePoolSharesCodeDependency(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, config)
 	pool.cfg.AccountSlots = 1
 	proxy := gointerfaces.ConvertAddressToH160(common.Address{8})
-	backend := &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, valid: true, proxies: []*typesproto.H160{proxy}}
+	backend := &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, valid: true, dependencies: []*typesproto.H160{proxy}}
 	pool.ethBackend = backend
 	add := func(slot *TxnSlot) txpoolcfg.DiscardReason {
 		t.Helper()
@@ -3082,43 +3080,7 @@ func TestFramePoolProxyLimit(t *testing.T) {
 		return reasons[0]
 	}
 	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 1, 2)))
-	secondSender := common.Address{2}
-	retry := framePoolSlot(t, secondSender, 1, 2)
-	reason := add(retry)
-	require.Equal(t, txpoolcfg.FrameProxyLimit, reason)
-	require.Equal(t, "frame proxy transaction limit reached", reason.String())
-	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		known, err := pool.IdHashKnown(tx, retry.IDHash[:])
-		require.NoError(t, err)
-		require.False(t, known, "peers must be able to announce the rejected frame again")
-		return nil
-	}))
-	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 2, 4)))
-	backend.proxies = nil
-	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 4, 8)))
-	backend.proxies = []*typesproto.H160{proxy}
-	require.Equal(t, txpoolcfg.Success, add(retry))
-
-	// The block changes the second sender's validation path to a different proxy.
-	nextProxy := gointerfaces.ConvertAddressToH160(common.Address{7})
-	backend.proxies = []*typesproto.H160{nextProxy}
-	change := newBlockChangeForAccounts(common.Hash{1}, 0, secondSender)
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	require.Equal(t, PendingSubPool, pool.byHash[string(retry.IDHash[:])].currentSubPool)
-	require.Equal(t, txpoolcfg.FrameProxyLimit, add(framePoolSlot(t, common.Address{3}, 1, 2)))
-	backend.proxies = []*typesproto.H160{proxy}
-	occupant := framePoolSlot(t, common.Address{4}, 1, 2)
-	require.Equal(t, txpoolcfg.Success, add(occupant))
-
-	// Revalidation against a full proxy drops the moving frame and frees its previous slot.
-	change = newBlockChangeForAccounts(common.Hash{2}, 0, secondSender)
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	require.NotContains(t, pool.byHash, string(retry.IDHash[:]))
-	require.Contains(t, pool.byHash, string(occupant.IDHash[:]))
-	probe := framePoolSlot(t, common.Address{5}, 1, 2)
-	require.Equal(t, txpoolcfg.FrameProxyLimit, add(probe))
-	backend.proxies = []*typesproto.H160{nextProxy}
-	require.Equal(t, txpoolcfg.Success, add(probe))
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, common.Address{2}, 1, 2)))
 }
 
 func TestFramePoolPaymasterLimit(t *testing.T) {
@@ -3232,8 +3194,7 @@ func framePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) {
 	return ctx, pool, sender
 }
 
-// After adoption, the pool evicts the sender's ECDSA transaction and keeps its frame transaction.
-func TestFramePoolSenderAdoptsCode(t *testing.T) {
+func TestFramePoolSenderDisablesECDSA(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	frame := framePoolSlot(t, sender, 1, 2)
 	ordinary := newTestTxnSlot(1, 0, 1, 2, 21_000)
@@ -3245,13 +3206,13 @@ func TestFramePoolSenderAdoptsCode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-	adopted := accounts.NewCode([]byte{0})
+	disabled := accounts.NewCode(types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
 	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
-	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: adopted.Hash}
+	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: disabled.Hash}
 	announced := change.ChangeBatch[0].Changes[0]
 	announced.Action = remoteproto.Action_UPSERT_CODE
 	announced.Data = accounts.SerialiseV3(&account)
-	announced.Code = adopted.Bytes
+	announced.Code = disabled.Bytes
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
 	require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))

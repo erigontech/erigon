@@ -112,8 +112,8 @@ const (
 )
 
 const (
-	SETCODEFROM OpCode = 0xa7
-	APPROVE     OpCode = 0xaa
+	SETSELFDELEGATE OpCode = 0xa7
+	APPROVE         OpCode = 0xaa
 )
 
 const (
@@ -309,7 +309,6 @@ var opCodeToString = map[OpCode]string{
 	BLOBHASH:      "BLOBHASH",
 	BLOBBASEFEE:   "BLOBBASEFEE",
 	SLOTNUM:       "SLOTNUM",
-	SETCODEFROM:   "SETCODEFROM",
 	APPROVE:       "APPROVE",
 	TXPARAM:       "TXPARAM",
 	FRAMEDATALOAD: "FRAMEDATALOAD",
@@ -426,6 +425,8 @@ var opCodeToString = map[OpCode]string{
 	REVERT:       "REVERT",
 	INVALID:      "INVALID",
 	SELFDESTRUCT: "SELFDESTRUCT",
+
+	SETSELFDELEGATE: "SETSELFDELEGATE",
 }
 
 func (op OpCode) String() string {
@@ -479,7 +480,6 @@ var stringToOp = map[string]OpCode{
 	"BLOBHASH":       BLOBHASH,
 	"BLOBBASEFEE":    BLOBBASEFEE,
 	"SLOTNUM":        SLOTNUM,
-	"SETCODEFROM":    SETCODEFROM,
 	"APPROVE":        APPROVE,
 	"TXPARAM":        TXPARAM,
 	"FRAMEDATALOAD":  FRAMEDATALOAD,
@@ -599,6 +599,8 @@ var stringToOp = map[string]OpCode{
 	"REVERT":         REVERT,
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
+
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 }
 
 // StringToOp returns the opcode for an uppercase mnemonic.

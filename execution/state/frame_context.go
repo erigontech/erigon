@@ -79,6 +79,11 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
+// HasTransactionSignature checks the secp256k1 claim over this transaction's signing hash.
+func (ctx *FrameContext) HasTransactionSignature(address common.Address) bool {
+	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(address[:]), Message: ctx.SigningHash()})
+}
+
 // ResetFrameTransientStorage isolates transient storage between transaction frames.
 // The reset is journaled so an enclosing batch or transaction rollback can undo it.
 func (ts *TransactionState) ResetFrameTransientStorage() {

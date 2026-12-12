@@ -143,6 +143,162 @@ func TestDefaultPayerVerification(t *testing.T) {
 	}
 }
 
+func setDelegateInput(wallet common.Address) []byte {
+	return append([]byte{0xca, 0x5e, 0xb5, 0xe1}, wallet[:]...)
+}
+
+func TestDefaultSetDelegate(t *testing.T) {
+	wallet := common.HexToAddress("0x2222")
+	setDelegate := setDelegateInput(wallet)
+	const writeGas = 9000
+	const entryGas = 100
+	for _, tc := range []struct {
+		name         string
+		data         []byte
+		wrongHash    bool
+		newAccount   bool
+		emptyAccount bool
+		budget       mdgas.MdGas
+		wantErr      error
+	}{
+		{name: "first delegation", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}},
+		{name: "new sender", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
+		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
+		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
+		{name: "selector without address", data: setDelegate[:4], budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
+		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
+		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
+		{name: "insufficient execution gas", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas - 1, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
+		{name: "insufficient state gas", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase - 1}, wantErr: vm.ErrOutOfGas},
+		{name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			if tc.newAccount || tc.emptyAccount {
+				tx.SenderAddress = common.HexToAddress("0x3333")
+			}
+			sender := accounts.InternAddress(tx.SenderAddress)
+			tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: tc.data, Limits: tc.budget}}
+			ts := evm.TransactionState()
+			if tc.emptyAccount {
+				require.NoError(t, ts.CreateAccount(sender, false))
+				exists, err := ts.Exist(sender)
+				require.NoError(t, err)
+				require.True(t, exists)
+			}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			message := ctx.SigningHash()
+			if tc.wrongHash {
+				message[0] ^= 1
+			}
+			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:]), Message: message})
+			out, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Empty(t, out)
+			code, err := ts.GetCode(sender)
+			require.NoError(t, err)
+			if tc.wantErr == nil {
+				require.Equal(t, types.AddressToDisabledDelegation(accounts.InternAddress(wallet)), code)
+				require.Zero(t, ctx.StateGasLeft())
+			} else {
+				require.Empty(t, code)
+			}
+			if errors.Is(tc.wantErr, vm.ErrExecutionReverted) {
+				require.Equal(t, tc.budget.Execution-entryGas, left)
+			} else {
+				require.Zero(t, left)
+			}
+			require.False(t, ts.AccessedAddr(accounts.InternAddress(wallet)))
+			require.False(t, ts.AddressInAccessList(accounts.InternAddress(wallet)))
+		})
+	}
+}
+
+func TestDefaultSetDelegateDispatch(t *testing.T) {
+	wallet := common.HexToAddress("0x2222")
+	other := common.HexToAddress("0x4444")
+	setDelegate := setDelegateInput(wallet)
+	anotherSelector := setDelegateInput(wallet)
+	anotherSelector[3]++
+	budget := mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase}
+	for _, tc := range []struct {
+		name       string
+		target     *common.Address
+		data       []byte
+		senderCode []byte
+	}{
+		{name: "another account without code", target: &other, data: setDelegate},
+		{name: "another selector", data: anotherSelector},
+		{name: "sender with an EIP-7702 delegation", data: setDelegate, senderCode: types.AddressToDelegation(accounts.InternAddress(other))},
+		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToDisabledDelegation(accounts.InternAddress(other))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			if tc.senderCode != nil {
+				require.NoError(t, ts.SetCode(sender, tc.senderCode, tracing.CodeChangeUnspecified))
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameSender, Target: tc.target, Data: tc.data, Limits: budget}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			for _, account := range []common.Address{tx.SenderAddress, other} {
+				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(account[:]), Message: ctx.SigningHash()})
+			}
+			_, _, err := evm.ExecuteTransactionFrame()
+			require.NoError(t, err, "the frame runs the target's code, or empty code")
+			code, err := ts.GetCode(sender)
+			require.NoError(t, err)
+			if tc.senderCode == nil {
+				require.Empty(t, code)
+			} else {
+				require.Equal(t, tc.senderCode, code)
+			}
+			code, err = ts.GetCode(accounts.InternAddress(other))
+			require.NoError(t, err)
+			require.Empty(t, code)
+			require.Equal(t, budget.State, ctx.StateGasLeft())
+		})
+	}
+}
+
+func TestFrameTransactionRollsBackFirstDelegation(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
+	sender := accounts.InternAddress(tx.SenderAddress)
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	wallet := common.HexToAddress("0x2222")
+	revert := program.New().Push0().Push0().Op(vm.REVERT)
+	require.NoError(t, ts.SetCode(accounts.InternAddress(wallet), revert.Bytes(), tracing.CodeChangeContractCreation))
+	data := setDelegateInput(wallet)
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		{Mode: types.FrameDefault, Data: data, Limits: mdgas.MdGas{Execution: 100}},
+		{Mode: types.FrameSender, Data: data, Flags: types.FrameAtomicBatch, Limits: mdgas.MdGas{Execution: 9_100, State: params.StateGasAuthBase}},
+		{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 10_000}},
+	}
+	prependSenderProof(t, tx, key)
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+	require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[2].Status, "DEFAULT ignores the selector")
+	write := result.FrameReceipts[3]
+	require.EqualValues(t, types.ReceiptStatusSuccessful, write.Status)
+	require.Equal(t, mdgas.MdGas{Execution: 9_100}, write.GasUsed, "batch rollback restores the state gas")
+	require.EqualValues(t, types.ReceiptStatusFailed, result.FrameReceipts[4].Status, "the next frame ran the new wallet")
+	code, err := ts.GetCode(sender)
+	require.NoError(t, err)
+	require.Empty(t, code)
+}
+
 func applyFrameTest(t testing.TB, evm *vm.EVM, tx *types.FrameTransaction) (*evmtypes.ExecutionResult, error) {
 	t.Helper()
 	msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
@@ -458,6 +614,111 @@ func TestProofDataIsPrivate(t *testing.T) {
 			tx.Frames[0] = (types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame([]byte{1}, 5000)
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, vm.ErrFrameParameter)
+		})
+	}
+}
+
+func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
+	used := func(code func(accounts.Address) []byte) uint64 {
+		evm, tx := frameTestEnv(t)
+		ts := evm.TransactionState()
+		target := common.HexToAddress("0x2000")
+		wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+		require.NoError(t, ts.SetCode(wallet, []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+		if code != nil {
+			require.NoError(t, ts.SetCode(accounts.InternAddress(target), code(wallet), tracing.CodeChangeAuthorization))
+		}
+		tx.Frames = []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 50_000}},
+		}
+		result, err := applyFrameTest(t, evm, tx)
+		require.NoError(t, err)
+		require.Len(t, result.FrameReceipts, 2)
+		require.EqualValues(t, 1, result.FrameReceipts[1].Status)
+		return result.FrameReceipts[1].GasUsed.Execution
+	}
+	enabled := used(types.AddressToDelegation)
+	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
+	require.Equal(t, enabled, used(types.AddressToDisabledDelegation))
+}
+
+func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	authority := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(authority), types.AddressToDelegation(wallet), tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(wallet, program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(next, program.New().Sstore(0, 42).Bytes(), tracing.CodeChangeContractCreation))
+	budget := mdgas.MdGas{Execution: 50_000, State: params.StateGasPerStorageSet}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameSender, Target: &authority, Limits: budget},
+		{Mode: types.FrameSender, Target: &authority, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.Len(t, result.FrameReceipts, 3)
+	for _, receipt := range result.FrameReceipts {
+		require.EqualValues(t, 1, receipt.Status)
+	}
+	stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), stored.Uint64())
+}
+
+func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
+	authority := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	finish := common.HexToAddress("0x5000")
+	budget := mdgas.MdGas{Execution: 50_000}
+	verify := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}
+	call := types.Frame{Mode: types.FrameSender, Target: &authority, Limits: budget}
+	batchCall := call
+	batchCall.Flags = types.FrameAtomicBatch
+	last := types.Frame{Mode: types.FrameSender, Target: &finish, Limits: budget}
+	revert := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
+
+	for _, tc := range []struct {
+		name         string
+		walletEnding []byte
+		frames       []types.Frame
+		wantStatus   []uint64
+	}{
+		{"reverted frame", revert, []types.Frame{verify, call, last}, []uint64{1, 0, 1}},
+		{"reverted atomic batch", nil, []types.Frame{verify, batchCall, call, last}, []uint64{1, 1, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			original := types.AddressToDelegation(wallet)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(authority), original, tracing.CodeChangeAuthorization))
+			helper := accounts.InternAddress(common.HexToAddress("0x6000"))
+			rotate := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE)
+			require.NoError(t, ts.SetCode(helper, rotate.Bytes(), tracing.CodeChangeContractCreation))
+			code := program.New().DelegateCall(nil, helper.Value(), 0, 0, 0, 0).AssertEq(1).Append(tc.walletEnding)
+			require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
+			// The second call in the atomic batch runs the new delegate and reverts the batch.
+			require.NoError(t, ts.SetCode(next, revert, tracing.CodeChangeContractCreation))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(finish), []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+
+			tx.Frames = tc.frames
+			result, err := applyFrameTest(t, evm, tx)
+			require.NoError(t, err)
+			require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+			require.Len(t, result.FrameReceipts, len(tc.wantStatus))
+			for i, status := range tc.wantStatus {
+				require.Equal(t, status, result.FrameReceipts[i].Status, "frame %d", i)
+			}
+			got, err := ts.GetCode(accounts.InternAddress(authority))
+			require.NoError(t, err)
+			require.Equal(t, original, got, "the last successful frame must not commit the reverted change")
 		})
 	}
 }
@@ -1289,6 +1550,7 @@ func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
 		{Mode: types.FrameSender, Target: &starved, Limits: mdgas.MdGas{Execution: 1}},
+		{Mode: types.FrameSender, Data: setDelegateInput(starved), Limits: mdgas.MdGas{Execution: 9_100, State: params.StateGasAuthBase}},
 	}
 	prependSenderProof(t, tx, key)
 	type change struct {
@@ -1309,4 +1571,5 @@ func TestFrameTransactionGasOnlyTracerSeesFramesWithoutCall(t *testing.T) {
 	require.Contains(t, changes, change{100, 0, tracing.GasChangeCallFrameEntry})
 	require.Contains(t, changes, change{0, 1, tracing.GasChangeCallInitialBalance})
 	require.Contains(t, changes, change{1, 0, tracing.GasChangeCallFailedExecution})
+	require.Contains(t, changes, change{9_000, 0, tracing.GasChangeCallCodeStorage})
 }

@@ -169,74 +169,37 @@ func TestFrameValidationCodeAccess(t *testing.T) {
 	}
 }
 
-func TestSenderAsProofVerifierWithMutableCode(t *testing.T) {
+func TestSenderAsProofVerifierWithUnexecutedSetSelfDelegate(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	// Empty calldata enters VERIFY at JUMPDEST. The proof's nonempty calldata stops before it.
 	code := program.New().Op(vm.CALLDATASIZE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).
-		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETCODEFROM).Bytes()
+		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETSELFDELEGATE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
 	}
 	_, err := ValidateFrameTransaction(evm, tx)
-	require.ErrorContains(t, err, "mutable validation target")
+	require.NoError(t, err)
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
 }
 
-func TestFrameValidationSetCodeFrom(t *testing.T) {
-	helper := common.HexToAddress("0x2000")
-	for _, tc := range []struct {
-		name       string
-		helperCode []byte
-		wantErr    bool
-		proxy      bool
-	}{
-		{"mutable helper", []byte{byte(vm.STOP), byte(vm.SETCODEFROM)}, true, false},
-		{"push immediate", []byte{byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
-		{"dupn immediate", []byte{byte(vm.DUPN), byte(vm.SETCODEFROM)}, false, false},
-		{"swapn immediate", []byte{byte(vm.SWAPN), byte(vm.SETCODEFROM)}, false, false},
-		{"exchange immediate", []byte{byte(vm.EXCHANGE), byte(vm.DELEGATECALL)}, false, false},
-		{"push data after dupn", []byte{byte(vm.DUPN), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
-		{"push data after swapn", []byte{byte(vm.SWAPN), byte(vm.PUSH1), byte(vm.CALLCODE)}, false, false},
-		{"push data after exchange", []byte{byte(vm.EXCHANGE), byte(vm.PUSH1), byte(vm.DELEGATECALL)}, false, false},
-		{"proxy helper", []byte{byte(vm.STOP), byte(vm.DELEGATECALL)}, false, true},
-		{"mutable proxy helper", []byte{byte(vm.DELEGATECALL), byte(vm.SETCODEFROM)}, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			evm, tx := frameTestEnv(t)
-			ts := evm.TransactionState()
-			require.NoError(t, ts.SetCode(accounts.InternAddress(helper), tc.helperCode, tracing.CodeChangeUnspecified))
-			senderCode := program.New().Push(helper).Op(vm.EXTCODESIZE, vm.POP).
-				Push(3).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETCODEFROM).Bytes()
-			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), senderCode, tracing.CodeChangeUnspecified))
-			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
-			result, err := ValidateFrameTransaction(evm, tx)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "mutable validation target")
-			} else {
-				require.NoError(t, err)
-				require.Contains(t, result.Dependencies, helper)
-				if tc.proxy {
-					require.Equal(t, []common.Address{helper}, result.ProxyDependencies)
-				} else {
-					require.Empty(t, result.ProxyDependencies)
-				}
-			}
-		})
-	}
-}
-
-func TestFrameValidationSenderCodeIsNotProxyDependency(t *testing.T) {
+func TestECDSADisabledSenderCannotVerifyItsOwnProof(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
-	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
-	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
-	result, err := ValidateFrameTransaction(evm, tx)
-	require.NoError(t, err)
-	require.Empty(t, result.ProxyDependencies)
+	sender := accounts.InternAddress(tx.SenderAddress)
+	wallet := accounts.InternAddress(common.HexToAddress("0x4545"))
+	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	tx.Frames = []types.Frame{
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 10_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
+	}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "delegated validation target")
+	_, err = applyFrameTest(t, evm, tx)
+	require.ErrorContains(t, err, "verification frame 0 failed")
+	require.ErrorIs(t, err, vm.ErrExecutionReverted)
 }
 
 func TestFrameValidationEcrecoverDependency(t *testing.T) {
@@ -283,8 +246,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
-	disabledDelegation := types.AddressToDelegation(accounts.ZeroAddress)
-	disabledDelegation[2] = 1
+	disabledDelegation := types.AddressToDisabledDelegation(accounts.ZeroAddress)
 	for _, tc := range []struct {
 		name                                            string
 		canonical, paymaster, sender, rejected, invalid bool
@@ -535,25 +497,45 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 }
 
 // The validation policy rejects the attempt even if the opcode itself would fail.
-func TestFrameValidationRejectsSetCodeFromAttempt(t *testing.T) {
+func TestFrameValidationRejectsSetSelfDelegateAttempt(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	code := program.New().Push0().Op(vm.SETCODEFROM, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	code := program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)
-	require.ErrorContains(t, err, "opcode SETCODEFROM is not allowed in frame validation")
+	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
 }
 
-func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
+func TestFrameValidationRejectsFaultingSetSelfDelegateAttempt(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
-	delegate := common.HexToAddress("0x2000")
-	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
-	require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), code, tracing.CodeChangeUnspecified))
-	delegation := types.AddressToDelegation(accounts.InternAddress(delegate))
-	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), delegation, tracing.CodeChangeAuthorization))
+	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
+	// The helper runs out of gas at SETSELFDELEGATE. The sender ignores the failed call and approves.
+	require.NoError(t, ts.SetCode(helper, program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	code := program.New().StaticCall(uint256.NewInt(100), helper.Value(), 0, 0, 0, 0).Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
+}
+
+func TestFrameValidationAllowsDisabledSenderAndFixedHelper(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	sender := accounts.InternAddress(tx.SenderAddress)
+	wallet := accounts.InternAddress(common.HexToAddress("0x2000"))
+	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
+	code := program.New().Push(helper.Value()).Op(vm.EXTCODESIZE, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, ts.SetCode(sender, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(helper, []byte{byte(vm.STOP), byte(vm.SETSELFDELEGATE)}, tracing.CodeChangeContractCreation))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
-	require.Equal(t, []common.Address{delegate}, result.ProxyDependencies)
+	require.Contains(t, result.Dependencies, wallet.Value())
+	require.Contains(t, result.Dependencies, helper.Value())
+
+	require.NoError(t, ts.SetCode(helper, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	_, err = ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "delegated validation target")
 }

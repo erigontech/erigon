@@ -193,7 +193,6 @@ type TxPool struct {
 	remoteFrames            remoteFrameQueue
 	frameReservations       map[common.Address]frameReservation
 	frameSignerReservations map[frameSignerShare]int
-	frameProxyUsers         map[common.Address]uint64
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
 
@@ -286,7 +285,6 @@ func New(
 		frameValidationGate:     make(chan struct{}, 1),
 		remoteFrames:            remoteFrames,
 		frameAccountsToRefresh:  make(map[common.Address]struct{}),
-		frameProxyUsers:         make(map[common.Address]uint64),
 		frameRejections:         frameRejections,
 		senderLastActivity:      make(map[uint64]uint64),
 	}
@@ -2956,9 +2954,8 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
-// When EIP-8298 is active, the pool enforces EIP-3607 for ECDSA senders. Their
-// code must be empty or a valid EIP-7702 delegation marker. For a nonempty code
-// hash, the pool reads the sender's bytecode to check for the marker.
+// ECDSA senders may have empty code or an EIP-7702 delegation. EIP-7851
+// delegations still execute wallet code, but disable transactions signed by the original key.
 func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
 	if hash.IsEmpty() || !p.isBogota() {
 		return false, nil
@@ -2971,7 +2968,7 @@ func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint
 	if len(code) == 0 {
 		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
 	}
-	_, delegated := types.ParseDelegation(code)
+	_, delegated := types.ParseECDSAEnabledDelegation(code)
 	return !delegated, nil
 }
 

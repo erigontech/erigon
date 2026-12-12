@@ -2243,11 +2243,9 @@ type FrameValidationReply struct {
 	CreationNonces []*FrameCreationNonce  `protobuf:"bytes,8,rep,name=creation_nonces,json=creationNonces,proto3" json:"creation_nonces,omitempty"`
 	// Only meaningful when valid is false; unspecified reasons are generic rejections.
 	RejectionReason FrameValidationReply_RejectionReason `protobuf:"varint,9,opt,name=rejection_reason,json=rejectionReason,proto3,enum=remote.FrameValidationReply_RejectionReason" json:"rejection_reason,omitempty"`
-	// Subset of dependencies that count toward the pool's per-proxy transaction limit.
-	ProxyDependencies []*typesproto.H160       `protobuf:"bytes,10,rep,name=proxy_dependencies,json=proxyDependencies,proto3" json:"proxy_dependencies,omitempty"`
-	Signers           []*FrameSignerDependency `protobuf:"bytes,11,rep,name=signers,proto3" json:"signers,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	Signers         []*FrameSignerDependency             `protobuf:"bytes,11,rep,name=signers,proto3" json:"signers,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *FrameValidationReply) Reset() {
@@ -2341,13 +2339,6 @@ func (x *FrameValidationReply) GetRejectionReason() FrameValidationReply_Rejecti
 		return x.RejectionReason
 	}
 	return FrameValidationReply_UNSPECIFIED
-}
-
-func (x *FrameValidationReply) GetProxyDependencies() []*typesproto.H160 {
-	if x != nil {
-		return x.ProxyDependencies
-	}
-	return nil
 }
 
 func (x *FrameValidationReply) GetSigners() []*FrameSignerDependency {
@@ -3008,7 +2999,7 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\x05count\x18\x02 \x01(\x04R\x05count\"w\n" +
 	"\x16FrameValidationRequest\x12 \n" +
 	"\vtransaction\x18\x01 \x01(\fR\vtransaction\x12;\n" +
-	"\x13expected_block_hash\x18\x02 \x01(\v2\v.types.H256R\x11expectedBlockHash\"\xde\x04\n" +
+	"\x13expected_block_hash\x18\x02 \x01(\v2\v.types.H256R\x11expectedBlockHash\"\xbc\x04\n" +
 	"\x14FrameValidationReply\x12\x14\n" +
 	"\x05valid\x18\x01 \x01(\bR\x05valid\x12!\n" +
 	"\x05payer\x18\x02 \x01(\v2\v.types.H160R\x05payer\x12&\n" +
@@ -3018,13 +3009,12 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\bdeadline\x18\x06 \x01(\x04R\bdeadline\x12/\n" +
 	"\fdependencies\x18\a \x03(\v2\v.types.H160R\fdependencies\x12C\n" +
 	"\x0fcreation_nonces\x18\b \x03(\v2\x1a.remote.FrameCreationNonceR\x0ecreationNonces\x12W\n" +
-	"\x10rejection_reason\x18\t \x01(\x0e2,.remote.FrameValidationReply.RejectionReasonR\x0frejectionReason\x12:\n" +
-	"\x12proxy_dependencies\x18\n" +
-	" \x03(\v2\v.types.H160R\x11proxyDependencies\x127\n" +
+	"\x10rejection_reason\x18\t \x01(\x0e2,.remote.FrameValidationReply.RejectionReasonR\x0frejectionReason\x127\n" +
 	"\asigners\x18\v \x03(\v2\x1d.remote.FrameSignerDependencyR\asigners\"5\n" +
 	"\x0fRejectionReason\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\x11\n" +
-	"\rNONCE_TOO_LOW\x10\x01\",\n" +
+	"\rNONCE_TOO_LOW\x10\x01J\x04\b\n" +
+	"\x10\vR\x12proxy_dependencies\",\n" +
 	"\x14BlockForTxNumRequest\x12\x14\n" +
 	"\x05txnum\x18\x01 \x01(\x04R\x05txnum\"T\n" +
 	"\x15BlockForTxNumResponse\x12!\n" +
@@ -3202,71 +3192,70 @@ var file_remote_ethbackend_proto_depIdxs = []int32{
 	52, // 34: remote.FrameValidationReply.dependencies:type_name -> types.H160
 	49, // 35: remote.FrameValidationReply.creation_nonces:type_name -> remote.FrameCreationNonce
 	1,  // 36: remote.FrameValidationReply.rejection_reason:type_name -> remote.FrameValidationReply.RejectionReason
-	52, // 37: remote.FrameValidationReply.proxy_dependencies:type_name -> types.H160
-	50, // 38: remote.FrameValidationReply.signers:type_name -> remote.FrameSignerDependency
-	52, // 39: remote.FrameCreationNonce.address:type_name -> types.H160
-	52, // 40: remote.FrameSignerDependency.address:type_name -> types.H160
-	2,  // 41: remote.ETHBACKEND.Etherbase:input_type -> remote.EtherbaseRequest
-	4,  // 42: remote.ETHBACKEND.NetVersion:input_type -> remote.NetVersionRequest
-	7,  // 43: remote.ETHBACKEND.NetPeerCount:input_type -> remote.NetPeerCountRequest
-	56, // 44: remote.ETHBACKEND.Version:input_type -> google.protobuf.Empty
-	56, // 45: remote.ETHBACKEND.Syncing:input_type -> google.protobuf.Empty
-	9,  // 46: remote.ETHBACKEND.ProtocolVersion:input_type -> remote.ProtocolVersionRequest
-	11, // 47: remote.ETHBACKEND.ClientVersion:input_type -> remote.ClientVersionRequest
-	19, // 48: remote.ETHBACKEND.Subscribe:input_type -> remote.SubscribeRequest
-	21, // 49: remote.ETHBACKEND.SubscribeLogs:input_type -> remote.LogsFilterRequest
-	23, // 50: remote.ETHBACKEND.SubscribeReceipts:input_type -> remote.ReceiptsFilterRequest
-	26, // 51: remote.ETHBACKEND.Block:input_type -> remote.BlockRequest
-	17, // 52: remote.ETHBACKEND.CanonicalBodyForStorage:input_type -> remote.CanonicalBodyForStorageRequest
-	13, // 53: remote.ETHBACKEND.CanonicalHash:input_type -> remote.CanonicalHashRequest
-	15, // 54: remote.ETHBACKEND.HeaderNumber:input_type -> remote.HeaderNumberRequest
-	28, // 55: remote.ETHBACKEND.TxnLookup:input_type -> remote.TxnLookupRequest
-	30, // 56: remote.ETHBACKEND.NodeInfo:input_type -> remote.NodesInfoRequest
-	56, // 57: remote.ETHBACKEND.Peers:input_type -> google.protobuf.Empty
-	31, // 58: remote.ETHBACKEND.AddPeer:input_type -> remote.AddPeerRequest
-	32, // 59: remote.ETHBACKEND.RemovePeer:input_type -> remote.RemovePeerRequest
-	31, // 60: remote.ETHBACKEND.AddTrustedPeer:input_type -> remote.AddPeerRequest
-	32, // 61: remote.ETHBACKEND.RemoveTrustedPeer:input_type -> remote.RemovePeerRequest
-	56, // 62: remote.ETHBACKEND.PendingBlock:input_type -> google.protobuf.Empty
-	40, // 63: remote.ETHBACKEND.FrameValidation:input_type -> remote.FrameValidationRequest
-	42, // 64: remote.ETHBACKEND.BlockForTxNum:input_type -> remote.BlockForTxNumRequest
-	56, // 65: remote.ETHBACKEND.MinimumBlockAvailable:input_type -> google.protobuf.Empty
-	56, // 66: remote.ETHBACKEND.FrozenBlocks:input_type -> google.protobuf.Empty
-	46, // 67: remote.ETHBACKEND.SetHead:input_type -> remote.SetHeadRequest
-	26, // 68: remote.ETHBACKEND.BlockBody:input_type -> remote.BlockRequest
-	3,  // 69: remote.ETHBACKEND.Etherbase:output_type -> remote.EtherbaseReply
-	5,  // 70: remote.ETHBACKEND.NetVersion:output_type -> remote.NetVersionReply
-	8,  // 71: remote.ETHBACKEND.NetPeerCount:output_type -> remote.NetPeerCountReply
-	57, // 72: remote.ETHBACKEND.Version:output_type -> types.VersionReply
-	6,  // 73: remote.ETHBACKEND.Syncing:output_type -> remote.SyncingReply
-	10, // 74: remote.ETHBACKEND.ProtocolVersion:output_type -> remote.ProtocolVersionReply
-	12, // 75: remote.ETHBACKEND.ClientVersion:output_type -> remote.ClientVersionReply
-	20, // 76: remote.ETHBACKEND.Subscribe:output_type -> remote.SubscribeReply
-	22, // 77: remote.ETHBACKEND.SubscribeLogs:output_type -> remote.SubscribeLogsReply
-	24, // 78: remote.ETHBACKEND.SubscribeReceipts:output_type -> remote.SubscribeReceiptsReply
-	27, // 79: remote.ETHBACKEND.Block:output_type -> remote.BlockReply
-	18, // 80: remote.ETHBACKEND.CanonicalBodyForStorage:output_type -> remote.CanonicalBodyForStorageReply
-	14, // 81: remote.ETHBACKEND.CanonicalHash:output_type -> remote.CanonicalHashReply
-	16, // 82: remote.ETHBACKEND.HeaderNumber:output_type -> remote.HeaderNumberReply
-	29, // 83: remote.ETHBACKEND.TxnLookup:output_type -> remote.TxnLookupReply
-	33, // 84: remote.ETHBACKEND.NodeInfo:output_type -> remote.NodesInfoReply
-	34, // 85: remote.ETHBACKEND.Peers:output_type -> remote.PeersReply
-	35, // 86: remote.ETHBACKEND.AddPeer:output_type -> remote.AddPeerReply
-	36, // 87: remote.ETHBACKEND.RemovePeer:output_type -> remote.RemovePeerReply
-	35, // 88: remote.ETHBACKEND.AddTrustedPeer:output_type -> remote.AddPeerReply
-	36, // 89: remote.ETHBACKEND.RemoveTrustedPeer:output_type -> remote.RemovePeerReply
-	37, // 90: remote.ETHBACKEND.PendingBlock:output_type -> remote.PendingBlockReply
-	41, // 91: remote.ETHBACKEND.FrameValidation:output_type -> remote.FrameValidationReply
-	43, // 92: remote.ETHBACKEND.BlockForTxNum:output_type -> remote.BlockForTxNumResponse
-	44, // 93: remote.ETHBACKEND.MinimumBlockAvailable:output_type -> remote.MinimumBlockAvailableReply
-	45, // 94: remote.ETHBACKEND.FrozenBlocks:output_type -> remote.FrozenBlocksReply
-	47, // 95: remote.ETHBACKEND.SetHead:output_type -> remote.SetHeadReply
-	48, // 96: remote.ETHBACKEND.BlockBody:output_type -> remote.BlockBodyReply
-	69, // [69:97] is the sub-list for method output_type
-	41, // [41:69] is the sub-list for method input_type
-	41, // [41:41] is the sub-list for extension type_name
-	41, // [41:41] is the sub-list for extension extendee
-	0,  // [0:41] is the sub-list for field type_name
+	50, // 37: remote.FrameValidationReply.signers:type_name -> remote.FrameSignerDependency
+	52, // 38: remote.FrameCreationNonce.address:type_name -> types.H160
+	52, // 39: remote.FrameSignerDependency.address:type_name -> types.H160
+	2,  // 40: remote.ETHBACKEND.Etherbase:input_type -> remote.EtherbaseRequest
+	4,  // 41: remote.ETHBACKEND.NetVersion:input_type -> remote.NetVersionRequest
+	7,  // 42: remote.ETHBACKEND.NetPeerCount:input_type -> remote.NetPeerCountRequest
+	56, // 43: remote.ETHBACKEND.Version:input_type -> google.protobuf.Empty
+	56, // 44: remote.ETHBACKEND.Syncing:input_type -> google.protobuf.Empty
+	9,  // 45: remote.ETHBACKEND.ProtocolVersion:input_type -> remote.ProtocolVersionRequest
+	11, // 46: remote.ETHBACKEND.ClientVersion:input_type -> remote.ClientVersionRequest
+	19, // 47: remote.ETHBACKEND.Subscribe:input_type -> remote.SubscribeRequest
+	21, // 48: remote.ETHBACKEND.SubscribeLogs:input_type -> remote.LogsFilterRequest
+	23, // 49: remote.ETHBACKEND.SubscribeReceipts:input_type -> remote.ReceiptsFilterRequest
+	26, // 50: remote.ETHBACKEND.Block:input_type -> remote.BlockRequest
+	17, // 51: remote.ETHBACKEND.CanonicalBodyForStorage:input_type -> remote.CanonicalBodyForStorageRequest
+	13, // 52: remote.ETHBACKEND.CanonicalHash:input_type -> remote.CanonicalHashRequest
+	15, // 53: remote.ETHBACKEND.HeaderNumber:input_type -> remote.HeaderNumberRequest
+	28, // 54: remote.ETHBACKEND.TxnLookup:input_type -> remote.TxnLookupRequest
+	30, // 55: remote.ETHBACKEND.NodeInfo:input_type -> remote.NodesInfoRequest
+	56, // 56: remote.ETHBACKEND.Peers:input_type -> google.protobuf.Empty
+	31, // 57: remote.ETHBACKEND.AddPeer:input_type -> remote.AddPeerRequest
+	32, // 58: remote.ETHBACKEND.RemovePeer:input_type -> remote.RemovePeerRequest
+	31, // 59: remote.ETHBACKEND.AddTrustedPeer:input_type -> remote.AddPeerRequest
+	32, // 60: remote.ETHBACKEND.RemoveTrustedPeer:input_type -> remote.RemovePeerRequest
+	56, // 61: remote.ETHBACKEND.PendingBlock:input_type -> google.protobuf.Empty
+	40, // 62: remote.ETHBACKEND.FrameValidation:input_type -> remote.FrameValidationRequest
+	42, // 63: remote.ETHBACKEND.BlockForTxNum:input_type -> remote.BlockForTxNumRequest
+	56, // 64: remote.ETHBACKEND.MinimumBlockAvailable:input_type -> google.protobuf.Empty
+	56, // 65: remote.ETHBACKEND.FrozenBlocks:input_type -> google.protobuf.Empty
+	46, // 66: remote.ETHBACKEND.SetHead:input_type -> remote.SetHeadRequest
+	26, // 67: remote.ETHBACKEND.BlockBody:input_type -> remote.BlockRequest
+	3,  // 68: remote.ETHBACKEND.Etherbase:output_type -> remote.EtherbaseReply
+	5,  // 69: remote.ETHBACKEND.NetVersion:output_type -> remote.NetVersionReply
+	8,  // 70: remote.ETHBACKEND.NetPeerCount:output_type -> remote.NetPeerCountReply
+	57, // 71: remote.ETHBACKEND.Version:output_type -> types.VersionReply
+	6,  // 72: remote.ETHBACKEND.Syncing:output_type -> remote.SyncingReply
+	10, // 73: remote.ETHBACKEND.ProtocolVersion:output_type -> remote.ProtocolVersionReply
+	12, // 74: remote.ETHBACKEND.ClientVersion:output_type -> remote.ClientVersionReply
+	20, // 75: remote.ETHBACKEND.Subscribe:output_type -> remote.SubscribeReply
+	22, // 76: remote.ETHBACKEND.SubscribeLogs:output_type -> remote.SubscribeLogsReply
+	24, // 77: remote.ETHBACKEND.SubscribeReceipts:output_type -> remote.SubscribeReceiptsReply
+	27, // 78: remote.ETHBACKEND.Block:output_type -> remote.BlockReply
+	18, // 79: remote.ETHBACKEND.CanonicalBodyForStorage:output_type -> remote.CanonicalBodyForStorageReply
+	14, // 80: remote.ETHBACKEND.CanonicalHash:output_type -> remote.CanonicalHashReply
+	16, // 81: remote.ETHBACKEND.HeaderNumber:output_type -> remote.HeaderNumberReply
+	29, // 82: remote.ETHBACKEND.TxnLookup:output_type -> remote.TxnLookupReply
+	33, // 83: remote.ETHBACKEND.NodeInfo:output_type -> remote.NodesInfoReply
+	34, // 84: remote.ETHBACKEND.Peers:output_type -> remote.PeersReply
+	35, // 85: remote.ETHBACKEND.AddPeer:output_type -> remote.AddPeerReply
+	36, // 86: remote.ETHBACKEND.RemovePeer:output_type -> remote.RemovePeerReply
+	35, // 87: remote.ETHBACKEND.AddTrustedPeer:output_type -> remote.AddPeerReply
+	36, // 88: remote.ETHBACKEND.RemoveTrustedPeer:output_type -> remote.RemovePeerReply
+	37, // 89: remote.ETHBACKEND.PendingBlock:output_type -> remote.PendingBlockReply
+	41, // 90: remote.ETHBACKEND.FrameValidation:output_type -> remote.FrameValidationReply
+	43, // 91: remote.ETHBACKEND.BlockForTxNum:output_type -> remote.BlockForTxNumResponse
+	44, // 92: remote.ETHBACKEND.MinimumBlockAvailable:output_type -> remote.MinimumBlockAvailableReply
+	45, // 93: remote.ETHBACKEND.FrozenBlocks:output_type -> remote.FrozenBlocksReply
+	47, // 94: remote.ETHBACKEND.SetHead:output_type -> remote.SetHeadReply
+	48, // 95: remote.ETHBACKEND.BlockBody:output_type -> remote.BlockBodyReply
+	68, // [68:96] is the sub-list for method output_type
+	40, // [40:68] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_remote_ethbackend_proto_init() }

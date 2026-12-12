@@ -74,7 +74,7 @@ func TestCodeReadParallel_EmptyCodeHashIgnoresStaleCode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, sz, "empty codehash must yield zero code size")
 
-	_, ok, err := ts.GetDelegatedDesignation(addr)
+	_, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.False(t, ok, "an empty-codehash account must not read as 7702-delegated")
 }

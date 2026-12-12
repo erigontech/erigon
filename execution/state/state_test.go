@@ -267,15 +267,24 @@ func TestCodeResolve(t *testing.T) {
 	defer state1.Close()
 	state1.Prepare(&chain.Rules{}, accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, nil, nil)
 
-	_, ok, err := state1.GetDelegatedDesignation(stateobjaddr0)
+	_, ok, err := state1.GetDelegatedDesignation(stateobjaddr0, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	code, err := state1.GetCode(stateobjaddr0)
 	require.NoError(t, err)
 	require.Equal(t, del, code)
+	raw, err := state1.ResolveCode(stateobjaddr0, false)
+	require.NoError(t, err)
+	require.Equal(t, del, raw.Bytes)
 	resolved, err := state1.ResolveCode(stateobjaddr0, true)
 	require.NoError(t, err)
 	require.Equal(t, target, resolved.Bytes)
+
+	disabled := types.AddressToDisabledDelegation(stateobjaddr1)
+	require.NoError(t, state1.SetCode(stateobjaddr0, disabled, tracing.CodeChangeSelfDelegation))
+	resolved, err = state1.ResolveCode(stateobjaddr0, true)
+	require.NoError(t, err)
+	require.Equal(t, disabled, resolved.Bytes)
 }
 
 func NewTestRwTx(tb testing.TB) (kv.TemporalRwDB, kv.TemporalRwTx, *execctx.SharedDomains) {

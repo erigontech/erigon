@@ -59,7 +59,7 @@ func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, e
 	if evm.IsProtocolVerifier(addr) {
 		return accounts.NilAddress, false, nil
 	}
-	return evm.intraBlockState.GetDelegatedDesignation(addr)
+	return evm.intraBlockState.GetDelegatedDesignation(addr, evm.chainRules.IsBogota)
 }
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
@@ -73,7 +73,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	target, delegated := types.ParseDelegation(code.Bytes)
+	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
 	if !delegated {
 		return code, nil
 	}
@@ -461,6 +461,9 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// The contract is a scoped environment for this execution context only.
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
+	}
+	if err == nil && depth == 0 {
+		err = evm.commitPendingDelegations()
 	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above we revert to the snapshot and consume any gas remaining. Additionally
@@ -866,22 +869,6 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
 
-	// If initcode leaves adopted code installed, report it as the deployed code.
-	// The discarded initcode output needs neither validation nor a code-deposit charge.
-	if err == nil && evm.chainRules.IsBogota {
-		hash, readErr := evm.intraBlockState.GetCodeHash(address)
-		if readErr == nil && !hash.IsEmpty() {
-			var deployed []byte
-			deployed, readErr = evm.intraBlockState.GetCode(address)
-			if readErr == nil {
-				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
-			}
-		}
-		if readErr != nil {
-			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, readErr)
-		}
-	}
-
 	// EIP-170: Contract code size limit
 	if err == nil {
 		err = CheckMaxCodeSize(len(ret), evm.chainRules)
@@ -940,6 +927,9 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		}
 	}
 
+	if err == nil && depth == 0 {
+		err = evm.commitPendingDelegations()
+	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above, we revert to the snapshot and consume any gas remaining. Additionally,
 	// when we're in Homestead, this also counts for code storage gas errors.
@@ -948,6 +938,17 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	return ret, address, gasRemaining, gasUsed, err
+}
+
+// Pending delegations become visible when an ordinary transaction, an EIP-8141 frame,
+// or a protocol system call ends successfully.
+func (evm *EVM) commitPendingDelegations() error {
+	if evm.chainRules.IsBogota {
+		if err := evm.intraBlockState.CommitPendingDelegations(); err != nil {
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
+	}
+	return nil
 }
 
 // Create creates a new contract using code as deployment code.

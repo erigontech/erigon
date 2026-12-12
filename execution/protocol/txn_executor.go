@@ -300,7 +300,7 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 			// starting at Prague.
 			ok := false
 			if rules.IsPrague {
-				_, ok, err = st.state.GetDelegatedDesignation(from)
+				_, ok, err = st.state.GetDelegatedDesignation(from, false)
 				if err != nil {
 					return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 				}
@@ -777,7 +777,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 		}
 		hasDelegation := !codeHash.IsEmpty()
 		if hasDelegation {
-			_, ok, err := st.state.GetDelegatedDesignation(authority)
+			_, ok, err := st.state.GetDelegatedDesignation(authority, false)
 			if err != nil {
 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 			}

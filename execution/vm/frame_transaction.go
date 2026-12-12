@@ -38,6 +38,9 @@ import (
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
+// First four bytes of keccak256("setDelegate(address)"). The address follows unpadded.
+const setDelegateSelector = "\xca\x5e\xb5\xe1"
+
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
 
 var ErrProtocolVerifierCall = errors.New("protocol verifier requires a proof frame")
@@ -162,7 +165,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			left := mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}
 			gas.State = left.State
 			evm.captureBegin(0, typ, caller, target, false, input, gas, frame.Value, nil)
-			evm.traceFrameGasBurn(gas, left, err)
+			evm.traceFrameGasBurn(gas, left, err, tracing.GasChangeCallProof)
 			evm.captureEnd(0, typ, caller, target, left, mdgas.MdGasUsage{}, ret, err)
 		}()
 	}
@@ -227,9 +230,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}
 		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
 			scope := frame.Flags & types.FrameApproveBoth
-			address := target.Value()
-			claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(address[:]), Message: ctx.SigningHash()}
-			if scope == 0 || len(frame.Data) != 0 || !ctx.HasClaim(claim) {
+			if scope == 0 || len(frame.Data) != 0 || !ctx.HasTransactionSignature(target.Value()) {
 				return nil, gas.Execution, ErrExecutionReverted
 			}
 			err = evm.approveFrame(target, uint64(scope))
@@ -238,7 +239,16 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			return nil, gas.Execution, err
 		}
-		delegated, ok, err := evm.intraBlockState.GetDelegatedDesignation(target)
+		if frame.Mode == types.FrameSender && caller == target && codeHash.IsEmpty() && bytes.HasPrefix(frame.Data, []byte(setDelegateSelector)) {
+			entered = true
+			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
+			left, err := evm.setFrameDelegate(target, frame.Data, gas.Execution)
+			remaining := mdgas.MdGas{Execution: left, State: ctx.StateGasLeft()}
+			evm.traceFrameGasBurn(gas, remaining, err, tracing.GasChangeCallCodeStorage)
+			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
+			return nil, left, err
+		}
+		delegated, ok, err := evm.intraBlockState.GetDelegatedDesignation(target, true)
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
@@ -265,6 +275,33 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	return ret, left.Execution, err
 }
 
+func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint64) (uint64, error) {
+	if len(data) != len(setDelegateSelector)+length.Addr {
+		return gas, ErrExecutionReverted
+	}
+	delegate := common.Address(data[len(setDelegateSelector):])
+	ctx := evm.FrameContext
+	if delegate == (common.Address{}) || !ctx.HasTransactionSignature(sender.Value()) {
+		return gas, ErrExecutionReverted
+	}
+	empty, err := evm.intraBlockState.Empty(sender)
+	if err != nil {
+		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	stateGas := uint64(params.StateGasAuthBase)
+	if empty {
+		stateGas += params.StateGasNewAccount
+	}
+	if gas < params.AccountWriteCostEIP8038 || !ctx.ChargeStateGas(stateGas) {
+		return 0, ErrOutOfGas
+	}
+	code := types.AddressToDisabledDelegation(accounts.InternAddress(delegate))
+	if err := evm.intraBlockState.SetCode(sender, code, tracing.CodeChangeSelfDelegation); err != nil {
+		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	return gas - params.AccountWriteCostEIP8038, nil
+}
+
 func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) (accounts.Code, error) {
 	// A contract verifier starts cold even if the transaction has already warmed it.
 	// For an active precompile, check the warm entry cost before rejecting the target.
@@ -285,7 +322,7 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) 
 	if err != nil {
 		return accounts.Code{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	if _, delegated := types.ParseDelegation(code.Bytes); code.IsEmpty() || delegated {
+	if _, delegated := types.ParseDelegationForExecution(code.Bytes, true); code.IsEmpty() || delegated {
 		return accounts.Code{}, ErrExecutionReverted
 	}
 	return code, nil
@@ -308,7 +345,7 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
-			evm.traceFrameGasBurn(left, mdgas.MdGas{}, err)
+			evm.traceFrameGasBurn(left, mdgas.MdGas{}, err, tracing.GasChangeCallProof)
 			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, output, err)
 		}()
 	}
@@ -319,11 +356,10 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 	return err
 }
 
-func (evm *EVM) traceFrameGasBurn(before, after mdgas.MdGas, err error) {
+func (evm *EVM) traceFrameGasBurn(before, after mdgas.MdGas, err error, reason tracing.GasChangeReason) {
 	if before == after {
 		return
 	}
-	reason := tracing.GasChangeCallProof
 	if err != nil {
 		reason = tracing.GasChangeCallFailedExecution
 	}
