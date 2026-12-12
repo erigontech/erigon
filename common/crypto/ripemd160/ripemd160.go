@@ -15,7 +15,7 @@
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
 // Package ripemd160 computes RIPEMD-160 without allocations, with the block function of
-// golang.org/x/crypto/ripemd160 (ripemd160block.go, copied unchanged).
+// golang.org/x/crypto/ripemd160 (ripemd160block.go, copied).
 package ripemd160
 
 import "encoding/binary"

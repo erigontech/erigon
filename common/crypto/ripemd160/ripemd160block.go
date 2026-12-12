@@ -54,7 +54,7 @@ func _Block(md *digest, p []byte) int {
 		a, b, c, d, e := md.s[0], md.s[1], md.s[2], md.s[3], md.s[4]
 		aa, bb, cc, dd, ee := a, b, c, d, e
 		j := 0
-		for i := 0; i < 16; i++ {
+		for i := range 16 {
 			x[i] = uint32(p[j]) | uint32(p[j+1])<<8 | uint32(p[j+2])<<16 | uint32(p[j+3])<<24
 			j += 4
 		}
