@@ -418,6 +418,80 @@ theorem revertBuggy_breaks_law :
 end Revert
 
 /-
+  **Append-only: the version map only grows; retraction is an incarnation, not a delete; the
+  access list is a one-time origin seed, not a value spliced in on a drop.**
+
+  Block-STM keeps one cell per (path, txIdx), published once and never mutated or removed before
+  the block seam. A re-execution gets a new incarnation, and **a new incarnation retracts every
+  prior write of that txIdx**: a read resolves only cells at the txIdx's *current* incarnation, so
+  a field the re-run no longer writes is invisible and the read falls through the version chain —
+  to the access-list seed if one was written, else to base. The seed is therefore a **single
+  origin-level write**, not a value re-derived and spliced into a dropped write's cell mid-flight.
+
+  This rule ADJUDICATES the two mechanisms that mutate a published cell — deleting a dropped
+  write's cell (`DropWrite`/`deleteCell`) and `resetToSeed` re-injecting a BAL-derived value —
+  rather than assuming they are wrong. `delete_required_iff_read_is_blind` reduces the question to
+  one checkable fact about the Go read path: does the floor read gate on the writer's *current*
+  incarnation? If it does, a dropped write already resolves to the seed, so the mutation delivers
+  nothing a reader can observe — and a mid-flight mutation of a structure read lock-free is then
+  pure cost (the race `DropWrite`/`deleteCell` opens), i.e. illegal. If it does NOT, the stale cell
+  is genuinely read and the mutation IS required for correctness — but the cheaper, lock-free-safe
+  fix is to add the incarnation gate, not to mutate. Either way the mutation is the wrong tool; the
+  spec says which because it names the condition instead of the conclusion.
+-/
+namespace AppendOnly
+
+/-- A tx-write below the reader, tagged with whether its incarnation is the writer's current one.
+    A dropped (prior-incarnation) write has `live = false`; it is skipped, not removed. -/
+structure Write where
+  live : Bool
+  val  : Val
+
+/-- Append-only resolution of one field: a live write wins; a dropped write is invisible and the
+    field falls to the one-time seed (origin); absent likewise. The stale cell is never removed. -/
+def resolve (w : Option Write) (seed : Val) : Val :=
+  match w with
+  | some ⟨true,  v⟩ => v
+  | some ⟨false, _⟩ => seed
+  | none            => seed
+
+/-- **Dropped write ⇒ seed, with no delete.** A write retracted by the re-run (its incarnation is
+    not current) resolves to the one-time seed while the stale cell stays in place. This is the
+    `DropWrite`/`resetToSeed` behaviour obtained from the model, not from a mutation. -/
+theorem dropped_write_resolves_to_seed (v seed : Val) :
+    resolve (some ⟨false, v⟩) seed = seed := rfl
+
+/-- **The gate is load-bearing (falsifiability).** Without it — reading the cell regardless of
+    incarnation — a dropped write reads its *stale* value instead of the seed. -/
+def resolveNoGate (w : Option Write) (seed : Val) : Val :=
+  match w with | some ⟨_, v⟩ => v | none => seed
+
+theorem no_gate_reads_stale (v seed : Val) (h : v ≠ seed) :
+    resolveNoGate (some ⟨false, v⟩) seed ≠ resolve (some ⟨false, v⟩) seed := by
+  simpa [resolveNoGate, resolve] using h
+
+/-- **Re-seeding is redundant.** A dropped write already resolves to the seed, so materializing the
+    seed as a live write (what `resetToSeed` does) changes nothing a reader observes. -/
+theorem reseed_is_redundant (v seed : Val) :
+    resolve (some ⟨true, seed⟩) seed = resolve (some ⟨false, v⟩) seed := rfl
+
+/-- **Adjudication — the mutation is required for correctness IFF reads are incarnation-blind.**
+    The two halves, proven together so the spec names a condition rather than a verdict:
+    (1) under incarnation-gated reads (`resolve`) a dropped write already returns the seed, so
+        deleting/re-seeding the cell is not required — it is an illegal mutation of a lock-free-read
+        structure (all race, no effect);
+    (2) under incarnation-blind reads (`resolveNoGate`) a dropped write returns its stale value, so
+        the stale cell MUST be removed — there the mutation is required (and the gate is the cheaper
+        fix). The dispute reduces to which read the Go code performs; the model does not decide that
+        fact, it decides what follows from it. -/
+theorem delete_required_iff_read_is_blind :
+    (∀ (v seed : Val), resolve (some ⟨false, v⟩) seed = seed)
+    ∧ (∀ (v seed : Val), v ≠ seed → resolveNoGate (some ⟨false, v⟩) seed ≠ seed) :=
+  ⟨fun _ _ => rfl, fun _ _ h => h⟩
+
+end AppendOnly
+
+/-
   Coverage basis: the model as the DENOMINATOR for the test suite.
 
   The problem the Go side has: ~674 tests, no intuition about completeness/robustness.

@@ -337,6 +337,20 @@ tests only for genuine gaps. Representative existing coverage per rule:
 - **R7 cross-path SD-wipe / revival** — `TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead`,
   `destruct_wipe_consistency_test.go`, `TestVersionedAccountView_RevivalDropsPreDestructNonce`,
   `TestCreditAfterADestructReadsAFreshNonce`, `TestBaseReadOfZeroIsStaleAfterADestruct`.
+- **R11 append-only; retraction is an incarnation; the access list is a one-time seed** — the
+  version map only grows between seam-resets: a published cell is never mutated or removed. A
+  re-execution takes a new incarnation, and a new incarnation **retracts every prior write of that
+  txIdx** — a read resolves only cells at the txIdx's current incarnation, so a field the re-run no
+  longer writes falls through the version chain to the access-list **seed** (a single origin-level
+  write) or base. This FORBIDS: `DropWrite`/`deleteCell` (deleting a dropped write's cell — a
+  mutation lock-free floor readers race) and `resetToSeed` (re-injecting a BAL-derived value
+  mid-flight — coupling the access list into resolution). Both are unnecessary once the read gates
+  on the current incarnation: a dropped write resolves to the access-list seed because the seed is
+  a resolvable origin cell, not a splice. Formal: `spec/cellstore/CellStore.lean`
+  `AppendOnly.dropped_write_resolves_to_seed` + `no_gate_reads_stale` (the gate is load-bearing) +
+  `reseed_is_redundant`. Status: SPEC states the invariant; the code (incarnation-gated read,
+  one-time origin seed, removal of the drop/reset machinery) follows it.
+
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its
   committed base again; a content-less bare marker left behind reads as a removal. The create and
