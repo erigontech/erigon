@@ -313,6 +313,38 @@ func TestImport(t *testing.T) {
 	require.ErrorIs(t, err, follower.ErrStaleParent)
 }
 
+// stuckAssembly assembles nothing until its context ends.
+type stuckAssembly struct{ deriver.Chain }
+
+func (stuckAssembly) Assemble(ctx context.Context, _ deriver.HeaderInputs, _ []types.Transaction) (*types.BlockWithReceipts, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestAssembleEndsAtItsCallersDeadline: an assembly ends at its caller's
+// deadline, though the follower runs it.
+func TestAssembleEndsAtItsCallersDeadline(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	_, exec := derivertest.NewL2(t)
+	n := (&node{dir: t.TempDir()}).restart(t, c.L1, stuckAssembly{exec})
+	n.run(t)
+	genesis, err := exec.Head(t.Context())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.follower.Assemble(ctx, inputs(genesis), nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the assembly outlived its caller's deadline")
+	}
+}
+
 // TestAssemble: Assemble builds on the head a block of exactly the
 // transactions it is given, in order, without committing it; Insert
 // commits it.

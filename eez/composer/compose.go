@@ -343,9 +343,11 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	}
 	l1 := s.GetL1Parent()
 	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
-	fx := c.compose(cctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
-	cancel()
+	// The ticket's time bounds the assembly too: past it the sequencer would
+	// wait on a block it can no longer prove.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
+	defer cancel()
+	fx := c.compose(ctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
 	if fx == nil {
 		return nothing()
 	}

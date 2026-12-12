@@ -99,7 +99,14 @@ func (f *Follower) Produce(ctx context.Context, in deriver.HeaderInputs, txs txn
 // it; a head other than in's parent fails it with ErrStaleParent.
 func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 	var built *types.BlockWithReceipts
+	deadline, bounded := ctx.Deadline()
 	err := f.do(ctx, func(ctx context.Context) error {
+		// An assembly commits nothing: it ends at its caller's deadline.
+		if bounded {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		if err := f.requireHead(ctx, in.ParentHash); err != nil {
 			return err
 		}

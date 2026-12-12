@@ -2090,6 +2090,31 @@ func TestTicketAnswers(t *testing.T) {
 	require.Contains(t, f.c.Ticket(t.Context(), other).GetFailed(), "not the parent")
 }
 
+// TestTicketBoundsTheAssembly: a ticket's assembly ends with its time left,
+// failing the ticket, so that a busy chain does not hold the sequencer past
+// it.
+func TestTicketBoundsTheAssembly(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	f.c.x.Assemble = func(ctx context.Context, _ *types.Header, _ []types.Transaction) (*types.BlockWithReceipts, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, 300*time.Millisecond)
+	done := make(chan *composepb.Answer, 1)
+	go func() { done <- f.c.Ticket(t.Context(), tk) }()
+	select {
+	case a := <-done:
+		require.Contains(t, a.GetFailed(), context.DeadlineExceeded.Error())
+	case <-time.After(3 * time.Second):
+		t.Fatal("the assembly outlived the ticket")
+	}
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt), "waits uncharged")
+	require.Zero(t, trigger.Attempts)
+}
+
 // TestComposeDrainsNothingOffTheL1Parent: a slot whose L1 parent is not the
 // L1 node's best block, another block at its height or its child, drains
 // nothing: its bundle would not land on its target. The slot posts its
