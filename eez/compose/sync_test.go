@@ -181,6 +181,24 @@ func TestRichOutcomeOffersTheNext(t *testing.T) {
 	require.NotNil(t, b.outcome(t).GetProverFailed())
 }
 
+// TestRichNotPostedStrikesNoOne: NotPosted reports the settlement's own
+// failure, a missed proof start, a missing witness or an import that failed
+// otherwise than by a refusal: the composer hears it, unstruck.
+func TestRichNotPostedStrikesNoOne(t *testing.T) {
+	h := newHarness(t)
+	parent := testChain(1)[0]
+	h.heads.sign(parent)
+	c := h.composer(t, 1)
+	out := h.asked(t, parent)
+	rich(c, t, c.ticket(t), richOf(t, parent, 1, 1))
+	answered(t, out)
+	require.Nil(t, h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}))
+	require.NotNil(t, c.outcome(t).GetNotPosted())
+	h.remote.mu.Lock()
+	defer h.remote.mu.Unlock()
+	require.NotEqual(t, Struck, h.remote.sessions.standing(InstanceOf(c.secret), h.remote.lastTicket+1))
+}
+
 // TestRichTicketWithoutABlock: "nothing to compose" answers nothing; with
 // none of those, a failure or a refused answer fails the ticket, and no
 // answer at all answers nothing.
