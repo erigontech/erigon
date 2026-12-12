@@ -1394,9 +1394,10 @@ func (d *Downloader) applyMetainfo(
 	if err != nil {
 		return
 	}
-	// The only field which can be verified, and isn't erigon-wide configuration (for now). If it
-	// errors we also don't currently care, it's BitTorrent v2, and we're not using it.
-	t.AddPieceLayers(mi.PieceLayers)
+	// The only field which can be verified, and isn't erigon-wide configuration (for now).
+	for _, layerErr := range t.AddPieceLayers(mi.PieceLayers) {
+		d.logger.Warn("[Downloader] invalid piece layer in metainfo", "name", t.Name(), "err", layerErr)
+	}
 	return
 }
 
