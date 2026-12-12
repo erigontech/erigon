@@ -46,13 +46,24 @@ import (
 
 func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		config          *chain.Config
-		engine          rules.Engine
-		parentValidated bool
+		name                   string
+		config                 *chain.Config
+		engine                 rules.Engine
+		parentValidAtRejection bool
+		wantZeroHash           bool
 	}{
-		{"known proof-of-stake parent", chain.AllProtocolChanges, merge.NewFaker(ethash.NewFaker()), true},
-		{"proof-of-work parent validated after cleanup", chain.TestChainBerlinConfig, ethash.NewFaker(), false},
+		{
+			name:                   "known proof-of-stake parent",
+			config:                 chain.AllProtocolChanges,
+			engine:                 merge.NewFaker(ethash.NewFaker()),
+			parentValidAtRejection: true,
+		},
+		{
+			name:         "proof-of-work parent validated after cleanup",
+			config:       chain.TestChainBerlinConfig,
+			engine:       ethash.NewFaker(),
+			wantZeroHash: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -70,7 +81,7 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 				m.ExecModule.WaitIdle(ctx)
 			}
-			if tc.parentValidated {
+			if tc.parentValidAtRejection {
 				validateParent()
 			}
 
@@ -102,10 +113,8 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
 			m.ExecModule.WaitIdle(ctx)
-			var wantLatest common.Hash
-			if tc.parentValidated {
+			if tc.parentValidAtRejection {
 				require.Equal(t, parent.Hash(), result.LatestValidHash)
-				wantLatest = parent.Hash()
 			} else {
 				require.Zero(t, result.LatestValidHash)
 				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
@@ -126,7 +135,11 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			client.chainRW = reader
 			for _, hash := range branch {
 				require.ErrorAs(t, update(ctx, hash), &invalid)
-				require.Equal(t, wantLatest, invalid.LatestValidHash)
+				if tc.wantZeroHash {
+					require.Zero(t, invalid.LatestValidHash)
+				} else {
+					require.Equal(t, parent.Hash(), invalid.LatestValidHash)
+				}
 				m.ExecModule.WaitIdle(ctx)
 			}
 		})

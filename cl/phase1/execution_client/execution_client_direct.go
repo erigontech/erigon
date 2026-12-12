@@ -216,22 +216,23 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		if rejected := result.RejectedHeaders; version >= clparams.GloasVersion && rejected != nil {
-			parent := rejected.ParentHash
-			var latest *common.Hash
-			// A matching LatestValidHash confirms the parent. Otherwise, check again
-			// because execution may have validated the parent since caching the rejection.
-			if result.LatestValidHash == parent {
-				latest, err = cc.chainRW.LatestValidHash(ctx, parent)
-			} else {
-				latest, err = cc.chainRW.KnownValidHash(ctx, parent)
-			}
-			if err != nil {
-				return result, err
-			}
-			return result, invalidPayloadError(version, latest, errors.New(result.ValidationError))
+		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
+			return result, errors.New("bad block as forkchoice")
 		}
-		return result, errors.New("bad block as forkchoice")
+
+		parent := result.RejectedHeaders.ParentHash
+		var latestValidHash *common.Hash
+		// A matching LatestValidHash confirms the parent. Otherwise, check again
+		// because execution may have validated the parent since caching the rejection.
+		if result.LatestValidHash == parent {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
+		} else {
+			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
+		}
+		if err != nil {
+			return result, err
+		}
+		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}

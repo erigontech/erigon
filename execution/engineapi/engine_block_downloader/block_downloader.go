@@ -238,16 +238,19 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {
 		hashes, parent = rejected.Hashes, rejected.ParentHash
 	}
+	reportedTip, failedHash := hashes[0], hashes[len(hashes)-1]
+
 	var ancestor ValidAncestor
 	var err error
 	if parent != (common.Hash{}) && result.LatestValidHash == parent {
 		ancestor, err = e.ResolveValidAncestor(ctx, parent)
 	} else {
-		entry, _ := e.BadHeader(hashes[len(hashes)-1])
+		entry, _ := e.BadHeader(failedHash)
 		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
 	}
+
 	ancestor = e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...)
-	if head != hashes[0] {
+	if head != reportedTip {
 		return e.ReportBadHeaderWithParent(head, common.Hash{}, ancestor, result.ValidationError), err
 	}
 	return ancestor.latestValidHash(), err

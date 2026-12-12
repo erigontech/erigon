@@ -239,7 +239,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		validated  *types.Header
 		validLater *types.Header
 		rejected   *types.Header
-		purged     bool
+		fromCache  bool
 		requestTip bool
 		lookupErr  error
 		wantLatest *common.Hash
@@ -249,10 +249,10 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
-		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, purged: true, wantLatest: new(older.Hash())},
-		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, purged: true, validLater: older},
-		{name: "batch tip's parent validated after purge", parentHash: posHash, rejected: batchTip, purged: true, validLater: posParent},
-		{name: "download target is the rejected tip", parentHash: posHash, rejected: batchTip, purged: true, requestTip: true, validLater: posParent},
+		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, fromCache: true, wantLatest: new(older.Hash())},
+		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, fromCache: true, validLater: older},
+		{name: "batch tip's parent validated after purge", parentHash: posHash, rejected: batchTip, fromCache: true, validLater: posParent},
+		{name: "download target is the rejected tip", parentHash: posHash, rejected: batchTip, fromCache: true, requestTip: true, validLater: posParent},
 		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
@@ -260,7 +260,13 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestBadHeadersDownloader()
 			e.logger = testlog.Logger(t, log.LvlCrit)
-			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, validated: tc.validated, headerErr: tc.lookupErr}
+			exec := &domainAheadExecStub{
+				fcuStatus:  execmodule.ExecutionStatusBadBlock,
+				checkpoint: tc.checkpoint,
+				validated:  tc.validated,
+				fromCache:  tc.fromCache,
+				headerErr:  tc.lookupErr,
+			}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
 			requested := common.Hash{0x02}
@@ -269,12 +275,15 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			}
 			badHashes := []common.Hash{requested, block.Hash()}
 			if tc.rejected != nil {
-				exec.rejected = &execmodule.RejectedHeaders{Hashes: []common.Hash{block.Hash(), tc.rejected.Hash()}, ParentHash: tc.rejected.ParentHash}
-				if tc.purged {
-					exec.fromCache = true
-					exec.rejected.Hashes = []common.Hash{tc.rejected.Hash()}
+				failedHash := tc.rejected.Hash()
+				var reportedHashes []common.Hash
+				if tc.fromCache {
+					reportedHashes = []common.Hash{failedHash}
+				} else {
+					reportedHashes = []common.Hash{block.Hash(), failedHash}
 				}
-				badHashes = append(badHashes, tc.rejected.Hash())
+				exec.rejected = &execmodule.RejectedHeaders{Hashes: reportedHashes, ParentHash: tc.rejected.ParentHash}
+				badHashes = append(badHashes, failedHash)
 			}
 
 			err := e.execDownloadedBatch(t.Context(), block, requested)
