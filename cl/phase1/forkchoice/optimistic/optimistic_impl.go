@@ -17,6 +17,7 @@
 package optimistic
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -32,90 +33,78 @@ func NewOptimisticStore() OptimisticStore {
 	return &optimisticStoreImpl{}
 }
 
+// opNode is a block in the store. A node that is not optimistic links an imported block to its
+// optimistic parent, so that a walk from a VALID descendant reaches the optimistic ancestors.
 type opNode struct {
-	execBlockNum uint64
-	parent       common.Hash
-	children     []common.Hash
+	parent     common.Hash
+	children   []common.Hash
+	optimistic bool
 }
 
 func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
 	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
 		return nil
 	}
-
-	root := blockRoot
-	parentRoot := block.ParentRoot
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-
-	if _, ok := impl.optimisticRoots.Load(root); ok {
-		// block already optimistically imported
-		return nil
-	}
-	blockNode := &opNode{
-		execBlockNum: block.Body.ExecutionPayload.BlockNumber,
-		parent:       parentRoot,
-		children:     []common.Hash{},
-	}
-	impl.optimisticRoots.Store(root, blockNode)
-
-	// check if parent is already in the store
-	// if _, ok := impl.optimisticRoots[parentRoot]; ok {
-	// 	impl.optimisticRoots[parentRoot].children = append(impl.optimisticRoots[parentRoot].children, root)
-	// }
-	if parent, ok := impl.optimisticRoots.Load(parentRoot); ok {
-		parent.(*opNode).children = append(parent.(*opNode).children, root)
-		impl.optimisticRoots.Store(parentRoot, parent)
-	}
+	impl.addLocked(blockRoot, block.ParentRoot, true)
 	return nil
 }
 
-func (impl *optimisticStoreImpl) ValidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
-	// When a block transitions from NOT_VALIDATED -> VALID, all ancestors of the block MUST also transition
-	// from NOT_VALIDATED -> VALID. Such a block and any previously NOT_VALIDATED ancestors are no longer considered "optimistically imported".
-	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
-		return nil
-	}
-	blockNum := block.Body.ExecutionPayload.BlockNumber
+func (impl *optimisticStoreImpl) AddImportedBlock(blockRoot, parentRoot common.Hash) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	impl.validateChainLocked(blockRoot)
-	// and try to clean up all nodes with block number less than blockNum
-	toRemoves := []common.Hash{}
-	// for root, node := range impl.optimisticRoots {
-	// 	if node.execBlockNum < blockNum {
-	// 		toRemoves = append(toRemoves, root)
-	// 	}
-	// }
-	// for _, root := range toRemoves {
-	// 	delete(impl.optimisticRoots, root)
-	// }
-	impl.optimisticRoots.Range(func(root, node any) bool {
-		if node.(*opNode).execBlockNum < blockNum {
-			toRemoves = append(toRemoves, root.(common.Hash))
-		}
-		return true
-	})
-	for _, root := range toRemoves {
-		impl.optimisticRoots.Delete(root)
+	if _, ok := impl.optimisticRoots.Load(parentRoot); ok {
+		impl.addLocked(blockRoot, parentRoot, false)
 	}
-	return nil
+}
+
+func (impl *optimisticStoreImpl) addLocked(root, parentRoot common.Hash, optimistic bool) {
+	if existing, ok := impl.optimisticRoots.Load(root); ok {
+		if node := existing.(*opNode); optimistic && !node.optimistic {
+			// IsOptimistic reads nodes without opMutex, so store a new node instead of changing it.
+			impl.optimisticRoots.Store(root, &opNode{parent: node.parent, children: node.children, optimistic: true})
+		}
+		return
+	}
+	impl.optimisticRoots.Store(root, &opNode{parent: parentRoot, children: []common.Hash{}, optimistic: optimistic})
+	if parent, ok := impl.optimisticRoots.Load(parentRoot); ok {
+		parent.(*opNode).children = append(parent.(*opNode).children, root)
+	}
 }
 
 func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	impl.validateChainLocked(blockRoot)
-}
-
-func (impl *optimisticStoreImpl) validateChainLocked(blockRoot common.Hash) {
 	for root := blockRoot; ; {
 		node, ok := impl.optimisticRoots.LoadAndDelete(root)
 		if !ok {
 			return
 		}
+		impl.removeLinksLocked(node.(*opNode).children)
 		root = node.(*opNode).parent
 	}
+}
+
+// removeLinksLocked removes the link nodes under a validated block, as no optimistic ancestor is left for them to reach.
+func (impl *optimisticStoreImpl) removeLinksLocked(children []common.Hash) {
+	for roots := slices.Clone(children); len(roots) > 0; roots = roots[1:] {
+		if node, ok := impl.optimisticRoots.Load(roots[0]); ok && !node.(*opNode).optimistic {
+			impl.optimisticRoots.Delete(roots[0])
+			roots = append(roots, node.(*opNode).children...)
+		}
+	}
+}
+
+func (impl *optimisticStoreImpl) PruneRoots(drop func(root common.Hash) bool) {
+	impl.opMutex.Lock()
+	defer impl.opMutex.Unlock()
+	impl.optimisticRoots.Range(func(root, _ any) bool {
+		if drop(root.(common.Hash)) {
+			impl.optimisticRoots.Delete(root)
+		}
+		return true
+	})
 }
 
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
@@ -126,7 +115,7 @@ func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *c
 	return nil
 }
 
-// InvalidateSubtree removes the block and its optimistic descendants.
+// InvalidateSubtree removes the block and its descendants in the store.
 func (impl *optimisticStoreImpl) InvalidateSubtree(blockRoot common.Hash) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
@@ -144,8 +133,6 @@ func (impl *optimisticStoreImpl) IsOptimistic(root common.Hash) bool {
 	if root == (common.Hash{}) {
 		return false
 	}
-	if _, ok := impl.optimisticRoots.Load(root); ok {
-		return true
-	}
-	return false
+	node, ok := impl.optimisticRoots.Load(root)
+	return ok && node.(*opNode).optimistic
 }

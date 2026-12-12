@@ -174,13 +174,8 @@ func TestInvalidPayloadKeepsAncestorsOfAnotherExecutionParent(t *testing.T) {
 
 func TestInvalidPayloadInvalidatesAncestorsDroppedFromOptimisticStore(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
-	sibling := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
-	sibling.Block.Slot = 9
-	sibling.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, 9}
-	sibling.Block.Body.ExecutionPayload.BlockNumber = 9
-	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, sibling.Block))
-	require.NoError(t, store.optimisticStore.ValidateBlock(common.Hash{9}, sibling.Block))
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	// The optimistic store is in memory, so after a restart it does not hold 2 and 3.
+	store.optimisticStore = optimistic.NewOptimisticStore()
 	newPayloadErr := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
 
 	require.NoError(t, store.invalidatePreGloasPayloadLocked(newPayloadErr, invalidChildOf3(store)))
@@ -188,6 +183,63 @@ func TestInvalidPayloadInvalidatesAncestorsDroppedFromOptimisticStore(t *testing
 	require.True(t, graph.invalid[common.Hash{2}])
 	require.True(t, graph.invalid[common.Hash{3}])
 	require.False(t, graph.invalid[common.Hash{1}])
+}
+
+func optimisticAncestorsTestBlock(store *ForkChoiceStore, slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+	block.Block.Slot = slot
+	block.Block.ParentRoot = parent
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, byte(slot)}
+	block.Block.Body.ExecutionPayload.BlockNumber = slot
+	return block
+}
+
+func TestOnNewFinalizedKeepsOptimisticRoots(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 (pruned from the fork graph) <- 5 (optimistic, finalized)
+	//   <- side 9 (optimistic, slot 2)
+	// No payload here has a VALID or INVALID verdict, so finality does not change their status.
+	finalized := optimisticAncestorsTestBlock(store, 5, common.Hash{4})
+	addInvalidAncestorsBlock(graph, common.Hash{5}, finalized)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{5}, finalized.Block))
+	side := optimisticAncestorsTestBlock(store, 2, common.Hash{1})
+	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
+
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{5}})
+
+	var optimisticRoots []common.Hash
+	for _, root := range []common.Hash{{2}, {3}, {5}, {9}} {
+		if store.optimisticStore.IsOptimistic(root) {
+			optimisticRoots = append(optimisticRoots, root)
+		}
+	}
+	require.Equal(t, []common.Hash{{2}, {3}, {5}, {9}}, optimisticRoots)
+}
+
+func TestOnNewFinalizedDropsOptimisticRootsOfConflictingForks(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 <- 5 (finalized)
+	//   <- side 9 (optimistic, slot 2) <- 10 (optimistic, slot 33)
+	parent := common.Hash{3}
+	for n := byte(4); n <= 5; n++ {
+		addInvalidAncestorsBlock(graph, common.Hash{n}, optimisticAncestorsTestBlock(store, uint64(n), parent))
+		parent = common.Hash{n}
+	}
+	side := optimisticAncestorsTestBlock(store, 2, common.Hash{1})
+	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
+	sideChild := optimisticAncestorsTestBlock(store, 33, common.Hash{9})
+	addInvalidAncestorsBlock(graph, common.Hash{10}, sideChild)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{10}, sideChild.Block))
+
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{5}})
+
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
+	// Above the finalized slot: dropped at a later finality.
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{10}))
 }
 
 func TestInvalidPayloadStopsAtValidatedAncestor(t *testing.T) {
@@ -362,4 +414,34 @@ func TestPreGloasHeadIgnoresVotesForInvalidatedBlocks(t *testing.T) {
 	require.Equal(t, a1, head.Root)
 	require.Equal(t, uint64(64), f.weights[a])
 	require.Equal(t, uint64(32), f.weights[b])
+}
+
+// A side root that never gets a verdict must not make the resolution of a payload chain quadratic.
+func TestValidPayloadChainResolutionIsLinearWithStaleSideRoot(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	// side 9 (optimistic, slot 1, no verdict) and 1 <- 2 <- 3 <- 16 <- ... <- 16+n-1, all optimistic and tracked
+	side := optimisticAncestorsTestBlock(store, 1, common.Hash{})
+	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
+	const n = 64
+	parent := common.Hash{3}
+	var payload *cltypes.Eth1Block
+	for i := range n {
+		root := common.Hash{byte(16 + i)}
+		block := optimisticAncestorsTestBlock(store, uint64(4+i), parent)
+		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xf, byte(i)}
+		block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xf, byte(i - 1)}
+		addInvalidAncestorsBlock(graph, root, block)
+		require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+		store.trackOptimisticPayloadLocked(root, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
+		parent, payload = root, block.Block.Body.ExecutionPayload
+	}
+
+	graph.getHeaderCalls = 0
+	store.validateOptimisticPayloadChainLocked(payload)
+
+	require.LessOrEqual(t, graph.getHeaderCalls, n)
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	require.False(t, store.optimisticStore.IsOptimistic(parent))
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
 }
