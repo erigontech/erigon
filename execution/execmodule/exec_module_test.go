@@ -36,6 +36,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -2148,7 +2149,7 @@ func TestAssembleBlockWithWithdrawalRequest(t *testing.T) {
 			continue
 		}
 		requestData := req[1:]
-		require.Equal(t, types.WithdrawalRequestDataLen, len(requestData))
+		require.Len(t, requestData, solid.SizeWithdrawalRequest)
 
 		gotPubkey := requestData[20:68]
 		require.Equal(t, pubkey[:], gotPubkey,

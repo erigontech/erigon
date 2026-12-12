@@ -306,6 +306,17 @@ var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
 )
 
+// EIP-8483 - The validator and builder PQ registration addresses. They are
+// provisional: the EIP-7997 factory deploys the current init code there, so
+// they change with it.
+var ValidatorPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
+)
+
+var BuilderPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
+)
+
 // See EIP-7840: Add blob schedule to EL config files
 type BlobConfig struct {
 	BaseFeeUpdateFraction uint64 `json:"baseFeeUpdateFraction"`

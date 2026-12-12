@@ -115,6 +115,10 @@ type Config struct {
 	// (Optional) EIP-8282: The Builder Exit Addresses
 	BuilderExitContract *common.Address `json:"builderExitContractAddress,omitempty"`
 
+	// (Optional) EIP-8483: The validator and builder PQ registration addresses
+	ValidatorPQRegistrationContract *common.Address `json:"validatorPQRegistrationContractAddress,omitempty"`
+	BuilderPQRegistrationContract   *common.Address `json:"builderPQRegistrationContractAddress,omitempty"`
+
 	DefaultBlockGasLimit *uint64 `json:"defaultBlockGasLimit,omitempty"`
 
 	// Various rules engines
@@ -499,6 +503,10 @@ func (c *Config) SecondsPerSlot() uint64 {
 
 func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	contracts := map[string]accounts.Address{}
+	if c.IsBogota(time) {
+		contracts["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetBuilderPQRegistrationContract()
+		contracts["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetValidatorPQRegistrationContract()
+	}
 	if c.IsAmsterdam(time) {
 		contracts["BUILDER_DEPOSIT_CONTRACT_ADDRESS"] = c.GetBuilderDepositContract()
 		contracts["BUILDER_EXIT_CONTRACT_ADDRESS"] = c.GetBuilderExitContract()
@@ -515,40 +523,47 @@ func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	return contracts
 }
 
+func configuredContractAddress(override *common.Address, fallback accounts.Address) accounts.Address {
+	if override != nil {
+		return accounts.InternAddress(*override)
+	}
+	return fallback
+}
+
 // GetWithdrawalRequestContract returns the configured EIP-7002 withdrawal request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetWithdrawalRequestContract() accounts.Address {
-	if c.WithdrawalRequestContract != nil {
-		return accounts.InternAddress(*c.WithdrawalRequestContract)
-	}
-	return params.WithdrawalRequestAddress
+	return configuredContractAddress(c.WithdrawalRequestContract, params.WithdrawalRequestAddress)
 }
 
 // GetConsolidationRequestContract returns the configured EIP-7251 consolidation request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetConsolidationRequestContract() accounts.Address {
-	if c.ConsolidationRequestContract != nil {
-		return accounts.InternAddress(*c.ConsolidationRequestContract)
-	}
-	return params.ConsolidationRequestAddress
+	return configuredContractAddress(c.ConsolidationRequestContract, params.ConsolidationRequestAddress)
 }
 
 // GetBuilderDepositContract returns the configured EIP-8282 builder deposit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderDepositContract() accounts.Address {
-	if c.BuilderDepositContract != nil {
-		return accounts.InternAddress(*c.BuilderDepositContract)
-	}
-	return params.BuilderDepositAddress
+	return configuredContractAddress(c.BuilderDepositContract, params.BuilderDepositAddress)
 }
 
 // GetBuilderExitContract returns the configured EIP-8282 builder exit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderExitContract() accounts.Address {
-	if c.BuilderExitContract != nil {
-		return accounts.InternAddress(*c.BuilderExitContract)
-	}
-	return params.BuilderExitAddress
+	return configuredContractAddress(c.BuilderExitContract, params.BuilderExitAddress)
+}
+
+// GetValidatorPQRegistrationContract returns the configured EIP-8483 validator PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetValidatorPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.ValidatorPQRegistrationContract, params.ValidatorPQRegistrationAddress)
+}
+
+// GetBuilderPQRegistrationContract returns the configured EIP-8483 builder PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetBuilderPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.BuilderPQRegistrationContract, params.BuilderPQRegistrationAddress)
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported
@@ -582,10 +597,10 @@ func (c *Config) CheckCompatible(newcfg *Config, height, headTime uint64) *Confi
 	case timeErr == nil:
 		return blockErr
 	default:
-		blockErr.WhatTime = timeErr.WhatTime
-		blockErr.StoredTime, blockErr.NewTime = timeErr.StoredTime, timeErr.NewTime
-		blockErr.RewindToTime = timeErr.RewindToTime
-		return blockErr
+		timeErr.What = blockErr.What
+		timeErr.StoredConfig, timeErr.NewConfig = blockErr.StoredConfig, blockErr.NewConfig
+		timeErr.RewindTo = blockErr.RewindTo
+		return timeErr
 	}
 }
 
@@ -643,11 +658,13 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 	}
 }
 
-// SameTimestampForks reports whether every time-based fork is scheduled identically.
-func (c *Config) SameTimestampForks(newcfg *Config) bool {
-	return slices.EqualFunc(c.forkTimestamps(), newcfg.forkTimestamps(), func(a, b forkTimestamp) bool {
+// SameTimestampRules reports whether the fork timestamps match. If Bogota is scheduled,
+// the validator and builder PQ registration addresses must also match after applying defaults.
+func (c *Config) SameTimestampRules(newcfg *Config) bool {
+	sameForkTimes := slices.EqualFunc(c.forkTimestamps(), newcfg.forkTimestamps(), func(a, b forkTimestamp) bool {
 		return numEqual(a.timestamp, b.timestamp)
 	})
+	return sameForkTimes && (c.BogotaTime == nil || c.bogotaRuleMismatch(newcfg) == nil)
 }
 
 // CheckConfigForkOrder rejects missing predecessors and reversed activation schedules.
@@ -776,6 +793,26 @@ func (c *Config) checkCompatibleTimestamps(newcfg *Config, headTime uint64) *Con
 			return newTimestampCompatError(f.what, f.timestamp, newTimes[i].timestamp)
 		}
 	}
+	if c.IsBogota(headTime) || newcfg.IsBogota(headTime) {
+		return c.bogotaRuleMismatch(newcfg)
+	}
+	return nil
+}
+
+func (c *Config) bogotaRuleMismatch(newcfg *Config) *ConfigCompatError {
+	for _, contract := range []struct {
+		name         string
+		stored, next accounts.Address
+	}{
+		{"EIP-8483 validator PQ registration contract", c.GetValidatorPQRegistrationContract(), newcfg.GetValidatorPQRegistrationContract()},
+		{"EIP-8483 builder PQ registration contract", c.GetBuilderPQRegistrationContract(), newcfg.GetBuilderPQRegistrationContract()},
+	} {
+		if contract.stored != contract.next {
+			err := newTimestampCompatError(contract.name, c.BogotaTime, newcfg.BogotaTime)
+			err.storedAddress, err.newAddress = contract.stored, contract.next
+			return err
+		}
+	}
 	return nil
 }
 
@@ -804,19 +841,23 @@ func uint256Equal(x, y *uint256.Int) bool {
 // error can carry a conflict on each, and correcting only one still leaves the node
 // on an incompatible schedule.
 type ConfigCompatError struct {
-	// What names the conflicting block-based fork, empty when only timestamps conflict.
+	// What names the conflicting block-based rule, if any.
 	What string
 	// block numbers of the stored and new configurations, for a block-based fork
 	StoredConfig, NewConfig *uint64
 	// the block number to which the local chain must be rewound to correct the error
 	RewindTo uint64
 
-	// WhatTime names the conflicting time-based fork, empty when only blocks conflict.
+	// WhatTime names the conflicting time-based rule, if any. This can be a fork
+	// timestamp or a contract address.
 	WhatTime string
-	// timestamps of the stored and new configurations, for a time-based fork
+	// Fork activation times in the stored and proposed configs. These can match
+	// when the contract addresses differ.
 	StoredTime, NewTime *uint64
 	// the timestamp to which the local chain must be rewound to correct the error
 	RewindToTime uint64
+	// Effective contract addresses in the stored and proposed configs, if they conflict.
+	storedAddress, newAddress accounts.Address
 }
 
 func newCompatError(what string, storedblock, newblock *uint64) *ConfigCompatError {
@@ -877,8 +918,14 @@ func (err *ConfigCompatError) Error() string {
 		return blockMessage
 	}
 
-	timeMessage := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
-		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
+	var have, want string
+	if err.storedAddress.IsNil() {
+		have, want = "timestamp "+uint64PtrStr(err.StoredTime), "timestamp "+uint64PtrStr(err.NewTime)
+	} else {
+		have, want = err.storedAddress.String(), err.newAddress.String()
+	}
+	timeMessage := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto timestamp %d)",
+		err.WhatTime, have, want, err.RewindToTime)
 	if err.HasBlockConflict() {
 		return blockMessage + "; " + timeMessage
 	}
@@ -888,7 +935,7 @@ func (err *ConfigCompatError) Error() string {
 // HasBlockConflict reports whether a block-based fork conflicts.
 func (err *ConfigCompatError) HasBlockConflict() bool { return err.What != "" }
 
-// HasTimestampConflict reports whether a time-based fork conflicts. A fork activating at
+// HasTimestampConflict reports whether a time-based rule conflicts. A fork activating at
 // timestamp 0 or 1 rewinds to 0, so a zero rewind target cannot stand in for "no conflict".
 func (err *ConfigCompatError) HasTimestampConflict() bool { return err.WhatTime != "" }
 

@@ -230,6 +230,57 @@ func TestCommitGenesisBlockWithOverrideKeepStoredChainConfig(t *testing.T) {
 	}
 }
 
+func TestCommitGenesisBlockPQRegistrationContractChange(t *testing.T) {
+	const (
+		genesisTime = 99
+		headTime    = genesisTime + 1
+	)
+	override := common.Address{1}
+	defaultValidator := chain.AllProtocolChanges.GetValidatorPQRegistrationContract().Value()
+	defaultBuilder := chain.AllProtocolChanges.GetBuilderPQRegistrationContract().Value()
+	for _, tc := range []struct {
+		name               string
+		bogotaTime         *uint64
+		validator, builder *common.Address
+		withoutHead        bool
+		wantConflict       string
+	}{
+		{name: "validator at activation", bogotaTime: common.NewUint64(headTime), validator: &override, wantConflict: "EIP-8483 validator PQ registration contract"},
+		{name: "builder active since genesis", bogotaTime: common.NewUint64(genesisTime), builder: &override, wantConflict: "EIP-8483 builder PQ registration contract"},
+		{name: "validator and builder swapped", bogotaTime: common.NewUint64(headTime), validator: &defaultBuilder, builder: &defaultValidator, wantConflict: "EIP-8483 validator PQ registration contract"},
+		{name: "before activation", bogotaTime: common.NewUint64(headTime + 1), validator: &override},
+		{name: "explicit defaults", bogotaTime: common.NewUint64(headTime), validator: &defaultValidator, builder: &defaultBuilder, withoutHead: true},
+		{name: "unscheduled", builder: &override, withoutHead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := chain.AllProtocolChanges.Copy()
+			stored.BogotaTime = tc.bogotaTime
+			genesis := testGenesis(stored)
+			genesis.Timestamp = genesisTime
+			db := dbWithGenesisAtHeightOne(t, genesis)
+			if tc.withoutHead {
+				dropHeadHeader(t, db)
+			}
+
+			next := stored.Copy()
+			next.ValidatorPQRegistrationContract = tc.validator
+			next.BuilderPQRegistrationContract = tc.builder
+			genesis.Config = next
+			_, err := commitGenesis(t, db, genesis, "")
+			if tc.wantConflict == "" {
+				require.NoError(t, err)
+				require.Equal(t, next, readStoredChainConfig(t, db))
+				return
+			}
+			var conflict *chain.ConfigCompatError
+			require.ErrorAs(t, err, &conflict)
+			require.Equal(t, tc.wantConflict, conflict.WhatTime)
+			require.Equal(t, *tc.bogotaTime-1, conflict.RewindToTime)
+			require.Equal(t, stored, readStoredChainConfig(t, db))
+		})
+	}
+}
+
 func TestCommitGenesisBlockRejectsChainIDChange(t *testing.T) {
 	genesis := &types.Genesis{
 		Config: &chain.Config{
