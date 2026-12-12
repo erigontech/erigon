@@ -210,20 +210,18 @@ func TestEngineApiCatchupCrashRecovery(t *testing.T) {
 
 					if committedCycles > 0 {
 						for _, recovery := range []struct {
-							point execmodule.StateTransitionPoint
-							cycle int
+							point   execmodule.StateTransitionPoint
+							cycle   int
+							commits int
 						}{
-							{execmodule.StateTransitionStartupCommitReady, 2},
-							{execmodule.StateTransitionStartupCommitComplete, 1},
+							{point: execmodule.StateTransitionStartupCommitReady, cycle: 2, commits: 1},
+							{point: execmodule.StateTransitionStartupCommitComplete, cycle: 1, commits: 1},
 						} {
 							killAtUnwindBoundary(t, crashRecoveryRequest{
 								Genesis: genesis, CoinbaseKey: crypto.FromECDSA(key), DataDir: request.DataDir,
 								Point: recovery.point, StartupCycle: recovery.cycle,
 							})
-							committedCycles += recovery.cycle
-							if recovery.point == execmodule.StateTransitionStartupCommitReady {
-								committedCycles--
-							}
+							committedCycles += recovery.commits
 							assertCheckpoint(t, request.DataDir, committedCycles)
 						}
 					}

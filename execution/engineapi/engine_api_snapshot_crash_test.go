@@ -476,20 +476,8 @@ func runSnapshotCrashChild(t *testing.T) {
 			stopPruning()
 			require.ErrorIs(t, <-pruneError, context.Canceled)
 			pruneError = nil
-			// Prune step 0 synchronously before allowing the merge to publish.
-			// Otherwise MDBX copies could hide missing snapshot data on restart.
-			for {
-				_, err := eat.ExecutionModule.Prune(ctx)
-				require.NoError(t, err)
-				complete := true
-				for _, count := range snapshotCrashTableCounts(t, eat.ChainDB) {
-					complete = complete && count == 0
-				}
-				if complete {
-					break
-				}
-				require.NoError(t, common.Sleep(ctx, 100*time.Millisecond))
-			}
+			// MDBX copies could hide missing snapshot data on restart.
+			pruneFirstSnapshotStep(ctx, t, eat)
 			eat.ExecutionModule.Drain()
 			close(mergeAllowed)
 		case err := <-response:
@@ -506,6 +494,22 @@ func runSnapshotCrashChild(t *testing.T) {
 		}
 	}
 	waitForCrashKill(t, ctx, request.ControlAddress, request.Deadline, int(request.Boundary))
+}
+
+func pruneFirstSnapshotStep(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+	t.Helper()
+	for {
+		_, err := eat.ExecutionModule.Prune(ctx)
+		require.NoError(t, err)
+		complete := true
+		for _, count := range snapshotCrashTableCounts(t, eat.ChainDB) {
+			complete = complete && count == 0
+		}
+		if complete {
+			return
+		}
+		require.NoError(t, common.Sleep(ctx, 100*time.Millisecond))
+	}
 }
 
 func isMergeCrashWindow(point state.MaintenancePoint) bool {

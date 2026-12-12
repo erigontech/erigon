@@ -146,56 +146,17 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 			cases = append(cases, scheduleCase{name: fmt.Sprintf("seed_%d", caseSeed), schedule: generatedReorgSchedule(caseSeed)})
 		}
 	}
-	var branches []reorgReference
-	var address common.Address
+
 	const prefixPokes, suffixPokes = 48, 24
 	const forkIndex = prefixPokes + 1 // payload index: block 1, deployment, then pokes
-	require.Greater(t, prefixPokes, snapshotCrashReorgDepth, "the shared prefix must be eligible for snapshots")
-	require.Less(t, suffixPokes, snapshotCrashReorgDepth, "every generated reorg must fit inside the retained window")
 	genesis, key, err := engineapitester.DefaultEngineApiTesterGenesis()
 	require.NoError(t, err)
 	base := engineapitester.EngineApiTesterInitArgs{
 		Genesis: genesis, CoinbaseKey: key, NoEmptyBlock1: true,
 		EthConfigTweaker: configureCrashRecovery,
 	}
-	for branch := range 3 {
-		args := base
-		args.Logger, args.DataDir = testlog.Logger(t, log.LvlError), newSmallStepDataDir(t)
-		eat, err := engineapitester.InitialiseEngineApiTester(t.Context(), args)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, eat.Close()) })
-		empty, err := eat.MockCl.BuildCanonicalBlock(t.Context())
-		require.NoError(t, err)
-		payloads, addr, churn, sums := buildChurnChain(t.Context(), t, eat, prefixPokes, func(k int) int64 { return int64(k) })
-		if branch == 0 {
-			address = addr
-		} else {
-			require.Equal(t, address, addr)
-		}
-		ref := reorgReference{
-			payloads: append([]*engineapitester.MockClPayload{empty}, payloads...),
-			sums:     append([]*big.Int{nil}, sums...),
-			states:   make(map[common.Hash]crashRecoveryState),
-		}
-		if branch > 0 {
-			require.Equal(t, branches[0].payloads[forkIndex].ExecutionPayload.BlockHash, ref.payloads[forkIndex].ExecutionPayload.BlockHash)
-		}
-		for k := 0; k <= suffixPokes; k++ {
-			eat.ExecutionModule.Drain()
-			head := ref.payloads[len(ref.payloads)-1]
-			ref.states[head.ExecutionPayload.BlockHash] = readCrashRecoveryState(t, eat.ChainDB)
-			if k == suffixPokes {
-				break
-			}
-			next, nextSums := churnAndAssert(t.Context(), t, eat, churn, 1, func(int) int64 { return int64(branch*1_000 + prefixPokes + k) })
-			ref.payloads = append(ref.payloads, next...)
-			ref.sums = append(ref.sums, nextSums...)
-		}
-		ref.blocks, err = decodeCrashRecoveryBlocks(readCrashRecoveryBlocks(t, eat.ChainDB, ref.payloads))
-		require.NoError(t, err)
-		require.NoError(t, eat.Close())
-		branches = append(branches, ref)
-	}
+	branches, address := buildReorgReferences(t, base, prefixPokes, suffixPokes)
+
 	// Rewinding to the common ancestor leaves every discarded transaction eligible
 	// for inclusion again because the new head has no competing transactions.
 	cases = append(cases, scheduleCase{
@@ -234,9 +195,10 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 			selectHead := func(nextBranch, nextHeadIndex int) {
 				ref := branches[nextBranch]
 				payload := ref.payloads[nextHeadIndex]
-				previous := branches[branch].payloads[headIndex]
+				previousHash := branches[branch].payloads[headIndex].ExecutionPayload.BlockHash
+				nextHash := payload.ExecutionPayload.BlockHash
 				var stream remoteproto.KV_StateChangesClient
-				if initialized && previous.ExecutionPayload.BlockHash != payload.ExecutionPayload.BlockHash {
+				if initialized && previousHash != nextHash {
 					streamCtx, cancel := context.WithTimeout(ctx, time.Minute)
 					defer cancel()
 					stream, err = eat.StateChangesClient.StateChanges(streamCtx, &remoteproto.StateChangeRequest{WithStorage: true})
@@ -249,9 +211,7 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 				eat.ExecutionModule.Drain()
 				if stream != nil {
 					unwound := nextHeadIndex < headIndex || (nextBranch != branch && headIndex > forkIndex)
-					assertReorgStateChanges(t, stream,
-						branches[branch].states[previous.ExecutionPayload.BlockHash],
-						ref.states[payload.ExecutionPayload.BlockHash], payload.ExecutionPayload.BlockHash, unwound)
+					assertReorgStateChanges(t, stream, branches[branch].states[previousHash], ref.states[nextHash], nextHash, unwound)
 				}
 				if slot := payload.ExecutionPayload.SlotNumber; slot != nil {
 					eat.MockCl.State().SlotNumber = max(eat.MockCl.State().SlotNumber, uint64(*slot)+1)
@@ -259,14 +219,15 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 				branch, headIndex = nextBranch, nextHeadIndex
 				initialized = true
 			}
-			check := func() {
+			assertHeadMatchesReference := func() {
 				t.Helper()
 				ref := branches[branch]
+				head := ref.payloads[headIndex]
 				churn, err := contracts.NewStateChurn(address, eat.ContractBackend)
 				require.NoError(t, err)
-				assertChurnState(ctx, t, eat, churn, ref.payloads[headIndex], ref.sums[headIndex])
+				assertChurnState(ctx, t, eat, churn, head, ref.sums[headIndex])
 				require.NoError(t, eat.ChainDB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-					assertEquivalentCrashRecoveryState(t, ref.states[ref.payloads[headIndex].ExecutionPayload.BlockHash], readCrashRecoveryTx(t, tx))
+					assertEquivalentCrashRecoveryState(t, ref.states[head.ExecutionPayload.BlockHash], readCrashRecoveryTx(t, tx))
 					return nil
 				}))
 			}
@@ -277,22 +238,26 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 				batched := stagedsync.BatchedBlockCountForTest() > batchedBefore
 				require.Equal(t, dbg.BatchCommitments, batched, "cross-block commitment during initial catch-up")
 			}
-			check()
+			assertHeadMatchesReference()
 			for i := 0; i+1 < len(schedule); i += 2 {
 				op, target := schedule[i]%opCount, int(schedule[i+1])
 				t.Logf("step=%d op=%s target=%d branch=%d height=%d schedule=%x", i/2, opNames[op], target, branch, headIndex+1, schedule)
 				switch op {
 				case opExtend:
-					selectHead(branch, min(headIndex+1+target%suffixPokes, len(branches[branch].payloads)-1))
+					blocks := 1 + target%suffixPokes
+					tipIndex := len(branches[branch].payloads) - 1
+					selectHead(branch, min(headIndex+blocks, tipIndex))
 				case opSelectBranch:
-					// The remainder selects the branch. The quotient selects the
-					// distance from the fork, wrapping back to the common ancestor
-					// after the tip.
-					selectHead(target%len(branches), forkIndex+(target/len(branches))%(suffixPokes+1))
+					// Offsets wrap back to the common ancestor after the tip.
+					nextBranch := target % len(branches)
+					offset := (target / len(branches)) % (suffixPokes + 1)
+					selectHead(nextBranch, forkIndex+offset)
 				case opBounce:
 					previousBranch, previousHeadIndex := branch, headIndex
-					selectHead((branch+1)%len(branches), forkIndex+target%(suffixPokes+1))
-					check()
+					nextBranch := (branch + 1) % len(branches)
+					offset := target % (suffixPokes + 1)
+					selectHead(nextBranch, forkIndex+offset)
+					assertHeadMatchesReference()
 					selectHead(previousBranch, previousHeadIndex)
 				case opRestart:
 					// A clean restart lets all domains finish the step. Closing the
@@ -329,7 +294,7 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					require.NoError(t, eat.MockCl.UpdateForkChoice(ctx, branches[branch].payloads[headIndex]))
 					eat.ExecutionModule.Drain()
 				}
-				check()
+				assertHeadMatchesReference()
 			}
 			churn, err := contracts.NewStateChurn(address, eat.ContractBackend)
 			require.NoError(t, err)
@@ -341,6 +306,54 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func buildReorgReferences(t *testing.T, base engineapitester.EngineApiTesterInitArgs, prefixPokes, suffixPokes int) ([]reorgReference, common.Address) {
+	t.Helper()
+	require.Greater(t, prefixPokes, snapshotCrashReorgDepth, "the shared prefix must be eligible for snapshots")
+	require.Less(t, suffixPokes, snapshotCrashReorgDepth, "every generated reorg must fit inside the retained window")
+
+	var branches []reorgReference
+	var address common.Address
+	var forkHash common.Hash
+	for branch := range 3 {
+		args := base
+		args.Logger, args.DataDir = testlog.Logger(t, log.LvlError), newSmallStepDataDir(t)
+		eat, err := engineapitester.InitialiseEngineApiTester(t.Context(), args)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, eat.Close()) })
+		empty, err := eat.MockCl.BuildCanonicalBlock(t.Context())
+		require.NoError(t, err)
+		payloads, addr, churn, sums := buildChurnChain(t.Context(), t, eat, prefixPokes, func(k int) int64 { return int64(k) })
+		prefixHash := payloads[len(payloads)-1].ExecutionPayload.BlockHash
+		if branch == 0 {
+			address, forkHash = addr, prefixHash
+		} else {
+			require.Equal(t, address, addr)
+			require.Equal(t, forkHash, prefixHash)
+		}
+		ref := reorgReference{
+			payloads: append([]*engineapitester.MockClPayload{empty}, payloads...),
+			sums:     append([]*big.Int{nil}, sums...),
+			states:   make(map[common.Hash]crashRecoveryState),
+		}
+		for k := 0; k <= suffixPokes; k++ {
+			eat.ExecutionModule.Drain()
+			head := ref.payloads[len(ref.payloads)-1]
+			ref.states[head.ExecutionPayload.BlockHash] = readCrashRecoveryState(t, eat.ChainDB)
+			if k == suffixPokes {
+				break
+			}
+			next, nextSums := churnAndAssert(t.Context(), t, eat, churn, 1, func(int) int64 { return int64(branch*1_000 + prefixPokes + k) })
+			ref.payloads = append(ref.payloads, next...)
+			ref.sums = append(ref.sums, nextSums...)
+		}
+		ref.blocks, err = decodeCrashRecoveryBlocks(readCrashRecoveryBlocks(t, eat.ChainDB, ref.payloads))
+		require.NoError(t, err)
+		require.NoError(t, eat.Close())
+		branches = append(branches, ref)
+	}
+	return branches, address
 }
 
 func payloadTransactionHashes(t *testing.T, payloads []*engineapitester.MockClPayload) []common.Hash {

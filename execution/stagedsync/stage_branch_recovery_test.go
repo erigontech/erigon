@@ -85,7 +85,7 @@ func TestStagedSyncBranchRecovery(t *testing.T) {
 			if tc.badAt != 0 {
 				branch = corruptRecoveryBranch(branch, tc.badAt)
 				validBranchEnd = tc.badAt - 1
-				rejected = branch[tc.badAt-1:]
+				rejected = branch[validBranchEnd:]
 				require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), branch[:prefix]))
 			} else {
 				require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), branch))
@@ -113,9 +113,10 @@ func TestStagedSyncBranchRecovery(t *testing.T) {
 			if tc.badAt != 0 {
 				_, err = m.Sync.Run(domains, tx, false, false)
 				require.ErrorIs(t, err, rules.ErrInvalidBlock)
-				require.NotNil(t, m.Sync.PrevUnwindPoint(), "rejection must execute a staged unwind")
-				require.Less(t, *m.Sync.PrevUnwindPoint(), uint64(tc.badAt))
-				assertRecoveryUnwind(t, tx, *m.Sync.PrevUnwindPoint())
+				unwindPoint := m.Sync.PrevUnwindPoint()
+				require.NotNil(t, unwindPoint, "rejection must execute a staged unwind")
+				require.Less(t, *unwindPoint, uint64(tc.badAt))
+				assertRecoveryUnwind(t, tx, *unwindPoint)
 				assertRecoveryHeaders(t, m, tx, valid, rejected)
 				// Failed execution is not flushed. Keep the stage unwind's metadata
 				// in the caller-owned transaction while discarding its state batch.
@@ -313,18 +314,19 @@ func downloadRecoveryBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, 
 	t.Helper()
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, block := range blocks {
-			if rawdb.ReadHeader(tx, block.Hash(), block.NumberU64()) == nil {
-				require.NoError(t, rawdb.WriteBlock(tx, block))
-				parentTD, err := rawdb.ReadTd(tx, block.ParentHash(), block.NumberU64()-1)
+			if rawdb.ReadHeader(tx, block.Hash(), block.NumberU64()) != nil {
+				continue
+			}
+			require.NoError(t, rawdb.WriteBlock(tx, block))
+			parentTD, err := rawdb.ReadTd(tx, block.ParentHash(), block.NumberU64()-1)
+			require.NoError(t, err)
+			require.NotNil(t, parentTD)
+			td := new(uint256.Int).Add(parentTD, &block.HeaderNoCopy().Difficulty)
+			require.NoError(t, rawdb.WriteTd(tx, block.Hash(), block.NumberU64(), *td))
+			if bal := block.BlockAccessListSidecar(); bal != nil {
+				encoded, err := bal.Bytes()
 				require.NoError(t, err)
-				require.NotNil(t, parentTD)
-				td := new(uint256.Int).Add(parentTD, &block.HeaderNoCopy().Difficulty)
-				require.NoError(t, rawdb.WriteTd(tx, block.Hash(), block.NumberU64(), *td))
-				if bal := block.BlockAccessListSidecar(); bal != nil {
-					encoded, err := bal.Bytes()
-					require.NoError(t, err)
-					require.NoError(t, rawdb.WriteBlockAccessListBytes(tx, block.Hash(), block.NumberU64(), encoded))
-				}
+				require.NoError(t, rawdb.WriteBlockAccessListBytes(tx, block.Hash(), block.NumberU64(), encoded))
 			}
 		}
 		return nil

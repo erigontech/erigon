@@ -152,6 +152,13 @@ def run(enclave):
 
     def partition(groups):
         nonlocal partitioned
+        rule = {
+            "name": "reorg-test",
+            "groups": [{"node-index": group, "client-type": ["execution", "beacon"]} for group in groups],
+            "scope": ["el_p2p", "cl_p2p"],
+            "symmetric": True,
+        }
+        payload = {"partitions": [rule]}
         with ExitStack() as resume:
             # Disruptoor clears old rules before installing replacements. Pause
             # beacon clients during that gap, keeping their network namespaces alive.
@@ -162,11 +169,7 @@ def run(enclave):
                 for container in containers:
                     docker("pause", container)
                     resume.callback(docker, "unpause", container)
-            retry("install network partition", lambda: request(disruptoor + "/v1/state", {"partitions": [{
-                "name": "reorg-test", "groups": [
-                    {"node-index": group, "client-type": ["execution", "beacon"]} for group in groups
-                ], "scope": ["el_p2p", "cl_p2p"], "symmetric": True,
-            }]}, "PUT"))
+            retry("install network partition", lambda: request(disruptoor + "/v1/state", payload, "PUT"))
             partitioned = True
 
     stopped_validators = set()
@@ -202,37 +205,34 @@ def run(enclave):
                 return None
             return heads
 
-        before = wait("two live branches with transactions", split_heads, timeout=1200)
-        height = before[0]["number"]
-        branch_a, branch_b = before[branch_a_node-1]["hash"], before[branch_b_node-1]["hash"]
+        split_blocks = wait("two live branches with transactions", split_heads, timeout=1200)
+        height = split_blocks[0]["number"]
+        branch_a_hash = split_blocks[branch_a_node-1]["hash"]
+        branch_b_hash = split_blocks[branch_b_node-1]["hash"]
         partition([[branch_a_node, 2, 6], [branch_b_node, 4, witness]])
-        wait("witness switches from A to B", lambda: block(witness, height)["hash"] == branch_b)
-        print(json.dumps({"phase": "A_to_B", "height": height, "old": branch_a, "new": branch_b}), flush=True)
+        wait("witness switches from A to B", lambda: block(witness, height)["hash"] == branch_b_hash)
+        print(json.dumps({"phase": "A_to_B", "height": height, "old": branch_a_hash, "new": branch_b_hash}), flush=True)
 
         for node in (2, 6):
             validators(node, True)
-        wait("A has greater fork-choice weight than B", lambda: branch_weight(branch_a_node, branch_a) > branch_weight(witness, branch_b))
+        wait("A has greater fork-choice weight than B",
+             lambda: branch_weight(branch_a_node, branch_a_hash) > branch_weight(witness, branch_b_hash))
         partition([left, right])
-        wait("witness returns from B to A", lambda: block(witness, height)["hash"] == branch_a)
-        assert retry("read branch A", lambda: block(branch_a_node, height))["hash"] == branch_a, "A's original branch was lost"
-        assert retry("read branch B", lambda: block(branch_b_node, height))["hash"] == branch_b, "B's original branch was lost"
-        print(json.dumps({"phase": "B_to_A", "height": height, "old": branch_b, "new": branch_a}), flush=True)
+        wait("witness returns from B to A", lambda: block(witness, height)["hash"] == branch_a_hash)
+        block_a = retry("read branch A", lambda: block(branch_a_node, height))
+        assert block_a["hash"] == branch_a_hash, "A's original branch was lost"
+        block_b = retry("read branch B", lambda: block(branch_b_node, height))
+        assert block_b["hash"] == branch_b_hash, "B's original branch was lost"
+        print(json.dumps({"phase": "B_to_A", "height": height, "old": branch_b_hash, "new": branch_a_hash}), flush=True)
     finally:
         retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
         for node in list(stopped_validators):
             validators(node, True)
 
-    def check_restored_branch(through_height):
-        blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
-        for node, header in zip(node_ids, blocks, strict=True):
-            assert header["hash"] == branch_a, (
-                f"node {node} lost the restored branch at {height}: {header['hash']} != {branch_a}"
-            )
-        check_state(blocks)
-
+    def check_discarded_transactions(tx_hashes, through_height):
         missing_receipts = set()
         receipts_by_block = {}
-        for tx_hash in before[branch_b_node-1]["transactions"]:
+        for tx_hash in tx_hashes:
             receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
             if receipt is None:
                 missing_receipts.add(tx_hash)
@@ -266,6 +266,15 @@ def run(enclave):
                 canonical = retry(f"canonical block {number}", lambda: block(branch_a_node, hex(number)))
                 for tx_hash in canonical["transactions"]:
                     assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
+
+    def check_restored_branch(through_height):
+        blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
+        for node, header in zip(node_ids, blocks, strict=True):
+            assert header["hash"] == branch_a_hash, (
+                f"node {node} lost the restored branch at {height}: {header['hash']} != {branch_a_hash}"
+            )
+        check_state(blocks)
+        check_discarded_transactions(split_blocks[branch_b_node-1]["transactions"], through_height)
 
     healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
     healed_height = int(healed[0]["number"], 16)
