@@ -354,15 +354,44 @@ type VersionMap struct {
 	absentAccountHook func()
 }
 
+// supersededByFrontier reports whether a floor cell written by tx txIdx at incarnation inc has been
+// superseded by a later run of that tx — a higher incarnation has since been flushed (R12) — so a
+// read must skip it and fall through, as if the stale cell were not there. The frontier is the
+// per-tx high-water incarnation (writeStamps.hw), maintained at flush: R13, only flush mutates the
+// map. With no stamps installed (RPC single-shot, tests) nothing is superseded.
+func (vm *VersionMap) supersededByFrontier(txIdx int, inc Incarnation) bool {
+	st := vm.stamps
+	if st == nil {
+		return false
+	}
+	s := txIdx + 1
+	if s < 0 || s >= len(st.hw) {
+		return false
+	}
+	return inc < Incarnation(st.hw[s].Load())
+}
+
 type writeStamps struct {
 	n        int
 	inflight []atomic.Int32
 	last     []atomic.Uint64
+	// hw is the per-tx incarnation frontier (R12): the highest incarnation flushed for the tx at
+	// this slot. A floor cell below it was superseded by a later run and reads skip it.
+	hw []atomic.Int32
+}
+
+// bumpHW raises the tx's incarnation frontier to inc. A tx re-runs at a strictly higher incarnation,
+// so this only ever advances; a single run flushes under one goroutine, so the slot has one writer.
+func (st *writeStamps) bumpHW(txIdx int, inc Incarnation) {
+	s := st.slot(txIdx)
+	if cur := st.hw[s].Load(); int32(inc) > cur {
+		st.hw[s].Store(int32(inc))
+	}
 }
 
 func (vm *VersionMap) InitStamps(lastTxIndex int) {
 	n := lastTxIndex + 2
-	vm.stamps = &writeStamps{n: n, inflight: make([]atomic.Int32, n+1), last: make([]atomic.Uint64, n+1)}
+	vm.stamps = &writeStamps{n: n, inflight: make([]atomic.Int32, n+1), last: make([]atomic.Uint64, n+1), hw: make([]atomic.Int32, n+1)}
 	vm.writeSeq.Store(1)
 }
 
@@ -1165,7 +1194,7 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		fk, fv = k, v
@@ -1195,14 +1224,14 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 
 // floorCell returns the highest write strictly below txIdx and its index, or
 // (UnknownDep, nil) when none. Caller must hold the address entry's read lock.
-func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
+func floorCell[T any](vm *VersionMap, cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 	if cells == nil {
 		return UnknownDep, nil
 	}
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		fk, fv = k, v
@@ -1214,14 +1243,14 @@ func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 // floorRecordCell is floorCell over the account-values cells: the base the commitment/view composes
 // nonce/incarnation/code-hash from (marker, account record or committed origin). The balance is read
 // from the balance cell.
-func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
+func floorRecordCell(vm *VersionMap, cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
 	if cells == nil {
 		return UnknownDep, nil
 	}
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		fk, fv = k, v
@@ -1262,7 +1291,7 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	f.wasDeleted = destructed
 	f.absent = absent
 
-	if k, c := floorCell(&e.Balance, txIdx); c != nil {
+	if k, c := floorCell(vm, &e.Balance, txIdx); c != nil {
 		switch {
 		case !destructed || k > destroyedAt:
 			f.balance, f.hasBalance, f.balanceDeleted = c.Value, true, c.valStatus == ValueDeleted
@@ -1285,17 +1314,17 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	// revival that only credited balance (Revived) restores the committed base, so a
 	// stale lower cell and the base both fall through (hasX stays false). No destruct
 	// (Live) is a plain cell-over-base read.
-	if k, c := floorCell(&e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(vm, &e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.nonce, f.hasNonce = c.Value, true
 	} else if absent {
 		f.nonce, f.hasNonce = 0, true
 	}
-	if k, c := floorCell(&e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(vm, &e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.codeHash, f.hasCodeHash = c.Value, true
 	} else if absent {
 		f.codeHash, f.hasCodeHash = accounts.EmptyCodeHash, true
 	}
-	if k, c := floorRecordCell(&e.AccountValues, txIdx); c != nil {
+	if k, c := floorRecordCell(vm, &e.AccountValues, txIdx); c != nil {
 		f.address, f.hasAddress, f.addressFromBAL = c.Value.toAccount(), true, c.accSource == AccountFromBAL
 		// Incarnation is carried on the account record, not a separate cell. A real record
 		// (not a BAL existence marker, whose fields are meaningless) at or above the destruct
@@ -1365,7 +1394,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(e, txIdx, false)
 	if e.AccountValues.Len() > 0 {
 		e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-			if v.deleted() {
+			if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 				return true
 			}
 			if !v.Value.createContract {
@@ -1385,7 +1414,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		fk, fv = k, v
@@ -1479,7 +1508,7 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		// Skip a pure lifecycle marker (a destruct / create-contract fact with no record),
@@ -1533,7 +1562,7 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		fk, fv = k, v
@@ -2042,7 +2071,7 @@ func (vm *VersionMap) AccountLifecycleWithDestructDep(addr accounts.Address, txI
 	if state == LifecycleAbsent {
 		return state, UnknownDep
 	}
-	fk, fv := floorCell(&e.AccountValues, txIdx)
+	fk, fv := floorCell(vm, &e.AccountValues, txIdx)
 	// A settled destruct that a live verdict did not count was still in flight when the verdict ran.
 	if fv != nil && (!fv.settled() || state == LifecycleLive && fv.Value.selfDestruct) {
 		return state, fk
@@ -2224,8 +2253,11 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			}
 		}
 		if !stamped && vm.stamps != nil {
-			wtx, stamped = writes.txIndex(), true
+			inc := Incarnation(0)
+			wtx, inc = writes.version()
+			stamped = true
 			vm.mutBegin(wtx)
+			vm.stamps.bumpHW(wtx, inc)
 		}
 		e := vm.entryOrCreate(addr)
 		e.mu.Lock()

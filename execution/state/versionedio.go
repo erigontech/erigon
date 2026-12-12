@@ -1740,6 +1740,15 @@ func (ws *WriteSet) txIndex() int {
 	panic("write stamp: empty write set")
 }
 
+// version returns the tx index and incarnation this write set was produced at; every write in a set
+// shares the one run's version.
+func (ws *WriteSet) version() (int, Incarnation) {
+	for h := range ws.AllHeaders() {
+		return h.Version.TxIndex, h.Version.Incarnation
+	}
+	panic("write stamp: empty write set")
+}
+
 // AllHeaders visits the type-agnostic header of every write; the value is read
 // typed-by-path from the per-path maps, so nothing is erased to an interface.
 func (ws *WriteSet) AllHeaders() iter.Seq[WriteHeader] {

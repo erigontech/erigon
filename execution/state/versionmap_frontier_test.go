@@ -54,6 +54,35 @@ func TestCharacterize_DroppedWriteFallsThroughToSeed(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(42), val, "dropped write resolves to the access-list seed")
 }
 
+// The incarnation frontier alone — no DropWrite — hides a cell an earlier run wrote and the re-run
+// abandoned. After tx 1 re-runs at a higher incarnation and flushes a DIFFERENT slot, the earlier
+// slot's cell is below the per-tx high-water incarnation, so a later reader falls through. This
+// proves the gate carries the drop machinery's effect on its own; removing DropWrite preserves the
+// read-through. (The characterization tests above leave stamps nil, so their gate is off and only
+// DropWrite is exercised; here InitStamps arms the frontier.)
+func TestFrontier_AbandonedCellIsGatedByHighWater(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slotA := accounts.InternKey(common.Hash{0x04})
+	slotB := accounts.InternKey(common.Hash{0x05})
+	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
+
+	vm.FlushWrites(storageWriteSet(addr, slotA, 0, 9, ValueChanged), false)
+	val, _, ok := vm.ReadStorage(addr, slotA, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(9), val)
+
+	vm.FlushWrites(storageWriteSet(addr, slotB, 1, 5, ValueChanged), false)
+
+	_, _, ok = vm.ReadStorage(addr, slotA, 2)
+	require.False(t, ok, "slot A cell is below the incarnation frontier; the read falls through")
+
+	val, _, ok = vm.ReadStorage(addr, slotB, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(5), val)
+}
+
 // A balance an earlier run wrote and the re-run drops: non-BAL falls through to base (absent here).
 func TestCharacterize_DroppedBalanceFallsThroughToBase(t *testing.T) {
 	t.Parallel()
