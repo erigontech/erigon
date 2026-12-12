@@ -52,33 +52,29 @@ func BenchmarkFrameTransactionGasLimits(b *testing.B) {
 }
 
 func BenchmarkFrameTransactionValidate(b *testing.B) {
-	for name, scheme := range map[string]common.Address{"secp256k1": FrameSecp256k1Verifier, "p256": FrameP256Verifier} {
-		b.Run(name, func(b *testing.B) {
-			tx, _ := signedFrameTransaction(b, scheme, nil)
-			b.Run("repeated", func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					if err := tx.Validate(); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-			var encoded bytes.Buffer
-			require.NoError(b, tx.MarshalBinary(&encoded))
-			b.Run("decoded", func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					decoded, err := DecodeTransaction(encoded.Bytes())
-					if err != nil {
-						b.Fatal(err)
-					}
-					if err := decoded.(*FrameTransaction).Validate(); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-		})
-	}
+	tx, _ := signedFrameTransaction(b, nil)
+	b.Run("repeated", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := tx.Validate(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	var encoded bytes.Buffer
+	require.NoError(b, tx.MarshalBinary(&encoded))
+	b.Run("decoded", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			decoded, err := DecodeTransaction(encoded.Bytes())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := decoded.(*FrameTransaction).Validate(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
@@ -86,7 +82,7 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 		b.Run(fmt.Sprintf("mixed=%t", mixed), func(b *testing.B) {
 			tx := &FrameTransaction{Frames: []Frame{{}}}
 			if mixed {
-				tx, _ = signedFrameTransaction(b, FrameSecp256k1Verifier, nil)
+				tx, _ = signedFrameTransaction(b, nil)
 				hash := tx.SigningHash(nil)
 				copy(tx.Frames[0].Data[32:64], hash[:])
 			}
@@ -105,27 +101,25 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 
 func BenchmarkFrameTransactionExecutionSetup(b *testing.B) {
 	for _, size := range []int{0, 128 << 10} {
-		for name, scheme := range map[string]common.Address{"secp256k1": FrameSecp256k1Verifier, "p256": FrameP256Verifier} {
-			b.Run(fmt.Sprintf("%s/%d", name, size), func(b *testing.B) {
-				tx, _ := signedFrameTransaction(b, scheme, bytes.Repeat([]byte{1}, size))
-				var encoded bytes.Buffer
-				require.NoError(b, tx.MarshalBinary(&encoded))
-				signer := LatestSignerForChainID(&tx.ChainID)
-				rules := &chain.Rules{IsBogota: true, ChainID: &tx.ChainID}
-				b.ReportAllocs()
-				for b.Loop() {
-					decoded, err := DecodeTransaction(encoded.Bytes())
-					if err != nil {
-						b.Fatal(err)
-					}
-					if _, err := decoded.Sender(*signer); err != nil {
-						b.Fatal(err)
-					}
-					if _, err := decoded.AsMessage(*signer, nil, rules); err != nil {
-						b.Fatal(err)
-					}
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			tx, _ := signedFrameTransaction(b, bytes.Repeat([]byte{1}, size))
+			var encoded bytes.Buffer
+			require.NoError(b, tx.MarshalBinary(&encoded))
+			signer := LatestSignerForChainID(&tx.ChainID)
+			rules := &chain.Rules{IsBogota: true, ChainID: &tx.ChainID}
+			b.ReportAllocs()
+			for b.Loop() {
+				decoded, err := DecodeTransaction(encoded.Bytes())
+				if err != nil {
+					b.Fatal(err)
 				}
-			})
-		}
+				if _, err := decoded.Sender(*signer); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := decoded.AsMessage(*signer, nil, rules); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

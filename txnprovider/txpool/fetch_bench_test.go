@@ -44,8 +44,6 @@ const minedBlockBenchmarkTxnCount = 300
 func BenchmarkMinedBlockSenders(b *testing.B) {
 	for _, pooledPercent := range []int{0, 50, 100} {
 		b.Run(fmt.Sprintf("pooled=%d", pooledPercent), func(b *testing.B) {
-			b.ReportAllocs()
-			b.StopTimer()
 			pool, fetch, batch, txns, senders := newMinedBlockBenchmark(b)
 			pooledCount := minedBlockBenchmarkTxnCount * pooledPercent / 100
 			var pooled TxnSlots
@@ -53,7 +51,9 @@ func BenchmarkMinedBlockSenders(b *testing.B) {
 				pooled.Append(txn, senders[i][:], false)
 			}
 
-			for i := 0; i < b.N; i++ {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
 				if pooledCount != 0 {
 					reasons, err := pool.AddLocalTxns(b.Context(), pooled)
 					require.NoError(b, err)
@@ -69,6 +69,7 @@ func BenchmarkMinedBlockSenders(b *testing.B) {
 				require.NoError(b, err)
 				require.Empty(b, pool.byHash)
 				require.Empty(b, fetch.pendingTxnChanges)
+				b.StartTimer()
 			}
 		})
 	}

@@ -6259,7 +6259,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 #### Performance Considerations
 
-- Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
+- Tracing methods (`debug_traceBlock`, `debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 - The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
 - Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 - Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats.
@@ -6598,6 +6598,29 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 - The genesis block cannot be traced: `genesis is not traceable`.
 - A block that is not executed yet returns `block N is not executed (last executed: M)`.
 - In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`.
+
+### debug_traceBlock
+
+Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | DATA | RLP-encoded block |
+| config | Object (optional) | Trace configuration options |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array | Array of transaction trace objects |
 
 ### debug_traceBlockByHash
 

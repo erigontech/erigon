@@ -2365,7 +2365,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		downloaderCfg.WaitPublicIp = downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
 		if ctx.Bool(DisableIPV6.Name) {
 			downloaderCfg.ClientConfig.DisableIPv6 = true
 		}
