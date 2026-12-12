@@ -360,6 +360,9 @@ type VersionMap struct {
 // per-tx high-water incarnation (writeStamps.hw), maintained at flush: R13, only flush mutates the
 // map. With no stamps installed (RPC single-shot, tests) nothing is superseded.
 func (vm *VersionMap) supersededByFrontier(txIdx int, inc Incarnation) bool {
+	if vm == nil {
+		return false
+	}
 	st := vm.stamps
 	if st == nil {
 		return false
@@ -1285,7 +1288,7 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 
 	// Resolve the self-destruct/revival lifecycle once: it is the single authority
 	// for how the field cells and the committed base are interpreted below.
-	state, _, destroyedAt, _ := accountLifecycleLocked(e, txIdx, false)
+	state, _, destroyedAt, _ := accountLifecycleLocked(vm, e, txIdx, false)
 	destructed := state != LifecycleLive
 	absent := state == LifecycleAbsent
 	f.wasDeleted = destructed
@@ -1391,7 +1394,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	if e == nil {
 		return val, res, false, life
 	}
-	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(e, txIdx, false)
+	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(vm, e, txIdx, false)
 	if e.AccountValues.Len() > 0 {
 		e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
 			if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
@@ -1636,7 +1639,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		if !v.Value.createContract {
@@ -1724,7 +1727,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case ValuesPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1734,7 +1737,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case SelfDestructPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1744,7 +1747,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case BalancePath:
 		if e.Balance.Len() > 0 {
 			e.Balance.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1754,7 +1757,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case NoncePath:
 		if e.Nonce.Len() > 0 {
 			e.Nonce.Descend(txIdxLimit, func(k int, v *WriteCell[uint64]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1764,7 +1767,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodePath:
 		if e.Code.Len() > 0 {
 			e.Code.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.Code]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1774,7 +1777,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodeHashPath:
 		if e.CodeHash.Len() > 0 {
 			e.CodeHash.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.CodeHash]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1784,7 +1787,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodeSizePath:
 		if e.CodeSize.Len() > 0 {
 			e.CodeSize.Descend(txIdxLimit, func(k int, v *WriteCell[int]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1794,7 +1797,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CreateContractPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				if !v.Value.createContract {
@@ -1807,7 +1810,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case StoragePath:
 		if cells, ok := e.Storage.Load(key); ok {
 			cells.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() {
+				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 					return true
 				}
 				fk = k
@@ -1860,13 +1863,13 @@ func (vm *VersionMap) accountLifecycleAt(addr accounts.Address, txIdx int, resol
 		return LifecycleLive, Version{}, 0, 0
 	}
 	// One lock-free pass for the whole verdict; a mid-flush torn view only costs an OCC re-exec.
-	return accountLifecycleLocked(e, txIdx, resolvedRevivalsOnly)
+	return accountLifecycleLocked(vm, e, txIdx, resolvedRevivalsOnly)
 }
 
 // accountLifecycleLocked computes the lifecycle verdict for an already-loaded
 // entry; reads it lock-free via the published cell snapshots. Lets a floor read fold the lifecycle
 // check into its own lock instead of taking e.mu a second time.
-func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
+func accountLifecycleLocked(vm *VersionMap, e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
 	if !e.destructed.Load() || e.AccountValues.Len() == 0 {
 		return LifecycleLive, Version{}, 0, 0
 	}
@@ -1882,7 +1885,7 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 	haveLatest := false
 	wiped := false
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		if !haveLatest {
@@ -1908,18 +1911,18 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 	}
 
 	revivalLimit := txIdx - 1
-	if hi, ok := highestBelowRecord(&e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
+	if hi, ok := highestBelowRecord(vm, &e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
 		if c, _ := e.AccountValues.Get(hi); hi > destroyedAt || c.accSource != AccountFromBAL {
 			return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 		}
 	}
-	if hi, ok := highestBelow(&e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(&e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(&e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
 	return LifecycleAbsent, canonicalVer, destroyedAt, wipeInc
@@ -1927,13 +1930,13 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 
 // highestBelow returns the largest TxIndex ≤ limit present in cells, if any. The
 // caller must hold the owning AccountEntry's lock.
-func highestBelow[T any](cells *cellStore[T], limit int, resolvedOnly bool) (int, bool) {
+func highestBelow[T any](vm *VersionMap, cells *cellStore[T], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		// Only Done proves a lasting revival: a Validated cell is still revertible
@@ -1951,13 +1954,13 @@ func highestBelow[T any](cells *cellStore[T], limit int, resolvedOnly bool) (int
 // highestBelowRecord is highestBelow restricted to ValuesPath cells that hold an actual
 // account record (account != nil). A destruct marker (account == nil) is skipped, so a
 // revival check is not fooled by the destruct's own marker cell.
-func highestBelowRecord(cells *cellStore[accountValues], limit int, resolvedOnly bool) (int, bool) {
+func highestBelowRecord(vm *VersionMap, cells *cellStore[accountValues], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
 			return true
 		}
 		if v.Value.IsNil() {
@@ -2067,7 +2070,7 @@ func (vm *VersionMap) AccountLifecycleWithDestructDep(addr accounts.Address, txI
 	if e == nil {
 		return LifecycleLive, UnknownDep
 	}
-	state, _, _, _ = accountLifecycleLocked(e, txIdx, false)
+	state, _, _, _ = accountLifecycleLocked(vm, e, txIdx, false)
 	if state == LifecycleAbsent {
 		return state, UnknownDep
 	}
@@ -2274,7 +2277,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 				reseeded := vm.HasBAL && doneDestruct(&e.AccountValues, vw.Version.TxIndex)
 				destructed = !reseeded
 			} else {
-				state, _, _, _ := accountLifecycleLocked(e, vw.Version.TxIndex, false)
+				state, _, _, _ := accountLifecycleLocked(vm, e, vw.Version.TxIndex, false)
 				destructed = state != LifecycleLive
 			}
 			if vw.Val.selfDestruct {

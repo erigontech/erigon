@@ -83,6 +83,44 @@ func TestFrontier_AbandonedCellIsGatedByHighWater(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(5), val)
 }
 
+// LatestTxIndex drives revival detection, so it must not report an abandoned write as the latest:
+// after a tx re-runs at a higher incarnation and does NOT rewrite the path, the earlier run's cell
+// is below the frontier and LatestTxIndex falls through. Pins the gate added to the non-floor
+// revival scans, so Stage 5 can drop DropWrite without reviving stale revival signals.
+func TestFrontier_LatestTxIndexSkipsAbandonedWrite(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	vm := NewVersionMap(nil)
+	vm.InitStamps(5)
+
+	bal := func(txIdx int, inc Incarnation, v uint64) *WriteSet {
+		ws := &WriteSet{}
+		ws.SetBalance(addr, &VersionedWrite[uint256.Int]{
+			WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: txIdx, Incarnation: inc}, valStatus: ValueChanged},
+			Val:         *uint256.NewInt(v),
+		})
+		return ws
+	}
+	nonce := func(txIdx int, inc Incarnation, v uint64) *WriteSet {
+		ws := &WriteSet{}
+		ws.SetNonce(addr, &VersionedWrite[uint64]{
+			WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: txIdx, Incarnation: inc}, valStatus: ValueChanged},
+			Val:         v,
+		})
+		return ws
+	}
+
+	vm.FlushWrites(bal(2, 0, 7), false)
+	k, ok := vm.LatestTxIndex(addr, BalancePath, accounts.NilKey, 5)
+	require.True(t, ok)
+	require.Equal(t, 2, k)
+
+	vm.FlushWrites(nonce(2, 1, 1), false)
+
+	_, ok = vm.LatestTxIndex(addr, BalancePath, accounts.NilKey, 5)
+	require.False(t, ok, "abandoned balance write is below the frontier; LatestTxIndex skips it")
+}
+
 // A balance an earlier run wrote and the re-run drops: non-BAL falls through to base (absent here).
 func TestCharacterize_DroppedBalanceFallsThroughToBase(t *testing.T) {
 	t.Parallel()
