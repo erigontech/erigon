@@ -717,6 +717,7 @@ func TestCheckpointStateAttestingIndiciesCoversAllCommittees(t *testing.T) {
 		beaconState.GetTotalActiveBalance(),
 		0,
 		solid.Checkpoint{},
+		nil,
 	)
 
 	bitlistLimit := int(cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee)

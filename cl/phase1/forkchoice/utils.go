@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -456,10 +457,18 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 			return nil, err
 		}
 	}
+	epoch := state.Epoch(baseState.BeaconState)
+	var shuffledSet []uint32
+	if f.beaconCfg.MinSeedLookahead == 1 {
+		dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+		if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
+			shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+		}
+	}
 	mixes := baseState.RandaoMixes()
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
 	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
-		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), state.Epoch(baseState.BeaconState), checkpoint)
+		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
 	}

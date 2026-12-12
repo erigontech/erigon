@@ -23,8 +23,11 @@ import (
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/common"
 )
 
 func newCheckpointStateFixture() func() *checkpointState {
@@ -49,6 +52,7 @@ func newCheckpointStateFixture() func() *checkpointState {
 			unslashedActiveBalance,
 			epoch,
 			solid.Checkpoint{},
+			nil,
 		)
 	}
 }
@@ -80,4 +84,173 @@ func TestNewCheckpointStateAllocations(t *testing.T) {
 	result := testing.Benchmark(BenchmarkNewCheckpointState)
 	require.Less(t, result.AllocedBytesPerOp(), int64(64*1024),
 		"checkpoint construction must not copy the RANDAO vector")
+}
+
+func TestCheckpointStateGetActiveIndiciesAllocations(t *testing.T) {
+	checkpointState := &checkpointState{
+		actives:          []byte{0x81, 0x89},
+		validatorSetSize: 16,
+	}
+	expected := []uint32{0, 7, 8, 11, 15}
+
+	var allocated []uint32
+	allocations := testing.AllocsPerRun(10, func() {
+		allocated = checkpointState.getActiveIndicies()
+	})
+	require.Equal(t, float64(1), allocations)
+	require.Equal(t, len(allocated), cap(allocated))
+	require.Equal(t, expected, allocated)
+}
+
+type checkpointStateBuildTestFixture struct {
+	store      *ForkChoiceStore
+	baseState  *state.CachingBeaconState
+	checkpoint solid.Checkpoint
+}
+
+func newCheckpointStateBuildTestFixtureFromState(tb testing.TB, baseState *state.CachingBeaconState) checkpointStateBuildTestFixture {
+	tb.Helper()
+	epoch := state.Epoch(baseState.BeaconState)
+	checkpoint := solid.Checkpoint{Epoch: epoch, Root: common.Hash{1}}
+	store := &ForkChoiceStore{
+		beaconCfg:          baseState.BeaconConfig(),
+		publicKeysRegistry: public_keys_registry.NewInMemoryPublicKeysRegistry(),
+	}
+	store.publicKeysRegistry.ResetAnchor(baseState)
+	store.justifiedCheckpoint.Store(checkpoint)
+	store.finalizedCheckpoint.Store(checkpoint)
+	return checkpointStateBuildTestFixture{store: store, baseState: baseState, checkpoint: checkpoint}
+}
+
+func (f checkpointStateBuildTestFixture) build(tb testing.TB) *checkpointState {
+	tb.Helper()
+	checkpointState, err := f.store.buildCheckpointState(f.checkpoint, f.baseState)
+	require.NoError(tb, err)
+	return checkpointState
+}
+
+func useFreshShuffledIndiciesCache(tb testing.TB) {
+	previous := caches.ShuffledIndiciesCacheGlobal
+	caches.ShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("shuffled_indicies", caches.MaxShuffledIndiciesCacheSize)
+	tb.Cleanup(func() {
+		caches.ShuffledIndiciesCacheGlobal = previous
+	})
+}
+
+func checkpointStateShuffle(tb testing.TB, baseState *state.CachingBeaconState, epoch uint64) (common.Hash, []uint32) {
+	cfg := baseState.BeaconConfig()
+	dependentSlot := computeShufflingDependentSlot(epoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)
+	root, err := baseState.GetBlockRootAtSlot(dependentSlot)
+	require.NoError(tb, err)
+	indices := baseState.GetActiveValidatorsIndices(epoch)
+	mixPosition := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector
+	shuffledSet := shuffling.ComputeShuffledIndicies(cfg, baseState.GetRandaoMix(int(mixPosition)), make([]uint32, len(indices)), indices, epoch*cfg.SlotsPerEpoch)
+	return root, shuffledSet
+}
+
+func TestBuildCheckpointStateUsesCachedShuffledSet(t *testing.T) {
+	useFreshShuffledIndiciesCache(t)
+	_, _, baseState := tests.GetBellatrixRandom()
+	fixture := newCheckpointStateBuildTestFixtureFromState(t, baseState)
+	epoch := fixture.checkpoint.Epoch
+	dependentSlot := computeShufflingDependentSlot(epoch, baseState.BeaconConfig().MinSeedLookahead, baseState.BeaconConfig().SlotsPerEpoch)
+	require.Greater(t, dependentSlot, uint64(0))
+	rootBefore := common.Hash{2}
+	correctRoot := common.Hash{3}
+	rootAfter := common.Hash{4}
+	require.NoError(t, baseState.SetBlockRootAt(int(dependentSlot-1), rootBefore))
+	require.NoError(t, baseState.SetBlockRootAt(int(dependentSlot), correctRoot))
+	require.NoError(t, baseState.SetBlockRootAt(int(dependentSlot+1), rootAfter))
+	eager := fixture.build(t)
+	sentinel := make([]uint32, len(eager.shuffledSet))
+	sentinel[0] = 42
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch, rootBefore, sentinel)
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch, rootAfter, sentinel)
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch-1, correctRoot, sentinel)
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch+1, correctRoot, sentinel)
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch, fixture.checkpoint.Root, sentinel)
+
+	got := fixture.build(t)
+	require.Equal(t, eager.shuffledSet, got.shuffledSet)
+	caches.ShuffledIndiciesCacheGlobal.Put(epoch, correctRoot, sentinel)
+	got = fixture.build(t)
+	require.Equal(t, sentinel, got.shuffledSet)
+	require.True(t, &got.shuffledSet[0] == &sentinel[0])
+}
+
+func TestBuildCheckpointStateCachedShuffledSetMatchesEager(t *testing.T) {
+	useFreshShuffledIndiciesCache(t)
+	buildCached := func(baseState *state.CachingBeaconState) {
+		fixture := newCheckpointStateBuildTestFixtureFromState(t, baseState)
+		eager := fixture.build(t)
+		root, shuffledSet := checkpointStateShuffle(t, baseState, fixture.checkpoint.Epoch)
+		caches.ShuffledIndiciesCacheGlobal.Put(fixture.checkpoint.Epoch, root, shuffledSet)
+		cached := fixture.build(t)
+		require.Equal(t, eager.shuffledSet, cached.shuffledSet)
+		require.True(t, &cached.shuffledSet[0] == &shuffledSet[0])
+		committee, _ := cached.beaconCommittee(cached.epoch*cached.beaconConfig.SlotsPerEpoch, 0)
+		require.Equal(t, len(committee), cap(committee))
+	}
+	_, _, baseState := tests.GetBellatrixRandom()
+	buildCached(baseState)
+
+	_, _, epochOneState := tests.GetBellatrixRandom()
+	cfg := epochOneState.BeaconConfig()
+	require.NoError(t, epochOneState.SetSlot(cfg.SlotsPerEpoch+1))
+	require.Equal(t, uint64(1), state.Epoch(epochOneState.BeaconState))
+	require.Equal(t, uint64(0), computeShufflingDependentSlot(1, cfg.MinSeedLookahead, cfg.SlotsPerEpoch))
+	buildCached(epochOneState)
+}
+
+func TestBuildCheckpointStateIgnoresWrongLengthCachedShuffledSet(t *testing.T) {
+	useFreshShuffledIndiciesCache(t)
+	_, _, baseState := tests.GetBellatrixRandom()
+	fixture := newCheckpointStateBuildTestFixtureFromState(t, baseState)
+	cfg := baseState.BeaconConfig()
+	epoch := fixture.checkpoint.Epoch
+	dependentSlot := computeShufflingDependentSlot(epoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)
+	root, err := baseState.GetBlockRootAtSlot(dependentSlot)
+	require.NoError(t, err)
+	eager := fixture.build(t)
+	require.Greater(t, len(eager.shuffledSet), 1)
+
+	for _, tc := range []struct {
+		name        string
+		shuffledSet []uint32
+	}{
+		{name: "empty", shuffledSet: []uint32{}},
+		{name: "shorter", shuffledSet: eager.shuffledSet[:len(eager.shuffledSet)-1]},
+		{name: "longer", shuffledSet: append(append([]uint32(nil), eager.shuffledSet...), 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caches.ShuffledIndiciesCacheGlobal.Put(epoch, root, tc.shuffledSet)
+			got := fixture.build(t)
+			require.Equal(t, eager.shuffledSet, got.shuffledSet)
+			startSlot := epoch * cfg.SlotsPerEpoch
+			for slot := startSlot; slot < startSlot+cfg.SlotsPerEpoch; slot++ {
+				_, committeesPerSlot := eager.beaconCommittee(slot, 0)
+				for index := range committeesPerSlot {
+					eagerCommittee, eagerCount := eager.beaconCommittee(slot, index)
+					gotCommittee, gotCount := got.beaconCommittee(slot, index)
+					require.Equal(t, eagerCount, gotCount)
+					require.Equal(t, eagerCommittee, gotCommittee)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildCheckpointStateShuffleBenchmarkSeedsFullShuffledSet(t *testing.T) {
+	fixture := newCheckpointStateShuffleBenchmarkFixture(t, 512, true)
+	cfg := fixture.baseState.BeaconConfig()
+	dependentSlot := computeShufflingDependentSlot(fixture.checkpoint.Epoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)
+	root, err := fixture.baseState.GetBlockRootAtSlot(dependentSlot)
+	require.NoError(t, err)
+	cached, ok := caches.ShuffledIndiciesCacheGlobal.Get(fixture.checkpoint.Epoch, root)
+	require.True(t, ok)
+
+	useFreshShuffledIndiciesCache(t)
+	eager := fixture.build(t)
+	require.Len(t, cached, len(eager.shuffledSet))
+	require.Equal(t, eager.shuffledSet, cached)
 }
