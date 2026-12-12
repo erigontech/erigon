@@ -1105,16 +1105,42 @@ func (ff *Filters) consumeInProcessLogs(ctx context.Context, ch <-chan []*notifi
 	defer clean()
 	activeSubscriptionsLogsClientGauge.With(prometheus.Labels{clientLabelName: "ethBackend_Logs"}).Inc()
 	defer activeSubscriptionsLogsClientGauge.With(prometheus.Labels{clientLabelName: "ethBackend_Logs"}).Dec()
+	firehose := make(chan []*types.Log, 16)
+	go ff.sendFirehoseLogs(ctx, firehose)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case logs := <-ch:
-			if len(logs) > 0 {
-				ff.waitHeadSent(uint64(logs[len(logs)-1].BlockNumber))
+			lgs := make([]*types.Log, len(logs))
+			for i, n := range logs {
+				lgs[i] = inProcessLog(n)
+				ff.logsSubs.distributeToAddressed(lgs[i])
 			}
-			for _, n := range logs {
-				ff.logsSubs.distributeNativeLog(inProcessLog(n))
+			if len(lgs) > 0 && ff.logsSubs.hasAnyAddressFilters() {
+				select {
+				case firehose <- lgs:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
+}
+
+// sendFirehoseLogs sends each block's logs to the filters without addresses once the block's head
+// reached the heads subscriptions: their many logs per block would otherwise compete with the
+// heads and the address-filtered logs, which are the latency-sensitive notifications.
+func (ff *Filters) sendFirehoseLogs(ctx context.Context, ch <-chan []*types.Log) {
+	defer dbg.LogPanic()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case lgs := <-ch:
+			ff.waitHeadSent(uint64(lgs[len(lgs)-1].BlockNumber))
+			for _, lg := range lgs {
+				ff.logsSubs.distributeToAnyAddress(lg)
 			}
 		}
 	}

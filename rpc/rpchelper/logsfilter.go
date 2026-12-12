@@ -285,23 +285,38 @@ func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogs
 }
 
 func (a *LogsFilterAggregator) distributeNativeLog(lg *types.Log) {
-	// The same log instance is sent to every matching subscriber, each reading it from
-	// its own goroutine, so it must not be mutated after the first Send.
-	addr, topics := lg.Address, lg.Topics
+	a.distributeToAddressed(lg)
+	a.distributeToAnyAddress(lg)
+}
 
+// distributeToAddressed sends lg to the filters that name its address.
+// The same log instance is sent to every matching subscriber, each reading it from
+// its own goroutine, so it must not be mutated after the first Send.
+func (a *LogsFilterAggregator) distributeToAddressed(lg *types.Log) {
 	a.logsFilterLock.RLock()
 	defer a.logsFilterLock.RUnlock()
+	for _, filter := range a.filtersByAddr[lg.Address] {
+		if a.chooseTopics(filter, lg.Topics) {
+			filter.sender.Send(lg)
+		}
+	}
+}
 
+// distributeToAnyAddress sends lg to the filters without addresses.
+func (a *LogsFilterAggregator) distributeToAnyAddress(lg *types.Log) {
+	a.logsFilterLock.RLock()
+	defer a.logsFilterLock.RUnlock()
 	for _, filter := range a.anyAddrFilters {
-		if a.chooseTopics(filter, topics) {
+		if a.chooseTopics(filter, lg.Topics) {
 			filter.sender.Send(lg)
 		}
 	}
-	for _, filter := range a.filtersByAddr[addr] {
-		if a.chooseTopics(filter, topics) {
-			filter.sender.Send(lg)
-		}
-	}
+}
+
+func (a *LogsFilterAggregator) hasAnyAddressFilters() bool {
+	a.logsFilterLock.RLock()
+	defer a.logsFilterLock.RUnlock()
+	return len(a.anyAddrFilters) > 0
 }
 
 // chooseTopics checks if the log topics match the filter's topics.
