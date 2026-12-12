@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	mcpserver "github.com/erigontech/erigon/rpc/mcp"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 // defaultRPCPorts lists well-known Erigon / geth JSON-RPC ports to probe
@@ -269,6 +270,8 @@ func runDatadirMode(ctx context.Context, logger log.Logger, dataDir, privAPI, lo
 		PrivateApiAddr:    privAPI,
 		TxPoolApiAddr:     privAPI, // inherit from private API, same as rpcdaemon
 		DBReadConcurrency: httpcfg.DefaultDBReadConcurrency(),
+		TraceLimit:        rpccfg.DefaultTraceLimit,
+		TraceConcurrency:  rpccfg.DefaultTraceConcurrency(rpccfg.DefaultTraceLimit),
 	}
 
 	db, backend, txPool, mining, stateCache, blockReader, engine, ff, err := rpcdaemoncli.RemoteServices(ctx, cfg, logger, rootCancel)

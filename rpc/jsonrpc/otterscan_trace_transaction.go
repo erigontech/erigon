@@ -32,6 +32,11 @@ import (
 )
 
 func (api *OtterscanAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash) ([]*TraceEntry, error) {
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -39,10 +44,14 @@ func (api *OtterscanAPIImpl) TraceTransaction(ctx context.Context, hash common.H
 	defer tx.Rollback()
 
 	tracer := NewTransactionTracer(ctx)
+	tracer.budget = newTraceBudget(ctx, api.traceLimit)
 	if _, err := api.runTracer(ctx, tx, hash, &tracers.Tracer{
 		Hooks: tracer.TracingHooks(),
 	}); err != nil {
 		return nil, err
+	}
+	if tracer.budget.exceeded() {
+		return nil, tracer.budget.err()
 	}
 
 	return tracer.Results, nil
@@ -64,6 +73,8 @@ type TransactionTracer struct {
 	depth   int // computed from CaptureStart, CaptureEnter, and CaptureExit calls
 	stack   []*TraceEntry
 	hooks   *tracing.Hooks
+	builtin bool // The last frame entered is a precompile, which the results leave out; its exit comes next
+	budget  *traceBudget
 }
 
 func NewTransactionTracer(ctx context.Context) *TransactionTracer {
@@ -85,6 +96,10 @@ func (t *TransactionTracer) TracingHooks() *tracing.Hooks {
 }
 
 func (t *TransactionTracer) OnEnterV2(depth int, typRaw byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
+	if t.budget.exceeded() || !precompile && !t.budget.reserve(traceFrameSize+2*len(input)) {
+		return
+	}
+	t.builtin = precompile
 	t.depth = depth
 	typ := vm.OpCode(typRaw)
 
@@ -122,6 +137,10 @@ func (t *TransactionTracer) OnEnterV2(depth int, typRaw byte, from accounts.Addr
 }
 
 func (t *TransactionTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	if t.budget.exceeded() || !t.builtin && !t.budget.reserve(2*len(output)) {
+		return
+	}
+	t.builtin = false
 	t.depth = depth
 
 	lastIdx := len(t.stack) - 1

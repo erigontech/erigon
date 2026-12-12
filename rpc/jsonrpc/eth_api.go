@@ -187,6 +187,8 @@ type BaseAPI struct {
 	blockRangeLimit   int
 	getLogsMaxResults int
 	logQueryLimit     int
+	traceLimit        int
+	traceSlots        chan struct{} // One per trace request traced at once (--rpc.trace.concurrency); nil = no limit
 	dirs              datadir.Dirs
 	receiptsGenerator *receipts.Generator
 	balRegenerator    *bal.Regenerator
@@ -266,6 +268,10 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		blockRangeLimit:   conf.BlockRangeLimit,
 		getLogsMaxResults: conf.GetLogsMaxResults,
 		logQueryLimit:     conf.LogQueryLimit,
+		traceLimit:        conf.TraceLimit,
+	}
+	if conf.TraceConcurrency > 0 {
+		api.traceSlots = make(chan struct{}, conf.TraceConcurrency)
 	}
 	_, api.remoteBlocks = unwrapBlockReader(blockReader).(*freezeblocks.RemoteBlockReader)
 	api._preMergeData.SetTTL(defaultPreMergeDataTTL)

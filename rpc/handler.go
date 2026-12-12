@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -205,7 +206,15 @@ func hasInOrderCall(calls []*jsonrpcMessage) bool {
 	return false
 }
 
-// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none.
+// isTraceCall reports by method name whether msg takes a trace slot. Only such messages get the slot and the batch
+// count, so only their methods may build a trace budget.
+func isTraceCall(msg *jsonrpcMessage) bool {
+	return strings.HasPrefix(msg.Method, "trace_") || msg.Method == "ots_traceTransaction"
+}
+
+// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none. A trace call's answer
+// replaces what the call reserved in the batch's count; a notification keeps its reservation. An answer can be smaller
+// than its reservation, so near the limit whether a batch passes depends on which of its calls run together.
 func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	select {
 	case <-cp.ctx.Done():
@@ -213,15 +222,24 @@ func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	default:
 	}
 
+	answer, _ := cp.ctx.Value(bufferedAnswerKey{}).(bufferedAnswer)
+	call := cp
+	if answer.held != nil && isTraceCall(msg) {
+		answer.reserved = new(atomic.Int64)
+		call = &callProc{ctx: context.WithValue(cp.ctx, bufferedAnswerKey{}, answer)}
+	}
 	// A non-nil res is an error answer that still has to be written. On nil the answer
 	// is already in the stream, or the message needs none.
 	buf := bytes.NewBuffer(nil)
 	stream := jsonstream.Get(buf)
 	defer jsonstream.Put(stream)
-	if res := h.handleCallMsg(cp, msg, stream); res != nil {
+	if res := h.handleCallMsg(call, msg, stream); res != nil {
 		res.writeTo(stream)
 	}
 	_ = stream.Flush()
+	if answer.reserved != nil && !msg.isNotification() {
+		answer.held.Add(int64(buf.Len()) - answer.reserved.Load())
+	}
 	if buf.Len() == 0 {
 		return nil
 	}
@@ -255,6 +273,13 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 
 	// Calls may block indefinitely, so they go to a goroutine unless the caller waits anyway:
 	h.startCallProc(func(cp *callProc) {
+		var batch bufferedAnswer
+		if slices.ContainsFunc(calls, isTraceCall) {
+			held := new(heldToken)
+			defer held.release()
+			batch = bufferedAnswer{held: new(atomic.Int64), refused: new(atomic.Value)}
+			cp.ctx = context.WithValue(context.WithValue(cp.ctx, heldKey{}, held), bufferedAnswerKey{}, batch)
+		}
 		// Answers go to their request's slot, because the reply order must match the request order.
 		answersWithNils := make([][]byte, len(calls))
 		if hasInOrderCall(calls) {
@@ -276,6 +301,16 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 				})
 			}
 			wg.Wait()
+		}
+		// Which trace call passed the shared limit first depends on timing, so every trace call gets the limit error.
+		if batch.refused != nil {
+			if err, _ := batch.refused.Load().(error); err != nil {
+				for i, msg := range calls {
+					if answersWithNils[i] != nil && isTraceCall(msg) {
+						answersWithNils[i], _ = json.Marshal(msg.errorResponse(err))
+					}
+				}
+			}
 		}
 		h.addSubscriptions(cp.notifiers)
 		h.sendBatchAnswers(cp.ctx, answersWithNils)
@@ -353,6 +388,14 @@ func (h *handler) handleMsg(msg *jsonrpcMessage, stream *jsonstream.Stream, done
 		return
 	}
 	h.startCallProc(func(cp *callProc) {
+		if isTraceCall(msg) {
+			held := new(heldToken)
+			defer held.release()
+			cp.ctx = context.WithValue(cp.ctx, heldKey{}, held)
+			if stream == nil {
+				cp.ctx = context.WithValue(cp.ctx, bufferedAnswerKey{}, bufferedAnswer{})
+			}
+		}
 		if stream == nil {
 			h.answerBuffered(cp, msg)
 		} else {

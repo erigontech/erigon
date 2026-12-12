@@ -25,6 +25,7 @@ import (
 	"maps"
 	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
@@ -341,9 +342,137 @@ type OeTracerConfig struct {
 	IncludePrecompiles bool `json:"includePrecompiles"` // by default Parity/OpenEthereum format does not include precompiles
 }
 
+// traceFrameSize is the encoded size of a call frame without its input and output.
+const traceFrameSize = 320
+
+// traceAddressLevelSize is what one level of a frame's trace address costs: an int in memory, and above its JSON
+// up to seven digits.
+const traceAddressLevelSize = 8
+
+// vmTraceOpSize is the encoded size of a vmTrace operation without its stack values, memory and storage write.
+const vmTraceOpSize = 120
+
+// stateDiffAccountSize is the most a stateDiff account takes encoded without its code and storage.
+const stateDiffAccountSize = 336
+
+// stateDiffSlotSize is the most a changed storage slot of a stateDiff takes encoded.
+const stateDiffSlotSize = 227
+
+// traceResultSize is the encoded size of a call's result without its output, stateDiff, trace and vmTrace.
+const traceResultSize = 64
+
+// traceBudget bounds the traces one request holds in memory to --rpc.trace.limit bytes, counted about as the result
+// encodes them; gas does not bound them, since many cheap calls can copy the same large memory or code. The requests of
+// a batch count together with its trace answers (rpc.BufferedAnswer). A nil budget has no limit.
+type traceBudget struct {
+	used           atomic.Int64
+	limit          int64
+	held, reserved *atomic.Int64 // The bytes the batch holds and this request's part of them; nil outside a batch
+	refused        *atomic.Value // Set once a reserve in the batch fails, since held can fall again
+}
+
+// newTraceBudget returns a budget of limit bytes for the request of ctx, or nil when limit is 0.
+func newTraceBudget(ctx context.Context, limit int) *traceBudget {
+	if limit <= 0 {
+		return nil
+	}
+	held, reserved, refused, _ := rpc.BufferedAnswer(ctx)
+	return &traceBudget{limit: int64(limit), held: held, reserved: reserved, refused: refused}
+}
+
+// acquireTraceSlot takes one of the --rpc.trace.concurrency slots until the answer is written. A client that does not
+// read its answer keeps its slot, so it waits no longer than --rpc.evmtimeout and then fails as the server overloaded.
+func (api *BaseAPI) acquireTraceSlot(ctx context.Context) (release func(), err error) {
+	release, err = rpc.TakeUntilAnswered(ctx, api.traceSlots, api.evmCallTimeout)
+	if errors.Is(err, rpc.ErrTokenTimeout) {
+		rpc.SetOverloadedFlag(ctx)
+		return nil, &rpc.CustomError{Code: rpc.ErrCodeServerOverloaded, Message: fmt.Sprintf("%s: all %d trace slots (--rpc.trace.concurrency) stayed taken for %v (--rpc.evmtimeout)", rpc.ErrMsgServerOverloaded, cap(api.traceSlots), api.evmCallTimeout)}
+	}
+	return release, err
+}
+
+// reserve counts n more bytes and reports whether the request still fits; once it fails, it fails for good, in a batch
+// for every request of it.
+func (b *traceBudget) reserve(n int) bool {
+	switch {
+	case b == nil:
+		return true
+	case b.held == nil:
+		return b.used.Add(int64(n)) <= b.limit
+	case b.refused.Load() != nil:
+		return false
+	case b.held.Add(int64(n)) > b.limit:
+		b.held.Add(-int64(n))
+		b.refused.Store(b.err())
+		return false
+	}
+	b.reserved.Add(int64(n))
+	return true
+}
+
+// exceeded reports whether the request is over the limit; once it is, it stays over.
+func (b *traceBudget) exceeded() bool {
+	switch {
+	case b == nil:
+		return false
+	case b.held == nil:
+		return b.used.Load() > b.limit
+	}
+	return b.refused.Load() != nil
+}
+
+// check counts a call's result, and its output when no tracer counted it, and returns the limit error once the
+// request is over the limit.
+func (b *traceBudget) check(traced bool, output []byte) error {
+	n := traceResultSize
+	if !traced {
+		n += 2 * len(output)
+	}
+	b.reserve(n)
+	if b.exceeded() {
+		return b.err()
+	}
+	return nil
+}
+
+// err is the answer to a request whose budget is exceeded.
+func (b *traceBudget) err() error {
+	return clientLimitExceededError(fmt.Sprintf("trace exceeds the size limit (max %d bytes, set by --rpc.trace.limit)", b.limit))
+}
+
+// hold starts the count again from the n bytes of traces that the request still holds.
+func (b *traceBudget) hold(n int64) {
+	switch {
+	case b == nil:
+	case b.held == nil:
+		b.used.Store(n)
+	default:
+		b.held.Add(n - b.reserved.Swap(n))
+	}
+}
+
+// keptBytes counts a call frame as the tracer counts it when it keeps it.
+func (t *ParityTrace) keptBytes() int {
+	n := traceFrameSize + traceAddressLevelSize*len(t.TraceAddress)
+	switch action := t.Action.(type) {
+	case *CallTraceAction:
+		n += 2 * len(action.Input)
+	case *CreateTraceAction:
+		n += 2 * len(action.Init)
+	}
+	switch result := t.Result.(type) {
+	case *TraceResult:
+		n += 2 * len(result.Output)
+	case *CreateTraceResult:
+		n += 2 * len(result.Code)
+	}
+	return n
+}
+
 // OeTracer is an OpenEthereum-style tracer
 type OeTracer struct {
 	r            *TraceCallResult
+	budget       *traceBudget // Shared by the tracers of one request
 	traceAddr    []int
 	traceStack   []*ParityTrace
 	precompile   bool // Whether the last CaptureStart was called with `precompile = true`
@@ -535,6 +664,13 @@ func (ot *OeTracer) OnTxEndV2(receipt *types.Receipt, usage mdgas.TxnGasUsage, e
 
 func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.Address, to accounts.Address, precompile bool, create bool, input []byte, gas mdgas.MdGas, value *uint256.Int, code []byte) {
 	if ot.r.VmTrace != nil {
+		// A create runs its input as code.
+		if create {
+			code = input
+		}
+		if !ot.budget.reserve(2 * len(code)) {
+			return
+		}
 		var vmTrace *VmTrace
 		if deep {
 			ot.memOffStack = append(ot.memOffStack, ot.callMemOff)
@@ -550,15 +686,11 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		} else {
 			vmTrace = ot.r.VmTrace
 		}
-		if create {
-			vmTrace.Code = bytes.Clone(input)
-			if ot.lastVmOp != nil {
-				ot.lastVmOp.Cost += int(gas.Execution)
-			}
-		} else {
-			// The code may reference transaction-scoped mmap memory, so detach before rollback.
-			vmTrace.Code = bytes.Clone(code)
+		if create && ot.lastVmOp != nil {
+			ot.lastVmOp.Cost += int(gas.Execution)
 		}
+		// The code may reference transaction-scoped mmap memory, so detach before rollback.
+		vmTrace.Code = bytes.Clone(code)
 	}
 	ot.builtin = precompile
 	if precompile && deep && (value == nil || value.IsZero()) && !(ot.frameTx != nil && len(ot.traceStack) == 1) {
@@ -569,6 +701,14 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 	}
 	if gas.Execution > 500000000 {
 		gas.Execution = 500000001 - (0x8000000000000000 - gas.Execution)
+	}
+	// The trace address of a frame is one level longer than its parent's.
+	addrLen := len(ot.traceAddr)
+	if deep {
+		addrLen++
+	}
+	if !ot.budget.reserve(traceFrameSize + 2*len(input) + traceAddressLevelSize*addrLen) {
+		return
 	}
 	trace := &ParityTrace{}
 	if create {
@@ -650,6 +790,9 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 }
 
 func (ot *OeTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
+	if ot.budget.exceeded() {
+		return
+	}
 	frameEntry := ot.frameTx != nil && depth == 1
 	if frameEntry {
 		ot.frameHasCode = len(code) > 0 || precompile
@@ -660,6 +803,9 @@ func (ot *OeTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acc
 		ot.lastVmOp, ot.lastOffStack = nil, nil
 		ot.lastMemOff, ot.lastMemLen, ot.callMemOff, ot.callMemLen = 0, 0, 0, 0
 		if ot.frameHasCode {
+			if !ot.budget.reserve(vmTraceOpSize) {
+				return
+			}
 			// The root has no bytecode: Pc identifies a frame, and Op stays unset.
 			op := &VmTraceOp{Pc: ot.traceStack[0].Subtraces, Cost: int(gas.Total()), Ex: &VmTraceEx{Push: []string{}}}
 			ot.r.VmTrace.Ops = append(ot.r.VmTrace.Ops, op)
@@ -674,6 +820,10 @@ func (ot *OeTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acc
 }
 
 func (ot *OeTracer) captureEndOrExit(deep bool, output []byte, gasUsed mdgas.MdGasUsage, err error) {
+	// Past the limit a frame can enter without its stack entries, so the stacks no longer match the frames.
+	if ot.budget.exceeded() {
+		return
+	}
 	if ot.r.VmTrace != nil {
 		if len(ot.vmOpStack) > 0 {
 			ot.lastOffStack = ot.vmOpStack[len(ot.vmOpStack)-1]
@@ -699,6 +849,9 @@ func (ot *OeTracer) captureEndOrExit(deep bool, output []byte, gasUsed mdgas.MdG
 		}
 	}
 	if !deep {
+		if !ot.budget.reserve(2 * len(output)) {
+			return
+		}
 		ot.r.Output = bytes.Clone(output)
 	}
 	ignoreError := false
@@ -711,6 +864,9 @@ func (ot *OeTracer) captureEndOrExit(deep bool, output []byte, gasUsed mdgas.MdG
 		// Frame checks can report a revert before execution, with no EVM result.
 		unexecutedFrame := ot.frameTx != nil && len(topTrace.TraceAddress) == 1 && !ot.frameHasCode
 		if errors.Is(err, vm.ErrExecutionReverted) && !unexecutedFrame {
+			if !ot.budget.reserve(2 * len(output)) {
+				return
+			}
 			// A reverted CREATE deploys nothing, so it reports its revert data as a call does,
 			// without the address it would have occupied.
 			topTrace.Result = &TraceResult{GasUsed: (*hexutil.U256)(uint256.NewInt(gasUsed.Execution)), Output: bytes.Clone(output)}
@@ -719,6 +875,9 @@ func (ot *OeTracer) captureEndOrExit(deep bool, output []byte, gasUsed mdgas.MdG
 		}
 	} else {
 		if len(output) > 0 {
+			if !ot.budget.reserve(2 * len(output)) {
+				return
+			}
 			switch topTrace.Type {
 			case CALL:
 				topTrace.Result.(*TraceResult).Output = bytes.Clone(output)
@@ -797,6 +956,9 @@ func (ot *OeTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage,
 }
 
 func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+	if ot.budget.exceeded() {
+		return
+	}
 	memory := scope.MemoryData()
 	st := scope.StackData()
 
@@ -828,7 +990,11 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 		}
 		for i := showStack - 1; i >= 0; i-- {
 			if len(st) > i {
-				ot.lastVmOp.Ex.Push = append(ot.lastVmOp.Ex.Push, tracers.StackBack(st, i).Hex())
+				value := tracers.StackBack(st, i).Hex()
+				if !ot.budget.reserve(len(value) + 3) {
+					return
+				}
+				ot.lastVmOp.Ex.Push = append(ot.lastVmOp.Ex.Push, value)
 			}
 		}
 		// Set the "mem" of the last operation
@@ -839,6 +1005,9 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 			setMem = true
 		}
 		if setMem && ot.lastMemLen > 0 {
+			if !ot.budget.reserve(2 * int(ot.lastMemLen)) {
+				return
+			}
 			cpy, err := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
 			if err != nil {
 				log.Warn("Failed to copy memory for trace output; this may happen with invalid offset/length",
@@ -858,11 +1027,18 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 		ot.lastOffStack.Ex.GasRemaining = int(gas.Execution)
 		ot.lastOffStack.Ex.StateGasRemaining = gas.State
 		if len(st) > 0 {
-			ot.lastOffStack.Ex.Push = []string{tracers.StackBack(st, 0).Hex()}
+			value := tracers.StackBack(st, 0).Hex()
+			if !ot.budget.reserve(len(value) + 3) {
+				return
+			}
+			ot.lastOffStack.Ex.Push = []string{value}
 		} else {
 			ot.lastOffStack.Ex.Push = []string{}
 		}
 		if ot.lastMemLen > 0 && memory != nil {
+			if !ot.budget.reserve(2 * int(ot.lastMemLen)) {
+				return
+			}
 			cpy, _ := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
 			if len(cpy) == 0 {
 				cpy = make([]byte, ot.lastMemLen)
@@ -875,6 +1051,9 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 	// and reports an operation it rejects before execution with that error. Neither executed.
 	if pc >= uint64(len(scope.Code())) || rejectedBeforeExecution(err) {
 		ot.lastVmOp = nil
+		return
+	}
+	if !ot.budget.reserve(vmTraceOpSize) {
 		return
 	}
 	ot.lastVmOp = &VmTraceOp{Ex: &VmTraceEx{}}
@@ -929,14 +1108,18 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 		}
 	case vm.SSTORE:
 		if len(st) > 1 {
-			ot.lastVmOp.Ex.Store = &VmTraceStore{Key: tracers.StackBack(st, 0).Hex(), Val: tracers.StackBack(st, 1).Hex()}
+			store := &VmTraceStore{Key: tracers.StackBack(st, 0).Hex(), Val: tracers.StackBack(st, 1).Hex()}
+			if !ot.budget.reserve(len(store.Key) + len(store.Val)) {
+				return
+			}
+			ot.lastVmOp.Ex.Store = store
 		}
 	}
 }
 
 // OnFaultV2 is called when an operation reported by OnOpcodeV2 fails during execution.
 func (ot *OeTracer) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
-	if ot.lastVmOp == nil || errors.Is(err, vm.ErrExecutionReverted) {
+	if ot.budget.exceeded() || ot.lastVmOp == nil || errors.Is(err, vm.ErrExecutionReverted) {
 		return
 	}
 	// Stack bounds are checked before the opcode hook, so an undefined opcode is the only fault
@@ -970,7 +1153,8 @@ func (ot *OeTracer) Stop(err error) {}
 
 // Implements execution/state/StateWriter to provide state diffs
 type StateDiff struct {
-	sdMap map[accounts.Address]*StateDiffAccount
+	sdMap  map[accounts.Address]*StateDiffAccount
+	budget *traceBudget // Counts the diff once CompareStates has built it
 }
 
 func (sd *StateDiff) UpdateAccountData(address accounts.Address, original, account *accounts.Account) error {
@@ -1156,7 +1340,29 @@ func (sd *StateDiff) CompareStates(initialTs, ts *state.TransactionState) error 
 	for _, addr := range toRemove {
 		delete(sd.sdMap, addr)
 	}
+	if !sd.budget.reserve(sd.keptBytes()) {
+		return sd.budget.err()
+	}
 	return nil
+}
+
+// keptBytes counts the diff at least at its encoded size.
+func (sd *StateDiff) keptBytes() int {
+	n := 0
+	for _, account := range sd.sdMap {
+		n += stateDiffAccountSize + stateDiffSlotSize*len(account.Storage)
+		switch code := account.Code.(type) {
+		case map[string]*StateDiffCode:
+			for _, change := range code {
+				n += 2 * (len(change.From) + len(change.To))
+			}
+		case map[string]hexutil.Bytes:
+			for _, c := range code {
+				n += 2 * len(c)
+			}
+		}
+	}
+	return n
 }
 
 func parseTraceTypes(traceTypes []string) (trace, stateDiff, vmTrace bool, err error) {
@@ -1177,6 +1383,11 @@ func parseTraceTypes(traceTypes []string) (trace, stateDiff, vmTrace bool, err e
 
 func (api *TraceAPIImpl) ReplayTransaction(ctx context.Context, txHash common.Hash, traceTypes []string, traceConfig *config.TraceConfig) (_ *TraceCallResult, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -1227,6 +1438,11 @@ func (api *TraceAPIImpl) ReplayBlockTransactions(ctx context.Context, blockNrOrH
 	if err := rejectPending(blockNrOrHash); err != nil {
 		return nil, err
 	}
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -1344,6 +1560,11 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 		return nil, err
 	}
 	defer func() { err = wrapPrunedHistory(err) }()
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -1415,6 +1636,7 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 		return nil, err
 	}
 	ot.compat = api.compatibility
+	ot.budget = newTraceBudget(ctx, api.traceLimit)
 	vmConfig := vm.Config{NoBaseFee: true}
 	if traceTypeTrace || traceTypeVmTrace {
 		ot.r = traceResult
@@ -1474,11 +1696,14 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 	}
+	if err := ot.budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+		return nil, err
+	}
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 	if traceTypeStateDiff {
 		sdMap := make(map[accounts.Address]*StateDiffAccount)
 		traceResult.StateDiff = sdMap
-		sd := &StateDiff{sdMap: sdMap}
+		sd := &StateDiff{sdMap: sdMap, budget: ot.budget}
 		if err := ethapi.EndCallTx(ts, evm.ChainRules(), sd); err != nil {
 			return nil, err
 		}
@@ -1508,6 +1733,11 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 		return nil, err
 	}
 	defer func() { err = wrapPrunedHistory(err) }()
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -1687,6 +1917,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	}
 	var tracer *tracers.Tracer
 	var tracingHooks *tracing.Hooks
+	budget := newTraceBudget(ctx, api.traceLimit)
 
 	for txIndex, msg := range msgs {
 		if isHistoricalStateReader && advanceTxNum {
@@ -1709,6 +1940,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			ot.config = oeConfig
 			ot.compat = api.compatibility
 			ot.r = traceResult
+			ot.budget = budget
 			if traceTypeTrace {
 				ot.traceAddr = []int{}
 			}
@@ -1731,7 +1963,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			cloneReader = state.NewCachedReader(stateReader, cloneCache)
 			sdMap := make(map[accounts.Address]*StateDiffAccount)
 			traceResult.StateDiff = sdMap
-			sd = &StateDiff{sdMap: sdMap}
+			sd = &StateDiff{sdMap: sdMap, budget: budget}
 		}
 
 		cur := state.AcquireExec(cachedReader, bs, blockCtx.BlockNumber, txIndex)
@@ -1764,6 +1996,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+		}
+		if err := budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+			state.ReleasePooled(cur)
+			return nil, nil, err
 		}
 
 		chainRules := blockCtx.Rules(chainConfig)
@@ -1846,11 +2082,13 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 
 	traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: args.txHash}
 	vmConfig := vm.Config{}
+	budget := newTraceBudget(ctx, api.traceLimit)
 	if traceTypeTrace || traceTypeVmTrace {
 		var ot OeTracer
 		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
+		ot.budget = budget
 		if traceTypeTrace {
 			ot.traceAddr = []int{}
 		}
@@ -1872,7 +2110,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		}
 		sdMap := make(map[accounts.Address]*StateDiffAccount)
 		traceResult.StateDiff = sdMap
-		sd = &StateDiff{sdMap: sdMap}
+		sd = &StateDiff{sdMap: sdMap, budget: budget}
 	}
 
 	cur := state.AcquireExec(state.NewCachedReader(stateReader, stateCache), nil, blockCtx.BlockNumber, txIndex)
@@ -1891,6 +2129,10 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
 	vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+	if err := budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+		state.ReleasePooled(cur)
+		return nil, err
+	}
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 	if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
@@ -2014,6 +2256,11 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, err
 	}
 
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	dbtx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -2070,6 +2317,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, err
 	}
 	ot.compat = api.compatibility
+	ot.budget = newTraceBudget(ctx, api.traceLimit)
 	vmConfig := vm.Config{}
 	if traceTypeTrace || traceTypeVmTrace {
 		ot.r = traceResult
@@ -2113,13 +2361,16 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 	if vmConfig.Tracer.HasTxEndHook() {
 		vmConfig.Tracer.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 	}
+	if err := ot.budget.check(traceTypeTrace || traceTypeVmTrace, execResult.ReturnData); err != nil {
+		return nil, err
+	}
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 
 	if traceTypeStateDiff {
 		sdMap := make(map[accounts.Address]*StateDiffAccount)
 		traceResult.StateDiff = sdMap
-		sd := &StateDiff{sdMap: sdMap}
+		sd := &StateDiff{sdMap: sdMap, budget: ot.budget}
 		if err := ethapi.EndCallTx(ts, evm.ChainRules(), sd); err != nil {
 			return nil, err
 		}

@@ -2714,6 +2714,20 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
   - Default: `100000`
 
+- `--rpc.trace.limit value`: Sets the maximum size, in bytes, of the traces one `trace_*` or `ots_traceTransaction` request may hold in memory, counted as the node builds them, with each transaction's `stateDiff`. The count is an estimate that can be above the answer: about 21% above for `vmTrace` operations, and a `vmTrace`-only request also counts the call frames it builds and then drops. A request that passes it fails with `-38026`.
+
+  - Default: `536870912` (512 MiB)
+  - Set to `0` for no limit.
+  - The traces of a block grow with its gas: raise the limit to trace large blocks with `vmTrace`.
+
+- `--rpc.trace.concurrency value`: Sets the maximum number of `trace_*` and `ots_traceTransaction` requests traced at once, over every transport; the others wait for a slot. A request keeps its slot until its answer is written, and the calls of a batch share one slot and one `--rpc.trace.limit`, so the traces held in memory stay under this number times `--rpc.trace.limit`.
+
+  - Default: the cores less two, at least two, and at most one per four times `--rpc.trace.limit` of memory, so one per 2 GiB at the default limit. A value you set does not follow `--rpc.trace.limit`: lower it if you raise the limit.
+  - Set to `0` for no limit.
+  - A request that waits `--rpc.evmtimeout` without a slot fails with `-32005` (server overloaded); a single HTTP request with streaming on, the default, also gets status 503, while with `--rpc.streaming.disable`, and in a batch, the status is 200. The later calls of its batch do not wait again.
+  - A client that does not read its answer keeps its slot until the write times out: `--http.timeouts.write` (30 minutes) over HTTP, 60 seconds over WebSocket, 10 minutes over IPC. A single HTTP call with streaming on gives its slot back before the last 256 KB are written.
+  - A batch is answered after its last request, so the limit applies to its trace calls together, with their answers it already holds; the answers of its other calls are not counted. A batch whose trace calls together pass the limit while they run gets `-38026` on every trace call, also one that failed on its own (for example an unknown method), as one request over the limit does; split such a batch into smaller ones. A trace call counts an estimate until its answer takes its place, so near the limit whether a batch passes it depends on which of its calls run at the same time (`--rpc.batch.concurrency`).
+
 - `--rpc.allow-unprotected-txs`: Allows unprotected transactions via RPC.
 
   - Default: `false`
@@ -4936,6 +4950,8 @@ Flags:
       --rpc.subscription.filters.maxtxs int         Maximum number of transactions to store per subscription.
       --rpc.subscription.filters.timeout duration   Timeout before idle filters are evicted. Defaults to 5m; set to 0 to disable eviction. (default 5m0s)
       --rpc.subscription.limit int                  Maximum number of concurrent subscriptions per connection (WebSocket, IPC). 0 = unlimited (default 1024)
+      --rpc.trace.concurrency int                   Maximum number of trace_* and ots_traceTransaction requests traced at once, on every transport. The others wait up to --rpc.evmtimeout, once per batch, then get -32005 (server overloaded). A request keeps its slot until its answer is written (a single streamed HTTP call: all but the last 256 KB), so a client that does not read keeps it until the write times out. The calls of a batch share one slot and one --rpc.trace.limit, so the traces held stay under this number times --rpc.trace.limit. Default: the cores less two, at least two, at most one per four times --rpc.trace.limit of memory (2 GiB at the default limit). 0 = no limit
+      --rpc.trace.limit int                         Maximum bytes of traces one trace_* or ots_traceTransaction request may hold in memory, counted as the node builds them, an estimate that can be above the answer (vmTrace operations about 21% above, and the call frames a vmTrace-only request builds and then drops); a request past it gets an error, and so does every trace call of a batch whose trace calls together pass it while they run. A block's traces grow with its gas. 0 = no limit (default 536870912)
       --rpc.txfeecap float                          Sets a cap on transaction fee (in ether) that can be sent via the RPC APIs (0 = no cap) (default 1)
       --socket.enabled                              Enable IPC server
       --socket.url string                           IPC server listening url. prefix supported are tcp, unix (default "unix:///var/run/erigon.sock")
@@ -7063,7 +7079,8 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38013` | `trace_call`, `trace_callMany`: the gas limit is below the intrinsic gas. |
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
-| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at the base cost of an authorization. With `--rpc.gascap=0` neither check applies. |
+| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at the base cost of an authorization. With `--rpc.gascap=0` neither check applies. Any method: the traces exceed `--rpc.trace.limit`. |
+| `-32005` | Any method: every `--rpc.trace.concurrency` slot stayed taken for `--rpc.evmtimeout`; a single HTTP request with streaming on, the default, also gets status 503, while with `--rpc.streaming.disable`, and in a batch, the status is 200. The later calls of its batch do not wait again. Retry later. |
 | `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout; a known block that is not executed yet (`block N is not executed (last executed: M)`), except in `trace_filter`. |
 
 ## Configuration flags
@@ -7071,8 +7088,10 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
 | `--rpc.gascap` | `50000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
-| `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
+| `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. It is also the longest a request waits for a `--rpc.trace.concurrency` slot. |
 | `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
+| `--rpc.trace.limit` | `536870912` (512 MiB) | Bytes of traces one request may hold in memory, counted as the node builds them: call frames with their input, output and code, `vmTrace` operations with their memory, stack and storage values, and each transaction's `stateDiff`. The count is an estimate that can be above the answer: about 21% above for `vmTrace` operations, and a `vmTrace`-only request also counts the call frames it builds and then drops. A request that passes it fails with `-38026`. A `trace_filter` sent as a single HTTP request writes each transaction's traces as it goes, so only the transaction being traced counts; if it passes the limit, the traces already sent are followed by the error. A batch is answered after its last request, so the limit applies to its trace calls together, with their answers it already holds; the answers of its other calls are not counted. A batch whose trace calls together pass the limit while they run gets `-38026` on every trace call, also one that failed on its own (for example an unknown method), as one request over the limit does; split such a batch into smaller ones. A trace call counts an estimate until its answer takes its place, so near the limit whether a batch passes it depends on which of its calls run at the same time (`--rpc.batch.concurrency`). `0` means no limit. |
+| `--rpc.trace.concurrency` | the cores less two, at least two, at most one per four times `--rpc.trace.limit` of memory (2 GiB at the default limit); a value you set does not follow the limit | Requests traced at once, over every transport; the others wait for a slot, up to `--rpc.evmtimeout`, then fail with `-32005`. A request keeps its slot until its answer is written, and the calls of a batch share one slot and one `--rpc.trace.limit`, so the traces held in memory stay under this number times `--rpc.trace.limit`. A client that does not read its answer keeps its slot until the write times out (30 minutes over HTTP, 60 seconds over WebSocket, 10 minutes over IPC). A single HTTP call with streaming on gives its slot back before the last 256 KB are written. `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
 
 ## JSON-RPC methods

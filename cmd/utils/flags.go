@@ -455,6 +455,16 @@ var (
 		Usage: "Maximum number of bytes returned from eth_call or similar invocations",
 		Value: 100_000,
 	}
+	RpcTraceLimit = cli.IntFlag{
+		Name:  "rpc.trace.limit",
+		Usage: "Maximum bytes of traces one trace_* or ots_traceTransaction request may hold in memory, counted as the node builds them, an estimate that can be above the answer (vmTrace operations about 21% above, and the call frames a vmTrace-only request builds and then drops); a request past it gets an error, and so does every trace call of a batch whose trace calls together pass it while they run. A block's traces grow with its gas. 0 = no limit",
+		Value: rpccfg.DefaultTraceLimit,
+	}
+	RpcTraceConcurrency = cli.IntFlag{
+		Name:  "rpc.trace.concurrency",
+		Usage: "Maximum number of trace_* and ots_traceTransaction requests traced at once, on every transport. The others wait up to --rpc.evmtimeout, once per batch, then get -32005 (server overloaded). A request keeps its slot until its answer is written (a single streamed HTTP call: all but the last 256 KB), so a client that does not read keeps it until the write times out. The calls of a batch share one slot and one --rpc.trace.limit, so the traces held stay under this number times --rpc.trace.limit. Default: the cores less two, at least two, at most one per four times --rpc.trace.limit of memory (2 GiB at the default limit). 0 = no limit",
+		Value: rpccfg.DefaultTraceConcurrency(rpccfg.DefaultTraceLimit),
+	}
 	HTTPTraceFlag = cli.BoolFlag{
 		Name:  "http.trace",
 		Usage: "Print all HTTP requests to logs with INFO level",

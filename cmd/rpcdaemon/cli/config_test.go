@@ -26,7 +26,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,6 +56,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
@@ -424,6 +427,21 @@ func TestGraphQLHandlerAdmissionControl(t *testing.T) {
 
 func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
-	cmd, _ := RootCommand()
+	cmd, _ := rootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}
+
+// rootCommand builds the command once, since RootCommand registers its flags on a package-level command.
+var rootCommand = sync.OnceValues(RootCommand)
+
+func TestRootCommandTraceConcurrencyFollowsTraceLimit(t *testing.T) {
+	const limit = 1 << 50
+	cmd, cfg := rootCommand()
+	require.NoError(t, cmd.ParseFlags([]string{"--rpc.trace.limit", strconv.Itoa(limit)}))
+	require.NoError(t, cmd.PersistentPreRunE(cmd, nil))
+	require.Equal(t, rpccfg.DefaultTraceConcurrency(limit), cfg.TraceConcurrency)
+
+	require.NoError(t, cmd.ParseFlags([]string{"--rpc.trace.concurrency", "7"}))
+	require.NoError(t, cmd.PersistentPreRunE(cmd, nil))
+	require.Equal(t, 7, cfg.TraceConcurrency)
 }
