@@ -17,7 +17,10 @@
 package jsonrpc
 
 import (
+	"fmt"
 	"math/big"
+	"os"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -51,6 +54,66 @@ import (
 // assertion because TruncateChangeSetsBelow raises CanUnwindToBlockNum past
 // the target and UpdateForkChoice then answers ReorgTooDeep.
 func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
+	runSetHeadStepBoundaryE2E(t, false)
+}
+
+// The same fold, with the target inside file coverage so the boundary-step
+// emit lowers the visible frontier instead of raising it. That is the geometry
+// a mode C or D unwind actually produces, and the lowering is announced to the
+// fill-enabled StateCache rather than asserted against.
+func TestSetHead_E2E_ForwardExecAcrossStepBoundary_TargetInsideFiledTerritory(t *testing.T) {
+	runSetHeadStepBoundaryE2E(t, true)
+}
+
+func runSetHeadStepBoundaryE2E(t *testing.T, targetInsideFiles bool) {
+	f := newStepBoundaryFixture(t)
+	candidates := f.midStepTargets(t, targetInsideFiles)
+	// Inside filed territory the interesting target is the HIGHEST one that
+	// still lowers the frontier: the shallowest such unwind, and the one
+	// production reaches. Walking up from the lowest would pick the deepest.
+	target := candidates[0]
+	if targetInsideFiles {
+		target = candidates[len(candidates)-1]
+	}
+	f.unwindAndReExecute(t, target)
+}
+
+// A step carved into a CHAIN of partial v4 files by successive unwind
+// generations: each unwind truncates the straddler the previous generation's
+// forward exec left behind, so the step ends up covered by several files
+// instead of one. The boundary fold then reads values across that chain.
+func TestSetHead_E2E_TwoUnwindGenerationsInOneStep(t *testing.T) {
+	f := newStepBoundaryFixture(t)
+	first, second := f.twoTargetsInOneStep(t)
+	stepStart := (first.lastTxNum / f.stepSize) * f.stepSize
+
+	// Ascending order is what chains the files: unwinding to the deeper target
+	// second would replace the shallower generation's file instead.
+	f.unwindAndReExecute(t, first)
+	require.NoError(t, f.m.WaitForStateRetirement(f.m.Ctx),
+		"the step's remainder must be filed before the second unwind, or there is no straddler to chain onto")
+	f.m.RescanAdminUnwindInventory(t)
+
+	f.unwindAndReExecute(t, second)
+
+	require.True(t, f.hasV4AccountsFileAbove(t, stepStart),
+		"no chained v4 file inside the step, so this test says nothing about the stacked geometry")
+}
+
+type stepBoundaryFixture struct {
+	m        *execmoduletester.ExecModuleTester
+	pack     *blockgen.ChainPack
+	head     uint64
+	stepSize uint64
+}
+
+type midStepTarget struct {
+	block     uint64
+	lastTxNum uint64
+	boundary  uint64
+}
+
+func newStepBoundaryFixture(t *testing.T) *stepBoundaryFixture {
 	const stepSize uint64 = 8
 
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -106,62 +169,104 @@ func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
 	require.Equal(t, uint64(48), head)
 	m.RescanAdminUnwindInventory(t)
 
-	// Mirror production's geometry: the target sits ABOVE the files' end, so
-	// the boundary-step emit raises the visible frontier rather than lowering
-	// it (lowering it trips the fill-enabled StateCache guard, which is a
-	// different contract). The target is mid-step, and a step boundary falls
-	// above it and at or below head, so the re-executed batch spans it and
-	// the deferred first fold is forced onto the step's last txNum.
-	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	filesEnd := agg.EndTxNumMinimax()
-	require.NotZero(t, filesEnd, "fixture must build state files or there is no boundary file to emit")
+	return &stepBoundaryFixture{m: m, pack: pack, head: head, stepSize: stepSize}
+}
 
-	var targetBlock, boundary uint64
-	{
-		roTx, err := m.DB.BeginTemporalRo(ctx)
+func (f *stepBoundaryFixture) filesEnd(t *testing.T) uint64 {
+	agg := f.m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	end := agg.EndTxNumMinimax()
+	require.NotZero(t, end, "fixture must build state files or there is no boundary file to emit")
+	return end
+}
+
+// midStepTargets lists, ascending, the mid-step blocks whose next step boundary
+// still sits at or below head, so the re-executed batch spans it and the
+// deferred first fold is forced onto the step's last txNum. insideFiles picks
+// which side of the files' end the target sits on, which decides whether the
+// boundary-step emit raises the visible frontier or lowers it.
+func (f *stepBoundaryFixture) midStepTargets(t *testing.T, insideFiles bool) []midStepTarget {
+	filesEnd := f.filesEnd(t)
+	ctx := f.m.Ctx
+	roTx, err := f.m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	headTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, f.head)
+	require.NoError(t, err)
+
+	var out []midStepTarget
+	for b := uint64(1); b < f.head; b++ {
+		lastTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, b)
 		require.NoError(t, err)
-		defer roTx.Rollback()
-		headTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, head)
-		require.NoError(t, err)
-		for b := uint64(1); b < head; b++ {
-			lastTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, b)
-			require.NoError(t, err)
-			if (lastTxNum+1)%stepSize == 0 {
-				continue // aligned cut: scenario 3a already covers it
-			}
-			if lastTxNum <= filesEnd {
-				continue // at or below file coverage: the emit would lower the frontier
-			}
-			nextBoundary := ((lastTxNum / stepSize) + 1) * stepSize
-			if nextBoundary <= headTxNum {
-				targetBlock, boundary = b, nextBoundary
-				break
-			}
+		if (lastTxNum+1)%f.stepSize == 0 {
+			continue // aligned cut: scenario 3a already covers it
 		}
-		roTx.Rollback()
-		require.NotZero(t, targetBlock, "fixture must offer a mid-step target inside filed territory with a boundary above it")
+		if insideFiles != (lastTxNum <= filesEnd) {
+			continue
+		}
+		boundary := ((lastTxNum / f.stepSize) + 1) * f.stepSize
+		if boundary > headTxNum {
+			continue
+		}
+		out = append(out, midStepTarget{block: b, lastTxNum: lastTxNum, boundary: boundary})
 	}
-	t.Logf("target=%d boundary txNum=%d filesEnd=%d stepSize=%d head=%d", targetBlock, boundary, filesEnd, stepSize, head)
+	require.NotEmpty(t, out,
+		"fixture must offer a mid-step target with a boundary above it (insideFiles=%v)", insideFiles)
+	t.Logf("filesEnd=%d stepSize=%d head=%d headTxNum=%d candidates=%d", filesEnd, f.stepSize, f.head, headTxNum, len(out))
+	return out
+}
+
+// twoTargetsInOneStep picks two mid-step targets sharing a step, from the
+// highest such step: the shallowest pair, and the one production reaches.
+func (f *stepBoundaryFixture) twoTargetsInOneStep(t *testing.T) (midStepTarget, midStepTarget) {
+	byBoundary := map[uint64][]midStepTarget{}
+	for _, c := range f.midStepTargets(t, true) {
+		byBoundary[c.boundary] = append(byBoundary[c.boundary], c)
+	}
+	boundaries := make([]uint64, 0, len(byBoundary))
+	for b := range byBoundary {
+		boundaries = append(boundaries, b)
+	}
+	slices.Sort(boundaries)
+	slices.Reverse(boundaries)
+	for _, b := range boundaries {
+		g := byBoundary[b]
+		if len(g) < 2 {
+			continue
+		}
+		first, second := g[len(g)-2], g[len(g)-1]
+		t.Logf("two generations in step ending txNum=%d: blocks %d(txNum=%d) then %d(txNum=%d)",
+			b, first.block, first.lastTxNum, second.block, second.lastTxNum)
+		return first, second
+	}
+	t.Fatal("fixture offers no step holding two mid-step targets inside filed territory")
+	return midStepTarget{}, midStepTarget{}
+}
+
+func (f *stepBoundaryFixture) unwindAndReExecute(t *testing.T, target midStepTarget) {
+	m := f.m
+	ctx := m.Ctx
+	t.Logf("unwind to block=%d lastTxNum=%d boundary txNum=%d filesEnd=%d",
+		target.block, target.lastTxNum, target.boundary, f.filesEnd(t))
 
 	// Production reached the boundary-step regen because changesets were gone
 	// for the range ("no unwindable block found from changesets"), so the
 	// shallow DB-only path was unavailable. Without this the unwind emits no
 	// boundary file at all and the step stays wholly DB-backed.
-	m.TruncateChangeSetsBelow(t, targetBlock+2)
+	m.TruncateChangeSetsBelow(t, target.block+2)
 
 	api := newSetHeadE2EAPI(t, m)
 	roTx, err := m.DB.BeginRo(ctx)
 	require.NoError(t, err)
 	defer roTx.Rollback()
-	originalHeadHash, err := rawdb.ReadCanonicalHash(roTx, head)
+	originalHeadHash, err := rawdb.ReadCanonicalHash(roTx, f.head)
 	require.NoError(t, err)
 	require.NotEqual(t, common.Hash{}, originalHeadHash)
-	targetHash, err := rawdb.ReadCanonicalHash(roTx, targetBlock)
+	targetHash, err := rawdb.ReadCanonicalHash(roTx, target.block)
 	require.NoError(t, err)
 	require.NotEqual(t, common.Hash{}, targetHash)
 	roTx.Rollback()
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(targetBlock), nil),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(target.block), nil),
 		"SetHead to a mid-step target must succeed")
 
 	roTx, err = m.DB.BeginRo(ctx)
@@ -170,30 +275,53 @@ func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
 	require.Equal(t, targetHash, rawdb.ReadHeadHeaderHash(roTx))
 	latest, err := rpchelper.GetLatestBlockNumber(roTx)
 	require.NoError(t, err)
-	require.Equal(t, targetBlock, latest)
+	require.Equal(t, target.block, latest)
 	roTx.Rollback()
 
 	// The deep path deletes block data above the target, so re-supply the
 	// payloads the way a CL would before driving the fork choice.
-	status, err := m.InsertBlocks(ctx, pack.Blocks[targetBlock:head])
+	status, err := m.InsertBlocks(ctx, f.pack.Blocks[target.block:f.head])
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, status, "re-inserting the unwound blocks must succeed")
 
-	// Re-execute targetBlock+1..head as one batch, crossing the boundary.
+	// Re-execute target.block+1..head as one batch, crossing the boundary.
 	result, err := m.ExecModule.UpdateForkChoice(ctx, originalHeadHash, originalHeadHash, originalHeadHash)
 	require.NoError(t, err, "re-execution across a step boundary must not error")
 	t.Logf("UpdateForkChoice status=%v validationError=%q latestValid=%x", result.Status, result.ValidationError, result.LatestValidHash)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status,
-		"a block in targetBlock+1..head failed to re-execute after a mid-step unwind spanning step boundary txNum %d", boundary)
+		"a block in %d..%d failed to re-execute after a mid-step unwind spanning step boundary txNum %d",
+		target.block+1, f.head, target.boundary)
 
 	roTx, err = m.DB.BeginRo(ctx)
 	require.NoError(t, err)
 	defer roTx.Rollback()
 	restored, err := rpchelper.GetLatestBlockNumber(roTx)
 	require.NoError(t, err)
-	require.Equal(t, head, restored, "chain must be restored to the original head")
-	restoredHash, err := rawdb.ReadCanonicalHash(roTx, head)
+	require.Equal(t, f.head, restored, "chain must be restored to the original head")
+	restoredHash, err := rawdb.ReadCanonicalHash(roTx, f.head)
 	require.NoError(t, err)
 	require.Equal(t, originalHeadHash, restoredHash,
-		"re-executed head hash must match the original — a mismatch means the boundary fold produced a different root")
+		"re-executed head hash must match the original - a mismatch means the boundary fold produced a different root")
+	roTx.Rollback()
+}
+
+// hasV4AccountsFileAbove reports whether a v4 accounts .kv starts above
+// stepStart - the signature of a file chained onto an earlier generation's
+// rather than one replacing it.
+func (f *stepBoundaryFixture) hasV4AccountsFileAbove(t *testing.T, stepStart uint64) bool {
+	agg := f.m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	entries, err := os.ReadDir(agg.Dirs().SnapDomain)
+	require.NoError(t, err)
+	found := false
+	for _, e := range entries {
+		var from, to uint64
+		if _, err := fmt.Sscanf(e.Name(), "v4.0-accounts.%d-%d.kv", &from, &to); err != nil {
+			continue
+		}
+		t.Logf("v4 accounts file %s (from=%d stepStart=%d)", e.Name(), from, stepStart)
+		if from > stepStart {
+			found = true
+		}
+	}
+	return found
 }

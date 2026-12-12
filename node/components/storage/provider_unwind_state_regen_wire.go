@@ -329,6 +329,14 @@ func (p *Provider) regenerateBoundaryStepFiles(
 					return nil, err
 				}
 				pairs = append(pairs, alignedPairEntry, stubPairEntry)
+				// History takes no aligned/stub split: its entries are a
+				// record rather than a latest value, so one copy stopping at
+				// lastTxN already matches the stub's frontier.
+				if hp, err := p.emitPairedHistoryV4(ctx, sd, kvDomain, fileEntry, plan.fromTxNum, lastTxNum); err != nil {
+					return nil, fmt.Errorf("emit paired v4 history for %s: %w", sd, err)
+				} else if hp != nil {
+					historyPairs = append(historyPairs, *hp)
+				}
 				continue
 			case kvDomain == kv.CommitmentDomain && action == actionRegenTruncate:
 				finalPath := boundaryRegenFinalPath(p.Aggregator, kvDomain, plan.fromTxNum, action, lastTxNum, oldPath)
@@ -537,8 +545,10 @@ func (p *Provider) emitSplitStraddler(
 	)
 
 	if kvDomain == kv.CommitmentDomain {
-		alignedAnchorState := commitmentdb.NewCommitmentState(alignedTxN, 0, recompute.alignedEncodedState)
-		alignedAnchor, encErr := alignedAnchorState.Encode()
+		// CommitmentStateRecord, not the legacy envelope directly: only HPH
+		// wraps, so wrapping unconditionally stores a double-wrapped blob
+		// under the v3 key and the next unwind's baseline restore rejects it.
+		_, alignedAnchor, encErr := commitmentdb.CommitmentStateRecord(recompute.alignedEncodedState, alignedTxN, 0)
 		if encErr != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("encode aligned commitment anchor: %w", encErr)
 		}

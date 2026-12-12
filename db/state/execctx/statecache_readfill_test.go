@@ -1210,3 +1210,46 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	_, _, ok = branches.Get(key)
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
+
+type fakePermitter struct {
+	fakeForbidder
+	permits int
+}
+
+func (p *fakePermitter) PermitVisibilityLowering() func() {
+	p.permits++
+	return func() { p.permits-- }
+}
+
+type fakeHasPermitter struct{ p *fakePermitter }
+
+func (h fakeHasPermitter) Agg() any { return h.p }
+
+// An unwind lowers the file frontier, so it is the one lowering the forbid
+// assert must let through - and the entries filled above that frontier have to
+// go with it. The frontier drops in phases, so the window is a pair the caller
+// holds open across them, not a scope around one call.
+func TestUnwindStateCache_HoldsTheWindowOpenUntilClosed(t *testing.T) {
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+
+	p := &fakePermitter{}
+	closeWindow := execctx.UnwindStateCache(fakeHasPermitter{p}, sc, 42)
+	require.Equal(t, 1, p.permits, "the window must stay open past the call that opened it")
+	closeWindow()
+	require.Equal(t, 0, p.permits, "closing must end the window")
+}
+
+// The window is the aggregator's, so a db that cannot produce one must fail
+// loudly rather than let the trim run with the assert still armed.
+func TestUnwindStateCache_FailsLoudOnAShapeMismatch(t *testing.T) {
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+
+	require.NotPanics(t, func() { execctx.UnwindStateCache(struct{}{}, nil, 42)() },
+		"no cache, no assert to lift")
+	require.Panics(t, func() { execctx.UnwindStateCache(struct{}{}, sc, 42) },
+		"a db that cannot produce its aggregator must fail loudly")
+	require.Panics(t, func() { execctx.UnwindStateCache(fakeHasBadAgg{}, sc, 42) },
+		"an aggregator without PermitVisibilityLowering must fail loudly")
+}

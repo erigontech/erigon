@@ -1156,3 +1156,79 @@ func TestCheckExecutable_NamesTheListHoldingTheViewBack(t *testing.T) {
 		return nil
 	}))
 }
+
+// A mode C or D unwind trims files below the frontier a fill-enabled cache was
+// filled against, so the lowering it causes is correct rather than a
+// programming error. The unwind announces itself; the assert stands everywhere
+// else.
+func TestVisibilityLowering_AnUnwindWindowPermitsIt(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	require.NoError(t, agg.OpenFolder(db))
+
+	agg.ForbidVisibilityLowering()
+
+	agg.dirtyFilesLock.Lock()
+	defer agg.dirtyFilesLock.Unlock()
+	dropped := 0
+	agg.d[kv.AccountsDomain].dirtyFiles.CloseIf(func(item *FilesItem) bool {
+		if item.endTxNum == 2*alignStepSize {
+			dropped++
+			return true
+		}
+		return false
+	})
+	require.Equal(t, 1, dropped)
+
+	closeWindow := agg.PermitVisibilityLowering()
+	require.NotPanics(t, func() { agg.recalcVisibleFiles(nil) },
+		"a trim inside an unwind window is the one legitimate lowering")
+	closeWindow()
+}
+
+// The permit is counted, so one unwind closing its window - or closing it twice
+// - must not disarm the assert while another still holds one.
+func TestVisibilityLowering_TheWindowIsCounted(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	ranges := []testFileRange{{0, 1}, {1, 2}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+	require.NoError(t, agg.OpenFolder(db))
+
+	agg.ForbidVisibilityLowering()
+	closeOuter := agg.PermitVisibilityLowering()
+	closeInner := agg.PermitVisibilityLowering()
+	closeInner()
+	closeInner()
+
+	agg.dirtyFilesLock.Lock()
+	defer agg.dirtyFilesLock.Unlock()
+	dropStepEnd := func(end uint64) {
+		dropped := 0
+		agg.d[kv.AccountsDomain].dirtyFiles.CloseIf(func(item *FilesItem) bool {
+			if item.endTxNum == end {
+				dropped++
+				return true
+			}
+			return false
+		})
+		require.Equal(t, 1, dropped)
+	}
+
+	dropStepEnd(2 * alignStepSize)
+	require.NotPanics(t, func() { agg.recalcVisibleFiles(nil) },
+		"an inner window closed twice must not spend the outer unwind's permit")
+
+	closeOuter()
+	dropStepEnd(alignStepSize)
+	require.Panics(t, func() { agg.recalcVisibleFiles(nil) },
+		"with the last window closed the assert is armed again")
+}

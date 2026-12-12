@@ -1042,6 +1042,30 @@ func GuardAggregatorForCache(db any, sc *cache.StateCache) {
 	f.ForbidVisibilityLowering()
 }
 
+// UnwindStateCache drops what sc holds above unwindToTxNum and lifts the
+// aggregator's visibility-lowering assert, returning the function that closes
+// the window. An unwind lowers the file frontier in phases - the trim stages it,
+// finalisation makes it visible after the commit - so the window spans the whole
+// unwind, not just the call that starts it. The counterpart to
+// GuardAggregatorForCache: same duck typing, same loud failure rather than a
+// trim that lowers a frontier with the assert armed.
+func UnwindStateCache(db any, sc *cache.StateCache, unwindToTxNum uint64) func() {
+	if sc == nil || !sc.FillsEnabled() {
+		return func() {}
+	}
+	sc.Applier().Unwind(unwindToTxNum)
+	h, ok := db.(interface{ Agg() any })
+	if !ok {
+		panic(fmt.Sprintf("assert: unwind under a fill-enabled StateCache over %T, which cannot produce its aggregator - the trim would lower a frontier with the assert armed", db))
+	}
+	agg := h.Agg()
+	p, ok := agg.(interface{ PermitVisibilityLowering() func() })
+	if !ok {
+		panic(fmt.Sprintf("assert: aggregator %T lacks PermitVisibilityLowering - the trim would lower a frontier with the assert armed", agg))
+	}
+	return p.PermitVisibilityLowering()
+}
+
 // InitStateCacheVersion lets read-only txs use the state cache before the first
 // executed block binds it. Only a node with executed blocks qualifies: snapshot
 // downloads add state without advancing the state version, and Execution
