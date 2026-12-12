@@ -47,7 +47,7 @@ func TestValidator(t *testing.T) {
 	validator := NewValidatorFromParameters(pubKey, withdrawalCred, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
 
 	// Testing the Get methods
-	assert.Equal(t, pubKey, validator.PublicKey())
+	assert.Equal(t, pubKey[:], validator.PublicKeyBytes())
 	assert.Equal(t, withdrawalCred, validator.WithdrawalCredentials())
 	assert.Equal(t, effectiveBalance, validator.EffectiveBalance())
 	assert.Equal(t, slashed, validator.Slashed())

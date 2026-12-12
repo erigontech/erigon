@@ -180,7 +180,7 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		// domain = get_domain(state, DOMAIN_VOLUNTARY_EXIT, voluntary_exit.epoch)
 		// signing_root = compute_signing_root(voluntary_exit, domain)
 		// assert bls.Verify(validator.pubkey, signing_root, signed_voluntary_exit.signature)
-		pk = val.PublicKey()
+		pk = [48]byte(val.PublicKeyBytes())
 		domainType := s.beaconCfg.DomainVoluntaryExit
 		if state.Version() < clparams.DenebVersion {
 			domain, err = state.GetDomain(domainType, voluntaryExit.Epoch)

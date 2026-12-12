@@ -1,0 +1,253 @@
+package solid
+
+import (
+	"math"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/common/ssz"
+)
+
+func pqKey(b byte) []byte {
+	pk := goldenPubkey(b)
+	return pk[:32]
+}
+
+func pqValidatorFixture() Validator {
+	return NewValidatorWithKey(
+		pqKey(0x41),
+		goldenHash(0x42),
+		31_000_000_000,
+		true,
+		2, 3, 4, 5,
+	)
+}
+
+func TestValidatorLayouts(t *testing.T) {
+	bls, ok := LayoutForRecordLen(ValidatorSize)
+	require.True(t, ok)
+	require.Equal(t, 48, bls.PubKeySize)
+	require.False(t, bls.HasVrfRoot)
+	require.Equal(t, 8, bls.HashLeafCount())
+
+	pq, ok := LayoutForRecordLen(MaxValidatorSize)
+	require.True(t, ok)
+	require.Equal(t, 32, pq.PubKeySize)
+	require.True(t, pq.HasVrfRoot)
+	require.Equal(t, 9, pq.HashLeafCount())
+	require.Equal(t, 137, pq.RecordSize())
+
+	_, ok = LayoutForRecordLen(0)
+	require.False(t, ok)
+	_, ok = LayoutForRecordLen(120)
+	require.False(t, ok)
+	_, ok = LayoutForRecordLen(136)
+	require.False(t, ok)
+	_, ok = LayoutForRecordLen(138)
+	require.False(t, ok)
+}
+
+func TestLayoutForVersion(t *testing.T) {
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		layout, err := LayoutForVersion(version)
+		require.NoError(t, err)
+		require.Equal(t, ValidatorSize, layout.RecordSize())
+	}
+	_, err := LayoutForVersion(clparams.HighestStateVersion + 1)
+	require.Error(t, err)
+	_, err = LayoutForVersion(255)
+	require.Error(t, err)
+}
+
+func TestValidatorSelfDescribingPQ(t *testing.T) {
+	v := pqValidatorFixture()
+	require.Len(t, []byte(v), 137)
+	require.NoError(t, v.Validate())
+	require.Equal(t, 32, v.PubKeySize())
+	require.Equal(t, pqKey(0x41), v.PublicKeyBytes())
+	require.Equal(t, goldenHash(0x42), v.WithdrawalCredentials())
+	require.Equal(t, uint64(31_000_000_000), v.EffectiveBalance())
+	require.True(t, v.Slashed())
+	require.Equal(t, uint64(2), v.ActivationEligibilityEpoch())
+	require.Equal(t, uint64(3), v.ActivationEpoch())
+	require.Equal(t, uint64(4), v.ExitEpoch())
+	require.Equal(t, uint64(5), v.WithdrawableEpoch())
+
+	encoded, err := v.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Len(t, encoded, 137)
+
+	decoded := make(Validator, 137)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.Phase0Version)))
+	require.Equal(t, v, decoded)
+
+	clone := v.Clone().(Validator)
+	require.Len(t, []byte(clone), 137)
+	require.Equal(t, make(Validator, 137), clone)
+}
+
+func TestValidatorDecodeRejectsBadSizes(t *testing.T) {
+	var empty Validator
+	require.Error(t, empty.DecodeSSZ(make([]byte, ValidatorSize), 0))
+
+	short := make(Validator, ValidatorSize)
+	require.Error(t, short.DecodeSSZ(make([]byte, ValidatorSize-1), 0))
+	require.Error(t, short.DecodeSSZ(make([]byte, MaxValidatorSize), 0))
+
+	odd := make(Validator, 120)
+	require.Error(t, odd.Validate())
+	require.Zero(t, odd.PubKeySize())
+	require.Nil(t, odd.PublicKeyBytes())
+}
+
+func TestValidatorHashPQMatchesReference(t *testing.T) {
+	v := pqValidatorFixture()
+	root, err := v.HashSSZ()
+	require.NoError(t, err)
+
+	layout, err := v.Layout()
+	require.NoError(t, err)
+	flat := make([]byte, layout.HashLeafCount()*32)
+	require.NoError(t, v.CopyHashBufferTo(flat))
+	var want [32]byte
+	require.NoError(t, merkle_tree.MerkleRootFromFlatLeavesWithLimit(flat, want[:], 16))
+	require.Equal(t, want, root)
+}
+
+func TestCopyHashBufferClearsPrefill(t *testing.T) {
+	for _, v := range []Validator{
+		goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64),
+		pqValidatorFixture(),
+	} {
+		layout, err := v.Layout()
+		require.NoError(t, err)
+		size := layout.HashLeafCount() * 32
+
+		zero := make([]byte, size)
+		require.NoError(t, v.CopyHashBufferTo(zero))
+
+		dirty := make([]byte, size)
+		for i := range dirty {
+			dirty[i] = 0xff
+		}
+		require.NoError(t, v.CopyHashBufferTo(dirty))
+		require.Equal(t, zero, dirty)
+	}
+}
+
+func TestValidatorSetPQRoundTrip(t *testing.T) {
+	v0 := pqValidatorFixture()
+	v1 := NewValidatorWithKey(pqKey(0x51), goldenHash(0x52), 30_000_000_000, false, 6, 7, math.MaxUint64, math.MaxUint64)
+
+	set := NewValidatorSetWithSize(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit), MaxValidatorSize)
+	set.Append(v0)
+	set.Append(v1)
+	require.Equal(t, 2, set.Length())
+	require.Equal(t, 2*MaxValidatorSize, set.EncodingSizeSSZ())
+
+	encoded, err := set.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Len(t, encoded, 2*MaxValidatorSize)
+
+	decoded := NewValidatorSet(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
+	require.NoError(t, decoded.decodeWithLayout(encoded, pqValidatorLayout))
+
+	for _, set := range []*ValidatorSet{set, decoded} {
+		require.NotPanics(t, func() {
+			_, _ = set.HashSSZ()
+		})
+	}
+}
+
+func TestValidatorSetRejectsMixedRecordSize(t *testing.T) {
+	set := NewValidatorSetWithSize(16, MaxValidatorSize)
+	require.PanicsWithValue(t, "ValidatorSet -- Append: record size 121, want 137", func() {
+		set.Append(NewValidator())
+	})
+	set.Append(pqValidatorFixture())
+	require.PanicsWithValue(t, "ValidatorSet -- Set: record size 121, want 137", func() {
+		set.Set(0, NewValidator())
+	})
+}
+
+func TestValidatorSetDecodePicksLayoutByVersion(t *testing.T) {
+	pq := pqValidatorFixture()
+
+	set := NewValidatorSet(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
+	encoded, err := pq.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	require.Equal(t, ssz.ErrBufferNotRounded, set.DecodeSSZ(encoded, int(clparams.Phase0Version)))
+	require.NoError(t, set.decodeWithLayout(encoded, pqValidatorLayout))
+	require.Equal(t, MaxValidatorSize, set.list.elemSize())
+	require.Equal(t, pq.PublicKeyBytes(), set.Get(0).PublicKeyBytes())
+
+	err = set.DecodeSSZ(encoded, 255)
+	require.Error(t, err)
+}
+
+func TestValidatorSetLengthCollision(t *testing.T) {
+	buf := make([]byte, MaxValidatorSize*ValidatorSize)
+	require.Zero(t, len(buf)%ValidatorSize)
+
+	blsSet := NewValidatorSet(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
+	require.NoError(t, blsSet.DecodeSSZ(buf, int(clparams.Phase0Version)))
+	require.Equal(t, MaxValidatorSize, blsSet.Length())
+
+	pqSet := NewValidatorSetWithSize(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit), MaxValidatorSize)
+	require.NoError(t, pqSet.decodeWithLayout(buf, pqValidatorLayout))
+	require.Equal(t, ValidatorSize, pqSet.Length())
+
+	require.Error(t, pqSet.decodeWithLayout(make([]byte, ValidatorSize), pqValidatorLayout))
+}
+
+func TestValidatorSetShareChunksRequiresSameSize(t *testing.T) {
+	blsSet := NewValidatorSet(16)
+	blsSet.Append(NewValidator())
+	pqSet := NewValidatorSetWithSize(16, MaxValidatorSize)
+	pqSet.Append(pqValidatorFixture())
+
+	require.Zero(t, pqSet.ShareChunks(blsSet))
+	require.False(t, pqSet.SamePubkeys(blsSet, 1))
+}
+
+func TestValidatorLeafMatchesHashSSZ(t *testing.T) {
+	for _, v := range []Validator{
+		goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64),
+		pqValidatorFixture(),
+	} {
+		want, err := v.HashSSZ()
+		require.NoError(t, err)
+		var got [32]byte
+		validatorLeaf(v, got[:])
+		require.Equal(t, want, got)
+	}
+}
+
+func TestValidatorSetPQMethods(t *testing.T) {
+	v0 := pqValidatorFixture()
+	v1 := NewValidatorWithKey(pqKey(0x51), goldenHash(0x52), 30_000_000_000, false, 6, 7, math.MaxUint64, math.MaxUint64)
+
+	set := NewValidatorSetWithSize(16, MaxValidatorSize)
+	set.Append(v0)
+	set.Append(v1)
+
+	var keys [][]byte
+	for _, v := range set.All(0, set.Length()) {
+		keys = append(keys, append([]byte(nil), v.PublicKeyBytes()...))
+	}
+	require.Equal(t, [][]byte{pqKey(0x41), pqKey(0x51)}, keys)
+
+	copied := NewValidatorSet(16)
+	set.CopyTo(copied)
+	require.Equal(t, set.EncodingSizeSSZ(), copied.EncodingSizeSSZ())
+	require.Equal(t, v0.PublicKeyBytes(), copied.Get(0).PublicKeyBytes())
+	require.True(t, set.SamePubkeys(copied, 2))
+
+	clone := set.Clone().(*ValidatorSet)
+	require.NotPanics(t, func() { clone.Append(pqValidatorFixture()) })
+	require.Panics(t, func() { clone.Append(NewValidator()) })
+}

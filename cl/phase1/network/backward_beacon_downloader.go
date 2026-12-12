@@ -214,7 +214,7 @@ func backfilledGloasEnvelopeSigningKey(anchorState *state.CachingBeaconState, bl
 		if err != nil {
 			return common.Bytes48{}, false, fmt.Errorf("get proposer validator %d: %w", block.Block.ProposerIndex, err)
 		}
-		return validator.PublicKey(), true, nil
+		return common.Bytes48(validator.PublicKeyBytes()), true, nil
 	}
 	builders := anchorState.GetBuilders()
 	if builders == nil || builderIndex >= uint64(builders.Len()) {

@@ -1,6 +1,7 @@
 package solid
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -75,36 +76,61 @@ func (p *validatorRootWorkerPool) releaseHelpers(helperCount int) {
 	}
 }
 
-var validatorRootScratch = sync.Pool{New: func() any { return new([8][32]byte) }}
+var validatorRootScratch = sync.Pool{New: func() any { return new([16][32]byte) }}
 
 func validatorLeaf(elem, out []byte) {
-	chunks := validatorRootScratch.Get().(*[8][32]byte)
+	chunks := validatorRootScratch.Get().(*[16][32]byte)
 	validatorRoot(Validator(elem), out, chunks)
 	validatorRootScratch.Put(chunks)
 }
 
-func validatorRoot(validator Validator, out []byte, chunks *[8][32]byte) {
+func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
+	layout, ok := LayoutForRecordLen(len(validator))
+	if !ok {
+		panic(fmt.Sprintf("validator leaf: %v: %d bytes", errUnknownValidatorLen, len(validator)))
+	}
 	clear(chunks[:])
-	copy(chunks[0][:], validator[:32])
-	copy(chunks[1][:16], validator[32:48])
-	if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
+	var pos, leaf int
+	if layout.PubKeySize == 48 {
+		copy(chunks[0][:], validator[:32])
+		copy(chunks[1][:16], validator[32:48])
+		if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
+			panic(err)
+		}
+		pos, leaf = 48, 1
+	} else {
+		copy(chunks[0][:], validator[:layout.PubKeySize])
+		pos, leaf = layout.PubKeySize, 1
+	}
+	if layout.HasVrfRoot {
+		copy(chunks[leaf][:], validator[pos:pos+32])
+		pos, leaf = pos+32, leaf+1
+	}
+	copy(chunks[leaf][:], validator[pos:pos+32])
+	pos, leaf = pos+32, leaf+1
+	copy(chunks[leaf][:8], validator[pos:pos+8])
+	pos, leaf = pos+8, leaf+1
+	chunks[leaf][0] = validator[pos]
+	pos, leaf = pos+1, leaf+1
+	for range 4 {
+		copy(chunks[leaf][:8], validator[pos:pos+8])
+		pos, leaf = pos+8, leaf+1
+	}
+
+	count := layout.HashLeafCount()
+	padded := 1
+	for padded < count {
+		padded <<= 1
+	}
+	half := padded / 2
+	if err := gohashtree.Hash(chunks[:half], chunks[:padded]); err != nil {
 		panic(err)
 	}
-	copy(chunks[1][:], validator[48:80])
-	copy(chunks[2][:8], validator[80:88])
-	chunks[3][0] = validator[88]
-	copy(chunks[4][:8], validator[89:97])
-	copy(chunks[5][:8], validator[97:105])
-	copy(chunks[6][:8], validator[105:113])
-	copy(chunks[7][:8], validator[113:121])
-	if err := gohashtree.Hash(chunks[:4], chunks[:8]); err != nil {
-		panic(err)
-	}
-	if err := gohashtree.Hash(chunks[:2], chunks[:4]); err != nil {
-		panic(err)
-	}
-	if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
-		panic(err)
+	for half > 1 {
+		half /= 2
+		if err := gohashtree.Hash(chunks[:half], chunks[:half*2]); err != nil {
+			panic(err)
+		}
 	}
 	copy(out, chunks[0][:])
 }

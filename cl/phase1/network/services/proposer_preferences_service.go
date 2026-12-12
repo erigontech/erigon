@@ -294,7 +294,7 @@ func newProposerPreferencesValidationView(validationState *state.CachingBeaconSt
 		validatorIndex := lookahead.Get(i)
 		view.proposerLookahead[i] = validatorIndex
 		if val, err := validationState.ValidatorForValidatorIndex(int(validatorIndex)); err == nil {
-			view.proposerPubkeys[validatorIndex] = val.PublicKey()
+			view.proposerPubkeys[validatorIndex] = common.Bytes48(val.PublicKeyBytes())
 		}
 	}
 	return view, nil

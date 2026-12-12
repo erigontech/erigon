@@ -211,7 +211,7 @@ func unmarshalSSZFrom(r io.Reader, length, version int, schema ...any) (err erro
 		span := end - offsets[i]
 		if validators, ok := obj.(*solid.ValidatorSet); ok {
 			field := &io.LimitedReader{R: total, N: int64(span)}
-			if err = validators.DecodeSSZFrom(field, span); err == nil && field.N != 0 {
+			if err = validators.DecodeSSZFrom(field, span, version); err == nil && field.N != 0 {
 				err = fmt.Errorf("left %d of %d bytes unread", field.N, span)
 			}
 		} else {

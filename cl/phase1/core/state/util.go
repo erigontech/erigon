@@ -43,7 +43,7 @@ func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawal
 	conf := s.BeaconConfig()
 
 	validator := solid.NewValidator()
-	validator.SetPublicKey(pubkey)
+	validator.SetPublicKeyBytes(pubkey[:])
 	validator.SetWithdrawalCredentials(withdrawalCredentials)
 	validator.SetActivationEligibilityEpoch(conf.FarFutureEpoch)
 	validator.SetActivationEpoch(conf.FarFutureEpoch)
@@ -175,7 +175,7 @@ func QueueExcessActiveBalance(s abstract.BeaconState, vindex uint64, validator s
 		// Use bls.G2_POINT_AT_INFINITY as a signature field placeholder
 		// and GENESIS_SLOT to distinguish from a pending deposit request
 		s.AppendPendingDeposit(&solid.PendingDeposit{
-			PubKey:                validator.PublicKey(),
+			PubKey:                common.Bytes48(validator.PublicKeyBytes()),
 			WithdrawalCredentials: validator.WithdrawalCredentials(),
 			Amount:                excessBalance,
 			Signature:             bls.InfiniteSignature,

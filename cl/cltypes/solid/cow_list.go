@@ -129,6 +129,7 @@ func progressiveCowLayout(limit, h int) cowLayout {
 // share.
 type cowList[E cowElem] struct {
 	layout cowLayout
+	size   int // element size; 0 means len(E). Fixed at construction, never changed in place.
 	l      int
 
 	chunks  []cowSlot
@@ -159,7 +160,10 @@ func (l *cowList[E]) locate(e int) (chunk, offset int) {
 	return p >> l.layout.h, p & (1<<l.layout.h - 1)
 }
 
-func (*cowList[E]) elemSize() int {
+func (l *cowList[E]) elemSize() int {
+	if l.size != 0 {
+		return l.size
+	}
 	var e E
 	return len(e)
 }
@@ -338,7 +342,7 @@ func (l *cowList[E]) copyTo(dst *cowList[E]) {
 		dst.chunks = dst.chunks[:n]
 	}
 	copy(dst.chunks, l.chunks)
-	dst.layout, dst.l = l.layout, l.l
+	dst.layout, dst.l, dst.size = l.layout, l.l, l.size
 
 	l.hashMu.Lock()
 	dst.copyTop(l)
@@ -351,7 +355,7 @@ func (l *cowList[E]) copyTo(dst *cowList[E]) {
 // shareChunks replaces l's full chunks that equal ref's chunk at the same index
 // with ref's chunk, and returns how many chunks are shared.
 func (l *cowList[E]) shareChunks(ref *cowList[E]) int {
-	if l.layout != ref.layout {
+	if l.layout != ref.layout || l.elemSize() != ref.elemSize() {
 		return 0
 	}
 	shared := 0

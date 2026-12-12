@@ -200,7 +200,7 @@ func TestValidatorSetSamePubkeys(t *testing.T) {
 	withPubkey := func(i int) []Validator {
 		out := append([]Validator(nil), vals...)
 		v := Validator(bytes.Clone(out[i]))
-		v.SetPublicKey([48]byte{0xff, byte(i)})
+		v.SetPublicKeyBytes(append([]byte{0xff, byte(i)}, make([]byte, 46)...))
 		out[i] = v
 		return out
 	}

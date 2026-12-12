@@ -171,7 +171,8 @@ func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.Cach
 	subCommitteeSize := cfg.SyncCommitteeSize / cfg.SyncCommitteeSubnetCount
 	startSubCommittee := subCommittee * subCommitteeSize
 	for i := startSubCommittee; i < startSubCommittee+subCommitteeSize; i++ {
-		if syncCommittee.PublicKeyAt(int(i)) == publicKey { // turn on this bit
+		committeeKey := syncCommittee.PublicKeyAt(int(i))
+		if bytes.Equal(committeeKey[:], publicKey) { // turn on this bit
 			if utils.IsBitOn(contribution.AggregationBits, int(i-startSubCommittee)) {
 				return nil
 			}

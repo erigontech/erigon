@@ -62,7 +62,7 @@ type BeaconStateExtension interface {
 	ComputeNextSyncCommittee() (*solid.SyncCommittee, error)
 	GetAttestingIndicies(attestation *solid.Attestation, checkBitsLength bool) ([]uint64, error)
 	GetValidatorChurnLimit() uint64
-	ValidatorIndexByPubkey(key [48]byte) (uint64, bool)
+	ValidatorIndexByPubkey(key []byte) (uint64, bool)
 	PreviousStateRoot() common.Hash
 	SetPreviousStateRoot(root common.Hash)
 	GetValidatorActivationChurnLimit() uint64
@@ -264,7 +264,7 @@ type BeaconStateMinimal interface {
 //
 //go:generate mockgen -typed=true -destination=./mock_services/beacon_state_reader_mock.go -package=mock_services . BeaconStateReader
 type BeaconStateReader interface {
-	ValidatorPublicKey(index int) (common.Bytes48, error)
+	ValidatorPublicKey(index int) ([]byte, error)
 	GetDomain(domainType [4]byte, epoch uint64) ([]byte, error)
 	CommitteeCount(epoch uint64) uint64
 	ValidatorForValidatorIndex(index int) (solid.ValidatorView, error)

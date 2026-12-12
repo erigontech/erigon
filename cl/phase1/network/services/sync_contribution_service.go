@@ -218,7 +218,7 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 		}
 
 		// [REJECT] The aggregator's validator index is in the declared subcommittee of the sync committee that signs for the contribution slot -- i.e. state.validators[contribution_and_proof.aggregator_index].pubkey in get_sync_subcommittee_pubkeys(state, contribution.subcommittee_index).
-		if !slices.Contains(subcommiteePubsKeys, aggregatorPubKey) {
+		if !slices.Contains(subcommiteePubsKeys, common.Bytes48(aggregatorPubKey)) {
 			return errors.New("aggregator's validator index is not in subcommittee")
 		}
 
@@ -354,7 +354,7 @@ func verifySyncContributionSelectionProof(st *state.CachingBeaconState, contribu
 		return nil, nil, nil, err
 	}
 
-	return selectionProof[:], selectionDataRoot[:], aggregatorPubKey[:], nil
+	return selectionProof[:], selectionDataRoot[:], aggregatorPubKey, nil
 }
 
 // verifySyncContributionProof verifies the contribution aggregated signature.
@@ -398,5 +398,5 @@ func verifyAggregatorSignatureForSyncContribution(s *state.CachingBeaconState, s
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return signedContributionAndProof.Signature[:], signingRoot[:], aggregatorPubKey[:], nil
+	return signedContributionAndProof.Signature[:], signingRoot[:], aggregatorPubKey, nil
 }

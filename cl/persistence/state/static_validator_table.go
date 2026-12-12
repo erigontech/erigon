@@ -57,7 +57,7 @@ type StaticValidator struct {
 func NewStaticValidatorFromValidator(v solid.ValidatorView, slot uint64) *StaticValidator {
 	return &StaticValidator{
 		// Initializes each field with the current state of the validator.
-		publicKeys:            []staticValidatorField[common.Bytes48]{{slot, v.PublicKey()}},
+		publicKeys:            []staticValidatorField[common.Bytes48]{{slot, common.Bytes48(v.PublicKeyBytes())}},
 		withdrawalCredentials: []staticValidatorField[common.Hash]{{slot, v.WithdrawalCredentials()}},
 		slashed:               []staticValidatorField[bool]{{slot, v.Slashed()}},
 		activationEligibility: []staticValidatorField[uint64]{{slot, v.ActivationEligibilityEpoch()}},
@@ -211,7 +211,8 @@ func (s *StaticValidator) PublicKey(slot uint64) common.Bytes48 {
 }
 
 func (s *StaticValidator) ToValidator(v solid.Validator, slot uint64) {
-	v.SetPublicKey(s.PublicKey(slot))
+	pk := s.PublicKey(slot)
+	v.SetPublicKeyBytes(pk[:])
 	v.SetWithdrawalCredentials(s.WithdrawalCredentials(slot))
 	v.SetSlashed(s.Slashed(slot))
 	v.SetActivationEligibilityEpoch(s.ActivationEligibilityEpoch(slot))
