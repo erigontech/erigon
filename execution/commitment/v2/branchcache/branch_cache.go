@@ -245,12 +245,11 @@ func NewBranchCache(tailCapacity int) *BranchCache {
 
 func (c *BranchCache) Close() {
 	if c.closed.CompareAndSwap(false, true) {
-		c.tailMu.Lock()
-		t := c.tail.Swap(nil)
-		c.tailMu.Unlock()
-		if t != nil {
+		c.lockAllPutStripes()
+		if t := c.tail.Swap(nil); t != nil {
 			t.Close()
 		}
+		c.unlockAllPutStripes()
 		activeBranchCaches.Add(-1)
 	}
 }
