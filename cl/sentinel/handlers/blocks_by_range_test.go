@@ -307,6 +307,7 @@ type countingStream struct {
 	network.Stream
 	r    io.Reader
 	read int
+	w    bytes.Buffer
 }
 
 func (s *countingStream) Read(p []byte) (int, error) {
@@ -314,6 +315,8 @@ func (s *countingStream) Read(p []byte) (int, error) {
 	s.read += n
 	return n, err
 }
+
+func (s *countingStream) Write(p []byte) (int, error) { return s.w.Write(p) }
 
 // A fixed-size request whose prefix claims a large payload must be refused before that payload is read.
 func TestBlocksByRangeRefusesOversizedRequest(t *testing.T) {
@@ -326,7 +329,8 @@ func TestBlocksByRangeRefusesOversizedRequest(t *testing.T) {
 	require.NoError(t, sw.Close())
 
 	s := &countingStream{r: &req}
-	require.ErrorIs(t, (&ConsensusHandlers{}).beaconBlocksByRangeHandler(s), ssz_snappy.ErrPayloadExceedsLimit)
+	require.NoError(t, (&ConsensusHandlers{}).beaconBlocksByRangeHandler(s))
+	require.Equal(t, byte(InvalidRequestPrefix), s.w.Bytes()[0])
 	require.Less(t, s.read, 64, "the handler read the claimed payload")
 }
 
