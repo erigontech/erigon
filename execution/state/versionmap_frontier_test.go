@@ -83,6 +83,30 @@ func TestFrontier_AbandonedCellIsGatedByHighWater(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(5), val)
 }
 
+// A Done cell is immutable, so the frontier must never hide it — even when a later run of its tx
+// flushed a higher incarnation on another slot, leaving the Done cell below the tx's high-water. A
+// BAL value is published Done at its tx; gating it would lose the access-list value for a slot the
+// re-run left alone. Only estimate/validated cells can be abandoned.
+func TestFrontier_DoneCellNotHiddenBelowHighWater(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slotSeed := accounts.InternKey(common.Hash{0x04})
+	slotOther := accounts.InternKey(common.Hash{0x05})
+	vm := NewVersionMap(seededSlotBAL(addr, slotSeed))
+	vm.InitStamps(3)
+
+	val, _, ok := vm.ReadStorage(addr, slotSeed, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(42), val)
+
+	vm.FlushWrites(storageWriteSet(addr, slotOther, 1, 7, ValueChanged), false)
+
+	val, res, ok := vm.ReadStorage(addr, slotSeed, 2)
+	require.True(t, ok, "the Done BAL seed is immutable; the frontier must not hide it")
+	require.Equal(t, 1, res.DepIdx())
+	require.Equal(t, *uint256.NewInt(42), val)
+}
+
 // LatestTxIndex drives revival detection, so it must not report an abandoned write as the latest:
 // after a tx re-runs at a higher incarnation and does NOT rewrite the path, the earlier run's cell
 // is below the frontier and LatestTxIndex falls through. Pins the gate added to the non-floor

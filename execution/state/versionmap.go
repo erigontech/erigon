@@ -354,12 +354,26 @@ type VersionMap struct {
 	absentAccountHook func()
 }
 
-// supersededByFrontier reports whether a floor cell written by tx txIdx at incarnation inc has been
-// superseded by a later run of that tx — a higher incarnation has since been flushed (R12) — so a
-// read must skip it and fall through, as if the stale cell were not there. The frontier is the
-// per-tx high-water incarnation (writeStamps.hw), maintained at flush: R13, only flush mutates the
-// map. With no stamps installed (RPC single-shot, tests) nothing is superseded.
-func (vm *VersionMap) supersededByFrontier(txIdx int, inc Incarnation) bool {
+// hiddenFromFloor reports whether a floor or latest-cell scan must skip v (written by tx txIdx): it
+// was deleted, or it is a non-final cell a later run of the tx superseded — its incarnation is below
+// the tx's high-water frontier (R12). A Done cell is immutable, so a re-run never supersedes it; only
+// estimate/validated cells can be abandoned, and only those the frontier hides.
+func hiddenFromFloor[T any](vm *VersionMap, txIdx int, v *WriteCell[T]) bool {
+	inc, flag := v.loadState()
+	if flag == flagDeleted {
+		return true
+	}
+	if flag == FlagDone {
+		return false
+	}
+	return vm.belowFrontier(txIdx, inc)
+}
+
+// belowFrontier reports whether incarnation inc of tx txIdx is under the tx's high-water frontier —
+// a later run has since flushed a higher incarnation (R12). The frontier is the per-tx high-water
+// incarnation (writeStamps.hw), maintained at flush: R13, only flush mutates the map. With no stamps
+// installed (RPC single-shot, tests) nothing is below the frontier.
+func (vm *VersionMap) belowFrontier(txIdx int, inc Incarnation) bool {
 	if vm == nil {
 		return false
 	}
@@ -1197,7 +1211,7 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1234,7 +1248,7 @@ func floorCell[T any](vm *VersionMap, cells *cellStore[T], txIdx int) (int, *Wri
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1253,7 +1267,7 @@ func floorRecordCell(vm *VersionMap, cells *cellStore[accountValues], txIdx int)
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1397,7 +1411,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(vm, e, txIdx, false)
 	if e.AccountValues.Len() > 0 {
 		e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-			if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+			if hiddenFromFloor(vm, k, v) {
 				return true
 			}
 			if !v.Value.createContract {
@@ -1417,7 +1431,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1511,7 +1525,7 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		// Skip a pure lifecycle marker (a destruct / create-contract fact with no record),
@@ -1565,7 +1579,7 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1639,7 +1653,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if !v.Value.createContract {
@@ -1727,7 +1741,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case ValuesPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1737,7 +1751,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case SelfDestructPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1747,7 +1761,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case BalancePath:
 		if e.Balance.Len() > 0 {
 			e.Balance.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1757,7 +1771,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case NoncePath:
 		if e.Nonce.Len() > 0 {
 			e.Nonce.Descend(txIdxLimit, func(k int, v *WriteCell[uint64]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1767,7 +1781,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodePath:
 		if e.Code.Len() > 0 {
 			e.Code.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.Code]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1777,7 +1791,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodeHashPath:
 		if e.CodeHash.Len() > 0 {
 			e.CodeHash.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.CodeHash]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1787,7 +1801,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CodeSizePath:
 		if e.CodeSize.Len() > 0 {
 			e.CodeSize.Descend(txIdxLimit, func(k int, v *WriteCell[int]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1797,7 +1811,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case CreateContractPath:
 		if e.AccountValues.Len() > 0 {
 			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				if !v.Value.createContract {
@@ -1810,7 +1824,7 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 	case StoragePath:
 		if cells, ok := e.Storage.Load(key); ok {
 			cells.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+				if hiddenFromFloor(vm, k, v) {
 					return true
 				}
 				fk = k
@@ -1885,7 +1899,7 @@ func accountLifecycleLocked(vm *VersionMap, e *AccountEntry, txIdx int, resolved
 	haveLatest := false
 	wiped := false
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if !haveLatest {
@@ -1936,7 +1950,7 @@ func highestBelow[T any](vm *VersionMap, cells *cellStore[T], limit int, resolve
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		// Only Done proves a lasting revival: a Validated cell is still revertible
@@ -1960,7 +1974,7 @@ func highestBelowRecord(vm *VersionMap, cells *cellStore[accountValues], limit i
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if v.Value.IsNil() {
@@ -2010,7 +2024,7 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if k < lo {
@@ -2037,7 +2051,7 @@ func findDoneSelfDestructLocked(vm *VersionMap, e *AccountEntry, lo, hi int, tar
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() || vm.supersededByFrontier(k, v.loadInc()) {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if k < lo {
