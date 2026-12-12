@@ -368,6 +368,22 @@ tests only for genuine gaps. Representative existing coverage per rule:
   `AppendOnly.superseded_invisible` + `done_never_hidden` (only-estimates) + `revalidate_clash_on_move`.
   Status: SPEC; the frontier + gated `readFloor`/`validateReadImpl` is the code migration that follows.
 
+- **R13 only flush mutates the version map; any other mutation is invalid** — the ENFORCEMENT form
+  of R11/R12, and the detector for a spec break. The sole operation permitted to change version-map
+  state is **flush** (`FlushWrites`): a tx publishing its write-set at its incarnation (estimate),
+  and its commit-time advance to complete. Flush is purely additive — it appends cells and advances
+  the monotone per-cell status and the frontier; it never removes or rewrites a published cell. Any
+  version-map mutation **not performed by flush is a spec break by definition** — this is what makes
+  detection decidable: it keys on *who mutates*, not on the mutation's shape, so it catches even
+  `resetToSeed` (which publishes a fresh cell — append-shaped — but from `DropWrite`, not flush).
+  `deleteCell`/`DropWrite`/`resetToSeed`/`clearLifecycleCell` and the mid-block `cells.Delete` are
+  all mutations outside flush, hence all invalid. Enforcement: flush is the only exported mutator;
+  `putCell`/state-advance are unexported and called only by flush; the read-path store exposes no
+  `Delete` (the seam uses a wholesale `reset()` when no readers exist); a ruleguard flags any
+  version-map write outside the flush implementation as `spec:R13`, and an `AssertEnabled` guard
+  panics on a non-flush mutation at runtime. Status: SPEC; the surface-narrowing is the code
+  migration — consolidating the scattered write surface is what makes R11/R12 checkable at all.
+
 - **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
   allocated the account's ValuesPath cell) must drop that cell, so the account reads its
   committed base again; a content-less bare marker left behind reads as a removal. The create and
