@@ -545,8 +545,10 @@ func (p *Provider) emitSplitStraddler(
 	)
 
 	if kvDomain == kv.CommitmentDomain {
-		alignedAnchorState := commitmentdb.NewCommitmentState(alignedTxN, 0, recompute.alignedEncodedState)
-		alignedAnchor, encErr := alignedAnchorState.Encode()
+		// CommitmentStateRecord, not the legacy envelope directly: only HPH
+		// wraps, so wrapping unconditionally stores a double-wrapped blob
+		// under the v3 key and the next unwind's baseline restore rejects it.
+		_, alignedAnchor, encErr := commitmentdb.CommitmentStateRecord(recompute.alignedEncodedState, alignedTxN, 0)
 		if encErr != nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("encode aligned commitment anchor: %w", encErr)
 		}

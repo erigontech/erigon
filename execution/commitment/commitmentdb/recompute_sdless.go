@@ -208,7 +208,8 @@ func recomputeAtTxNumWithoutSDInternal(
 
 	if baselineFound {
 		if baselineTxNum, err = restoreCommitmentBaseline(trie, baselineBytes); err != nil {
-			return nil, nil, 0, nil, fmt.Errorf("restore baseline commitment state: %w", err)
+			return nil, nil, 0, nil, fmt.Errorf("restore baseline commitment state (key=%x bytes=%d fileEndStep=%d maxStep=%d): %w",
+				stateKey, len(baselineBytes), baselineFileEndStep, maxStep, err)
 		}
 	}
 
