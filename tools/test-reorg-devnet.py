@@ -207,40 +207,62 @@ def run(enclave):
         for node in list(stopped_validators):
             validators(node, True)
 
-    healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
-    after = retry("read healed branches", lambda: [block(node, height) for node in node_ids])
-    assert same_block(after) and after[branch_a_node-1]["hash"] == branch_a, "healing lost the restored branch"
-    check_state(after)
-    missing_receipts = set()
-    for tx_hash in before[branch_b_node-1]["transactions"]:
-        receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
-        if receipt is None:
-            missing_receipts.add(tx_hash)
-            continue
-        receipt_hash = receipt.get("transactionHash")
-        assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
-        canonical = retry("receipt's canonical block", lambda: block(witness, receipt["blockNumber"]))
-        assert (receipt["blockHash"], receipt["blockNumber"]) == (canonical["hash"], canonical["number"]), (
-            f"stale receipt for {tx_hash}"
-        )
-        index = int(receipt["transactionIndex"], 16)
-        transactions = canonical["transactions"]
-        assert 0 <= index < len(transactions) and transactions[index] == tx_hash, (
-            f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
-        )
+    def check_restored_branch(through_height):
+        blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
+        for node, header in zip(node_ids, blocks, strict=True):
+            assert header["hash"] == branch_a, (
+                f"node {node} lost the restored branch at {height}: {header['hash']} != {branch_a}"
+            )
+        check_state(blocks)
 
-    if missing_receipts:
-        # A transaction from B can also appear at a different height on A.
-        for number in range(start + 1, int(healed[0]["number"], 16) + 1):
-            canonical = retry(f"canonical block {number}", lambda: block(branch_a_node, hex(number)))
-            for tx_hash in canonical["transactions"]:
-                assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
+        missing_receipts = set()
+        receipts_by_block = {}
+        for tx_hash in before[branch_b_node-1]["transactions"]:
+            receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
+            if receipt is None:
+                missing_receipts.add(tx_hash)
+                continue
+            receipt_hash = receipt.get("transactionHash")
+            assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
+            receipts_by_block.setdefault(receipt["blockNumber"], []).append(receipt)
+
+        for number, receipts in receipts_by_block.items():
+            canonical = retry(f"witness block {number}", lambda: block(witness, number))
+            # The witness can already see a new block while A is still catching up.
+            winning_receipts = wait(f"branch A receipts at {number}",
+                                    lambda: rpc(execution[branch_a_node-1], "eth_getBlockReceipts", number), timeout=60)
+            transactions = canonical["transactions"]
+            for receipt in receipts:
+                tx_hash = receipt["transactionHash"]
+                assert (receipt["blockHash"], number) == (canonical["hash"], canonical["number"]), (
+                    f"stale receipt for {tx_hash}"
+                )
+                index = int(receipt["transactionIndex"], 16)
+                assert 0 <= index < len(transactions) and transactions[index] == tx_hash, (
+                    f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
+                )
+                assert index < len(winning_receipts) and receipt == winning_receipts[index], (
+                    f"receipt for {tx_hash} differs from branch A at {number}[{index}]"
+                )
+
+        if missing_receipts:
+            # A transaction from B can also appear at a different height on A.
+            for number in range(start + 1, through_height + 1):
+                canonical = retry(f"canonical block {number}", lambda: block(branch_a_node, hex(number)))
+                for tx_hash in canonical["transactions"]:
+                    assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
+
+    healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
+    healed_height = int(healed[0]["number"], 16)
+    check_restored_branch(healed_height)
 
     service = f"el-{witness}-erigon-{clients[witness-1]}"
     cli("service", "stop", enclave, service)
     cli("service", "start", enclave, service)
     execution[witness-1] = endpoint(service, "ws-rpc")
-    recovered = wait("restarted witness EL catches up", lambda: converged(int(height, 16) + 12))
+    recovery_height = max(healed_height, int(height, 16) + 12)
+    recovered = wait("restarted witness EL catches up", lambda: converged(recovery_height))
+    check_restored_branch(int(recovered[0]["number"], 16))
     check_state(recovered)
     # Convergence trails the slowest node; require a block beyond every current EL head.
     head_after_recovery = retry("heads after recovery", lambda: max(int(block(node)["number"], 16) for node in node_ids))
