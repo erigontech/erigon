@@ -96,7 +96,11 @@ type Aggregator struct {
 	// domains' visible ends while set; Close clears it (shutdown is not a
 	// fill window).
 	visibilityLoweringForbidden atomic.Bool
-	snapshotBuildSema           *semaphore.Weighted
+	// visibilityLoweringPermits: open unwind windows. An unwind lowers the
+	// frontier in phases - the trim stages it, finalisation makes it visible -
+	// so the permit is counted and spans them all.
+	visibilityLoweringPermits atomic.Int32
+	snapshotBuildSema         *semaphore.Weighted
 
 	branchCacheDisabled            bool
 	skipFilesDBGapCheck            bool
@@ -670,6 +674,15 @@ func (a *Aggregator) ForbidVisibilityLowering() {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.visibilityLoweringForbidden.Store(true)
+}
+
+// PermitVisibilityLowering lifts the forbid assert until the returned function
+// is called: an unwind is the one legitimate lowering. The caller must
+// invalidate the cache the forbid was raised for - nothing here can reach it.
+func (a *Aggregator) PermitVisibilityLowering() func() {
+	a.visibilityLoweringPermits.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { a.visibilityLoweringPermits.Add(-1) }) }
 }
 
 func (a *Aggregator) setUnalignedDomain(d kv.Domain, v bool) {
@@ -2668,7 +2681,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd, next.stoppedBy = toTxNum, dirtyEnd, stoppedBy
 
-	if a.visibilityLoweringForbidden.Load() {
+	if a.visibilityLoweringForbidden.Load() && a.visibilityLoweringPermits.Load() == 0 {
 		prev := a.visible.Load()
 		for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 			if prev.d[d] == nil || next.d[d] == nil {

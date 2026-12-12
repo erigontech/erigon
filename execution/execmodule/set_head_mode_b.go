@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/execctx"
 )
 
 // modeBQuiescenceTimeout bounds how long SetHead's mode B path will
@@ -100,6 +101,17 @@ func (e *ExecModule) setHeadModeB(ctx context.Context, tx kv.TemporalRwTx, targe
 	// Engine is threaded in so Provider.Unwind can run the partial-block
 	// re-exec path internally when a mid-block step cut is detected.
 	args := UnwindArgs{Tx: tx, Engine: e.engine}
+
+	unwindToTxNum, unwindToTxNumErr := e.blockReader.TxnumReader().Max(ctx, tx, targetBlock)
+	if unwindToTxNumErr != nil {
+		e.unwinder.AbortUnwind()
+		return fmt.Errorf("SetHead mode B: resolve target txNum: %w", unwindToTxNumErr)
+	}
+
+	// The frontier drops in phases - the trim stages it, FinalizeUnwind below
+	// makes it visible after the commit - so the cache is invalidated and the
+	// assert lifted across all of them, every early return included.
+	defer execctx.UnwindStateCache(e.db, e.stateCache, unwindToTxNum)()
 
 	if err := e.unwinder.Unwind(ctx, targetBlock, args); err != nil {
 		// Unwind staged FS / inventory / network ops up to the point

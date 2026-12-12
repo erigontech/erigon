@@ -51,6 +51,18 @@ import (
 // assertion because TruncateChangeSetsBelow raises CanUnwindToBlockNum past
 // the target and UpdateForkChoice then answers ReorgTooDeep.
 func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
+	runSetHeadStepBoundaryE2E(t, false)
+}
+
+// The same fold, with the target inside file coverage so the boundary-step
+// emit lowers the visible frontier instead of raising it. That is the geometry
+// a mode C or D unwind actually produces, and the lowering is announced to the
+// fill-enabled StateCache rather than asserted against.
+func TestSetHead_E2E_ForwardExecAcrossStepBoundary_TargetInsideFiledTerritory(t *testing.T) {
+	runSetHeadStepBoundaryE2E(t, true)
+}
+
+func runSetHeadStepBoundaryE2E(t *testing.T, targetInsideFiles bool) {
 	const stepSize uint64 = 8
 
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -106,12 +118,11 @@ func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
 	require.Equal(t, uint64(48), head)
 	m.RescanAdminUnwindInventory(t)
 
-	// Mirror production's geometry: the target sits ABOVE the files' end, so
-	// the boundary-step emit raises the visible frontier rather than lowering
-	// it (lowering it trips the fill-enabled StateCache guard, which is a
-	// different contract). The target is mid-step, and a step boundary falls
-	// above it and at or below head, so the re-executed batch spans it and
-	// the deferred first fold is forced onto the step's last txNum.
+	// The target is mid-step, and a step boundary falls above it and at or
+	// below head, so the re-executed batch spans it and the deferred first
+	// fold is forced onto the step's last txNum. targetInsideFiles picks which
+	// side of the files' end the target sits on, which decides whether the
+	// boundary-step emit raises the visible frontier or lowers it.
 	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 	filesEnd := agg.EndTxNumMinimax()
 	require.NotZero(t, filesEnd, "fixture must build state files or there is no boundary file to emit")
@@ -123,14 +134,21 @@ func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
 		defer roTx.Rollback()
 		headTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, head)
 		require.NoError(t, err)
-		for b := uint64(1); b < head; b++ {
+		// Inside filed territory the interesting target is the HIGHEST one that
+		// still lowers the frontier: the shallowest such unwind, and the one
+		// production reaches. Walking up from 1 would pick the deepest instead.
+		for i := uint64(1); i < head; i++ {
+			b := i
+			if targetInsideFiles {
+				b = head - i
+			}
 			lastTxNum, err := rawdbv3.TxNums.Max(ctx, roTx, b)
 			require.NoError(t, err)
 			if (lastTxNum+1)%stepSize == 0 {
 				continue // aligned cut: scenario 3a already covers it
 			}
-			if lastTxNum <= filesEnd {
-				continue // at or below file coverage: the emit would lower the frontier
+			if targetInsideFiles != (lastTxNum <= filesEnd) {
+				continue
 			}
 			nextBoundary := ((lastTxNum / stepSize) + 1) * stepSize
 			if nextBoundary <= headTxNum {
@@ -139,7 +157,8 @@ func TestSetHead_E2E_ForwardExecAcrossStepBoundary(t *testing.T) {
 			}
 		}
 		roTx.Rollback()
-		require.NotZero(t, targetBlock, "fixture must offer a mid-step target inside filed territory with a boundary above it")
+		require.NotZero(t, targetBlock,
+			"fixture must offer a mid-step target with a boundary above it (targetInsideFiles=%v)", targetInsideFiles)
 	}
 	t.Logf("target=%d boundary txNum=%d filesEnd=%d stepSize=%d head=%d", targetBlock, boundary, filesEnd, stepSize, head)
 
