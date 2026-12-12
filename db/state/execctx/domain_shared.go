@@ -53,6 +53,9 @@ import (
 
 var mxFlushTook = metrics.GetOrCreateSummary("domain_flush_took")
 
+// ErrRemoteDB is returned for a transaction of a remote database, which cannot hold uncommitted domain writes.
+var ErrRemoteDB = errors.New("not available without a local datadir: start rpcdaemon with --datadir")
+
 // KvList sort.Interface to sort write list by keys
 type KvList struct {
 	Keys []string
@@ -367,6 +370,9 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		sd.mem = o.mem
 	} else {
 		sd.mem = tx.Debug().NewMemBatch(&sd.metrics)
+		if sd.mem == nil {
+			return nil, ErrRemoteDB
+		}
 	}
 	// Fetch the aggregator-scope branch cache (lives on the commitment
 	// Domain, shared across all SharedDomains derived from this

@@ -69,6 +69,11 @@ block (i.e. to current state) with comparable performance to a local RPC daemon
 (around 2x slower vs 10x slower without state cache). Since there can be multiple such RPC daemons per one Erigon node,
 it may scale well for some workloads that are heavy on the current state queries.
 
+A remote RPC daemon cannot build the commitment trie, so `eth_getProof`, `eth_simulateV1`, `eth_getWitness`,
+`eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and the post-state root of pre-Byzantium
+receipts on a node with commitment history return an error asking for `--datadir`. Serve them from the embedded RPC
+or from an RPC daemon with `--datadir` on the Erigon machine.
+
 ### Healthcheck
 
 There are 2 options for running healtchecks: POST request or a GET request with custom headers. Both options are
