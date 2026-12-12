@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -39,14 +40,11 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
-	secp256k1fp "github.com/consensys/gnark-crypto/ecc/secp256k1/fp"
-	secp256k1fr "github.com/consensys/gnark-crypto/ecc/secp256k1/fr"
-	p256fp "github.com/consensys/gnark-crypto/ecc/secp256r1/fp"
-	p256fr "github.com/consensys/gnark-crypto/ecc/secp256r1/fr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -843,8 +841,8 @@ func modExpInput(base, exp, mod []byte) []byte {
 
 func TestModExpInverseKnownPrimes(t *testing.T) {
 	for _, p := range []*big.Int{
-		bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), secp256k1fp.Modulus(),
-		secp256k1fr.Modulus(), p256fp.Modulus(), p256fr.Modulus(),
+		bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), crypto.S256().Params().P,
+		crypto.S256().Params().N, elliptic.P256().Params().P, elliptic.P256().Params().N,
 	} {
 		exp := new(big.Int).Sub(p, big.NewInt(2)).Bytes()
 		for _, pad := range []int{0, 1, 32, 992} {

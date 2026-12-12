@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -37,10 +38,6 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bn254"
 	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
-	secp256k1fp "github.com/consensys/gnark-crypto/ecc/secp256k1/fp"
-	secp256k1fr "github.com/consensys/gnark-crypto/ecc/secp256k1/fr"
-	p256fp "github.com/consensys/gnark-crypto/ecc/secp256r1/fp"
-	p256fr "github.com/consensys/gnark-crypto/ecc/secp256r1/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -621,10 +618,10 @@ var modExpInversions = []modExpInversion{
 	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
 	newModExpInversion(bn254fp.Modulus(), func(b []byte) [32]byte { var x bn254fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
 	newModExpInversion(fr.Modulus(), func(b []byte) [32]byte { var x fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
-	bigModExpInversion(secp256k1fp.Modulus()),
-	bigModExpInversion(secp256k1fr.Modulus()),
-	bigModExpInversion(p256fp.Modulus()),
-	bigModExpInversion(p256fr.Modulus()),
+	bigModExpInversion(crypto.S256().Params().P),
+	bigModExpInversion(crypto.S256().Params().N),
+	bigModExpInversion(elliptic.P256().Params().P),
+	bigModExpInversion(elliptic.P256().Params().N),
 }
 
 type modExpInversion struct {
