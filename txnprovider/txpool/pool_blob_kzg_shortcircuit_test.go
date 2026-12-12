@@ -273,23 +273,36 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	pool := seedBlobKZGTestPool(t, ctx)
+	pool.cfg.AccountSlots = 1
 	require.NoError(t, pool.start(ctx))
 	a0, a1, a2 := [20]byte{1}, [20]byte{2}, [20]byte{3}
 
+	goodBlob := makeBlobSlot(0x61, false)
+	skipped := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
+	skipped.IDHash[0] = 0x62
 	pooled := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
 	pooled.IDHash[0] = 0x60
 	var local TxnSlots
+	local.Append(&goodBlob, a0[:], true)
+	local.Append(skipped, a1[:], true)
 	local.Append(pooled, a2[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, local)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	extra := newTestTxnSlot(1, 0, 300_000, 300_000, 100_000)
+	extra.IDHash[0] = 0x64
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, a1, extra))
 
 	bad := makeBlobSlot(0x61, true)
-	skipped := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
-	skipped.IDHash[0] = 0x62
+	skippedCopy := *skipped
 	var fromAttacker TxnSlots
 	fromAttacker.Append(&bad, a0[:], false)
-	fromAttacker.Append(skipped, a1[:], false)
+	fromAttacker.Append(&skippedCopy, a1[:], false)
+	// This sender is over the limit, but a skipped input must not charge a penalty.
+	overLimit := makeBlobSlot(0x65, false)
+	fromAttacker.Append(&overLimit, a1[:], false)
+	// The precheck already rejects SetCode before Prague.
+	fromAttacker.Append(newTestSetCodeTxnSlot(1, 0, 300_000, 300_000, 100_000), a1[:], false)
 	pool.AddRemoteTxns(ctx, fromAttacker, gointerfaces.ConvertHashToH512([64]byte{0x41}), nil)
 
 	replacement := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
@@ -301,8 +314,11 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	reasons, err = pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.NotReplaced,
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.SkippedAfterKZGFailure,
+		txpoolcfg.TypeNotActivated, txpoolcfg.NotReplaced,
 	}, reasons)
+	require.Contains(t, pool.byHash, string(extra.IDHash[:]))
+	require.Same(t, &goodBlob, pool.byHash[string(bad.IDHash[:])].TxnSlot)
 }
 
 func TestBlobProofFailureAndPeerSkipSurvivePreparationRetry(t *testing.T) {
@@ -431,7 +447,7 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 			if err := pool.validateTxns(&batch, view); err != nil {
 				return err
 			}
-			_, err := pool.addTxns(view, batch.txns, batch.cellsByHash, false)
+			_, err := pool.addTxns(view, &batch, false)
 			return err
 		})
 	}
@@ -651,16 +667,247 @@ func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
 			tc.limit(&pool.cfg)
 
 			bad := makeBlobSlot(0x80, true)
+			second := makeBlobSlot(0x81, true)
 			a0 := [20]byte{1}
 			var slots TxnSlots
 			slots.Append(&bad, a0[:], false)
+			slots.Append(&second, a0[:], false)
+			batch, err := pool.prepareTxns(ctx, slots, nil)
+			require.NoError(t, err)
+			require.NoError(t, pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
+				return pool.validateTxns(&batch, view)
+			}), "both inputs can be rejected before proof verification")
 			pool.AddRemoteTxns(ctx, slots, nil, nil)
 
 			reasons, err := pool.processRemoteBatch(ctx)
 			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{tc.reason}, reasons)
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.reason, tc.reason}, reasons)
 		})
 	}
+}
+
+func TestPooledBlobProofFormatAfterOsaka(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	blob := makeBlobSlot(0x51, false)
+	var txns TxnSlots
+	sender := common.Address{1}
+	txns.Append(&blob, sender[:], false)
+	reasons, err := pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	// The copy can match the pooled legacy sidecar during preparation, then
+	// reach admission after the network has switched to cell proofs.
+	onAdmissionView(pool, func() { pool.osakaTime = common.NewUint64(0) })
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+
+	// A pooled copy's bad proof still counts when its fee is below the remote minimum.
+	pool.cfg.MinFeeCap = blob.GetFeeCap().Uint64() + 1
+	next := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 300_000, 300_000, 100_000))
+	txns.Append(next, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err = pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+}
+
+func TestQueuedRemoteBlobIsDuplicateAfterLocalAdmission(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender := common.Address{1}
+	blob := makeBlobSlot(0x52, false)
+	pool.cfg.MinFeeCap = blob.GetFeeCap().Uint64() + 1
+
+	remoteCopy := blob
+	var remote, local TxnSlots
+	remote.Append(&remoteCopy, sender[:], false)
+	pool.AddRemoteTxns(ctx, remote, nil, nil)
+	local.Append(&blob, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, local)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	reasons, err = pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+}
+
+func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
+	ctx := t.Context()
+	pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
+	blobSender := common.Address{1}
+	pooled := makeBlobSlot(11, false)
+	pooled.Txn.(*types.BlobTx).GasLimit = 200_000
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, blobSender, &pooled))
+	pool.blockGasLimit.Store(pooled.GetGas() - 1)
+
+	copy := makeBlobSlot(11, true)
+	copy.Txn = pooled.Txn
+	var slots TxnSlots
+	slots.Append(&copy, blobSender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
+	first := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
+	other := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
+	reasons, err := pool.addNewTxns(ctx, slots, []remoteSource{first, first, other})
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
+}
+
+func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		pool, overLimit, highest := blobPoolWithSenderOverAccountSlots(t)
+		blobSender, atLimit := common.Address{1}, common.Address{3}
+		ordinary := func(nonce uint64) *TxnSlot {
+			return encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 2, 4, 100_000))
+		}
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, atLimit, ordinary(0)))
+
+		firstPeer := gointerfaces.ConvertHashToH512([64]byte{1})
+		sentry := sentryproto.NewMockSentryClient(gomock.NewController(t))
+		sentry.EXPECT().PenalizePeer(gomock.Any(), &sentryproto.PenalizePeerRequest{
+			PeerId: firstPeer, Penalty: sentryproto.PenaltyKind_Kick,
+		}).Return(&emptypb.Empty{}, nil)
+
+		blob := makeBlobSlot(11, false)
+		copy := blob
+		var first, second, third TxnSlots
+		first.Append(&copy, blobSender[:], false)
+		first.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
+		pool.AddRemoteTxns(ctx, first, firstPeer, sentry)
+
+		laterBlob := makeBlobSlot(12, false)
+		laterBlob.Nonce, laterBlob.Txn.(*types.BlobTx).Nonce = 3, 3
+		second.Append(&laterBlob, overLimit[:], false)
+		pool.AddRemoteTxns(ctx, second, gointerfaces.ConvertHashToH512([64]byte{2}), sentry)
+
+		third.Append(ordinary(1), atLimit[:], false)
+		third.Append(ordinary(2), atLimit[:], false)
+		pool.AddRemoteTxns(ctx, third, gointerfaces.ConvertHashToH512([64]byte{3}), sentry)
+
+		// The original enters the pool after gossip queues its copy. Both sidecars
+		// use legacy proofs. Only the first peer's blob qualifies for a proof check.
+		var local TxnSlots
+		local.Append(&blob, blobSender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, local)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		pool.osakaTime = common.NewUint64(0)
+
+		reasons, err = pool.processRemoteBatch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []txpoolcfg.DiscardReason{
+			txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
+			txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success,
+		}, reasons)
+		_, retained := pool.byHash[string(highest.IDHash[:])]
+		assert.False(t, retained, "the second peer's input charges the sender penalty")
+		assert.Equal(t, 3, pool.all.count(pool.senders.senderIDs[atLimit]), "the third peer's sender keeps both inputs")
+		synctest.Wait()
+	})
+}
+
+func TestBlobProofAfterDefiniteEvictionSkipsSignerRecovery(t *testing.T) {
+	ctx := t.Context()
+	pool, sender, _ := blobPoolWithSenderOverAccountSlots(t)
+	pool.pragueTime, pool.osakaTime = common.NewUint64(0), common.NewUint64(0)
+	setCode := remoteSetCodeTxn(t, 0, 1)
+	blob := makeBlobSlot(12, false)
+	blob.Nonce, blob.Txn.(*types.BlobTx).Nonce = 2, 2
+	blob.Txn.(*types.BlobTx).GasLimit = setCode.GetGas()
+	raiseGasLimitAtAdmission(pool, setCode.GetGas())
+
+	// The first input frees a slot before any proof can fail. The legacy proof
+	// is therefore a definite failure when preparing the rest of this peer's inputs.
+	other := common.Address{3}
+	var slots TxnSlots
+	slots.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
+	slots.Append(&blob, sender[:], false)
+	slots.Append(setCode, other[:], false)
+	pool.AddRemoteTxns(ctx, slots, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+	require.Nil(t, setCode.AuthAndNonces, "the skipped SetCode input must not run signer recovery")
+}
+
+func TestPooledProofUsesMembershipAtAdmission(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender, other := common.Address{1}, common.Address{2}
+	blob := makeBlobSlot(11, false)
+	blob.Txn.(*types.BlobTx).GasLimit = 200_000
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &blob))
+
+	onAdmissionView(pool, func() {
+		pool.lock.Lock()
+		defer pool.lock.Unlock()
+		if mt := pool.byHash[string(blob.IDHash[:])]; mt != nil {
+			pool.removeFromSubPool(mt, "mined")
+			pool.discardLocked(mt, txpoolcfg.Mined)
+		}
+		pool.blockGasLimit.Store(blob.GetGas() - 1)
+	})
+	copy := makeBlobSlot(11, true)
+	copy.Txn = blob.Txn
+	var slots TxnSlots
+	slots.Append(&copy, sender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, other, 0), other[:], false)
+	reasons, err := pool.addNewTxns(ctx, slots, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.GasLimitTooHigh, txpoolcfg.Success}, reasons)
+}
+
+func TestPooledProofStaysConditionalAcrossPreparationRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		pool := seedBlobKZGTestPool(t, ctx)
+		require.NoError(t, pool.start(ctx))
+		sender, other := common.Address{1}, common.Address{2}
+		blob := makeBlobSlot(11, false)
+		blob.Txn.(*types.BlobTx).GasLimit = 200_000
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &blob))
+
+		// Osaka requires cell proofs. The matching hash is the only reason to
+		// check the legacy sidecar while the copy exceeds the block gas limit.
+		pool.osakaTime = common.NewUint64(0)
+		gas := blob.GetGas()
+		pool.blockGasLimit.Store(gas - 1)
+		cache := &stateViewProbe{Cache: pool._stateCache}
+		pool._stateCache = cache
+		var beforeView func()
+		beforeView = func() {
+			if cache.views <= 2 {
+				// Keep the original pooled through the precheck and the first admission pass.
+				cache.onView = beforeView
+				return
+			}
+			// After the proof check, evict the original and let the copy fit
+			// for one retry. It exceeds the limit again at insertion.
+			pool.lock.Lock()
+			defer pool.lock.Unlock()
+			require.Equal(t, 1, pool.pending.Len())
+			pool.discardLocked(pool.pending.PopWorst(), txpoolcfg.PendingPoolOverflow)
+			pool.blockGasLimit.Store(gas)
+			cache.onView = func() { pool.blockGasLimit.Store(gas - 1) }
+		}
+		cache.onView = beforeView
+
+		copy := blob
+		var batch TxnSlots
+		batch.Append(&copy, sender[:], false)
+		batch.Append(newTestSenderTxnSlot(t, other, 0), other[:], false)
+		reasons := submitRemoteBatchExpectingKicks(t, pool, batch, 0)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.GasLimitTooHigh, txpoolcfg.Success}, reasons)
+	})
 }
 
 func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {

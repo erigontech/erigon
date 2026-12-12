@@ -157,8 +157,15 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 }
 
 func (p *TxPool) hasParkedLegacyFrame(senderID uint64) bool {
-	frame := p.all.senderIDFrameTxn[senderID]
-	return frame != nil && !frame.keyedNonce && frame.currentSubPool == 0
+	return p.all.parkedLegacyFrame(senderID) != nil
+}
+
+func (b *BySenderAndNonce) parkedLegacyFrame(senderID uint64) *metaTxn {
+	frame := b.senderIDFrameTxn[senderID]
+	if frame != nil && !frame.keyedNonce && frame.currentSubPool == 0 {
+		return frame
+	}
+	return nil
 }
 
 func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {

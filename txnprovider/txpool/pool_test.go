@@ -4198,7 +4198,7 @@ func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
 	err := pool.withLockedState(ctx, &slots, func(state kvcache.CacheView) error {
 		// The eviction names the original entry. Insertion installs its replacement first.
 		batch.txns[1].evictions = []*metaTxn{pool.byHash[string(original.IDHash[:])]}
-		_, err := pool.addTxns(state, batch.txns, batch.cellsByHash, false)
+		_, err := pool.addTxns(state, &batch, false)
 		return err
 	})
 	require.NoError(t, err)

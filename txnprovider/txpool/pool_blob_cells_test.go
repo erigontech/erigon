@@ -171,7 +171,7 @@ func TestPooledBlobSidecarReuse(t *testing.T) {
 			remote.Append(replay, sender[:], false)
 			batch, prepareErr := pool.prepareTxns(ctx, remote, nil)
 			require.NoError(t, prepareErr)
-			require.Equal(t, tc.want, batch.txns[0].reason)
+			require.Equal(t, tc.want, batch.txns[0].conditionalReason, "preparation must check the incoming proof even for a pooled hash")
 			require.Empty(t, batch.cellsByHash)
 		})
 	}

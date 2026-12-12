@@ -1786,6 +1786,17 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 
+	// A remote copy still needs a sidecar result when simulation is unavailable.
+	pool.ethBackend.(*frameValidationBackend).err = errors.New("simulation unavailable")
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+	replay.BlobBundles[0].Proofs[0] = slot.BlobBundles[0].Proofs[0]
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+	pool.ethBackend.(*frameValidationBackend).err = nil
+
 	wrapped, err := types.DecodeWrappedTransaction(slot.Rlp)
 	require.NoError(t, err)
 	bumped := wrapped.(*types.FrameTxWrapper)
@@ -3448,11 +3459,11 @@ func TestAddedBlobsOfKeyedFrame(t *testing.T) {
 	keyed.SenderID = 7
 	ordinary := makeBlobSlot(1, false)
 	ordinary.SenderID, ordinary.Nonce = keyed.SenderID, keyed.Nonce
-	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{}))
+	require.EqualValues(t, 1, pool.all.addedBlobs(keyed, senderPenalty{}))
 
 	pooled := newMetaTxn(keyed, false, 0)
 	pool.all.replaceOrInsert(pooled, pool.logger)
-	require.Zero(t, pool.addedBlobs(keyed, senderPenalty{}), "replaces the pooled keyed frame")
-	require.EqualValues(t, 2, pool.addedBlobs(&ordinary, senderPenalty{}), "account nonces do not conflict with keyed ones")
-	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{lowest: pooled}), "the penalty already removed the frame from the admission view")
+	require.Zero(t, pool.all.addedBlobs(keyed, senderPenalty{}), "replaces the pooled keyed frame")
+	require.EqualValues(t, 2, pool.all.addedBlobs(&ordinary, senderPenalty{}), "account nonces do not conflict with keyed ones")
+	require.EqualValues(t, 1, pool.all.addedBlobs(keyed, senderPenalty{lowest: pooled}), "the penalty already removed the frame from the admission view")
 }
