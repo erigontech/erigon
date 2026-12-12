@@ -5,6 +5,7 @@
 **/*.dSYM
 
 build
+test-fixtures-cache
 tests/testdata
 cmd/prometheus
 vendor
