@@ -106,7 +106,7 @@ func (f *callFrame) failed() bool {
 	return len(f.Error) > 0
 }
 
-func (f *callFrame) processOutput(output []byte, err error) {
+func (f *callFrame) processOutput(output []byte, err error, decodeReason bool) {
 	if err == nil {
 		f.Output = bytes.Clone(output)
 		return
@@ -119,7 +119,7 @@ func (f *callFrame) processOutput(output []byte, err error) {
 		return
 	}
 	f.Output = bytes.Clone(output)
-	if len(output) < 4 {
+	if len(output) < 4 || !decodeReason {
 		return
 	}
 	if unpacked, err := abi.UnpackRevert(output); err == nil {
@@ -129,13 +129,14 @@ func (f *callFrame) processOutput(output []byte, err error) {
 
 // outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte on success or a
 // revert, eight on a revert with the Error(string) or Panic(uint256) selector, whose frame can also keep the reason
-// decoded from it, which the result holds escaped, and nothing on any other failure, whose frame keeps no output.
-func outputSize(output []byte, err error) int {
+// decoded from it, which the callTracer result holds escaped, and nothing on any other failure, whose frame keeps no
+// output.
+func (t *callTracer) outputSize(output []byte, err error) int {
 	switch {
 	case err == nil:
 		return 2 * len(output)
 	case errors.Is(err, vm.ErrExecutionReverted):
-		if abi.HasRevertReason(output) {
+		if !t.flat && abi.HasRevertReason(output) {
 			return 8 * len(output)
 		}
 		return 2 * len(output)
@@ -162,6 +163,7 @@ type callTracer struct {
 	topDepth    int
 	depth       int
 	tracedBytes int                   // Size of the trace so far, as maxTraceBytes counts it
+	flat        bool                  // Inner tracer of flatCallTracer, whose result has no revertReason
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	precompiles []bool                // keep track of whether scopes are for pre-compiles or not
@@ -275,12 +277,12 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack = t.callstack[:size-1]
 	size -= 1
 	// Skip if tracing was interrupted
-	if !t.reserve(outputSize(output, err)) {
+	if !t.reserve(t.outputSize(output, err)) {
 		return
 	}
 
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
-	call.processOutput(output, err)
+	call.processOutput(output, err, !t.flat)
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
@@ -291,10 +293,10 @@ func (t *callTracer) reserve(n int) bool {
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 || !t.reserve(outputSize(output, err)) {
+	if len(t.callstack) != 1 || !t.reserve(t.outputSize(output, err)) {
 		return
 	}
-	t.callstack[0].processOutput(output, err)
+	t.callstack[0].processOutput(output, err, !t.flat)
 }
 
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {

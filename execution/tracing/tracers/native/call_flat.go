@@ -138,6 +138,7 @@ func newFlatCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 	if err != nil {
 		return nil, err
 	}
+	t.flat = true
 
 	ft := &flatCallTracer{tracer: t, ctx: ctx, config: config}
 	return &tracers.Tracer{

@@ -95,20 +95,20 @@ func TestCallTracerCountsRootOutput(t *testing.T) {
 
 // A frame keeps the output of a reverted call as hex, and also the reason decoded from it when the output is an
 // Error(string) or a Panic(uint256), so a revert counts eight bytes for every byte with those selectors and two with
-// any other, such as a custom error. A frame drops the output of a call that failed otherwise, such as a CREATE whose
-// code is too large, and that counts nothing.
+// any other, such as a custom error. The flat result has no reason, so there every revert counts two. A frame drops
+// the output of a call that failed otherwise, such as a CREATE whose code is too large, and that counts nothing.
 func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 	output := make([]byte, 1<<10)
 	for _, tc := range []struct {
-		name     string
-		selector []byte
-		perByte  int
+		name    string
+		output  []byte
+		perByte int
 	}{
-		{"Error(string)", []byte{0x08, 0xc3, 0x79, 0xa0}, 8},
-		{"Panic(uint256)", []byte{0x4e, 0x48, 0x7b, 0x71}, 8},
-		{"custom error", []byte{0xde, 0xad, 0xbe, 0xef}, 2},
+		{"Error(string)", errorStringRevert(len(output)), 8},
+		{"Panic(uint256)", append([]byte{0x4e, 0x48, 0x7b, 0x71}, make([]byte, 32)...), 8},
+		{"custom error", append([]byte{0xde, 0xad, 0xbe, 0xef}, output...), 2},
 	} {
-		copy(output, tc.selector)
+		output := tc.output
 		ct := newTestCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-tc.perByte*len(output))
 		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 		ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
@@ -117,6 +117,18 @@ func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 		require.Equal(t, maxTraceBytes, ct.tracedBytes, "%s: a reverted output fills the limit exactly", tc.name)
 		ct.OnExitV2(0, []byte{1}, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
 		require.ErrorIs(t, *ct.reason.Load(), errTraceLimit, tc.name)
+		require.Equal(t, tc.perByte == 8, ct.callstack[0].Calls[0].Revertal != "", "%s: reason decoded", tc.name)
+
+		// The root, the child, its trace address and the hex of its output fill the limit exactly.
+		ft := newTestFlatCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-8-2*len(output))
+		traceCalls(ft, nil, []tracedCall{{typ: vm.CALL, output: output, err: vm.ErrExecutionReverted}})
+		require.Equal(t, maxTraceBytes, ft.tracer.tracedBytes, "%s: flat", tc.name)
+		require.Empty(t, ft.tracer.callstack[0].Calls[0].Revertal, "%s: flat decodes no reason", tc.name)
+		res, err := ft.GetResult()
+		require.NoError(t, err, "%s: flat", tc.name)
+		var frames []flatCallFrame
+		require.NoError(t, json.Unmarshal(res, &frames), tc.name)
+		require.Len(t, frames, 2, tc.name)
 	}
 
 	ct := newTestCallTracer(t, "{}", 0)
@@ -280,6 +292,7 @@ func newTestCallTracer(t *testing.T, cfg string, size int) *callTracer {
 // starts at size.
 func newTestFlatCallTracer(t *testing.T, cfg string, size int) *flatCallTracer {
 	ft := &flatCallTracer{tracer: newTestCallTracer(t, "{}", size), ctx: &tracers.Context{}}
+	ft.tracer.flat = true
 	require.NoError(t, json.Unmarshal([]byte(cfg), &ft.config))
 	return ft
 }
@@ -383,14 +396,20 @@ func TestCallTracerCountsKeptFrames(t *testing.T) {
 		ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	}
 	// Error(string) with a reason of zero bytes, which the result writes escaped, six bytes for each.
-	revert := make([]byte, 4+64+len(data))
-	copy(revert, []byte{0x08, 0xc3, 0x79, 0xa0})
-	revert[4+31] = 0x20
-	binary.BigEndian.PutUint64(revert[4+56:], uint64(len(data)))
+	revert := errorStringRevert(len(data))
 	ct.OnExitV2(0, revert, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
 	require.Nil(t, ct.reason.Load())
 	require.Equal(t, 1001*frameOverhead+8*len(revert), ct.tracedBytes)
 	res, err := ct.GetResult()
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(res), ct.tracedBytes)
+}
+
+// errorStringRevert returns the revert data of Error(string) with a reason of n zero bytes.
+func errorStringRevert(n int) []byte {
+	out := make([]byte, 4+64+n)
+	copy(out, []byte{0x08, 0xc3, 0x79, 0xa0})
+	out[4+31] = 0x20
+	binary.BigEndian.PutUint64(out[4+56:], uint64(n))
+	return out
 }
