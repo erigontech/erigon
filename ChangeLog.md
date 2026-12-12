@@ -19,6 +19,7 @@
 
 - execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
 - execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
+- rpc: `rpcdaemon` without `--datadir` returns `not available without a local datadir: start rpcdaemon with --datadir` instead of `method handler crashed` for `eth_getProof`, `eth_simulateV1` and, with commitment history, `eth_getWitness`, `eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and pre-Byzantium receipts (#27780).
 - cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
 
 # Erigon v3.9.0 — TBD
