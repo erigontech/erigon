@@ -163,6 +163,13 @@ type accountValues struct {
 // IsNil reports a bare marker with no account (a nil address, distinct from the zero-address).
 func (av *accountValues) IsNil() bool { return av.address.IsNil() }
 
+// contentless reports a bare marker carrying nothing: no account record and neither lifecycle
+// flag. Such a ValuesPath cell is indistinguishable from no cell and must be dropped rather than
+// left to read as a removal (see DelSelfDestruct, clearLifecycleCell).
+func (av *accountValues) contentless() bool {
+	return av.IsNil() && !av.selfDestruct && !av.createContract
+}
+
 // toAccount materialises a full accounts.Account for the trie/dump boundary, or nil for a bare marker.
 func (av *accountValues) toAccount() *accounts.Account {
 	if av.address.IsNil() {
@@ -2484,7 +2491,7 @@ func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(
 	}
 	v := c.Value
 	clear(&v)
-	if v.IsNil() && !v.selfDestruct && !v.createContract {
+	if v.contentless() {
 		deleteCell(vm, &e.AccountValues, txIdx, stamped)
 		return true
 	}

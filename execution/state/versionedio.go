@@ -1860,7 +1860,7 @@ func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
 	// cleared and nothing else on it, drop the cell so the account reads from its committed
 	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
 	// would leave a reverted self-destruct's account absent.
-	if vw.Val.IsNil() && !vw.Val.createContract {
+	if vw.Val.contentless() {
 		ws.DelAccountValues(addr)
 	}
 }

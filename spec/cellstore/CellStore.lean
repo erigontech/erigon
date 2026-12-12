@@ -350,17 +350,22 @@ theorem preFork_always_burns (fk : Fork) (keptBalance : Bool) (h : fk.eip8246 = 
 end Lifecycle
 
 /-
-  **Revert as a left-inverse (the invariant a cell-model reorg must preserve).**
+  **Reverting a committed self-destruct must drop the cell it allocated.**
 
-  A lifecycle write — self-destruct or create — records its marker on the account's single
-  ValuesPath cell, allocating a bare cell (nil address, no account record) when the account had
-  no prior write. A cell with no record and neither live marker is *content-less*: it carries
-  nothing and must read exactly as the committed base. Reverting a transaction's write must
-  therefore restore the committed-base reading of every account it touched — stated here over
-  the cell abstraction, not one opcode at a time, so it survives the cells being reorganised.
-  The concrete regression it guards: consolidating the standalone self-destruct cell onto the
-  shared ValuesPath cell moved the marker but not its revert, so a reverted self-destruct left a
-  content-less marker that the read path resolved as a removal, leaving the account absent.
+  A SELFDESTRUCT with no prior ValuesPath write for the account records its marker by
+  allocating a bare cell (nil address, no account record) on the shared ValuesPath. The
+  consolidation moved that marker onto the shared cell but not its revert, so a reverted
+  self-destruct left the cleared cell in place — content-less (no record, no marker). The Go
+  existence read (accountBase) treats any ValuesPath cell that is not an account record as
+  absent, so that leftover reads as a *removal*: the reverted account vanishes.
+
+  The law is stated over `existsRead` — the read the Go code actually performs — so it is
+  falsifiable: the fixed `revert` satisfies it, the regressed `revertBuggy` does NOT
+  (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
+  by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
+  (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
+  leftover — so no single "clear-and-drop" models them; `TestZZReview4_RevertOfRepeatDestructKeepsFirst`
+  pins the repeat case the drop would wrongly erase.
 -/
 namespace Revert
 
@@ -371,66 +376,44 @@ structure Cell where
   createContract : Bool
 deriving DecidableEq, Repr
 
-/-- No record and no live marker: the cell carries nothing and must defer to the committed base. -/
+/-- No record and no live marker: the cell carries nothing. -/
 def Cell.contentless (c : Cell) : Bool :=
   !c.hasRecord && !c.selfDestruct && !c.createContract
 
-/-- Existence read from the optional ValuesPath write over the committed base: a record or a
-    create is present; a bare self-destruct marker removes; a content-less cell defers to base. -/
-def existsWith : Option Cell → Bool → Bool
-  | none,   base => base
-  | some c, base =>
-    bif c.createContract then true
-    else bif c.hasRecord then true
-    else bif c.selfDestruct then false
-    else base
-
-/-- The lifecycle markers a write sets on the ValuesPath cell. Both the self-destruct and the
-    create path go through the same cell allocation, so the revert law is stated over both. -/
-inductive Marker where | selfDestruct | create
-deriving DecidableEq, Repr
-
-def Cell.set (c : Cell) : Marker → Cell
-  | Marker.selfDestruct => { c with selfDestruct := true }
-  | Marker.create       => { c with createContract := true }
-
-def Cell.clear (c : Cell) : Marker → Cell
-  | Marker.selfDestruct => { c with selfDestruct := false }
-  | Marker.create       => { c with createContract := false }
-
-/-- A lifecycle write allocates a bare cell when the account had no prior ValuesPath write. -/
-def apply (m : Marker) : Option Cell → Option Cell
-  | none   => some ((Cell.mk false false false).set m)
-  | some c => some (c.set m)
-
-/-- The fixed revert: clear the marker, and drop the cell when that leaves it content-less. -/
-def revert (m : Marker) : Option Cell → Option Cell
-  | none   => none
-  | some c => bif (c.clear m).contentless then none else some (c.clear m)
-
-/-- The regressed revert: clear the marker but keep the now content-less cell. -/
-def revertBuggy (m : Marker) : Option Cell → Option Cell
-  | none   => none
-  | some c => some (c.clear m)
-
-/-- **LEFT-INVERSE LAW (general over lifecycle markers).** Reverting any lifecycle write that
-    allocated a bare marker restores the committed-base reading — for an account that existed and
-    one that did not. Any future cell layout owes this; dropping the revert (as the self-destruct
-    consolidation did) fails it, and the same law covers the create path by construction. -/
-theorem revert_restores_base (m : Marker) (base : Bool) :
-    existsWith (revert m (apply m none)) base = base := by
-  cases m <;> cases base <;> rfl
-
-/-- **Necessity.** With the regressed revert the cell survives content-less; a read path that
-    treats a bare marker (no record) as no account resolves a base-existing account as removed —
-    the exact divergence (so the bug needed both the kept marker AND that bare-marker-as-absent
-    read; the fixed `existsWith` already reads a content-less cell as base). -/
-def existsBareAsAbsent : Option Cell → Bool → Bool
+/-- The existence read the Go code performs (`accountBase` → `readAccount != nil`): a cell is
+    present only if it is an account record or a create; every other cell — a bare self-destruct
+    marker and a content-less leftover alike — reads as absent; no cell reads the base. This is
+    the read the bug lives under, where a content-less leftover reads as a removal. -/
+def existsRead : Option Cell → Bool → Bool
   | none,   base => base
   | some c, _ => bif c.hasRecord || c.createContract then true else false
 
-theorem bug_reads_reverted_account_absent :
-    existsBareAsAbsent (revertBuggy Marker.selfDestruct (apply Marker.selfDestruct none)) true = false := rfl
+/-- A burning self-destruct of an account with no prior ValuesPath write allocates a bare marker. -/
+def applyBurn : Option Cell := some ⟨false, true, false⟩
+
+/-- The fixed revert: clear the marker, and drop the cell when that leaves it content-less. -/
+def revert : Option Cell → Option Cell
+  | none   => none
+  | some c => let cleared := { c with selfDestruct := false }
+              bif cleared.contentless then none else some cleared
+
+/-- The regressed revert: clear the marker but keep the now content-less cell. -/
+def revertBuggy : Option Cell → Option Cell
+  | none   => none
+  | some c => some { c with selfDestruct := false }
+
+/-- **LEFT-INVERSE LAW, over the Go read.** Reverting a committed burning self-destruct restores
+    the base existence read — for an account that existed and one that did not. Stated over
+    `existsRead`, so the fix is load-bearing: `revertBuggy` fails it (next theorem). -/
+theorem revert_restores_base (base : Bool) :
+    existsRead (revert applyBurn) base = base := by
+  cases base <;> rfl
+
+/-- **Falsifiability.** The regressed revert keeps the content-less cell, which the Go read
+    resolves as a removal, so a base-existing account reads absent — the law fails. This is what
+    makes the law discriminate the fix from the bug rather than hold vacuously. -/
+theorem revertBuggy_breaks_law :
+    existsRead (revertBuggy applyBurn) true = false := rfl
 
 end Revert
 
