@@ -870,8 +870,9 @@ func TestTraceCallCountsOutputWithoutTracer(t *testing.T) {
 		for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
 			_, err := api.Call(t.Context(), TraceCallParam{To: &returner}, traceTypes, nil, &cfg, nil)
 			require.Equal(t, tc.err, err, "trace_call %v of 0x%s bytes", traceTypes, tc.size)
-			types, _ := json.Marshal(traceTypes)
-			_, err = api.CallMany(t.Context(), json.RawMessage(`[[{"to":"`+returner.Hex()+`"},`+string(types)+`]]`), &latest, &cfg, nil)
+			typesJSON, err := json.Marshal(traceTypes)
+			require.NoError(t, err)
+			_, err = api.CallMany(t.Context(), json.RawMessage(`[[{"to":"`+returner.Hex()+`"},`+string(typesJSON)+`]]`), &latest, &cfg, nil)
 			require.Equal(t, tc.err, err, "trace_callMany %v of 0x%s bytes", traceTypes, tc.size)
 		}
 	}
