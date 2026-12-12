@@ -76,7 +76,7 @@ func (api *APIImpl) NewFilter(_ context.Context, crit filters.FilterCriteria) (s
 	}
 	go func() {
 		for lg := range logs {
-			api.filters.AddLogs(id, lg)
+			api.filters.AddLogs(id, lg.Value)
 		}
 	}()
 	return "0x" + string(id), nil
@@ -239,6 +239,8 @@ func (s sharedJSON[T, V]) LocalValue() any { return s.value(s.ev.Value) }
 
 func headerValue(h *types.Header) *types.Header { return h }
 
+func logValue(l *types.Log) *types.Log { return l }
+
 func subscribeReceiptsValue(rs []*remoteproto.SubscribeReceiptsReply) ethutils.RPCReceipts {
 	out := make(ethutils.RPCReceipts, len(rs))
 	for i, r := range rs {
@@ -310,16 +312,16 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
 	return subscribeRPC(ctx,
-		func() (<-chan *types.Log, func(), error) {
+		func() (<-chan *rpchelper.Shared[*types.Log], func(), error) {
 			logs, id, err := api.filters.SubscribeLogs(api.SubscribeLogsChannelSize, crit, rpchelper.ProtocolWS)
 			if err != nil {
 				return nil, nil, err
 			}
 			return logs, func() { api.filters.UnsubscribeLogs(id) }, nil
 		},
-		func(emit func(payload any), h *types.Log) {
-			if h != nil {
-				emit(h)
+		func(emit func(payload any), h *rpchelper.Shared[*types.Log]) {
+			if h != nil && h.Value != nil {
+				emit(sharedJSON[*types.Log, *types.Log]{h, logValue})
 			}
 		},
 		"[rpc] log channel was closed")

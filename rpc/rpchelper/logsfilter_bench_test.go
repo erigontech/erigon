@@ -25,9 +25,9 @@ import (
 	"github.com/erigontech/erigon/rpc/filters"
 )
 
-type discardLogSub struct{ Sub[*types.Log] }
+type discardLogSub struct{ Sub[*Shared[*types.Log]] }
 
-func (discardLogSub) Send(*types.Log) {}
+func (discardLogSub) Send(*Shared[*types.Log]) {}
 
 func BenchmarkDistributeLogManyAddressFilters(b *testing.B) {
 	const filterCount, addressCount = 2000, 50
