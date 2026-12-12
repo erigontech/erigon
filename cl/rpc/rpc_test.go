@@ -1053,6 +1053,14 @@ func TestExecutionPayloadEnvelopeRequestsMarkTruncatedResponse(t *testing.T) {
 	corrupt := bytes.Clone(full.Bytes())
 	corrupt[len(corrupt)-1] ^= 0xff
 
+	// The chunk declares 1 byte; its frames end exactly at snappy.MaxEncodedLen(1) = 33 bytes
+	// (stream header + 19-byte skippable frame), so the limit reader reports io.EOF while the
+	// response still holds unread bytes.
+	atCap := append(bytes.Clone(gloasDigest[:]), 1)
+	atCap = append(atCap, 0xff, 0x06, 0x00, 0x00, 's', 'N', 'a', 'P', 'p', 'Y', 0xfe, 19, 0, 0)
+	atCap = append(atCap, make([]byte, 19)...)
+	atCap = append(atCap, 0x00)
+
 	for _, test := range []struct {
 		name       string
 		response   []byte
@@ -1063,6 +1071,7 @@ func TestExecutionPayloadEnvelopeRequestsMarkTruncatedResponse(t *testing.T) {
 		{"cut inside fork digest", full.Bytes()[:2], true},
 		{"cut after fork digest", full.Bytes()[:4], true},
 		{"complete chunk fails decode", invalid.Bytes(), false},
+		{"compressed bytes exceed the cap", atCap, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := &BeaconRpcP2P{

@@ -36,11 +36,10 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2"
-	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
@@ -242,16 +241,8 @@ func validateBackfilledGloasEnvelopeSignature(anchorState *state.CachingBeaconSt
 	if err != nil {
 		return fmt.Errorf("compute builder domain: %w", err)
 	}
-	signingRoot, err := fork.ComputeSigningRoot(envelope.Message, domain)
-	if err != nil {
-		return fmt.Errorf("compute envelope signing root: %w", err)
-	}
-	valid, err := bls.Verify(envelope.Signature[:], signingRoot[:], publicKey[:])
-	if fault := eth2.EnvelopeSignatureFault(valid, err); fault != nil {
-		return fmt.Errorf("invalid signature on GLOAS execution payload envelope: %w", fault)
-	}
-	if err != nil {
-		return fmt.Errorf("verify envelope signature: %w", err)
+	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, publicKey); err != nil {
+		return fmt.Errorf("invalid signature on GLOAS execution payload envelope: %w", err)
 	}
 	return nil
 }

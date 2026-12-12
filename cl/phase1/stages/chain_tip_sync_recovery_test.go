@@ -837,21 +837,24 @@ func TestSelectedHeadAndFetchAndApplyBanBidMismatch(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-			headBlock := graph.parents[headRoot]
-			envelope := graph.envelopes[headRoot]
-			delete(graph.parents, headRoot)
-			graph.insertOnAdd = true
-			require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
-			delete(graph.envelopes, headRoot)
-			peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, envelope))
-			cfg.rpc = peerRPC
-			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+				headBlock := graph.parents[headRoot]
+				envelope := graph.envelopes[headRoot]
+				delete(graph.parents, headRoot)
+				graph.insertOnAdd = true
+				require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
+				delete(graph.envelopes, headRoot)
+				peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, envelope))
+				cfg.rpc = peerRPC
+				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				defer cancel()
 
-			tc.run(ctx, cfg, headRoot, headBlock)
+				tc.run(ctx, cfg, headRoot, headBlock)
 
-			require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+				synctest.Wait()
+				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+			})
 		})
 	}
 }

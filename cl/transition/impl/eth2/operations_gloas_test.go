@@ -140,6 +140,7 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsInvalidSignature
 	err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 	require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature")
+	require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 }
 
 func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
@@ -166,14 +167,6 @@ func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
 			},
 			wantBLS: bls.ErrNotGroupSignature,
 		},
-		{
-			name: "wrong key",
-			sign: func(t *testing.T, s *state.CachingBeaconState, e *cltypes.SignedExecutionPayloadEnvelope) {
-				wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("abcdefghijklmnopqrstuvwxyz123456"))
-				require.NoError(t, err)
-				signProcessExecutionPayloadEnvelope(t, s, e, wrongKey)
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
@@ -188,16 +181,6 @@ func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
 			require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 		})
 	}
-
-	t.Run("builder index out of range", func(t *testing.T) {
-		s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
-		envelope.Message.BuilderIndex = 1 << 63
-
-		err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
-
-		require.Error(t, err)
-		require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
-	})
 }
 
 func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex(t *testing.T) {
@@ -207,6 +190,7 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex
 	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 	require.ErrorContains(t, err, "invalid builder index")
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 }
 
 func validProcessExecutionPayloadEnvelopeFixture(t *testing.T) (*state.CachingBeaconState, *cltypes.SignedExecutionPayloadEnvelope) {

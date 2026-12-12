@@ -11,16 +11,13 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -613,16 +610,8 @@ func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchor
 	if err != nil {
 		return fmt.Errorf("builder domain: %w", err)
 	}
-	signingRoot, err := fork.ComputeSigningRoot(env.Message, domain)
-	if err != nil {
-		return fmt.Errorf("builder signing root: %w", err)
-	}
-	valid, err := bls.Verify(env.Signature[:], signingRoot[:], pk[:])
-	if fault := eth2.EnvelopeSignatureFault(valid, err); fault != nil {
-		return fmt.Errorf("invalid builder signature: %w", fault)
-	}
-	if err != nil {
-		return fmt.Errorf("builder signature: %w", err)
+	if err := forkchoice.VerifyEnvelopeSignature(env, domain, pk); err != nil {
+		return fmt.Errorf("invalid builder signature: %w", err)
 	}
 	return nil
 }
