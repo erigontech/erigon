@@ -2003,6 +2003,7 @@ func TestFlushNetZeroRerunClearsEarlierRunsCell(t *testing.T) {
 			}
 			require.NoError(t, bal.Validate())
 			vm := NewVersionMap(bal)
+			vm.InitStamps(3)
 			vm.StoreOriginStorage(addr, slot, *uint256.NewInt(5))
 			if test.earlier != "" {
 				first := storageWriteSet(addr, slot, 0, test.earlierValue, ValueChanged)

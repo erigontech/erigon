@@ -2316,18 +2316,19 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 		}
 		if inner, ok := writes.storage[addr]; ok {
 			for key, vw := range inner {
-				// On a BAL block a net-zero write is omitted from the BAL and folded away by
-				// StorageChanges, so it is never materialized here (nor sealed below). The slot
-				// must read as the access list seeds it, so a cell an earlier run of the tx left
-				// goes back to the seed or away. Before the seal a Done cell holds the seed.
+				// A net-zero write is folded out of the BAL and publishes no cell: a cell an
+				// earlier run of this tx left is below the incarnation frontier (its inc under
+				// this flush's, which bumped the tx's high-water), so a reader skips it and falls
+				// through to the seed or base. The one case the frontier cannot cover is when the
+				// access list seeds this slot at this very tx and an estimate overwrote that Done
+				// seed cell: there is then no lower cell to fall to, so restore the seed in place
+				// (flush may mutate: R13).
 				if vm.HasBAL && vw.valStatus == ValueUnchanged {
 					if cells, ok := e.Storage.Load(key); ok {
 						if c, ok := cells.Get(vw.Version.TxIndex); ok && c.loadFlag() != FlagDone {
 							if seed, seeded := vm.seededStorage(addr, key, vw.Version.TxIndex); seeded {
 								stamped := true // the flush is stamped already
 								resetCell(vm, cells, vw.Version, seed, eqUint256, &stamped)
-							} else if c.setFlagUnlessDone(flagDeleted) {
-								cells.Delete(vw.Version.TxIndex)
 							}
 						}
 					}
