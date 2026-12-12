@@ -260,8 +260,8 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					assertHeadMatchesReference()
 					selectHead(previousBranch, previousHeadIndex)
 				case opRestart:
-					// A clean restart lets all domains finish the step. Closing the
-					// node mid-build can leave only some of their files on disk.
+					// Let all domains finish the step. If the first receipt file is
+					// missing, pruning after restart can delete the only copy of its rows.
 					eat.StateAgg.WaitForFiles()
 					args.MockClState = eat.MockCl.State()
 					require.NoError(t, eat.Close())

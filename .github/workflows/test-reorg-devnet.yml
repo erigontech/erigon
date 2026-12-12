@@ -12,6 +12,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  KURTOSIS_VERSION: "1.20.0"
+
 jobs:
   reorg:
     if: github.repository == 'erigontech/erigon' || github.event_name != 'schedule'
@@ -30,7 +33,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
       - uses: ./.github/actions/setup-kurtosis
         with:
-          version: '1.22.2'
+          version: ${{ env.KURTOSIS_VERSION }}
       - uses: docker/setup-buildx-action@v4
       - name: Build Erigon
         timeout-minutes: 20
