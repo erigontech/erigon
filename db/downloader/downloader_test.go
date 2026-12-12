@@ -1362,16 +1362,27 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 }
 
 func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
-	setHybridTorrents(t, false)
+	for _, hybrid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hybrid=%v", hybrid), func(t *testing.T) {
+			testKeptLocalSnapshotWithoutMetainfoPieceLength(t, hybrid)
+		})
+	}
+}
+
+func testKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T, hybrid bool) {
+	setHybridTorrents(t, hybrid)
 	setPieceSize(t, 16<<20)
 	for _, tc := range []struct {
 		name            string
+		publishedHybrid bool
 		publishedPieces int64
 		wantPieceLength int64
 	}{
-		{"published with 2 MiB pieces", 2 << 20, 2 << 20},
-		{"published with the configured pieces", 16 << 20, 16 << 20},
-		{"local data differs from the published file", 0, 16 << 20},
+		{"published v1 with 2 MiB pieces", false, 2 << 20, 2 << 20},
+		{"published v1 with the configured pieces", false, 16 << 20, 16 << 20},
+		{"published hybrid with 2 MiB pieces", true, 2 << 20, 2 << 20},
+		{"published hybrid with the configured pieces", true, 16 << 20, 16 << 20},
+		{"local data differs from the published file", hybrid, 0, 16 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require := require.New(t)
@@ -1379,7 +1390,7 @@ func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
 			markInitialDownloadComplete(t, d)
 			preverified := snaptype.Hex2InfoHash("aa")
 			if tc.publishedPieces != 0 {
-				published, err := newMetaInfoFromFile(path, name, false, tc.publishedPieces)
+				published, err := newMetaInfoFromFile(path, name, tc.publishedHybrid, tc.publishedPieces)
 				require.NoError(err)
 				preverified = published.HashInfoBytes()
 			}
