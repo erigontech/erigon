@@ -66,8 +66,8 @@ func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameC
 	}
 }
 
-// FrameVerifierGas is zero for addresses that do not name a native verifier.
-func FrameVerifierGas(verifier common.Address) uint64 {
+// frameVerifierGas returns zero for addresses that do not name a native verifier.
+func frameVerifierGas(verifier common.Address) uint64 {
 	switch verifier {
 	case FrameSecp256k1Verifier:
 		return params.Secp256k1VerifyGasEIP8141
@@ -96,7 +96,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Mode != FrameProof {
 			break
 		}
-		cost := FrameVerifierGas(f.ResolvedTarget(tx.SenderAddress))
+		cost := frameVerifierGas(f.ResolvedTarget(tx.SenderAddress))
 		if cost == 0 {
 			continue
 		}
