@@ -35,7 +35,7 @@ import (
 func u64ident(k uint64) uint32 { return uint32(k) }
 
 // BranchCache: writer stripes only make stamped publications atomic with
-// Clear; callers must still ensure one logical mutation per prefix.
+// Clear and Close; callers must still ensure one logical mutation per prefix.
 type BranchCache struct {
 	root atomic.Pointer[branchCacheEntry]
 
