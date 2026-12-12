@@ -850,21 +850,60 @@ func TestTraceFilterRewardsCountTowardsLimit(t *testing.T) {
 	require.EqualError(t, err, newTraceBudget(context.Background(), limit).err().Error())
 }
 
-// Without a tracer, the call output still counts towards the limit, and every result of trace_callMany counts too.
+// The call output counts towards the limit as often as the answer holds it, also without a tracer, and every result of
+// trace_callMany counts too.
 func TestTraceCallCountsOutputWithoutTracer(t *testing.T) {
 	m := execmoduletester.New(t)
 	const limit = 100_000
 	api := newTraceLimitAPI(m, limit)
+	limitErr := newTraceBudget(context.Background(), limit).err()
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	returner := common.HexToAddress("0x00000000000000000000000000000000cafe2001")
-	var cfg TraceCallConfig
-	// RETURN(0, 60000)
-	require.NoError(t, json.Unmarshal([]byte(`{"stateOverrides":{"`+returner.Hex()+`":{"code":"0x62`+"00ea60"+`6000f3"}}}`), &cfg))
-	for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
-		_, err := api.Call(t.Context(), TraceCallParam{To: &returner}, traceTypes, nil, &cfg, nil)
-		require.Equal(t, newTraceBudget(context.Background(), limit).err(), err, "trace_call %v", traceTypes)
+	// The output counts two bytes a byte, twice with trace, which writes it also in the root frame: 20,000 bytes fit,
+	// 60,000 do not.
+	for _, tc := range []struct {
+		size string // PUSH3 operand of RETURN(0, size)
+		err  error
+	}{{"004e20", nil}, {"00ea60", limitErr}} {
+		var cfg TraceCallConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"stateOverrides":{"`+returner.Hex()+`":{"code":"0x62`+tc.size+`6000f3"}}}`), &cfg))
+		for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
+			_, err := api.Call(t.Context(), TraceCallParam{To: &returner}, traceTypes, nil, &cfg, nil)
+			require.Equal(t, tc.err, err, "trace_call %v of 0x%s bytes", traceTypes, tc.size)
+			types, _ := json.Marshal(traceTypes)
+			_, err = api.CallMany(t.Context(), json.RawMessage(`[[{"to":"`+returner.Hex()+`"},`+string(types)+`]]`), &latest, &cfg, nil)
+			require.Equal(t, tc.err, err, "trace_callMany %v of 0x%s bytes", traceTypes, tc.size)
+		}
 	}
 
-	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	// A contract creation that reverts with its output, mined for trace_replayTransaction and sent raw.
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	revert := func(nonce uint64, size string) types.Transaction {
+		// REVERT(0, size)
+		txn, err := types.SignTx(types.NewContractCreation(nonce, new(uint256.Int), 1_000_000, uint256.NewInt(10_000_000_000),
+			common.FromHex("0x62"+size+"6000fd")), *signer, m.Key)
+		require.NoError(t, err)
+		return txn
+	}
+	sizes := []string{"004e20", "00ea60"}
+	pack, err := m.GenerateChain(1, func(i int, gen *blockgen.BlockGen) {
+		for nonce, size := range sizes {
+			gen.AddTx(revert(uint64(nonce), size))
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	for i, err := range []error{nil, limitErr} {
+		for _, traceTypes := range [][]string{{}, {TraceTypeStateDiff}, {TraceTypeTrace}} {
+			_, gotErr := api.ReplayTransaction(t.Context(), pack.TopBlock.Transactions()[i].Hash(), traceTypes, nil)
+			require.Equal(t, err, gotErr, "trace_replayTransaction %v of 0x%s bytes", traceTypes, sizes[i])
+			var raw bytes.Buffer
+			require.NoError(t, revert(uint64(len(sizes)), sizes[i]).MarshalBinary(&raw))
+			_, gotErr = api.RawTransaction(t.Context(), raw.Bytes(), traceTypes)
+			require.Equal(t, err, gotErr, "trace_rawTransaction %v of 0x%s bytes", traceTypes, sizes[i])
+		}
+	}
+
 	for _, tc := range []struct {
 		calls int
 		err   error
