@@ -43,12 +43,14 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
-// runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
+// runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
+// callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
+	appender, ok := p.(outputAppender)
+	if _, stateful := p.(StatefulPrecompiledContract); !ok || stateful || len(input) == 0 {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
@@ -64,8 +66,15 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	*buf = append((*buf)[:0], input...)
-	return slices.Clip(*buf), remaining, nil
+	dst := (*buf)[:0]
+	if dst == nil {
+		dst = []byte{}
+	}
+	out, err := appender.RunAppend(dst, input)
+	if err == nil && (evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput) {
+		*buf = out
+	}
+	return slices.Clip(out), remaining, err
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
@@ -300,9 +309,6 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	depth := evm.depth
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	var (
@@ -721,9 +727,6 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	depth := evm.depth
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
@@ -976,6 +979,9 @@ func (evm *EVM) callTraceDepth(depth int) int {
 }
 
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
+	if depth == 0 {
+		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
+	}
 	evm.TraceFrame(from, to)
 	if traced {
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)

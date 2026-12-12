@@ -19,6 +19,7 @@ package bn254
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fp"
@@ -72,14 +73,13 @@ func AddG1(a, b *bn254.G1Affine) (sum bn254.G1Affine) {
 	return sum
 }
 
-// MarshalCurvePointG1 marshals a given G1Affine point to byte slice with [32-byte X | 32-byte Y] form
-func MarshalCurvePointG1(point *bn254.G1Affine) []byte {
+// AppendCurvePointG1 appends a given G1Affine point to dst in [32-byte X | 32-byte Y] form
+func AppendCurvePointG1(dst []byte, point *bn254.G1Affine) []byte {
 	xBytes := point.X.Bytes()
 	yBytes := point.Y.Bytes()
-	ret := make([]byte, 0, 64)
-	ret = append(ret, xBytes[:]...)
-	ret = append(ret, yBytes[:]...)
-	return ret
+	dst = slices.Grow(dst, 64)
+	dst = append(dst, xBytes[:]...)
+	return append(dst, yBytes[:]...)
 }
 
 // UnmarshalCurvePointG2 unmarshals a given input [64-byte X | 64-byte Y] slice to a G2Affine point

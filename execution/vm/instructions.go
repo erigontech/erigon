@@ -1417,11 +1417,13 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 const maxKeptCallOutput = uint64(256 * datasize.KB)
 
 func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
+	if t := evm.config.Tracer; t.HasExitHook() || t.HasOpcodeHook() {
+		return nil
+	}
 	if depth == 1 {
 		return evm.txOutput
 	}
-	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(evm.outputs) || size > maxKeptCallOutput {
 		return nil
 	}
 	if evm.outputs == nil {
