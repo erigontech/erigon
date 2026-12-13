@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -42,82 +43,79 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
 
-func TestCheckStorageReplacementsBoundsTheRequest(t *testing.T) {
+func putStorageSlots(t *testing.T, putDel kv.TemporalPutDel, addr common.Address, txNum uint64, slots ...byte) {
+	t.Helper()
+	for _, slot := range slots {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, txNum, nil))
+	}
+}
+
+func TestChargeStorageRemovalBoundsTheRequest(t *testing.T) {
 	t.Parallel()
 	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 	addrA, addrB := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 2; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addrA, common.Hash{31: slot}), []byte{slot}, 1, nil))
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addrB, common.Hash{31: slot}), []byte{slot}, 1, nil))
-	}
-	empty := map[common.Hash]common.Hash{}
-	overrides := ethapi.StateOverrides{accounts.InternAddress(addrA): {State: &empty}, accounts.InternAddress(addrB): {State: &empty}}
-	check := func(limit int) error {
-		return (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, true, 0, limit)
-	}
+	putStorageSlots(t, sd.AsPutDel(rwTx), addrA, 1, 1, 2)
+	putStorageSlots(t, sd.AsPutDel(rwTx), addrB, 1, 1, 2)
 
-	require.NoError(t, check(4))
-	require.ErrorContains(t, check(3), "more than 3 storage slots")
+	for limit, refused := range map[int]bool{4: false, 3: true} {
+		sim := &simulator{}
+		require.NoError(t, sim.chargeStorageRemoval(t.Context(), accounts.InternAddress(addrA), sd, rwTx, true, 0, limit))
+		err := sim.chargeStorageRemoval(t.Context(), accounts.InternAddress(addrB), sd, rwTx, true, 0, limit)
+		if !refused {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorContains(t, err, "more than 3 storage slots")
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
+	}
 }
 
-func TestCheckStorageReplacementsCountsSlotsAtTheBaseBlock(t *testing.T) {
-	t.Parallel()
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 3; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
-		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
-	}
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	empty := map[common.Hash]common.Hash{}
-	overrides := ethapi.StateOverrides{accounts.InternAddress(addr): {State: &empty}}
+func TestChargeStorageRemovalOnHistoricalBase(t *testing.T) {
+	runCommitmentV3Tests(t, func(t *testing.T, v3 bool) {
+		rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+		existing, createdLater := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+		putDel := sd.AsPutDel(rwTx)
+		account := accounts.SerialiseV3(&accounts.Account{Nonce: 1})
+		require.NoError(t, putDel.DomainPut(kv.AccountsDomain, existing[:], account, 1, nil))
+		putStorageSlots(t, putDel, existing, 1, 1, 2, 5)
+		for slot := byte(1); slot <= 2; slot++ {
+			require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(existing, common.Hash{31: slot}), 2, []byte{slot}))
+		}
+		putStorageSlots(t, putDel, existing, 2, 3, 4)
+		require.NoError(t, putDel.DomainPut(kv.AccountsDomain, createdLater[:], account, 2, nil))
+		putStorageSlots(t, putDel, createdLater, 2, 1, 2)
+		require.NoError(t, sd.Flush(t.Context(), rwTx))
+		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+		require.NoError(t, err)
+		defer domains.Close()
 
-	require.NoError(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, true, 2, 2), "the head has no slots")
-	require.ErrorContains(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 2), "more than 2 storage slots")
-}
-
-func TestCheckStorageReplacementsCountsHeadAndBaseSlotsOnce(t *testing.T) {
-	t.Parallel()
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 2; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
-		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot + 2}), []byte{slot}, 2, nil))
-	}
-	require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 5}), []byte{5}, 1, nil))
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	empty := map[common.Hash]common.Hash{}
-	overrides := ethapi.StateOverrides{accounts.InternAddress(addr): {State: &empty}}
-
-	require.NoError(t, (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 5))
-	err := (&simulator{}).checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 4)
-	require.ErrorContains(t, err, "more than 4 storage slots")
-	var rpcErr rpc.Error
-	require.ErrorAs(t, err, &rpcErr)
-	require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
-}
-
-func TestCheckStorageReplacementsSkipsBaseSlotsAlreadySwept(t *testing.T) {
-	t.Parallel()
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 3; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
-		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
-	}
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	empty := map[common.Hash]common.Hash{}
-	interned := accounts.InternAddress(addr)
-	overrides := ethapi.StateOverrides{interned: {State: &empty}}
-	sim := &simulator{sweptStorage: map[accounts.Address]struct{}{interned: {}}}
-
-	require.NoError(t, sim.checkStorageReplacements(t.Context(), &overrides, sd, rwTx, false, 2, 2))
-	require.Zero(t, sim.replacedSlots)
+		for _, tc := range []struct {
+			name       string
+			addr       common.Address
+			latest     bool
+			swept      bool
+			legacy, v3 int
+		}{
+			{"latest counts the head", existing, true, false, 3, 3},
+			{"historical counts the base, legacy also the head", existing, false, false, 5, 3},
+			{"swept base slots are not counted again", existing, false, true, 3, 0},
+			{"absent at the base", createdLater, false, false, 2, 0},
+		} {
+			want := tc.legacy
+			if v3 {
+				want = tc.v3
+			}
+			addr := accounts.InternAddress(tc.addr)
+			sim := &simulator{}
+			if tc.swept {
+				sim.sweptStorage = map[accounts.Address]struct{}{addr: {}}
+			}
+			require.NoError(t, sim.chargeStorageRemoval(t.Context(), addr, domains, rwTx, tc.latest, 2, want), tc.name)
+			require.Equal(t, want, sim.removedSlots, tc.name)
+		}
+	})
 }
 
 func TestSimulationSkipsDisabledCommitmentHistory(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -157,64 +158,75 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 	}
 }
 
-// With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
-// override still is: the wipe holds every storage branch record, and the override costs the caller no gas.
-func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
+// Every removal of stored slots loads memory per slot: a tombstone with the legacy trie, a storage branch record with
+// commitment v3.
+func TestSimulateV1LimitsRemovedStorage(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
 	}
-	contract := types.CreateAddress(testAddr, 0)
-	zero := hexutil.Uint64(0)
-	empty := hexutil.Bytes{}
-	noBalance := hexutil.U256{}
-	noBalancePtr := &noBalance
-	// PUSH1 1 SLOAD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
-	readSlot1 := hexutil.Bytes{byte(vm.PUSH1), 0x01, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
-	gas := hexutil.Uint64(100_000)
-	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots+1)
-	for i := range maxSimReplacedSlots + 1 {
-		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
-	}
-	t.Cleanup(statecfg.SetCommitmentV3(true))
-	m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	for _, removal := range []struct {
-		name    string
-		block   SimulatedBlock
-		limited bool
-	}{
-		{"deleted", SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}, false},
-		{"created over", SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
-			Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
-		}, false},
-		{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}, true},
-	} {
-		for _, base := range simulateBases {
-			t.Run(removal.name+"/"+base.name, func(t *testing.T) {
-				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
-					removal.block,
-					{
-						StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &readSlot1}},
-						Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-					},
-				}}, base.base)
-				if removal.limited {
-					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
-					return
-				}
-				require.NoError(t, err)
-				require.Len(t, result, 2)
-				for _, c := range result[0].Calls {
-					require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "%v", c.Error)
-				}
-				require.Equal(t, hexutil.Encode(make([]byte, 32)), result[1].Calls[0].ReturnData, "slot 1 after the removal")
-			})
+	runCommitmentV3Tests(t, func(t *testing.T, _ bool) {
+		contract := types.CreateAddress(testAddr, 0)
+		zero := hexutil.Uint64(0)
+		empty := hexutil.Bytes{}
+		noBalance := &hexutil.U256{}
+		gas := hexutil.Uint64(100_000)
+		storage := make(map[common.Hash]common.Hash, maxSimRemovedSlots+1)
+		for i := range maxSimRemovedSlots + 1 {
+			storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 		}
+		m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		for name, block := range map[string]SimulatedBlock{
+			"deleted": {
+				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalance}},
+				Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+			},
+			"created over": {
+				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
+				Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
+			},
+			"state override": {StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}},
+		} {
+			for _, base := range simulateBases {
+				t.Run(name+"/"+base.name, func(t *testing.T) {
+					_, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{block}}, base.base)
+					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimRemovedSlots))
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr)
+					require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
+				})
+			}
+		}
+	})
+}
+
+// System calls run outside the request's gas budget, with code that the request can override.
+func TestSimulateV1LimitsStateWrittenBySystemCalls(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
 	}
+	// Keep the last written slot in slot 0 and write new slots until the gas is low.
+	code := hexutil.Bytes{
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH1), 1, byte(vm.DUP2), byte(vm.SSTORE),
+		byte(vm.PUSH2), 0xea, 0x60, byte(vm.GAS), byte(vm.GT), byte(vm.PUSH1), 3, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP),
+	}
+	m, _ := contractGenesis(t, chain.TestChainOsakaConfig, common.Address{0xc0}, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1)})
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	_, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+		{StateOverrides: &ethapi.StateOverrides{
+			params.BeaconRootsAddress:          {Code: &code},
+			params.HistoryStorageAddress:       {Code: &code},
+			params.WithdrawalRequestAddress:    {Code: &code},
+			params.ConsolidationRequestAddress: {Code: &code},
+		}},
+		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(maxSimulateBlocks)}},
+	}}, simulateBases[1].base)
+	require.ErrorContains(t, err, "of state")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
 }
 
 // A state override of an account whose storage is already removed replaces only the slots written since.
@@ -223,8 +235,8 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 		t.Skip("long-running test")
 	}
 	contract := types.CreateAddress(testAddr, 0)
-	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots*6/10)
-	for i := range maxSimReplacedSlots * 6 / 10 {
+	storage := make(map[common.Hash]common.Hash, maxSimRemovedSlots*6/10)
+	for i := range maxSimRemovedSlots * 6 / 10 {
 		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 	}
 	replace := func(address common.Address, storage map[common.Hash]common.Hash) SimulatedBlock {

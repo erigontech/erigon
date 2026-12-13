@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
@@ -337,9 +338,9 @@ type simulator struct {
 	validation        bool
 	fullTransactions  bool
 	// Without commitment history, each block's root is replayed from the base block, so it needs the keys of all earlier simulated blocks.
-	touchedKeys   keysByAccount
-	sweptStorage  map[accounts.Address]struct{}
-	replacedSlots int
+	touchedKeys  keysByAccount
+	sweptStorage map[accounts.Address]struct{}
+	removedSlots int
 }
 
 func newSimulator(
@@ -672,36 +673,49 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-// maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
-const maxSimReplacedSlots = 100_000
+// maxSimRemovedSlots bounds the stored slots that one request removes: each one costs memory, as a tombstone with the
+// legacy trie and as a storage branch record with commitment v3.
+const maxSimRemovedSlots = 100_000
 
-func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
-	for addr, account := range *stateOverrides {
-		if account.State == nil {
-			continue
-		}
-		addrValue := addr.Value()
-		budget := limit - s.replacedSlots
-		replaced := make(map[string]struct{})
-		add := func(key []byte) bool {
-			replaced[string(key)] = struct{}{}
-			return len(replaced) <= budget
-		}
-		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
-			return add(k), ctx.Err()
-		}); err != nil {
+// maxSimStateSize bounds the keys and values that one request keeps in memory; their heap use is several times larger.
+// The gas cap does not bound them: system calls run outside of it.
+const maxSimStateSize = 64 * datasize.MB
+
+// chargeStorageRemoval counts the slots that a removal of addr's storage loads into memory against the request's limit.
+func (s *simulator) chargeStorageRemoval(ctx context.Context, addr accounts.Address, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
+	addrValue := addr.Value()
+	budget := limit - s.removedSlots
+	removed := make(map[string]struct{})
+	add := func(key []byte) bool {
+		removed[string(key)] = struct{}{}
+		return len(removed) <= budget
+	}
+	// On a historical base only the legacy trie writes tombstones for the slots of the head.
+	var headTx kv.Tx
+	if latest || !inMemStorageWipesSupported(sd) {
+		headTx = tx
+	}
+	if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], headTx, func(k, _ []byte) (bool, error) {
+		return add(k), ctx.Err()
+	}); err != nil {
+		return err
+	}
+	if _, swept := s.sweptStorage[addr]; !latest && !swept && len(removed) <= budget {
+		// An account absent at the base has no slots there: do not walk the ones created later.
+		acc, _, err := tx.GetAsOf(kv.AccountsDomain, addrValue[:], firstMinTxNum)
+		if err != nil {
 			return err
 		}
-		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
+		if len(acc) > 0 {
 			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
 				return err
 			}
 		}
-		if len(replaced) > budget {
-			return clientLimitExceededError(fmt.Sprintf("state overrides replace more than %d storage slots", limit))
-		}
-		s.replacedSlots += len(replaced)
 	}
+	if len(removed) > budget {
+		return clientLimitExceededError(fmt.Sprintf("the simulation removes more than %d storage slots", limit))
+	}
+	s.removedSlots += len(removed)
 	return nil
 }
 
@@ -807,15 +821,15 @@ func (s *simulator) simulateBlock(
 		latest:         latest,
 		touched:        s.touchedKeys,
 		sweptStorage:   s.sweptStorage,
+		chargeRemoval: func(address accounts.Address) error {
+			return s.chargeStorageRemoval(ctx, address, sharedDomains, tx, latest, firstMinTxNum, maxSimRemovedSlots)
+		},
 	}
 	stateWriter := newDiffTrackingWriter(putDel, minTxNum, s.touchedKeys)
 	balMode := s.chainConfig.IsEIPEnabled(7928, header.Time)
 
 	// Override the state before block execution.
 	if bsc.StateOverrides != nil {
-		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, maxSimReplacedSlots); err != nil {
-			return nil, nil, err
-		}
 		stateReader, err = commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
 		if err != nil {
 			return nil, nil, err
@@ -949,6 +963,9 @@ func (s *simulator) simulateBlock(
 		block.HeaderNoCopy().BlockAccessListHash = &balHash
 	}
 
+	if sharedDomains.Size() > maxSimStateSize.Bytes() {
+		return nil, nil, clientLimitExceededError(fmt.Sprintf("the simulation writes more than %s of state", maxSimStateSize))
+	}
 	if err := s.computeSimulatedStateRoot(ctx, tx, sharedDomains, bsc, block, minTxNum, firstMinTxNum, stateWriter.touchedKeys, ancestors, latest); err != nil {
 		return nil, nil, err
 	}
@@ -1399,10 +1416,11 @@ func newSimulationTransactionStateReader(roTx kv.TemporalTx, sd *execctx.SharedD
 // reads the base value. It resolves the previous value from the simulation's own view instead.
 type simulationPutDel struct {
 	kv.TemporalPutDel
-	view         *simulationTransactionStateReader
-	latest       bool
-	touched      keysByAccount
-	sweptStorage map[accounts.Address]struct{}
+	view          *simulationTransactionStateReader
+	latest        bool
+	touched       keysByAccount
+	sweptStorage  map[accounts.Address]struct{}
+	chargeRemoval func(address accounts.Address) error
 }
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
@@ -1452,6 +1470,9 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 		return p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
+	if err := p.chargeRemoval(address); err != nil {
+		return err
+	}
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
 	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
