@@ -317,11 +317,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	})
 
 	t.Run("sender accepted", func(t *testing.T) {
-		be, result := run(t, true)
-		reads := be.blockIO.ReadSet(0)
-		read, ok := reads.GetBalance(recipient)
-		require.True(t, ok, "an applied credit records the balance it read")
-		require.Equal(t, *uint256.NewInt(100), read.Val)
+		_, result := run(t, true)
 		write, ok := result.TxOut.GetBalance(recipient)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(101), write.Val)
@@ -377,7 +373,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAddress(addr, state.Version{TxIndex: 0}, &created, true)
 
 	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
-	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader(), &state.ReadSet{})
+	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader())
 	require.NoError(t, err)
 	balance, ok := writes.GetBalance(addr)
 	require.True(t, ok)
