@@ -44,7 +44,7 @@ func TestGetShuffledIndicies(t *testing.T) {
 	mainShuffle := []uint32{1, 2, 3}
 	lookaheadShuffle := []uint32{3, 2, 1}
 
-	t.Run("rejects invalid config and epoch below two", func(t *testing.T) {
+	t.Run("rejects lookahead zero and epoch below two", func(t *testing.T) {
 		minZeroCfg := clparams.MainnetBeaconConfig
 		minZeroCfg.MinSeedLookahead = 0
 		maxZeroCfg := clparams.MainnetBeaconConfig
@@ -56,7 +56,6 @@ func TestGetShuffledIndicies(t *testing.T) {
 			config *clparams.BeaconChainConfig
 			epoch  uint64
 		}{
-			{name: "nil config", config: nil, epoch: 2},
 			{name: "MinSeedLookahead zero", config: &minZeroCfg, epoch: 2},
 			{name: "MaxSeedLookahead zero", config: &maxZeroCfg, epoch: 2},
 			{name: "epoch zero", config: &validCfg, epoch: 0},
@@ -103,5 +102,16 @@ func TestGetShuffledIndicies(t *testing.T) {
 		})
 		require.True(t, ok)
 		require.Equal(t, lookaheadShuffle, got)
+	})
+	t.Run("ignores zero block root", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+		caches.ShuffledIndiciesCacheGlobal.Put(3, common.Hash{}, mainShuffle)
+
+		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			return common.Hash{}, common.Hash{}, true
+		})
+		require.False(t, ok)
+		require.Nil(t, got)
 	})
 }

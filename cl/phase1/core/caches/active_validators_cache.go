@@ -1,6 +1,7 @@
 package caches
 
 import (
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/common"
 )
@@ -40,4 +41,15 @@ func (c *ActiveValidatorsCache) Get(epoch uint64, root common.Hash) ([]uint32, b
 
 func (c *ActiveValidatorsCache) Put(epoch uint64, root common.Hash, activeValidators []uint32) {
 	c.cache.Add(activeValidatorsCacheKey{epoch: epoch, root: root}, activeValidators)
+}
+
+func GetActiveValidatorsIndicies(
+	cfg *clparams.BeaconChainConfig,
+	epoch uint64,
+	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
+) ([]uint32, bool) {
+	if cfg.MaxSeedLookahead == 0 {
+		return nil, false
+	}
+	return getByDecisionRoots(cfg, epoch, ActiveValidatorsCacheGlobal, LookaheadActiveValidatorsCacheGlobal, rootsAtSlot)
 }

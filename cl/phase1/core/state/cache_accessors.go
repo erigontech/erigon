@@ -47,18 +47,14 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 		return cachedIndicies
 	}
 
-	decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
-	if ok {
-		if cachedIndicies, hit := caches.ActiveValidatorsCacheGlobal.Get(epoch, decisionRoot); hit && len(cachedIndicies) > 0 {
-			b.activeValidatorsCache.Add(epoch, cachedIndicies)
-			return cachedIndicies
-		}
-		if lookaheadRoot != (common.Hash{}) {
-			if cachedIndicies, hit := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, lookaheadRoot); hit && len(cachedIndicies) > 0 {
-				b.activeValidatorsCache.Add(epoch, cachedIndicies)
-				return cachedIndicies
-			}
-		}
+	var lookaheadRoot common.Hash
+	if cachedIndicies, ok := caches.GetActiveValidatorsIndicies(b.BeaconConfig(), epoch, func(decisionSlot uint64) (common.Hash, common.Hash, bool) {
+		decisionRoot, lookahead, ok := b.shufflingDecisionRootsAtSlot(decisionSlot)
+		lookaheadRoot = lookahead
+		return decisionRoot, lookahead, ok
+	}); ok {
+		b.activeValidatorsCache.Add(epoch, cachedIndicies)
+		return cachedIndicies
 	}
 
 	// Compute active validators
@@ -79,13 +75,6 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	}
 
 	return indicies
-}
-
-func (b *CachingBeaconState) shufflingDecisionRoots(epoch uint64) (common.Hash, common.Hash, bool) {
-	if epoch < 2 {
-		return common.Hash{}, common.Hash{}, false
-	}
-	return b.shufflingDecisionRootsAtSlot((epoch-1)*b.BeaconConfig().SlotsPerEpoch - 1)
 }
 
 func (b *CachingBeaconState) shufflingDecisionRootsAtSlot(decisionSlot uint64) (common.Hash, common.Hash, bool) {
