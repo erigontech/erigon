@@ -727,5 +727,29 @@
     ],
     "hash": "09399182adde08c3",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "SubdirForName",
+    "rules": [
+      "Lookup.a_shared_feature_cannot_decide_the_tree",
+      "Lookup.a_total_layout_makes_the_identity_determine_the_location",
+      "Lookup.accounts",
+      "Lookup.an_unplaced_name_does_not_determine_its_location"
+    ],
+    "hash": "ada3cca2744a8241",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "isConsensusStateName",
+    "rules": [
+      "Lookup.a_shared_feature_cannot_decide_the_tree",
+      "Lookup.a_total_layout_makes_the_identity_determine_the_location",
+      "Lookup.accounts",
+      "Lookup.an_unplaced_name_does_not_determine_its_location"
+    ],
+    "hash": "77242c37c84b9373",
+    "evidence": "exercised"
   }
 ]

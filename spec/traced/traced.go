@@ -1420,3 +1420,51 @@ var SnapshotReplaceOrAppend = Translation{
 		Lookup_placing_at_the_boundary_makes_the_checks_agree,
 	},
 }
+
+// SnapshotSubdirForName is the recorded translation of 4 rules into
+// node/components/storage/snapshot/metadata.go, SubdirForName.
+//
+// Rules carried:
+//   - Lookup.a_shared_feature_cannot_decide_the_tree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_total_layout_makes_the_identity_determine_the_location, in spec/lean/Archival/Lookup.lean
+//   - Lookup.accounts, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unplaced_name_does_not_determine_its_location, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.SubdirForName].
+//
+// Code hash ada3cca2744a8241; a test runs it.
+var SnapshotSubdirForName = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "SubdirForName",
+	Hash:     "ada3cca2744a8241",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_shared_feature_cannot_decide_the_tree,
+		Lookup_a_total_layout_makes_the_identity_determine_the_location,
+		Lookup_accounts,
+		Lookup_an_unplaced_name_does_not_determine_its_location,
+	},
+}
+
+// SnapshotIsConsensusStateName is the recorded translation of 4 rules into
+// node/components/storage/snapshot/metadata.go, isConsensusStateName.
+//
+// Rules carried:
+//   - Lookup.a_shared_feature_cannot_decide_the_tree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_total_layout_makes_the_identity_determine_the_location, in spec/lean/Archival/Lookup.lean
+//   - Lookup.accounts, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unplaced_name_does_not_determine_its_location, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 77242c37c84b9373; a test runs it.
+var SnapshotIsConsensusStateName = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "isConsensusStateName",
+	Hash:     "77242c37c84b9373",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_shared_feature_cannot_decide_the_tree,
+		Lookup_a_total_layout_makes_the_identity_determine_the_location,
+		Lookup_accounts,
+		Lookup_an_unplaced_name_does_not_determine_its_location,
+	},
+}

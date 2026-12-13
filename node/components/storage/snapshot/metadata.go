@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -245,6 +246,7 @@ func RelPathForName(name string) string {
 //   - history/   → .v
 //   - idx/       → .ef
 //   - accessor/  → .vi (history), .efi (idx)
+//   - caplin/    → the consensus state roles' .seg and .idx
 //
 // Note: the .kvi/.kvei/.bt accessor files live ALONGSIDE their .kv
 // primary in domain/, not in a separate accessor/ tree.
@@ -267,9 +269,35 @@ func SubdirForName(name string) string {
 	case strings.HasSuffix(name, ".vi"),
 		strings.HasSuffix(name, ".efi"):
 		return "accessor"
+	case strings.HasSuffix(name, ".seg"),
+		strings.HasSuffix(name, ".idx"):
+		if isConsensusStateName(name) {
+			return datadir.SnapCaplinDir
+		}
+		return ""
 	default:
 		return ""
 	}
+}
+
+// consensusStateRoles holds the role token of every consensus state file.
+// Those roles are the only thing that distinguishes one from a block file:
+// both trees hold .seg and .idx, so the extension cannot decide.
+var consensusStateRoles = func() map[string]struct{} {
+	out := make(map[string]struct{}, len(snaptype.CaplinStateSnapshotTypes))
+	for _, t := range snaptype.CaplinStateSnapshotTypes {
+		out[t.Name()] = struct{}{}
+	}
+	return out
+}()
+
+func isConsensusStateName(name string) bool {
+	info, _, ok := snaptype.ParseFileName("", filepath.Base(name))
+	if !ok {
+		return false
+	}
+	_, isState := consensusStateRoles[info.TypeString]
+	return isState
 }
 
 // domainFromTypeString maps a snaptype TypeString (like "accounts",

@@ -114,9 +114,18 @@ say which it takes leaves every caller to decide again.
 | **location** | the snap-dir-relative path | `RelPathForName`, `PathForName` | stat, open, download, seed, delete, the torrent's own name |
 
 The rule between them: **a name determines its location.** `SubdirForName`
-derives the layout from the extension, which is what lets the identity travel
-on its own — a manifest advertises `v2.1-accounts.403-404.v` with its kind
-beside it, and the node that admits it knows where it goes.
+derives the layout from the name, which is what lets the identity travel on its
+own — a manifest advertises `v2.1-accounts.403-404.v` with its kind beside it,
+and the node that admits it knows where it goes.
+
+What the layout reads matters. **A feature both trees share cannot decide
+between them:** `.seg` and `.idx` occur in the execution tree and in the
+consensus state tree alike, so a layout built from the extension places one of
+them wrongly, and the location has to be carried alongside the name instead.
+The role token does differ across the trees — the five execution and consensus
+block roles are lowercase and top level, the thirty-three consensus state roles
+are enumerated by the type registry — so reading the role makes the layout
+total, with nothing moved and no name rewritten.
 
 Two consequences, and both have cost a defect:
 
@@ -129,12 +138,21 @@ Two consequences, and both have cost a defect:
   the coordinate the other way, and a peer-fill branch keyed on it is
   unreachable however much a peer offers.
 
-Where the rule does not hold, the prefix is not derivable and has to be
-carried: only its directory tells a caplin `.seg` from a block one, which is
-why the inventory keeps the qualified spelling when it has it and never
-trades it for a bare one. That exception is the reason a resolver that
-tolerates both layouts exists at all, and it is worth stating so the next
-reader does not take the tolerance for the rule.
+A total layout is what makes the identity a key: two files that share one
+identity are placed in one tree, so they are the same file. While the layout
+was partial they need not have been, and the tolerances built for that case —
+a resolver that tries both layouts, an inventory that keeps a qualified
+spelling and never trades it for a bare one — were holding the key together.
+They are now belt alongside braces rather than the mechanism.
+
+What remains is the split itself, and it is a separate change. Execution and
+consensus block data share the top level; only consensus state is in a tree of
+its own. Separating them moves files, and a file's location is its torrent's
+own name, so a move rewrites the name, the infohash and the published binding.
+A generation the merge ladder will rewrite anyway can be split at a version
+boundary for free; the oldest fully-merged generations never re-merge, so they
+need the alternate quorum for a breaking format change that `MAPPING.md`
+records as absent.
 
 
 ## What the tier reading makes obvious

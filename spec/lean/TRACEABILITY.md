@@ -362,12 +362,16 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 | `Lookup.offered`, `Lookup.holds`, `Lookup.the_union_covers_what_no_single_supplier_does`, `Lookup.reaching_a_supplier_that_offers_it_answers_value` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.offerOf`, `Lookup.coveredByOffer`, `Lookup.coveredBySpelling`, `Lookup.placed`, `Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer`, `Lookup.the_offer_does_not_depend_on_the_spelling`, `Lookup.placing_preserves_the_offer`, `Lookup.placing_is_idempotent` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.placing_at_the_boundary_makes_the_checks_agree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/inventory.go` `fileKey`, `replaceOrAppend` | `Inventory.AddFile` ← disk scan, bootstrap, the retire wire | **full** |
+| `Lookup.accounts`, `Lookup.a_total_layout_makes_the_identity_determine_the_location`, `Lookup.an_unplaced_name_does_not_determine_its_location`, `Lookup.a_shared_feature_cannot_decide_the_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `SubdirForName`, `isConsensusStateName` | `RelPathForName` / `PathForName` ← stat, seed, download request, delete | **full** |
 | `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
 
 Identity and location are the pair the spelling rules are about. The
 inventory is where this node already places at its boundary: one entry per
-identity, and the qualified spelling kept when it has it, because only its
-directory tells a caplin segment from a block one. What is still spelled two
+identity, and the qualified spelling kept when it has it. That keeping was
+load-bearing while the layout was partial — the extension cannot tell a
+consensus-state segment from a block one, so the directory was the only
+witness. Reading the role token instead makes the layout total, and the
+identity now determines the location on its own. What is still spelled two
 ways is the ledger — `CanonicalView` keys a vote on the advertised string, so
 a peer's bare `v2.1-accounts.403-404.v` and the pinned genesis set's
 `history/…` form of the same file are two coordinates to it, and two issuers

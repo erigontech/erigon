@@ -32,10 +32,20 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
+var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
+var _ = traced.Lookup_accounts
+var _ = traced.Lookup_an_unplaced_name_does_not_determine_its_location
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
+
+// Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
+var _ = SubdirForName
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = fileKey
+
+// Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
+var _ = isConsensusStateName
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = replaceOrAppend

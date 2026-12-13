@@ -166,4 +166,53 @@ theorem placing_at_the_boundary_makes_the_checks_agree (es : List Entry) (c : Bo
     alone, so a stream mixing both forms converges instead of doubling. -/
 theorem placing_is_idempotent (e : Entry) : placed (placed e) = placed e := rfl
 
+/-- A file's two names: the identity its key is taken from, and the tree its
+    bytes are kept in. -/
+structure Placement where
+  ident : Nat
+  tree  : Nat
+
+/-- A layout: where a name's bytes go, decided by the name alone. `none` marks
+    the exception - a name the layout cannot place, whose tree then has to come
+    from the directory the file was found in. -/
+abbrev Layout := Nat → Option Nat
+
+/-- A layout accounts for a file when it places that name in that tree. -/
+def accounts (L : Layout) (p : Placement) : Prop := L p.ident = some p.tree
+
+/-- **A total layout makes the identity determine the location.** With every
+    name placed by the name alone, two files that share an identity are the
+    same file, so a key on the identity is a key on the bytes. -/
+theorem a_total_layout_makes_the_identity_determine_the_location
+    (L : Layout) (p q : Placement)
+    (hp : accounts L p) (hq : accounts L q) (h : p.ident = q.ident) :
+    p.tree = q.tree := by
+  have h1 : L q.ident = some p.tree := by rw [← h]; exact hp
+  have h2 : some p.tree = some q.tree := by rw [← h1]; exact hq
+  exact Option.some.inj h2
+
+/-- **A name the layout cannot place does not determine its location.** The
+    exception, stated: the tree comes from elsewhere, so one identity stands for
+    two different files and the key on it is not a key on the bytes. -/
+theorem an_unplaced_name_does_not_determine_its_location :
+    ∃ (L : Layout) (p q : Placement),
+      L p.ident = none ∧ p.ident = q.ident ∧ p.tree ≠ q.tree :=
+  ⟨fun _ => none, ⟨0, 0⟩, ⟨0, 1⟩, rfl, rfl, by decide⟩
+
+/-- A feature of a name a layout might be built from. -/
+abbrev Feature := Nat → Nat
+
+/-- **A feature both trees share cannot decide between them.** Reading the
+    location off the extension is this case: files in different trees agree on
+    it, so no layout built from it alone places both. Making the layout total
+    needs a feature that differs across the trees, and the role token is one. -/
+theorem a_shared_feature_cannot_decide_the_tree
+    (F : Feature) (L : Layout) (p q : Placement)
+    (hF : F p.ident = F q.ident) (hne : p.tree ≠ q.tree)
+    (hbuilt : ∀ n m, F n = F m → L n = L m)
+    (hp : accounts L p) (hq : accounts L q) : False := by
+  have hsame : L p.ident = L q.ident := hbuilt _ _ hF
+  have h2 : some p.tree = some q.tree := by rw [← hp, hsame]; exact hq
+  exact hne (Option.some.inj h2)
+
 end Archival
