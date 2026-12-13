@@ -40,6 +40,10 @@ jobs:
           done
           find cl/crypto/pq -type d -print0 | TZ=UTC xargs -0 touch -t 200902132331.30
 
+      - name: Derive the lint config without ruleguard
+        working-directory: .
+        run: yq '.linters.settings.gocritic.enabled-checks -= ["ruleguard"] | del(.linters.settings.gocritic.settings.ruleguard)' .golangci.yml > .golangci-pq.yml
+
       - run: go mod tidy -diff
 
       - run: go test ./...
@@ -50,6 +54,6 @@ jobs:
 
       - run: GOOS=windows CGO_ENABLED=0 go vet ./...
 
-      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci.yml --disable gocritic ./...
+      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci-pq.yml ./...
 
-      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci.yml --disable gocritic --build-tags leanvm ./...
+      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci-pq.yml --build-tags leanvm ./...
