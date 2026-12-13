@@ -731,6 +731,17 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/lifecycle/validation.go",
+    "decl": "BuildOnBatchValidationWithHook",
+    "rules": [
+      "Lookup.an_axis_read_off_the_registry_splits_one_tree",
+      "Lookup.derivedFromLayout",
+      "Lookup.the_layout_is_its_own_axis"
+    ],
+    "hash": "389e875bcc428134",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
     "decl": "Provider.availableFiles",
     "rules": [

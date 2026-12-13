@@ -365,7 +365,7 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 | `Lookup.placed`, `Lookup.placing_is_idempotent`, `Lookup.the_offer_does_not_depend_on_the_spelling` | `LOOKUP.md` § Identity and location | `db/snapshotsync/canonical_view.go` `canonicalName`, `CanonicalView.Observe`, `CanonicalView.IsCanonical`, `CanonicalSlot`; `db/snapshotsync/validate_advertisement.go` `ValidateAdvertisement` | `CanonicalValidator` ← peer manifest ingress | **full** |
 | `Lookup.accounts`, `Lookup.a_total_layout_makes_the_identity_determine_the_location`, `Lookup.an_unplaced_name_does_not_determine_its_location`, `Lookup.a_shared_feature_cannot_decide_the_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `SubdirForName`, `isConsensusStateName` | `RelPathForName` / `PathForName` ← stat, seed, download request, delete | **full** |
 | `Lookup.gatePasses`, `Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names`, `Lookup.one_set_lets_the_fill_satisfy_the_gate` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `findContiguityHoles`, `findStarvedCoverage` | `Provider.Unwind` ← `SetHead` mode B | **full** |
-| `Lookup.derivedFromLayout`, `Lookup.the_layout_is_its_own_axis`, `Lookup.an_axis_read_off_the_registry_splits_one_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `isStateTreeName`, `PopulateFromName` | `Inventory.AddFile` ← disk scan, bootstrap, the manifest converter | **full** |
+| `Lookup.derivedFromLayout`, `Lookup.the_layout_is_its_own_axis`, `Lookup.an_axis_read_off_the_registry_splits_one_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `isStateTreeName`, `PopulateFromName`; `node/components/storage/lifecycle/validation.go` `BuildOnBatchValidationWithHook` | `Inventory.AddFile` ← disk scan, bootstrap, the manifest converter; `OnIndexing` ← the lifecycle sweep | **full** |
 | `Lookup.independentOfResidency`, `Lookup.a_naming_read_off_the_name_ignores_residency`, `Lookup.naming_from_residency_unnames_an_absent_role` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `DomainForName`, `domainFromTypeString`; `node/components/manifest_exchange/convert.go` `v2ToPeerManifest`; `node/components/storage/provider_unwind_state_plan.go` `overrideActionForDomain` | `Provider.Unwind` ← `SetHead` mode B; the manifest converter | **full** |
 | `Lookup.coveredNow`, `Lookup.a_stale_holding_does_not_cover_itself`, `Lookup.a_settled_holding_still_covers` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/flow/atomic_set.go` `staleCoordinates`; `node/components/storage/flow/orchestrator.go` `Orchestrator.requestGapsFor` | `PeerManifestReceived` → `DownloadRequested` | **full** |
 | `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
@@ -409,7 +409,12 @@ rather than passed over it. The enumeration now names every state domain
 rcache's files, and the pruned-history override treats it like the receipt
 domain it caches — forward exec rewrites both. The four standalone inverted
 indices name no domain and never will; the layout predicate, not the
-enumeration, is what answers for them.
+enumeration, is what answers for them. The lifecycle dispatch was asking the
+registry the same way: a file was grouped with its step only when the role
+named a domain, so the four reached Advertisable down the singleton path with
+the step chain never run. They carry a step range and the inventory already
+groups a domainless step key against the block bucket, so the dispatch now asks
+for a step range.
 
 The published manifest carries the buckets, so a sender's enumeration is part
 of the wire. A receiver now re-derives a file's bucket from its name rather

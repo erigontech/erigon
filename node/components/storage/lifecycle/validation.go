@@ -119,7 +119,8 @@ func BuildOnBatchValidation(chain validation.StepChain, inv *snapshot.Inventory,
 func BuildOnBatchValidationWithHook(chain validation.StepChain, inv *snapshot.Inventory, logger log.Logger, onAdvertised OnAdvertised) Handler {
 	return func(ctx context.Context, e *snapshot.FileEntry) error {
 		// Dispatch by file kind:
-		//   - state file (Domain != "") → step-axis grouping
+		//   - state file (Domain != "", or a step range with no domain —
+		//     the standalone inverted indices) → step-axis grouping
 		//   - block file (FromBlock/ToBlock set) → block-range axis
 		//   - everything else (caplin, meta, salt) → singleton path
 		if e.Domain != "" {
@@ -127,6 +128,9 @@ func BuildOnBatchValidationWithHook(chain validation.StepChain, inv *snapshot.In
 		}
 		if !e.BlockKey().IsZero() {
 			return runBlockGroup(ctx, e, chain, inv, logger, onAdvertised)
+		}
+		if !e.StepKey().IsZero() {
+			return runStepGroup(ctx, e, chain, inv, logger, onAdvertised)
 		}
 		// Singleton: advance directly.
 		if inv.AdvanceTo(e.Name, snapshot.LifecycleAdvertisable) {

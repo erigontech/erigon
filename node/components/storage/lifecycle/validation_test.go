@@ -523,3 +523,33 @@ func TestBuildOnBatchValidation_BlockRangeBeyondTheNewestAnchorStillWaits(t *tes
 		"a range starting past the newest anchor has nothing attesting it")
 	require.Equal(t, 0, v.calls, "validator chain doesn't run for an unattested range")
 }
+
+// A standalone inverted index (logaddrs, logtopics, tracesfrom, tracesto) is a
+// state file whose role names no domain. It carries a step range, so it belongs
+// to its step's group and the step chain must gate it — dispatching on the
+// domain alone sends it down the singleton path, where it reaches Advertisable
+// without the chain running at all.
+func TestBuildOnBatchValidation_AStandaloneIndexIsGatedByItsStep(t *testing.T) {
+	t.Parallel()
+	inv := snapshot.NewInventory()
+	primary := &snapshot.FileEntry{
+		Name: "v1.0-logaddrs.0-256.ef", Kind: snapshot.KindIdx,
+		FromStep: 0, ToStep: 256,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	accessor := &snapshot.FileEntry{
+		Name: "v1.0-logaddrs.0-256.efi", Kind: snapshot.KindAccessor,
+		FromStep: 0, ToStep: 256,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	require.NoError(t, inv.AddFile(primary))
+	require.NoError(t, inv.AddFile(accessor))
+
+	v := &stubStepValidator{name: "presence", err: errors.New("step rejected")}
+	err := BuildOnBatchValidation(validation.StepChain{v}, inv, nil)(context.Background(), primary)
+	require.Error(t, err, "the step chain must gate a standalone index")
+
+	state, _ := inv.LifecycleState(primary.Name)
+	require.Equal(t, snapshot.LifecycleIndexed, state,
+		"a rejected step must not leave the index Advertisable")
+}

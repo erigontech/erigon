@@ -1427,6 +1427,30 @@ var FlowOfferedBlockTip = Translation{
 	},
 }
 
+// LifecycleBuildOnBatchValidationWithHook is the recorded translation of 3
+// rules into node/components/storage/lifecycle/validation.go,
+// BuildOnBatchValidationWithHook.
+//
+// Rules carried:
+//   - Lookup.an_axis_read_off_the_registry_splits_one_tree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.derivedFromLayout, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_layout_is_its_own_axis, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/lifecycle.BuildOnBatchValidationWithHook].
+//
+// Code hash 389e875bcc428134; a test runs it.
+var LifecycleBuildOnBatchValidationWithHook = Translation{
+	File:     "node/components/storage/lifecycle/validation.go",
+	Decl:     "BuildOnBatchValidationWithHook",
+	Hash:     "389e875bcc428134",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_an_axis_read_off_the_registry_splits_one_tree,
+		Lookup_derivedFromLayout,
+		Lookup_the_layout_is_its_own_axis,
+	},
+}
+
 // StorageProviderAvailableFiles is the recorded translation of 4 rules into
 // node/components/storage/provider_unwind_history_ensure.go,
 // Provider.availableFiles.
