@@ -172,9 +172,9 @@ type classifiedFiles struct {
 // Under `--prune.mode=minimal` the IX only covers the last ~100k
 // blocks; a deep mode-B target below that horizon makes per-key AsOf
 // impossible. Per-domain policy:
-//   - Receipt: regen actions become actionRemove (forward-exec
-//     restores every value; receipt keys are re-written on every txN,
-//     so retire produces a fresh .kv naturally).
+//   - Receipt and its rcache: regen actions become actionRemove
+//     (forward-exec restores every value; receipt keys are re-written
+//     on every txN, so retire produces a fresh .kv naturally).
 //   - Commitment: pass through — regen uses the compute's captured
 //     branches (via WriteCommitmentBoundaryFileV4) plus an encoded
 //     anchor, not per-key AsOf, so the IX horizon doesn't apply.
@@ -191,7 +191,7 @@ func overrideActionForDomain(action stateFileAction, domain kv.Domain, ixCoversT
 		return action, nil
 	case actionRegenInPlace, actionRegenTruncate:
 		switch domain {
-		case kv.ReceiptDomain:
+		case kv.ReceiptDomain, kv.RCacheDomain:
 			return actionRemove, nil
 		case kv.CommitmentDomain:
 			return action, nil

@@ -33,6 +33,7 @@ const (
 	DomainCode       Domain = "code"
 	DomainCommitment Domain = "commitment"
 	DomainReceipt    Domain = "receipt"
+	DomainRCache     Domain = "rcache"
 )
 
 // AllDomains is the canonical enumeration of state domains. Any code that
@@ -42,6 +43,7 @@ const (
 // stalls consumers' initialStateReady forever (the gap-G failure mode).
 var AllDomains = []Domain{
 	DomainAccounts, DomainStorage, DomainCode, DomainCommitment, DomainReceipt,
+	DomainRCache,
 }
 
 // FileKind identifies what role a file plays in the snapshot archive. Empty

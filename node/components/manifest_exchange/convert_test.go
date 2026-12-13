@@ -104,12 +104,12 @@ func TestAccessor_EndToEndRoundTrip(t *testing.T) {
 // inventory could not attribute to a known domain still reaches the consumer
 // carrying its Kind.
 //
-// Standalone inverted indices (logaddrs, logtopics) and domains absent from
-// snapshot.AllDomains (rcache) get no Domain from the filename, so the
-// publisher files them under the manifest's block list. BlockFileEntry has no
-// kind field, so the Kind the publisher's own inventory derived is dropped on
-// the wire — and the consumer's KindConsistencyFromName validator then rejects
-// the download, leaving the .ef with no accessor and a files/DB gap.
+// A standalone inverted index (logaddrs, logtopics, tracesfrom, tracesto) is a
+// state file whose role names no domain, so the publisher files it under the
+// manifest's block list. BlockFileEntry has no kind field, so the Kind the
+// publisher's own inventory derived is dropped on the wire — and the
+// consumer's KindConsistencyFromName validator then rejects the download,
+// leaving the .ef with no accessor and a files/DB gap.
 func TestBlockList_StateFileKindSurvivesRoundTrip(t *testing.T) {
 	inv := snapshot.NewInventory()
 	add := func(name string, h byte) {
@@ -118,7 +118,7 @@ func TestBlockList_StateFileKindSurvivesRoundTrip(t *testing.T) {
 		}))
 	}
 	add("v3.0-logaddrs.330-331.ef", 0x30)
-	add("v3.1-rcache.330-331.v", 0x31)
+	add("v3.1-logtopics.330-331.efi", 0x31)
 	add("v1.0-000000-000500-headers.seg", 0x32)
 
 	data, err := downloader.MarshalV2(downloader.GenerateV2(inv))
@@ -139,4 +139,38 @@ func TestBlockList_StateFileKindSurvivesRoundTrip(t *testing.T) {
 				"so the download is failed and no accessor is ever built", name, kind)
 	}
 	require.Len(t, got, 3, "all three files must survive to the block list")
+}
+
+// A sender spells a file's bucket from its own domain table; the receiver
+// reads the name. A file whose role names a domain reaches the domain list
+// however the sender filed it, or the receiver holds it under one bucket and
+// looks for its coverage under another.
+func TestBlockList_ADomainFileIsRoutedByItsName(t *testing.T) {
+	m := &downloader.ChainTomlV2{
+		Version: downloader.ChainTomlV2Version,
+		Blocks: []downloader.BlockFileEntry{
+			{Name: "v2.0-rcache.396-397.kv", Range: [2]uint64{396, 397}, Hash: "01", Trust: "verified"},
+			{Name: "v3.0-logaddrs.330-331.ef", Range: [2]uint64{330, 331}, Hash: "02", Trust: "verified"},
+			{Name: "v1.0-000000-000500-headers.seg", Range: [2]uint64{0, 500}, Hash: "03", Trust: "verified"},
+		},
+	}
+	for i := range m.Blocks {
+		m.Blocks[i].Hash = strings.Repeat(m.Blocks[i].Hash, 20)
+	}
+
+	peer := v2ToPeerManifest("peer", "gen-a", m)
+
+	rcache := peer.Domains[snapshot.DomainRCache]
+	require.Len(t, rcache, 1, "an rcache file belongs to the rcache domain")
+	require.Equal(t, "v2.0-rcache.396-397.kv", rcache[0].Name)
+	require.Equal(t, uint64(397), rcache[0].ToStep)
+	require.Equal(t, snapshot.DomainRCache, rcache[0].Domain)
+
+	blockNames := make([]string, 0, len(peer.Blocks))
+	for _, e := range peer.Blocks {
+		blockNames = append(blockNames, e.Name)
+	}
+	require.ElementsMatch(t,
+		[]string{"v3.0-logaddrs.330-331.ef", "v1.0-000000-000500-headers.seg"},
+		blockNames, "a standalone index names no domain and stays in the block list")
 }

@@ -111,12 +111,23 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 				Trust:       trust,
 			}
 			// BlockFileEntry has no kind field, so the publisher's Kind is
-			// lost on the wire. Anything the inventory could not attribute
+			// lost on the wire. Anything the sender could not attribute
 			// to a known domain lands here — including state files such as
 			// the standalone logaddrs/logtopics indices — and reaches the
 			// consumer's own kind-consistency validator untagged.
 			if kind, ok := snapshot.InferKind(entry.Name); ok {
 				entry.Kind = kind
+			}
+			// The sender's domain table may be narrower than this build's,
+			// so a file whose role names a domain here is routed by its
+			// name rather than by the list it arrived in.
+			if domain := snapshot.DomainForName(entry.Name); domain != "" {
+				entry.Domain = domain
+				if out.Domains == nil {
+					out.Domains = make(map[snapshot.Domain][]*snapshot.FileEntry, 1)
+				}
+				out.Domains[domain] = append(out.Domains[domain], entry)
+				continue
 			}
 			out.Blocks = append(out.Blocks, entry)
 		}

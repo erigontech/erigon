@@ -531,6 +531,17 @@
     ]
   },
   {
+    "file": "node/components/manifest_exchange/convert.go",
+    "decl": "v2ToPeerManifest",
+    "rules": [
+      "Lookup.a_naming_read_off_the_name_ignores_residency",
+      "Lookup.independentOfResidency",
+      "Lookup.naming_from_residency_unnames_an_absent_role"
+    ],
+    "hash": "a570d5205574be25",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/snapshotauth/admission.go",
     "decl": "AdmitArgs",
     "rules": [
@@ -794,6 +805,17 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/provider_unwind_state_plan.go",
+    "decl": "overrideActionForDomain",
+    "rules": [
+      "Lookup.a_naming_read_off_the_name_ignores_residency",
+      "Lookup.independentOfResidency",
+      "Lookup.naming_from_residency_unnames_an_absent_role"
+    ],
+    "hash": "74d6604235b5f0aa",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/snapshot/inventory.go",
     "decl": "fileKey",
     "rules": [
@@ -810,6 +832,17 @@
     ],
     "hash": "09399182adde08c3",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "DomainForName",
+    "rules": [
+      "Lookup.a_naming_read_off_the_name_ignores_residency",
+      "Lookup.independentOfResidency",
+      "Lookup.naming_from_residency_unnames_an_absent_role"
+    ],
+    "hash": "06475070b37a8c15",
+    "evidence": "untested"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -832,6 +865,17 @@
       "Lookup.an_unplaced_name_does_not_determine_its_location"
     ],
     "hash": "9bdcf6291f3578a9",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "domainFromTypeString",
+    "rules": [
+      "Lookup.a_naming_read_off_the_name_ignores_residency",
+      "Lookup.independentOfResidency",
+      "Lookup.naming_from_residency_unnames_an_absent_role"
+    ],
+    "hash": "4aef9673f632d49d",
     "evidence": "exercised"
   },
   {

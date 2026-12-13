@@ -32,7 +32,13 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
+var _ = traced.Lookup_independentOfResidency
+var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
 var _ = traced.Quorum_offer_does_not_confer_quorum
 
 // Quorum.offer_does_not_confer_quorum
 var _ = CanonicalValidator
+
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+var _ = v2ToPeerManifest

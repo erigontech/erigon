@@ -641,9 +641,9 @@ func boundaryRegenFinalPath(agg StateAggregator, kvDomain kv.Domain, fromTxN uin
 }
 
 // snapshotDomainToKVDomain maps storage's string-typed Domain enum to
-// the kv package's integer-typed Domain enum. The two enumerations are
-// kept in lockstep by docs/plans/...; this mapping should be updated
-// whenever snapshot.AllDomains grows.
+// the kv package's integer-typed Domain enum. A domain this mapping
+// does not name aborts the unwind, so it must cover snapshot.AllDomains
+// in full.
 func snapshotDomainToKVDomain(d snapshot.Domain) (kv.Domain, bool) {
 	switch d {
 	case snapshot.DomainAccounts:
@@ -656,6 +656,8 @@ func snapshotDomainToKVDomain(d snapshot.Domain) (kv.Domain, bool) {
 		return kv.CommitmentDomain, true
 	case snapshot.DomainReceipt:
 		return kv.ReceiptDomain, true
+	case snapshot.DomainRCache:
+		return kv.RCacheDomain, true
 	}
 	return 0, false
 }

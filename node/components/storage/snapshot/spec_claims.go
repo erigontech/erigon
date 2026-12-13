@@ -32,20 +32,29 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
 var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
 var _ = traced.Lookup_accounts
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
 var _ = traced.Lookup_an_unplaced_name_does_not_determine_its_location
 var _ = traced.Lookup_derivedFromLayout
+var _ = traced.Lookup_independentOfResidency
+var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
 var _ = traced.Lookup_the_layout_is_its_own_axis
+
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+var _ = DomainForName
 
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = PopulateFromName
 
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = SubdirForName
+
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+var _ = domainFromTypeString
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = fileKey

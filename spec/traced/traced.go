@@ -1049,6 +1049,27 @@ var ManifestexchangeCanonicalValidator = Translation{
 	},
 }
 
+// ManifestexchangeV2ToPeerManifest is the recorded translation of 3 rules
+// into node/components/manifest_exchange/convert.go, v2ToPeerManifest.
+//
+// Rules carried:
+//   - Lookup.a_naming_read_off_the_name_ignores_residency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.naming_from_residency_unnames_an_absent_role, in spec/lean/Archival/Lookup.lean
+//
+// Code hash a570d5205574be25; a test runs it.
+var ManifestexchangeV2ToPeerManifest = Translation{
+	File:     "node/components/manifest_exchange/convert.go",
+	Decl:     "v2ToPeerManifest",
+	Hash:     "a570d5205574be25",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_naming_read_off_the_name_ignores_residency,
+		Lookup_independentOfResidency,
+		Lookup_naming_from_residency_unnames_an_absent_role,
+	},
+}
+
 // SnapshotauthAdmitArgs is the recorded translation of 5 rules into
 // node/components/snapshotauth/admission.go, AdmitArgs.
 //
@@ -1553,6 +1574,28 @@ var StorageItemsForHoles = Translation{
 	},
 }
 
+// StorageOverrideActionForDomain is the recorded translation of 3 rules
+// into node/components/storage/provider_unwind_state_plan.go,
+// overrideActionForDomain.
+//
+// Rules carried:
+//   - Lookup.a_naming_read_off_the_name_ignores_residency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.naming_from_residency_unnames_an_absent_role, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 74d6604235b5f0aa; a test runs it.
+var StorageOverrideActionForDomain = Translation{
+	File:     "node/components/storage/provider_unwind_state_plan.go",
+	Decl:     "overrideActionForDomain",
+	Hash:     "74d6604235b5f0aa",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_naming_read_off_the_name_ignores_residency,
+		Lookup_independentOfResidency,
+		Lookup_naming_from_residency_unnames_an_absent_role,
+	},
+}
+
 // SnapshotFileKey is the recorded translation of one rule into
 // node/components/storage/snapshot/inventory.go, fileKey.
 //
@@ -1584,6 +1627,29 @@ var SnapshotReplaceOrAppend = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placing_at_the_boundary_makes_the_checks_agree,
+	},
+}
+
+// SnapshotDomainForName is the recorded translation of 3 rules into
+// node/components/storage/snapshot/metadata.go, DomainForName.
+//
+// Rules carried:
+//   - Lookup.a_naming_read_off_the_name_ignores_residency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.naming_from_residency_unnames_an_absent_role, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.DomainForName].
+//
+// Code hash 06475070b37a8c15; no test runs it.
+var SnapshotDomainForName = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "DomainForName",
+	Hash:     "06475070b37a8c15",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_a_naming_read_off_the_name_ignores_residency,
+		Lookup_independentOfResidency,
+		Lookup_naming_from_residency_unnames_an_absent_role,
 	},
 }
 
@@ -1632,6 +1698,27 @@ var SnapshotSubdirForName = Translation{
 		Lookup_a_total_layout_makes_the_identity_determine_the_location,
 		Lookup_accounts,
 		Lookup_an_unplaced_name_does_not_determine_its_location,
+	},
+}
+
+// SnapshotDomainFromTypeString is the recorded translation of 3 rules into
+// node/components/storage/snapshot/metadata.go, domainFromTypeString.
+//
+// Rules carried:
+//   - Lookup.a_naming_read_off_the_name_ignores_residency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.naming_from_residency_unnames_an_absent_role, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 4aef9673f632d49d; a test runs it.
+var SnapshotDomainFromTypeString = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "domainFromTypeString",
+	Hash:     "4aef9673f632d49d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_naming_read_off_the_name_ignores_residency,
+		Lookup_independentOfResidency,
+		Lookup_naming_from_residency_unnames_an_absent_role,
 	},
 }
 

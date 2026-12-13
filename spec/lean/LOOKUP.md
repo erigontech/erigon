@@ -152,6 +152,14 @@ Two consequences, and both have cost a defect:
   build does not name are placed and unnamed at once — an optional domain, the
   standalone inverted indices, another build's domain — so each of their files
   acquires the other tree's coordinate.
+- **Naming a role is not holding its files.** Whether a node archives an
+  optional domain is its own configuration; whether a build names the role is
+  a property of the name. A build that enumerates only the domains it expects
+  to find leaves an optional one unnamed, and an unnamed role is refused
+  rather than skipped — so the refusal lands on the configuration the
+  optionality exists to permit. A sender's enumeration can also be narrower
+  than the receiver's, so a receiver handed a file already sorted into a
+  bucket re-derives the bucket from the name.
 
 A total layout is what makes the identity a key: two files that share one
 identity are placed in one tree, so they are the same file. Every boundary

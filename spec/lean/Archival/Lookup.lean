@@ -296,4 +296,34 @@ theorem a_settled_holding_still_covers
     coveredNow held stale n = true := by
   simp [coveredNow, hh, hs]
 
+/-- Whether a node holds a role's files. A node's configuration decides this
+    one, and it differs between two nodes reading the same tree. -/
+abbrev Residency := Nat → Bool
+
+/-- How a build decides whether it names a role. The residency is a parameter
+    so that a naming which consults it can be told from one which does not. -/
+abbrev Naming := Residency → Nat → Bool
+
+/-- A naming answers a question about the role, not about this node. -/
+def independentOfResidency (N : Naming) : Prop := ∀ r s n, N r n = N s n
+
+/-- **A naming read off the name ignores residency.** Deciding what a role is
+    called from the name alone answers the same way on every node, so two nodes
+    reading one tree agree about what is in it however much of it either
+    holds. -/
+theorem a_naming_read_off_the_name_ignores_residency (f : Nat → Bool) :
+    independentOfResidency (fun _ n => f n) := fun _ _ _ => rfl
+
+/-- **A naming taken from residency unnames an optional role.** A role whose
+    files a node may be configured not to archive is then unnamed on exactly
+    the nodes that omit it. Since an unnamed role is refused rather than
+    skipped, the refusal falls on the configuration the optionality exists to
+    permit. -/
+theorem naming_from_residency_unnames_an_absent_role :
+    ∃ N : Naming, ¬ independentOfResidency N := by
+  refine ⟨fun r n => r n, ?_⟩
+  intro h
+  have := h (fun _ => false) (fun _ => true) 0
+  simp at this
+
 end Archival

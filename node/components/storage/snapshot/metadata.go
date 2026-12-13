@@ -88,6 +88,19 @@ func InferKind(name string) (FileKind, bool) {
 	return inferKindFromName(name)
 }
 
+// DomainForName returns the state domain a snapshot file's role names, or
+// "" when the role is not one (a block file, or a standalone inverted
+// index). Callers that receive a file already sorted into a bucket by
+// someone else use this to re-derive the bucket from the name, so sender
+// and receiver place the file the same way.
+func DomainForName(name string) Domain {
+	info, _, _ := snaptype.ParseFileName("", name)
+	if !isStateTreeName(name) {
+		return ""
+	}
+	return domainFromTypeString(info.TypeString)
+}
+
 // PopulateFromName fills in step / block range, Domain, and Kind on
 // a FileEntry by parsing its Name. The single seam every caller goes
 // through to derive metadata from a snapshot file name.
@@ -350,6 +363,8 @@ func domainFromTypeString(typeString string) Domain {
 		return DomainCommitment
 	case "receipt":
 		return DomainReceipt
+	case "rcache":
+		return DomainRCache
 	}
 	return ""
 }

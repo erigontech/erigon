@@ -299,8 +299,8 @@ func TestPlan_EmptyInput(t *testing.T) {
 // overrideActionForDomain: per-file, per-domain override rule that
 // applies AFTER classifyStateFileForUnwind. Applies IX-horizon
 // policy under --prune.mode=minimal:
-//   - Receipt: regen → actionRemove (forward-exec restores; keys re-
-//     written every txN).
+//   - Receipt and its rcache: regen → actionRemove (forward-exec
+//     restores; keys re-written every txN).
 //   - Commitment: pass through — regen uses compute's captured
 //     branches via WriteCommitmentBoundaryFileV4 (mode-C v4 emit),
 //     not per-key AsOf, so IX horizon doesn't apply.
@@ -339,6 +339,12 @@ func TestOverrideActionForDomain(t *testing.T) {
 		// IX doesn't cover: receipt regen actions become remove.
 		{"pruned: receipt regen-in-place → remove", actionRegenInPlace, kv.ReceiptDomain, false, actionRemove, false},
 		{"pruned: receipt regen-truncate → remove", actionRegenTruncate, kv.ReceiptDomain, false, actionRemove, false},
+
+		// IX doesn't cover: rcache is a cache of receipt, rebuilt by the
+		// same forward exec, so its regen actions become remove too.
+		{"pruned: rcache regen-in-place → remove", actionRegenInPlace, kv.RCacheDomain, false, actionRemove, false},
+		{"pruned: rcache regen-truncate → remove", actionRegenTruncate, kv.RCacheDomain, false, actionRemove, false},
+		{"covered: rcache regen-in-place", actionRegenInPlace, kv.RCacheDomain, true, actionRegenInPlace, false},
 
 		// IX doesn't cover: receipt keep/remove pass through (no AsOf needed).
 		{"pruned: receipt keep unchanged", actionKeep, kv.ReceiptDomain, false, actionKeep, false},

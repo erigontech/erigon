@@ -29,6 +29,20 @@ import (
 // requestedFor returns what an orchestrator holding local requests of a peer's block list.
 func requestedFor(t *testing.T, local, offered []*snapshot.FileEntry) []string {
 	t.Helper()
+	return requestedForManifest(t, local, PeerManifestReceived{PeerID: "peer-A", Blocks: offered})
+}
+
+// requestedForDomain is requestedFor for a state domain's list.
+func requestedForDomain(t *testing.T, domain snapshot.Domain, local, offered []*snapshot.FileEntry) []string {
+	t.Helper()
+	return requestedForManifest(t, local, PeerManifestReceived{
+		PeerID:  "peer-A",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{domain: offered},
+	})
+}
+
+func requestedForManifest(t *testing.T, local []*snapshot.FileEntry, manifest PeerManifestReceived) []string {
+	t.Helper()
 	inv := snapshot.NewInventory()
 	for _, e := range local {
 		e.Local = true
@@ -47,7 +61,7 @@ func requestedFor(t *testing.T, local, offered []*snapshot.FileEntry) []string {
 		requested = append(requested, e.FileName)
 		mu.Unlock()
 	}))
-	bus.Publish(PeerManifestReceived{PeerID: "peer-A", Blocks: offered})
+	bus.Publish(manifest)
 	bus.WaitAsync()
 	mu.Lock()
 	defer mu.Unlock()
@@ -64,8 +78,9 @@ func TestAHeldFileIsHeldUnderEitherSpelling(t *testing.T) {
 	}
 	held := func() []*snapshot.FileEntry { return []*snapshot.FileEntry{{Name: name, TorrentHash: [20]byte{1}}} }
 
-	require.Empty(t, requestedFor(t, held(), offer(1)))
-	require.NotEmpty(t, requestedFor(t, held(), offer(2)), "a rebuilt file is not the one held")
+	require.Empty(t, requestedForDomain(t, snapshot.DomainRCache, held(), offer(1)))
+	require.NotEmpty(t, requestedForDomain(t, snapshot.DomainRCache, held(), offer(2)),
+		"a rebuilt file is not the one held")
 }
 
 // The manifest converter puts a block file's range in FromStep/ToStep.
