@@ -28,28 +28,28 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 	}
 	vm := NewVersionMap(nil)
 
-	runTx := func(txIdx int, f func(ibs *TransactionState)) {
-		ibs := NewWithVersionMap(reader, vm)
-		ibs.SetTxContext(100, txIdx)
-		ibs.SetVersion(0)
-		f(ibs)
-		vm.FlushWrites(finalizedWrites(t, ibs, &chain.Rules{}), true)
+	runTx := func(txIdx int, f func(ts *TransactionState)) {
+		ts := NewWithVersionMap(reader, vm)
+		ts.WithTxContext(100, txIdx)
+		ts.SetVersion(0)
+		f(ts)
+		vm.FlushWrites(finalizedWrites(t, ts, &chain.Rules{}), true)
 	}
 
-	runTx(0, func(ibs *TransactionState) {
-		require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(4)))
+	runTx(0, func(ts *TransactionState) {
+		require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(4)))
 	})
-	runTx(1, func(ibs *TransactionState) {
-		ok, err := ibs.Selfdestruct(addr, false)
+	runTx(1, func(ts *TransactionState) {
+		ok, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, ok)
 	})
-	runTx(2, func(ibs *TransactionState) {
-		require.NoError(t, ibs.CreateAccount(addr, true))
+	runTx(2, func(ts *TransactionState) {
+		require.NoError(t, ts.CreateAccount(addr, true))
 	})
 
 	ibs3 := NewWithVersionMap(reader, vm)
-	ibs3.SetTxContext(100, 3)
+	ibs3.WithTxContext(100, 3)
 	ibs3.SetVersion(0)
 	v, err := ibs3.GetState(addr, key)
 	require.NoError(t, err)
@@ -58,27 +58,27 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 
 // runRevivalTx runs f as tx txIdx on a noMaterialize IBS over vm and flushes its
 // finalized writes, which it returns.
-func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ibs *TransactionState)) *WriteSet {
+func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ts *TransactionState)) *WriteSet {
 	t.Helper()
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(100, txIdx)
-	f(ibs)
-	writes := finalizedWrites(t, ibs, &chain.Rules{})
+	ts := NewWithVersionMap(&emptyReader{}, vm)
+	ts.WithTxContext(100, txIdx)
+	f(ts)
+	writes := finalizedWrites(t, ts, &chain.Rules{})
 	vm.FlushWrites(writes, true)
 	return writes
 }
 
-func createAndDestroy(t *testing.T, addr accounts.Address) func(ibs *TransactionState) {
-	return func(ibs *TransactionState) {
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		_, err := ibs.Selfdestruct(addr, false)
+func createAndDestroy(t *testing.T, addr accounts.Address) func(ts *TransactionState) {
+	return func(ts *TransactionState) {
+		require.NoError(t, ts.CreateAccount(addr, true))
+		_, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 	}
 }
 
-func credit(t *testing.T, addr accounts.Address) func(ibs *TransactionState) {
-	return func(ibs *TransactionState) {
-		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+func credit(t *testing.T, addr accounts.Address) func(ts *TransactionState) {
+	return func(ts *TransactionState) {
+		require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	}
 }
 
@@ -102,12 +102,12 @@ func TestRecreateAfterCreditRevivalCarriesBalance(t *testing.T) {
 	vm := NewVersionMap(nil)
 	runRevivalTx(t, vm, 0, createAndDestroy(t, addr))
 	runRevivalTx(t, vm, 1, credit(t, addr))
-	runRevivalTx(t, vm, 2, func(ibs *TransactionState) {
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		balance, err := ibs.GetBalance(addr)
+	runRevivalTx(t, vm, 2, func(ts *TransactionState) {
+		require.NoError(t, ts.CreateAccount(addr, true))
+		balance, err := ts.GetBalance(addr)
 		require.NoError(t, err)
 		require.Equal(t, uint64(5), balance.Uint64())
-		incarnation, err := ibs.GetIncarnation(addr)
+		incarnation, err := ts.GetIncarnation(addr)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), incarnation)
 	})
@@ -119,9 +119,9 @@ func TestRecreateAfterDestructInEarlierTx(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xDE, 0xAD})
 	vm := NewVersionMap(nil)
 	runRevivalTx(t, vm, 0, createAndDestroy(t, addr))
-	runRevivalTx(t, vm, 1, func(ibs *TransactionState) {
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		incarnation, err := ibs.GetIncarnation(addr)
+	runRevivalTx(t, vm, 1, func(ts *TransactionState) {
+		require.NoError(t, ts.CreateAccount(addr, true))
+		incarnation, err := ts.GetIncarnation(addr)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), incarnation)
 	})

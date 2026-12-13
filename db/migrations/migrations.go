@@ -177,9 +177,6 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	if chaindata != "" {
 		removeTarget = dir.ShellQuote(chaindata)
 	}
-	if kv.HasLegacyDomainVals(db) {
-		return fmt.Errorf("%s has an older DB schema, try `rm -rf %s` to rebuild it from snapshots", chaindata, removeTarget)
-	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
 		if err != nil {
@@ -205,13 +202,39 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	return nil
 }
 
-// StampVersion refuses a DB from a newer schema, then marks it with this binary's schema.
+// NeedsUpgrade reports whether db has an older schema, so Apply must run with exclusive access:
+// an older rpcdaemon that has db open checks the version only at startup.
+func NeedsUpgrade(db kv.RoDB) (bool, error) {
+	if kv.HasLegacyDomainVals(db) {
+		return true, nil
+	}
+	var older bool
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
+		older = ok && (major < kv.DBSchemaVersion.Major || major == kv.DBSchemaVersion.Major && minor < kv.DBSchemaVersion.Minor)
+		return err
+	}); err != nil || older {
+		return older, err
+	}
+	return HasLegacyTxLookup(db)
+}
+
+// StampVersion refuses a DB from a newer schema or one that Apply must convert, then marks it with this binary's schema.
 // It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
 func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
 	}
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has domain values of an older DB schema", chaindata)
+	}
 	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
+}
+
+// ExclusiveOpts are the options to open a DB with before Apply. A write that does not fit on the disk
+// must fail the commit: with a write map or a deferred sync it can get lost after a successful commit.
+func ExclusiveOpts(opts kv2.MdbxOpts) kv2.MdbxOpts {
+	return opts.Exclusive(true).WriteMap(false).Durable()
 }
 
 // Apply runs all pending migrations in order.
@@ -271,9 +294,10 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 
 		// Each migration gets its own sub-directory inside dirs.Migrations for ETL temp files.
-		dirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
-		dir.MustExist(dirs.Tmp)
-		if err := v.Up(db, dirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
+		migrationDirs := dirs
+		migrationDirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
+		dir.MustExist(migrationDirs.Tmp)
+		if err := v.Up(db, migrationDirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
 			if !isDone {
 				if key != nil {
 					// Persist resumable progress in the migrations DB.
@@ -309,7 +333,23 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
-	if err := db.Update(context.Background(), rawdb.WriteDBSchemaVersion); err != nil {
+	legacyTxLookup, err := HasLegacyTxLookup(db)
+	if err != nil {
+		return fmt.Errorf("migrator.Apply: %w", err)
+	}
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if kv.HasLegacyDomainVals(db) {
+			if err := upgradeDomainVals(tx, db.AllTables(), dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		if legacyTxLookup {
+			if err := upgradeTxLookup(tx, dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteDBSchemaVersion(tx)
+	}); err != nil {
 		return fmt.Errorf("migrator.Apply: %w", err)
 	}
 	logger.Info(

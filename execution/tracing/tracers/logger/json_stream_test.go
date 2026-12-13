@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -43,6 +45,7 @@ type mockOpContext struct {
 	memory  []byte
 	stack   []uint256.Int
 	address accounts.Address
+	refund  uint64
 }
 
 func (m *mockOpContext) MemoryData() []byte          { return m.memory }
@@ -54,6 +57,7 @@ func (m *mockOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (m *mockOpContext) CallInput() []byte           { return nil }
 func (m *mockOpContext) Code() []byte                { return nil }
 func (m *mockOpContext) CodeHash() accounts.CodeHash { return accounts.CodeHash{} }
+func (m *mockOpContext) RefundBeforeOpcode() uint64  { return m.refund }
 
 // mockIBS implements tracing.TransactionState for tests. A test can change the refund counter between steps.
 type mockIBS struct {
@@ -737,16 +741,16 @@ type stepHooks interface {
 
 // runHaltedStep sends the events of tc to l. The refund is 4 at the first step and 7 at the
 // second; what the opcode changes after the capture of the second step must not reach its entry.
-func runHaltedStep(l stepHooks, ibs *mockIBS, tc haltedStepCase) {
-	ibs.refund = 4
+func runHaltedStep(l stepHooks, ts *mockIBS, tc haltedStepCase) {
 	rData := []byte{0x22}
 	scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32)}
+	ts.refund, scope.refund = 4, 4
 	l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
-	ibs.refund = 7
+	ts.refund, scope.refund = 7, 7
 	l.OnOpcodeV2(1, byte(tc.op), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: 20}, scope, rData, 1, tc.stepErr)
 	scope.stack = nil
 	scope.memory[0], rData[0] = 0xff, 0xff
-	ibs.refund = 9
+	ts.refund, scope.refund = 9, 9
 	if tc.written {
 		l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false) // a child frame of the step ends
 	}
@@ -784,9 +788,9 @@ func TestJsonStreamLogger_HaltedStepHasErrorAndNoCost(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true}, t.Context(), stream)
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{TransactionState: ibs}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts}
+			runHaltedStep(l, ts, tc)
 			closeStreamLikeCaller(l, stream)
 			require.NoError(t, stream.Flush())
 
@@ -894,4 +898,80 @@ func TestNoFaultAfterChildFrameExits(t *testing.T) {
 		}
 	}
 	require.Positive(t, faults, "the children that halt while their opcode runs report a fault")
+}
+
+// traceCode runs code through the interpreter with the RPC logger and returns its steps.
+func traceCode(t *testing.T, config *chain.Config, code []byte) []map[string]json.RawMessage {
+	t.Helper()
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	l := NewJsonStreamLogger(&LogConfig{DisableStack: true, DisableStorage: true}, t.Context(), stream)
+	_, _, _ = runtime.Execute(code, nil, &runtime.Config{ChainConfig: config, GasLimit: 100_000, EVMConfig: vm.Config{Tracer: l.Tracer().Hooks}})
+	closeStreamLikeCaller(l, stream)
+	require.NoError(t, stream.Flush())
+	var result struct {
+		StructLogs []map[string]json.RawMessage `json:"structLogs"`
+	}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &result), "output: %s", buf.Bytes())
+	return result.StructLogs
+}
+
+// The refund of a step is the transaction's counter before the step, so a change that the
+// gas of an SSTORE makes shows from the next step.
+func TestJsonStreamLogger_RefundBeforeStep(t *testing.T) {
+	code := []byte{
+		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), // sets a slot that is zero at the start
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.SSTORE), // restores its zero
+		byte(vm.STOP),
+	}
+	steps := traceCode(t, chain.TestChainOsakaConfig, code)
+	require.Len(t, steps, 7)
+	for i, step := range steps[:6] {
+		require.NotContains(t, step, "refund", "step %d", i)
+	}
+	require.JSONEq(t, fmt.Sprint(params.SstoreWriteCreateEIP2929), string(steps[6]["refund"]))
+}
+
+// The op of a step is named from the opcode set of the fork. A byte that the fork does not define
+// reads "opcode 0x.. not defined", while INVALID and an invalid immediate keep their names.
+func TestJsonStreamLogger_OpNameFollowsFork(t *testing.T) {
+	prague := chain.TestChainOsakaConfig.Copy()
+	prague.OsakaTime = nil
+	for _, tc := range []struct {
+		name   string
+		config *chain.Config
+		code   []byte // the step checked is the last opcode
+		op     string
+		halted bool
+	}{
+		{"PUSH0 before Shanghai", chain.TestChainBerlinConfig, []byte{byte(vm.PUSH0)}, "opcode 0x5f not defined", true},
+		{"PUSH0 at Osaka", chain.TestChainOsakaConfig, []byte{byte(vm.PUSH0)}, "PUSH0", false},
+		{"CLZ at Prague", prague, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, "opcode 0x1e not defined", true},
+		{"CLZ at Osaka", chain.TestChainOsakaConfig, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, "CLZ", false},
+		{"DUPN at Osaka", chain.TestChainOsakaConfig, []byte{byte(vm.DUPN)}, "opcode 0xe6 not defined", true},
+		{"undefined at every fork", chain.TestChainOsakaConfig, []byte{0x0c}, "opcode 0xc not defined", true},
+		{"INVALID", chain.TestChainOsakaConfig, []byte{byte(vm.INVALID)}, "INVALID", true},
+		{"DIFFICULTY before the merge", chain.TestChainBerlinConfig, []byte{byte(vm.DIFFICULTY)}, "DIFFICULTY", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc := fmt.Sprint(len(tc.code) - 1)
+			var step map[string]json.RawMessage
+			for _, s := range traceCode(t, tc.config, tc.code) {
+				if string(s["pc"]) == pc {
+					step = s
+				}
+			}
+			require.NotNil(t, step)
+			require.JSONEq(t, `"`+tc.op+`"`, string(step["op"]))
+			require.Equal(t, tc.halted, step["error"] != nil)
+		})
+	}
+}
+
+// An invalid immediate halts DUPN, which stays defined and keeps its name.
+func TestJsonStreamLogger_InvalidImmediateKeepsOpName(t *testing.T) {
+	steps := traceCode(t, chain.AllProtocolChanges, []byte{byte(vm.DUPN), 100})
+	require.Len(t, steps, 1)
+	require.JSONEq(t, `"DUPN"`, string(steps[0]["op"]))
+	require.Contains(t, steps[0], "error")
 }

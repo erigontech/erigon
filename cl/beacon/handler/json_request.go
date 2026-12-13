@@ -20,13 +20,43 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 )
 
-// decodeJSONList decodes a JSON array of objects and rejects null elements.
-func decodeJSONList[T any](body io.Reader) ([]*T, error) {
+// maxValidatorListRequestSize is the body limit of the endpoints that take a list of validators. It fits about
+// 3.3M indices, so a list of every mainnet validator index still fits, or about 330k public keys.
+const maxValidatorListRequestSize = 32 << 20
+
+const (
+	maxValidatorObjectListRequestSize   = 8 << 20
+	maxValidatorRegistrationRequestSize = 64 << 20
+)
+
+// readJSONBody reads the body to EOF before decoding, so data after the JSON value counts against limit too.
+func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, v)
+}
+
+func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
 	var list []*T
-	if err := json.NewDecoder(body).Decode(&list); err != nil {
+	if err := readJSONBody(w, r, limit, &list); err != nil {
+		return nil, err
+	}
+	if err := checkNoNullElements(list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// decodeBoundedJSONList decodes a JSON array of objects within limit and rejects null elements.
+func decodeBoundedJSONList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
+	list := []*T{}
+	if err := readJSONBody(w, r, limit, &list); err != nil {
 		return nil, err
 	}
 	if err := checkNoNullElements(list); err != nil {

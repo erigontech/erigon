@@ -228,7 +228,7 @@ func (r *memBlockReader) BlockForTxNum(ctx context.Context, tx kv.Tx, txNum uint
 
 // --- TxnReader ---
 
-func (r *memBlockReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r *memBlockReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	return 0, 0, false, nil
 }
 

@@ -109,6 +109,9 @@ type dataColumnSidecarService struct {
 	expectedProposer     func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error)
 	ctx                  context.Context
 	backgroundWrites     chan struct{}
+	// startELColumnsImport, when set, is called with each accepted Fulu column, so the block's columns can be built
+	// from the EL's blobs before the block arrives.
+	startELColumnsImport func(context.Context, *cltypes.DataColumnSidecar)
 
 	// Key by the full sidecar root so an unverified candidate cannot suppress
 	// another candidate for the same block and column.
@@ -302,11 +305,6 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
 
-	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
 	if msg.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
 		log.Warn("invalid column sidecar length", "blockRoot", blockRoot, "columnIndex", msg.Index, "columnLen", msg.Column.Len())
@@ -389,6 +387,13 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		}
 	}
 
+	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
+	// comes later, so that a failed lookup does not mark the sidecar as seen.
+	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
+	}
+
 	// Claim the tuple atomically: columns built from EL blobs may have claimed it during validation.
 	if seen, _ := s.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
 		return ErrIgnore
@@ -396,6 +401,9 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	msg.BlockRoot = blockRoot
 	msg.Slot = blockHeader.Slot
 	s.emitters.Operation().SendDataColumnSidecar(beaconevents.NewDataColumnSidecarData(msg))
+	if s.startELColumnsImport != nil {
+		s.startELColumnsImport(ctx, msg)
+	}
 	if !store {
 		return nil
 	}
@@ -448,6 +456,10 @@ func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Has
 // already. The sidecars must be on subnets this node subscribes to.
 func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
 	s.ClaimColumns(sidecars)(ctx)
+}
+
+func (s *dataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	s.startELColumnsImport = start
 }
 
 // ClaimColumns marks the unseen sidecars of one block as seen. The returned function publishes the claimed ones and

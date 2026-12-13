@@ -39,11 +39,13 @@ var (
 var errBadInteger = errors.New("abi: improperly encoded integer value")
 
 // ReadInteger reads the integer based on its kind and returns the appropriate value.
-// It expects b to be exactly one ABI word and returns an error if the bytes above
-// the type's size are not the zero or sign extension of the value, instead of
-// silently truncating the word.
+// It expects b to be exactly one ABI word and typ.Size to be a valid integer width,
+// and returns an error if the bytes above the type's size are not the zero or sign
+// extension of the value, instead of silently truncating the word. The width is
+// validated because Type has exported fields, so a caller can pass a Type that
+// NewType would never have produced.
 func ReadInteger(typ Type, b []byte) (any, error) {
-	if len(b) != 32 {
+	if len(b) != 32 || typ.Size < 8 || typ.Size > 256 || typ.Size%8 != 0 {
 		return nil, errBadInteger
 	}
 	pad, n := byte(0), 32-typ.Size/8

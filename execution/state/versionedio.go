@@ -75,6 +75,7 @@ type ReadHeader struct {
 	Version    Version
 	internal   bool // conflict-detection only; excluded from the block access list
 	fromRecord bool // a field read the account record served, as the field had no cell
+	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
 	accSource  AccountSource
 }
 
@@ -371,10 +372,8 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	if _, ok := s.storage[addr]; ok {
-		return true
-	}
-	return false
+	// A reused read set keeps empty slot maps; only a slot in one is a read.
+	return len(s.storage[addr]) > 0
 }
 
 // setHeader records a header-only read (zero value) at (addr, path, key).
@@ -469,8 +468,7 @@ func (s *ReadSet) hasAddr(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	_, ok := s.storage[addr]
-	return ok
+	return len(s.storage[addr]) > 0
 }
 
 // Delete removes every path entry for addr.

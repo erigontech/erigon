@@ -36,13 +36,13 @@ func TestTxTraceNonceChanges(t *testing.T) {
 	address := accounts.InternAddress(common.Address{19: 1})
 	versions := state.NewVersionMap(nil)
 	versions.WriteNonce(address, state.Version{TxIndex: 0}, 7, true)
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), versions)
-	t.Cleanup(ibs.Close)
-	ibs.SetTxContext(1, 1)
+	ts := state.NewWithVersionMap(state.NewNoopReader(), versions)
+	t.Cleanup(ts.Close)
+	ts.WithTxContext(1, 1)
 
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
-	evm.FrameContext = ibs.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
-	require.NoError(t, ibs.SetNonce(address, 8, tracing.NonceChangeUnspecified))
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
+	require.NoError(t, ts.SetNonce(address, 8, tracing.NonceChangeUnspecified))
 	for _, test := range []struct {
 		name  string
 		param uint64
@@ -65,17 +65,17 @@ func TestTxTraceNonceChanges(t *testing.T) {
 }
 
 func TestTxTraceCodeChanges(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	address := accounts.InternAddress(common.Address{19: 1})
 	before, after := []byte{byte(STOP)}, []byte{byte(PUSH0), byte(STOP)}
-	require.NoError(t, ibs.SetCode(address, before, tracing.CodeChangeUnspecified))
-	beforeHash, err := ibs.GetCodeHash(address)
+	require.NoError(t, ts.SetCode(address, before, tracing.CodeChangeUnspecified))
+	beforeHash, err := ts.GetCodeHash(address)
 	require.NoError(t, err)
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
-	evm.FrameContext = ibs.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
-	require.NoError(t, ibs.SetCode(address, after, tracing.CodeChangeUnspecified))
-	afterHash, err := ibs.GetCodeHash(address)
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
+	require.NoError(t, ts.SetCode(address, after, tracing.CodeChangeUnspecified))
+	afterHash, err := ts.GetCodeHash(address)
 	require.NoError(t, err)
 	beforeValue, afterValue := beforeHash.Value(), afterHash.Value()
 	for _, test := range []struct {
@@ -100,12 +100,12 @@ func TestTxTraceCodeChanges(t *testing.T) {
 }
 
 func TestAssertionReadErrorIsRecorded(t *testing.T) {
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-	t.Cleanup(ibs.Close)
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+	t.Cleanup(ts.Close)
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	readErr := errors.New("read failed")
 	err := evm.assertionReadError(readErr)
 	require.ErrorIs(t, err, ErrTransactionStateFailed)
 	require.ErrorIs(t, err, readErr)
-	require.Equal(t, err, ibs.StateReadError())
+	require.Equal(t, err, ts.StateReadError())
 }

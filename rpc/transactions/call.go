@@ -40,6 +40,7 @@ import (
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
 )
 
+// DoCall runs a call. result.ReturnData lives in pooled state: read it before calling release.
 func DoCall(
 	ctx context.Context,
 	engine rules.EngineReader,
@@ -54,7 +55,7 @@ func DoCall(
 	stateReader state.StateReader,
 	headerReader dbservices.HeaderReader,
 	callTimeout time.Duration,
-) (*evmtypes.ExecutionResult, error) {
+) (result *evmtypes.ExecutionResult, release func(), err error) {
 	// todo: Pending state is only known by the miner
 	/*
 		if blockNrOrHash.BlockNumber != nil && *blockNrOrHash.BlockNumber == rpc.PendingBlockNumber {
@@ -63,9 +64,22 @@ func DoCall(
 		}
 	*/
 
-	ibs := state.NewPooled(stateReader)
-	defer state.ReleasePooled(ibs)
-	VersionedCallState(ibs)
+	reader := stateReader
+	if stateOverrides != nil {
+		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, nil, err
+		}
+		reader = overrideReader
+	}
+
+	ts := state.NewPooled(reader)
+	defer func() {
+		if err != nil {
+			state.ReleasePooled(ts)
+		}
+	}()
+	VersionedCallState(ts)
 
 	// Setup context so it may be cancelled the call has completed
 	// or, in case of unmetered gas, setup a context with a timeout.
@@ -85,19 +99,19 @@ func DoCall(
 	// Get a new instance of the EVM.
 	msg, err := args.ToMessage(gasCap, effectiveHeader.BaseFee)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	msg.SetSkipExecutionGasCap(true)
 	blockCtx := NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, headerReader, chainConfig)
 	if blockOverrides != nil {
 		if err := blockOverrides.Override(&blockCtx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ts, chainConfig, vmConfig)
 	// stop() runs before cancel() (LIFO), so the callback cannot fire for a later call, and
 	// this EVM is not reused, so a callback already running needs no join.
 	var timedOut atomic.Bool
@@ -107,26 +121,26 @@ func DoCall(
 	})
 	defer stop()
 
-	// Override the fields of specified contracts before execution.
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
 	if stateOverrides != nil {
-		rules := blockCtx.Rules(chainConfig)
-		precompiles := vm.ActivePrecompiledContracts(rules)
-		if err := stateOverrides.Override(ibs, precompiles, rules); err != nil {
-			return nil, err
+		precompiles, err := stateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
+		if err != nil {
+			return nil, nil, err
 		}
 		evm.SetPrecompiles(precompiles)
 	}
 
-	result, err := ApplyCallMessage(evm, msg, engine)
+	result, err = ApplyCallMessage(evm, msg, engine)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// If the timer caused an abort, return an appropriate error message
 	if timedOut.Load() {
-		return nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
+		return nil, nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
 	}
-	return result, nil
+	return result, func() { state.ReleasePooled(ts) }, nil
 }
 
 // ApplyCallMessage runs msg with refunds as a message whose writes are never finalized. It calls SetNoOrigins, so it must
@@ -139,13 +153,11 @@ func ApplyCallMessage(evm *vm.EVM, msg protocol.Message, engine rules.EngineRead
 
 func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
 	reader dbservices.CanonicalReader, config *chain.Config, blockOverrides *ethapi2.BlockOverrides, blockHashOverrides ethapi2.BlockHashOverrides,
-) evmtypes.BlockContext {
+) (evmtypes.BlockContext, error) {
 	blockHashFunc := MakeBlockHashProvider(ctx, tx, reader, blockHashOverrides)
 	blockContext := protocol.NewEVMBlockContext(header, blockHashFunc, engine, accounts.NilAddress /* author */, config)
-	if blockOverrides != nil {
-		blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
-	}
-	return blockContext
+	err := blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
+	return blockContext, err
 }
 
 func NewEVMBlockContext(engine rules.EngineReader, header *types.Header, requireCanonical bool, tx kv.Getter,
@@ -199,8 +211,8 @@ type ReusableCaller struct {
 // Close returns the state built by the last DoCallWithNewGas to its pools.
 // r.evm is never cleared: the timeout watcher goroutine reads it and is never awaited.
 func (r *ReusableCaller) Close() {
-	if ibs := r.evm.TransactionState(); ibs != nil {
-		state.ReleasePooled(ibs)
+	if ts := r.evm.TransactionState(); ts != nil {
+		state.ReleasePooled(ts)
 	}
 }
 
@@ -208,17 +220,17 @@ func (r *ReusableCaller) Message() *types.Message { return r.message }
 
 // VersionedCallState puts a one-shot call on the versioned state path block execution
 // uses. Reset clears the flags, so a reused state calls this again.
-func VersionedCallState(ibs *state.TransactionState) {
-	VersionedBlockState(ibs)
-	ibs.SetNoConflictDetection()
+func VersionedCallState(ts *state.TransactionState) {
+	VersionedBlockState(ts)
+	ts.SetNoConflictDetection()
 }
 
 // VersionedBlockState is VersionedCallState for a state that runs several txs in order:
 // a later tx may re-create an account an earlier one destroyed, so CreateAccount keeps
 // the read that carries the balance it was given in between. The caller establishes the
 // fresh version map (via New/NewPooled or Reset) before calling this.
-func VersionedBlockState(ibs *state.TransactionState) {
-	ibs.SetTxContext(0, 0)
+func VersionedBlockState(ts *state.TransactionState) {
+	ts.WithTxContext(0, 0)
 }
 
 // InitialState returns the state every call runs against, rewound to the request's
@@ -229,21 +241,21 @@ func VersionedBlockState(ibs *state.TransactionState) {
 // The state stays owned by the EVM, so Close must not run until the last probe: it
 // nils the journal Reset would then rewind.
 func (r *ReusableCaller) InitialState() (*state.TransactionState, vm.PrecompiledContracts, error) {
-	ibs := r.evm.TransactionState()
-	if ibs == nil {
-		ibs = state.NewPooled(r.stateReader)
+	ts := r.evm.TransactionState()
+	if ts == nil {
+		ts = state.NewPooled(r.stateReader)
 	} else {
-		ibs.Reset()
+		ts.Reset()
 	}
-	VersionedCallState(ibs)
+	VersionedCallState(ts)
 	if r.stateOverrides == nil {
-		return ibs, nil, nil
+		return ts, nil, nil
 	}
-	precompiles := vm.ActivePrecompiledContracts(r.rules)
-	if err := r.stateOverrides.Override(ibs, precompiles, r.rules); err != nil {
+	precompiles, err := r.stateOverrides.ActivePrecompiles(r.rules)
+	if err != nil {
 		return nil, nil, err
 	}
-	return ibs, precompiles, nil
+	return ts, precompiles, nil
 }
 
 func (r *ReusableCaller) DoCallWithNewGas(
@@ -266,14 +278,14 @@ func (r *ReusableCaller) DoCallWithNewGas(
 
 	// reset the EVM so that we can continue to use it with the new context
 	txCtx := protocol.NewEVMTxContext(r.message)
-	ibs, precompiles, err := r.InitialState()
+	ts, precompiles, err := r.InitialState()
 	if err != nil {
 		return nil, err
 	}
 	if r.stateOverrides != nil {
 		r.evm.SetPrecompiles(precompiles)
 	}
-	r.evm.Reset(txCtx, ibs)
+	r.evm.Reset(txCtx, ts)
 
 	// Cancel the EVM if the context is done while the call is running. The
 	// deferred stop() runs before cancel() (LIFO), so on normal return the
@@ -339,14 +351,23 @@ func NewReusableCaller(
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
 
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, state.NewPooled(stateReader), chainConfig, vmConfig)
+	reader := stateReader
+	if stateOverrides != nil {
+		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		reader = overrideReader
+	}
+
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, state.NewPooled(reader), chainConfig, vmConfig)
 
 	return &ReusableCaller{
 		evm:            evm,
 		baseFee:        baseFee,
 		gasCap:         gasCap,
 		callTimeout:    callTimeout,
-		stateReader:    stateReader,
+		stateReader:    reader,
 		stateOverrides: stateOverrides,
 		rules:          blockCtx.Rules(chainConfig),
 		message:        msg,

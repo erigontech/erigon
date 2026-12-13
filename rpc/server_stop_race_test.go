@@ -47,7 +47,7 @@ func TestServeCodecRegisteredAfterStopIsClosed(t *testing.T) {
 	defer clientConn.Close()
 	done := make(chan struct{})
 	go func() {
-		server.ServeCodec(NewCodec(serverConn), 0)
+		server.ServeCodec(NewCodec(serverConn))
 		close(done)
 	}()
 

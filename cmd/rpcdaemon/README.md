@@ -378,11 +378,13 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_getRawTransaction                    | Yes     |                                                       |
 | debug_storageRangeAt                       | Yes     | see https://github.com/erigontech/erigon/issues/14186 |
 | debug_setHead                              | Yes     |                                                       |
+| debug_traceBlock                           | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByHash                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByNumber                   | Yes     | Streaming (can handle huge results)                   |
 | debug_traceTransaction                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
+| debug_intermediateRoots                    | Yes     | Needs `--prune.include-commitment-history`            |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
 | debug_setMemoryLimit                       | Yes     |                                                       |

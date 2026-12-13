@@ -31,8 +31,8 @@ unwound — so the cache can afford to be lazy because something correct sits be
 ## 2. The idea — push the same trick into the DB
 
 Today a domain unwind is **eager changeset replay**, `O(number of changed keys)`:
-per key, delete every row above the target step from the values table, then prune history
-above the txNum (`DomainRoTx.unwind` in `db/state/domain.go`). The prior value from the
+per key, delete every row above the target step from the values table, and the row at the
+target step when the diff came from that step, then prune history above the txNum (`DomainRoTx.unwind` in `db/state/domain.go`). The prior value from the
 `DomainEntryDiff` goes back only for a step that is partly retained, and only when the
 retained value is different. The "latest" values table is a *materialized*
 newest-version overlay; the multi-version store underneath is history

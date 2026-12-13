@@ -63,25 +63,22 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
-// epoch of the head through two epochs past it, so four epochs hold every key it can admit.
-const seenAggregatorEpochs = 4
-
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
-// newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for
-// aggregates whose signatures verified, so an epoch holds at most one key per validator.
+// newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
+// added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
 type seenAggregators struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
 	maxEpoch uint64
+	epochs   uint64
 }
 
-func newSeenAggregators() *seenAggregators {
-	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash)}
+func newSeenAggregators(epochs uint64) *seenAggregators {
+	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash), epochs: epochs}
 }
 
 func (s *seenAggregators) expired(epoch uint64) bool {
-	return s.maxEpoch >= seenAggregatorEpochs && epoch <= s.maxEpoch-seenAggregatorEpochs
+	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
 // peek returns the root recorded for the aggregator and epoch. An epoch older than the kept ones reports as seen with
@@ -126,11 +123,13 @@ type aggregateAndProofServiceImpl struct {
 	forkchoiceStore        forkchoice.ForkChoiceStorage
 	ethClock               eth_clock.EthereumClock
 	beaconCfg              *clparams.BeaconChainConfig
+	netCfg                 *clparams.NetworkConfig
 	opPool                 pool.OperationsPool
 	test                   bool
 	batchSignatureVerifier *BatchSignatureVerifier
 	seenAggreatorIndexes   *seenAggregators
 	targetStateBuildClaims *lru.Cache[targetStateBuildClaim, struct{}]
+	enableFastConfirmation bool
 
 	awaitingBlock *blockArrivalQueue
 }
@@ -141,20 +140,24 @@ func NewAggregateAndProofService(
 	forkchoiceStore forkchoice.ForkChoiceStorage,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
+	netCfg *clparams.NetworkConfig,
 	opPool pool.OperationsPool,
 	test bool,
 	batchSignatureVerifier *BatchSignatureVerifier,
+	enableFastConfirmation bool,
 ) AggregateAndProofService {
 	a := &aggregateAndProofServiceImpl{
 		syncedDataManager:      syncedDataManager,
 		forkchoiceStore:        forkchoiceStore,
 		ethClock:               ethClock,
 		beaconCfg:              beaconCfg,
+		netCfg:                 netCfg,
 		opPool:                 opPool,
 		test:                   test,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seenAggreatorIndexes:   newSeenAggregators(),
+		seenAggreatorIndexes:   newSeenAggregators(validatorVoteEpochs(beaconCfg, netCfg)),
 		targetStateBuildClaims: newTargetStateBuildClaims(),
+		enableFastConfirmation: enableFastConfirmation,
 		awaitingBlock: newBlockArrivalQueue(
 			forkchoiceStore,
 			int(beaconCfg.MaxCommitteesPerSlot*beaconCfg.TargetAggregatorsPerCommittee),
@@ -258,10 +261,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	slot := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Slot
 	committeeIndex := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex
 
-	// Note: the original "future slot" check used HeadSlot() which can lag behind
-	// block production in solo-validator setups. The epoch check below (line ~218)
-	// and the finalized ancestor check (line ~234) provide sufficient validation.
-
 	epoch := slot / a.beaconCfg.SlotsPerEpoch
 	clversion := a.beaconCfg.GetCurrentStateVersion(epoch)
 	if aggregateAndProof.TopicForkDigest != nil {
@@ -300,23 +299,27 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
+	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
+	// the committee.
+	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
+		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	}
 
 	var (
 		aggregateRoot    common.Hash
 		attestingIndices []uint64
 		seenIndex        seenAggregateIndex
 	)
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	currentSlot := a.ethClock.GetCurrentSlot()
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
 		// with wrong target.Epoch still reach the reject check below.
-		// [IGNORE] the epoch of aggregate.data.slot is either the current or previous epoch
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), a.ethClock.GetCurrentSlot(), a.beaconCfg.SlotsPerEpoch)
-		if epoch < prevEpoch || epoch > currEpoch {
-			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
+		if maxEpoch := validationEpochBound(headState, headRoot, a.syncedDataManager, a.forkchoiceStore, currentSlot, slot); epoch > maxEpoch {
+			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
 		}
 		return nil
 	}); err != nil {
@@ -433,10 +436,12 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Signature,
 			aggregateAndProof.SignedAggregateAndProof.Message.Aggregate,
 		)
-		a.forkchoiceStore.ProcessAttestingIndicies(
-			aggregateAndProof.SignedAggregateAndProof.Message.Aggregate,
-			attestingIndices,
-		)
+		if !a.enableFastConfirmation || blockHeader.Slot <= slot {
+			a.forkchoiceStore.ProcessAttestingIndicies(
+				aggregateAndProof.SignedAggregateAndProof.Message.Aggregate,
+				attestingIndices,
+			)
+		}
 		// Keep the root of the first aggregate validated for this aggregator and epoch.
 		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
 	}

@@ -9,12 +9,14 @@ import (
 )
 
 // versionMapWriteView is a read-only WriteSetView over a tx's versionMap slice.
-// The key-set (which cells the tx wrote) comes from keys; the values are read
-// from the versionMap floor at the tx's txIndex rather than from a copied
-// WriteSet. Storage values come from keys: a storage cell at txIndex holds the
-// key-set's value for every write the flush materializes, and a net-zero write on
-// a BAL block has no cell. Yielded VersionedWrite values are reused per element, never pointers
-// into the map, so a consumer cannot mutate the map through the view.
+// The key-set (which cells the tx wrote) comes from keys. Incarnation, code hash,
+// code and self-destruct values are read from the versionMap floor at the tx's
+// txIndex, and fall back to keys when the map has no resolved value. Balance, nonce
+// and storage values come from keys: the cell at txIndex was flushed from the same
+// finalized key-set, and reading it back would take the address entry's mutex on
+// every publish. A net-zero storage write on a BAL block has no cell. Values read
+// from the map are yielded in a reused VersionedWrite, never as pointers into the
+// map, so a consumer cannot mutate the map through the view.
 type versionMapWriteView struct {
 	keys  *WriteSet
 	vm    *VersionMap
@@ -22,7 +24,7 @@ type versionMapWriteView struct {
 }
 
 // NewVersionMapWriteView wraps the tx's key-set + versionMap as a read-only
-// WriteSetView whose values come from the map. Reads use floor at txIdx+1 so they
+// WriteSetView. Reads use floor at txIdx+1 so they
 // include the tx's OWN write at txIdx (the reader convention at txIdx would yield
 // the pre-tx state; this publication view wants the tx's produced values).
 func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) WriteSetView {
@@ -33,34 +35,11 @@ func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) WriteSetV
 }
 
 func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
-	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
-		var vw VersionedWrite[uint256.Int]
-		for addr, kw := range v.keys.balance {
-			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
-			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
-				vw.Val, vw.valStatus = val, res.ValStatus()
-			}
-			if !yield(addr, &vw) {
-				return
-			}
-		}
-	}
+	return v.keys.Balances()
 }
 
 func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
-		var vw VersionedWrite[uint64]
-		for addr, kw := range v.keys.nonce {
-			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
-			if !ok {
-				val = kw.Val
-			}
-			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: val}
-			if !yield(addr, &vw) {
-				return
-			}
-		}
-	}
+	return v.keys.Nonces()
 }
 
 func (v *versionMapWriteView) Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {

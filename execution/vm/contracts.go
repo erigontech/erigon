@@ -72,7 +72,7 @@ type PrecompiledContract interface {
 // RunState receives Run's output and remaining gas. This step also runs on cache
 // hits; its result must not be cached because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -283,10 +283,10 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 }
 
 // RunPrecompiledContract charges the input-dependent gas, runs the precompile,
-// then performs its optional state-dependent step. That step requires a non-nil ibs.
+// then performs its optional state-dependent step. That step requires a non-nil ts.
 // It returns the output, remaining gas, and any error. Paid charges are deducted
 // even on error; the caller burns any remaining execution gas on exceptional halt.
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -302,7 +302,7 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		return output, remaining, err
 	}
 	if stateful, ok := p.(StatefulPrecompiledContract); ok {
-		return stateful.RunState(ibs, output, remaining, tracer)
+		return stateful.RunState(ts, output, remaining, tracer)
 	}
 	return output, remaining, nil
 }
@@ -353,18 +353,18 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
 	signer := accounts.InternAddress(common.BytesToAddress(output))
-	accessGas := codeAccessGas(ibs, signer, tracer)
+	accessGas := codeAccessGas(ts, signer, tracer)
 	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
 	if !ok {
 		return nil, gas, ErrOutOfGas
 	}
-	recordCodeAccess(ibs, signer, tracer)
-	code, err := ibs.GetCode(signer)
+	recordCodeAccess(ts, signer, tracer)
+	code, err := ts.GetCode(signer)
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
@@ -374,22 +374,22 @@ func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte
 	return output, remaining, nil
 }
 
-func codeAccessGas(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
 	if tracer != nil && tracer.OnAccountAccess != nil {
 		tracer.OnAccountAccess(address)
 	}
 	gasCost := params.ExtCodeWarmAccessGasEIP8038
-	if !ibs.AddressInAccessList(address) {
+	if !ts.AddressInAccessList(address) {
 		gasCost += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
 	}
 	return gasCost
 }
 
-func recordCodeAccess(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
+func recordCodeAccess(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
 	// A frame revert restores the address's previous warmth. The paid read
 	// remains in the block access list.
-	ibs.AddAddressToAccessList(address)
-	ibs.MarkAddressAccess(address, false)
+	ts.AddAddressToAccessList(address)
+	ts.MarkAddressAccess(address, false)
 	if tracer != nil && tracer.OnAccountRead != nil {
 		tracer.OnAccountRead(address)
 	}
@@ -685,80 +685,18 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
 		baseBig.Exp(baseBig, expBig, modBig).FillBytes(result)
-	case smallExp && modexpU256Applicable(base, mod):
-		// A fixed-width uint256 square-and-multiply avoids evmone's fixed cost (the cgo
-		// call and the Montgomery conversions) but costs more per exponent bit.
-		modexpU256(result, base, exp, mod)
+	case smallExp && baseLen <= 32 && modLen <= 32:
+		// uint256 avoids evmone's fixed cost (the cgo call and the Montgomery conversions)
+		// but costs more per exponent bit.
+		var b, e, m uint256.Int
+		b.SetBytes(base)
+		e.SetUint64(uint64(exp[len(exp)-1]))
+		m.SetBytes(mod)
+		b.ExpMod(&b, &e, &m).WriteToSlice(result)
 	default:
 		evmone.ModExp(result, base, exp, mod)
 	}
 	return result, nil
-}
-
-// modexpU256Applicable reports whether modexpU256 may be used for these operands,
-// and whether it is worth using. The base must fit in 256 bits — uint256.SetBytes
-// silently truncates above that — and the modulus must lie in [2^192, 2^256):
-// below 2^192 uint256.Reciprocal yields no reciprocal, every modular multiply
-// degrades into a full division, and evmone wins by around 3x.
-func modexpU256Applicable(base, mod []byte) bool {
-	if len(base) > 32 || len(mod) > 32 || len(mod) <= 24 {
-		return false
-	}
-	return bitutil.TestBytes(mod[:len(mod)-24])
-}
-
-// modexpU256 computes base^exp mod modulus and writes the big-endian result into
-// dst, which must be len(modulus) zero bytes. Operands must satisfy
-// modexpU256Applicable; the exponent may be any length.
-//
-// It is a fixed-width uint256 left-to-right square-and-multiply using a
-// precomputed reciprocal, so each modular multiply is a multiply+reduce with no
-// division and no heap allocation.
-func modexpU256(dst, base, exp, mod []byte) {
-	// Operands are padded to their declared field widths, which EIP-7823 caps at
-	// 1024 bytes. The loops below cost the field width, not the value, so the
-	// two degenerate results are taken before entering them.
-	for len(exp) >= 8 && binary.BigEndian.Uint64(exp) == 0 {
-		exp = exp[8:]
-	}
-	for len(exp) > 0 && exp[0] == 0 {
-		exp = exp[1:]
-	}
-	if len(exp) == 0 {
-		dst[len(dst)-1] = 1 // exponent 0 and m > 1, so the result is 1 — including 0^0
-		return
-	}
-
-	var m, b uint256.Int
-	m.SetBytes(mod)
-	b.SetBytes(base)
-	b.Mod(&b, &m)
-	if b.IsZero() {
-		return // 0^exp with exp > 0; dst is already zero
-	}
-	mu := uint256.Reciprocal(&m)
-
-	// started stays false until the first set exponent bit, so leading zero bits
-	// of the top byte cost no squarings. It is always set by the end: exp[0] != 0.
-	var result uint256.Int
-	started := false
-	for _, by := range exp {
-		for bit := 7; bit >= 0; bit-- {
-			if started {
-				result.MulModWithReciprocal(&result, &result, &m, &mu) // square
-			}
-			if (by>>uint(bit))&1 == 1 {
-				if !started {
-					started = true
-					result.Set(&b) // result was 1, so 1*b = b
-				} else {
-					result.MulModWithReciprocal(&result, &b, &m, &mu) // multiply
-				}
-			}
-		}
-	}
-	b32 := result.Bytes32()
-	copy(dst, b32[32-len(dst):])
 }
 
 func (c *bigModExp) Name() string {
