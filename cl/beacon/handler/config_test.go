@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -138,6 +139,32 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	for _, key := range keys {
 		require.Contains(t, spec, key, key)
 		require.JSONEq(t, expected[key], string(spec[key]), key)
+	}
+}
+
+func TestGetSpecServesOnlyThePQForkKeys(t *testing.T) {
+	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	spec := specData(t, config, network)
+
+	for key, want := range map[string]string{
+		"EIP8483_FORK_VERSION": `"0xe8483000"`,
+		"EIP8483_FORK_EPOCH":   `"18446744073709551615"`,
+		"PQ_FORK_VERSION":      `"0xe0000000"`,
+		"PQ_FORK_EPOCH":        `"18446744073709551615"`,
+	} {
+		require.Contains(t, spec, key)
+		require.JSONEq(t, want, string(spec[key]), key)
+	}
+	for _, key := range []string{
+		"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY", "AGGREGATION_CUTOFF_BPS", "AGGREGATE_DUE_BPS_PQ", "AGGREGATOR_DELAY_BPS",
+		"X_MAX_COMMITTEE_COUNT_PER_SLOT", "X_COMMITTEE_COUNTS", "ATTESTATION_SUBNET_COUNT_PQ", "MAX_COMMITTEES_PER_SLOT_PQ",
+		"MIN_ATTESTATION_INCLUSION_DELAY_PQ", "MAX_STARK_PROOF_SIZE", "MAX_ATTESTATIONS_PQ",
+		"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
+		"PREREGISTRATIONS_LIMIT", "PREREGISTRATION_EXPIRY_EPOCHS", "MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD",
+		"MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ", "MAX_ATTESTER_SLASHING_SIZE_PQ", "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
+		"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD", "MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
+	} {
+		require.NotContains(t, spec, key)
 	}
 }
 
@@ -301,5 +328,6 @@ func TestGetForkScheduleListsImplementedForks(t *testing.T) {
 		}
 	}
 	require.Len(t, want, len(cfg.ForkVersionSchedule)-2)
+	require.Contains(t, got, common.Bytes4(utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))))
 	require.ElementsMatch(t, want, got)
 }
