@@ -42,7 +42,7 @@ func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
 	return leanpq.VrfVerify(root, slot, leanpq.VrfProof(proof))
 }
 
-// AggregateVerify checks that proof holds an XMSS signature for the public key and message of each claim; it does not check the XMSS leaf index, and a repeated claim counts once.
+// AggregateVerify checks that proof shows that exactly the distinct XMSS public key and message pairs in claims were signed; a repeated claim counts once, and the XMSS leaf index is not checked.
 func AggregateVerify(claims []Claim, proof []byte) error {
 	if len(proof) > MaxSTARKProofSize {
 		return fmt.Errorf("pq: aggregate proof length is %d, max %d", len(proof), MaxSTARKProofSize)
