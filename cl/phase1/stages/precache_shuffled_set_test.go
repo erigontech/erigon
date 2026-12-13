@@ -218,6 +218,7 @@ func TestPreCacheNextShuffledValidatorSetRejectedCallerKeepsTheFlag(t *testing.T
 	require.True(t, workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true))
 	t.Cleanup(func() { workingPreCacheNextShuffledValidatorSet.Store(false) })
 	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = 0
 	head := preCacheTestState(t, &cfg, 2_048, 0xf8)
 	epoch := state.Epoch(head) + 1
 	root, err := head.GetBlockRootAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
