@@ -17,6 +17,7 @@
 package stages
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -106,6 +107,15 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			preCacheShuffledSet(input)
 			cached, hit := caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
 			require.True(t, hit)
+			if !tc.hit {
+				otherFork := slices.Clone(cached)
+				slices.Reverse(otherFork)
+				require.NotEqual(t, eager, otherFork[:len(eager)])
+				caches.ShuffledIndiciesCacheGlobal.Put(2, input.blockRoot, otherFork)
+				cached, hit = caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
+				require.True(t, hit)
+				require.Equal(t, otherFork, cached)
+			}
 			side, status, err := graph.AddChainSegment(signedBlockAt(2*cfg.SlotsPerEpoch+1), true)
 			require.NoError(t, err)
 			require.Equal(t, fork_graph.Success, status)
