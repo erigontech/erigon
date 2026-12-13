@@ -36,6 +36,7 @@ import (
 
 func useFreshPrecacheValidatorCaches(t *testing.T) {
 	t.Helper()
+	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
 	previousShuffled := caches.ShuffledIndiciesCacheGlobal
 	previousLookaheadShuffled := caches.LookaheadShuffledIndiciesCacheGlobal
 	previousActive := caches.ActiveValidatorsCacheGlobal
@@ -171,23 +172,60 @@ func TestPreCacheNextShuffledValidatorSetWithoutMinSeedLookahead(t *testing.T) {
 	}
 }
 
-func TestPreCacheNextShuffledValidatorSetWithoutMinSeedLookaheadServesNextHead(t *testing.T) {
-	useFreshPrecacheValidatorCaches(t)
-	cfg := clparams.MainnetBeaconConfig
-	cfg.MinSeedLookahead = 0
-	cfg.MaxSeedLookahead = 1
-	first := preCacheTestState(t, &cfg, 2_048, 0xf6)
-	second := preCacheTestState(t, &cfg, 2_048, 0xf7)
-	epoch := state.Epoch(second) + 1
-	root, err := second.GetBlockRootAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
-	require.NoError(t, err)
+func holdPreCacheWorkers(t *testing.T) *[]func() {
+	t.Helper()
+	var held []func()
+	previous := runPreCacheWorker
+	runPreCacheWorker = func(work func()) { held = append(held, work) }
+	t.Cleanup(func() {
+		runPreCacheWorker = previous
+		for _, work := range held {
+			work()
+		}
+	})
+	return &held
+}
 
-	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
-	preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, first)
-	preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, second)
+func TestPreCacheNextShuffledValidatorSetWithoutInputServesNextHead(t *testing.T) {
+	minZero := clparams.MainnetBeaconConfig
+	minZero.MinSeedLookahead = 0
+	minZero.MaxSeedLookahead = 1
+	cases := []struct {
+		name         string
+		cfg          clparams.BeaconChainConfig
+		warmShuffles bool
+	}{
+		{name: "MinSeedLookahead 0", cfg: minZero},
+		{name: "mainnet lookaheads with warm shuffles", cfg: clparams.MainnetBeaconConfig, warmShuffles: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFreshPrecacheValidatorCaches(t)
+			held := holdPreCacheWorkers(t)
+			cfg := tc.cfg
+			first := preCacheTestState(t, &cfg, 2_048, 0xf6)
+			second := preCacheTestState(t, &cfg, 2_048, 0xf7)
+			if tc.warmShuffles {
+				for _, head := range []*state.CachingBeaconState{first, second} {
+					for _, e := range []uint64{2, 3, 4} {
+						root, err := head.GetBlockRootAtSlot((e-1)*cfg.SlotsPerEpoch - 1)
+						require.NoError(t, err)
+						caches.ShuffledIndiciesCacheGlobal.Put(e, root, []uint32{0})
+					}
+				}
+			}
+			epoch := state.Epoch(second) + 1
+			root, err := second.GetBlockRootAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
+			require.NoError(t, err)
 
-	_, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, root)
-	require.True(t, ok)
+			preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, first)
+			preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, second)
+
+			require.Empty(t, *held)
+			_, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, root)
+			require.True(t, ok)
+		})
+	}
 }
 
 func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
