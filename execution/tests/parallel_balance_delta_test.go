@@ -345,6 +345,7 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 	txs := block.Transactions()
 	clearIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.Type() == types.SetCodeTxType })
 	payerIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.GetTo() != nil && *txn.GetTo() == payer })
+	require.GreaterOrEqual(t, clearIdx, 0)
 	require.Less(t, clearIdx, payerIdx)
 	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
 		header := block.HeaderNoCopy()
@@ -359,6 +360,7 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 			result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
 			require.NoError(t, result.Err)
 			require.False(t, result.ExecutionResult.Failed())
+			require.Equal(t, state.UnknownDep, result.Dep)
 			return result
 		}
 		cleared := execute(clearTs, clearIdx)
@@ -370,6 +372,14 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 		require.Equal(t, map[accounts.Address]uint256.Int{authorityAddr: *uint256.NewInt(1)}, paid.DeferredCredits)
 		_, wroteBalance := paid.TxOut.GetBalance(authorityAddr)
 		require.False(t, wroteBalance)
+		codeHash, ok := paid.TxIn.GetCodeHash(authorityAddr)
+		require.True(t, ok)
+		require.Equal(t, clearIdx, codeHash.Version.TxIndex)
+		require.True(t, codeHash.Val.IsEmpty())
+		nonce, ok := paid.TxIn.GetNonce(authorityAddr)
+		require.True(t, ok)
+		require.Equal(t, clearIdx, nonce.Version.TxIndex)
+		require.Equal(t, uint64(2), nonce.Val)
 		return nil
 	}))
 	require.NoError(t, m.InsertChain(blocks))
