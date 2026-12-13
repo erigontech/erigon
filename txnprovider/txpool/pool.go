@@ -2016,6 +2016,11 @@ func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view 
 	return p.precheckBlobNonceGap(a, batch, view)
 }
 
+func (p *TxPool) wasNonceTooDistant(txn *TxnSlot) bool {
+	reason, _ := p.discardReasonsLRU.Peek(string(txn.IDHash[:]))
+	return reason == txpoolcfg.NonceTooDistant
+}
+
 func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
 	txn := a.txn
 	if a.reason != txpoolcfg.NotSet || txn.TxType() != BlobTxnType || batch.hasFrames || p.cfg.MaxNonceGap == 0 {
@@ -2025,8 +2030,7 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 	if view.original != nil {
 		distant = view.original.distant[txn.IDHash]
 	} else {
-		reason, _ := p.discardReasonsLRU.Peek(string(txn.IDHash[:]))
-		distant = reason == txpoolcfg.NonceTooDistant
+		distant = p.wasNonceTooDistant(txn)
 	}
 	if !distant {
 		return nil
@@ -2208,10 +2212,8 @@ func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, vi
 	}
 	// A copy can qualify on its own. A skipped eviction or the final nonce-gap
 	// check can still change that decision, even while we hold the pool lock.
-	if a.reason == txpoolcfg.NotSet && len(view.bySender) == 0 {
-		if reason, _ := p.discardReasonsLRU.Peek(string(a.txn.IDHash[:])); reason != txpoolcfg.NonceTooDistant {
-			return true
-		}
+	if a.reason == txpoolcfg.NotSet && len(view.bySender) == 0 && !p.wasNonceTooDistant(a.txn) {
+		return true
 	}
 	if !a.pooledAtPrecheck {
 		return false
@@ -2397,10 +2399,8 @@ func (p *TxPool) captureAdmissionEntries(txns []txnAdmission) *admissionEntries 
 		if pooled := p.byHash[string(hash)]; pooled != nil {
 			entries.byHash[string(hash)] = pooled
 		}
-		if txn.TxType() == BlobTxnType && p.cfg.MaxNonceGap != 0 {
-			if reason, _ := p.discardReasonsLRU.Peek(string(hash)); reason == txpoolcfg.NonceTooDistant {
-				entries.distant[txn.IDHash] = true
-			}
+		if txn.TxType() == BlobTxnType && p.cfg.MaxNonceGap != 0 && p.wasNonceTooDistant(txn) {
+			entries.distant[txn.IDHash] = true
 		}
 	}
 	return entries
@@ -2633,24 +2633,19 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 		found := p.byHash[string(txn.IDHash[:])]
 		conditionalSidecar := a.conditionalReason != txpoolcfg.NotSet && a.fixedReason == txpoolcfg.NotSet && a.hasRemoteBlobs()
 		useSidecar := conditionalSidecar && (found != nil || a.reason == txpoolcfg.NotSet)
-		if a.needsPeerCheck(useSidecar) && offenders.skip(a.source) {
-			recheckPolicy = recheckPolicy || len(a.evictions) != 0
+		switch {
+		case a.needsPeerCheck(useSidecar) && offenders.skip(a.source):
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
-			continue
-		}
-		if useSidecar {
-			recheckPolicy = recheckPolicy || len(a.evictions) != 0
-			a.evictions = nil
+		case useSidecar && a.conditionalReason == txpoolcfg.Success:
+			a.reason = txpoolcfg.NotSet
+		case useSidecar:
 			a.reason = a.conditionalReason
-			if a.reason == txpoolcfg.Success {
-				a.reason = txpoolcfg.NotSet
-			}
 		}
 		if !a.local && a.reason == txpoolcfg.UnmatchedBlobTxExt {
 			offenders.add(a.source)
 		}
-		if a.reason != txpoolcfg.NotSet {
-			if policy.original != nil && a.reason == txpoolcfg.Spammer {
+		if a.reason == txpoolcfg.Spammer {
+			if policy.original != nil {
 				a.evictions = policy.planSenderPenalty(p, a.txn.SenderID)
 			}
 			for _, mt := range a.evictions {
@@ -2660,6 +2655,13 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 					p.discardLocked(mt, txpoolcfg.Spammer)
 				}
 			}
+		} else if len(a.evictions) != 0 {
+			// A peer skip or a sidecar result canceled the planned penalty.
+			// Later inputs cannot rely on the slots it would have freed.
+			a.evictions = nil
+			recheckPolicy = true
+		}
+		if a.reason != txpoolcfg.NotSet {
 			continue
 		}
 		if found != nil {

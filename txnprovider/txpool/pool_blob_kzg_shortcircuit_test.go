@@ -850,6 +850,17 @@ func TestPooledProofKeepsCompletedSidecarRejection(t *testing.T) {
 	}
 }
 
+// The copy exceeds the new block gas limit, so its proof matters only while
+// the original stays pooled. The replacement fits but needs a fee bump to win.
+func blobReplacementAndBadCopy(t *testing.T, pool *TxPool, sender common.Address) (*TxnSlot, *TxnSlot) {
+	t.Helper()
+	badCopy := badCopyOfPooledBlob(t, pool, sender, 11)
+	pool.blockGasLimit.Store(badCopy.GetGas() - 1)
+	replacement := makeBlobSlot(12, false)
+	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+	return &replacement, badCopy
+}
+
 func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 	for _, tc := range []struct {
 		name                            string
@@ -863,8 +874,7 @@ func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 			ctx := t.Context()
 			pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
 			blobSender := common.Address{1}
-			bad := badCopyOfPooledBlob(t, pool, blobSender, 11)
-			pool.blockGasLimit.Store(bad.GetGas() - 1)
+			replacement, badCopy := blobReplacementAndBadCopy(t, pool, blobSender)
 
 			var slots TxnSlots
 			first := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
@@ -872,19 +882,17 @@ func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 			var sources []remoteSource
 			var want []txpoolcfg.DiscardReason
 			if tc.replacement != txpoolcfg.NotSet {
-				replacement := makeBlobSlot(12, false)
-				tx := replacement.Txn.(*types.BlobTx)
-				tx.GasLimit = 100_000
 				if tc.replacement == txpoolcfg.Success {
+					tx := replacement.Txn.(*types.BlobTx)
 					tx.TipCap.SetUint64(500_000)
 					tx.FeeCap.SetUint64(500_000)
 					tx.MaxFeePerBlobGas.SetUint64(500_000)
 				}
-				slots.Append(&replacement, blobSender[:], false)
+				slots.Append(replacement, blobSender[:], false)
 				sources = append(sources, other)
 				want = append(want, tc.replacement)
 			}
-			slots.Append(bad, blobSender[:], false)
+			slots.Append(badCopy, blobSender[:], false)
 			slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
 			// The slot check comes before the balance check. Once the skipped input
 			// frees no slot, this unaffordable transaction must trigger its own penalty.
@@ -905,10 +913,7 @@ func TestSkippedPenaltyKeepsValidatedAccountState(t *testing.T) {
 	pool.cfg.AccountSlots = 1
 	blobSender, overLimit, unfunded := common.Address{1}, common.Address{2}, common.Address{5}
 	chain := seedRemoteNonceChain(t, pool, overLimit, 4)
-	bad := badCopyOfPooledBlob(t, pool, blobSender, 11)
-	pool.blockGasLimit.Store(bad.GetGas() - 1)
-	replacement := makeBlobSlot(12, false)
-	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+	replacement, badCopy := blobReplacementAndBadCopy(t, pool, blobSender)
 	later := makeBlobSlot(13, false)
 	later.Txn.(*types.BlobTx).GasLimit = 100_000
 
@@ -916,8 +921,8 @@ func TestSkippedPenaltyKeepsValidatedAccountState(t *testing.T) {
 	// penalty applies depends on the replacement decision at insertion.
 	var slots TxnSlots
 	slots.Append(newTestSenderTxnSlot(t, overLimit, 4), overLimit[:], false)
-	slots.Append(&replacement, blobSender[:], false)
-	slots.Append(bad, blobSender[:], false)
+	slots.Append(replacement, blobSender[:], false)
+	slots.Append(badCopy, blobSender[:], false)
 	slots.Append(newTestSenderTxnSlot(t, overLimit, 5), overLimit[:], false)
 	slots.Append(&later, unfunded[:], false)
 	// Before Prague the SetCode rejection precedes the sender slot check.
@@ -968,13 +973,10 @@ func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
 
 		// Only insertion can tell whether the replacement removes the original.
 		// Until then the copy's bad proof can still cancel the planned penalty.
-		bad := badCopyOfPooledBlob(t, pool, blobSender, 11)
-		pool.blockGasLimit.Store(bad.GetGas() - 1)
-		replacement := makeBlobSlot(12, false)
-		replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+		replacement, badCopy := blobReplacementAndBadCopy(t, pool, blobSender)
 		var first, second, third TxnSlots
-		first.Append(&replacement, blobSender[:], false)
-		first.Append(bad, blobSender[:], false)
+		first.Append(replacement, blobSender[:], false)
+		first.Append(badCopy, blobSender[:], false)
 		first.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
 		pool.AddRemoteTxns(ctx, first, firstPeer, sentry)
 
@@ -1006,23 +1008,20 @@ func TestSkippedConditionalPreparationKeepsBlobSlotRejection(t *testing.T) {
 	ctx := t.Context()
 	pool, overLimit, highest := blobPoolWithSenderOverAccountSlots(t)
 	atBlobLimit, firstSender := common.Address{1}, common.Address{3}
-	badCopy := badCopyOfPooledBlob(t, pool, atBlobLimit, 11)
+	replacement, badCopy := blobReplacementAndBadCopy(t, pool, atBlobLimit)
 	pool.cfg.BlobSlots = uint64(len(badCopy.GetBlobHashes()))
-	pool.blockGasLimit.Store(badCopy.GetGas() - 1)
 
 	peerA := gointerfaces.ConvertHashToH512([64]byte{1})
 	peerB := gointerfaces.ConvertHashToH512([64]byte{2})
 	var first, middle, last TxnSlots
-	bad := makeBlobSlot(12, true)
+	bad := makeBlobSlot(10, true)
 	bad.Txn.(*types.BlobTx).GasLimit = 100_000
 	first.Append(&bad, firstSender[:], false)
 	pool.AddRemoteTxns(ctx, first, peerA, nil)
 
 	// Only insertion can decide whether the copy's bad proof cancels
 	// the sender penalty planned for peer B's next transaction.
-	replacement := makeBlobSlot(13, false)
-	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
-	middle.Append(&replacement, atBlobLimit[:], false)
+	middle.Append(replacement, atBlobLimit[:], false)
 	middle.Append(badCopy, atBlobLimit[:], false)
 	middle.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
 	pool.AddRemoteTxns(ctx, middle, peerB, nil)
