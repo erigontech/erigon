@@ -767,8 +767,6 @@ func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store for
 // we need to generate only one goroutine for pre-caching shuffled set
 var workingPreCacheNextShuffledValidatorSet atomic.Bool
 
-var runPreCacheWorker = func(work func()) { go work() }
-
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
 	if cfg.beaconCfg.MaxSeedLookahead == 0 || !workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true) {
 		return
@@ -797,12 +795,12 @@ func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.Cach
 		workingPreCacheNextShuffledValidatorSet.Store(false)
 		return
 	}
-	runPreCacheWorker(func() {
+	go func() {
 		defer workingPreCacheNextShuffledValidatorSet.Store(false)
 		for _, in := range inputs {
 			preCacheShuffledSet(in)
 		}
-	})
+	}()
 }
 
 type shuffleInput struct {

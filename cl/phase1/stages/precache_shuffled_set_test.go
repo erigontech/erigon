@@ -172,20 +172,6 @@ func TestPreCacheNextShuffledValidatorSetWithoutMinSeedLookahead(t *testing.T) {
 	}
 }
 
-func holdPreCacheWorkers(t *testing.T) *[]func() {
-	t.Helper()
-	var held []func()
-	previous := runPreCacheWorker
-	runPreCacheWorker = func(work func()) { held = append(held, work) }
-	t.Cleanup(func() {
-		runPreCacheWorker = previous
-		for _, work := range held {
-			work()
-		}
-	})
-	return &held
-}
-
 func TestPreCacheNextShuffledValidatorSetWithoutInputServesNextHead(t *testing.T) {
 	minZero := clparams.MainnetBeaconConfig
 	minZero.MinSeedLookahead = 0
@@ -201,7 +187,6 @@ func TestPreCacheNextShuffledValidatorSetWithoutInputServesNextHead(t *testing.T
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			useFreshPrecacheValidatorCaches(t)
-			held := holdPreCacheWorkers(t)
 			cfg := tc.cfg
 			first := preCacheTestState(t, &cfg, 2_048, 0xf6)
 			second := preCacheTestState(t, &cfg, 2_048, 0xf7)
@@ -219,9 +204,9 @@ func TestPreCacheNextShuffledValidatorSetWithoutInputServesNextHead(t *testing.T
 			require.NoError(t, err)
 
 			preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, first)
+			require.False(t, workingPreCacheNextShuffledValidatorSet.Load())
 			preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, second)
 
-			require.Empty(t, *held)
 			_, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, root)
 			require.True(t, ok)
 		})
