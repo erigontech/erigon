@@ -318,7 +318,7 @@ type downloaderTest struct {
 
 // newDownloaderTest creates a Downloader with proper cleanup handling.
 // All resources (cfg.TorrentLogFile and downloader) are automatically cleaned up via t.Cleanup.
-func newDownloaderTest(t *testing.T) *downloaderTest {
+func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *downloaderTest {
 	require := require.New(t)
 
 	dirs := datadir.New(t.TempDir())
@@ -343,6 +343,9 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		// on UDP bind).
 		cfg.ClientConfig.DisableUTP = true
 	}
+	for _, f := range configure {
+		f(cfg)
+	}
 
 	d, err := New(t.Context(), cfg, log.New())
 	require.NoError(err)
@@ -361,6 +364,17 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		cfg:        cfg,
 		downloader: d,
 	}
+}
+
+func TestNewWaitsForPublicIpBeforeTorrentClient(t *testing.T) {
+	var waited bool
+	newDownloaderTest(t, func(cfg *downloadercfg.Cfg) {
+		cfg.WaitPublicIp = func() {
+			require.Nil(t, cfg.ClientConfig.DefaultStorage, "torrent client created before the public IP is final")
+			waited = true
+		}
+	})
+	require.True(t, waited, "New did not wait for the public IP")
 }
 
 func TestDownloaderCompletedAndResetProgress(t *testing.T) {
@@ -1136,7 +1150,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name)
+			return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{})
 		})
 	}
 
@@ -1246,7 +1260,7 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1289,7 +1303,7 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, metainfo.Hash{}) })
 	}
 
 	done := make(chan error, 1)
@@ -1345,6 +1359,48 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 	require.True(registered, "an info-less .torrent left the kept snapshot unseedable")
 	require.NotNil(tor.Info(), "the kept snapshot is registered against an info-less torrent")
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
+}
+
+func TestKeptLocalSnapshotWithoutMetainfoPieceLength(t *testing.T) {
+	setHybridTorrents(t, false)
+	setPieceSize(t, 16<<20)
+	for _, tc := range []struct {
+		name            string
+		publishedPieces int64
+		wantPieceLength int64
+	}{
+		{"published with 2 MiB pieces", 2 << 20, 2 << 20},
+		{"published with the configured pieces", 16 << 20, 16 << 20},
+		{"local data differs from the published file", 0, 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			d, _, name, path := newLocalSnapshotTest(t)
+			markInitialDownloadComplete(t, d)
+			preverified := snaptype.Hex2InfoHash("aa")
+			if tc.publishedPieces != 0 {
+				published, err := newMetaInfoFromFile(path, name, false, tc.publishedPieces)
+				require.NoError(err)
+				preverified = published.HashInfoBytes()
+			}
+
+			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), preverified, name))
+
+			mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
+			require.NoError(err)
+			info, err := mi.UnmarshalInfo()
+			require.NoError(err)
+			require.EqualValues(tc.wantPieceLength, info.PieceLength)
+			d.lock.RLock()
+			tor, registered := d.torrentsByName[name]
+			d.lock.RUnlock()
+			require.True(registered)
+			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
+			if tc.publishedPieces != 0 {
+				require.Equal(preverified, mi.HashInfoBytes())
+			}
+		})
+	}
 }
 
 // metainfoFilePathForName appends .torrent unconditionally, AtomicTorrentFS.Delete only when it is

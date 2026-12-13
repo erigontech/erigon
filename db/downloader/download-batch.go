@@ -57,7 +57,7 @@ func (me *downloadBatch) addDownload(item preverifiedSnapshot) error {
 		return err
 	}
 	if keptLocal {
-		me.goSeed(func() error { return me.d.seedKeptSnapshot(me.seedCtx, item.Name) })
+		me.goSeed(func() error { return me.d.seedKeptSnapshot(me.seedCtx, item.Name, item.InfoHash) })
 	}
 	if !snapshotTorrent.Ok {
 		return nil
