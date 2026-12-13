@@ -31,6 +31,15 @@ jobs:
             cl/crypto/pq/go.sum
             golangci-lint.sum
 
+      - name: Restore source mtimes for Go test caching
+        working-directory: .
+        run: |
+          git fetch --filter=blob:none --unshallow --no-tags --prune --no-recurse-submodules origin "$(git rev-parse HEAD)"
+          git ls-files -z cl/crypto/pq | while IFS= read -r -d '' f; do
+            touch -d "@$(git log -1 --format=%ct -- "$f")" "$f"
+          done
+          find cl/crypto/pq -type d -print0 | TZ=UTC xargs -0 touch -t 200902132331.30
+
       - run: go mod tidy -diff
 
       - run: go test ./...
