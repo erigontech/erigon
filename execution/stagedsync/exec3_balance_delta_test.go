@@ -386,6 +386,9 @@ func TestParallelBalanceDeltaExecutorCountsCreditReads(t *testing.T) {
 	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 	pe := newSimExecutor(chainSpec.Config, db, domains, log.New())
 	pe.prevBlocks = state.NewPrevBlockList()
+	applyResults := make(chan applyResult, 1000)
+	pe.consumers = newResultStream()
+	pe.consumers.register("applyResults", applyResults)
 	_, cancel, err := pe.run(ctx)
 	require.NoError(t, err)
 	defer cancel(nil)
@@ -413,10 +416,7 @@ func TestParallelBalanceDeltaExecutorCountsCreditReads(t *testing.T) {
 	}
 	txs := types.Transactions{simSelfSendTx(t, pe.cfg.chainConfig, 0), simSelfSendTx(t, pe.cfg.chainConfig, 1)}
 	bc := &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}, Txs: txs, Config: pe.cfg.chainConfig, Engine: pe.cfg.engine, Logger: pe.logger}
-	applyResults := make(chan applyResult, 1000)
-	consumers := newResultStream()
-	consumers.register("applyResults", applyResults)
-	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0, consumers: consumers}
+	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0, consumers: pe.consumers}
 	var result *blockResult
 	for r := range applyResults {
 		var ok bool
