@@ -445,6 +445,60 @@ func removePtcWindowEpochFiles(t *testing.T, dirs datadir.Dirs, ranges []snapRan
 	}
 }
 
+func removePQRegistrationsFiles(t *testing.T, dirs datadir.Dirs, ranges []snapRange) {
+	t.Helper()
+	for _, r := range ranges {
+		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.seg", r.fromStep, r.toStep, kv.PQRegistrations))
+		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.idx", r.fromStep, r.toStep, kv.PQRegistrations))
+	}
+}
+
+func Test_CheckPQRegistrationsRequiredWithoutConfig(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	ranges := []snapRange{{0, 10}, {10, 20}}
+	touchFiles(t, dirs, ranges)
+	removePQRegistrationsFiles(t, dirs, ranges)
+	err := checkIfCaplinSnapshotsPublishable(dirs, true, nil)
+	require.ErrorContains(t, err, kv.PQRegistrations)
+}
+
+func Test_CheckPQRegistrationsFork(t *testing.T) {
+	tests := []struct {
+		name       string
+		hezeEpoch  uint64
+		keepRanges []snapRange
+		wantError  string
+	}{
+		{name: "unscheduled", hezeEpoch: math.MaxUint64},
+		{name: "unscheduled with partial files", hezeEpoch: math.MaxUint64, keepRanges: []snapRange{{0, 10}, {10, 20}}},
+		{name: "fork at common end", hezeEpoch: 30},
+		{name: "absent after fork", hezeEpoch: 29, wantError: kv.PQRegistrations},
+		{name: "short after fork", hezeEpoch: 29, keepRanges: []snapRange{{0, 10}, {10, 20}}, wantError: "must end at"},
+		{name: "complete after fork", hezeEpoch: 29, keepRanges: []snapRange{{0, 10}, {10, 20}, {20, 30}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
+			touchFiles(t, dirs, ranges)
+			removePQRegistrationsFiles(t, dirs, ranges)
+			for _, r := range test.keepRanges {
+				touchCaplinStateFiles(t, dirs, kv.PQRegistrations, r)
+			}
+
+			cfg := clparams.MainnetBeaconConfig
+			cfg.SlotsPerEpoch = 1000
+			cfg.HezeForkEpoch = test.hezeEpoch
+			err := checkIfCaplinSnapshotsPublishable(dirs, true, &cfg)
+			if test.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantError)
+			}
+		})
+	}
+}
+
 func delFile(t *testing.T, folder string, filename string) {
 	t.Helper()
 	fullpath := path.Join(folder, filename)
