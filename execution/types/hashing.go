@@ -109,8 +109,9 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// only its RLP string wrapper, if any, is removed, its fields are not checked again.
+// Add takes stored, the encoding of the next transaction, which the caller has already decoded or
+// checked with BinaryFromStoredTxn: only its RLP string wrapper, if any, is removed, its fields
+// are not checked again.
 func (e *TxnEncodings) Add(stored []byte) error {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {

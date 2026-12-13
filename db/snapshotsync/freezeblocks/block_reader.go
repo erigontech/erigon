@@ -1073,55 +1073,34 @@ func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Ge
 // withdrawals but no txns, txnHashes are the hashes of the stored txn encodings and size is the
 // encoded size of the whole block. The block is nil when it is not found.
 func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
-	maxBlockNumInFiles := r.FrozenBlocksInView(tx)
-	if blockHeight == 0 || maxBlockNumInFiles == 0 || blockHeight > maxBlockNumInFiles {
-		return rawdb.ReadBlockTxnHashes(tx, hash, blockHeight)
+	var encodings *types.TxnEncodings
+	txsLen := 0
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		encodings = types.NewTxnEncodings(int(txCount))
+		return func(stored []byte) error {
+			binary, err := types.BinaryFromStoredTxn(stored)
+			if err != nil {
+				return err
+			}
+			txsLen += types.TxnLenInBlock(stored)
+			return encodings.Add(binary)
+		}
+	})
+	if encodings != nil {
+		defer encodings.Release()
 	}
-	if r.sn == nil {
-		return nil, nil, 0, nil
+	if err != nil || body == nil {
+		return nil, nil, 0, err
 	}
-	seg, ok := r.viewSingleFile(tx, snaptype2.Headers, blockHeight)
-	if !ok {
-		return nil, nil, 0, nil
-	}
-	var buf []byte
-	h, buf, err := r.headerFromSnapshot(blockHeight, seg, buf)
+	h, err := r.Header(ctx, tx, hash, blockHeight)
 	if err != nil || h == nil {
 		return nil, nil, 0, err
 	}
-	if hash != emptyHash && h.Hash() != hash {
-		// see blockWithSenders: the requested block can still be in the db until this height is pruned
-		return rawdb.ReadBlockTxnHashes(tx, hash, blockHeight)
+	if h.WithdrawalsHash == nil && len(body.Withdrawals) == 0 {
+		body.Withdrawals = nil // see blockWithSenders
 	}
-	bodySeg, ok := r.viewSingleFile(tx, snaptype2.Bodies, blockHeight)
-	if !ok {
-		return nil, nil, 0, nil
-	}
-	b, baseTxnId, txCount, buf, err := r.bodyFromSnapshot(blockHeight, bodySeg, buf)
-	if err != nil || b == nil {
-		return nil, nil, 0, err
-	}
-	encodings := types.NewTxnEncodings(int(txCount))
-	defer encodings.Release()
-	txsLen := 0
-	if txCount != 0 {
-		txnSeg, ok := r.viewSingleFile(tx, snaptype2.Transactions, blockHeight)
-		if !ok {
-			return nil, nil, 0, fmt.Errorf("no transactions snapshot file for blockNum=%d, BlocksAvailableInView=%d", blockHeight, maxBlockNumInFiles)
-		}
-		ok, err = frozenTxns(baseTxnId, txCount, txnSeg, buf, func(_ uint32, _, txRlp []byte) error {
-			txsLen += types.TxnLenInBlock(txRlp)
-			return encodings.Add(txRlp)
-		})
-		if err != nil || !ok {
-			return nil, nil, 0, err
-		}
-	}
-	if h.WithdrawalsHash == nil && len(b.Withdrawals) == 0 {
-		b.Withdrawals = nil // see blockWithSenders
-	}
-	block = types.NewBlockFromStorage(h.Hash(), h, nil, b.Uncles, b.Withdrawals, nil)
-	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(h, txsLen, b.Uncles, b.Withdrawals), nil
+	block = types.NewBlockFromStorage(h.Hash(), h, nil, body.Uncles, body.Withdrawals, nil)
+	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(h, txsLen, body.Uncles, body.Withdrawals), nil
 }
 
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {

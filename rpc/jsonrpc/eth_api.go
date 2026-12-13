@@ -481,10 +481,13 @@ func (api *BaseAPI) readBlockTxnHashes(ctx context.Context, tx kv.Tx, hash commo
 		return b, nil
 	}
 	var b *blockTxnHashes
-	if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
-		b = &blockTxnHashes{}
-		b.block, b.txnHashes, b.size = types.SplitTxnHashes(block)
-	} else {
+	if api.blocksLRU != nil {
+		if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
+			b = &blockTxnHashes{}
+			b.block, b.txnHashes, b.size = types.SplitTxnHashes(block)
+		}
+	}
+	if b == nil {
 		block, txnHashes, size, err := api._blockReader.BlockTxnHashes(ctx, tx, hash, number)
 		if err != nil || block == nil {
 			return nil, err
