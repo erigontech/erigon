@@ -479,6 +479,9 @@ func (tx *FrameTransaction) EncodingSize() int {
 	return 1 + rlp.ListLen(payloadSize)
 }
 
+// Hash returns the transaction ID. It combines the signing hash with the
+// Keccak-256 hash of the witness digests concatenated in frame order.
+// With no proofs, the second component is Keccak-256 of the empty byte string.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
@@ -520,6 +523,9 @@ type proofDataSigHash struct {
 	WitnessLen uint64
 }
 
+// SigningHash replaces each PROOF frame's data with its claim header and
+// witness length. All other fields keep their wire encoding. This lets a
+// prover compute the signing hash before generating a witness over that hash.
 func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 	// Hashing can precede validation, so we cannot assume proofs form a prefix.
 	for i := range tx.Frames {
@@ -531,8 +537,6 @@ func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 }
 
 func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
-	// A proof commits to its claim header and witness length. All other
-	// frames keep their wire encoding.
 	frames := make([]any, len(tx.Frames))
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]

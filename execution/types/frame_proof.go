@@ -53,7 +53,7 @@ type FrameClaim struct {
 	Key, Message common.Hash
 }
 
-// ProofFrame encodes a claim and its witness. A zero Message selects the transaction signature hash.
+// ProofFrame encodes a claim and its witness. A zero Message selects the transaction's signing hash.
 func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
 	data := make([]byte, FrameProofHeaderSize+len(witness))
 	copy(data, claim.Key[:])

@@ -47,7 +47,7 @@ func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
 }
 
 // TransactionHashFromEncoding returns the ID of a binary or RLP-wrapped transaction.
-// Frame transactions need decoding because their hash input depends on the proof fields.
+// [FrameTransaction.Hash] needs the claim headers and witnesses separately.
 func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	binary, err := BinaryFromStoredTxn(enc)
 	if err != nil {
