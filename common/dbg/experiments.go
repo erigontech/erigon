@@ -126,11 +126,14 @@ var (
 	TraceBlocks           = EnvUints("TRACE_BLOCKS", ",", nil)
 	TraceTxIndexes        = EnvInts("TRACE_TXINDEXES", ",", nil)
 	TraceUnwinds          = EnvBool("TRACE_UNWINDS", false)
-	traceDomains          = EnvStrings("TRACE_DOMAINS", ",", nil)
-	StopAfterBlock        = EnvUint("STOP_AFTER_BLOCK", 0)
-	BadBlockHalt          = EnvBool("BAD_BLOCK_HALT", false)
-	IgnoreBAL             = EnvBool("IGNORE_BAL", false)
-	BatchCommitments      = EnvBool("BATCH_COMMITMENTS", true)
+	// SpecTraceComponents names the app components that report the spec rules
+	// they exercise: a component name, the package it lives in, or "*" for all.
+	SpecTraceComponents = EnvStrings("SPEC_TRACE_COMPONENTS", ",", nil)
+	traceDomains        = EnvStrings("TRACE_DOMAINS", ",", nil)
+	StopAfterBlock      = EnvUint("STOP_AFTER_BLOCK", 0)
+	BadBlockHalt        = EnvBool("BAD_BLOCK_HALT", false)
+	IgnoreBAL           = EnvBool("IGNORE_BAL", false)
+	BatchCommitments    = EnvBool("BATCH_COMMITMENTS", true)
 	// BALDrivenCommitment folds a block's commitment from its BAL ahead of the
 	// per-tx result stream, overlapping execution. On by default; set
 	// BAL_DRIVEN_COMMITMENT=false (or IGNORE_BAL=true) to fall back to the

@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/erigontech/erigon/node/app"
+	"github.com/erigontech/erigon/spec/ruletrace"
 )
 
 type ctxkey int
@@ -45,6 +46,7 @@ func WithComponent[P any](parent context.Context, component Component[P]) contex
 }
 
 func withComponent(parent context.Context, c *component) context.Context {
+	parent = ruletrace.WithTracer(parent, c.spec)
 	return app.WithLogger(context.WithValue(parent, ckComponent, c), c.log)
 }
 

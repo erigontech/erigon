@@ -29,6 +29,7 @@ import (
 	liblog "github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/app"
 	"github.com/erigontech/erigon/node/app/component"
+	"github.com/erigontech/erigon/spec/ruletrace"
 )
 
 func TestMain(m *testing.M) {
@@ -36,6 +37,35 @@ func TestMain(m *testing.M) {
 }
 
 type provider struct{}
+
+func TestComponentContextCarriesItsRuleTracer(t *testing.T) {
+	c, err := component.NewComponent[provider](t.Context())
+	require.NoError(t, err)
+	require.Equal(t, c.Name(), ruletrace.FromContext(c.Context()).Component())
+}
+
+type tracedProvider struct {
+	seenOnActivate string
+}
+
+func (p *tracedProvider) Activate(ctx context.Context) error {
+	p.seenOnActivate = ruletrace.FromContext(ctx).Component()
+	return nil
+}
+
+func TestTheContextAProviderSeesCarriesItsRuleTracer(t *testing.T) {
+	c, err := component.NewComponent[tracedProvider](t.Context(),
+		component.WithId("traced"),
+		component.WithProvider(&tracedProvider{}))
+	require.NoError(t, err)
+
+	require.NoError(t, c.Activate(t.Context()))
+	state, err := c.AwaitState(t.Context(), component.Active)
+	require.NoError(t, err)
+	require.Equal(t, component.Active, state)
+
+	require.Equal(t, c.Name(), c.Provider().seenOnActivate)
+}
 
 func TestCreateComponent(t *testing.T) {
 	c, err := component.NewComponent[provider](t.Context())

@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/node/app"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/app/util"
+	"github.com/erigontech/erigon/spec/ruletrace"
 )
 
 // actorMsg is a message sent to a component's actor goroutine.
@@ -304,6 +305,7 @@ type component struct {
 	dependencies    relations
 	provider        any
 	log             app.Logger
+	spec            *ruletrace.Tracer
 	flags           []cli.Flag
 	inbox           chan actorMsg // serializes activate/deactivate/stateChanged — prevents lock-ordering deadlocks
 }
@@ -550,6 +552,9 @@ func NewComponent[P any](parentCtx context.Context, options ...app.Option) (Comp
 	if opts.logLvl >= 0 {
 		c.log.SetLevel(opts.logLvl)
 	}
+
+	c.spec = ruletrace.ForComponent(c.name, dbg.SpecTraceComponents)
+	c.context = ruletrace.WithTracer(c.context, c.spec)
 
 	return typedComponent[P]{c}, nil
 }
