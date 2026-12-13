@@ -141,6 +141,7 @@ func framePoolSlotOverValidationLimit(t *testing.T, sender common.Address) *TxnS
 	t.Helper()
 	tx := framePoolTransaction(sender, 0, 1, 2)
 	tx.Frames[0].Limits.Execution = 150_000
+	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 	require.NoError(t, tx.Validate())
 	return framePoolSlotFromTransaction(t, tx)
 }
