@@ -1611,7 +1611,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		EIP8483ForkEpoch:   math.MaxUint64,
 		PQForkEpoch:        math.MaxUint64,
 	}
-	t.Require().Equal(clparams.GloasVersion, gloasConfig.GetCurrentStateVersion(0))
+	t.Require().Equal(clparams.GloasVersion, gloasConfig.GetCurrentStateVersion(mockEpoch))
 
 	type args struct {
 		ctx    context.Context
