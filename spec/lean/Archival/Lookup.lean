@@ -152,6 +152,16 @@ theorem the_offer_does_not_depend_on_the_spelling (s : Span) (c : Boundary) :
     so an acquisition may rewrite the spelling and must not rewrite the offer. -/
 theorem placing_preserves_the_offer (e : Entry) : offerOf (placed e) = offerOf e := rfl
 
+/-- **Place at the boundary and the cheap check is the right one.** A node that
+    places every entry as it admits it has one spelling from then on, so
+    deciding on the spelling and deciding on the offer agree and no consumer
+    downstream has to know there was ever another. A node that places at each
+    use instead owes every consumer the same conversion, and the one that
+    forgets reads a coordinate it holds as one nobody offers. -/
+theorem placing_at_the_boundary_makes_the_checks_agree (es : List Entry) (c : Boundary) :
+    coveredBySpelling (es.map placed) c = coveredByOffer es c := by
+  simp [coveredBySpelling, coveredByOffer, placed, List.any_map, Function.comp_def]
+
 /-- **Placing is idempotent.** An entry already spelled in the layout is left
     alone, so a stream mixing both forms converges instead of doubling. -/
 theorem placing_is_idempotent (e : Entry) : placed (placed e) = placed e := rfl

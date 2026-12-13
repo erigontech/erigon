@@ -157,6 +157,7 @@ const (
 	Lookup_offerOf                                                                           Rule = "Lookup.offerOf"
 	Lookup_offered                                                                           Rule = "Lookup.offered"
 	Lookup_placed                                                                            Rule = "Lookup.placed"
+	Lookup_placing_at_the_boundary_makes_the_checks_agree                                    Rule = "Lookup.placing_at_the_boundary_makes_the_checks_agree"
 	Lookup_placing_is_idempotent                                                             Rule = "Lookup.placing_is_idempotent"
 	Lookup_placing_preserves_the_offer                                                       Rule = "Lookup.placing_preserves_the_offer"
 	Lookup_reaching_a_supplier_that_offers_it_answers_value                                  Rule = "Lookup.reaching_a_supplier_that_offers_it_answers_value"

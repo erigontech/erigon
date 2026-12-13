@@ -709,5 +709,23 @@
     ],
     "hash": "cb93be74ea09739c",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/inventory.go",
+    "decl": "fileKey",
+    "rules": [
+      "Lookup.placing_at_the_boundary_makes_the_checks_agree"
+    ],
+    "hash": "53ec72e36a416498",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/inventory.go",
+    "decl": "replaceOrAppend",
+    "rules": [
+      "Lookup.placing_at_the_boundary_makes_the_checks_agree"
+    ],
+    "hash": "09399182adde08c3",
+    "evidence": "exercised"
   }
 ]

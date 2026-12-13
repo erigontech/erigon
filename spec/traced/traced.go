@@ -1386,3 +1386,37 @@ var StorageItemsForHoles = Translation{
 		Lookup_the_union_covers_what_no_single_supplier_does,
 	},
 }
+
+// SnapshotFileKey is the recorded translation of one rule into
+// node/components/storage/snapshot/inventory.go, fileKey.
+//
+// Rules carried:
+//   - Lookup.placing_at_the_boundary_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 53ec72e36a416498; a test runs it.
+var SnapshotFileKey = Translation{
+	File:     "node/components/storage/snapshot/inventory.go",
+	Decl:     "fileKey",
+	Hash:     "53ec72e36a416498",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_placing_at_the_boundary_makes_the_checks_agree,
+	},
+}
+
+// SnapshotReplaceOrAppend is the recorded translation of one rule into
+// node/components/storage/snapshot/inventory.go, replaceOrAppend.
+//
+// Rules carried:
+//   - Lookup.placing_at_the_boundary_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 09399182adde08c3; a test runs it.
+var SnapshotReplaceOrAppend = Translation{
+	File:     "node/components/storage/snapshot/inventory.go",
+	Decl:     "replaceOrAppend",
+	Hash:     "09399182adde08c3",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_placing_at_the_boundary_makes_the_checks_agree,
+	},
+}

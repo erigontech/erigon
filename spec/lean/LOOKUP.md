@@ -103,6 +103,40 @@ Two consequences for any code that fills a gap from suppliers:
   map is short by everything the other spelling holds.
 
 
+## Identity and location
+
+Two different things are called a file's name, and an interface that does not
+say which it takes leaves every caller to decide again.
+
+| | What it is | Where it comes from | What it is for |
+| --- | --- | --- | --- |
+| **identity** | the basename: version, type and range | `fileKey` | keys, claims, votes, comparing two spellings of one file |
+| **location** | the snap-dir-relative path | `RelPathForName`, `PathForName` | stat, open, download, seed, delete, the torrent's own name |
+
+The rule between them: **a name determines its location.** `SubdirForName`
+derives the layout from the extension, which is what lets the identity travel
+on its own — a manifest advertises `v2.1-accounts.403-404.v` with its kind
+beside it, and the node that admits it knows where it goes.
+
+Two consequences, and both have cost a defect:
+
+- **An identity used as a path must be placed first.** Every name downstream
+  of an acquisition is joined to the snap dir — the on-disk check, the
+  download request, the retire that follows — so one carried through
+  unplaced stats, fetches and retires where the file never is.
+- **A classifier must not require a location.** An identity carries no
+  directory, so a check keyed on `history/` drops every supplier that spells
+  the coordinate the other way, and a peer-fill branch keyed on it is
+  unreachable however much a peer offers.
+
+Where the rule does not hold, the prefix is not derivable and has to be
+carried: only its directory tells a caplin `.seg` from a block one, which is
+why the inventory keeps the qualified spelling when it has it and never
+trades it for a bare one. That exception is the reason a resolver that
+tolerates both layouts exists at all, and it is worth stating so the next
+reader does not take the tolerance for the rule.
+
+
 ## What the tier reading makes obvious
 
 Several requirements stop looking like separate rules and start looking like one

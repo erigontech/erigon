@@ -361,7 +361,20 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 |---|---|---|---|---|
 | `Lookup.offered`, `Lookup.holds`, `Lookup.the_union_covers_what_no_single_supplier_does`, `Lookup.reaching_a_supplier_that_offers_it_answers_value` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.offerOf`, `Lookup.coveredByOffer`, `Lookup.coveredBySpelling`, `Lookup.placed`, `Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer`, `Lookup.the_offer_does_not_depend_on_the_spelling`, `Lookup.placing_preserves_the_offer`, `Lookup.placing_is_idempotent` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
+| `Lookup.placing_at_the_boundary_makes_the_checks_agree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/inventory.go` `fileKey`, `replaceOrAppend` | `Inventory.AddFile` ← disk scan, bootstrap, the retire wire | **full** |
 | `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
+
+Identity and location are the pair the spelling rules are about. The
+inventory is where this node already places at its boundary: one entry per
+identity, and the qualified spelling kept when it has it, because only its
+directory tells a caplin segment from a block one. What is still spelled two
+ways is the ledger — `CanonicalView` keys a vote on the advertised string, so
+a peer's bare `v2.1-accounts.403-404.v` and the pinned genesis set's
+`history/…` form of the same file are two coordinates to it, and two issuers
+spelling one file differently never aggregate. Quorum 1 masks it: the first
+observation promotes whatever spelling arrived, so nothing is ever dropped and
+no run has shown it. The helpers it would need live above `db/`, so placing
+belongs at the manifest ingress rather than inside the view.
 
 The spelling rules are the same defect's other half. Every name in the
 candidate set is used as a path downstream — the on-disk check, the download
