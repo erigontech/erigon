@@ -859,6 +859,9 @@ func preCacheShuffledSet(in shuffleInput) {
 }
 
 func preCacheActiveValidatorsForEpoch(b *state.CachingBeaconState, epoch uint64, blockRoot, stateRoot common.Hash) {
+	if b.BeaconConfig().MaxSeedLookahead == 0 {
+		return
+	}
 	if indicies, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, blockRoot); ok && len(indicies) > 0 {
 		return
 	}

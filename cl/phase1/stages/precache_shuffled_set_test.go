@@ -121,6 +121,22 @@ func TestPreCacheNextShuffledValidatorSetSkipsWithoutMaxSeedLookahead(t *testing
 	require.False(t, ok)
 }
 
+func TestPreCacheActiveValidatorsForEpochSkipsWithoutMaxSeedLookahead(t *testing.T) {
+	useFreshPrecacheValidatorCaches(t)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxSeedLookahead = 0
+	head := preCacheTestState(t, &cfg, 2_048, 0xe5)
+	epoch := state.Epoch(head) + 1
+	blockRoot := common.Hash{0xe5, 0x01}
+	stateRoot := common.Hash{0xe5, 0x02}
+	caches.LookaheadActiveValidatorsCacheGlobal.Put(epoch, stateRoot, []uint32{1, 2, 3})
+
+	preCacheActiveValidatorsForEpoch(head, epoch, blockRoot, stateRoot)
+
+	_, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, blockRoot)
+	require.False(t, ok)
+}
+
 func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
 	cfg := &clparams.MainnetBeaconConfig
