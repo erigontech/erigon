@@ -1380,8 +1380,13 @@ func mainnetConfig() BeaconChainConfig {
 }
 
 func (b *BeaconChainConfig) CheckForkSupport() error {
-	if b.EIP8483ForkEpoch != math.MaxUint64 || b.PQForkEpoch != math.MaxUint64 {
-		return errors.New("PQ support is incomplete")
+	for _, fork := range []struct {
+		key   string
+		epoch uint64
+	}{{"EIP8483_FORK_EPOCH", b.EIP8483ForkEpoch}, {"PQ_FORK_EPOCH", b.PQForkEpoch}} {
+		if fork.epoch != math.MaxUint64 {
+			return fmt.Errorf("PQ support is incomplete: %s is scheduled at %d", fork.key, fork.epoch)
+		}
 	}
 	return nil
 }

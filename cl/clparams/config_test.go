@@ -214,12 +214,12 @@ func TestDevnet2Config(t *testing.T) {
 func TestPQStartupGate(t *testing.T) {
 	cfg, _, err := CustomConfig(devnet2ConfigPath)
 	require.NoError(t, err)
-	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete")
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 0")
 
 	cfg.PQForkEpoch = math.MaxUint64
 	cfg.EIP8483ForkEpoch = 5
 	cfg.InitializeForkSchedule()
-	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete")
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: EIP8483_FORK_EPOCH is scheduled at 5")
 
 	for id, cfg := range BeaconConfigs {
 		require.NoError(t, cfg.CheckForkSupport(), id)
