@@ -26,15 +26,21 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/golang/snappy"
 	"github.com/spf13/afero"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/snappypool"
 )
+
+const gloasColumnSidecarFixedSize = 8 + 4 + 4 + 8 + 32
 
 var errCorruptPack = errors.New("corrupt column pack")
 
@@ -167,16 +173,16 @@ func (s *dataColumnStorageImpl) writePackTemp(tmp string, writeFrames func(fh af
 	return fh.Close()
 }
 
-func (s *dataColumnStorageImpl) dropFromPack(slot uint64, root common.Hash, drop []bool) error {
+func (s *dataColumnStorageImpl) dropFromPack(slot uint64, root common.Hash, drop []bool) (bool, error) {
 	if !slices.Contains(drop, true) {
-		return nil
+		return false, nil
 	}
 	l := s.forBucket(slot / subdivisionSlot)
 	l.RLock()
 	defer l.RUnlock()
 	pk, err := s.openPack(slot, root)
 	if err != nil || pk == nil {
-		return err
+		return false, err
 	}
 	defer pk.Close()
 	kept := make([]uint32, len(drop))
@@ -189,12 +195,13 @@ func (s *dataColumnStorageImpl) dropFromPack(slot uint64, root common.Hash, drop
 		}
 	}
 	if !dropped {
-		return nil
+		return false, nil
 	}
 	_, file := s.packPath(slot, root)
 	if !slices.ContainsFunc(kept, func(n uint32) bool { return n != 0 }) {
 		pk.Close()
-		return s.fs.Remove(file)
+		err := s.fs.Remove(file)
+		return err == nil, err
 	}
 	tmp := file + tmpSuffix
 	err = s.writePackTemp(tmp, func(fh afero.File) ([]uint32, error) {
@@ -209,14 +216,14 @@ func (s *dataColumnStorageImpl) dropFromPack(slot uint64, root common.Hash, drop
 		return kept, nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	pk.Close()
 	if err := s.fs.Rename(tmp, file); err != nil {
 		s.removeTemp(tmp)
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func (s *dataColumnStorageImpl) packable(entries []batchEntry, missing []int) bool {
@@ -267,57 +274,262 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 	return pk, err
 }
 
+// EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
+// The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan.
 func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
-	return s.earliestStoredSlot(s.holdsColumn)
-}
-
-func (s *dataColumnStorageImpl) holdsColumn(bucket string) (bool, error) {
-	if stored, err := s.holdsSidecar(bucket); stored || err != nil {
-		return stored, err
+	c := &s.earliest
+	if slot, found, ok, err := c.cached(); ok {
+		return slot, found, err
 	}
-	return s.holdsValidPack(bucket + "/packs")
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	if slot, found, ok, err := c.cached(); ok {
+		return slot, found, err
+	}
+	c.beginScan()
+	slot, found, err = s.earliestStoredSlot(s.lowestColumnSlot)
+	return c.endScan(slot, found, err)
 }
 
-func (s *dataColumnStorageImpl) holdsValidPack(dir string) (bool, error) {
-	f, err := s.fs.Open(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+type slotRange struct{ lo, hi uint64 }
+
+// earliestCache keeps EarliestStoredSlot's answer between scans. scanMu serializes scans; mu guards the rest.
+type earliestCache struct {
+	scanMu sync.Mutex
+	mu     sync.Mutex
+	slot   uint64
+	found  bool
+	valid  bool
+	err    error
+
+	scanning bool
+	// scanMin is the lowest slot written while scanning, which the scan may have missed.
+	scanMin uint64
+	// scanRemoved holds the slot ranges that removals touched while scanning: the scan may have read a column that is gone.
+	scanRemoved []slotRange
+	// scanIncomplete marks a scan that could not read some entry, so a later column it found may not be the earliest.
+	scanIncomplete bool
+	// provisional marks a cached answer from an incomplete scan; it is served for rescansLeft more calls.
+	provisional bool
+	rescansLeft int
+
+	beforeWritten func()
+}
+
+func (c *earliestCache) cached() (slot uint64, found, ok bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.valid && c.provisional {
+		if c.rescansLeft == 0 {
+			return 0, false, false, nil
+		}
+		c.rescansLeft--
+	}
+	return c.slot, c.found, c.valid, c.err
+}
+
+func (c *earliestCache) beginScan() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.scanning, c.scanMin, c.scanRemoved, c.scanIncomplete = true, math.MaxUint64, nil, false
+}
+
+func (c *earliestCache) markIncomplete() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.scanIncomplete = true
+}
+
+func (c *earliestCache) endScan(slot uint64, found bool, err error) (uint64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.scanning = false
+	incomplete := c.scanIncomplete || err != nil
+	if c.scanMin != math.MaxUint64 && (!found || c.scanMin < slot) {
+		slot, found, err = c.scanMin, true, nil
 	}
 	if err != nil {
-		return false, err
+		slot, found = 0, false
+	}
+	if !(found && slices.ContainsFunc(c.scanRemoved, func(r slotRange) bool { return r.lo <= slot && slot <= r.hi })) {
+		c.slot, c.found, c.err, c.valid = slot, found, err, true
+		c.provisional, c.rescansLeft = incomplete, earliestRescanCalls-1
+	}
+	return slot, found, err
+}
+
+// written lowers the cached answer to a column stored at slot.
+func (c *earliestCache) written(slot uint64) {
+	if c.beforeWritten != nil {
+		c.beforeWritten()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.scanning {
+		c.scanMin = min(c.scanMin, slot)
+	}
+	if c.valid && (!c.found || slot < c.slot) {
+		c.slot, c.found, c.err = slot, true, nil
+	}
+}
+
+// removed drops the cached answer unless it lies outside [lo, hi], the slots a removal may have touched.
+func (c *earliestCache) removed(lo, hi uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.scanning {
+		c.scanRemoved = append(c.scanRemoved, slotRange{lo, hi})
+	}
+	if c.valid && (!c.found || c.slot < lo || c.slot > hi) {
+		return
+	}
+	c.valid = false
+}
+
+// removalFailed keeps the cached answer, but only for the rescan period, because a removal that failed may have
+// left the column it names on disk or removed part of what it scanned.
+func (c *earliestCache) removalFailed() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.scanning {
+		c.scanRemoved = append(c.scanRemoved, slotRange{0, math.MaxUint64})
+	}
+	if c.valid && !c.provisional {
+		c.provisional, c.rescansLeft = true, earliestRescanCalls-1
+	}
+}
+
+// lowestColumnSlot returns the lowest slot of a column the bucket can serve. A root's loose files and its
+// pack share one slot, so one file per root is peeked. A file that cannot be opened or read is skipped, which
+// marks the scan incomplete, and its error is returned only when no other column is found; one that cannot be
+// decoded holds nothing.
+func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
+	lowest := uint64(math.MaxUint64)
+	var firstErr error
+	bucketNum, _ := strconv.ParseUint(bucket, 10, 64)
+	peek := func(r io.Reader) bool {
+		slot, err := peekColumnSlot(r)
+		if err != nil {
+			if !isDecodeError(err) {
+				s.earliest.markIncomplete()
+			}
+			return false
+		}
+		if slot/subdivisionSlot != bucketNum {
+			return false
+		}
+		lowest = min(lowest, slot)
+		return true
+	}
+	noteOpenErr := func(err error) {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		s.earliest.markIncomplete()
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	peeked := map[string]struct{}{}
+	err = s.eachEntry(bucket, func(f os.FileInfo) {
+		root, _, _ := strings.Cut(f.Name(), "_")
+		if _, done := peeked[root]; done || !isStoredSidecar(f) {
+			return
+		}
+		fh, err := s.fs.Open(bucket + "/" + f.Name())
+		if err != nil {
+			noteOpenErr(err)
+			return
+		}
+		defer fh.Close()
+		if peek(fh) {
+			peeked[root] = struct{}{}
+		}
+	})
+	if err != nil {
+		s.earliest.markIncomplete()
+		return 0, false, err
+	}
+	packs := bucket + "/packs"
+	err = s.eachEntry(packs, func(f os.FileInfo) {
+		root, ok := packNameRoot(f.Name())
+		if !ok {
+			return
+		}
+		pk, err := s.openPackFile(packs + "/" + f.Name())
+		if errors.Is(err, errCorruptPack) {
+			s.bitmaps.forget(root)
+			return
+		}
+		if err != nil {
+			noteOpenErr(err)
+			return
+		}
+		if pk == nil {
+			return
+		}
+		defer pk.Close()
+		for _, fr := range pk.frames {
+			if fr.n != 0 && peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
+				break
+			}
+		}
+	})
+	if err != nil {
+		noteOpenErr(err)
+	}
+	if lowest != math.MaxUint64 {
+		return lowest, true, nil
+	}
+	return 0, false, firstErr
+}
+
+func isDecodeError(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, snappy.ErrCorrupt) ||
+		errors.Is(err, snappy.ErrUnsupported) || errors.Is(err, ssz_snappy.ErrVarintOverflow)
+}
+
+// eachEntry calls fn on every entry of dir; a missing dir has none.
+func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) error {
+	f, err := s.fs.Open(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	defer f.Close()
-	var firstErr error
 	for {
-		names, readErr := f.Readdirnames(listBatch)
-		for _, name := range names {
-			root, ok := packNameRoot(name)
-			if !ok {
-				continue
-			}
-			pk, err := s.openPackFile(dir + "/" + name)
-			if errors.Is(err, errCorruptPack) {
-				s.bitmaps.forget(root)
-				continue
-			}
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			if pk != nil {
-				pk.Close()
-				return true, nil
-			}
+		files, err := f.Readdir(listBatch)
+		for _, file := range files {
+			fn(file)
 		}
-		if errors.Is(readErr, io.EOF) {
-			return false, firstErr
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-		if readErr != nil {
-			return false, readErr
+		if err != nil {
+			return err
 		}
 	}
+}
+
+// peekColumnSlot reads the slot of a stored sidecar from the first bytes of its ssz_snappy encoding. The
+// layouts differ in where the slot sits, and the first offset tells them apart: the Gloas fixed part is 56 bytes
+// and the earlier one is longer.
+func peekColumnSlot(r io.Reader) (uint64, error) {
+	if _, err := ssz_snappy.ReadUvarint(r); err != nil {
+		return 0, err
+	}
+	sr := snappypool.Reader(r)
+	defer snappypool.PutReader(sr)
+	var head [28]byte
+	if _, err := io.ReadFull(sr, head[:]); err != nil {
+		return 0, err
+	}
+	if binary.LittleEndian.Uint32(head[8:12]) == gloasColumnSidecarFixedSize {
+		return binary.LittleEndian.Uint64(head[16:24]), nil
+	}
+	return binary.LittleEndian.Uint64(head[20:28]), nil
 }
 
 func packNameRoot(name string) (common.Hash, bool) {
