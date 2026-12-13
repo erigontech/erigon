@@ -206,7 +206,7 @@ func (b *BeaconState) getSchema() []any {
 
 // prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
 func (b *BeaconState) prepareDecode(length, version int) error {
-	if version < 0 || version > int(clparams.HighestImplementedStateVersion) {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
 		return fmt.Errorf("unknown state version %d", version)
 	}
 	b.version = clparams.StateVersion(version)

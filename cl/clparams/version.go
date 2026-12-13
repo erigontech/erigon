@@ -33,8 +33,7 @@ const (
 	EIP8483Version   StateVersion = 9
 	PQVersion        StateVersion = 10
 
-	HighestStateVersion            = PQVersion
-	HighestImplementedStateVersion = HezeVersion
+	HighestStateVersion = HezeVersion
 )
 
 func (v StateVersion) IsHezeLineage() bool {
@@ -92,37 +91,28 @@ func (v StateVersion) AfterOrEqual(other StateVersion) bool {
 
 // stringToClVersion converts the string to the current state version.
 func StringToClVersion(s string) (StateVersion, error) {
-	var version StateVersion
 	switch s {
 	case "phase0":
-		version = Phase0Version
+		return Phase0Version, nil
 	case "altair":
-		version = AltairVersion
+		return AltairVersion, nil
 	case "bellatrix":
-		version = BellatrixVersion
+		return BellatrixVersion, nil
 	case "capella":
-		version = CapellaVersion
+		return CapellaVersion, nil
 	case "deneb":
-		version = DenebVersion
+		return DenebVersion, nil
 	case "electra":
-		version = ElectraVersion
+		return ElectraVersion, nil
 	case "fulu":
-		version = FuluVersion
+		return FuluVersion, nil
 	case "gloas":
-		version = GloasVersion
+		return GloasVersion, nil
 	case "heze":
-		version = HezeVersion
-	case "eip8483":
-		version = EIP8483Version
-	case "pq":
-		version = PQVersion
+		return HezeVersion, nil
 	default:
 		return 0, fmt.Errorf("unsupported fork version %s", s)
 	}
-	if version > HighestImplementedStateVersion {
-		return 0, fmt.Errorf("unsupported fork version %s", s)
-	}
-	return version, nil
 }
 
 func ClVersionToString(s StateVersion) string {

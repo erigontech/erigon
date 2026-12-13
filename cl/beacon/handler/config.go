@@ -87,7 +87,7 @@ func (a *ApiHandler) getForkSchedule(w http.ResponseWriter, r *http.Request) (*b
 	response := make([]cltypes.Fork, 0, len(a.beaconChainCfg.ForkVersionSchedule))
 	// create first response (unordered and incomplete)
 	for currentVersion, entry := range a.beaconChainCfg.ForkVersionSchedule {
-		if entry.StateVersion > clparams.HighestImplementedStateVersion {
+		if entry.StateVersion > clparams.HighestStateVersion {
 			continue
 		}
 		response = append(response, cltypes.Fork{

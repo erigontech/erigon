@@ -296,7 +296,7 @@ func TestGetForkScheduleListsImplementedForks(t *testing.T) {
 	}
 	var want []common.Bytes4
 	for version, entry := range cfg.ForkVersionSchedule {
-		if entry.StateVersion <= clparams.HighestImplementedStateVersion {
+		if entry.StateVersion <= clparams.HighestStateVersion {
 			want = append(want, version)
 		}
 	}

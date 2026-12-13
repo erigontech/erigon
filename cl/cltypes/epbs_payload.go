@@ -588,7 +588,7 @@ func ValidateExecutionPayloadEnvelopeVersion(version clparams.StateVersion) erro
 }
 
 func validateExecutionPayloadEnvelopeVersion(version int) error {
-	if version < int(clparams.GloasVersion) || version > int(clparams.HighestImplementedStateVersion) {
+	if version < int(clparams.GloasVersion) || version > int(clparams.HighestStateVersion) {
 		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
 	}
 	return nil

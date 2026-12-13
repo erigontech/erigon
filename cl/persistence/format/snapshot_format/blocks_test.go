@@ -183,7 +183,7 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.HighestStateVersion + 1} {
+	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.PQVersion + 1} {
 		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
 			frame := bytes.Clone(writeBlockFrame(t, block))
 			frame[0] = byte(version)

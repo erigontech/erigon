@@ -370,7 +370,7 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 	t.Run("unsupported version", func(t *testing.T) {
 		raw := encode(t, clparams.GloasVersion)
 		require.NoError(t, ValidateSlotDataWord(raw))
-		for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.HighestStateVersion + 1} {
+		for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.PQVersion + 1} {
 			raw[0] = byte(version)
 			require.EqualError(t, ValidateSlotDataWord(raw), fmt.Sprintf("unsupported state version %d", version))
 		}
