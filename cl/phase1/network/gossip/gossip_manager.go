@@ -594,20 +594,15 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 // 200. expiry, if non-zero, is the latest time this message is still worth
 // publishing - checked here and again just before the actual publish.
 func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error {
-	// Cloned so a caller reusing or mutating data after this call returns
-	// can't change what the worker publishes later - the synchronous
-	// Publish read data before returning, so it never had this gap.
-	return g.publishBackground(g.publishQueue, g.ethClock.CurrentForkDigest, name, bytes.Clone(data), expiry, logCtx)
+	return g.publishBackground(g.publishQueue, g.ethClock.CurrentForkDigest, name, data, true, expiry, logCtx)
 }
 
-// RelayBackground is PublishBackground for relaying a message to the topic of
-// an explicit fork digest, on a queue and worker of its own. It takes
-// ownership of data: the caller must not modify it afterwards.
+// RelayBackground implements Gossip.RelayBackground.
 func (g *GossipManager) RelayBackground(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
-	return g.publishBackground(g.relayQueue, func() (common.Bytes4, error) { return forkDigest, nil }, name, data, expiry, logCtx)
+	return g.publishBackground(g.relayQueue, func() (common.Bytes4, error) { return forkDigest, nil }, name, data, false, expiry, logCtx)
 }
 
-func (g *GossipManager) publishBackground(queue chan publishJob, resolveForkDigest func() (common.Bytes4, error), name string, data []byte, expiry time.Time, logCtx []any) error {
+func (g *GossipManager) publishBackground(queue chan publishJob, resolveForkDigest func() (common.Bytes4, error), name string, data []byte, cloneData bool, expiry time.Time, logCtx []any) error {
 	if g.lifetimeCtx.Err() != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "shutdown").Inc()
 		fields := append([]any{"topic", name}, logCtx...)
@@ -626,6 +621,12 @@ func (g *GossipManager) publishBackground(queue chan publishJob, resolveForkDige
 		fields := append([]any{"topic", name, "err", err}, logCtx...)
 		log.Warn("[GossipManager] failed to resolve fork digest, dropping message", fields...)
 		return fmt.Errorf("%w: %w", ErrPublishForkDigest, err)
+	}
+	if cloneData {
+		// Cloned so a caller reusing or mutating data after this call returns
+		// can't change what the worker publishes later - the synchronous
+		// Publish read data before returning, so it never had this gap.
+		data = bytes.Clone(data)
 	}
 	select {
 	case queue <- publishJob{name: name, data: data, forkDigest: forkDigest, expiry: expiry, logCtx: logCtx}:

@@ -1778,6 +1778,7 @@ func TestPublishBackground_ForkDigestFailureIsStableSentinel(t *testing.T) {
 	err := gm.PublishBackground("topic", nil, time.Time{})
 	require.ErrorIs(t, err, ErrPublishForkDigest)
 	require.ErrorIs(t, err, clockErr, "the underlying clock error should still be inspectable, not just the sentinel")
+	require.Empty(t, gm.publishQueue)
 }
 
 // TestPublishBackground_ExpiryBoundary proves the exact inclusive boundary
@@ -1952,15 +1953,16 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_PublishesOnSuppli
 }
 
 // TestRelayBackground_DoesNotDelayPublishBackground proves a relay that
-// blocks its worker does not hold up PublishBackground jobs.
+// blocks its worker does not hold up PublishBackground jobs, and that the
+// relay queue still admits one full retry pass (128 relays) meanwhile.
 func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPublishBackground() {
-	relayStarted := make(chan struct{})
+	relayStarted := make(chan struct{}, 129)
 	releaseRelay := make(chan struct{})
 	defer close(releaseRelay)
 	published := make(chan struct{})
 	s.gm.publishHookForTest = func(name string, _ []byte) {
 		if name == "relay" {
-			close(relayStarted)
+			relayStarted <- struct{}{}
 			<-releaseRelay
 			return
 		}
@@ -1972,6 +1974,9 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	case <-relayStarted:
 	case <-time.After(2 * time.Second):
 		s.FailNow("the relay worker never started the relay")
+	}
+	for range 128 {
+		s.Require().NoError(s.gm.RelayBackground(common.Bytes4{0x11, 0x22, 0x33, 0x44}, "relay", nil, time.Time{}))
 	}
 
 	s.Require().NoError(s.gm.PublishBackground("publish", nil, time.Time{}))
@@ -1992,11 +1997,9 @@ func TestRelayBackground_AdmissionOrder(t *testing.T) {
 
 	shutdownCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	gm := &GossipManager{
-		lifetimeCtx: shutdownCtx,
-		relayQueue:  make(chan publishJob, 1),
-		nowFunc:     func() time.Time { return now },
-	}
+	gm := newAdmissionTestManager(nil)
+	gm.lifetimeCtx = shutdownCtx
+	gm.nowFunc = func() time.Time { return now }
 	require.ErrorIs(t, gm.RelayBackground(digest, "topic", nil, expired), ErrGossipManagerShutdown)
 
 	gm.lifetimeCtx = context.Background()
@@ -2055,12 +2058,6 @@ func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *t
 	cancel()
 	gm.lifetimeCtx = shutdownCtx
 	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrGossipManagerShutdown)
-
-	failingClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	failingClock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, errors.New("no digest")).Times(1)
-	gm = newAdmissionTestManager(failingClock)
-	require.ErrorIs(t, gm.PublishBackground("topic", nil, time.Time{}), ErrPublishForkDigest)
-	require.Empty(t, gm.publishQueue)
 }
 
 // TestRelayBackground_ForwardsAfterIgnore proves what the

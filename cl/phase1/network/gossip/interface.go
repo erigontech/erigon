@@ -29,7 +29,8 @@ type Gossip interface {
 	PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error
 	// RelayBackground is PublishBackground for relaying a message to the
 	// topic of the given fork digest, on a queue and worker separate from
-	// PublishBackground's. It takes ownership of data.
+	// PublishBackground's. It takes ownership of data: the caller must not
+	// modify it afterwards.
 	RelayBackground(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error
 	SubscribeWithExpiry(name string, expiry time.Time) error
 	// BanPeer queues a ban of pid without blocking.
