@@ -55,12 +55,12 @@ type Translation struct {
 //   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 284f57a11f5b49cc; the profile that produced this record does not describe it.
+// Code hash 284f57a11f5b49cc; a test runs it.
 var CommandsRebuildTargetStep = Translation{
 	File:     "cmd/integration/commands/regime_depths.go",
 	Decl:     "rebuildTargetStep",
 	Hash:     "284f57a11f5b49cc",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Hierarchy,
 		Coordinates_Mode,
@@ -78,12 +78,12 @@ var CommandsRebuildTargetStep = Translation{
 //   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 7c596910e950c8f1; the profile that produced this record does not describe it.
+// Code hash 7c596910e950c8f1; a test runs it.
 var CommandsScanCommitmentKVFiles = Translation{
 	File:     "cmd/integration/commands/regime_depths.go",
 	Decl:     "scanCommitmentKVFiles",
 	Hash:     "7c596910e950c8f1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Hierarchy,
 		Coordinates_Mode,
@@ -101,12 +101,12 @@ var CommandsScanCommitmentKVFiles = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.FilterManifestByServable].
 //
-// Code hash 997bfa92e427c6e2; the profile that produced this record does not describe it.
+// Code hash 997bfa92e427c6e2; a test runs it.
 var DownloaderFilterManifestByServable = Translation{
 	File:     "db/downloader/chaintoml_v2_servable_filter.go",
 	Decl:     "FilterManifestByServable",
 	Hash:     "997bfa92e427c6e2",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_mayAdvertise,
 	},
@@ -119,12 +119,12 @@ var DownloaderFilterManifestByServable = Translation{
 //   - Residency.a_lapsed_lease_stops_counting, in spec/lean/Archival/Residency.lean
 //   - Residency.pieceResident, in spec/lean/Archival/Residency.lean
 //
-// Code hash 63cf0f6af491d444; the profile that produced this record does not describe it.
+// Code hash 63cf0f6af491d444; a test runs it.
 var DownloaderResidencyDocHolds = Translation{
 	File:     "db/downloader/residency.go",
 	Decl:     "ResidencyDoc.holds",
 	Hash:     "63cf0f6af491d444",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lapsed_lease_stops_counting,
 		Residency_pieceResident,
@@ -139,12 +139,12 @@ var DownloaderResidencyDocHolds = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.BuildResidency].
 //
-// Code hash faaaffdbbfa178ea; the profile that produced this record does not describe it.
+// Code hash faaaffdbbfa178ea; a test runs it.
 var DownloaderBuildResidency = Translation{
 	File:     "db/downloader/residency_build.go",
 	Decl:     "BuildResidency",
 	Hash:     "faaaffdbbfa178ea",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_Holding,
 	},
@@ -158,12 +158,12 @@ var DownloaderBuildResidency = Translation{
 //   - Residency.leaseEnd, in spec/lean/Archival/Residency.lean
 //   - Residency.same_period_same_lease, in spec/lean/Archival/Residency.lean
 //
-// Code hash d3a25f64ae468b5b; the profile that produced this record does not describe it.
+// Code hash d3a25f64ae468b5b; a test runs it.
 var DownloaderResidencyLeaseEnd = Translation{
 	File:     "db/downloader/residency_publish.go",
 	Decl:     "residencyLeaseEnd",
 	Hash:     "d3a25f64ae468b5b",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lease_outlasts_its_period,
 		Residency_leaseEnd,
@@ -180,12 +180,12 @@ var DownloaderResidencyLeaseEnd = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ResidencyView.Holders].
 //
-// Code hash a3364d66b2e8cc80; the profile that produced this record does not describe it.
+// Code hash a3364d66b2e8cc80; a test runs it.
 var DownloaderResidencyViewHolders = Translation{
 	File:     "db/downloader/residency_view.go",
 	Decl:     "ResidencyView.Holders",
 	Hash:     "a3364d66b2e8cc80",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lapsed_lease_stops_counting,
 		Residency_pieceResident,
@@ -204,12 +204,12 @@ var DownloaderResidencyViewHolders = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/kv.Step.LastTxNum].
 //
-// Code hash 625b18c06a0c9c8e; the profile that produced this record does not describe it.
+// Code hash 625b18c06a0c9c8e; a test runs it.
 var KvStepLastTxNum = Translation{
 	File:     "db/kv/kv_interface.go",
 	Decl:     "Step.LastTxNum",
 	Hash:     "625b18c06a0c9c8e",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstTxNum,
 		Coordinates_lastTxNum,
@@ -231,12 +231,12 @@ var KvStepLastTxNum = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/kv.Step.ToTxNum].
 //
-// Code hash 7d0fae39dc492646; the profile that produced this record does not describe it.
+// Code hash 7d0fae39dc492646; a test runs it.
 var KvStepToTxNum = Translation{
 	File:     "db/kv/kv_interface.go",
 	Decl:     "Step.ToTxNum",
 	Hash:     "7d0fae39dc492646",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstTxNum,
 		Coordinates_lastTxNum,
@@ -254,12 +254,12 @@ var KvStepToTxNum = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Demote].
 //
-// Code hash 93177acdfc8b43b6; the profile that produced this record does not describe it.
+// Code hash 93177acdfc8b43b6; a test runs it.
 var SnapshotsyncCanonicalViewDemote = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Demote",
 	Hash:     "93177acdfc8b43b6",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_demote,
 	},
@@ -273,12 +273,12 @@ var SnapshotsyncCanonicalViewDemote = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.IsCanonical].
 //
-// Code hash 03dc8caa6153a725; the profile that produced this record does not describe it.
+// Code hash 03dc8caa6153a725; a test runs it.
 var SnapshotsyncCanonicalViewIsCanonical = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.IsCanonical",
 	Hash:     "03dc8caa6153a725",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_hasQuorum,
 	},
@@ -292,12 +292,12 @@ var SnapshotsyncCanonicalViewIsCanonical = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Observe].
 //
-// Code hash fff0f055fe5eee14; the profile that produced this record does not describe it.
+// Code hash fff0f055fe5eee14; a test runs it.
 var SnapshotsyncCanonicalViewObserve = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Observe",
 	Hash:     "fff0f055fe5eee14",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_learn,
 	},
@@ -309,12 +309,12 @@ var SnapshotsyncCanonicalViewObserve = Translation{
 // Rules carried:
 //   - Quorum.floorFor, in spec/lean/Archival/Quorum.lean
 //
-// Code hash 9997002279263c2a; the profile that produced this record does not describe it.
+// Code hash 9997002279263c2a; a test runs it.
 var SnapshotsyncCanonicalViewQuorum = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.quorum",
 	Hash:     "9997002279263c2a",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_floorFor,
 	},
@@ -331,12 +331,12 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.NewPruneKeeper].
 //
-// Code hash 8c0aa230aa983650; the profile that produced this record does not describe it.
+// Code hash 8c0aa230aa983650; a test runs it.
 var SnapshotsyncNewPruneKeeper = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "NewPruneKeeper",
 	Hash:     "8c0aa230aa983650",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -381,12 +381,12 @@ var SnapshotsyncPruneKeeper = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.PruneKeeper.Keeps].
 //
-// Code hash edeafe680153d014; the profile that produced this record does not describe it.
+// Code hash edeafe680153d014; a test runs it.
 var SnapshotsyncPruneKeeperKeeps = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "PruneKeeper.Keeps",
 	Hash:     "edeafe680153d014",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -404,12 +404,12 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 3a7ee9bb3dc0f5fb; the profile that produced this record does not describe it.
+// Code hash 3a7ee9bb3dc0f5fb; a test runs it.
 var SnapshotsyncIsStateHistory = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistory",
 	Hash:     "3a7ee9bb3dc0f5fb",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -427,12 +427,12 @@ var SnapshotsyncIsStateHistory = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 082452a635fcadf8; the profile that produced this record does not describe it.
+// Code hash 082452a635fcadf8; a test runs it.
 var SnapshotsyncIsStateHistoryRel = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistoryRel",
 	Hash:     "082452a635fcadf8",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -450,12 +450,12 @@ var SnapshotsyncIsStateHistoryRel = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 27eb4c5e3f00dcbc; the profile that produced this record does not describe it.
+// Code hash 27eb4c5e3f00dcbc; a test runs it.
 var SnapshotsyncIsStateSnapshot = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateSnapshot",
 	Hash:     "27eb4c5e3f00dcbc",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -568,11 +568,11 @@ var StateAggregatorLoadReadFrontiers = Translation{
 //   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
 //
-// Code hash bb06d5b28f1f785b; a test runs it.
+// Code hash f1aa66f863b9d497; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
-	Hash:     "bb06d5b28f1f785b",
+	Hash:     "f1aa66f863b9d497",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
@@ -915,12 +915,12 @@ var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 //   - Coordinates.firstStepNotInFiles, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.straddler_sits_above_the_last_fully_covered_step, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 9f62c09c7ab597af; the profile that produced this record does not describe it.
+// Code hash 9f62c09c7ab597af; a test runs it.
 var StagedsyncFirstStepNotInFiles = Translation{
 	File:     "execution/stagedsync/stage_custom_trace.go",
 	Decl:     "firstStepNotInFiles",
 	Hash:     "9f62c09c7ab597af",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstStepNotInFiles,
 		Coordinates_straddler_sits_above_the_last_fully_covered_step,
@@ -935,12 +935,12 @@ var StagedsyncFirstStepNotInFiles = Translation{
 //   - Retention.an_archive_keeps_everything, in spec/lean/Archival/Retention.lean
 //   - Retention.frontierOf, in spec/lean/Archival/Retention.lean
 //
-// Code hash 47ece914500a8cdf; the profile that produced this record does not describe it.
+// Code hash 47ece914500a8cdf; a test runs it.
 var StagedsyncHistoryRetireCutoffs = Translation{
 	File:     "execution/stagedsync/stage_execute.go",
 	Decl:     "historyRetireCutoffs",
 	Hash:     "47ece914500a8cdf",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_bounded_class_keeps_only_its_window,
 		Retention_an_archive_keeps_everything,
@@ -957,12 +957,12 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/manifest_exchange.CanonicalValidator].
 //
-// Code hash 2b36702afaf977d0; the profile that produced this record does not describe it.
+// Code hash 2b36702afaf977d0; a test runs it.
 var ManifestexchangeCanonicalValidator = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "CanonicalValidator",
 	Hash:     "2b36702afaf977d0",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_offer_does_not_confer_quorum,
 	},
@@ -980,12 +980,12 @@ var ManifestexchangeCanonicalValidator = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitArgs].
 //
-// Code hash e3221ab442c836da; the profile that produced this record does not describe it.
+// Code hash e3221ab442c836da; a test runs it.
 var SnapshotauthAdmitArgs = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitArgs",
 	Hash:     "e3221ab442c836da",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1007,12 +1007,12 @@ var SnapshotauthAdmitArgs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitKeyPolicy].
 //
-// Code hash db71cec3ba193bab; the profile that produced this record does not describe it.
+// Code hash db71cec3ba193bab; a test runs it.
 var SnapshotauthAdmitKeyPolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitKeyPolicy",
 	Hash:     "db71cec3ba193bab",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1034,12 +1034,12 @@ var SnapshotauthAdmitKeyPolicy = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitPermitsKey].
 //
-// Code hash 88756d7eba159258; the profile that produced this record does not describe it.
+// Code hash 88756d7eba159258; a test runs it.
 var SnapshotauthAdmitPermitsKey = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitPermitsKey",
 	Hash:     "88756d7eba159258",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1061,12 +1061,12 @@ var SnapshotauthAdmitPermitsKey = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.EvaluatePolicy].
 //
-// Code hash 61d125b1710d1819; the profile that produced this record does not describe it.
+// Code hash 61d125b1710d1819; a test runs it.
 var SnapshotauthEvaluatePolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "EvaluatePolicy",
 	Hash:     "61d125b1710d1819",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1106,12 +1106,12 @@ var SnapshotauthCapAdmit = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.DIDURL].
 //
-// Code hash 29b92323d4409bd9; the profile that produced this record does not describe it.
+// Code hash 29b92323d4409bd9; a test runs it.
 var ScidDIDURL = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "DIDURL",
 	Hash:     "29b92323d4409bd9",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_KeyRef,
 		Admission_holder,
@@ -1127,12 +1127,12 @@ var ScidDIDURL = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.ParseDIDURL].
 //
-// Code hash d571fb594fbd79e1; the profile that produced this record does not describe it.
+// Code hash d571fb594fbd79e1; a test runs it.
 var ScidParseDIDURL = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "ParseDIDURL",
 	Hash:     "d571fb594fbd79e1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_KeyRef,
 		Admission_holder,
@@ -1148,12 +1148,12 @@ var ScidParseDIDURL = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/scid.ValidKeyID].
 //
-// Code hash abbad6a9be3d338f; the profile that produced this record does not describe it.
+// Code hash abbad6a9be3d338f; a test runs it.
 var ScidValidKeyID = Translation{
 	File:     "node/components/snapshotauth/scid/didurl.go",
 	Decl:     "ValidKeyID",
 	Hash:     "abbad6a9be3d338f",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_KeyRef,
 		Admission_holder,
@@ -1169,12 +1169,12 @@ var ScidValidKeyID = Translation{
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
 //   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
 //
-// Code hash 6566c2d077181e00; the profile that produced this record does not describe it.
+// Code hash 6566c2d077181e00; a test runs it.
 var StorageConsumerRetention = Translation{
 	File:     "node/components/storage/consumer_retention.go",
 	Decl:     "consumerRetention",
 	Hash:     "6566c2d077181e00",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1194,12 +1194,12 @@ var StorageConsumerRetention = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.Wants].
 //
-// Code hash a74af4237c74e76d; the profile that produced this record does not describe it.
+// Code hash a74af4237c74e76d; a test runs it.
 var FlowOrchestratorWants = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.Wants",
 	Hash:     "a74af4237c74e76d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1217,12 +1217,12 @@ var FlowOrchestratorWants = Translation{
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
 //   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
 //
-// Code hash 5a2a18732dc642a2; the profile that produced this record does not describe it.
+// Code hash 5a2a18732dc642a2; a test runs it.
 var FlowOfferedBlockTip = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "offeredBlockTip",
 	Hash:     "5a2a18732dc642a2",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
