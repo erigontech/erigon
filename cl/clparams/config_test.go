@@ -221,6 +221,10 @@ func TestPQStartupGate(t *testing.T) {
 	cfg.InitializeForkSchedule()
 	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: EIP8483_FORK_EPOCH is scheduled at 5")
 
+	cfg.EIP8483ForkEpoch = 3
+	cfg.PQForkEpoch = 5
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: EIP8483_FORK_EPOCH is scheduled at 3")
+
 	for id, cfg := range BeaconConfigs {
 		require.NoError(t, cfg.CheckForkSupport(), id)
 	}
@@ -721,6 +725,11 @@ func TestForkSchemaMatchesSlotRejectsUnsupportedForkLayouts(t *testing.T) {
 	require.True(t, cfg.ForkSchemaMatchesSlot(gloasSlot, GloasVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(gloasSlot, EIP8483Version))
 	require.False(t, cfg.ForkSchemaMatchesSlot(gloasSlot, PQVersion))
+
+	devnet2, _, err := CustomConfig(devnet2ConfigPath)
+	require.NoError(t, err)
+	require.Equal(t, PQVersion, devnet2.GetCurrentStateVersion(0))
+	require.False(t, devnet2.ForkSchemaMatchesSlot(0, PQVersion))
 }
 
 // Mainnet keeps Gloas at FAR_FUTURE_EPOCH, so no slot maps to it and every

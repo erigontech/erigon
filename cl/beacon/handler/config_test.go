@@ -296,10 +296,10 @@ func TestGetForkScheduleListsImplementedForks(t *testing.T) {
 	}
 	var want []common.Bytes4
 	for version, entry := range cfg.ForkVersionSchedule {
-		if entry.StateVersion <= clparams.HighestStateVersion {
+		if entry.StateVersion != clparams.EIP8483Version && entry.StateVersion != clparams.PQVersion {
 			want = append(want, version)
 		}
 	}
-	require.NotEmpty(t, want)
+	require.Len(t, want, len(cfg.ForkVersionSchedule)-2)
 	require.ElementsMatch(t, want, got)
 }
