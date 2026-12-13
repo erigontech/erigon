@@ -802,8 +802,8 @@ func TestRejectedReplacementDoesNotDelayPeerSkip(t *testing.T) {
 	pool.cfg.MinFeeCap = bad.GetFeeCap().Uint64() + 1
 	replacement := makeBlobSlot(12, false)
 	replacement.Txn.GetFeeCap().SetUint64(bad.GetFeeCap().Uint64() - 1)
-	// A completed proof failure keeps its own reason, so a second bad proof
-	// makes unnecessary verification visible in the batch results.
+	// If preparation checks this second bad proof, its fixed rejection
+	// survives the retry and we see UnmatchedBlobTxExt instead of a peer skip.
 	next := makeBlobSlot(13, true)
 	next.Txn.GetFeeCap().SetUint64(pool.cfg.MinFeeCap)
 
@@ -1060,8 +1060,9 @@ func TestBlobProofAfterDefiniteEvictionSkipsSignerRecovery(t *testing.T) {
 	blob.Txn.(*types.BlobTx).GasLimit = setCode.GetGas()
 	raiseGasLimitAtAdmission(pool, setCode.GetGas())
 
-	// The first input frees a slot before any proof can fail. The legacy proof
-	// is therefore a definite failure when preparing the rest of this peer's inputs.
+	// No earlier proof can cancel the first input's penalty, so the blob
+	// can rely on the slot it will free. Its legacy proof fails under Osaka
+	// and should stop signer recovery for the same peer.
 	other := common.Address{3}
 	var slots TxnSlots
 	slots.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)

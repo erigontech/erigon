@@ -716,10 +716,10 @@ func (p *TxPool) removeProcessedRemoteTxns(n int) {
 	p.hasUnprocessedRemoteTxns.Store(len(p.unprocessedRemoteTxns.Txns) > 0)
 }
 
-// kickKZGOffenders disconnects each peer once, even if several of its proofs
-// failed before admission could decide which failures count.
-// Called with p.lock held; the actual PenalizePeer RPC is dispatched off-lock to
-// avoid blocking the pool on sentry I/O.
+// kickKZGOffenders requests at most one kick per peer in this batch. Several
+// proofs can fail before admission determines which failures count.
+// The caller holds p.lock, so send the requests asynchronously to avoid
+// waiting for sentry I/O under the lock.
 func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 	var offenders map[[64]byte]remoteSource
 	for i := range txns {
@@ -1893,13 +1893,13 @@ type txnAdmission struct {
 	sender               common.Address
 	reason               txpoolcfg.DiscardReason
 	fixedReason          txpoolcfg.DiscardReason // sidecar failure or SkippedAfterKZGFailure, preserved across retries
-	conditionalReason    txpoolcfg.DiscardReason // extra preparation result used only if the input qualifies at insertion
+	conditionalReason    txpoolcfg.DiscardReason // preparation result to reuse if the input qualifies or its hash stays pooled
 	local                bool
 	checkedAccountSlots  bool // whether this pass reached the sender slot check
-	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
+	needsPreparation     bool // prepare this SetCode or type-3 input if it passes policy
 	prepareExtra         bool // check a rejected input in case it is pooled or becomes eligible at insertion
 	pooledAtPrecheck     bool // the remote blob's original survives earlier planned penalties
-	proofUsesEvictions   bool // proof eligibility depends on slots that a planned eviction would free
+	proofUsesEvictions   bool // the proof check may depend on slots a planned eviction would free
 	canReuseSidecarCheck bool
 }
 
@@ -1909,7 +1909,7 @@ type admissionBatch struct {
 	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
 	cellsByHash          blobCells
 	legacyBlobProofs     bool // the batch started under the pre-Osaka proof rules
-	conditionalPenalties bool // a sidecar result at insertion can still cancel a planned sender eviction
+	conditionalPenalties bool // a later input may rely on a penalty that insertion can still cancel
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1951,9 +1951,9 @@ func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 }
 
 // prepareTxns prechecks SetCode and type-3 blob inputs under the pool lock and
-// prepares the eligible inputs outside it. Admission keeps sidecar rejections
-// and skips caused by a peer's bad proof. It rechecks state-dependent decisions
-// against a fresh view before applying sender penalties and inserting transactions.
+// prepares eligible inputs outside it. Admission keeps fixed rejections across
+// retries and rechecks state-dependent decisions against a fresh view before
+// applying sender penalties and inserting transactions.
 func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remoteSource) (admissionBatch, error) {
 	if err := txns.Valid(); err != nil {
 		return admissionBatch{}, err
@@ -2007,7 +2007,7 @@ func (a *txnAdmission) hasRemoteBlobs() bool {
 
 // Check the nonce, balance and pool limits before expensive preparation and
 // again if a skipped penalty changes the available slots. The caller holds the
-// pool lock and includes earlier sender penalties in the view.
+// pool lock. Only the ordered passes account for earlier sender penalties.
 func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
 	a.reason = txpoolcfg.NotSet
 	if err := p.validateCandidate(a, view, batch.cellsByHash, false); err != nil {
@@ -2061,8 +2061,9 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 }
 
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
-// lock. Retries reuse completed work until the proof format changes. With a
-// stable state view, each retry finishes or skips work for at least one more input.
+// lock. Retries reuse completed work until the proof format changes. While the
+// pool and state stay unchanged, each preparation retry finishes or skips work
+// for at least one more input.
 func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cells blobCells) error {
 	var offenders, deferred kzgOffenders
 	var needsNewPlan bool
@@ -2088,8 +2089,8 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 				}
 			} else if a.conditionalReason == txpoolcfg.NotSet {
 				reason := p.prepareCandidate(a.txn, cells)
-				// Pool membership and slots freed by a planned eviction can change
-				// across retries. Apply these proof results only when the input qualifies.
+				// Pool membership and planned evictions can change across retries.
+				// Keep the result separate until we know whether it applies.
 				if a.prepareExtra || a.pooledAtPrecheck || a.proofUsesEvictions {
 					a.conditionalReason = reason
 				} else if reason != txpoolcfg.Success {
@@ -2097,8 +2098,8 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 				}
 			}
 			if a.conditionalReason == txpoolcfg.UnmatchedBlobTxExt {
-				// Leave later inputs pending. The next locked pass may find
-				// that this copy no longer qualifies for a proof check.
+				// Pause preparation for this peer. If the failure no longer
+				// applies on the next locked pass, its later inputs still need work.
 				deferred.add(a.source)
 			}
 			if eligible {
@@ -2137,10 +2138,11 @@ func (a *txnAdmission) mayQualifyAfterSkippedPenalty() bool {
 	return false
 }
 
-// Each hash occurs once in a gossip batch. A remote copy that fails pool policy
-// still needs a sidecar check if its original is pooled at insertion. During
-// preparation, mark proof checks that depend on a planned eviction. After validation,
-// also prepare inputs that could qualify if that eviction is skipped.
+// Each hash occurs once in a gossip batch, so earlier inputs can remove a
+// pooled original but cannot add another copy. Check the sidecar even for a
+// rejected copy if the original may still be pooled at insertion.
+// If preparation already requires a retry, wait for that pass before scheduling
+// extra work for inputs that could qualify only if a penalty is skipped.
 func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing bool) (pending bool) {
 	batch.conditionalPenalties = false
 	txns := batch.txns
@@ -2164,6 +2166,9 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 		if batch.conditionalPenalties {
 			continue
 		}
+		// No earlier penalty depends on a sidecar decision at insertion.
+		// A bad proof can stop work for this peer even if the check relies
+		// on a slot that a planned eviction would free.
 		a.proofUsesEvictions = false
 		if i+1 == len(txns) {
 			break
@@ -2181,7 +2186,7 @@ func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing boo
 	return pending
 }
 
-// After a remote proof failure, skip later inputs from the same peer that still need validation.
+// Scope a pending or failed proof to its peer when the source is known.
 type kzgOffenders struct {
 	peers     [][64]byte
 	allRemote bool // a failure without a peer ID extends the rule to all remote sources
@@ -2199,13 +2204,16 @@ func (o *kzgOffenders) add(source remoteSource) {
 	}
 }
 
+// A bad proof can cause the pool to skip a later input from the same peer
+// even if its hash is pooled or it would trigger a sender penalty. An input
+// with a fixed sidecar rejection keeps its own reason.
 func (a *txnAdmission) needsPeerCheck(checkSidecar bool) bool {
 	return !a.local && a.fixedReason == txpoolcfg.NotSet &&
 		(checkSidecar || a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer)
 }
 
-// A conditional failure can stop preparation for this peer as soon as the
-// proof is required for the rest of this admission pass.
+// Skip later inputs from this peer during validation only if the failure is
+// certain to count in this pass. Otherwise insertion must decide.
 func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, view *admissionView) bool {
 	if a.conditionalReason != txpoolcfg.UnmatchedBlobTxExt {
 		return false
@@ -2254,8 +2262,6 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			// remaining eligible inputs and validate the batch after preparation.
 			continue
 		}
-		// A pooled copy still needs its proof and a sender penalty is provisional.
-		// Skip both after a bad proof, but keep completed sidecar rejections.
 		if a.needsPeerCheck(a.pooledAtPrecheck) && offenders.skip(a.source) {
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
 			continue
@@ -2341,8 +2347,8 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 
 // A locked admission pass counts the slots earlier sender penalties would free.
 // Interrupted preparation can leave remote inputs queued, so each retry builds a
-// fresh plan. The final pass keeps the lock through insertion, which applies
-// each penalty when it reaches the input that caused it.
+// fresh plan. The final pass keeps the lock through insertion, where each
+// input's result determines whether its planned penalty applies.
 type admissionView struct {
 	state        kvcache.CacheView
 	bySender     map[uint64]senderPenalty
@@ -2365,7 +2371,8 @@ func (v *admissionView) indexes(p *TxPool) (*BySenderAndNonce, map[string]*metaT
 	return p.all, p.byHash
 }
 
-// A proof that depends on hash membership can cancel an eviction during insertion.
+// A proof failure confirmed at insertion can cause the pool to skip a later
+// input from the same peer and cancel its sender penalty.
 // Replan against the entries present before this batch, counting only the evictions
 // that actually apply. Earlier insertions must not increase another input's slot count.
 // The tree is copy-on-write. Only this batch's senders and hashes need map entries.
@@ -2458,7 +2465,8 @@ const localAdmissionTimeout = 30 * time.Second
 
 // AddLocalTxns returns one result per input in order when the error is nil.
 // Success means the entry added by that input was still pooled after promotion.
-// DuplicateHash means the input passed validation and its hash was already pooled at insertion.
+// For a local input, DuplicateHash means it passed validation and its hash
+// was already pooled at insertion.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2580,8 +2588,9 @@ func (p *TxPool) chainDB() (kv.TemporalRoDB, kvcache.Cache) {
 	return p._chainDB, p._stateCache
 }
 
-// Conditional preparation has already recovered signers and checked sidecars
-// for inputs that can qualify once the actual evictions are known.
+// Once insertion starts, we cannot release the lock for more preparation.
+// Any SetCode or blob input that becomes eligible must already have a
+// preparation result, which may be a peer skip.
 func (p *TxPool) recheckAfterSkippedPenalty(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
 	if a.fixedReason != txpoolcfg.NotSet || a.reason == txpoolcfg.SkippedAfterKZGFailure {
 		return nil
@@ -2631,6 +2640,10 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 			}
 		}
 		found := p.byHash[string(txn.IDHash[:])]
+		// The transaction hash does not cover the sidecar. While the original
+		// is pooled, the remote copy's sidecar result takes precedence over a
+		// policy rejection. Once the original is gone, the sidecar matters
+		// only if the copy qualifies on its own.
 		conditionalSidecar := a.conditionalReason != txpoolcfg.NotSet && a.fixedReason == txpoolcfg.NotSet && a.hasRemoteBlobs()
 		useSidecar := conditionalSidecar && (found != nil || a.reason == txpoolcfg.NotSet)
 		switch {
