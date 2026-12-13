@@ -154,7 +154,10 @@ Two consequences, and both have cost a defect:
   acquires the other tree's coordinate.
 
 A total layout is what makes the identity a key: two files that share one
-identity are placed in one tree, so they are the same file. While the layout
+identity are placed in one tree, so they are the same file. Every boundary
+that keys on a name places it first — the inventory, the ledger's vote, the
+advertisement filter — and emits what it was given, so a decision is made on
+the coordinate while the caller keeps the spelling it brought. While the layout
 was partial they need not have been, and the tolerances built for that case —
 a resolver that tries both layouts, an inventory that keeps a qualified
 spelling and never trades it for a bare one — were holding the key together.

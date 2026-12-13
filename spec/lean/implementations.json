@@ -112,6 +112,17 @@
   },
   {
     "file": "db/snapshotsync/canonical_view.go",
+    "decl": "CanonicalSlot",
+    "rules": [
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.the_offer_does_not_depend_on_the_spelling"
+    ],
+    "hash": "b5c8c20801c8779d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
     "decl": "CanonicalView.Demote",
     "rules": [
       "Quorum.demote"
@@ -126,9 +137,12 @@
     "file": "db/snapshotsync/canonical_view.go",
     "decl": "CanonicalView.IsCanonical",
     "rules": [
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.the_offer_does_not_depend_on_the_spelling",
       "Quorum.hasQuorum"
     ],
-    "hash": "03dc8caa6153a725",
+    "hash": "0a5dd3d6926791ff",
     "evidence": "exercised",
     "tags": [
       "Quorum.hasQuorum"
@@ -138,9 +152,12 @@
     "file": "db/snapshotsync/canonical_view.go",
     "decl": "CanonicalView.Observe",
     "rules": [
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.the_offer_does_not_depend_on_the_spelling",
       "Quorum.learn"
     ],
-    "hash": "fff0f055fe5eee14",
+    "hash": "adbb9757d244a019",
     "evidence": "exercised",
     "tags": [
       "Quorum.learn"
@@ -157,6 +174,17 @@
     "tags": [
       "Quorum.floorFor"
     ]
+  },
+  {
+    "file": "db/snapshotsync/canonical_view.go",
+    "decl": "canonicalName",
+    "rules": [
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.the_offer_does_not_depend_on_the_spelling"
+    ],
+    "hash": "c7e0a83a21519798",
+    "evidence": "exercised"
   },
   {
     "file": "db/snapshotsync/preverified_filter.go",
@@ -228,6 +256,17 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "27eb4c5e3f00dcbc",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/validate_advertisement.go",
+    "decl": "ValidateAdvertisement",
+    "rules": [
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.the_offer_does_not_depend_on_the_spelling"
+    ],
+    "hash": "e6c15ab9890e174d",
     "evidence": "exercised"
   },
   {

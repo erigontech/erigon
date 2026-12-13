@@ -246,6 +246,29 @@ var KvStepToTxNum = Translation{
 	},
 }
 
+// SnapshotsyncCanonicalSlot is the recorded translation of 3 rules into
+// db/snapshotsync/canonical_view.go, CanonicalSlot.
+//
+// Rules carried:
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalSlot].
+//
+// Code hash b5c8c20801c8779d; a test runs it.
+var SnapshotsyncCanonicalSlot = Translation{
+	File:     "db/snapshotsync/canonical_view.go",
+	Decl:     "CanonicalSlot",
+	Hash:     "b5c8c20801c8779d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
+	},
+}
+
 // SnapshotsyncCanonicalViewDemote is the recorded translation of one rule
 // into db/snapshotsync/canonical_view.go, CanonicalView.Demote.
 //
@@ -265,40 +288,52 @@ var SnapshotsyncCanonicalViewDemote = Translation{
 	},
 }
 
-// SnapshotsyncCanonicalViewIsCanonical is the recorded translation of one
-// rule into db/snapshotsync/canonical_view.go, CanonicalView.IsCanonical.
+// SnapshotsyncCanonicalViewIsCanonical is the recorded translation of 4
+// rules into db/snapshotsync/canonical_view.go, CanonicalView.IsCanonical.
 //
 // Rules carried:
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Quorum.hasQuorum, in spec/lean/Archival/Quorum.lean
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.IsCanonical].
 //
-// Code hash 03dc8caa6153a725; a test runs it.
+// Code hash 0a5dd3d6926791ff; a test runs it.
 var SnapshotsyncCanonicalViewIsCanonical = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.IsCanonical",
-	Hash:     "03dc8caa6153a725",
+	Hash:     "0a5dd3d6926791ff",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 		Quorum_hasQuorum,
 	},
 }
 
-// SnapshotsyncCanonicalViewObserve is the recorded translation of one rule
+// SnapshotsyncCanonicalViewObserve is the recorded translation of 4 rules
 // into db/snapshotsync/canonical_view.go, CanonicalView.Observe.
 //
 // Rules carried:
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Quorum.learn, in spec/lean/Archival/Quorum.lean
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Observe].
 //
-// Code hash fff0f055fe5eee14; a test runs it.
+// Code hash adbb9757d244a019; a test runs it.
 var SnapshotsyncCanonicalViewObserve = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Observe",
-	Hash:     "fff0f055fe5eee14",
+	Hash:     "adbb9757d244a019",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 		Quorum_learn,
 	},
 }
@@ -317,6 +352,27 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_floorFor,
+	},
+}
+
+// SnapshotsyncCanonicalName is the recorded translation of 3 rules into
+// db/snapshotsync/canonical_view.go, canonicalName.
+//
+// Rules carried:
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
+//
+// Code hash c7e0a83a21519798; a test runs it.
+var SnapshotsyncCanonicalName = Translation{
+	File:     "db/snapshotsync/canonical_view.go",
+	Decl:     "canonicalName",
+	Hash:     "c7e0a83a21519798",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 	},
 }
 
@@ -461,6 +517,29 @@ var SnapshotsyncIsStateSnapshot = Translation{
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
 		Retention_decidesByMember,
 		Retention_refusing_one_member_of_a_run_holes_it,
+	},
+}
+
+// SnapshotsyncValidateAdvertisement is the recorded translation of 3 rules
+// into db/snapshotsync/validate_advertisement.go, ValidateAdvertisement.
+//
+// Rules carried:
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.ValidateAdvertisement].
+//
+// Code hash e6c15ab9890e174d; a test runs it.
+var SnapshotsyncValidateAdvertisement = Translation{
+	File:     "db/snapshotsync/validate_advertisement.go",
+	Decl:     "ValidateAdvertisement",
+	Hash:     "e6c15ab9890e174d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 	},
 }
 

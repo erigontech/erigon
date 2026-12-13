@@ -32,6 +32,9 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_placed
+var _ = traced.Lookup_placing_is_idempotent
+var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Quorum_demote
 var _ = traced.Quorum_floorFor
 var _ = traced.Quorum_hasQuorum
@@ -48,20 +51,29 @@ var _ = traced.Retention_refusing_one_member_of_a_run_holes_it
 // Quorum.demote
 var _ = (*CanonicalView).Demote
 
-// Quorum.hasQuorum
+// Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling, Quorum.hasQuorum
 var _ = (*CanonicalView).IsCanonical
 
-// Quorum.learn
+// Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling, Quorum.learn
 var _ = (*CanonicalView).Observe
 
 // Quorum.floorFor
 var _ = (*CanonicalView).quorum
+
+// Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling
+var _ = CanonicalSlot
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = NewPruneKeeper
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = PruneKeeper.Keeps
+
+// Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling
+var _ = ValidateAdvertisement
+
+// Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling
+var _ = canonicalName
 
 // Retention.Spelling, Retention.a_decision_that_reads_the_spelling_is_not_about_the_member, Retention.decidesByMember, Retention.refusing_one_member_of_a_run_holes_it
 var _ = isStateHistory

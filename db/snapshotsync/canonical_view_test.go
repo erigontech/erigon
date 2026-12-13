@@ -38,12 +38,7 @@ func items(pairs ...string) snapcfg.PreverifiedItems {
 }
 
 func canonicalHas(v *CanonicalView, name, hash string) bool {
-	for _, it := range v.Canonical() {
-		if it.Name == name && it.Hash == hash {
-			return true
-		}
-	}
-	return false
+	return v.IsCanonical(name, hash)
 }
 
 func countName(v *CanonicalView, name string) int {
@@ -276,7 +271,7 @@ func TestCanonicalView_CanonicalBySlotReversioning(t *testing.T) {
 			"v2.0-accounts.0-2048.kv", "h2",
 		), viewT0)
 	}
-	variants := v.CanonicalBySlot()["accounts.0-2048.kv"]
+	variants := v.CanonicalBySlot()["domain/accounts.0-2048.kv"]
 	require.Len(t, variants, 2, "both version variants are canonical under one slot")
 }
 
@@ -434,4 +429,40 @@ func TestCanonicalView_IsCanonical(t *testing.T) {
 	v.Observe(issuer(2), items("p.seg", "ph"), viewT0)
 	require.True(t, v.IsCanonical("p.seg", "ph"), "promoted")
 	require.False(t, v.IsCanonical("p.seg", "other"), "only the promoted binding")
+}
+
+// TestCanonicalView_TwoSpellingsOfOneFileAreOneVote: two issuers that spell
+// one file differently back one coordinate, and either spelling asks after it.
+func TestCanonicalView_TwoSpellingsOfOneFileAreOneVote(t *testing.T) {
+	v := NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+	const hash = "abcd"
+	v.Observe(issuer(1), items("v2.1-accounts.403-404.v", hash), time.Now())
+	v.Observe(issuer(2), items("history/v2.1-accounts.403-404.v", hash), time.Now())
+	require.True(t, v.IsCanonical("history/v2.1-accounts.403-404.v", hash),
+		"two issuers backed one file")
+	require.True(t, v.IsCanonical("v2.1-accounts.403-404.v", hash),
+		"and either spelling asks after it")
+	require.Equal(t, 1, countName(v, "history/v2.1-accounts.403-404.v"),
+		"one file is one entry")
+}
+
+// TestCanonicalView_GenesisAnswersEitherSpelling: the pinned genesis set
+// spells a state file in the layout; a peer that advertises it bare is asking
+// after the same file.
+func TestCanonicalView_GenesisAnswersEitherSpelling(t *testing.T) {
+	v := NewCanonicalView(items("history/v2.1-accounts.403-404.v", "gh"),
+		snapcfg.QuorumConfig{F: 0.5, QFloor: 2})
+	require.True(t, v.IsCanonical("v2.1-accounts.403-404.v", "gh"))
+}
+
+// TestCanonicalSlot_StripsTheVersionInsideAPlacedName: the ledger keys on the
+// placed name, so the version prefix is no longer at the string's start. A
+// slot that misses it gives each version variant its own slot and the
+// reversioning window stops being one slot with two variants.
+func TestCanonicalSlot_StripsTheVersionInsideAPlacedName(t *testing.T) {
+	require.Equal(t, "domain/accounts.0-2048.kv", CanonicalSlot("domain/v1.0-accounts.0-2048.kv"))
+	require.Equal(t, "domain/accounts.0-2048.kv", CanonicalSlot("domain/v2.0-accounts.0-2048.kv"))
+	require.Equal(t, "accounts.0-2048.kv", CanonicalSlot("v1.0-accounts.0-2048.kv"),
+		"a bare name keeps its own slot")
+	require.Equal(t, "salt-state.txt", CanonicalSlot("salt-state.txt"))
 }

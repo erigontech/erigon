@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path"
 	"regexp"
 	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/db/snapcfg"
+	storagesnapshot "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // DefaultCanonicalGCWindow is how long an entry may go unadvertised by
@@ -44,6 +46,12 @@ type canonicalEntry struct {
 	name string
 	hash string
 }
+
+// canonicalName is the one spelling the ledger keys on. An issuer advertises
+// a file bare or behind its subtree depending on how its own inventory found
+// it, so keyed on the string as it arrives, two issuers backing one file are
+// two coordinates and neither reaches quorum.
+func canonicalName(name string) string { return storagesnapshot.RelPathForName(name) }
 
 // CanonicalView is the consumer-computed Layer 1 canonical set
 // (docs/plans/20260520-chaintoml-ucan-flow-spec.md). It is anchored at
@@ -84,7 +92,9 @@ type CanonicalView struct {
 }
 
 // SetMembership supplies the declared members of the set a name belongs
-// to. Without it the view promotes each name on its own.
+// to. Without it the view promotes each name on its own. The function is
+// asked with the placed name and must answer with placed names, since
+// that is the spelling the view keys on.
 func (v *CanonicalView) SetMembership(fn func(name string) ([]string, bool)) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -94,12 +104,15 @@ func (v *CanonicalView) SetMembership(fn func(name string) ([]string, bool)) {
 // NewCanonicalView returns a view anchored at genesis with the given
 // quorum policy and the default GC window.
 func NewCanonicalView(genesis snapcfg.PreverifiedItems, q snapcfg.QuorumConfig) *CanonicalView {
+	placedGenesis := make(snapcfg.PreverifiedItems, len(genesis))
 	genesisSet := make(map[canonicalEntry]struct{}, len(genesis))
-	for _, it := range genesis {
+	for i, it := range genesis {
+		it.Name = canonicalName(it.Name)
+		placedGenesis[i] = it
 		genesisSet[canonicalEntry{it.Name, it.Hash}] = struct{}{}
 	}
 	return &CanonicalView{
-		genesis:    genesis,
+		genesis:    placedGenesis,
 		genesisSet: genesisSet,
 		q:          q,
 		gcWindow:   DefaultCanonicalGCWindow,
@@ -160,14 +173,14 @@ func (v *CanonicalView) Observe(issuer []byte, items snapcfg.PreverifiedItems, n
 	v.issuers[issuerKey] = struct{}{}
 	advertised := make(map[string]string, len(items))
 	for _, it := range items {
-		k := canonicalEntry{it.Name, it.Hash}
+		k := canonicalEntry{canonicalName(it.Name), it.Hash}
 		set := v.observed[k]
 		if set == nil {
 			set = map[string]time.Time{}
 			v.observed[k] = set
 		}
 		set[issuerKey] = now
-		advertised[it.Name] = it.Hash
+		advertised[k.name] = it.Hash
 	}
 	// An issuer backs one hash per name. A new advertisement moves its vote off
 	// any other hash it gave that name, so it cannot carry two competing
@@ -221,7 +234,7 @@ func (v *CanonicalView) setCompleteLocked(name string, atQuorum map[string]struc
 		return true
 	}
 	for _, m := range members {
-		if _, ok := atQuorum[m]; !ok {
+		if _, ok := atQuorum[canonicalName(m)]; !ok {
 			return false
 		}
 	}
@@ -264,7 +277,7 @@ func (v *CanonicalView) GC(now time.Time) int {
 // so this avoids materialising the whole set for one lookup. A canonical name
 // at a different hash is not canonical.
 func (v *CanonicalView) IsCanonical(name, hash string) bool {
-	k := canonicalEntry{name, hash}
+	k := canonicalEntry{canonicalName(name), hash}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if _, ok := v.promoted[k]; ok {
@@ -316,12 +329,15 @@ func (v *CanonicalView) Version() int {
 var versionPrefixRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+-`)
 
 // CanonicalSlot returns name's logical slot: the file name with its
-// "v<major>.<minor>-" version prefix stripped. Two snapshot files that
-// are version variants of the same logical file — a reversioning bump —
-// share a slot, and the canonical view holds both as variants of it. A
-// name with no version prefix (meta, salt, legacy) is its own slot.
+// "v<major>.<minor>-" version prefix stripped. The prefix sits on the
+// basename, which a placed name carries behind its subtree. Two snapshot
+// files that are version variants of the same logical file — a
+// reversioning bump — share a slot, and the canonical view holds both as
+// variants of it. A name with no version prefix (meta, salt, legacy) is
+// its own slot.
 func CanonicalSlot(name string) string {
-	return versionPrefixRE.ReplaceAllString(name, "")
+	dir, base := path.Split(name)
+	return dir + versionPrefixRE.ReplaceAllString(base, "")
 }
 
 // CanonicalBySlot returns the canonical set grouped by logical slot.
@@ -466,11 +482,11 @@ func (v *CanonicalView) RestoreState(data []byte) error {
 			}
 			set[string(b)] = s.Seen
 		}
-		observed[canonicalEntry{e.Name, e.Hash}] = set
+		observed[canonicalEntry{canonicalName(e.Name), e.Hash}] = set
 	}
 	promoted := make(map[canonicalEntry]struct{}, len(st.Promoted))
 	for _, p := range st.Promoted {
-		promoted[canonicalEntry{p.Name, p.Hash}] = struct{}{}
+		promoted[canonicalEntry{canonicalName(p.Name), p.Hash}] = struct{}{}
 	}
 
 	v.mu.Lock()

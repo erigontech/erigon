@@ -18,6 +18,7 @@ package snapshotsync
 
 import (
 	"github.com/erigontech/erigon/db/snapcfg"
+	storagesnapshot "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // ValidateAdvertisement filters a peer's advertisement against the
@@ -70,13 +71,18 @@ func ValidateAdvertisement(adv snapcfg.PreverifiedItems, canonicals []snapcfg.Pr
 	// hashes never collide because they're content-derived; we just
 	// need to know "is this (name, hash) in ANY currently-accepted
 	// version".
+	// Keyed on the placed name: a registry spells a state file behind its
+	// subtree and a peer spells it bare, and the two are one coordinate.
+	// Each survivor is emitted verbatim so the caller still matches the
+	// advertisement's own spelling.
 	canon := make(map[string]map[string]struct{})
 	for _, c := range canonicals {
 		for _, p := range c {
-			hashes, ok := canon[p.Name]
+			key := storagesnapshot.RelPathForName(p.Name)
+			hashes, ok := canon[key]
 			if !ok {
 				hashes = make(map[string]struct{})
-				canon[p.Name] = hashes
+				canon[key] = hashes
 			}
 			hashes[p.Hash] = struct{}{}
 		}
@@ -84,7 +90,7 @@ func ValidateAdvertisement(adv snapcfg.PreverifiedItems, canonicals []snapcfg.Pr
 
 	out := make(snapcfg.PreverifiedItems, 0, len(adv))
 	for _, p := range adv {
-		hashes, ok := canon[p.Name]
+		hashes, ok := canon[storagesnapshot.RelPathForName(p.Name)]
 		if !ok {
 			continue
 		}

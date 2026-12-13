@@ -200,3 +200,38 @@ func TestValidateAdvertisement_DuplicateAdvEntries(t *testing.T) {
 	require.Len(t, got, 2,
 		"duplicates pass through — dedup is the caller's responsibility, not the validator's")
 }
+
+// TestValidateAdvertisement_SpellingIsNotTheCoordinate: the canonical set
+// spells a state file in the layout and a peer may advertise it bare. Both
+// name the same file, and the entry that survives keeps the peer's spelling
+// so the manifest filter downstream still matches its own entries.
+func TestValidateAdvertisement_SpellingIsNotTheCoordinate(t *testing.T) {
+	t.Parallel()
+
+	canonical := snapcfg.PreverifiedItems{
+		preverified.Item{Name: "history/v2.1-accounts.403-404.v", Hash: "aaa"},
+		preverified.Item{Name: "v2.1-storage.403-404.v", Hash: "bbb"},
+	}
+	adv := snapcfg.PreverifiedItems{
+		preverified.Item{Name: "v2.1-accounts.403-404.v", Hash: "aaa"},
+		preverified.Item{Name: "history/v2.1-storage.403-404.v", Hash: "bbb"},
+	}
+
+	got := ValidateAdvertisement(adv, []snapcfg.PreverifiedItems{canonical})
+	require.Equal(t, adv, got, "neither spelling is a different file")
+}
+
+// TestValidateAdvertisement_SpellingDoesNotExcuseAWrongHash pins that placing
+// the name changes which coordinate is looked up and nothing else.
+func TestValidateAdvertisement_SpellingDoesNotExcuseAWrongHash(t *testing.T) {
+	t.Parallel()
+
+	canonical := snapcfg.PreverifiedItems{
+		preverified.Item{Name: "history/v2.1-accounts.403-404.v", Hash: "aaa"},
+	}
+	adv := snapcfg.PreverifiedItems{
+		preverified.Item{Name: "v2.1-accounts.403-404.v", Hash: "zzz"},
+	}
+
+	require.Empty(t, ValidateAdvertisement(adv, []snapcfg.PreverifiedItems{canonical}))
+}

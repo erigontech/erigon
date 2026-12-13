@@ -26,8 +26,8 @@ import (
 
 const (
 	acctKV   = "domain/v1.0-accounts.0-1.kv"
-	acctBT   = "accessor/v1.0-accounts.0-1.bt"
-	acctKVEI = "accessor/v1.0-accounts.0-1.kvei"
+	acctBT   = "domain/v1.0-accounts.0-1.bt"
+	acctKVEI = "domain/v1.0-accounts.0-1.kvei"
 )
 
 // acctSet declares the three members of the accounts set above and

@@ -362,6 +362,7 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 | `Lookup.offered`, `Lookup.holds`, `Lookup.the_union_covers_what_no_single_supplier_does`, `Lookup.reaching_a_supplier_that_offers_it_answers_value` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.offerOf`, `Lookup.coveredByOffer`, `Lookup.coveredBySpelling`, `Lookup.placed`, `Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer`, `Lookup.the_offer_does_not_depend_on_the_spelling`, `Lookup.placing_preserves_the_offer`, `Lookup.placing_is_idempotent` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.placing_at_the_boundary_makes_the_checks_agree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/inventory.go` `fileKey`, `replaceOrAppend` | `Inventory.AddFile` ← disk scan, bootstrap, the retire wire | **full** |
+| `Lookup.placed`, `Lookup.placing_is_idempotent`, `Lookup.the_offer_does_not_depend_on_the_spelling` | `LOOKUP.md` § Identity and location | `db/snapshotsync/canonical_view.go` `canonicalName`, `CanonicalView.Observe`, `CanonicalView.IsCanonical`, `CanonicalSlot`; `db/snapshotsync/validate_advertisement.go` `ValidateAdvertisement` | `CanonicalValidator` ← peer manifest ingress | **full** |
 | `Lookup.accounts`, `Lookup.a_total_layout_makes_the_identity_determine_the_location`, `Lookup.an_unplaced_name_does_not_determine_its_location`, `Lookup.a_shared_feature_cannot_decide_the_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `SubdirForName`, `isConsensusStateName` | `RelPathForName` / `PathForName` ← stat, seed, download request, delete | **full** |
 | `Lookup.gatePasses`, `Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names`, `Lookup.one_set_lets_the_fill_satisfy_the_gate` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `findContiguityHoles`, `findStarvedCoverage` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.derivedFromLayout`, `Lookup.the_layout_is_its_own_axis`, `Lookup.an_axis_read_off_the_registry_splits_one_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `isStateTreeName`, `PopulateFromName` | `Inventory.AddFile` ← disk scan, bootstrap, the manifest converter | **full** |
@@ -374,14 +375,20 @@ identity, and the qualified spelling kept when it has it. That keeping was
 load-bearing while the layout was partial — the extension cannot tell a
 consensus-state segment from a block one, so the directory was the only
 witness. Reading the role token instead makes the layout total, and the
-identity now determines the location on its own. What is still spelled two
-ways is the ledger — `CanonicalView` keys a vote on the advertised string, so
-a peer's bare `v2.1-accounts.403-404.v` and the pinned genesis set's
-`history/…` form of the same file are two coordinates to it, and two issuers
-spelling one file differently never aggregate. Quorum 1 masks it: the first
-observation promotes whatever spelling arrived, so nothing is ever dropped and
-no run has shown it. The helpers it would need live above `db/`, so placing
-belongs at the manifest ingress rather than inside the view.
+identity now determines the location on its own.
+
+The ledger was the last place spelled two ways. `CanonicalView` keyed a vote
+on the advertised string, so a peer's bare `v2.1-accounts.403-404.v` and the
+pinned genesis set's `history/…` form of one file were two coordinates and two
+issuers backing it never aggregated; quorum 1 masked it, since the first
+observation promotes whatever spelling arrived. It places at its own boundary
+now — on observation, on genesis, and on every lookup — and so does the
+advertisement filter, which emits each survivor verbatim so the caller still
+matches the peer's own spelling. The slot a reversioning window groups on is
+placed with it: the version prefix sits on the basename, so stripping it from
+the whole path left a placed name its own slot. `db/snapshotsync` already
+imported the placing helper, so the earlier reading that they live too high
+for it was simply wrong.
 
 The axis rule is the layout rule applied to the numbers. Ten state roles reach
 an archive publisher's trees and this package names five of them, so rcache,
