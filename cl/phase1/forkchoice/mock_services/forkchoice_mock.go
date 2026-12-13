@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
 	syncpoolmock "github.com/erigontech/erigon/cl/validator/sync_contribution_pool/mock_services"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 )
 
 type ForkChoiceStorageMock struct {
@@ -735,9 +736,13 @@ func (f *ForkChoiceStorageMock) TotalActiveBalance(root common.Hash) (uint64, bo
 	panic("implement me")
 }
 
-func (f *ForkChoiceStorageMock) RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool {
+func (f *ForkChoiceStorageMock) RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool) {
 	vec, ok := f.RandaoMixesVal[blockRoot]
-	return ok && out.DecodeSSZ(vec, 0) == nil
+	if !ok {
+		return common.Hash{}, false
+	}
+	index := epoch % uint64(len(vec)/length.Hash)
+	return common.Hash(vec[index*length.Hash : (index+1)*length.Hash]), true
 }
 
 func (f *ForkChoiceStorageMock) LowestAvailableSlot() uint64 {

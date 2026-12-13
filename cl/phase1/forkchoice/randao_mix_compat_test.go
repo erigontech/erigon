@@ -20,12 +20,12 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 )
 
 func newRandaoStore(cfg *clparams.BeaconChainConfig, graph *getFinalizedExecutionHashForkGraph) *ForkChoiceStore {
-	mixes, err := lru.New[common.Hash, solid.HashListSSZ](allowedCachedStates)
+	mixes, err := lru.New[common.Hash, []byte](allowedCachedStates)
 	if err != nil {
 		panic(err)
 	}
@@ -37,20 +37,11 @@ func newRandaoStore(cfg *clparams.BeaconChainConfig, graph *getFinalizedExecutio
 }
 
 func putVector(store *ForkChoiceStore, root common.Hash, vec []byte) {
-	v := solid.NewHashVector(len(vec) / 32)
-	if err := v.DecodeSSZ(vec, 0); err != nil {
-		panic(err)
-	}
-	store.randaoMixesLists.Add(root, v)
+	store.randaoMixesLists.Add(root, vec)
 }
 
 func mixAt(store *ForkChoiceStore, root common.Hash, epoch uint64) (common.Hash, bool) {
-	n := store.beaconCfg.EpochsPerHistoricalVector
-	out := solid.NewHashVector(int(n))
-	if !store.RandaoMixes(root, out) {
-		return common.Hash{}, false
-	}
-	return out.Get(int(epoch % n)), true
+	return store.RandaoMix(root, epoch)
 }
 
 func cachedMix(store *ForkChoiceStore, root common.Hash, i int) common.Hash {
@@ -58,9 +49,9 @@ func cachedMix(store *ForkChoiceStore, root common.Hash, i int) common.Hash {
 	if !ok {
 		panic("randao vector not cached")
 	}
-	return v.Get(i)
+	return common.Hash(v[i*length.Hash : (i+1)*length.Hash])
 }
 
 func preparedMix(prepared *preparedPostState, i int) common.Hash {
-	return prepared.randaoMixes.Get(i)
+	return common.Hash(prepared.randaoMixes[i*length.Hash : (i+1)*length.Hash])
 }

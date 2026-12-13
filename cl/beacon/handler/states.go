@@ -672,11 +672,7 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 	if !randaoMixAvailable(stateEpoch, epoch, a.beaconChainCfg.EpochsPerHistoricalVector) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is out of range for the randao_mixes of the state"))
 	}
-	randaoMixes := a.randaoMixesPool.Get().(solid.HashListSSZ)
-	defer a.randaoMixesPool.Put(randaoMixes)
-
-	if a.forkchoiceStore.RandaoMixes(blockRoot, randaoMixes) {
-		mix := randaoMixes.Get(int(epoch % a.beaconChainCfg.EpochsPerHistoricalVector))
+	if mix, ok := a.forkchoiceStore.RandaoMix(blockRoot, epoch); ok {
 		return newBeaconResponse(randaoResponse{Randao: mix}).
 			WithFinalized(slot <= a.forkchoiceStore.FinalizedSlot()).
 			WithOptimistic(isOptimistic), nil
