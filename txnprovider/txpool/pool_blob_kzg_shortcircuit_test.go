@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -999,6 +1000,55 @@ func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
 		assert.Equal(t, 3, pool.all.count(pool.senders.senderIDs[atLimit]), "the third peer's sender keeps both inputs")
 		synctest.Wait()
 	})
+}
+
+func TestSkippedConditionalPreparationKeepsBlobSlotRejection(t *testing.T) {
+	ctx := t.Context()
+	pool, overLimit, highest := blobPoolWithSenderOverAccountSlots(t)
+	atBlobLimit, firstSender := common.Address{1}, common.Address{3}
+	badCopy := badCopyOfPooledBlob(t, pool, atBlobLimit, 11)
+	pool.cfg.BlobSlots = uint64(len(badCopy.GetBlobHashes()))
+	pool.blockGasLimit.Store(badCopy.GetGas() - 1)
+
+	peerA := gointerfaces.ConvertHashToH512([64]byte{1})
+	peerB := gointerfaces.ConvertHashToH512([64]byte{2})
+	var first, middle, last TxnSlots
+	bad := makeBlobSlot(12, true)
+	bad.Txn.(*types.BlobTx).GasLimit = 100_000
+	first.Append(&bad, firstSender[:], false)
+	pool.AddRemoteTxns(ctx, first, peerA, nil)
+
+	// Only insertion can decide whether the copy's bad proof cancels
+	// the sender penalty planned for peer B's next transaction.
+	replacement := makeBlobSlot(13, false)
+	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+	middle.Append(&replacement, atBlobLimit[:], false)
+	middle.Append(badCopy, atBlobLimit[:], false)
+	middle.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
+	pool.AddRemoteTxns(ctx, middle, peerB, nil)
+
+	// The pending penalty schedules extra preparation for the last blob.
+	// Peer A has already failed a proof, so that work must stay skipped.
+	later := makeBlobSlot(14, false)
+	later.Txn.(*types.BlobTx).GasLimit = 100_000
+	later.Nonce, later.Txn.(*types.BlobTx).Nonce = 1, 1
+	last.Append(&later, atBlobLimit[:], false)
+	pool.AddRemoteTxns(ctx, last, peerA, nil)
+
+	onAdmissionView(pool, func() {
+		pool._chainDB = &failSecondTemporalReadDB{
+			TemporalRoDB: pool._chainDB,
+			err:          errors.New("repeated preparation after a peer skip"),
+		}
+	})
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt,
+		txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.BlobSlotsOverflow,
+	}, reasons)
+	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
+	require.Empty(t, pool.unprocessedRemoteTxns.Txns)
 }
 
 func TestBlobProofAfterDefiniteEvictionSkipsSignerRecovery(t *testing.T) {

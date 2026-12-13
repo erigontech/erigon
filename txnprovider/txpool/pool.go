@@ -2075,7 +2075,13 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 				return err
 			}
 			if !a.local && offenders.skip(a.source) {
-				a.reason = txpoolcfg.SkippedAfterKZGFailure
+				if a.prepareExtra {
+					// Keep the policy rejection unless the input qualifies at insertion.
+					// Without a conditional result, every retry requests the same work.
+					a.conditionalReason = txpoolcfg.SkippedAfterKZGFailure
+				} else {
+					a.reason = txpoolcfg.SkippedAfterKZGFailure
+				}
 			} else if a.conditionalReason == txpoolcfg.NotSet {
 				reason := p.prepareCandidate(a.txn, cells)
 				// Pool membership and slots freed by a planned eviction can change
