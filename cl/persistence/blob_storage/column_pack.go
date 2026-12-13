@@ -40,7 +40,12 @@ import (
 	"github.com/erigontech/erigon/common/snappypool"
 )
 
-const gloasColumnSidecarFixedSize = 8 + 4 + 4 + 8 + 32
+const (
+	gloasColumnSidecarFixedSize = 8 + 4 + 4 + 8 + 32
+	fuluColumnSidecarFixedSize  = 8 + 4 + 4 + 4 + 208 + 4*32
+)
+
+var errUnknownColumnLayout = errors.New("unknown data column sidecar layout")
 
 var errCorruptPack = errors.New("corrupt column pack")
 
@@ -412,6 +417,9 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		if err != nil {
 			if !isDecodeError(err) {
 				s.earliest.markIncomplete()
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 			return false
 		}
@@ -486,7 +494,8 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 
 func isDecodeError(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, snappy.ErrCorrupt) ||
-		errors.Is(err, snappy.ErrUnsupported) || errors.Is(err, ssz_snappy.ErrVarintOverflow)
+		errors.Is(err, snappy.ErrUnsupported) || errors.Is(err, ssz_snappy.ErrVarintOverflow) ||
+		errors.Is(err, errUnknownColumnLayout)
 }
 
 // eachEntry calls fn on every entry of dir; a missing dir has none.
@@ -514,8 +523,7 @@ func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) erro
 }
 
 // peekColumnSlot reads the slot of a stored sidecar from the first bytes of its ssz_snappy encoding. The
-// layouts differ in where the slot sits, and the first offset tells them apart: the Gloas fixed part is 56 bytes
-// and the earlier one is longer.
+// layouts differ in where the slot sits, and the first offset, which equals the fixed part's size, tells them apart.
 func peekColumnSlot(r io.Reader) (uint64, error) {
 	if _, err := ssz_snappy.ReadUvarint(r); err != nil {
 		return 0, err
@@ -526,10 +534,13 @@ func peekColumnSlot(r io.Reader) (uint64, error) {
 	if _, err := io.ReadFull(sr, head[:]); err != nil {
 		return 0, err
 	}
-	if binary.LittleEndian.Uint32(head[8:12]) == gloasColumnSidecarFixedSize {
+	switch binary.LittleEndian.Uint32(head[8:12]) {
+	case gloasColumnSidecarFixedSize:
 		return binary.LittleEndian.Uint64(head[16:24]), nil
+	case fuluColumnSidecarFixedSize, legacyDataColumnSidecarFixedSize:
+		return binary.LittleEndian.Uint64(head[20:28]), nil
 	}
-	return binary.LittleEndian.Uint64(head[20:28]), nil
+	return 0, errUnknownColumnLayout
 }
 
 func packNameRoot(name string) (common.Hash, bool) {

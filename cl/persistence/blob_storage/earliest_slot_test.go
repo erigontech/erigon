@@ -848,3 +848,31 @@ func TestEarliestStoredSlotIsNotRescannedByRemovingAColumnMissingFromAPack(t *te
 	requireEarliest(t, s, 35_123)
 	require.NotContains(t, fs.paths(opOpen), "3")
 }
+
+func TestEarliestStoredSlotReturnsTheReadErrorOfTheOnlyStoredColumn(t *testing.T) {
+	fs := &readFailingOnceFs{Fs: afero.NewMemMapFs(), match: func(name string) bool {
+		return strings.HasPrefix(name, "3/") && strings.HasSuffix(name, "_0")
+	}}
+	s := newBatchHarness(t, fs).storage
+	writeLoose(t, s, common.Hash{1}, 35_123)
+	fs.armed = true
+
+	_, found, err := s.EarliestStoredSlot()
+	require.ErrorIs(t, err, syscall.EIO)
+	require.False(t, found)
+}
+
+func TestEarliestStoredSlotIgnoresAColumnWithAnUnknownFirstOffset(t *testing.T) {
+	requireUndecodableFileIsNotIncomplete(t, func(t *testing.T, _ DataColumnStorage, _ afero.Fs) []byte {
+		raw := make([]byte, 28)
+		binary.LittleEndian.PutUint32(raw[8:12], 0xffffffff)
+		binary.LittleEndian.PutUint64(raw[20:28], 30_001)
+		var buf bytes.Buffer
+		buf.WriteByte(byte(len(raw)))
+		w := snappy.NewBufferedWriter(&buf)
+		_, err := w.Write(raw)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	})
+}
