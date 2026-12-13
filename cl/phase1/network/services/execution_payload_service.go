@@ -324,13 +324,6 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-				queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt, false)
-				if queueErr != nil {
-					return fmt.Errorf("%w: %w", ErrIgnore, queueErr)
-				}
-				if !queued {
-					return fmt.Errorf("%w: execution payload envelope already queued", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
-				}
 				return err
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
@@ -356,7 +349,7 @@ func (s *executionPayloadService) processMessage(
 	if preclaimedAdmission == nil {
 		importBytes = int64(signedEnvelope.EncodingSizeSSZ())
 		if !s.backgroundImportBytes.TryAcquire(importBytes) {
-			queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt, true)
+			queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt)
 			if queueErr != nil {
 				return fmt.Errorf("%w: %w", ErrIgnore, queueErr)
 			}
@@ -497,7 +490,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
 		return false, fmt.Errorf("%w: envelope for unknown block: %w", ErrIgnore, err)
 	}
-	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, true, &signer)
+	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
 	}
@@ -555,15 +548,15 @@ func (s *executionPayloadService) signerPendingAdmit(signer envelopeSigner, addB
 	return nil
 }
 
-func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool) (bool, error) {
+func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
 		return false, err
 	}
-	return s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, holdPreparation, nil)
+	return s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, nil)
 }
 
-func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelopeKey, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool, signer *envelopeSigner) (bool, error) {
+func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelopeKey, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, signer *envelopeSigner) (bool, error) {
 	ownedBytes := envelope.EncodingSizeSSZ()
 	if ownedBytes <= 0 {
 		return false, errors.New("invalid pending execution payload envelope size")
@@ -594,9 +587,7 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 		ownedBytes: ownedBytes64,
 		receivedAt: receivedAt,
 	}
-	if holdPreparation {
-		job.finishPendingEnvelope = s.forkchoiceStore.BeginPendingPayloadEnvelope(key.blockRoot)
-	}
+	job.finishPendingEnvelope = s.forkchoiceStore.BeginPendingPayloadEnvelope(key.blockRoot)
 	s.pending.storeReserved(key, job)
 	return true, nil
 }

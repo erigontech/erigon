@@ -79,8 +79,6 @@ These flags are mainly for dev networks, testing, or specialized block-productio
   * Default: unset — the target falls back to the chain configuration's default block gas limit, or `60000000` where the chain config does not set one. An explicit `0` is ignored rather than applied as a zero limit, so the flag only takes effect when set to a positive value.
 * `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   * Default: the client version string
-* `--experimental.bal`: Generates block access lists.
-  * Default: `false`
 * `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   * Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
 * `--chaos.monkey`: Testing-only flag that enables spontaneous network, consensus, and other failures.
@@ -746,6 +744,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 * `DOWNLOADER_HTTP_READ_BUFFER_SIZE` - Read buffer for webseed HTTP responses, in bytes (default: `2097152`, i.e. 2 MiB)
 * `DOWNLOADER_TCP_READ_BUFFER_SIZE` - TCP read buffer size, in bytes (default: `0`, leaving the OS default in place)
 * `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
+
+`DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
 
 ### Memory and Debugging Variables
 

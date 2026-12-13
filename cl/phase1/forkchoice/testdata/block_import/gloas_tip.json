@@ -5,7 +5,7 @@
     {
       "slot": 33,
       "block_root": "0xc770dcb3b6a351e0637492abc76deeea43214929ebf891db691800cd17d9f45f",
-      "snapshot_sha256": "93678d63b2a2a0a1c77d9c8a00afabe4a8e7b985be6696b927d3ec3d0e7d5468",
+      "snapshot_sha256": "0095ad278d73e64e8c2174180c0b1980af5dfc720ff5606868cfd924f0cfcb27",
       "latest_message_count": 8,
       "epoch_first": false,
       "randao_vector_present": false,
@@ -17,7 +17,7 @@
     {
       "slot": 65,
       "block_root": "0x24bfd27eb74c1a8fc5803d66d49b895c40da9ead6cd3dbb9c7e5f6bbb36ece32",
-      "snapshot_sha256": "c66ccfdab2e6805ac59f5d6c5e63e2081be782eadfd17f6acbd2b015e98c892f",
+      "snapshot_sha256": "62ab988df4abe39bd35edcb0dc661a2792d0936e9fb18731df9116cf1f8bfbed",
       "latest_message_count": 8,
       "epoch_first": false,
       "randao_vector_present": false,

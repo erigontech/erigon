@@ -64,6 +64,12 @@ type headIdentity struct {
 	slot uint64
 }
 
+// HeadStateVersion identifies a single head state publication. It can be retained
+// and compared after the state view ends.
+type HeadStateVersion struct {
+	identity *headIdentity
+}
+
 func NewSyncedDataManager(cfg *clparams.BeaconChainConfig, enabled bool) *SyncedDataManager {
 	return &SyncedDataManager{
 		enabled: enabled,
@@ -246,6 +252,14 @@ func (s *SyncedDataManager) ViewHeadStateWithIdentity(fn ViewHeadStateWithIdenti
 			return ErrNotSynced
 		}
 		return fn(headState, head.root, head.slot)
+	})
+}
+
+// ViewHeadStateWithVersion gives read-only access to a head state and its publication
+// version under the same lock. The state has the same lifetime as in ViewHeadState.
+func (s *SyncedDataManager) ViewHeadStateWithVersion(fn func(*state.CachingBeaconState, HeadStateVersion) error) error {
+	return s.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		return fn(headState, HeadStateVersion{identity: s.stateHead.Load()})
 	})
 }
 

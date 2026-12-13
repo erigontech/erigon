@@ -294,7 +294,7 @@ func TestExecutionPayloadServiceDoesNotReportQueuedWhenPendingQueueFull(t *testi
 	impl.pending.capacity = 1
 
 	queuedRoot := common.HexToHash("0x1111")
-	queued, err := impl.queuePendingEnvelope(queuedRoot, newTestSignedEnvelope(100, queuedRoot, 1), time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(queuedRoot, newTestSignedEnvelope(100, queuedRoot, 1), time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
 	require.Equal(t, int32(1), impl.pending.count.Load())
@@ -725,7 +725,7 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 	}
 }
 
-func TestExecutionPayloadServiceQueuesEnvelopeWhileAdmissionIsBusy(t *testing.T) {
+func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		service, fcu := setupExecutionPayloadService(t)
 		tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
@@ -740,15 +740,13 @@ func TestExecutionPayloadServiceQueuesEnvelopeWhileAdmissionIsBusy(t *testing.T)
 		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 		impl := service.(*executionPayloadService)
-		require.Equal(t, int32(1), impl.pending.count.Load())
-		impl.pending.processPending(t.Context())
-		require.Equal(t, int32(1), impl.pending.count.Load())
+		require.Zero(t, impl.pending.count.Load())
 		require.False(t, fcu.OnExecutionPayloadCalled)
 
 		for _, token := range tokens {
 			fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
 		}
-		impl.pending.processPending(t.Context())
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
 		require.Zero(t, impl.pending.count.Load())
 		synctest.Wait()
@@ -772,7 +770,7 @@ func TestAdmissionBusyEnvelopeDoesNotHoldPayloadPreparation(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	require.NoError(t, context.Cause(ctx))
 	finish()
-	require.Equal(t, int32(1), service.(*executionPayloadService).pending.count.Load())
+	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
 	_, finish, ok = store.TryBeginPayloadPreparation(t.Context(), 100, 101)
 	require.True(t, ok)
 	finish()
@@ -980,10 +978,10 @@ func TestExecutionPayloadServicePendingBusyIdentityDoesNotBlockOtherJobs(t *test
 	fcu.TryClaimExecutionPayloadEnvelopeForGossipFunc = func(root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 		return fcu.EnvelopeGossipAdmissions.TryClaim(root, builderIndex)
 	}
-	queued, err := impl.queuePendingEnvelope(rootA, envelopeA, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(rootA, envelopeA, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
-	queued, err = impl.queuePendingEnvelope(rootB, envelopeB, time.Now(), true)
+	queued, err = impl.queuePendingEnvelope(rootB, envelopeB, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
 	processed := make(chan common.Hash, 2)
@@ -1850,7 +1848,7 @@ func TestExecutionPayloadServicePendingQueueCap(t *testing.T) {
 	blockRoot := common.HexToHash("0xffff")
 	envelope := newTestSignedEnvelope(100, blockRoot, 999)
 
-	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 	require.ErrorIs(t, err, errPendingJobQueueFull)
 	require.False(t, queued)
 
@@ -1884,7 +1882,7 @@ func TestExecutionPayloadServicePendingQueueCapConcurrent(t *testing.T) {
 		wg.Go(func() {
 			blockRoot := common.Hash{byte(i), byte(i >> 8)}
 			envelope := newTestSignedEnvelope(100, blockRoot, uint64(10000+i))
-			_, _ = impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+			_, _ = impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 		})
 	}
 	wg.Wait()
@@ -2011,9 +2009,14 @@ func TestExecutionPayloadServiceIgnoresEnvelopeWhenBackgroundImportBytesAreExhau
 			impl.pendingBytes.Store(maxPendingEnvelopeBytes)
 		}},
 		{name: "already pending", occupy: func(t *testing.T, impl *executionPayloadService, envelope *cltypes.SignedExecutionPayloadEnvelope) {
-			queued, err := impl.queuePendingEnvelope(envelope.Message.BeaconBlockRoot, envelope, time.Now(), false)
+			queued, err := impl.queuePendingEnvelope(envelope.Message.BeaconBlockRoot, envelope, time.Now())
 			require.NoError(t, err)
 			require.True(t, queued)
+			key, err := newPendingEnvelopeKey(envelope.Message.BeaconBlockRoot, envelope)
+			require.NoError(t, err)
+			job, ok := impl.pending.jobs.Load(key)
+			require.True(t, ok)
+			job.(*pendingJob[*pendingEnvelopeJob]).msg.finishPendingEnvelope()
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2201,7 +2204,6 @@ func TestExecutionPayloadServicePendingByteAdmissionConcurrent(t *testing.T) {
 				common.Hash{byte(i), byte(i >> 8)},
 				newTestSignedEnvelope(100, common.Hash{byte(i), byte(i >> 8)}, uint64(i+1)),
 				time.Now(),
-				true,
 			)
 			results <- result{queued: queued, err: err}
 		})
@@ -2245,7 +2247,7 @@ func TestExecutionPayloadServiceConcurrentDuplicateRemovalConservesOwnership(t *
 	impl := service.(*executionPayloadService)
 	blockRoot := common.Hash{1}
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
-	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
@@ -2259,7 +2261,7 @@ func TestExecutionPayloadServiceConcurrentDuplicateRemovalConservesOwnership(t *
 	})
 	for range 50 {
 		wg.Go(func() {
-			_, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+			_, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 			results <- err
 		})
 	}

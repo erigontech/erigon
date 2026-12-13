@@ -353,7 +353,7 @@ func (ts *TransactionState) Reset() {
 	ts.txIndex = 0
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.setVersionMap(NewVersionMap(nil))
 	ts.noConflictDetection = false
 	ts.noOrigins = false
@@ -1898,10 +1898,10 @@ func (ts *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error
 	return incarnation, err
 }
 
-// Selfdestruct marks the given account as suicided. When preserveBalance is
-// false the account balance is burned (pre-EIP-6780/6780 behaviour); when true
-// the balance is left untouched (EIP-8246) and only cleared at finalization if
-// the account ends up empty.
+// Selfdestruct marks the account's code, storage and nonce for removal at
+// transaction finalization. If preserveBalance is false, it also clears the
+// balance immediately. Otherwise, the balance is preserved (EIP-8246), and
+// finalization removes the account only if it is empty.
 func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	if err := ts.materializeDeferredCredit(addr); err != nil {
 		return false, err
@@ -1975,35 +1975,11 @@ func (ts *TransactionState) selfdestruct(addr accounts.Address, preserveBalance 
 var zeroBalance uint256.Int
 
 // ContractCreatedInTx reports whether the current transaction created a contract at addr.
+// Creating an account through a transfer or authorization does not set this marker.
 // The marker survives SELFDESTRUCT and is cleared if the creation is rolled back.
 func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ts.ownCreateContract(addr)
 	return created
-}
-
-// Used for EIP-6780
-func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
-	if !ts.createdThisTx(addr) {
-		return false, nil
-	}
-	code, err := ts.GetCode(addr)
-	if err != nil {
-		return false, err
-	}
-	_, delegated := types.ParseDelegation(code)
-	return !delegated, nil
-}
-
-// createdThisTx reports whether this transaction created the account: create
-// is the only writer of an AddressPath cell, and reverting a creation drops or
-// restores that write, so an own address write under a journal-dirty address is
-// exactly the newly-created signal.
-func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
-	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
-		return false
-	}
-	_, ok := ts.writes.GetAddress(addr)
-	return ok
 }
 
 // SetTransientState sets transient storage for a given account. It
@@ -2016,6 +1992,19 @@ func (ts *TransactionState) SetTransientState(addr accounts.Address, key *Transi
 // GetTransientState gets transient storage for a given account.
 func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
+}
+
+// ClearTransientStorage empties transient storage, as at the start of a transaction.
+func (ts *TransactionState) ClearTransientStorage() {
+	clear(ts.transientStorage)
+}
+
+// IsolateTransientStorage gives ts an empty transient storage and returns a function
+// that puts the previous one back, so a read-only call cannot change it.
+func (ts *TransactionState) IsolateTransientStorage() (restore func()) {
+	prev := ts.transientStorage
+	ts.transientStorage = newTransientStorage()
+	return func() { ts.transientStorage = prev }
 }
 
 // create records the creation of addr into the version map and journal.
@@ -2641,8 +2630,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
-	clear(ts.transientStorage)
+	ts.ClearTransientStorage()
 	ts.reads.access = nil
 	ts.recordAccess = true
 
