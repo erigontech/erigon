@@ -965,35 +965,33 @@ func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
 			PeerId: firstPeer, Penalty: sentryproto.PenaltyKind_Kick,
 		}).Return(&emptypb.Empty{}, nil)
 
-		blob := makeBlobSlot(11, false)
-		copy := blob
+		// Only insertion can tell whether the replacement removes the original.
+		// Until then the copy's bad proof can still cancel the planned penalty.
+		bad := badCopyOfPooledBlob(t, pool, blobSender, 11)
+		pool.blockGasLimit.Store(bad.GetGas() - 1)
+		replacement := makeBlobSlot(12, false)
+		replacement.Txn.(*types.BlobTx).GasLimit = 100_000
 		var first, second, third TxnSlots
-		first.Append(&copy, blobSender[:], false)
+		first.Append(&replacement, blobSender[:], false)
+		first.Append(bad, blobSender[:], false)
 		first.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
 		pool.AddRemoteTxns(ctx, first, firstPeer, sentry)
 
-		laterBlob := makeBlobSlot(12, false)
+		laterBlob := makeBlobSlot(13, true)
+		laterBlob.Txn.(*types.BlobTx).GasLimit = 100_000
 		laterBlob.Nonce, laterBlob.Txn.(*types.BlobTx).Nonce = 3, 3
 		second.Append(&laterBlob, overLimit[:], false)
 		pool.AddRemoteTxns(ctx, second, gointerfaces.ConvertHashToH512([64]byte{2}), sentry)
 
+		// Both inputs must see the sender's slot count from before the batch.
 		third.Append(ordinary(1), atLimit[:], false)
 		third.Append(ordinary(2), atLimit[:], false)
 		pool.AddRemoteTxns(ctx, third, gointerfaces.ConvertHashToH512([64]byte{3}), sentry)
 
-		// The original enters the pool after gossip queues its copy. Both sidecars
-		// use legacy proofs. Only the first peer's blob qualifies for a proof check.
-		var local TxnSlots
-		local.Append(&blob, blobSender[:], true)
-		reasons, err := pool.AddLocalTxns(ctx, local)
-		require.NoError(t, err)
-		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-		pool.osakaTime = common.NewUint64(0)
-
-		reasons, err = pool.processRemoteBatch(ctx)
+		reasons, err := pool.processRemoteBatch(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, []txpoolcfg.DiscardReason{
-			txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
+			txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
 			txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success,
 		}, reasons)
 		_, retained := pool.byHash[string(highest.IDHash[:])]

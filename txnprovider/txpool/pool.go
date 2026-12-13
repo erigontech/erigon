@@ -2133,9 +2133,6 @@ func (a *txnAdmission) mayQualifyAfterSkippedPenalty() bool {
 // also prepare inputs that could qualify if that eviction is skipped.
 func (p *TxPool) planConditionalPreparation(batch *admissionBatch, preparing bool) (pending bool) {
 	batch.conditionalPenalties = false
-	if !batch.needsInitialPrecheck && !batch.hasFrames {
-		return false
-	}
 	txns := batch.txns
 	var possibleOffenders kzgOffenders
 	for i := range txns {
@@ -2231,10 +2228,12 @@ func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, vi
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
+	var hasRemoteBlobs bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		a.evictions = nil
 		remoteBlob := a.hasRemoteBlobs()
+		hasRemoteBlobs = hasRemoteBlobs || remoteBlob
 		a.pooledAtPrecheck = remoteBlob && view.bySender[a.txn.SenderID].retains(p.byHash[string(a.txn.IDHash[:])])
 		if a.needsPreparation {
 			a.proofUsesEvictions = remoteBlob && (view.bySender[a.txn.SenderID].count != 0 || view.evictedBlobs != 0)
@@ -2289,7 +2288,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			return a.needsPreparation && a.reason == txpoolcfg.NotSet
 		})
 	}
-	extra := p.planConditionalPreparation(batch, preparing)
+	extra := hasRemoteBlobs && p.planConditionalPreparation(batch, preparing)
 	if preparing || extra {
 		return errPreparationRequired
 	}
