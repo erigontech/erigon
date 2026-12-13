@@ -555,29 +555,31 @@ var StateAggregatorLoadReadFrontiers = Translation{
 	},
 }
 
-// StateAggregatorRecalcVisibleFiles is the recorded translation of 8 rules
+// StateAggregatorRecalcVisibleFiles is the recorded translation of 9 rules
 // into db/state/aggregator.go, Aggregator.recalcVisibleFiles.
 //
 // Rules carried:
 //   - Availability.a_gap_above_the_frontier_still_holes, in spec/lean/Archival/Availability.lean
 //   - Availability.a_gap_below_the_frontier_does_not_stop_the_reader, in spec/lean/Archival/Availability.lean
 //   - Availability.a_gap_spanning_the_frontier_is_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.a_level_answers_below_the_span_it_cannot_show, in spec/lean/Archival/Availability.lean
 //   - Availability.a_listing_entirely_below_the_frontier_reaches_it, in spec/lean/Archival/Availability.lean
 //   - Availability.a_listing_that_never_reached_the_frontier_is_behind, in spec/lean/Archival/Availability.lean
 //   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
 //   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
 //
-// Code hash f1aa66f863b9d497; a test runs it.
+// Code hash e85ea83742dd9ad0; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
-	Hash:     "f1aa66f863b9d497",
+	Hash:     "e85ea83742dd9ad0",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
 		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
 		Availability_a_gap_spanning_the_frontier_is_a_hole,
+		Availability_a_level_answers_below_the_span_it_cannot_show,
 		Availability_a_listing_entirely_below_the_frontier_reaches_it,
 		Availability_a_listing_that_never_reached_the_frontier_is_behind,
 		Availability_coverageFrom,

@@ -1232,3 +1232,34 @@ func TestVisibilityLowering_TheWindowIsCounted(t *testing.T) {
 	require.Panics(t, func() { agg.recalcVisibleFiles(nil) },
 		"with the last window closed the assert is armed again")
 }
+
+// A file whose accessor is not built yet is arriving, and the span it covers is
+// the only one this list cannot answer. Stopping at 0 instead says the node
+// holds no file-resident state at all, which a read answers from as if the
+// chain had none — and on a node whose only history above the frontier is the
+// file that just landed, that is every read until the build finishes.
+func TestVisibleFilesAligned_AnUnreadableListStopsAtThatFilesStart(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	full := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), full)
+	generateCommitmentFile(t, agg.Dirs(), full)
+	generateStandaloneIIFiles(t, agg.Dirs(), full)
+
+	// The oldest history step is retired, which is ordinary, and every step
+	// left is on disk without its accessor, which is what landing looks like
+	// before the build runs. Nothing this list holds is readable, and the
+	// retired step below it is not this list's to answer for.
+	removeFiles(t, agg.Dirs(), agg.Dirs().SnapHistory, "accounts", testFileRange{0, 1})
+	for _, r := range []testFileRange{{1, 2}, {2, 3}} {
+		require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors,
+			fmt.Sprintf("v2.0-accounts.%d-%d.vi", r.fromStep, r.toStep))))
+	}
+	require.NoError(t, agg.OpenFolder(db))
+
+	visibleEnd, _, stoppedBy := agg.VisibleGap()
+	require.EqualValues(t, alignStepSize, visibleEnd,
+		"the first span no file can show starts one step in; below it the list is retired, not holed")
+	require.Equal(t, "accounts:history:unreadable", stoppedBy)
+}

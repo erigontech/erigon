@@ -330,9 +330,17 @@ below the files, named the wrong list as the cause, and then rejected a valid
 block because the commitment it computed from that view disagreed with the
 block's own root. Each of those is now a rule.
 
+A list the cap admits and nothing in it can show used to stop the whole view
+at nothing. The span that file covers is the only one the list cannot answer
+for, so the view now stops at that file's start: a file still being written,
+fetched or indexed is in exactly this state, and on a node whose only member
+above the frontier is the one that just landed, stopping at nothing refuses
+every read until the build finishes.
+
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
 | `Availability.covers`, `Availability.verdictAt`, `Availability.an_arriving_member_clear_of_the_coordinate_does_not_change_the_verdict`, `Availability.an_arriving_member_covering_the_coordinate_is_unreadable` | `AVAILABILITY.md` § A verdict is about a coordinate | *unimplemented — no Go decl answers per coordinate yet* | — | **rule only** |
+| `Availability.a_level_answers_below_the_span_it_cannot_show` | `AVAILABILITY.md` § A verdict is about a coordinate | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
 | `Availability.the_cause_is_the_level_that_lowers_the_starting_cap` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.recalcVisibleFiles` | every file-change notification | **full** |
 | `Availability.gapAfter`, `Availability.a_gap_is_named_by_the_absent_range`, `Availability.a_contiguous_listing_names_no_gap` | `AVAILABILITY.md` § A consequence is not a cause | `db/state/dirty_files.go` `gapReport`, `visibilityRefusal` | `calcVisibleFiles` ← every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |

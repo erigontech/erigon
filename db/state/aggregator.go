@@ -2596,11 +2596,14 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		// the retire pass collects, so neither its presence nor a gap between two of them says
 		// anything about what this list can answer.
 		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, frontier uint64, admits func(startTxNum, endTxNum uint64) bool, label string) {
-			capAdmits := func(f *FilesItem) uint64 {
+			admitted := func(f *FilesItem) bool {
 				if f.endTxNum <= frontier {
-					return math.MaxUint64
+					return false
 				}
-				if admits != nil && !admits(f.startTxNum, f.endTxNum) {
+				return admits == nil || admits(f.startTxNum, f.endTxNum)
+			}
+			capAdmits := func(f *FilesItem) uint64 {
+				if !admitted(f) {
 					return math.MaxUint64
 				}
 				return f.endTxNum
@@ -2611,8 +2614,16 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			read := admittedAbove(visible, frontier)
 			if len(read) == 0 {
-				// The cap admits a file this list still cannot show, so it is unreadable.
-				lowerTo(0, label+":unreadable")
+				// The cap admits a file this list still cannot show, so it is unreadable —
+				// over the span that file covers, and no further. A file still being
+				// written, fetched or indexed is in exactly this state, so stopping at 0
+				// would make every read answer from an empty node until its build lands.
+				lowerTo(scanOnDisk(dirty, func(f *FilesItem) uint64 {
+					if !admitted(f) {
+						return math.MaxUint64
+					}
+					return f.startTxNum
+				}), label+":unreadable")
 				return
 			}
 			// Otherwise only a hole cuts. These lists end early whenever their next file spans

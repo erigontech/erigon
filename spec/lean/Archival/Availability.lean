@@ -258,6 +258,23 @@ theorem an_arriving_member_covering_the_coordinate_is_unreadable
     verdictAt (st ++ [(s, Presence.arriving)]) c = Answer.unreadable := by
   simp [verdictAt, hcov]
 
+/-- **A level still answers below the span it cannot show.** The corollary a
+    listing end has to respect: a coordinate under the start of an arriving
+    member is clear of it, so the level answers as it did before that member
+    landed. A level that stops lower refuses coordinates it can show, and on a
+    node whose only member above the frontier is the one that just landed,
+    stopping at nothing refuses them all. -/
+theorem a_level_answers_below_the_span_it_cannot_show
+    (st : Staged) (s : Span) (c : Boundary)
+    (hbelow : c < s.start)
+    (hnone : st.any (fun m => m.2 == Presence.arriving && covers m.1 c) = false) :
+    verdictAt (st ++ [(s, Presence.arriving)]) c = verdict st := by
+  have hstart : ¬ (s.start ≤ c) := Nat.not_le.mpr hbelow
+  have hclear : covers s c = false := by
+    simp [covers, hstart]
+  simp [verdictAt, List.any_append, hnone, hclear,
+    an_arriving_member_does_not_change_the_verdict]
+
 /-- **A hole reads unreadable, never absent.** The members below the hole are
     there; a level that answers `absent` has reported on bytes it holds. -/
 theorem a_hole_reads_unreadable_not_absent (st : Staged)

@@ -85,6 +85,7 @@ const (
 	Availability_a_gap_is_named_by_the_absent_range                                          Rule = "Availability.a_gap_is_named_by_the_absent_range"
 	Availability_a_gap_spanning_the_frontier_is_a_hole                                       Rule = "Availability.a_gap_spanning_the_frontier_is_a_hole"
 	Availability_a_hole_reads_unreadable_not_absent                                          Rule = "Availability.a_hole_reads_unreadable_not_absent"
+	Availability_a_level_answers_below_the_span_it_cannot_show                               Rule = "Availability.a_level_answers_below_the_span_it_cannot_show"
 	Availability_a_listing_entirely_below_the_frontier_reaches_it                            Rule = "Availability.a_listing_entirely_below_the_frontier_reaches_it"
 	Availability_a_listing_that_never_reached_the_frontier_is_behind                         Rule = "Availability.a_listing_that_never_reached_the_frontier_is_behind"
 	Availability_a_member_below_the_frontier_holes_the_listing                               Rule = "Availability.a_member_below_the_frontier_holes_the_listing"
