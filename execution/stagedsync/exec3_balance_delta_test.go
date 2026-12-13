@@ -324,13 +324,18 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
 		_, read := reads.GetBalance(recipient)
 		require.False(t, read, "an unapplied credit must not leak its balance read")
+		require.Equal(t, be.blockIO.ReadCount(), be.readCount())
 	})
 
 	t.Run("sender accepted", func(t *testing.T) {
-		_, result := run(t, true)
+		be, result := run(t, true)
 		write, ok := result.TxOut.GetBalance(recipient)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(101), write.Val)
+		reads := be.blockIO.ReadSet(0)
+		_, read := reads.GetBalance(recipient)
+		require.False(t, read, "a credit is applied after the last validation, so its read stays out of the read set")
+		require.Equal(t, be.blockIO.ReadCount()+1, be.readCount(), "the block read count includes the read behind each applied credit")
 	})
 }
 

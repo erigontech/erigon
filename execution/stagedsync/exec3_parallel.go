@@ -1117,7 +1117,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
+				pe.readCount.Add(blockExecutor.readCount())
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
@@ -2556,6 +2556,7 @@ type blockExecutor struct {
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc            []atomic.Int64
 	noDeferredCredits []atomic.Bool
+	creditReadCount   int64
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2914,6 +2915,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				publish(senderWrites)
 			}
 			if credits != nil {
+				be.creditReadCount += int64(len(txResult.DeferredCredits))
 				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
@@ -2948,6 +2950,10 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		be.signalCommitted(tx)
 	}
 	return nil, nil
+}
+
+func (be *blockExecutor) readCount() int64 {
+	return be.blockIO.ReadCount() + be.creditReadCount
 }
 
 // signalCommitted advances the commit frontier to tx and wakes exactly the tasks
