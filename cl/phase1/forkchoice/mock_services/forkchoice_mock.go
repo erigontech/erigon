@@ -57,6 +57,7 @@ type ForkChoiceStorageMock struct {
 	FinalizedCheckpointVal                solid.Checkpoint
 	FinalizedSlotVal                      uint64
 	LowestAvailableSlotVal                *uint64
+	RandaoMixesVal                        map[common.Hash][]byte
 	HeadVal                               common.Hash
 	HeadSlotVal                           uint64
 	HeadPayloadStatusVal                  cltypes.PayloadStatus
@@ -735,7 +736,8 @@ func (f *ForkChoiceStorageMock) TotalActiveBalance(root common.Hash) (uint64, bo
 }
 
 func (f *ForkChoiceStorageMock) RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool {
-	return false
+	vec, ok := f.RandaoMixesVal[blockRoot]
+	return ok && out.DecodeSSZ(vec, 0) == nil
 }
 
 func (f *ForkChoiceStorageMock) LowestAvailableSlot() uint64 {
