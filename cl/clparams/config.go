@@ -839,29 +839,6 @@ type BeaconChainConfig struct {
 	BuilderPendingWithdrawalsLimit       uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`   // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
 	MaxBuildersPerWithdrawalsSweep       uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"` // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
 	MinBuilderWithdrawabilityDelay       uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
-
-	UnregisteredValidatorWithdrawabilityDelay uint64   `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
-	AggregationCutoffBps                      uint64   `yaml:"AGGREGATION_CUTOFF_BPS" spec:"true" json:"AGGREGATION_CUTOFF_BPS,string"`
-	AggregateDueBpsPq                         uint64   `yaml:"AGGREGATE_DUE_BPS_PQ" spec:"true" json:"AGGREGATE_DUE_BPS_PQ,string"`
-	AggregatorDelayBps                        uint64   `yaml:"AGGREGATOR_DELAY_BPS" spec:"true" json:"AGGREGATOR_DELAY_BPS,string"`
-	XMaxCommitteeCountPerSlot                 uint64   `yaml:"X_MAX_COMMITTEE_COUNT_PER_SLOT" spec:"true" json:"X_MAX_COMMITTEE_COUNT_PER_SLOT,string"`
-	XCommitteeCounts                          []uint64 `yaml:"X_COMMITTEE_COUNTS" spec:"true" json:"X_COMMITTEE_COUNTS"`
-	AttestationSubnetCountPq                  uint64   `yaml:"ATTESTATION_SUBNET_COUNT_PQ" spec:"true" json:"ATTESTATION_SUBNET_COUNT_PQ,string"`
-
-	MaxCommitteesPerSlotPq                        uint64 `yaml:"MAX_COMMITTEES_PER_SLOT_PQ" spec:"true" json:"MAX_COMMITTEES_PER_SLOT_PQ,string"`
-	MinAttestationInclusionDelayPq                uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY_PQ" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY_PQ,string"`
-	MaxStarkProofSize                             uint64 `yaml:"MAX_STARK_PROOF_SIZE" spec:"true" json:"MAX_STARK_PROOF_SIZE,string"`
-	MaxAttestationsPq                             uint64 `yaml:"MAX_ATTESTATIONS_PQ" spec:"true" json:"MAX_ATTESTATIONS_PQ,string"`
-	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
-	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
-	PreregistrationsLimit                         uint64 `yaml:"PREREGISTRATIONS_LIMIT" spec:"true" json:"PREREGISTRATIONS_LIMIT,string"`
-	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
-	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
-	MaxSignedAggregateAndProofSizePq              uint64 `yaml:"MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ" spec:"true" json:"MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ,string"`
-	MaxAttesterSlashingSizePq                     uint64 `yaml:"MAX_ATTESTER_SLASHING_SIZE_PQ" spec:"true" json:"MAX_ATTESTER_SLASHING_SIZE_PQ,string"`
-	MaxSignedExecutionPayloadBidSizePq            uint64 `yaml:"MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ" spec:"true" json:"MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ,string"`
-	MaxValidatorPqRegistrationRequestsPerPayload  uint64 `yaml:"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,string"`
-	MaxBuilderPqRegistrationRequestsPerPayload    uint64 `yaml:"MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1349,28 +1326,6 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	BuilderPendingWithdrawalsLimit:       1 << 20,
 	MaxBuildersPerWithdrawalsSweep:       1 << 14,
 	MinBuilderWithdrawabilityDelay:       64,
-
-	UnregisteredValidatorWithdrawabilityDelay:     16_384,
-	AggregationCutoffBps:                          4_000,
-	AggregateDueBpsPq:                             6_000,
-	AggregatorDelayBps:                            500,
-	XMaxCommitteeCountPerSlot:                     16,
-	XCommitteeCounts:                              []uint64{},
-	AttestationSubnetCountPq:                      16,
-	MaxCommitteesPerSlotPq:                        16,
-	MinAttestationInclusionDelayPq:                2,
-	MaxStarkProofSize:                             1_048_576,
-	MaxAttestationsPq:                             16,
-	MaxValidatorPreregistrationRequestsPerPayload: 64,
-	MaxBuilderPreregistrationRequestsPerPayload:   4,
-	PreregistrationsLimit:                         524_288,
-	PreregistrationExpiryEpochs:                   8_192,
-	MaxVoluntaryExitRequestsPerPayload:            16,
-	MaxSignedAggregateAndProofSizePq:              1_055_231,
-	MaxAttesterSlashingSizePq:                     2_621_720,
-	MaxSignedExecutionPayloadBidSizePq:            199_240,
-	MaxValidatorPqRegistrationRequestsPerPayload:  1_024,
-	MaxBuilderPqRegistrationRequestsPerPayload:    16,
 }
 
 func mainnetConfig() BeaconChainConfig {

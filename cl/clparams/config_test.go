@@ -208,7 +208,6 @@ func TestDevnet2Config(t *testing.T) {
 	version := cfg.GetCurrentStateVersion(0)
 	require.Equal(t, PQVersion, version)
 	require.Equal(t, uint32(0xe0770090), cfg.GetForkVersionByVersion(version))
-	require.Equal(t, []uint64{1, 2, 4, 8, 16}, cfg.XCommitteeCounts)
 }
 
 func TestPQStartupGate(t *testing.T) {
@@ -812,7 +811,7 @@ PQ_FORK_EPOCH: %d
 	}
 }
 
-func TestPQConfigKeys(t *testing.T) {
+func TestPQForkKeys(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	yamlContent := `
 ALTAIR_FORK_EPOCH: 0
@@ -826,27 +825,6 @@ EIP8483_FORK_VERSION: 0x12345678
 EIP8483_FORK_EPOCH: 3
 PQ_FORK_VERSION: 0x87654321
 PQ_FORK_EPOCH: 5
-UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 12345
-AGGREGATION_CUTOFF_BPS: 4321
-AGGREGATE_DUE_BPS_PQ: 5678
-AGGREGATOR_DELAY_BPS: 321
-X_MAX_COMMITTEE_COUNT_PER_SLOT: 12
-X_COMMITTEE_COUNTS: [3, 5]
-ATTESTATION_SUBNET_COUNT_PQ: 7
-MAX_COMMITTEES_PER_SLOT_PQ: 12
-MIN_ATTESTATION_INCLUSION_DELAY_PQ: 3
-MAX_STARK_PROOF_SIZE: 999999
-MAX_ATTESTATIONS_PQ: 11
-MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 33
-MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 5
-PREREGISTRATIONS_LIMIT: 123
-PREREGISTRATION_EXPIRY_EPOCHS: 77
-MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: 9
-MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: 1000000
-MAX_ATTESTER_SLASHING_SIZE_PQ: 2000000
-MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: 123000
-MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 99
-MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 8
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
 
@@ -856,27 +834,6 @@ MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 8
 	require.Equal(t, uint64(3), cfg.EIP8483ForkEpoch)
 	require.Equal(t, ConfigForkVersion(0x87654321), cfg.PQForkVersion)
 	require.Equal(t, uint64(5), cfg.PQForkEpoch)
-	require.Equal(t, uint64(12345), cfg.UnregisteredValidatorWithdrawabilityDelay)
-	require.Equal(t, uint64(4321), cfg.AggregationCutoffBps)
-	require.Equal(t, uint64(5678), cfg.AggregateDueBpsPq)
-	require.Equal(t, uint64(321), cfg.AggregatorDelayBps)
-	require.Equal(t, uint64(12), cfg.XMaxCommitteeCountPerSlot)
-	require.Equal(t, []uint64{3, 5}, cfg.XCommitteeCounts)
-	require.Equal(t, uint64(7), cfg.AttestationSubnetCountPq)
-	require.Equal(t, uint64(12), cfg.MaxCommitteesPerSlotPq)
-	require.Equal(t, uint64(3), cfg.MinAttestationInclusionDelayPq)
-	require.Equal(t, uint64(999999), cfg.MaxStarkProofSize)
-	require.Equal(t, uint64(11), cfg.MaxAttestationsPq)
-	require.Equal(t, uint64(33), cfg.MaxValidatorPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(5), cfg.MaxBuilderPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(123), cfg.PreregistrationsLimit)
-	require.Equal(t, uint64(77), cfg.PreregistrationExpiryEpochs)
-	require.Equal(t, uint64(9), cfg.MaxVoluntaryExitRequestsPerPayload)
-	require.Equal(t, uint64(1000000), cfg.MaxSignedAggregateAndProofSizePq)
-	require.Equal(t, uint64(2000000), cfg.MaxAttesterSlashingSizePq)
-	require.Equal(t, uint64(123000), cfg.MaxSignedExecutionPayloadBidSizePq)
-	require.Equal(t, uint64(99), cfg.MaxValidatorPqRegistrationRequestsPerPayload)
-	require.Equal(t, uint64(8), cfg.MaxBuilderPqRegistrationRequestsPerPayload)
 
 	omittedPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(omittedPath, []byte("PQ_FORK_VERSION: 0x87654321\n"), 0o644))
@@ -888,27 +845,6 @@ MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 8
 	mainnet := MainnetBeaconConfig
 	require.Equal(t, ConfigForkVersion(0xe8483000), mainnet.EIP8483ForkVersion)
 	require.Equal(t, ConfigForkVersion(0xe0000000), mainnet.PQForkVersion)
-	require.Equal(t, uint64(16384), mainnet.UnregisteredValidatorWithdrawabilityDelay)
-	require.Equal(t, uint64(4000), mainnet.AggregationCutoffBps)
-	require.Equal(t, uint64(6000), mainnet.AggregateDueBpsPq)
-	require.Equal(t, uint64(500), mainnet.AggregatorDelayBps)
-	require.Equal(t, uint64(16), mainnet.XMaxCommitteeCountPerSlot)
-	require.Empty(t, mainnet.XCommitteeCounts)
-	require.Equal(t, uint64(16), mainnet.AttestationSubnetCountPq)
-	require.Equal(t, uint64(16), mainnet.MaxCommitteesPerSlotPq)
-	require.Equal(t, uint64(2), mainnet.MinAttestationInclusionDelayPq)
-	require.Equal(t, uint64(1048576), mainnet.MaxStarkProofSize)
-	require.Equal(t, uint64(16), mainnet.MaxAttestationsPq)
-	require.Equal(t, uint64(64), mainnet.MaxValidatorPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(4), mainnet.MaxBuilderPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(524288), mainnet.PreregistrationsLimit)
-	require.Equal(t, uint64(8192), mainnet.PreregistrationExpiryEpochs)
-	require.Equal(t, uint64(16), mainnet.MaxVoluntaryExitRequestsPerPayload)
-	require.Equal(t, uint64(1055231), mainnet.MaxSignedAggregateAndProofSizePq)
-	require.Equal(t, uint64(2621720), mainnet.MaxAttesterSlashingSizePq)
-	require.Equal(t, uint64(199240), mainnet.MaxSignedExecutionPayloadBidSizePq)
-	require.Equal(t, uint64(1024), mainnet.MaxValidatorPqRegistrationRequestsPerPayload)
-	require.Equal(t, uint64(16), mainnet.MaxBuilderPqRegistrationRequestsPerPayload)
 }
 
 func TestHezeForkSchedule(t *testing.T) {
