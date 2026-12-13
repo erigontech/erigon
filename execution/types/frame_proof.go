@@ -53,11 +53,12 @@ func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
 	return Frame{Mode: FrameProof, Target: &claim.Verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
 }
 
-// Claim resolves a zero message to the transaction signature hash. The frame must have passed structural validation.
-func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameClaim {
+// Claim reads a structurally valid proof frame. Only a zero message needs
+// the signing hash, which can require hashing the data of every other frame.
+func (frame *Frame) Claim(sender common.Address, signingHash func() common.Hash) FrameClaim {
 	msg := common.Hash(frame.Data[length.Hash:FrameProofHeaderSize])
 	if msg == (common.Hash{}) {
-		msg = signingHash
+		msg = signingHash()
 	}
 	return FrameClaim{
 		Verifier: frame.ResolvedTarget(sender),
@@ -88,7 +89,13 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 	if previous := tx.verifiedProofs.Load(); previous != nil {
 		cached = *previous
 	}
-	var signingHash common.Hash
+	var hash common.Hash
+	signingHash := func() common.Hash {
+		if hash == (common.Hash{}) {
+			hash = tx.SigningHash(nil)
+		}
+		return hash
+	}
 	var updated []nativeProofKey
 	matched := 0
 	for i := range tx.Frames {
@@ -104,10 +111,6 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
 		claim := f.Claim(tx.SenderAddress, signingHash)
-		if claim.Message == (common.Hash{}) {
-			signingHash = tx.SigningHash(nil)
-			claim.Message = signingHash
-		}
 		witness := f.Data[FrameProofHeaderSize:]
 		key := nativeProofKey{claim, crypto.Keccak256Hash(witness)}
 		if updated == nil && matched < len(cached) && cached[matched] == key {

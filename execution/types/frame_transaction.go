@@ -486,7 +486,43 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	return hash
 }
 
+type frameTxSigHash struct {
+	ChainID             *uint256.Int
+	NonceKeys           FrameNonceKeys
+	Nonce               uint64
+	SenderAddress       *common.Address
+	Frames              []any // *Frame or *proofFrameSigHash
+	Fees                *FrameFees
+	BlobVersionedHashes []common.Hash
+}
+
+type proofFrameSigHash struct {
+	Mode   uint8
+	Flags  uint8
+	Target *common.Address `rlp:"nil"`
+	Limits *mdgas.MdGas
+	Value  *uint256.Int
+	Data   proofDataSigHash
+}
+
+type proofDataSigHash struct {
+	Header     []byte
+	WitnessLen uint64
+}
+
 func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
+	// Hashing can precede validation, so we cannot assume proofs form a prefix.
+	for i := range tx.Frames {
+		if tx.Frames[i].Mode == FrameProof {
+			return tx.signingHashWithProofs()
+		}
+	}
+	return prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
+}
+
+func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
+	// A proof commits to its claim header and witness length. All other
+	// frames keep their wire encoding.
 	frames := make([]any, len(tx.Frames))
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -494,12 +530,25 @@ func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 			frames[i] = frame
 			continue
 		}
-		data := []any{frame.Data[:FrameProofHeaderSize], uint64(len(frame.Data) - FrameProofHeaderSize)}
-		var target []byte
-		if frame.Target != nil {
-			target = frame.Target[:]
+		frames[i] = &proofFrameSigHash{
+			Mode:   frame.Mode,
+			Flags:  frame.Flags,
+			Target: frame.Target,
+			Limits: &frame.Limits,
+			Value:  &frame.Value,
+			Data: proofDataSigHash{
+				Header:     frame.Data[:FrameProofHeaderSize],
+				WitnessLen: uint64(len(frame.Data) - FrameProofHeaderSize),
+			},
 		}
-		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, frame.Value, data}
 	}
-	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
+	return prefixedRlpHash(FrameTxType, &frameTxSigHash{
+		ChainID:             &tx.ChainID,
+		NonceKeys:           tx.NonceKeys,
+		Nonce:               tx.Nonce,
+		SenderAddress:       &tx.SenderAddress,
+		Frames:              frames,
+		Fees:                &tx.Fees,
+		BlobVersionedHashes: tx.BlobVersionedHashes,
+	})
 }
