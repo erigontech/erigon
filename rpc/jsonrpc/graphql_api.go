@@ -314,11 +314,11 @@ const zeroStorageHash = "0x00000000000000000000000000000000000000000000000000000
 
 // GetAccountInfo returns the balance (hex), nonce, and bytecode for an account at the given block.
 func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNumber rpc.BlockNumber) (balance string, nonce uint64, code string, err error) {
-	tx, reader, err := api.stateReaderAt(ctx, api.db, rpc.BlockNumberOrHashWithNumber(blockNumber))
+	reader, release, err := api.stateReaderAt(ctx, api.db, rpc.BlockNumberOrHashWithNumber(blockNumber))
 	if err != nil {
 		return "", 0, "", err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
@@ -354,11 +354,11 @@ func (api *GraphQLAPIImpl) GetAccountStorage(ctx context.Context, address common
 		return zeroStorageHash, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
 	}
 
-	tx, reader, err := api.stateReaderAt(ctx, api.db, rpc.BlockNumberOrHashWithNumber(blockNumber))
+	reader, release, err := api.stateReaderAt(ctx, api.db, rpc.BlockNumberOrHashWithNumber(blockNumber))
 	if err != nil {
 		return zeroStorageHash, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)

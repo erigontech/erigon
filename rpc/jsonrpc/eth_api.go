@@ -153,6 +153,8 @@ type EthAPI interface {
 }
 
 type BaseAPI struct {
+	latestViews *latestViewPool
+
 	// all caches are thread-safe
 	stateCache kvcache.Cache
 	blocksLRU  *cache.HashByteLRU[*types.Block]
@@ -273,6 +275,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 	}
 
 	api := &BaseAPI{
+		latestViews:       &latestViewPool{filters: f, maxAge: 5 * time.Second},
 		filters:           f,
 		stateCache:        stateCache,
 		blocksLRU:         blocksLRU,
