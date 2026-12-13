@@ -39,18 +39,34 @@ type MerkleTree struct {
 // Initialize initializes the Merkle tree with the given number of leaves and the maximum depth of the tree cache.
 func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf func(idx int, out []byte), limitOptional *uint64) {
 	m.computeLeaf = computeLeaf
-	m.layers = make([][]byte, maxTreeCacheDepth)
 	m.leavesCount = leavesCount
-	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
-	capacity := (firstLayerSize / 2) * 3
-	m.layers[0] = make([]byte, firstLayerSize, capacity)
 	m.baseLevel = 0
 	m.limit = nil
 	if limitOptional != nil {
 		m.limit = new(uint64)
 		*m.limit = *limitOptional
 	}
+	m.layers = make([][]byte, maxTreeCacheDepth)
+	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
+	m.layers[0] = make([]byte, firstLayerSize, m.layerCapacity(0, firstLayerSize))
 	m.dirtyLeaves = make([]atomic.Uint64, (leavesCount+63)/64)
+}
+
+// layerCapacity returns the capacity for a layer of size bytes: 1.5x for growth, never more than the layer needs at the limit.
+func (m *MerkleTree) layerCapacity(layerIdx, size int) int {
+	grown := size / 2 * 3
+	if m.limit == nil {
+		return grown
+	}
+	shift := uint(layerIdx + 1)
+	nodes := *m.limit >> shift
+	if *m.limit&(1<<shift-1) != 0 {
+		nodes++
+	}
+	if nodes <= uint64(grown/length.Hash) {
+		grown = int(nodes) * length.Hash
+	}
+	return max(size, grown)
 }
 
 // SetBaseLevel makes the leaves stand for subtrees of height level, so padding
@@ -85,11 +101,8 @@ func (m *MerkleTree) markLeafAsDirty(idx int) {
 			break
 		}
 		if m.layers[i] == nil {
-			capacity := (layerSize / 2) * 3
-			if capacity == 0 {
-				capacity = 1024
-			}
-			m.layers[i] = make([]byte, layerSize, capacity)
+			size := layerSize * length.Hash
+			m.layers[i] = make([]byte, size, m.layerCapacity(i, size))
 		}
 		copy(m.layers[i][(idx/currDivisor)*length.Hash:], ZeroHashes[0][:])
 		if layerSize == 1 {
@@ -103,7 +116,7 @@ func (m *MerkleTree) AppendLeaf() {
 	defer m.mu.Unlock()
 	/*
 		Step 1: Append a new dirty leaf
-		Step 2: Extend each layer with the new leaf when needed (1.5x extension)
+		Step 2: Extend each layer with the new leaf when needed
 	*/
 	for i := 0; i < len(m.layers); i++ {
 		m.extendLayer(i)
@@ -114,7 +127,7 @@ func (m *MerkleTree) AppendLeaf() {
 	m.leavesCount++
 }
 
-// extendLayer extends the layer with the given index by 1.5x, by marking the new leaf as dirty.
+// extendLayer grows the layer with the given index for the appended leaf and zeroes its last node.
 func (m *MerkleTree) extendLayer(layerIdx int) {
 	var prevLayerNodeCount int
 	if layerIdx == 0 {
@@ -135,13 +148,11 @@ func (m *MerkleTree) extendLayer(layerIdx int) {
 	newLayerSize := newExpectendLayerNodeCount * length.Hash
 
 	if m.layers[layerIdx] == nil {
-		capacity := (newLayerSize / 2) * 3
-		m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+		m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 	} else {
 		if newLayerSize > cap(m.layers[layerIdx]) {
-			capacity := (newLayerSize / 2) * 3
 			tmp := m.layers[layerIdx]
-			m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+			m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 			copy(m.layers[layerIdx], tmp)
 		}
 		m.layers[layerIdx] = m.layers[layerIdx][:newLayerSize]
@@ -262,6 +273,10 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		}
 	}
 	for i, layer := range m.layers {
+		if layer == nil {
+			other.layers[i] = nil
+			continue
+		}
 		other.layers[i] = append(other.layers[i][:0], layer...)
 	}
 
@@ -304,8 +319,7 @@ func (m *MerkleTree) computeLayer(layerIdx int) {
 			newExpectendLayerNodeCount++
 		}
 		newLayerSize := newExpectendLayerNodeCount * length.Hash
-		capacity := (newLayerSize / 2) * 3
-		m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+		m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 	}
 	if len(m.layers[layerIdx]) == 0 {
 		return
