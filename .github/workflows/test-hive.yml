@@ -162,6 +162,12 @@ jobs:
             echo "ERROR: failed to repoint hive's erigon client Dockerfile at hive/erigon:cilocal"
             exit 1
           fi
+          # The rpc-compat fixtures were recorded with a 50M gas cap.
+          sed -i 's|^\(FLAGS="$FLAGS --ws --ws.port=8546\)"$|\1 --rpc.gascap=50000000"|' clients/erigon/erigon.sh
+          if ! grep -q -- "--rpc.gascap=50000000" clients/erigon/erigon.sh; then
+            echo "ERROR: failed to set the RPC gas cap in hive's erigon.sh"
+            exit 1
+          fi
           # Pin the execution-apis ref used by the rpc-compat simulator so that
           # upstream test additions don't break CI unexpectedly.
           # SECURITY: value comes from hive-versions.json which fork PRs can modify;
