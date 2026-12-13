@@ -268,6 +268,7 @@ func TestParallelBalanceDeltaRerunReadsNoDeferredCredits(t *testing.T) {
 func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	coinbase := accounts.InternAddress(common.Address{0xcb})
 	recipient := accounts.InternAddress(common.Address{0xc4})
+	second := accounts.InternAddress(common.Address{0xc5})
 	sender := senderIsCoinbaseKey.address
 	config := chain.TestChainOsakaConfig
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), BaseFee: uint256.NewInt(1)}
@@ -279,12 +280,14 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 
 	recipientAcc := accounts.NewAccount()
 	recipientAcc.Balance.SetUint64(100)
+	secondAcc := accounts.NewAccount()
+	secondAcc.Balance.SetUint64(200)
 	senderAcc := accounts.NewAccount()
 	senderAcc.Balance.SetUint64(1_000_000)
 
 	// The recorded read set already holds a balance read, so a shallow copy of it
 	// shares the balance map.
-	run := func(t *testing.T, acceptSender bool) (*blockExecutor, *execResult) {
+	run := func(t *testing.T, acceptSender bool, credits map[accounts.Address]uint256.Int, readBalances ...accounts.Address) (*parallelExecutor, *blockExecutor, *execResult) {
 		t.Helper()
 		be := newDetExecutor(t, 1)
 		be.gasPool = new(protocol.GasPool).AddGas(50_000)
@@ -295,47 +298,65 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 			txs:      []types.Transaction{signed},
 		}).buildExecResult()
 		result.TxOut = &state.WriteSet{}
-		result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+		result.DeferredCredits = credits
 		be.tasks[0] = result.TxTask
 		be.finalizedResults[0] = result
 
 		existing := state.ReadSet{}
 		existing.SetBalance(sender, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: *uint256.NewInt(5)})
+		for _, addr := range readBalances {
+			existing.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: *uint256.NewInt(200)})
+		}
 		be.blockIO.RecordReads(result.TxTask.Version(), existing)
 		markValidated(be, 0)
 
 		base := newMapStateReader()
 		base.accounts[recipient] = &recipientAcc
+		base.accounts[second] = &secondAcc
 		if acceptSender {
 			base.accounts[sender] = &senderAcc
 		}
 		var stateReader state.StateReader = base
-		blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
+		pe := &parallelExecutor{}
+		blockResult, err := be.advanceCoinbaseAndFinalize(pe, nil, &stateReader)
 		require.NoError(t, err)
 		require.Nil(t, blockResult)
-		return be, result
+		pe.addBlockIOCounts(be)
+		return pe, be, result
 	}
+	one := map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+	two := map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1), second: *uint256.NewInt(2)}
 
 	t.Run("sender rejected", func(t *testing.T) {
-		be, _ := run(t, false)
+		pe, be, _ := run(t, false, one)
 		require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
 		require.False(t, be.noDeferredCredits[0].Load())
 		reads := be.blockIO.ReadSet(0)
 		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
 		_, read := reads.GetBalance(recipient)
 		require.False(t, read, "an unapplied credit must not leak its balance read")
-		require.Equal(t, be.blockIO.ReadCount(), be.readCount())
+		require.Equal(t, be.blockIO.ReadCount(), pe.readCount.Load())
 	})
 
 	t.Run("sender accepted", func(t *testing.T) {
-		be, result := run(t, true)
+		pe, be, result := run(t, true, two)
 		write, ok := result.TxOut.GetBalance(recipient)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(101), write.Val)
+		write, ok = result.TxOut.GetBalance(second)
+		require.True(t, ok)
+		require.Equal(t, *uint256.NewInt(202), write.Val)
 		reads := be.blockIO.ReadSet(0)
-		_, read := reads.GetBalance(recipient)
-		require.False(t, read, "a credit is applied after the last validation, so its read stays out of the read set")
-		require.Equal(t, be.blockIO.ReadCount()+1, be.readCount(), "the block read count includes the read behind each applied credit")
+		for _, addr := range []accounts.Address{recipient, second} {
+			_, read := reads.GetBalance(addr)
+			require.False(t, read, "a credit is applied after the last validation, so its read stays out of the read set")
+		}
+		require.Equal(t, be.blockIO.ReadCount()+2, pe.readCount.Load(), "the block read count includes the read behind each applied credit")
+	})
+
+	t.Run("recipient read by a reverted call", func(t *testing.T) {
+		pe, be, _ := run(t, true, two, second)
+		require.Equal(t, be.blockIO.ReadCount()+1, pe.readCount.Load(), "a recipient whose balance read is recorded is counted once")
 	})
 }
 

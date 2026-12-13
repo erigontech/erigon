@@ -1117,8 +1117,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.readCount.Add(blockExecutor.readCount())
-				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
+				pe.addBlockIOCounts(blockExecutor)
 
 				pe.recordBlockExecMetrics(blockExecutor)
 				if logNpPhases {
@@ -2915,7 +2914,12 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				publish(senderWrites)
 			}
 			if credits != nil {
-				be.creditReadCount += int64(len(txResult.DeferredCredits))
+				reads := be.blockIO.ReadSet(txVersion.TxIndex)
+				for addr := range txResult.DeferredCredits {
+					if _, read := reads.GetBalance(addr); !read {
+						be.creditReadCount++
+					}
+				}
 				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
@@ -2952,8 +2956,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 	return nil, nil
 }
 
-func (be *blockExecutor) readCount() int64 {
-	return be.blockIO.ReadCount() + be.creditReadCount
+func (pe *parallelExecutor) addBlockIOCounts(be *blockExecutor) {
+	pe.readCount.Add(be.blockIO.ReadCount() + be.creditReadCount)
+	pe.writeCount.Add(be.blockIO.WriteCount())
 }
 
 // signalCommitted advances the commit frontier to tx and wakes exactly the tasks
