@@ -792,6 +792,10 @@ func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.Cach
 			inputs = append(inputs, in)
 		}
 	}
+	if len(inputs) == 0 {
+		workingPreCacheNextShuffledValidatorSet.Store(false)
+		return
+	}
 	go func() {
 		defer workingPreCacheNextShuffledValidatorSet.Store(false)
 		for _, in := range inputs {
