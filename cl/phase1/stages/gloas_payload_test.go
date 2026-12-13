@@ -1310,6 +1310,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			} else {
 				require.Empty(t, sentinel.bannedPeers())
 			}
+			require.Empty(t, sentinel.plainBannedPeers())
 			if !tc.fromP2P {
 				require.Zero(t, sentinel.calls)
 			}

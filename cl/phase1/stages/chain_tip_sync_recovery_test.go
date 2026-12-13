@@ -100,6 +100,7 @@ type chainTipBatchEnvelopeSentinel struct {
 	onRequest func(context.Context) error
 	banMu     sync.Mutex
 	banned    []string
+	plainBans []string
 	deadlines []time.Duration
 	requests  []chainTipBatchEnvelopeRequest
 	lastData  []byte
@@ -109,6 +110,12 @@ func (s *chainTipBatchEnvelopeSentinel) bannedPeers() []string {
 	s.banMu.Lock()
 	defer s.banMu.Unlock()
 	return slices.Compact(slices.Clone(s.banned))
+}
+
+func (s *chainTipBatchEnvelopeSentinel) plainBannedPeers() []string {
+	s.banMu.Lock()
+	defer s.banMu.Unlock()
+	return slices.Clone(s.plainBans)
 }
 
 type chainTipBatchEnvelopeRequest struct {
@@ -137,7 +144,9 @@ func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.
 }
 
 func (s *chainTipBatchEnvelopeSentinel) BanPeer(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
-	s.banned = append(s.banned, peer.Pid)
+	s.banMu.Lock()
+	defer s.banMu.Unlock()
+	s.plainBans = append(s.plainBans, peer.Pid)
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
@@ -872,6 +881,7 @@ func TestSelectedHeadAndFetchAndApplyBanBidMismatch(t *testing.T) {
 
 				synctest.Wait()
 				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+				require.Empty(t, sentinel.plainBannedPeers())
 			})
 		})
 	}
@@ -1092,6 +1102,7 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 		processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
 
 		require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+		require.Empty(t, sentinel.plainBannedPeers())
 	})
 
 	t.Run("unknown block", func(t *testing.T) {
@@ -1117,6 +1128,7 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 		require.Error(t, validationErr)
 		require.NotContains(t, fetched, unknownRoot)
 		require.Empty(t, sentinel.bannedPeers())
+		require.Empty(t, sentinel.plainBannedPeers())
 	})
 }
 

@@ -295,8 +295,9 @@ func TestRequestEnvelopesFranticallyBoundsRangeFallbackAttempt(t *testing.T) {
 
 type envelopeResponseSentinel struct {
 	sentinelproto.SentinelClient
-	response []byte
-	banned   []string
+	response    []byte
+	banned      []string
+	plainBanned []string
 }
 
 type bogusThenValidEnvelopeSentinel struct {
@@ -330,12 +331,13 @@ func (s *envelopeResponseSentinel) PeersInfo(context.Context, *sentinelproto.Pee
 }
 
 func (s *envelopeResponseSentinel) BanPeer(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
-	s.banned = append(s.banned, peer.Pid)
+	s.plainBanned = append(s.plainBanned, peer.Pid)
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (s *envelopeResponseSentinel) BanPeerForInvalidData(ctx context.Context, peer *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
-	return s.BanPeer(ctx, peer, opts...)
+func (s *envelopeResponseSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.banned = append(s.banned, peer.Pid)
+	return &sentinelproto.EmptyMessage{}, nil
 }
 
 type retryEnvelopeSentinel struct {
@@ -391,11 +393,12 @@ func TestRequestEnvelopesFranticallyRetriesMalformedResponseWithoutBan(t *testin
 				}
 				client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
 				roots := [][32]byte{envelope.Message.BeaconBlockRoot}
-				received, err := RequestEnvelopesFrantically(t.Context(), client, roots, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
+				received, err := RequestEnvelopesFrantically(t.Context(), client, roots, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), client.BanPeerForInvalidData, block)
 				require.NoError(t, err)
 				require.True(t, sentinel.sentMalformed)
 				require.Equal(t, 1, sentinel.validRequests)
 				require.Empty(t, sentinel.banned)
+				require.Empty(t, sentinel.plainBanned)
 				require.Len(t, received, 1)
 				require.NoError(t, ValidateDownloadedGloasEnvelope(cfg, block, received[envelope.Message.BeaconBlockRoot]))
 			})
@@ -653,6 +656,7 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 				}
 				// An excess chunk is also banned by the request itself; a ban is idempotent.
 				require.Equal(t, []string{"invalid-envelope-peer"}, slices.Compact(sentinel.banned))
+				require.Empty(t, sentinel.plainBanned)
 				require.Equal(t, 1, validations)
 				require.Zero(t, downloader.consecutiveEnvelopeFailures)
 			})
@@ -1092,6 +1096,7 @@ func TestFetchEnvelopeByRootBansOnlyPeerInvalid(t *testing.T) {
 				} else {
 					require.Empty(t, sentinel.banned)
 				}
+				require.Empty(t, sentinel.plainBanned)
 			})
 		})
 	}

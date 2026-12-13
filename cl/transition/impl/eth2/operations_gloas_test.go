@@ -183,6 +183,20 @@ func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
 	}
 }
 
+func TestProcessExecutionPayloadEnvelopeValidatingMachineKeepsBuilderPublicKeyError(t *testing.T) {
+	s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
+	badKey := common.Bytes48{}
+	for i := range badKey {
+		badKey[i] = 0xff
+	}
+	s.GetBuilders().Get(int(envelope.Message.BuilderIndex)).Pubkey = badKey
+
+	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+
+	require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+}
+
 func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex(t *testing.T) {
 	s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
 	envelope.Message.BuilderIndex = 1 << 63
