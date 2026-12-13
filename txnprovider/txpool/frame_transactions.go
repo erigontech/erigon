@@ -151,9 +151,12 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 	return parked
 }
 
-func (p *TxPool) hasParkedFrame(senderID uint64) bool {
+func (p *TxPool) parkedFrame(senderID uint64) *metaTxn {
 	frame := p.all.senderIDFrameTxn[senderID]
-	return frame != nil && frame.currentSubPool == 0
+	if frame == nil || frame.currentSubPool != 0 {
+		return nil
+	}
+	return frame
 }
 
 func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {

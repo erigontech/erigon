@@ -188,15 +188,9 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		ctx.RecordClaim(claim)
 		return nil, 0, nil // A successful proof spends its full execution budget.
 	}
-	accessCost := coldAccountAccessCost(evm.chainRules)
-	if evm.intraBlockState.AddressInAccessList(target) {
-		accessCost = params.WarmStorageReadCostEIP2929
-	}
-	if gas.Execution < accessCost {
+	if !evm.chargeFrameAccess(target, &gas) {
 		return nil, 0, ErrOutOfGas
 	}
-	gas.Execution -= accessCost
-	evm.intraBlockState.AddAddressToAccessList(target)
 	evm.intraBlockState.MarkAddressAccess(target, false)
 	evm.Origin = caller
 
@@ -242,16 +236,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
-		if ok {
-			cost := coldAccountAccessCost(evm.chainRules)
-			if evm.intraBlockState.AddressInAccessList(delegated) {
-				cost = params.WarmStorageReadCostEIP2929
-			}
-			if gas.Execution < cost {
-				return nil, 0, ErrOutOfGas
-			}
-			gas.Execution -= cost
-			evm.intraBlockState.AddAddressToAccessList(delegated)
+		if ok && !evm.chargeFrameAccess(delegated, &gas) {
+			return nil, 0, ErrOutOfGas
 		}
 	}
 	gas.State = ctx.StateGasLeft()
@@ -263,6 +249,19 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		ret, left, _, err = evm.Call(caller, target, frame.Data, gas, frame.Value, false /* bailout */)
 	}
 	return ret, left.Execution, err
+}
+
+func (evm *EVM) chargeFrameAccess(addr accounts.Address, gas *mdgas.MdGas) bool {
+	cost := coldAccountAccessCost(evm.chainRules)
+	if evm.intraBlockState.AddressInAccessList(addr) {
+		cost = params.WarmStorageReadCostEIP2929
+	}
+	if gas.Execution < cost {
+		return false
+	}
+	gas.Execution -= cost
+	evm.intraBlockState.AddAddressToAccessList(addr)
+	return true
 }
 
 func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) (accounts.Code, error) {

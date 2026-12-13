@@ -28,8 +28,9 @@ func TestTopLeaf(t *testing.T) {
 	// The top_leaf_3ffff vector uses the last leaf of the 18-bit top tree.
 	input, err := os.ReadFile("testdata/top-leaf.bin")
 	require.NoError(t, err)
-	require.Len(t, input, 36+36+5646)
-	message, key, signature := input[:36], input[36:72], input[72:]
+	const keyEnd = MessageSize + PublicKeySize
+	require.Len(t, input, keyEnd+SignatureSize)
+	message, key, signature := input[:MessageSize], input[MessageSize:keyEnd], input[keyEnd:]
 	require.True(t, Verify(key, message, signature))
 	require.False(t, Verify(message, message, signature))
 	require.False(t, Verify(key, key, signature))
