@@ -32,10 +32,20 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
+var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
+var _ = traced.Lookup_acquisition
+var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
 var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
+
+// Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
+var _ = (*Orchestrator).CatalogueEntries
+
+// Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
+var _ = (*Orchestrator).SetCatalogue
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = (*Orchestrator).Wants

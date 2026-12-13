@@ -182,7 +182,7 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 		needed = append(needed, itemsForHoles(p.availableFiles(), holes, stepSize)...)
 		if remaining := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(remaining) > 0 {
 			return noop, fmt.Errorf(
-				"history contiguity gap in [%d, %d): %s — no peer advertises these steps and the registry does not carry them",
+				"history contiguity gap in [%d, %d): %s — no supplier offers these steps and neither the registry nor the ledger names them",
 				baselineStep, coverEndStep, formatHoles(remaining))
 		}
 		if p.logger != nil {
@@ -617,8 +617,11 @@ func itemsForHoles(advertised map[string]*snapshot.FileEntry, holes []historyHol
 	return out
 }
 
-// availableFiles is everything this node could fetch right now: what
-// trusted peers advertise, plus what the local registry already knows.
+// availableFiles is every coordinate this node can get: what trusted peers
+// advertise, what the local registry already knows, and what the ledger
+// names. The last is the archive: a supplier it needs may not be reached
+// yet, which costs latency, so leaving the ledger out would measure how many
+// peers happen to be connected and call the difference missing.
 func (p *Provider) availableFiles() map[string]*snapshot.FileEntry {
 	out := map[string]*snapshot.FileEntry{}
 	if p.Orchestrator != nil {
@@ -630,6 +633,13 @@ func (p *Provider) availableFiles() map[string]*snapshot.FileEntry {
 				if _, ok := out[e.Name]; !ok {
 					out[e.Name] = e
 				}
+			}
+		}
+	}
+	if p.Orchestrator != nil {
+		for name, e := range p.Orchestrator.CatalogueEntries() {
+			if _, ok := out[name]; !ok {
+				out[name] = e
 			}
 		}
 	}

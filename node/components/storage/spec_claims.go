@@ -32,6 +32,9 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
+var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
+var _ = traced.Lookup_acquisition
 var _ = traced.Lookup_coveredByOffer
 var _ = traced.Lookup_coveredBySpelling
 var _ = traced.Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer
@@ -44,10 +47,14 @@ var _ = traced.Lookup_placing_preserves_the_offer
 var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
+var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
 var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
+
+// Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
+var _ = (*Provider).availableFiles
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = consumerRetention

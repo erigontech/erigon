@@ -353,7 +353,7 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 |---|---|---|---|---|
 | `Lookup.offered`, `Lookup.holds`, `Lookup.the_union_covers_what_no_single_supplier_does`, `Lookup.reaching_a_supplier_that_offers_it_answers_value` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.offerOf`, `Lookup.coveredByOffer`, `Lookup.coveredBySpelling`, `Lookup.placed`, `Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer`, `Lookup.the_offer_does_not_depend_on_the_spelling`, `Lookup.placing_preserves_the_offer`, `Lookup.placing_is_idempotent` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
-| `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | *unimplemented — the refusal still reports a gap, and no catalogue is consulted* | — | **rule only** |
+| `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
 
 The spelling rules are the same defect's other half. Every name in the
 candidate set is used as a path downstream — the on-disk check, the download
@@ -362,10 +362,17 @@ carried through with the supplier's spelling stats, fetches and retires
 somewhere the file never is. The layout is this node's own: the acquisition
 reads the offer out of the advertisement and names the file where it keeps it.
 
-The last row is the work this failure left behind. Filling the hole from a
-peer is now possible, so the common case is served; what is still missing is a
-catalogue to distinguish a coordinate nobody can reach from one that does not
-exist, and a refusal that says which of those it means.
+The last row is **partial** rather than full because of what the catalogue
+is. `CanonicalView.Canonical` is genesis plus what quorum has promoted **on
+this node** — it accumulates as manifests are observed, so a coordinate this
+node has never seen voted on is still read as absent. That is a smaller gap
+than asking the connected peers (the view persists across restarts, and an
+entry stays once promoted), and it is the one the archive's own correctness
+condition names: nothing yet computes the union of offers against the
+catalogue with margin, so nothing can report how far short a node's view
+falls. Retention of the fetched file is also still the bespoke
+fetch-then-retire closure in `ensureHistory` rather than promote and retire in
+the caching regime.
 
 The blame rule is worth the row on its own. `recalcVisibleFiles` folds the cap
 to a fixpoint, and it used to report the list that lowered on the *last* pass.

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
@@ -161,6 +162,12 @@ type Orchestrator struct {
 	// only where no ledger is configured, and then a trusted peer's offer
 	// stands on its own.
 	canonicalOracle func(name, hash string) bool
+
+	// catalogue lists the same ledger. The oracle only judges a binding
+	// already in hand, so a node needing a coordinate no connected peer
+	// offers has nothing left to ask; the listing is what lets it fetch
+	// one by name. Nil where no ledger is configured.
+	catalogue func() snapcfg.PreverifiedItems
 
 	// offered is what some trusted peer currently serves AND the ledger
 	// accepts. Recomputed via recomputeOffered (debounced by
@@ -304,6 +311,40 @@ func (o *Orchestrator) SetCanonicalOracle(fn func(name, hash string) bool) {
 	o.peerMu.Lock()
 	defer o.peerMu.Unlock()
 	o.canonicalOracle = fn
+}
+
+// SetCatalogue installs the ledger's own listing, which says what exists
+// rather than whether one binding is canonical.
+func (o *Orchestrator) SetCatalogue(fn func() snapcfg.PreverifiedItems) {
+	o.peerMu.Lock()
+	defer o.peerMu.Unlock()
+	o.catalogue = fn
+}
+
+// CatalogueEntries returns every coordinate the ledger names, keyed by name,
+// as entries a fetch can be built from. Reachability is not consulted: an
+// entry here may need a supplier this node has yet to reach, which costs
+// latency and is not the same as the coordinate not existing. Empty when no
+// ledger is configured.
+func (o *Orchestrator) CatalogueEntries() map[string]*snapshot.FileEntry {
+	o.peerMu.RLock()
+	catalogue := o.catalogue
+	o.peerMu.RUnlock()
+	if catalogue == nil {
+		return nil
+	}
+	items := catalogue()
+	out := make(map[string]*snapshot.FileEntry, len(items))
+	for _, item := range items {
+		hash, err := hex.DecodeString(item.Hash)
+		if err != nil || len(hash) != len(snapshot.FileEntry{}.TorrentHash) {
+			continue
+		}
+		entry := &snapshot.FileEntry{Name: item.Name}
+		copy(entry.TorrentHash[:], hash)
+		out[item.Name] = entry
+	}
+	return out
 }
 
 // Offered returns the file entries some trusted peer currently serves and

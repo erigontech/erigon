@@ -1134,6 +1134,7 @@ func New(
 			// partial view of the network.
 			if st := backend.components.Storage; st != nil && st.Orchestrator != nil {
 				st.Orchestrator.SetCanonicalOracle(canonicalView.IsCanonical)
+				st.Orchestrator.SetCatalogue(canonicalView.Canonical)
 			}
 
 			// CanonicalHeadRewound → demote orphaned entries. The

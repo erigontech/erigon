@@ -1183,6 +1183,57 @@ var StorageConsumerRetention = Translation{
 	},
 }
 
+// FlowOrchestratorCatalogueEntries is the recorded translation of 4 rules
+// into node/components/storage/flow/orchestrator.go,
+// Orchestrator.CatalogueEntries.
+//
+// Rules carried:
+//   - Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.absent_means_the_catalogue_does_not_name_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.unreachability_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.CatalogueEntries].
+//
+// Code hash 091b2e740a3ea18c; a test runs it.
+var FlowOrchestratorCatalogueEntries = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.CatalogueEntries",
+	Hash:     "091b2e740a3ea18c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
+		Lookup_absent_means_the_catalogue_does_not_name_it,
+		Lookup_acquisition,
+		Lookup_unreachability_never_answers_absent,
+	},
+}
+
+// FlowOrchestratorSetCatalogue is the recorded translation of 4 rules into
+// node/components/storage/flow/orchestrator.go, Orchestrator.SetCatalogue.
+//
+// Rules carried:
+//   - Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.absent_means_the_catalogue_does_not_name_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.unreachability_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.SetCatalogue].
+//
+// Code hash c8ea3891ae8d8f4e; a test runs it.
+var FlowOrchestratorSetCatalogue = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.SetCatalogue",
+	Hash:     "c8ea3891ae8d8f4e",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
+		Lookup_absent_means_the_catalogue_does_not_name_it,
+		Lookup_acquisition,
+		Lookup_unreachability_never_answers_absent,
+	},
+}
+
 // FlowOrchestratorWants is the recorded translation of 4 rules into
 // node/components/storage/flow/orchestrator.go, Orchestrator.Wants.
 //
@@ -1228,6 +1279,30 @@ var FlowOfferedBlockTip = Translation{
 		Retention_an_offer_does_not_widen_read_retention,
 		Retention_fetchable,
 		Retention_narrowing_the_fetch_keeps_every_readable_member,
+	},
+}
+
+// StorageProviderAvailableFiles is the recorded translation of 4 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// Provider.availableFiles.
+//
+// Rules carried:
+//   - Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.absent_means_the_catalogue_does_not_name_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.unreachability_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 129f4c536eed2eca; a test runs it.
+var StorageProviderAvailableFiles = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "Provider.availableFiles",
+	Hash:     "129f4c536eed2eca",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
+		Lookup_absent_means_the_catalogue_does_not_name_it,
+		Lookup_acquisition,
+		Lookup_unreachability_never_answers_absent,
 	},
 }
 

@@ -611,6 +611,30 @@
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.CatalogueEntries",
+    "rules": [
+      "Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable",
+      "Lookup.absent_means_the_catalogue_does_not_name_it",
+      "Lookup.acquisition",
+      "Lookup.unreachability_never_answers_absent"
+    ],
+    "hash": "091b2e740a3ea18c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.SetCatalogue",
+    "rules": [
+      "Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable",
+      "Lookup.absent_means_the_catalogue_does_not_name_it",
+      "Lookup.acquisition",
+      "Lookup.unreachability_never_answers_absent"
+    ],
+    "hash": "c8ea3891ae8d8f4e",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
     "decl": "Orchestrator.Wants",
     "rules": [
       "Retention.a_consumer_fetches_nothing_below_its_frontier",
@@ -631,6 +655,18 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "5a2a18732dc642a2",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "Provider.availableFiles",
+    "rules": [
+      "Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable",
+      "Lookup.absent_means_the_catalogue_does_not_name_it",
+      "Lookup.acquisition",
+      "Lookup.unreachability_never_answers_absent"
+    ],
+    "hash": "129f4c536eed2eca",
     "evidence": "exercised"
   },
   {

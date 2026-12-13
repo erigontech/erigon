@@ -92,6 +92,10 @@ Two consequences for any code that fills a gap from suppliers:
 - **Reaching fewer suppliers degrades latency, never truth.** A node that can
   reach none of them still may not conclude that a coordinate the catalogue
   names is missing.
+- **The catalogue is a node's own accumulation.** A node's ledger is genesis
+  plus what it has seen quorum promote, so it names less than the canonical
+  set does. It still answers the question the connected peers cannot: a
+  coordinate it names is available, whoever happens to be reachable.
 - **A supplier offers a coordinate, not a location.** The same coordinate is
   spelled differently by a catalogue that doubles as a node's own index and by
   a peer that has no layout to spell. Decide coverage on the offer, and name

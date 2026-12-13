@@ -25,8 +25,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/node/app/event"
+	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -675,4 +678,27 @@ func TestWalkDomainHistoryStartFollowsThePruneFloor(t *testing.T) {
 
 	require.True(t, walkNeedsHistoryFiles(394*testStepSize, got),
 		"a walk below the floor still needs files")
+}
+
+// A peer that holds a coordinate but is not connected right now is simply not
+// in the advertised set, so asking only connected peers measures proximity.
+// The ledger names what exists, and a name bound to a hash is all a fetch
+// needs, so a coordinate the ledger names stays available when no peer is
+// offering it.
+func TestAvailableFiles_TheLedgerIsASupplier(t *testing.T) {
+	t.Parallel()
+
+	o := flow.New(event.NewEventBus(nil), snapshot.NewInventory(), log.Root())
+	o.SetCatalogue(func() snapcfg.PreverifiedItems {
+		return snapcfg.PreverifiedItems{{
+			Name: "history/v2.1-accounts.403-404.v",
+			Hash: "abababababababababababababababababababab",
+		}}
+	})
+	p := &Provider{Orchestrator: o}
+
+	require.Equal(t,
+		[]string{"history/v2.1-accounts.403-404.v"},
+		namesOf(itemsForHoles(p.availableFiles(), []historyHole{{"accounts", 403}}, testStepSize)),
+		"no peer is advertising it, and it is still available")
 }
