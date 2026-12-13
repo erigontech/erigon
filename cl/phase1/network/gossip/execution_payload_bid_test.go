@@ -18,7 +18,6 @@ package gossip_test
 
 import (
 	"testing"
-	"testing/synctest"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -48,7 +47,7 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func TestExecutionPayloadBidPeerLimitOnLocalProposer(t *testing.T) {
+func TestLocalProposerConsidersOverLimitBidsFromOtherPeers(t *testing.T) {
 	const slot, proposer, gasLimit = 100, 7, 30_000_000
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch = 0
@@ -98,13 +97,12 @@ func TestExecutionPayloadBidPeerLimitOnLocalProposer(t *testing.T) {
 	service := services.NewExecutionPayloadBidService(t.Context(), nil, fc, clock, &cfg, bids, beaconevents.NewEventEmitter(), validators)
 	ctrl := gomock.NewController(t)
 	gm := gossip.NewScoredGossipManagerForTest(t, ctrl, clock, &cfg)
-	observed := &countingBidDecoder{ExecutionPayloadBidService: service}
-	registerBidTopic(ctrl, gm, fc, clock, &cfg, observed)
+	registerBidTopic(ctrl, gm, fc, clock, &cfg, service)
 	receive := gm.TopicReceiverForTest(t, clgossip.TopicNameExecutionPayloadBid)
 
 	domain, err := parent.GetDomain(cfg.DomainBeaconBuilder, state.Epoch(parent))
 	require.NoError(t, err)
-	sendBid := func(t *testing.T, from peer.ID, value uint64) pubsub.ValidationResult {
+	sendBid := func(from peer.ID, value uint64, signer *bls.PrivateKey) pubsub.ValidationResult {
 		t.Helper()
 		bid := &cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{
 			ParentBlockRoot: parentRoot, ParentBlockHash: parentHash, BlockHash: common.Hash{5},
@@ -113,49 +111,28 @@ func TestExecutionPayloadBidPeerLimitOnLocalProposer(t *testing.T) {
 		}}
 		root, err := fork.ComputeSigningRoot(bid.Message, domain)
 		require.NoError(t, err)
-		bid.Signature = common.Bytes96(builderKey.Sign(root[:]).Bytes())
+		bid.Signature = common.Bytes96(signer.Sign(root[:]).Bytes())
 		data, err := bid.EncodeSSZ(nil)
 		require.NoError(t, err)
 		return receive(from, data)
 	}
 	key := pool.HighestBidKey{Slot: slot, ParentBlockRoot: parentRoot, ParentBlockHash: parentHash}
-	requireBest := func(t *testing.T, value uint64) {
-		t.Helper()
-		best, ok := bids.GetHighestBid(key)
-		require.True(t, ok)
-		require.Equal(t, value, best.Message.Value)
-	}
+	wrongKey, err := bls.GenerateKey()
+	require.NoError(t, err)
+	require.Equal(t, pubsub.ValidationAccept, sendBid("peer A", 1, builderKey))
+	require.Equal(t, pubsub.ValidationIgnore, sendBid("peer A", 2, wrongKey))
+	require.Equal(t, pubsub.ValidationIgnore, sendBid("peer A", 3, builderKey))
+	best, ok := bids.GetHighestBid(key)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), best.Message.Value)
 
-	// Keep the token bucket from refilling between deliveries, even on a slow machine.
-	synctest.Test(t, func(t *testing.T) {
-		const burst = 16
-		require.Equal(t, pubsub.ValidationAccept, sendBid(t, "peer A", 1))
-		for value := uint64(2); value <= burst; value++ {
-			require.Equal(t, pubsub.ValidationIgnore, sendBid(t, "peer A", value))
-		}
-		requireBest(t, burst)
-		require.Equal(t, burst, observed.decoded)
-
-		require.Equal(t, pubsub.ValidationIgnore, sendBid(t, "peer A", burst+1))
-		require.Equal(t, burst, observed.decoded, "an exhausted peer must be stopped before decoding and signature verification")
-		requireBest(t, burst)
-
-		require.Equal(t, pubsub.ValidationIgnore, sendBid(t, "peer B", burst+2))
-		requireBest(t, burst+2)
-		forwarded, ok := bids.ForwardedBidValues.Get(key)
-		require.True(t, ok)
-		require.Equal(t, uint64(1), forwarded)
-	})
-}
-
-type countingBidDecoder struct {
-	services.ExecutionPayloadBidService
-	decoded int
-}
-
-func (s *countingBidDecoder) DecodeGossipMessage(from peer.ID, data []byte, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadBid, error) {
-	s.decoded++
-	return s.ExecutionPayloadBidService.DecodeGossipMessage(from, data, version)
+	require.Equal(t, pubsub.ValidationIgnore, sendBid("peer B", 4, builderKey))
+	best, ok = bids.GetHighestBid(key)
+	require.True(t, ok)
+	require.Equal(t, uint64(4), best.Message.Value)
+	forwarded, ok := bids.ForwardedBidValues.Get(key)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), forwarded)
 }
 
 func registerBidTopic(ctrl *gomock.Controller, gm *gossip.GossipManager, fc forkchoice.ForkChoiceStorageReader, clock eth_clock.EthereumClock, cfg *clparams.BeaconChainConfig, bids services.ExecutionPayloadBidService) {

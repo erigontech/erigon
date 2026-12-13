@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -20,12 +21,13 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	state2 "github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
@@ -70,33 +72,9 @@ func setupExecutionPayloadBidService(t *testing.T, ctrl *gomock.Controller) (
 	blsVerify = func(_ []byte, _ []byte, _ []byte) (bool, error) { return true, nil }
 	t.Cleanup(func() { blsVerify = prevBlsVerify })
 
-	validationStateCache := lru.NewWithTTL[bidValidationStateKey, *bidValidationStateEntry](
-		"bid_validation_states_test",
-		bidValidationStateCacheSize,
-		bidValidationStateCacheTTL(&beaconCfg),
-	)
-	parentExitsCache, err := lru.New[common.Hash, parentBuilderExitsResult](
-		"parent_builder_exit_requests_test",
-		parentBuilderExitsCacheSize,
-	)
-	require.NoError(t, err)
-
-	service := &executionPayloadBidService{
-		syncedDataManager: mockSyncedData,
-		forkchoiceStore:   fcMock,
-		ethClock:          ethClockMock,
-		beaconCfg:         &beaconCfg,
-		epbsPool:          epbsPool,
-		emitters:          beaconevents.NewEventEmitter(),
-		now: func() time.Time {
-			return ethClockMock.GetSlotTime(ethClockMock.GetCurrentSlot())
-		},
-		seenCache:            newSeenBidStore(),
-		validationStateCache: validationStateCache,
-		parentExitsCalls:     make(map[common.Hash]*parentBuilderExitsCall),
-		parentExitsCache:     parentExitsCache,
-		parentExitsWork:      make(chan struct{}, parentBuilderExitsMaxInFlight),
-	}
+	service := NewExecutionPayloadBidService(t.Context(), mockSyncedData, fcMock, ethClockMock, &beaconCfg,
+		epbsPool, beaconevents.NewEventEmitter(), nil).(*executionPayloadBidService)
+	service.now = func() time.Time { return ethClockMock.GetSlotTime(ethClockMock.GetCurrentSlot()) }
 
 	return service, mockSyncedData, ethClockMock, fcMock, epbsPool
 }
@@ -2273,8 +2251,34 @@ func TestBidOnHeadParentRequiresReorg(t *testing.T) {
 }
 
 func TestLocalProposerCanUseBidAboveForwardingLimit(t *testing.T) {
+	service, _ := setupLocalProposerBids(t)
+	msg := newTestSignedExecutionPayloadBid(100, 1, 5)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
+
+	checks := 0
+	blsVerify = func(_, _, _ []byte) (bool, error) {
+		checks++
+		return true, nil
+	}
+	for _, value := range []uint64{4, 5} {
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedExecutionPayloadBid(100, 1, value)), ErrIgnore)
+	}
+	require.Zero(t, checks, "an over-limit bid must improve the proposer's best to need a signature check")
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedExecutionPayloadBid(100, 2, 3)))
+	require.Equal(t, 1, checks)
+	key := pool.HighestBidKey{Slot: 100, ParentBlockHash: msg.Message.ParentBlockHash, ParentBlockRoot: msg.Message.ParentBlockRoot}
+	best, ok := service.epbsPool.GetHighestBid(key)
+	require.True(t, ok)
+	require.Equal(t, uint64(5), best.Message.Value)
+	forwarded, ok := service.epbsPool.ForwardedBidValues.Get(key)
+	require.True(t, ok)
+	require.Equal(t, uint64(3), forwarded)
+}
+
+func setupLocalProposerBids(t *testing.T) (*executionPayloadBidService, *forkchoice_mock.ForkChoiceStorageMock) {
+	t.Helper()
 	service, _, clock, fc, bids := setupExecutionPayloadBidService(t, gomock.NewController(t))
-	clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
+	service.now = func() time.Time { return clock.GetSlotTime(100) }
 	service.validators = validator_params.NewValidatorParams()
 	service.validators.AddAttachedValidator(99)
 	addPreferencesToPool(bids, 100)
@@ -2283,13 +2287,107 @@ func TestLocalProposerCanUseBidAboveForwardingLimit(t *testing.T) {
 	parent := fc.StateAtBlockRootVal[msg.Message.ParentBlockRoot]
 	parent.GetBuilders().Get(1).Balance = service.beaconCfg.MinDepositAmount + 10
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedExecutionPayloadBid(100, 1, 5)), ErrIgnore)
-	require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedExecutionPayloadBid(100, 2, 3)))
-	key := pool.HighestBidKey{Slot: 100, ParentBlockHash: msg.Message.ParentBlockHash, ParentBlockRoot: msg.Message.ParentBlockRoot}
-	best, ok := bids.GetHighestBid(key)
+	return service, fc
+}
+
+func TestLocalProposerPeerSignatureChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		verifyErr  error
+		wantChecks int
+	}{
+		{"signature mismatch", nil, 1},
+		{"malformed signature", bls.ErrDeserializeSignature, 1},
+		{"signature outside group", bls.ErrNotGroupSignature, 1},
+		{"unusable builder key", bls.ErrDeserializePublicKey, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _ := setupLocalProposerBids(t)
+			ctx := serviceinterface.WithGossipPeer(t.Context(), "relay")
+			checks := 0
+			blsVerify = func(_, _, _ []byte) (bool, error) {
+				checks++
+				if checks == 1 {
+					return false, tc.verifyErr
+				}
+				return true, nil
+			}
+			require.ErrorIs(t, service.ProcessMessage(ctx, nil, newTestSignedExecutionPayloadBid(100, 1, 2)), ErrIgnore)
+			require.Equal(t, 1, checks)
+			require.ErrorIs(t, service.ProcessMessage(ctx, nil, newTestSignedExecutionPayloadBid(100, 1, 3)), ErrIgnore)
+			require.Equal(t, tc.wantChecks, checks)
+		})
+	}
+}
+
+func TestLocalProposerPeerCanForwardBidsBelowLimitAndInNextSlot(t *testing.T) {
+	service, fc := setupLocalProposerBids(t)
+	ctx := serviceinterface.WithGossipPeer(t.Context(), "relay")
+	blsVerify = func(_, _, _ []byte) (bool, error) { return false, nil }
+	require.ErrorIs(t, service.ProcessMessage(ctx, nil, newTestSignedExecutionPayloadBid(100, 1, 2)), ErrIgnore)
+	blsVerify = func(_, _, _ []byte) (bool, error) { return true, nil }
+	require.NoError(t, service.ProcessMessage(ctx, nil, newTestSignedExecutionPayloadBid(100, 2, 3)))
+
+	service.now = func() time.Time { return service.ethClock.GetSlotTime(101) }
+	fc.Headers[fc.HeadVal].Slot = 100
+	addPreferencesToPool(service.epbsPool, 101)
+	require.NoError(t, service.ProcessMessage(ctx, nil, newTestSignedExecutionPayloadBid(101, 1, 1)))
+	next := newTestSignedExecutionPayloadBid(101, 1, 4)
+	require.ErrorIs(t, service.ProcessMessage(ctx, nil, next), ErrIgnore)
+	best, ok := service.epbsPool.GetHighestBid(highestBidKey(next.Message))
 	require.True(t, ok)
-	require.Equal(t, uint64(5), best.Message.Value)
-	forwarded, ok := bids.ForwardedBidValues.Get(key)
-	require.True(t, ok)
-	require.Equal(t, uint64(3), forwarded)
+	require.Same(t, next, best)
+}
+
+func TestLocalProposerQueuesOverLimitChecksPerPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstValid bool
+		expireSlot bool
+		wantChecks int32
+		wantBest   uint64
+	}{
+		{"bad signature stops queued checks", false, false, 2, 4},
+		{"valid bid lets the next bid compete", true, false, 3, 5},
+		{"bid window closes while waiting", true, true, 2, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _ := setupLocalProposerBids(t)
+			synctest.Test(t, func(t *testing.T) {
+				firstCheck, release := make(chan struct{}), make(chan struct{})
+				var checks atomic.Int32
+				blsVerify = func(_, _, _ []byte) (bool, error) {
+					if checks.Add(1) == 1 {
+						close(firstCheck)
+						<-release
+						return tc.firstValid, nil
+					}
+					return true, nil
+				}
+				firstPeer := serviceinterface.WithGossipPeer(t.Context(), "peer A")
+				results := make(chan error, 2)
+				go func() { results <- service.ProcessMessage(firstPeer, nil, newTestSignedExecutionPayloadBid(100, 1, 2)) }()
+				<-firstCheck
+				go func() { results <- service.ProcessMessage(firstPeer, nil, newTestSignedExecutionPayloadBid(100, 1, 5)) }()
+				synctest.Wait()
+				checksWhileWaiting := checks.Load()
+
+				otherPeer := serviceinterface.WithGossipPeer(t.Context(), "peer B")
+				otherBid := newTestSignedExecutionPayloadBid(100, 1, 4)
+				otherResult := service.ProcessMessage(otherPeer, nil, otherBid)
+				if tc.expireSlot {
+					service.now = func() time.Time { return service.ethClock.GetSlotTime(102) }
+				}
+				close(release)
+				require.ErrorIs(t, <-results, ErrIgnore)
+				require.ErrorIs(t, <-results, ErrIgnore)
+				require.ErrorIs(t, otherResult, ErrIgnore)
+				require.EqualValues(t, 1, checksWhileWaiting)
+				require.Equal(t, tc.wantChecks, checks.Load())
+				best, ok := service.epbsPool.GetHighestBid(highestBidKey(otherBid.Message))
+				require.True(t, ok)
+				require.Equal(t, tc.wantBest, best.Message.Value)
+			})
+		})
+	}
 }
