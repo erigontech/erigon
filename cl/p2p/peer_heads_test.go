@@ -143,3 +143,15 @@ func TestPeerHeadsNeedsSamplesFromHalfOfTheConnectedPeers(t *testing.T) {
 	h.Observe("b", headsEpoch, 200, true)
 	require.True(t, h.MostPeersAheadOf(slot), "2 samples among 4 connected peers")
 }
+
+func TestPeerHeadsIgnoresSamplesOfPeersThatAreNoLongerConnected(t *testing.T) {
+	const slot = 100
+	h, net := connectedHeads("a", "b", "c")
+	h.Observe("a", headsEpoch, 200, true)
+	h.Observe("b", headsEpoch, 200, true)
+	h.Observe("c", headsEpoch, 100, true)
+
+	net.connected["a"] = false
+	net.connected["b"] = false
+	require.False(t, h.MostPeersAheadOf(slot), "the disconnect notifications have not run yet")
+}

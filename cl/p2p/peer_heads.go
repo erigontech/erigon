@@ -77,8 +77,8 @@ func (h *PeerHeads) MostPeersAheadOf(slot uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sampled, ahead := 0, 0
-	for _, p := range h.peers {
-		if !p.sampled {
+	for pid, p := range h.peers {
+		if !p.sampled || h.net.Connectedness(pid) != network.Connected {
 			continue
 		}
 		sampled++
