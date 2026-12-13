@@ -622,24 +622,39 @@ ranges that are checked against the piece layer of the same root.
    independent of SHA-1 (G2).
 8. Extension to cocoon data (§8.5, §8.6): anchors per component, small and empty objects,
    and the CID form of a root.
-9. Whether auxiliary data should be vouched by quorum. The `auxiliary` section bundles two
-   independent properties: what a file is *for*, and how its authenticity is *established*.
+9. Auxiliary data and the standard set. The `auxiliary` section bundled two independent
+   properties: what a file is *for*, and how its authenticity is *established*.
    `chainTomlV2ToItems` skips the section, so an auxiliary entry reaches no items view and
    therefore never gets a vote — a consumer has only the deriver's word for it, which sits
    badly against "a visible file is a verified file".
 
-   Purpose and vouching are separate axes. Vouching follows **reproducibility**: a file any
-   voter can recompute from canonical inputs can be voted on, whatever it is for. The state
-   indices that serve RPC — `logaddrs`, `logtopics`, `tracesfrom`, `tracesto`, and the `rcache`
-   fat receipts — are auxiliary in this section's exact sense (derived, not chain data, not
-   needed to validate the chain) *and* reproducible from execution over a step range. Nothing
-   stops a quorum vouching for them. `Provenance` is the path for derived data that cannot be
-   recomputed — a third-party extract from a tool we do not run — so it is an additional
-   mechanism, not a substitute for the vote.
+   The state files that serve RPC — `logaddrs`, `logtopics`, `tracesfrom`, `tracesto` and the
+   `rcache` fat receipts — are auxiliary in this section's exact sense: derived, not chain data,
+   not needed to validate the chain. They exist to answer queries. But they are part of the
+   **standard set** this producer emits, which `statecfg.SchemeMinSupportedVersions` enumerates
+   alongside the domains and block types, and **a standard-set file's root of trust is the
+   chain's, the same as a domain's**. The ordinary quorum vouches for them; nothing about
+   serving RPC rather than consensus changes who is trusted to produce them.
 
-   What auxiliary-ness does legitimately decide is whether a consumer **needs** the file: a node
-   that does not serve `eth_getLogs` has no use for `logaddrs`. That belongs on the residency
-   axis, where absence gates nothing, rather than on the vouching axis.
+   A root of trust per file is what derived data *outside* the standard set needs — an analytics
+   extract from a tool we do not run, where `Provenance` names a deriver the consumer decides
+   about separately. That is what this section is for, and it is why the section exists apart
+   from a flag on an existing entry.
+
+   The two axes are therefore:
+
+   - **Trust** — the chain's root for the standard set, a per-file root for anything outside it.
+   - **Need** — whether this node downloads the file at all, which is **local config**. A node
+     that does not answer `eth_getLogs` has no use for `logaddrs`, and that is its own decision,
+     not the producer's and not the offer's.
+
+   Open: the need declaration. `kvcfg.PersistReceipts` is the pattern — persisted in the datadir,
+   `EnsureNotChanged` refusing a silent change, because the files are already on disk. It covers
+   `rcache`. The four indices have no equivalent: `Enabled: true` is hard-coded in the schema with
+   no flag and no prune mode, so making them node-local-optional is a new capability rather than a
+   gate fix. Until it exists the phase-1 gate follows the peer's offer, which is wrong in both
+   directions — it waits for files this node will never query, and raises no gate at all for a
+   role this node does need but no peer offered.
 
 ---
 
