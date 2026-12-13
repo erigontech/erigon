@@ -427,3 +427,57 @@ func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	cmd, _ := RootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
 }
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	listening := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- StartRpcServerWithJwtAuthentication(ctx, cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("listening was not signalled")
+	}
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing.T) {
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              busy.Addr().(*net.TCPAddr).Port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	listening := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
+	}()
+
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("listening was not signalled after a failed start")
+	}
+	require.Error(t, <-done)
+}
