@@ -101,6 +101,14 @@ Two consequences for any code that fills a gap from suppliers:
   a peer that has no layout to spell. Decide coverage on the offer, and name
   the file where this node keeps it; decide on the spelling and the coverage
   map is short by everything the other spelling holds.
+- **A stale holding does not cover itself.** A primary and its accessors are
+  built together, so a member whose generation has moved leaves the rest of
+  its coordinate behind, and the whole coordinate has to be taken again.
+  Holding is the question coverage answers, so the holding under judgement
+  answers it in its own favour: the range it occupies reports the coordinate
+  already covered and the re-acquisition is skipped. Only the generation
+  judgement withdraws coverage — absent one, a holding stands, or every
+  disagreeing supplier would order a refetch.
 
 
 ## Identity and location
@@ -137,6 +145,13 @@ Two consequences, and both have cost a defect:
   directory, so a check keyed on `history/` drops every supplier that spells
   the coordinate the other way, and a peer-fill branch keyed on it is
   unreachable however much a peer offers.
+- **The axis comes off the same table as the location.** A name's numbers are
+  a step range in the state tree and a block range outside it, and the layout
+  already knows which tree it is. Read that from a registry of the roles this
+  build names instead and the readings disagree inside one tree: the roles a
+  build does not name are placed and unnamed at once — an optional domain, the
+  standalone inverted indices, another build's domain — so each of their files
+  acquires the other tree's coordinate.
 
 A total layout is what makes the identity a key: two files that share one
 identity are placed in one tree, so they are the same file. While the layout

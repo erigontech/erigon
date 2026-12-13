@@ -18,7 +18,6 @@ package harness
 
 import (
 	"crypto/sha1" //nolint:gosec // info-hash placeholder; not a cryptographic primitive
-	"fmt"
 
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
@@ -65,7 +64,7 @@ func (p *FakePeer) Seed(f *Fixture) {
 
 func (p *FakePeer) assignAndRegister(e *snapshot.FileEntry) {
 	if e.TorrentHash == ([20]byte{}) {
-		e.TorrentHash = deterministicHash(p.ID, e.Name)
+		e.TorrentHash = deterministicHash(e.Name)
 	}
 	p.coord.register(e.TorrentHash, e.Name, e.Size)
 }
@@ -84,10 +83,11 @@ func (p *FakePeer) AnnounceTo(target *Node) {
 	})
 }
 
-// deterministicHash makes a stable fake info-hash from (peer ID, file name).
-// Collisions are vanishingly unlikely within a test's namespace. The hash
-// function choice is irrelevant since SimulatedTransport looks it up in a
-// map — no cryptographic properties are relied upon.
-func deterministicHash(peerID, fileName string) [20]byte {
-	return sha1.Sum([]byte(fmt.Sprintf("%s:%s", peerID, fileName))) //nolint:gosec
+// deterministicHash makes a stable fake info-hash from the file name. An
+// info-hash follows the content, so two peers seeding one file advertise the
+// same one — keying it per peer would make every multi-peer scenario look
+// like a generation divergence. The hash function choice is irrelevant since
+// SimulatedTransport looks it up in a map.
+func deterministicHash(fileName string) [20]byte {
+	return sha1.Sum([]byte(fileName)) //nolint:gosec
 }

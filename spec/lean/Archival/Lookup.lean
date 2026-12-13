@@ -251,4 +251,49 @@ theorem one_set_lets_the_fill_satisfy_the_gate
   simp
   exact Or.inr hx
 
+/-- An axis reading is layout-derived when names the layout places alike are
+    read alike. -/
+def derivedFromLayout (L : Layout) (A : Nat → Option Nat) : Prop :=
+  ∀ n m, L n = L m → A n = A m
+
+/-- **The layout is its own axis.** Reading how to interpret a name's numbers
+    off the same table that places the name makes the reading one per tree by
+    construction, with no second table to drift from the first. -/
+theorem the_layout_is_its_own_axis (L : Layout) : derivedFromLayout L L :=
+  fun _ _ h => h
+
+/-- **An axis read off the registry splits one tree.** A registry of the roles
+    this build names is coarser than the layout: files the layout puts in one
+    tree disagree on it, because a role another build produces is placed and
+    unnamed at once. An axis taken from it therefore reads two names in one tree
+    two ways, and the unnamed one acquires the other tree's coordinate. -/
+theorem an_axis_read_off_the_registry_splits_one_tree :
+    ∃ (L : Layout) (R A : Nat → Nat),
+      L 0 = L 1 ∧ R 0 ≠ R 1 ∧ (∀ a b, R a = R b → A a = A b) ∧ A 0 ≠ A 1 :=
+  ⟨fun _ => some 0, id, id, rfl, by decide, fun _ _ h => h, by decide⟩
+
+/-- What the node holds, by name. -/
+abbrev Held := Nat → Bool
+
+/-- What re-acquisition is owed: a name is covered when it is held at the
+    generation the swarm serves. -/
+def coveredNow (held stale : Held) (n : Nat) : Bool := held n && !stale n
+
+/-- **A stale holding does not cover itself.** Judging a holding to be at the
+    wrong generation and then counting it as coverage answers "we have this" for
+    the one file that judgement says we do not, so the re-acquisition it was
+    meant to order never happens. -/
+theorem a_stale_holding_does_not_cover_itself
+    (held stale : Held) (n : Nat) (hs : stale n = true) :
+    coveredNow held stale n = false := by
+  simp [coveredNow, hs]
+
+/-- **A settled holding still covers.** The converse, so the rule cannot be met
+    by re-acquiring everything: only the generation judgement withdraws
+    coverage, and absent one the holding stands. -/
+theorem a_settled_holding_still_covers
+    (held stale : Held) (n : Nat) (hh : held n = true) (hs : stale n = false) :
+    coveredNow held stale n = true := by
+  simp [coveredNow, hh, hs]
+
 end Archival

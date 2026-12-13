@@ -129,11 +129,12 @@ func PopulateFromName(entry *FileEntry) bool {
 		}
 	}
 
-	// State files (have a Domain, derived from typeString). Step-named
-	// files (v < TxNumNamingPivot) carry step indices; v4.0+ files carry
-	// raw txNums and are cut mid-step, so they get an exact txNum range and
+	// State files, identified by where the layout puts them rather than
+	// by whether the Domain lookup placed the role. Step-named files
+	// (v < TxNumNamingPivot) carry step indices; v4.0+ files carry raw
+	// txNums and are cut mid-step, so they get an exact txNum range and
 	// no step range.
-	if entry.Domain != "" {
+	if isStateTreeName(entry.Name) {
 		if info.To == 0 {
 			return populated
 		}
@@ -153,8 +154,8 @@ func PopulateFromName(entry *FileEntry) bool {
 		return populated
 	}
 
-	// Block files (no Domain, but parser succeeded with non-zero
-	// range): populate the BLOCK axis. snaptype's parser yields
+	// Block files (parser succeeded with a non-zero range outside the
+	// state tree): populate the BLOCK axis. snaptype's parser yields
 	// block units (multiplied ×1000 internally) for these.
 	// FromStep/ToStep stay zero — explicitly "step unknown" until a
 	// commitment binding establishes it.
@@ -238,6 +239,13 @@ func RelPathForName(name string) string {
 	return filepath.Join(sub, name)
 }
 
+const (
+	subdirDomain   = "domain"
+	subdirHistory  = "history"
+	subdirIdx      = "idx"
+	subdirAccessor = "accessor"
+)
+
 // SubdirForName returns the subdirectory (relative to snap-dir) where
 // a snapshot file with the given basename lives. "" means top-level.
 //
@@ -261,14 +269,14 @@ func SubdirForName(name string) string {
 		strings.HasSuffix(name, ".kvi"),
 		strings.HasSuffix(name, ".kvei"),
 		strings.HasSuffix(name, ".bt"):
-		return "domain"
+		return subdirDomain
 	case strings.HasSuffix(name, ".v"):
-		return "history"
+		return subdirHistory
 	case strings.HasSuffix(name, ".ef"):
-		return "idx"
+		return subdirIdx
 	case strings.HasSuffix(name, ".vi"),
 		strings.HasSuffix(name, ".efi"):
-		return "accessor"
+		return subdirAccessor
 	case strings.HasSuffix(name, ".seg"),
 		strings.HasSuffix(name, ".idx"):
 		if isConsensusStateName(name) {
@@ -278,6 +286,18 @@ func SubdirForName(name string) string {
 	default:
 		return ""
 	}
+}
+
+// isStateTreeName reports whether the name's extension places it in the
+// state tree, where the range in the name is a step range. A role this
+// build does not register is still a state file, so the axis follows the
+// layout table and not the Domain lookup.
+func isStateTreeName(name string) bool {
+	switch SubdirForName(name) {
+	case subdirDomain, subdirHistory, subdirIdx, subdirAccessor:
+		return true
+	}
+	return false
 }
 
 // consensusStateRoles holds the role token of every consensus state file.

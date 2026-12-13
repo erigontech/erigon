@@ -1144,8 +1144,11 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 			continue
 		}
 		role := fileRole(entry.Name)
-		if o.coverageForRoleLocked(domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
-			o.insideHeldBlockFile(entry) {
+		// A stale coordinate supplies its own coverage, so the range has
+		// to be asked only once the generation is settled.
+		if !coordinateIsStale(stale, entry.Name) &&
+			(o.coverageForRoleLocked(domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
+				o.insideHeldBlockFile(entry)) {
 			// Subsumed by a larger merged sibling already scheduled (or
 			// locally present). Do not gate on this entry — it won't be
 			// fetched and won't be indexed.

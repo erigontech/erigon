@@ -63,7 +63,7 @@ func (p *InprocPeer) Seed(f *Fixture) {
 
 func (p *InprocPeer) assignAndRegister(e *snapshot.FileEntry) {
 	if e.TorrentHash == ([20]byte{}) {
-		e.TorrentHash = deterministicHash(p.ID, e.Name)
+		e.TorrentHash = deterministicHash(e.Name)
 	}
 	p.coord.register(e.TorrentHash, e.Name, e.Size)
 }

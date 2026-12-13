@@ -35,8 +35,14 @@ import (
 var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
 var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
 var _ = traced.Lookup_accounts
+var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
 var _ = traced.Lookup_an_unplaced_name_does_not_determine_its_location
+var _ = traced.Lookup_derivedFromLayout
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
+var _ = traced.Lookup_the_layout_is_its_own_axis
+
+// Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
+var _ = PopulateFromName
 
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = SubdirForName
@@ -46,6 +52,9 @@ var _ = fileKey
 
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = isConsensusStateName
+
+// Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
+var _ = isStateTreeName
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = replaceOrAppend

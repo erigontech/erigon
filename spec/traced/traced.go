@@ -1185,6 +1185,27 @@ var StorageConsumerRetention = Translation{
 	},
 }
 
+// FlowStaleCoordinates is the recorded translation of 3 rules into
+// node/components/storage/flow/atomic_set.go, staleCoordinates.
+//
+// Rules carried:
+//   - Lookup.a_settled_holding_still_covers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
+//
+// Code hash e9a41fc4004eaa80; a test runs it.
+var FlowStaleCoordinates = Translation{
+	File:     "node/components/storage/flow/atomic_set.go",
+	Decl:     "staleCoordinates",
+	Hash:     "e9a41fc4004eaa80",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_settled_holding_still_covers,
+		Lookup_a_stale_holding_does_not_cover_itself,
+		Lookup_coveredNow,
+	},
+}
+
 // FlowOrchestratorCatalogueEntries is the recorded translation of 4 rules
 // into node/components/storage/flow/orchestrator.go,
 // Orchestrator.CatalogueEntries.
@@ -1258,6 +1279,28 @@ var FlowOrchestratorWants = Translation{
 		Retention_an_offer_does_not_widen_read_retention,
 		Retention_fetchable,
 		Retention_narrowing_the_fetch_keeps_every_readable_member,
+	},
+}
+
+// FlowOrchestratorRequestGapsFor is the recorded translation of 3 rules
+// into node/components/storage/flow/orchestrator.go,
+// Orchestrator.requestGapsFor.
+//
+// Rules carried:
+//   - Lookup.a_settled_holding_still_covers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 20c0debecb90319a; a test runs it.
+var FlowOrchestratorRequestGapsFor = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.requestGapsFor",
+	Hash:     "20c0debecb90319a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_settled_holding_still_covers,
+		Lookup_a_stale_holding_does_not_cover_itself,
+		Lookup_coveredNow,
 	},
 }
 
@@ -1465,6 +1508,29 @@ var SnapshotReplaceOrAppend = Translation{
 	},
 }
 
+// SnapshotPopulateFromName is the recorded translation of 3 rules into
+// node/components/storage/snapshot/metadata.go, PopulateFromName.
+//
+// Rules carried:
+//   - Lookup.an_axis_read_off_the_registry_splits_one_tree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.derivedFromLayout, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_layout_is_its_own_axis, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.PopulateFromName].
+//
+// Code hash cbdac94afcae7db5; a test runs it.
+var SnapshotPopulateFromName = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "PopulateFromName",
+	Hash:     "cbdac94afcae7db5",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_an_axis_read_off_the_registry_splits_one_tree,
+		Lookup_derivedFromLayout,
+		Lookup_the_layout_is_its_own_axis,
+	},
+}
+
 // SnapshotSubdirForName is the recorded translation of 4 rules into
 // node/components/storage/snapshot/metadata.go, SubdirForName.
 //
@@ -1476,11 +1542,11 @@ var SnapshotReplaceOrAppend = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.SubdirForName].
 //
-// Code hash ada3cca2744a8241; a test runs it.
+// Code hash 9bdcf6291f3578a9; a test runs it.
 var SnapshotSubdirForName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "SubdirForName",
-	Hash:     "ada3cca2744a8241",
+	Hash:     "9bdcf6291f3578a9",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_shared_feature_cannot_decide_the_tree,
@@ -1510,5 +1576,26 @@ var SnapshotIsConsensusStateName = Translation{
 		Lookup_a_total_layout_makes_the_identity_determine_the_location,
 		Lookup_accounts,
 		Lookup_an_unplaced_name_does_not_determine_its_location,
+	},
+}
+
+// SnapshotIsStateTreeName is the recorded translation of 3 rules into
+// node/components/storage/snapshot/metadata.go, isStateTreeName.
+//
+// Rules carried:
+//   - Lookup.an_axis_read_off_the_registry_splits_one_tree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.derivedFromLayout, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_layout_is_its_own_axis, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 17bd34cf312a3f81; a test runs it.
+var SnapshotIsStateTreeName = Translation{
+	File:     "node/components/storage/snapshot/metadata.go",
+	Decl:     "isStateTreeName",
+	Hash:     "17bd34cf312a3f81",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_an_axis_read_off_the_registry_splits_one_tree,
+		Lookup_derivedFromLayout,
+		Lookup_the_layout_is_its_own_axis,
 	},
 }

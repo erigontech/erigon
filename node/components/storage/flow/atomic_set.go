@@ -30,8 +30,8 @@ import (
 // file by name says nothing about which generation it came from, which is what
 // lets an accessor built from one primary end up paired with another.
 //
-// Entries that are not held, or that carry no hash, say nothing about
-// generations and are left to the ordinary coverage path.
+// Entries that are not held, and entries on either side that carry no hash,
+// say nothing about generations and are left to the ordinary coverage path.
 func staleCoordinates(peerEntries []*snapshot.FileEntry, held map[string][20]byte) map[snapshot.Coordinate]struct{} {
 	heldByLeaf := make(map[string][20]byte, len(held))
 	for name, hash := range held {
@@ -43,7 +43,7 @@ func staleCoordinates(peerEntries []*snapshot.FileEntry, held map[string][20]byt
 			continue
 		}
 		heldHash, ok := heldByLeaf[path.Base(entry.Name)]
-		if !ok || heldHash == entry.TorrentHash {
+		if !ok || heldHash == ([20]byte{}) || heldHash == entry.TorrentHash {
 			continue
 		}
 		coord, ok := snapshot.CoordinateOf(entry.Name)

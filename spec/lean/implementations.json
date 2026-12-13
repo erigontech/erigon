@@ -611,6 +611,17 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/flow/atomic_set.go",
+    "decl": "staleCoordinates",
+    "rules": [
+      "Lookup.a_settled_holding_still_covers",
+      "Lookup.a_stale_holding_does_not_cover_itself",
+      "Lookup.coveredNow"
+    ],
+    "hash": "e9a41fc4004eaa80",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/flow/orchestrator.go",
     "decl": "Orchestrator.CatalogueEntries",
     "rules": [
@@ -644,6 +655,17 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "a74af4237c74e76d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.requestGapsFor",
+    "rules": [
+      "Lookup.a_settled_holding_still_covers",
+      "Lookup.a_stale_holding_does_not_cover_itself",
+      "Lookup.coveredNow"
+    ],
+    "hash": "20c0debecb90319a",
     "evidence": "exercised"
   },
   {
@@ -752,6 +774,17 @@
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "PopulateFromName",
+    "rules": [
+      "Lookup.an_axis_read_off_the_registry_splits_one_tree",
+      "Lookup.derivedFromLayout",
+      "Lookup.the_layout_is_its_own_axis"
+    ],
+    "hash": "cbdac94afcae7db5",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
     "decl": "SubdirForName",
     "rules": [
       "Lookup.a_shared_feature_cannot_decide_the_tree",
@@ -759,7 +792,7 @@
       "Lookup.accounts",
       "Lookup.an_unplaced_name_does_not_determine_its_location"
     ],
-    "hash": "ada3cca2744a8241",
+    "hash": "9bdcf6291f3578a9",
     "evidence": "exercised"
   },
   {
@@ -772,6 +805,17 @@
       "Lookup.an_unplaced_name_does_not_determine_its_location"
     ],
     "hash": "77242c37c84b9373",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/metadata.go",
+    "decl": "isStateTreeName",
+    "rules": [
+      "Lookup.an_axis_read_off_the_registry_splits_one_tree",
+      "Lookup.derivedFromLayout",
+      "Lookup.the_layout_is_its_own_axis"
+    ],
+    "hash": "17bd34cf312a3f81",
     "evidence": "exercised"
   }
 ]

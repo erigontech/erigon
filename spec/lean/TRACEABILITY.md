@@ -364,6 +364,8 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 | `Lookup.placing_at_the_boundary_makes_the_checks_agree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/inventory.go` `fileKey`, `replaceOrAppend` | `Inventory.AddFile` ← disk scan, bootstrap, the retire wire | **full** |
 | `Lookup.accounts`, `Lookup.a_total_layout_makes_the_identity_determine_the_location`, `Lookup.an_unplaced_name_does_not_determine_its_location`, `Lookup.a_shared_feature_cannot_decide_the_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `SubdirForName`, `isConsensusStateName` | `RelPathForName` / `PathForName` ← stat, seed, download request, delete | **full** |
 | `Lookup.gatePasses`, `Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names`, `Lookup.one_set_lets_the_fill_satisfy_the_gate` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `findContiguityHoles`, `findStarvedCoverage` | `Provider.Unwind` ← `SetHead` mode B | **full** |
+| `Lookup.derivedFromLayout`, `Lookup.the_layout_is_its_own_axis`, `Lookup.an_axis_read_off_the_registry_splits_one_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `isStateTreeName`, `PopulateFromName` | `Inventory.AddFile` ← disk scan, bootstrap, the manifest converter | **full** |
+| `Lookup.coveredNow`, `Lookup.a_stale_holding_does_not_cover_itself`, `Lookup.a_settled_holding_still_covers` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/flow/atomic_set.go` `staleCoordinates`; `node/components/storage/flow/orchestrator.go` `Orchestrator.requestGapsFor` | `PeerManifestReceived` → `DownloadRequested` | **full** |
 | `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
 
 Identity and location are the pair the spelling rules are about. The
@@ -380,6 +382,23 @@ spelling one file differently never aggregate. Quorum 1 masks it: the first
 observation promotes whatever spelling arrived, so nothing is ever dropped and
 no run has shown it. The helpers it would need live above `db/`, so placing
 belongs at the manifest ingress rather than inside the view.
+
+The axis rule is the layout rule applied to the numbers. Ten state roles reach
+an archive publisher's trees and this package names five of them, so rcache,
+the four standalone inverted indices and any role another build produces were
+placed correctly and read as block files, each one acquiring a block range from
+its step numbers. The placement already carried the answer; asking the registry
+instead was asking a coarser question. Measured on a hoodi archive tree: 92 of
+its 552 state files.
+
+Generation and coverage are the same mistake in the acquisition. A coordinate
+whose members are held at mixed generations has to be taken again as a whole,
+and the code says so at the point it compares hashes — then asks the range
+whether the coordinate is covered, and the stale holding supplies the coverage
+that excuses leaving it stale. It had never fired for any named domain. The
+symmetric half is that an unknown generation is not a wrong one: a holding with
+no hash recorded says nothing, and treating it as a mismatch orders a refetch
+of everything a node did not learn an infohash for.
 
 The spelling rules are the same defect's other half. Every name in the
 candidate set is used as a path downstream — the on-disk check, the download
