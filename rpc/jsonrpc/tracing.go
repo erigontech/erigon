@@ -165,7 +165,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			return err
 		}
 		ibs.SetTxContext(blockCtx.BlockNumber, firstTxIndex+txnIndex)
-		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, precompiles)
+		usage, txnErr := api.writeTxnTrace(ctx, stream, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, precompiles)
 		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 		gasUsed.BlockState += usage.BlockStateGasUsed
 
@@ -173,6 +173,10 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		// transaction starts with its own storage originals, journal and refunds.
 		if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
 			return err
+		}
+		// A transaction stopped at its timeout leaves its state changes partial, so the rest are not traced.
+		if errors.Is(txnErr, transactions.ErrTraceTimeout) || ctx.Err() != nil {
+			return txnErr
 		}
 
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
@@ -186,16 +190,17 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 }
 
 // writeTxnTrace writes the {txHash, result} object of the txn at txnIndex and returns its gas.
-// A transaction's error is answered inside its own object; the block trace goes on.
+// A transaction's error is answered inside its own object and returned.
 func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ibs *state.IntraBlockState,
 	blockCtx evmtypes.BlockContext, rules *chain.Rules, signer *types.Signer, config *tracersConfig.TraceConfig, chainConfig *chain.Config,
 	precompiles vm.PrecompiledContracts,
-) (usage mdgas.TxnGasUsage) {
+) (mdgas.TxnGasUsage, error) {
+	var usage mdgas.TxnGasUsage
 	txn := block.Transactions()[txnIndex]
 	txnHash := txn.Hash()
 	s.WriteObjectStart()
 	ethjson.Data(s, "txHash", txnHash[:])
-	_ = rpc.WriteFieldOrError(s, "result", func(s *jsonstream.Stream) error {
+	err := rpc.WriteFieldOrError(s, "result", func(s *jsonstream.Stream) error {
 		msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 		if err != nil {
 			return fmt.Errorf("convert transaction %s to message: %w", txnHash, err)
@@ -210,7 +215,7 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 		return err
 	})
 	s.WriteObjectEnd()
-	return usage
+	return usage, err
 }
 
 // canTraceTxnsInParallel reports whether config lets every txn be traced on the canonical
