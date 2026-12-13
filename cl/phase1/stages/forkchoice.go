@@ -770,10 +770,9 @@ var workingPreCacheNextShuffledValidatorSet atomic.Bool
 var runPreCacheWorker = func(work func()) { go work() }
 
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
-	if cfg.beaconCfg.MaxSeedLookahead == 0 || workingPreCacheNextShuffledValidatorSet.Load() {
+	if cfg.beaconCfg.MaxSeedLookahead == 0 || !workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true) {
 		return
 	}
-	workingPreCacheNextShuffledValidatorSet.Store(true)
 	currentEpoch := state.Epoch(b)
 	beaconConfig := cfg.beaconCfg
 
