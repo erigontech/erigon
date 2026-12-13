@@ -1179,9 +1179,7 @@ func waitForSelectedHeadEnvelope(
 			}
 			if err := store.OnExecutionPayload(pollCtx, envelope, true, validatePayload); err != nil {
 				log.Debug("[chainTipSync] failed to apply selected head envelope", "headRoot", headRoot, "err", err)
-				if hooks.ban != nil {
-					banEnvelopePeerForBadSignature(pollCtx, hooks.ban, servedBy, headRoot, err)
-				}
+				banEnvelopePeerForBadSignature(pollCtx, hooks.ban, servedBy, headRoot, err)
 			}
 		}()
 	}

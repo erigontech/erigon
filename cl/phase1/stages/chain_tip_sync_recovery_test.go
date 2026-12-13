@@ -946,14 +946,19 @@ func newChainTipBatchEnvelopeRPC(t *testing.T, cfg *clparams.BeaconChainConfig, 
 	return rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock), sentinel
 }
 
-func encodeEnvelopeResponse(t *testing.T, cfg *clparams.BeaconChainConfig, envelope *cltypes.SignedExecutionPayloadEnvelope) []byte {
+func encodeEnvelopeResponse(t *testing.T, cfg *clparams.BeaconChainConfig, envelopes ...*cltypes.SignedExecutionPayloadEnvelope) []byte {
 	t.Helper()
 
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
 	require.NoError(t, err)
 	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+	for i, envelope := range envelopes {
+		if i > 0 {
+			require.NoError(t, response.WriteByte(0))
+		}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+	}
 	return response.Bytes()
 }
 

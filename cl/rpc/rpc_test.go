@@ -120,6 +120,7 @@ func TestBanPeerForInvalidDataBoundsContext(t *testing.T) {
 	client.BanPeerForInvalidData(t.Context(), "peer")
 	require.True(t, sentinel.hasDeadline)
 	require.False(t, sentinel.deadline.Before(before))
+	require.False(t, sentinel.deadline.After(time.Now().Add(reqRespFallbackTimeout)))
 
 	deadline := time.Now().Add(time.Hour)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)

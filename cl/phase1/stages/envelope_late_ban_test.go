@@ -1,11 +1,11 @@
 package stages
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -15,10 +15,8 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network "github.com/erigontech/erigon/cl/phase1/network"
-	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -47,21 +45,6 @@ func withBadSignature(t *testing.T, cfg *clparams.BeaconChainConfig, graph *chai
 		signAnchorEnvelope(t, graph.parentState, key, bad, bad.Message.Payload.SlotNumber)
 	}
 	return bad
-}
-
-func encodeEnvelopeResponses(t *testing.T, cfg *clparams.BeaconChainConfig, envelopes ...*cltypes.SignedExecutionPayloadEnvelope) []byte {
-	t.Helper()
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
-	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
-	require.NoError(t, err)
-	var response bytes.Buffer
-	for i, envelope := range envelopes {
-		if i > 0 {
-			require.NoError(t, response.WriteByte(0))
-		}
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
-	}
-	return response.Bytes()
 }
 
 func TestMergeFetchedEnvelopesKeepsFirstAttribution(t *testing.T) {
@@ -151,7 +134,7 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 	for _, kind := range []badSignatureKind{malformedSignature, wrongKeySignature} {
 		t.Run(string(kind), func(t *testing.T) {
 			b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
-				return [][]byte{encodeEnvelopeResponses(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, kind))}
+				return [][]byte{encodeEnvelopeResponse(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, kind))}
 			})
 			b.run(t, b.children[0])
 			require.Equal(t, []string{"envelope-peer"}, b.sentinel.banCalls())
@@ -161,7 +144,7 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 	t.Run("stored envelope", func(t *testing.T) {
 		b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
 			b.graph.envelopes[b.parentRoot] = withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature)
-			return [][]byte{encodeEnvelopeResponses(t, b.cfg.beaconCfg, b.valid)}
+			return [][]byte{encodeEnvelopeResponse(t, b.cfg.beaconCfg, b.valid)}
 		})
 		b.run(t, b.children[0])
 		require.Empty(t, b.sentinel.banCalls())
@@ -176,7 +159,7 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
-				return [][]byte{encodeEnvelopeResponses(t, b.cfg.beaconCfg, b.valid)}
+				return [][]byte{encodeEnvelopeResponse(t, b.cfg.beaconCfg, b.valid)}
 			})
 			tc.setup(b.graph)
 			b.run(t, b.children[0])
@@ -187,7 +170,7 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 
 	t.Run("shared parent", func(t *testing.T) {
 		b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
-			return [][]byte{encodeEnvelopeResponses(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature))}
+			return [][]byte{encodeEnvelopeResponse(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature))}
 		})
 		b.run(t, b.children...)
 		require.Equal(t, []string{"envelope-peer"}, b.sentinel.banCalls())
@@ -197,8 +180,8 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 		b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
 			mismatched := mismatchedEnvelope(t, b.cfg.beaconCfg, b.valid)
 			return [][]byte{
-				encodeEnvelopeResponses(t, b.cfg.beaconCfg, mismatched),
-				encodeEnvelopeResponses(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature)),
+				encodeEnvelopeResponse(t, b.cfg.beaconCfg, mismatched),
+				encodeEnvelopeResponse(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature)),
 			}
 		})
 		b.run(t, b.children...)
@@ -246,7 +229,7 @@ func (f *fetchAndApplyFixture) serve(t *testing.T, responses ...[]*cltypes.Signe
 	t.Helper()
 	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, f.cfg.beaconCfg, f.valid[common.Hash(f.roots[0])])
 	for _, envelopes := range responses {
-		sentinel.responses = append(sentinel.responses, encodeEnvelopeResponses(t, f.cfg.beaconCfg, envelopes...))
+		sentinel.responses = append(sentinel.responses, encodeEnvelopeResponse(t, f.cfg.beaconCfg, envelopes...))
 	}
 	f.cfg.rpc = peerRPC
 	f.sentinel = sentinel
@@ -364,19 +347,35 @@ func TestProcessDownloadedBlockBatchesNamesEnvelopeWithBadSignature(t *testing.T
 }
 
 func TestChainTipSyncSelectedHeadBansPeerServingBadSignatureOnce(t *testing.T) {
-	f := newFetchAndApplyFixture(t, 0)
-	headRoot := common.Hash(f.roots[0])
-	headBlock := f.graph.parents[headRoot]
-	f.serve(t,
-		[]*cltypes.SignedExecutionPayloadEnvelope{mismatchedEnvelope(t, f.cfg.beaconCfg, f.valid[headRoot])},
-		[]*cltypes.SignedExecutionPayloadEnvelope{withBadSignature(t, f.cfg.beaconCfg, f.graph, f.valid[headRoot], wrongKeySignature)},
-	)
-	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
-	defer cancel()
+	for _, tc := range []struct {
+		name      string
+		duplicate bool
+	}{
+		{name: "bad signature"},
+		{name: "rejected duplicate then bad signature", duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFetchAndApplyFixture(t, 0)
+				headRoot := common.Hash(f.roots[0])
+				headBlock := f.graph.parents[headRoot]
+				responses := [][]*cltypes.SignedExecutionPayloadEnvelope{
+					{withBadSignature(t, f.cfg.beaconCfg, f.graph, f.valid[headRoot], wrongKeySignature)},
+				}
+				if tc.duplicate {
+					responses = append([][]*cltypes.SignedExecutionPayloadEnvelope{{mismatchedEnvelope(t, f.cfg.beaconCfg, f.valid[headRoot])}}, responses...)
+				}
+				f.serve(t, responses...)
+				ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+				defer cancel()
 
-	_ = chainTipSync(ctx, log.Root(), f.cfg, Args{seenSlot: headBlock.Block.Slot, targetSlot: headBlock.Block.Slot})
+				_ = chainTipSync(ctx, log.Root(), f.cfg, Args{seenSlot: headBlock.Block.Slot, targetSlot: headBlock.Block.Slot})
+				synctest.Wait()
 
-	require.Equal(t, []string{"envelope-peer"}, f.sentinel.banCalls())
+				require.Equal(t, []string{"envelope-peer"}, f.sentinel.banCalls())
+			})
+		})
+	}
 }
 
 func TestChainTipBatchBansPeerServingBadSignatureForCheckedChild(t *testing.T) {
@@ -391,9 +390,9 @@ func TestChainTipBatchBansPeerServingBadSignatureForCheckedChild(t *testing.T) {
 			f := newEnvelopeGateFixture(t, true)
 			f.sign(t, f.full)
 			bad := withBadSignature(t, f.cfg.beaconCfg, f.graph, f.envelope, wrongKeySignature)
-			responses := [][]byte{encodeEnvelopeResponses(t, f.cfg.beaconCfg, bad)}
+			responses := [][]byte{encodeEnvelopeResponse(t, f.cfg.beaconCfg, bad)}
 			if tc.duplicate {
-				responses = append([][]byte{encodeEnvelopeResponses(t, f.cfg.beaconCfg, mismatchedEnvelope(t, f.cfg.beaconCfg, f.envelope))}, responses...)
+				responses = append([][]byte{encodeEnvelopeResponse(t, f.cfg.beaconCfg, mismatchedEnvelope(t, f.cfg.beaconCfg, f.envelope))}, responses...)
 			}
 			f.sentinel.responses = responses
 
