@@ -25,7 +25,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -145,7 +144,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	}
 	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
+	if evm.callTracingEnabled() {
+		tracer := evm.config.Tracer
 		// Native proofs, default approvals and early failures can finish without entering an EVM call.
 		defer func() {
 			if entered {
@@ -305,8 +305,7 @@ func proofCallData(data []byte, signingHash func() common.Hash) []byte {
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
 	var output []byte
 	var left mdgas.MdGas
-	tracer := evm.Config().Tracer
-	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
+	if evm.callTracingEnabled() {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
 			evm.traceFrameGasBurn(left, mdgas.MdGas{}, err)

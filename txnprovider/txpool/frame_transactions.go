@@ -165,12 +165,9 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	if err := protocol.ValidateFrameTransactionPrefix(frame); err != nil {
 		return txpoolcfg.InvalidFrame
 	}
-	if err := frame.Validate(); err != nil {
-		return txpoolcfg.InvalidFrame
-	}
-	_, _, limits, err := frame.GasLimits()
+	limits, err := frame.ValidatedGasLimits()
 	if err != nil {
-		return txpoolcfg.GasLimitTooHigh
+		return txpoolcfg.InvalidFrame
 	}
 	if !isLocal {
 		// A frame pays for blobs and execution from the same signed fee budget.
