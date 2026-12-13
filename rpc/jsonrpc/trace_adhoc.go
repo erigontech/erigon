@@ -80,6 +80,7 @@ type TraceCallParam struct {
 	AccessList           *types.AccessList `json:"accessList"`
 	txHash               *common.Hash
 	traceTypes           []string
+	located              bool // Whether the frames get their block and transaction fields after tracing
 
 	// Converted as ethapi.CallArgs converts them for eth_call, except that ToMessage rejects
 	// an empty BlobVersionedHashes list, which eth_call passes to execution.
@@ -345,6 +346,10 @@ type OeTracerConfig struct {
 // traceFrameSize is the encoded size of a call frame without its input and output.
 const traceFrameSize = 320
 
+// traceLocationSize is the most a frame of trace_transaction, trace_block and trace_filter takes encoded for its block
+// and transaction fields.
+const traceLocationSize = 246
+
 // traceAddressLevelSize is what one level of a frame's trace address costs: an int in memory, and above its JSON
 // up to seven digits.
 const traceAddressLevelSize = 8
@@ -454,6 +459,9 @@ func (b *traceBudget) hold(n int64) {
 // keptBytes counts a call frame as the tracer counts it when it keeps it.
 func (t *ParityTrace) keptBytes() int {
 	n := traceFrameSize + traceAddressLevelSize*len(t.TraceAddress)
+	if t.BlockHash != nil {
+		n += traceLocationSize
+	}
 	switch action := t.Action.(type) {
 	case *CallTraceAction:
 		n += 2 * len(action.Input)
@@ -478,6 +486,7 @@ type OeTracer struct {
 	precompile   bool // Whether the last CaptureStart was called with `precompile = true`
 	builtin      bool // Whether the last frame entered is a precompile; it has no subframes, so its exit comes next
 	compat       bool // Bug for bug compatibility mode
+	located      bool // Whether each frame gets its block and transaction fields after tracing
 	isAmsterdam  bool
 	frameTx      *types.FrameTransaction
 	frameHasCode bool
@@ -707,7 +716,11 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 	if deep {
 		addrLen++
 	}
-	if !ot.budget.reserve(traceFrameSize + 2*len(input) + traceAddressLevelSize*addrLen) {
+	size := traceFrameSize + 2*len(input) + traceAddressLevelSize*addrLen
+	if ot.located {
+		size += traceLocationSize
+	}
+	if !ot.budget.reserve(size) {
 		return
 	}
 	trace := &ParityTrace{}
@@ -1425,7 +1438,7 @@ func (api *TraceAPIImpl) ReplayTransaction(ctx context.Context, txHash common.Ha
 	}
 
 	// Returns an array of trace arrays, one trace array for each transaction
-	trace, err := api.callTransaction(ctx, tx, header, traceTypes, txnIndex, chainConfig, traceConfig)
+	trace, err := api.callTransaction(ctx, tx, header, traceTypes, false /* located */, txnIndex, chainConfig, traceConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -1477,7 +1490,7 @@ func (api *TraceAPIImpl) ReplayBlockTransactions(ctx context.Context, blockNrOrH
 	}
 
 	// Returns an array of trace arrays, one trace array for each transaction
-	traces, wdiffs, err := api.callBlock(ctx, tx, block, traceTypes, chainConfig, traceConfig, nil /* withSyscall */)
+	traces, wdiffs, err := api.callBlock(ctx, tx, block, traceTypes, false /* located */, chainConfig, traceConfig, nil /* withSyscall */)
 	if err != nil {
 		return nil, err
 	}
@@ -1939,6 +1952,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
+			ot.located = args.located
 			ot.r = traceResult
 			ot.budget = budget
 			if traceTypeTrace {
@@ -2087,6 +2101,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		var ot OeTracer
 		ot.config = oeConfig
 		ot.compat = api.compatibility
+		ot.located = args.located
 		ot.r = traceResult
 		ot.budget = budget
 		if traceTypeTrace {

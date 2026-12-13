@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -927,4 +928,96 @@ func TestOeTracerCountsFrameTransactionOperation(t *testing.T) {
 	hooks.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 	require.NotEmpty(t, result.VmTrace.Ops)
 	require.Equal(t, keptTraceBytes(result), ot.budget.used.Load())
+}
+
+// trace_transaction, trace_block and trace_filter count the block and transaction fields of every frame, so a limit one
+// byte below the answer they hold refuses it.
+func TestLocatedTraceMethodsCountTheirAnswer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	c := newTraceLimitChain(t)
+	ctx := context.Background()
+	block, one := rpc.BlockNumber(c.smallsBlock), rpc.BlockNumber(c.overBlock)
+	for _, method := range []struct {
+		name   string
+		answer func(api *TraceAPIImpl) ([]byte, error)
+	}{
+		{"trace_transaction", func(api *TraceAPIImpl) ([]byte, error) {
+			traces, err := api.Transaction(ctx, c.smalls[0], nil)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(traces)
+		}},
+		{"trace_block", func(api *TraceAPIImpl) ([]byte, error) {
+			traces, err := api.Block(ctx, block, nil)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(traces)
+		}},
+		{"trace_block of one transaction", func(api *TraceAPIImpl) ([]byte, error) {
+			traces, err := api.Block(ctx, one, nil)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(traces)
+		}},
+		{"trace_filter", func(api *TraceAPIImpl) ([]byte, error) {
+			// Through a client, as a buffered answer; a streamed one is counted only per transaction.
+			server := rpc.NewServer(1, false, false, false, log.New(), 100)
+			defer server.Stop()
+			if err := server.RegisterName("trace", api); err != nil {
+				return nil, err
+			}
+			client := rpc.DialInProc(server, log.New())
+			defer client.Close()
+			var answer json.RawMessage
+			err := client.CallContext(ctx, &answer, "trace_filter", TraceFilterRequest{FromBlock: &block, ToBlock: &block})
+			return answer, err
+		}},
+	} {
+		answer, err := method.answer(newTraceLimitAPI(c.m, 0))
+		require.NoError(t, err, method.name)
+		limit := len(answer) - 1
+		_, err = method.answer(newTraceLimitAPI(c.m, limit))
+		require.EqualError(t, err, newTraceBudget(ctx, limit).err().Error(), method.name)
+	}
+
+	// A streamed trace_filter holds the frames of one transaction at a time, without their block and transaction
+	// fields.
+	limit := int64(0)
+	for _, hash := range c.smalls {
+		trace, err := newTraceLimitAPI(c.m, 0).ReplayTransaction(ctx, hash, []string{TraceTypeTrace}, nil)
+		require.NoError(t, err)
+		limit = max(limit, keptTraceBytes(trace))
+	}
+	err := newTraceLimitAPI(c.m, int(limit)).Filter(ctx, TraceFilterRequest{FromBlock: &block, ToBlock: &block}, nil, jsonstream.New(nil))
+	require.NoError(t, err)
+}
+
+// The count of a mined transaction's frame covers its block and transaction fields too, which take at most
+// traceLocationSize.
+func TestLocatedFrameFitsItsCount(t *testing.T) {
+	blockNumber, txPos := uint64(math.MaxUint64), uint64(math.MaxUint64)
+	tr := &ParityTrace{
+		Action:              &CallTraceAction{CallType: CALL, Gas: hexutil.U256(*uint256.NewInt(50_000)), Value: hexutil.U256(*uint256.NewInt(0))},
+		Result:              &TraceResult{GasUsed: (*hexutil.U256)(uint256.NewInt(21_000))},
+		TraceAddress:        []int{0},
+		Type:                CALL,
+		BlockHash:           &common.Hash{},
+		BlockNumber:         &blockNumber,
+		TransactionHash:     &common.Hash{},
+		TransactionPosition: &txPos,
+	}
+	s := jsonstream.New(nil)
+	tr.marshalFastJSONTo(s)
+	located := len(s.Buffer())
+	require.LessOrEqual(t, located, tr.keptBytes())
+
+	tr.BlockHash, tr.BlockNumber, tr.TransactionHash, tr.TransactionPosition = nil, nil, nil, nil
+	s = jsonstream.New(nil)
+	tr.marshalFastJSONTo(s)
+	require.Equal(t, traceLocationSize, located-len(s.Buffer()))
 }

@@ -116,7 +116,7 @@ func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, tr
 	bn := hexutil.Uint64(blockNumber)
 	hash := header.Hash()
 	// Returns an array of trace arrays, one trace array for each transaction
-	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, txIndex, chainConfig, traceConfig)
+	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, true /* located */, txIndex, chainConfig, traceConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,7 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	// Rewards are those of the canonical block: overridden header fields would break the uncle
 	// distances, the PoW/PoS choice and the trace_filter address index.
 	var rewards []protocolrules.Reward
-	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
+	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, true /* located */, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
 			var err error
 			rewards, err = api.engine().CalculateRewards(cfg, block.Header(), block.Uncles(), syscall)
@@ -538,6 +538,8 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		var ot OeTracer
 		ot.config = oeConfig
 		ot.compat = api.compatibility
+		// A streamed answer writes each trace out with its block and transaction fields; a held one keeps them.
+		ot.located = buffered
 		ot.r = traceResult
 		ot.traceAddr = []int{}
 		budget.hold(written)
@@ -753,6 +755,7 @@ func (api *TraceAPIImpl) callBlock(
 	dbtx kv.TemporalTx,
 	block *types.Block,
 	traceTypes []string,
+	located bool,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
 	// withSyscall, when non-nil, runs against the block's state before it is
@@ -805,6 +808,7 @@ func (api *TraceAPIImpl) callBlock(
 		callParams = append(callParams, TraceCallParam{
 			txHash:     &txnHash,
 			traceTypes: traceTypes,
+			located:    located,
 		})
 
 		msgs[i] = msg
@@ -997,6 +1001,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
+			ot.located = callParams[txIndex].located
 			ot.r = traceResult
 			ot.budget = budget
 			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
@@ -1051,6 +1056,7 @@ func (api *TraceAPIImpl) callTransaction(
 	dbtx kv.TemporalTx,
 	header *types.Header,
 	traceTypes []string,
+	located bool,
 	txIndex int,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
@@ -1092,6 +1098,7 @@ func (api *TraceAPIImpl) callTransaction(
 	callParam := TraceCallParam{
 		txHash:     &txnHash,
 		traceTypes: traceTypes,
+		located:    located,
 	}
 
 	return api.doCall(ctx, dbtx, stateReader, stateCache, state.NewCachedWriter(state.NewNoopWriter(), stateCache), txn, callParam,
