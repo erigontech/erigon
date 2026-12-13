@@ -2383,18 +2383,24 @@ func (p *TxPool) captureAdmissionEntries(txns []txnAdmission) *admissionEntries 
 	for i := range txns {
 		txn := txns[i].txn
 		id := txn.SenderID
-		entries.all.senderIDTxnCount[id] = p.all.count(id)
-		entries.all.senderIDBlobCount[id] = p.all.blobCount(id)
+		if count := p.all.count(id); count != 0 {
+			entries.all.senderIDTxnCount[id] = count
+		}
+		if count := p.all.blobCount(id); count != 0 {
+			entries.all.senderIDBlobCount[id] = count
+		}
 		if frame := p.all.parkedLegacyFrame(id); frame != nil {
 			entries.all.senderIDFrameTxn[id] = frame
 		}
-		hash := string(txn.IDHash[:])
-		if pooled := p.byHash[hash]; pooled != nil {
-			entries.byHash[hash] = pooled
+		// Converting to string inside the map lookup avoids an allocation on each miss.
+		hash := txn.IDHash[:]
+		if pooled := p.byHash[string(hash)]; pooled != nil {
+			entries.byHash[string(hash)] = pooled
 		}
 		if txn.TxType() == BlobTxnType && p.cfg.MaxNonceGap != 0 {
-			reason, _ := p.discardReasonsLRU.Peek(hash)
-			entries.distant[txn.IDHash] = reason == txpoolcfg.NonceTooDistant
+			if reason, _ := p.discardReasonsLRU.Peek(string(hash)); reason == txpoolcfg.NonceTooDistant {
+				entries.distant[txn.IDHash] = true
+			}
 		}
 	}
 	return entries
