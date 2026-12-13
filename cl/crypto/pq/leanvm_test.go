@@ -160,4 +160,15 @@ func TestAggregateVerify(t *testing.T) {
 	overSize := make([]byte, MaxSTARKProofSize+1)
 	err = AggregateVerify(claims, overSize)
 	require.ErrorContains(t, err, "aggregate proof length")
+
+	t.Run("no claims and empty proof", func(t *testing.T) {
+		require.NoError(t, AggregateVerify(nil, nil))
+		require.NoError(t, AggregateVerify([]Claim{}, []byte{}))
+	})
+	t.Run("no claims and a proof", func(t *testing.T) {
+		require.Error(t, AggregateVerify(nil, proof))
+	})
+	t.Run("claims and empty proof", func(t *testing.T) {
+		require.Error(t, AggregateVerify(claims, nil))
+	})
 }

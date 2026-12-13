@@ -46,6 +46,9 @@ func AggregateVerify(claims []Claim, proof []byte) error {
 	if len(proof) > MaxSTARKProofSize {
 		return fmt.Errorf("pq: aggregate proof length is %d, max %d", len(proof), MaxSTARKProofSize)
 	}
+	if len(claims) == 0 && len(proof) == 0 {
+		return nil
+	}
 
 	xmssClaims := make([]leanpq.Claim, len(claims))
 	for i, claim := range claims {
