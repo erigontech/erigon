@@ -1607,7 +1607,11 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		ElectraForkEpoch:   0,
 		FuluForkEpoch:      0,
 		GloasForkEpoch:     0,
+		HezeForkEpoch:      math.MaxUint64,
+		EIP8483ForkEpoch:   math.MaxUint64,
+		PQForkEpoch:        math.MaxUint64,
 	}
+	t.Require().Equal(clparams.GloasVersion, gloasConfig.GetCurrentStateVersion(0))
 
 	type args struct {
 		ctx    context.Context
@@ -1948,7 +1952,11 @@ func TestReplayedElectraAttestationBansSenderOnlyWhenRejected(t *testing.T) {
 				ElectraForkEpoch:     mockEpoch,
 				FuluForkEpoch:        mockEpoch + 1,
 				GloasForkEpoch:       mockEpoch + 2,
+				HezeForkEpoch:        math.MaxUint64,
+				EIP8483ForkEpoch:     math.MaxUint64,
+				PQForkEpoch:          math.MaxUint64,
 			}
+			require.Equal(t, clparams.ElectraVersion, beaconCfg.GetCurrentStateVersion(mockEpoch))
 			service, forkChoice := newLateBlockAttestationServiceWithConfig(t, cancelledContext(t), beaconCfg, noVerifiedAttestations(t), sentinel)
 			attService := service.(*attestationService)
 
