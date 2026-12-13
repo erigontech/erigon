@@ -168,7 +168,7 @@ func TestErc7562TracerTracedBytes(t *testing.T) {
 		{"call input", func() { enter(1, []byte{1, 2}) }, opcodeFrameSize + 4},
 		{"output", func() { exit(1, []byte{1, 2, 3, 4}, nil, true) }, 8},
 		{"empty input", func() { enter(1, nil) }, opcodeFrameSize},
-		{"revert output with a reason", func() { exit(1, []byte{1, 2, 3, 4, 5}, vm.ErrExecutionReverted, true) }, 40},
+		{"revert output with the Error(string) selector", func() { exit(1, []byte{0x08, 0xc3, 0x79, 0xa0, 5}, vm.ErrExecutionReverted, true) }, 40},
 		{"empty input", func() { enter(1, nil) }, opcodeFrameSize},
 		{"short revert output", func() { exit(1, []byte{1, 2, 3}, vm.ErrExecutionReverted, true) }, 6},
 		{"empty input", func() { enter(1, nil) }, opcodeFrameSize},
@@ -207,10 +207,10 @@ func TestErc7562TracerTracedBytes(t *testing.T) {
 	require.Equal(t, map[string]struct{}{"\x01\x02\x03\x04": {}, string(make([]byte, 8)): {}}, tracer.keccak)
 	root := tracer.callstack[0]
 	require.Len(t, root.Calls, 5)
-	require.Equal(t, uint64(3), root.Calls[0].GasUsed)
+	require.Equal(t, hexutil.Uint64(3), root.Calls[0].GasUsed)
 	// A failure that did not revert, a pre-Homestead out of gas storing the code, keeps the output and no error.
 	require.Empty(t, root.Calls[4].Error)
-	require.Equal(t, []byte{1, 2, 3}, root.Calls[4].Output)
+	require.Equal(t, hexutil.Bytes{1, 2, 3}, root.Calls[4].Output)
 	require.Equal(t, []common.Address{{19: 1}, {19: 2}, {19: 1}}, root.ExtCodeAccessInfo)
 	require.Len(t, root.Logs, 1)
 	require.Equal(t, map[vm.OpCode]uint64{
@@ -278,4 +278,19 @@ func TestErc7562TracerUsedOpcodesOrder(t *testing.T) {
 	res, err := tracer.GetResult()
 	require.NoError(t, err)
 	require.Contains(t, string(res), `"usedOpcodes":{"0x1":2,"0x10":1,"0x2":1}`)
+}
+
+// A custom error keeps only its hex in the frame, so it counts two bytes for each byte.
+func TestErc7562TracerCountsCustomErrorRevertAsHex(t *testing.T) {
+	revert := append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 1<<10)...)
+	tracer := &erc7562Tracer{keccak: make(map[string]struct{})}
+	// Room for the root, the child and the hex of its output, not for eight bytes per output byte.
+	tracer.tracedBytes = maxTraceBytes - 2*opcodeFrameSize - 2*len(revert)
+	tracer.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.OnExitV2(1, revert, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+	tracer.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
+	_, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.Empty(t, tracer.callstack[0].Calls[0].Revertal)
 }

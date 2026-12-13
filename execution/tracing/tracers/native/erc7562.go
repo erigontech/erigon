@@ -54,17 +54,7 @@ type contractSizeWithOpcode struct {
 }
 
 type callFrameWithOpcodes struct {
-	Type              vm.OpCode
-	From              common.Address
-	Gas               uint64
-	GasUsed           uint64
-	To                *common.Address
-	Input             []byte
-	Output            []byte
-	Error             string
-	RevertReason      string
-	Logs              callLogs
-	Value             *uint256.Int
+	callFrame
 	AccessedSlots     accessedSlots
 	ExtCodeAccessInfo []common.Address
 	UsedOpcodes       map[vm.OpCode]uint64
@@ -81,56 +71,27 @@ type accessedSlots struct {
 	TransientWrites map[common.Hash]uint64
 }
 
-func (f *callFrameWithOpcodes) failed() bool {
-	return len(f.Error) > 0
-}
-
-func (f *callFrameWithOpcodes) processOutput(output []byte, err error, reverted bool) {
-	// Clear error if tx wasn't reverted. This happened
-	// for pre-homestead contract storage OOG.
-	if err != nil && !reverted {
-		err = nil
-	}
-	if err == nil {
-		f.Output = bytes.Clone(output)
-		return
-	}
-	f.Error = err.Error()
-	if f.Type == vm.CREATE || f.Type == vm.CREATE2 {
-		f.To = nil
-	}
-	if !errors.Is(err, vm.ErrExecutionReverted) || len(output) == 0 {
-		return
-	}
-	f.Output = bytes.Clone(output)
-	if len(output) < 4 {
-		return
-	}
-	if unpacked, err := abi.UnpackRevert(output); err == nil {
-		f.RevertReason = unpacked
-	}
-}
-
 // keptOutputSize is what processOutput adds to the trace: the output it keeps, two hex characters per byte, and on a
-// revert up to six more per byte for the reason decoded from it, which the result holds escaped.
-func keptOutputSize(output []byte, err error, reverted bool) int {
+// revert with the Error(string) or Panic(uint256) selector up to six more per byte for the reason decoded from it, which
+// the result holds escaped.
+func keptOutputSize(output []byte, err error) int {
 	switch {
-	case err == nil || !reverted:
+	case err == nil:
 		return 2 * len(output)
 	case !errors.Is(err, vm.ErrExecutionReverted):
 		return 0
-	case len(output) >= 4:
+	case abi.HasRevertReason(output):
 		return 8 * len(output)
 	}
 	return 2 * len(output)
 }
 
 // The trace counts what each item adds to it, the larger of its size in memory and in the result. A frame besides its
-// input and output: about 680 bytes in memory and 350 in the result. A new used opcode: a map slot in memory. A new
+// input and output: about 750 bytes in memory and 350 in the result. A new used opcode: a map slot in memory. A new
 // contract size: up to 81 bytes in the result. A log besides its data and topics: about 90 bytes in memory and 120 in
 // the result. A keccak preimage besides its bytes: about 55 bytes in memory.
 const (
-	opcodeFrameSize  = 704
+	opcodeFrameSize  = 776
 	usedOpcodeSize   = 32
 	contractSizeSize = 88
 	opcodeLogSize    = 128
@@ -209,10 +170,7 @@ func (t *erc7562Tracer) OnEnterV2(depth int, typ byte, from accounts.Address, to
 		return
 	}
 	call := callFrameWithOpcodes{
-		Type:  vm.OpCode(typ),
-		From:  from.Value(),
-		Input: bytes.Clone(input),
-		Gas:   gas.Execution,
+		callFrame: callFrame{Type: vm.OpCode(typ), From: from.Value(), Input: bytes.Clone(input), Gas: hexutil.Uint64(gas.Execution)},
 		AccessedSlots: accessedSlots{
 			Reads:           map[common.Hash]common.Hash{},
 			Writes:          map[common.Hash]uint64{},
@@ -226,10 +184,10 @@ func (t *erc7562Tracer) OnEnterV2(depth int, typ byte, from accounts.Address, to
 	toValue := to.Value()
 	call.To = &toValue
 	if call.Type != vm.STATICCALL {
-		call.Value = &value
+		call.Value = (*hexutil.U256)(&value)
 	}
 	if depth == 0 {
-		call.Gas = t.gasLimit
+		call.Gas = hexutil.Uint64(t.gasLimit)
 	}
 	t.callstack = append(t.callstack, call)
 }
@@ -238,9 +196,14 @@ func (t *erc7562Tracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUs
 	if t.reason.Load() != nil {
 		return
 	}
+	outOfGas := errors.Is(err, vm.ErrCodeStoreOutOfGas) || errors.Is(err, vm.ErrOutOfGas)
+	// Clear the error if the frame was not reverted, as for pre-homestead contract storage OOG.
+	if !reverted {
+		err = nil
+	}
 	if depth == 0 {
-		if len(t.callstack) == 1 && t.reserve(keptOutputSize(output, err, reverted)) {
-			t.callstack[0].processOutput(output, err, reverted)
+		if len(t.callstack) == 1 && t.reserve(keptOutputSize(output, err)) {
+			t.callstack[0].processOutput(output, err)
 		}
 		return
 	}
@@ -251,14 +214,12 @@ func (t *erc7562Tracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUs
 	call := t.callstack[size-1]
 	t.callstack = t.callstack[:size-1]
 	size -= 1
-	if !t.reserve(keptOutputSize(output, err, reverted)) {
+	if !t.reserve(keptOutputSize(output, err)) {
 		return
 	}
-	if errors.Is(err, vm.ErrCodeStoreOutOfGas) || errors.Is(err, vm.ErrOutOfGas) {
-		call.OutOfGas = true
-	}
-	call.GasUsed = gasUsed.Execution + gasUsed.StateSpill
-	call.processOutput(output, err, reverted)
+	call.OutOfGas = outOfGas
+	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
+	call.processOutput(output, err)
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
@@ -267,7 +228,7 @@ func (t *erc7562Tracer) OnTxEnd(receipt *types.Receipt, err error) {
 	if t.reason.Load() != nil || err != nil {
 		return
 	}
-	t.callstack[0].GasUsed = receipt.GasUsed
+	t.callstack[0].GasUsed = hexutil.Uint64(receipt.GasUsed)
 	if t.config.WithLog {
 		// Logs are not emitted when the call fails
 		clearFailedFrameLogs(&t.callstack[0], false)
@@ -444,8 +405,8 @@ func writeFrameWithOpcodes(s *jsonstream.Stream, f *callFrameWithOpcodes, keccak
 	if f.Error != "" {
 		ethjson.String(s, "error", f.Error)
 	}
-	if f.RevertReason != "" {
-		ethjson.String(s, "revertReason", f.RevertReason)
+	if f.Revertal != "" {
+		ethjson.String(s, "revertReason", f.Revertal)
 	}
 	if len(f.Logs) > 0 {
 		s.Field("logs")
@@ -454,7 +415,7 @@ func writeFrameWithOpcodes(s *jsonstream.Stream, f *callFrameWithOpcodes, keccak
 		}
 	}
 	if f.Value != nil {
-		ethjson.Quantity256(s, "value", f.Value)
+		ethjson.Quantity256(s, "value", (*uint256.Int)(f.Value))
 	}
 	s.Field("accessedSlots").WriteObjectStart()
 	s.Field("reads").WriteObjectStart()
