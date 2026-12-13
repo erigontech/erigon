@@ -215,4 +215,40 @@ theorem a_shared_feature_cannot_decide_the_tree
   have h2 : some p.tree = some q.tree := by rw [← hp, hsame]; exact hq
   exact hne (Option.some.inj h2)
 
+/-- What a need names besides a coordinate: the dimension it is a need of. An
+    acquisition that wants one listing per domain has one need per domain. -/
+abbrev Dimension := Nat
+
+/-- A two-stage acquisition: a fill closes the dimensions `fills` ranges over,
+    then a gate checks every dimension in `demands`. `held` is what the node
+    already has. -/
+def gatePasses (demands : List Dimension) (fills held : Dimension → Bool) : Bool :=
+  demands.all (fun d => held d || fills d)
+
+/-- **A gate wider than its fill refuses on what it alone names.** The fill
+    raises a hole only on the dimensions it ranges over, so a dimension only the
+    gate names is met by what the node already holds and by nothing else. The
+    refusal is then unconditional in the suppliers: however many are reached and
+    whatever they offer, the answer does not change - which is the `unreadable`
+    into `absent` conversion again, reached by disagreeing with oneself rather
+    than by asking too few peers. -/
+theorem a_gate_wider_than_its_fill_refuses_what_it_alone_names
+    (demands : List Dimension) (fills held : Dimension → Bool) (d : Dimension)
+    (hd : d ∈ demands) (hfills : fills d = false) (hheld : held d = false) :
+    gatePasses demands fills held = false := by
+  rw [Bool.eq_false_iff, ne_eq, gatePasses, List.all_eq_true]
+  intro hall
+  exact absurd (hall d hd) (by simp [hheld, hfills])
+
+/-- **One set lets the fill satisfy the gate.** The converse, so the rule cannot
+    be met by demanding nothing: where the fill ranges over exactly what the
+    gate demands, every hole the gate would refuse on is one the fill closes. -/
+theorem one_set_lets_the_fill_satisfy_the_gate
+    (demands : List Dimension) (held : Dimension → Bool) :
+    gatePasses demands (fun d => demands.contains d) held = true := by
+  rw [gatePasses, List.all_eq_true]
+  intro x hx
+  simp
+  exact Or.inr hx
+
 end Archival

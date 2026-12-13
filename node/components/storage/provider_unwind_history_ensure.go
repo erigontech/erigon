@@ -207,10 +207,12 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 	}
 
 	// Per-domain coverage check: for each walked step in (baselineStep,
-	// walkEndStep], every walk domain (accounts, storage, code) must have
-	// at least one preverified history file whose step range covers that
-	// step. Missing coverage for any (domain, step) tuple is starvation —
-	// abort loud before wasting the download round-trip.
+	// walkEndStep], every walkDomains entry must have at least one history
+	// file whose step range covers that step. Missing coverage for any
+	// (domain, step) tuple is starvation — abort loud before wasting the
+	// download round-trip. The fill above ranges over the same set, which
+	// is what makes this gate satisfiable rather than a refusal no supplier
+	// can lift.
 	if missingCoverage := findStarvedCoverage(needed, baselineStep, walkEndStep); len(missingCoverage) > 0 {
 		return noop, fmt.Errorf(
 			"history starvation: preverified coverage gaps in walk range (%d, %d]: %s",
@@ -356,11 +358,11 @@ func walkDomainHistoryStart(startOf func(kv.Domain) (uint64, error)) uint64 {
 	return start
 }
 
-// walkDomainNames is walkDomains in iteration order.
+// walkDomainNames is walkDomains in iteration order. Every check that
+// quantifies over domains and every fill that closes their holes uses this
+// one list: a gate wider than its fill refuses on the difference whatever
+// the suppliers offer.
 var walkDomainNames = []string{"accounts", "storage", "code", "receipt"}
-
-// computeWalkDomainNames are the domains the commitment recompute reads.
-var computeWalkDomainNames = []string{"accounts", "storage", "code"}
 
 // localHistoryCoverage maps domain -> step -> covered, from the .v files
 // on disk.
@@ -668,7 +670,7 @@ func findContiguityHoles(needed []snapcfg.PreverifiedItem, snapDir string, basel
 		}
 	}
 	var holes []historyHole
-	for _, domain := range computeWalkDomainNames {
+	for _, domain := range walkDomainNames {
 		for s := baselineStep; s < coverEndStep; s++ {
 			if !covered[domain][s] {
 				holes = append(holes, historyHole{domain: domain, step: s})
@@ -795,9 +797,8 @@ func isHistoryOrIdxOrAccessor(name string) bool {
 	return walked
 }
 
-// isWalkDomain reports whether the state file's domain is one the
-// mode-B compute walks — accounts, storage, or code. Names shape:
-// "<subdir>/vX.Y-<domain>.<from>-<to>.<ext>".
+// isWalkDomain reports whether the state file's domain is one of walkDomains.
+// Names shape: "<subdir>/vX.Y-<domain>.<from>-<to>.<ext>".
 func isWalkDomain(name string) bool {
 	base := filepath.Base(name)
 	_, after, ok0 := strings.Cut(base, "-")

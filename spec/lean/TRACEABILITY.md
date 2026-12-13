@@ -363,6 +363,7 @@ carries, so the peer-fill branch could not match whatever any peer offered.
 | `Lookup.offerOf`, `Lookup.coveredByOffer`, `Lookup.coveredBySpelling`, `Lookup.placed`, `Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer`, `Lookup.the_offer_does_not_depend_on_the_spelling`, `Lookup.placing_preserves_the_offer`, `Lookup.placing_is_idempotent` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.placing_at_the_boundary_makes_the_checks_agree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/inventory.go` `fileKey`, `replaceOrAppend` | `Inventory.AddFile` ← disk scan, bootstrap, the retire wire | **full** |
 | `Lookup.accounts`, `Lookup.a_total_layout_makes_the_identity_determine_the_location`, `Lookup.an_unplaced_name_does_not_determine_its_location`, `Lookup.a_shared_feature_cannot_decide_the_tree` | `LOOKUP.md` § Identity and location | `node/components/storage/snapshot/metadata.go` `SubdirForName`, `isConsensusStateName` | `RelPathForName` / `PathForName` ← stat, seed, download request, delete | **full** |
+| `Lookup.gatePasses`, `Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names`, `Lookup.one_set_lets_the_fill_satisfy_the_gate` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `findContiguityHoles`, `findStarvedCoverage` | `Provider.Unwind` ← `SetHead` mode B | **full** |
 | `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `Provider.availableFiles`; `node/components/storage/flow/orchestrator.go` `Orchestrator.CatalogueEntries`, `Orchestrator.SetCatalogue` | `Provider.Unwind` ← `SetHead` mode B | **partial** |
 
 Identity and location are the pair the spelling rules are about. The
@@ -386,6 +387,17 @@ request and the retire that follows all join it to the snap dir — so a name
 carried through with the supplier's spelling stats, fetches and retires
 somewhere the file never is. The layout is this node's own: the acquisition
 reads the offer out of the advertisement and names the file where it keeps it.
+
+A coverage check has a second way to answer `absent` about data a supplier
+holds, and it does not involve the suppliers at all. The mode-B unwind gates
+on one history file per walk domain per step, receipt included — mode-C/D
+deflects an unaccompanied receipt straddler to a remove and opens a permanent
+visible-set gap. The fill that closes those holes ranged over three domains
+while the gate demanded four, so the two were derived from different arguments
+and never checked against each other. Soak cycle-001 leg M: the fill logged
+`holes="accounts@398, storage@398, code@398"` and the gate refused on
+`receipt@398`, with the file advertised by a reachable peer the whole time.
+The sets are now one set.
 
 The last row is **partial** rather than full because of what the catalogue
 is. `CanonicalView.Canonical` is genesis plus what quorum has promoted **on

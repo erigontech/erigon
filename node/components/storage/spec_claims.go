@@ -33,14 +33,17 @@ import (
 
 // The rules claimed here, as the spec declares them.
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
+var _ = traced.Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names
 var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
 var _ = traced.Lookup_acquisition
 var _ = traced.Lookup_coveredByOffer
 var _ = traced.Lookup_coveredBySpelling
 var _ = traced.Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer
+var _ = traced.Lookup_gatePasses
 var _ = traced.Lookup_holds
 var _ = traced.Lookup_offerOf
 var _ = traced.Lookup_offered
+var _ = traced.Lookup_one_set_lets_the_fill_satisfy_the_gate
 var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
 var _ = traced.Lookup_placing_preserves_the_offer
@@ -58,6 +61,12 @@ var _ = (*Provider).availableFiles
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = consumerRetention
+
+// Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, Lookup.gatePasses, Lookup.one_set_lets_the_fill_satisfy_the_gate
+var _ = findContiguityHoles
+
+// Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, Lookup.gatePasses, Lookup.one_set_lets_the_fill_satisfy_the_gate
+var _ = findStarvedCoverage
 
 // Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = isHistoryOrIdxOrAccessor

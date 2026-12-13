@@ -1308,6 +1308,50 @@ var StorageProviderAvailableFiles = Translation{
 	},
 }
 
+// StorageFindContiguityHoles is the recorded translation of 3 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// findContiguityHoles.
+//
+// Rules carried:
+//   - Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, in spec/lean/Archival/Lookup.lean
+//   - Lookup.gatePasses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_set_lets_the_fill_satisfy_the_gate, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 71a077f1b78b1e07; a test runs it.
+var StorageFindContiguityHoles = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "findContiguityHoles",
+	Hash:     "71a077f1b78b1e07",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
+		Lookup_gatePasses,
+		Lookup_one_set_lets_the_fill_satisfy_the_gate,
+	},
+}
+
+// StorageFindStarvedCoverage is the recorded translation of 3 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// findStarvedCoverage.
+//
+// Rules carried:
+//   - Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, in spec/lean/Archival/Lookup.lean
+//   - Lookup.gatePasses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_set_lets_the_fill_satisfy_the_gate, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 6e2ff91790140791; a test runs it.
+var StorageFindStarvedCoverage = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "findStarvedCoverage",
+	Hash:     "6e2ff91790140791",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
+		Lookup_gatePasses,
+		Lookup_one_set_lets_the_fill_satisfy_the_gate,
+	},
+}
+
 // StorageIsHistoryOrIdxOrAccessor is the recorded translation of 12 rules
 // into node/components/storage/provider_unwind_history_ensure.go,
 // isHistoryOrIdxOrAccessor.

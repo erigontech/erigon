@@ -503,7 +503,7 @@ func TestFindContiguityHoles_SeamBetweenRegistryAndLocalProduction(t *testing.T)
 	dir := t.TempDir()
 	historyDir := filepath.Join(dir, "history")
 	require.NoError(t, os.MkdirAll(historyDir, 0o755))
-	for _, dom := range []string{"accounts", "storage", "code"} {
+	for _, dom := range []string{"accounts", "storage", "code", "receipt"} {
 		base := "v2.1-" + dom + ".376-377.v"
 		require.NoError(t, os.WriteFile(filepath.Join(historyDir, base), []byte("x"), 0o644))
 	}
@@ -515,10 +515,12 @@ func TestFindContiguityHoles_SeamBetweenRegistryAndLocalProduction(t *testing.T)
 		"history/v2.1-storage.374-375.v":  "storage",
 		"history/v2.1-code.372-374.v":     "code",
 		"history/v2.1-code.374-375.v":     "code",
+		"history/v2.1-receipt.372-374.v":  "receipt",
+		"history/v2.1-receipt.374-375.v":  "receipt",
 	})
 
 	require.ElementsMatch(t,
-		[]historyHole{{"accounts", 375}, {"storage", 375}, {"code", 375}},
+		[]historyHole{{"accounts", 375}, {"storage", 375}, {"code", 375}, {"receipt", 375}},
 		findContiguityHoles(needed, dir, baselineStep, coverEndStep, testStepSize),
 		"step 375 is covered by neither the registry nor local production")
 }
@@ -534,7 +536,7 @@ func TestFindContiguityHoles_RegistryMeetingLocalProductionHasNone(t *testing.T)
 	dir := t.TempDir()
 	historyDir := filepath.Join(dir, "history")
 	require.NoError(t, os.MkdirAll(historyDir, 0o755))
-	for _, dom := range []string{"accounts", "storage", "code"} {
+	for _, dom := range []string{"accounts", "storage", "code", "receipt"} {
 		base := "v2.1-" + dom + ".376-377.v"
 		require.NoError(t, os.WriteFile(filepath.Join(historyDir, base), []byte("x"), 0o644))
 	}
@@ -549,6 +551,9 @@ func TestFindContiguityHoles_RegistryMeetingLocalProductionHasNone(t *testing.T)
 		"history/v2.1-code.372-374.v":     "code",
 		"history/v2.1-code.374-375.v":     "code",
 		"history/v2.1-code.375-376.v":     "code",
+		"history/v2.1-receipt.372-374.v":  "receipt",
+		"history/v2.1-receipt.374-375.v":  "receipt",
+		"history/v2.1-receipt.375-376.v":  "receipt",
 	})
 
 	require.Empty(t,
@@ -701,4 +706,31 @@ func TestAvailableFiles_TheLedgerIsASupplier(t *testing.T) {
 		[]string{"history/v2.1-accounts.403-404.v"},
 		namesOf(itemsForHoles(p.availableFiles(), []historyHole{{"accounts", 403}}, testStepSize)),
 		"no peer is advertising it, and it is still available")
+}
+
+// TestFindContiguityHoles_RaisesEveryDomainTheGateDemands: the starvation gate
+// requires a history file per walk domain per step, receipt included — mode-C/D
+// deflects an unaccompanied receipt straddler to a remove and opens a permanent
+// visible-set gap. A fill that ranges over fewer domains than the gate demands
+// cannot satisfy it, so the unwind refuses on the difference however much every
+// supplier offers.
+func TestFindContiguityHoles_RaisesEveryDomainTheGateDemands(t *testing.T) {
+	t.Parallel()
+
+	const baselineStep, coverEndStep = uint64(398), uint64(399)
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "history"), 0o755))
+
+	holes := findContiguityHoles(nil, dir, baselineStep, coverEndStep, testStepSize)
+	domains := make([]string, 0, len(holes))
+	for _, h := range holes {
+		domains = append(domains, h.domain)
+	}
+	gate := make([]string, 0, len(walkDomains))
+	for d := range walkDomains {
+		gate = append(gate, d)
+	}
+	require.ElementsMatch(t, gate, domains,
+		"a domain the gate demands and the fill never looks for is refused unconditionally")
 }
