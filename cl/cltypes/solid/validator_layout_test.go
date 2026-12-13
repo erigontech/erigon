@@ -1,6 +1,7 @@
 package solid
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -250,4 +251,59 @@ func TestValidatorSetPQMethods(t *testing.T) {
 	clone := set.Clone().(*ValidatorSet)
 	require.NotPanics(t, func() { clone.Append(pqValidatorFixture()) })
 	require.Panics(t, func() { clone.Append(NewValidator()) })
+}
+
+func TestValidatorJSONBLS(t *testing.T) {
+	v := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+
+	encoded, err := json.Marshal(v)
+	require.NoError(t, err)
+	require.Equal(t, `{"pubkey":"0x111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111","withdrawal_credentials":"0x2222222222222222222222222222222222222222222222222222222222222222","effective_balance":"32000000000","slashed":false,"activation_eligibility_epoch":"0","activation_epoch":"0","exit_epoch":"18446744073709551615","withdrawable_epoch":"18446744073709551615"}`, string(encoded))
+
+	var decoded Validator
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, v, decoded)
+}
+
+func TestValidatorJSONPQ(t *testing.T) {
+	v := pqValidatorFixture()
+	root := goldenHash(0x33)
+	copy(v[pqValidatorLayout.PubKeySize:], root[:])
+
+	encoded, err := json.Marshal(v)
+	require.NoError(t, err)
+	require.Equal(t, `{"pubkey":"0x4141414141414141414141414141414141414141414141414141414141414141","vrf_root":"0x3333333333333333333333333333333333333333333333333333333333333333","withdrawal_credentials":"0x4242424242424242424242424242424242424242424242424242424242424242","effective_balance":"31000000000","slashed":true,"activation_eligibility_epoch":"2","activation_epoch":"3","exit_epoch":"4","withdrawable_epoch":"5"}`, string(encoded))
+
+	var decoded Validator
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Len(t, decoded, MaxValidatorSize)
+	require.Equal(t, v, decoded)
+}
+
+func TestValidatorJSONVrfRootErrors(t *testing.T) {
+	pq, err := json.Marshal(pqValidatorFixture())
+	require.NoError(t, err)
+
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(pq, &fields))
+
+	delete(fields, "vrf_root")
+	missing, err := json.Marshal(fields)
+	require.NoError(t, err)
+	var decoded Validator
+	require.ErrorContains(t, json.Unmarshal(missing, &decoded), "vrf_root")
+
+	fields["vrf_root"] = json.RawMessage(`"0x3333"`)
+	short, err := json.Marshal(fields)
+	require.NoError(t, err)
+	require.ErrorContains(t, json.Unmarshal(short, &decoded), "vrf_root")
+
+	bls, err := json.Marshal(goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64))
+	require.NoError(t, err)
+	var blsFields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(bls, &blsFields))
+	blsFields["vrf_root"] = json.RawMessage(`"0x3333333333333333333333333333333333333333333333333333333333333333"`)
+	unexpected, err := json.Marshal(blsFields)
+	require.NoError(t, err)
+	require.ErrorContains(t, json.Unmarshal(unexpected, &decoded), "vrf_root")
 }

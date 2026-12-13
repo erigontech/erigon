@@ -19,6 +19,7 @@ package solid
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -455,8 +456,13 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 }
 
 func (v Validator) MarshalJSON() ([]byte, error) {
+	var vrfRoot hexutil.Bytes
+	if layout, ok := LayoutForRecordLen(len(v)); ok && layout.HasVrfRoot {
+		vrfRoot = hexutil.Bytes(v[layout.PubKeySize : layout.PubKeySize+validatorVrfRootSize])
+	}
 	return json.Marshal(struct {
 		PublicKey                  hexutil.Bytes `json:"pubkey"`
+		VrfRoot                    hexutil.Bytes `json:"vrf_root,omitempty"`
 		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
 		EffectiveBalance           uint64        `json:"effective_balance,string"`
 		Slashed                    bool          `json:"slashed"`
@@ -466,6 +472,7 @@ func (v Validator) MarshalJSON() ([]byte, error) {
 		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
 	}{
 		PublicKey:                  v.PublicKeyBytes(),
+		VrfRoot:                    vrfRoot,
 		WithdrawalCredentials:      v.WithdrawalCredentials(),
 		EffectiveBalance:           v.EffectiveBalance(),
 		Slashed:                    v.Slashed(),
@@ -479,6 +486,7 @@ func (v Validator) MarshalJSON() ([]byte, error) {
 func (v *Validator) UnmarshalJSON(input []byte) error {
 	var tmp struct {
 		PublicKey                  hexutil.Bytes `json:"pubkey"`
+		VrfRoot                    hexutil.Bytes `json:"vrf_root"`
 		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
 		EffectiveBalance           uint64        `json:"effective_balance,string"`
 		Slashed                    bool          `json:"slashed"`
@@ -494,9 +502,24 @@ func (v *Validator) UnmarshalJSON(input []byte) error {
 	if len(key) == 0 {
 		key = make([]byte, blsValidatorLayout.PubKeySize)
 	}
-	if len(key) != blsValidatorLayout.PubKeySize && len(key) != pqValidatorLayout.PubKeySize {
+	var layout ValidatorLayout
+	switch len(key) {
+	case blsValidatorLayout.PubKeySize:
+		layout = blsValidatorLayout
+		if len(tmp.VrfRoot) != 0 {
+			return errors.New("validator json: vrf_root is not part of the BLS layout")
+		}
+	case pqValidatorLayout.PubKeySize:
+		layout = pqValidatorLayout
+		if len(tmp.VrfRoot) != validatorVrfRootSize {
+			return fmt.Errorf("validator json: vrf_root size %d, want %d", len(tmp.VrfRoot), validatorVrfRootSize)
+		}
+	default:
 		return fmt.Errorf("validator json: unsupported public key size %d", len(key))
 	}
-	*v = NewValidatorWithKey(key, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
+	*v = newValidatorWithLayout(layout, key, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
+	if layout.HasVrfRoot {
+		copy((*v)[layout.PubKeySize:], tmp.VrfRoot)
+	}
 	return nil
 }
