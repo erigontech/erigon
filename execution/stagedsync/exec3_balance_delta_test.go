@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -35,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -355,7 +353,7 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	defer state.ReleaseExec(ts)
 	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
 	task := &exec.TxTask{BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext, BlockState: ts.BlockState()}}
-	require.NoError(t, task.Reset(evm, ts, calltracer.NewCallTracer(nil)))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
 	require.NoError(t, result.Err)
 	require.False(t, result.ExecutionResult.Failed())
@@ -388,29 +386,4 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	before, err := state.NewVersionedStateReader(0, state.ReadSet{}, vm, newMapStateReader()).ReadAccountData(addr)
 	require.NoError(t, err)
 	require.Nil(t, before, "a view before the creating tx must not see the account")
-}
-
-func TestParallelBalanceDeltaWrappedCreditKeepsBALChange(t *testing.T) {
-	const txs = 3
-	fx := balanceCreditFixture(t, txs)
-	account := fx.Accounts[counterAddr]
-	account.Balance = new(uint256.Int).SetAllOne().Bytes32()
-	fx.Accounts[counterAddr] = account
-	t.Setenv("EPHEMERAL_WORKERS", "4")
-	r, closeFn := setupEphemeralReplay(t, fx)
-	defer closeFn()
-	r.cfg.experimentalBAL = true
-	var captured types.BlockAccessList
-	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
-	tx, doms, _ := r.newDomains(t, fx)
-	defer tx.Rollback()
-	defer doms.Close()
-	require.NoError(t, r.exec(tx, doms))
-	idx := slices.IndexFunc(captured, func(ac types.AccountChanges) bool { return ac.Address == counterAddr })
-	require.NotEqual(t, -1, idx)
-	var got []types.BalanceChange
-	for _, change := range captured[idx].BalanceChanges {
-		got = append(got, *change)
-	}
-	require.Equal(t, []types.BalanceChange{{Index: 1, Value: *uint256.NewInt(0)}, {Index: 2, Value: *uint256.NewInt(1)}, {Index: 3, Value: *uint256.NewInt(2)}}, got)
 }

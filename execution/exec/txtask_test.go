@@ -44,7 +44,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -583,7 +582,7 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 					},
 				}
 			}
-			require.NoError(t, task.Reset(evm, ts, calltracer.NewCallTracer(task.TracingHooks())))
+			require.NoError(t, task.Reset(evm, ts))
 			recipient := accounts.NewAccount()
 			recipient.Nonce = 1
 			state.SeedOrigin(ts.VersionMap(), coinbase, &recipient)
