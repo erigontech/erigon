@@ -109,4 +109,51 @@ theorem reaching_a_supplier_that_offers_it_answers_value
     exact Or.inl ho
   simp [acquisition, this]
 
+/-- A supplier's advertisement as it arrives. Both halves name the same span:
+    a catalogue that doubles as the consumer's own index spells it in that
+    consumer's layout, a peer has no layout to spell and offers it bare. -/
+structure Entry where
+  span     : Span
+  inLayout : Bool
+
+/-- The offer an entry carries, whatever its spelling. -/
+def offerOf (e : Entry) : Span := e.span
+
+/-- Coverage decided on the spelling: only entries already in the consumer's
+    own layout count. -/
+def coveredBySpelling (es : List Entry) (c : Boundary) : Bool :=
+  es.any (fun e => e.inLayout && covers e.span c)
+
+/-- Coverage decided on the offer. -/
+def coveredByOffer (es : List Entry) (c : Boundary) : Bool :=
+  es.any (fun e => covers e.span c)
+
+/-- Where the consumer keeps an entry it acquires. Idempotent, because the two
+    spellings mix in one stream and a doubled layout names nothing. -/
+def placed (e : Entry) : Entry := { e with inLayout := true }
+
+/-- **Deciding coverage on the spelling can miss an offer.** A supplier that
+    does not share the consumer's layout is dropped before its offer is read,
+    so the coverage map is short by everything that supplier holds - and the
+    acquisition reports a gap no supplier could have filled. -/
+theorem deciding_coverage_on_the_spelling_can_miss_an_offer :
+    ∃ (es : List Entry) (c : Boundary),
+      coveredByOffer es c = true ∧ coveredBySpelling es c = false := by
+  refine ⟨[⟨⟨0, 2⟩, false⟩], 1, ?_, ?_⟩ <;> simp [coveredByOffer, coveredBySpelling, covers]
+
+/-- **The offer does not depend on the spelling.** Reading the span out of the
+    entry admits both forms, which is what makes the coverage map the union of
+    what the node can reach rather than of what it already spells. -/
+theorem the_offer_does_not_depend_on_the_spelling (s : Span) (c : Boundary) :
+    coveredByOffer [⟨s, true⟩] c = coveredByOffer [⟨s, false⟩] c := rfl
+
+/-- **Placing an entry does not change which coordinate it is.** The layout is
+    the consumer's own: it decides where the bytes go and never what they are,
+    so an acquisition may rewrite the spelling and must not rewrite the offer. -/
+theorem placing_preserves_the_offer (e : Entry) : offerOf (placed e) = offerOf e := rfl
+
+/-- **Placing is idempotent.** An entry already spelled in the layout is left
+    alone, so a stream mixing both forms converges instead of doubling. -/
+theorem placing_is_idempotent (e : Entry) : placed (placed e) = placed e := rfl
+
 end Archival

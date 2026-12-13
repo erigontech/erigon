@@ -1231,14 +1231,22 @@ var FlowOfferedBlockTip = Translation{
 	},
 }
 
-// StorageIsHistoryOrIdxOrAccessor is the recorded translation of 4 rules
+// StorageIsHistoryOrIdxOrAccessor is the recorded translation of 12 rules
 // into node/components/storage/provider_unwind_history_ensure.go,
 // isHistoryOrIdxOrAccessor.
 //
 // Rules carried:
+//   - Lookup.coveredByOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coveredBySpelling, in spec/lean/Archival/Lookup.lean
+//   - Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerOf, in spec/lean/Archival/Lookup.lean
 //   - Lookup.offered, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_preserves_the_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reaching_a_supplier_that_offers_it_answers_value, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 676e039c27e4f077; a test runs it.
@@ -1248,32 +1256,56 @@ var StorageIsHistoryOrIdxOrAccessor = Translation{
 	Hash:     "676e039c27e4f077",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_coveredByOffer,
+		Lookup_coveredBySpelling,
+		Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer,
 		Lookup_holds,
+		Lookup_offerOf,
 		Lookup_offered,
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_placing_preserves_the_offer,
 		Lookup_reaching_a_supplier_that_offers_it_answers_value,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 		Lookup_the_union_covers_what_no_single_supplier_does,
 	},
 }
 
-// StorageItemsForHoles is the recorded translation of 4 rules into
+// StorageItemsForHoles is the recorded translation of 12 rules into
 // node/components/storage/provider_unwind_history_ensure.go, itemsForHoles.
 //
 // Rules carried:
+//   - Lookup.coveredByOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coveredBySpelling, in spec/lean/Archival/Lookup.lean
+//   - Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerOf, in spec/lean/Archival/Lookup.lean
 //   - Lookup.offered, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placed, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.placing_preserves_the_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reaching_a_supplier_that_offers_it_answers_value, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
 //
-// Code hash e4faca7b796fc283; a test runs it.
+// Code hash cb93be74ea09739c; a test runs it.
 var StorageItemsForHoles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "itemsForHoles",
-	Hash:     "e4faca7b796fc283",
+	Hash:     "cb93be74ea09739c",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_coveredByOffer,
+		Lookup_coveredBySpelling,
+		Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer,
 		Lookup_holds,
+		Lookup_offerOf,
 		Lookup_offered,
+		Lookup_placed,
+		Lookup_placing_is_idempotent,
+		Lookup_placing_preserves_the_offer,
 		Lookup_reaching_a_supplier_that_offers_it_answers_value,
+		Lookup_the_offer_does_not_depend_on_the_spelling,
 		Lookup_the_union_covers_what_no_single_supplier_does,
 	},
 }

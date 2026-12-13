@@ -92,6 +92,11 @@ Two consequences for any code that fills a gap from suppliers:
 - **Reaching fewer suppliers degrades latency, never truth.** A node that can
   reach none of them still may not conclude that a coordinate the catalogue
   names is missing.
+- **A supplier offers a coordinate, not a location.** The same coordinate is
+  spelled differently by a catalogue that doubles as a node's own index and by
+  a peer that has no layout to spell. Decide coverage on the offer, and name
+  the file where this node keeps it; decide on the spelling and the coverage
+  map is short by everything the other spelling holds.
 
 
 ## What the tier reading makes obvious

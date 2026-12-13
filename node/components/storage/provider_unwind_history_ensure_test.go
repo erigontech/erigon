@@ -593,12 +593,30 @@ func TestItemsForHoles_FillsSeamFromAPeersBareNames(t *testing.T) {
 
 	require.Equal(t,
 		[]string{
-			"v2.0-accounts.403-404.vi",
-			"v2.1-accounts.403-404.v",
-			"v3.1-accounts.403-404.ef",
+			"accessor/v2.0-accounts.403-404.vi",
+			"history/v2.1-accounts.403-404.v",
+			"idx/v3.1-accounts.403-404.ef",
 		},
 		namesOf(itemsForHoles(advertised, []historyHole{{"accounts", 403}}, testStepSize)),
-		"the walk reads history, the inverted index and their accessors; domain values are not walked")
+		"the walk reads history, the inverted index and their accessors, each named where this node keeps it; domain values are not walked")
+}
+
+// Every name downstream of the candidate set is used as a path: the on-disk
+// check, the download request and the retire that follows all join it to the
+// snap dir. A name carried through with the supplier's spelling therefore
+// stats, fetches and retires somewhere the file never is.
+func TestItemsForHoles_LeavesARegistrySpellingAlone(t *testing.T) {
+	t.Parallel()
+
+	hash := [20]byte{0xcd}
+	advertised := map[string]*snapshot.FileEntry{
+		"history/v2.1-accounts.403-404.v": {Name: "history/v2.1-accounts.403-404.v", TorrentHash: hash},
+	}
+
+	require.Equal(t,
+		[]string{"history/v2.1-accounts.403-404.v"},
+		namesOf(itemsForHoles(advertised, []historyHole{{"accounts", 403}}, testStepSize)),
+		"naming a file where this node keeps it is idempotent")
 }
 
 // An entry with no info-hash names a file nothing can fetch, so offering

@@ -637,9 +637,17 @@
     "file": "node/components/storage/provider_unwind_history_ensure.go",
     "decl": "isHistoryOrIdxOrAccessor",
     "rules": [
+      "Lookup.coveredByOffer",
+      "Lookup.coveredBySpelling",
+      "Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer",
       "Lookup.holds",
+      "Lookup.offerOf",
       "Lookup.offered",
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.placing_preserves_the_offer",
       "Lookup.reaching_a_supplier_that_offers_it_answers_value",
+      "Lookup.the_offer_does_not_depend_on_the_spelling",
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "676e039c27e4f077",
@@ -649,12 +657,20 @@
     "file": "node/components/storage/provider_unwind_history_ensure.go",
     "decl": "itemsForHoles",
     "rules": [
+      "Lookup.coveredByOffer",
+      "Lookup.coveredBySpelling",
+      "Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer",
       "Lookup.holds",
+      "Lookup.offerOf",
       "Lookup.offered",
+      "Lookup.placed",
+      "Lookup.placing_is_idempotent",
+      "Lookup.placing_preserves_the_offer",
       "Lookup.reaching_a_supplier_that_offers_it_answers_value",
+      "Lookup.the_offer_does_not_depend_on_the_spelling",
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
-    "hash": "e4faca7b796fc283",
+    "hash": "cb93be74ea09739c",
     "evidence": "exercised"
   }
 ]

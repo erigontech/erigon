@@ -605,7 +605,10 @@ func itemsForHoles(advertised map[string]*snapshot.FileEntry, holes []historyHol
 		}
 		for _, h := range holes {
 			if h.domain == domain && h.step >= fromStep && h.step < toStep {
-				out = append(out, snapcfg.PreverifiedItem{Name: name, Hash: hex.EncodeToString(e.TorrentHash[:])})
+				out = append(out, snapcfg.PreverifiedItem{
+					Name: snapshot.RelPathForName(name),
+					Hash: hex.EncodeToString(e.TorrentHash[:]),
+				})
 				break
 			}
 		}

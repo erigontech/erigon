@@ -32,9 +32,17 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_coveredByOffer
+var _ = traced.Lookup_coveredBySpelling
+var _ = traced.Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer
 var _ = traced.Lookup_holds
+var _ = traced.Lookup_offerOf
 var _ = traced.Lookup_offered
+var _ = traced.Lookup_placed
+var _ = traced.Lookup_placing_is_idempotent
+var _ = traced.Lookup_placing_preserves_the_offer
 var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
+var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
@@ -44,8 +52,8 @@ var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = consumerRetention
 
-// Lookup.holds, Lookup.offered, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_union_covers_what_no_single_supplier_does
+// Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = isHistoryOrIdxOrAccessor
 
-// Lookup.holds, Lookup.offered, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_union_covers_what_no_single_supplier_does
+// Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = itemsForHoles
