@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -78,6 +79,18 @@ func TestNewCheckpointStateShuffledSet(t *testing.T) {
 		167, 133, 83, 64, 20, 73, 53, 223, 98, 115, 170, 41, 129, 254, 239, 156,
 		52, 161, 247, 132, 240, 49, 96, 35, 192, 26, 104, 126, 231, 18, 86, 32,
 	}, checkpointState.shuffledSet)
+}
+
+func TestNewCheckpointStateWithoutActiveValidatorsHasEmptyCommittee(t *testing.T) {
+	beaconConfig := &clparams.MainnetBeaconConfig
+	beaconState := state.New(beaconConfig)
+	checkpointState := newCheckpointState(beaconConfig, public_keys_registry.NewInMemoryPublicKeysRegistry(), beaconState.ValidatorSet(),
+		beaconState.RandaoMixes(), beaconState.GenesisValidatorsRoot(), beaconState.Fork(), 0, 0, solid.Checkpoint{}, nil)
+
+	committee, committeesPerSlot := checkpointState.beaconCommittee(0, 0)
+	require.Equal(t, uint64(1), committeesPerSlot)
+	require.NotNil(t, committee)
+	require.Empty(t, committee)
 }
 
 func TestNewCheckpointStateAllocations(t *testing.T) {
