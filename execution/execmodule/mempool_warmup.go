@@ -61,9 +61,12 @@ func (p *mempoolWarmup) cancelLocked() {
 }
 
 func (e *ExecModule) BeginPayload() func() {
+	e.activePayloads.Add(1)
 	p := e.mempoolWarmup
 	if p == nil {
-		return func() {}
+		return func() {
+			e.activePayloads.Add(-1)
+		}
 	}
 	p.mu.Lock()
 	p.active++
@@ -72,6 +75,7 @@ func (e *ExecModule) BeginPayload() func() {
 	p.cancelLocked()
 	p.mu.Unlock()
 	return func() {
+		e.activePayloads.Add(-1)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.active--

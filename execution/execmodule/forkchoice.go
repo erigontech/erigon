@@ -972,6 +972,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 	latestValidHash := headHash
 	var status ExecutionStatus
+	var tipHeadExtended bool
 
 	if headHash != blockHash {
 		latestValidHash, err = e.finishedBlockHash(ctx, tx)
@@ -1103,6 +1104,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 		e.logTimings("Timings: Forkchoice", commitTimings)
 		e.emitBlockMetrics(blockHash, e.forkValidator.GetTimings(blockHash), persist, headNum, finishProgressBefore, mergeExtendingFork)
+		tipHeadExtended = !initialCycle && headNum > finishProgressBefore && headNum-finishProgressBefore == 1 && fcuUnwindPoint == nil
 	}
 
 	sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
@@ -1110,6 +1112,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		Status:          status,
 		ValidationError: validationError,
 	}, stateFlushingInParallel)
+	if tipHeadExtended {
+		teardownOverlay()
+		e.maybeTriggerTipGC()
+	}
 	return nil
 }
 

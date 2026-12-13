@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -265,9 +266,11 @@ type ExecModule struct {
 	publishedSD    func() *execctx.SharedDomains // fallback while an FCU commits
 
 	// stateCache is a cache for state data (accounts, storage, code)
-	stateCache    *cache.StateCache
-	readAheader   *exec.BlockReadAheader
-	mempoolWarmup *mempoolWarmup
+	stateCache     *cache.StateCache
+	readAheader    *exec.BlockReadAheader
+	mempoolWarmup  *mempoolWarmup
+	activePayloads atomic.Int32
+	tipGC          tipGC
 
 	stopNode func() error
 }
