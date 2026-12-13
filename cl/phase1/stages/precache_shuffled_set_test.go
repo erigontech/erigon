@@ -161,6 +161,14 @@ func TestPreCacheNextShuffledValidatorSetWithoutMinSeedLookahead(t *testing.T) {
 	require.Equal(t, want, got)
 	_, ok = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
 	require.False(t, ok)
+
+	useFreshPrecacheValidatorCaches(t)
+	cold := preCacheTestState(t, &cfg, validators, 0xf6)
+	require.Equal(t, 3*cfg.SlotsPerEpoch+1, cold.Slot())
+	for _, e := range []uint64{2, 3, 4} {
+		_, ok := shuffleInputForEpoch(log.Root(), &cfg, cold, e)
+		require.False(t, ok, "epoch %d", e)
+	}
 }
 
 func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
