@@ -224,10 +224,61 @@ func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats
 	}
 }
 
+const seenKeySetCap = 1 << 16
+
+type seenKeySet struct {
+	mu sync.Mutex
+	m  map[string]struct{}
+}
+
+func (s *seenKeySet) add(k []byte) bool {
+	s.mu.Lock()
+	if _, ok := s.m[string(k)]; ok {
+		s.mu.Unlock()
+		return false
+	}
+	if len(s.m) >= seenKeySetCap {
+		clear(s.m)
+	}
+	s.m[string(k)] = struct{}{}
+	s.mu.Unlock()
+	return true
+}
+
+type branchPrefetchContext struct {
+	*balCommitmentContext
+	seen  *seenKeySet
+	touch byte
+}
+
+func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
+	if len(accountAddr) == length.Addr && !bytes.Equal(commitment.KeyToHexNibbleHash(accountAddr), hashedKey) && c.seen.add(accountAddr) {
+		if v, _, err := c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+			c.touch ^= v[len(v)-1]
+		}
+	}
+	if len(storageAddr) == length.Addr+length.Hash && !bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) && c.seen.add(storageAddr) {
+		if v, _, err := c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+			c.touch ^= v[len(v)-1]
+		}
+	}
+}
+
 func StartBranchPrefetch(ctx context.Context, db kv.RoDB, workers int) *commitment.Warmuper {
+	baseFactory := balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {})
+	seen := &seenKeySet{m: make(map[string]struct{})}
 	prefetch := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
-		Enabled:    true,
-		CtxFactory: balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {}),
+		Enabled: true,
+		CtxFactory: func(workerCtx context.Context) (commitment.PatriciaContext, func()) {
+			trieCtx, cleanup := baseFactory(workerCtx)
+			if trieCtx == nil {
+				return nil, cleanup
+			}
+			return &branchPrefetchContext{
+				balCommitmentContext: trieCtx.(*balCommitmentContext),
+				seen:                 seen,
+			}, cleanup
+		},
 		NumWorkers: workers,
 		MaxDepth:   commitment.WarmupMaxDepth,
 		LogPrefix:  "prefetch",

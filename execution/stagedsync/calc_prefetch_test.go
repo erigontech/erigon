@@ -19,6 +19,8 @@ package stagedsync
 import (
 	"bytes"
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -101,11 +103,49 @@ func TestComputeAhead_FirstBlockSkipsBranchPrefetch(t *testing.T) {
 	require.False(t, started)
 }
 
+type leafReadCountingDB struct {
+	kv.TemporalRoDB
+	mu   sync.Mutex
+	keys map[string]struct{}
+}
+
+func (db *leafReadCountingDB) readKeys() []string {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return slices.Collect(maps.Keys(db.keys))
+}
+
+func (db *leafReadCountingDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // The caller owns the returned transaction.
+	if err != nil {
+		return nil, err
+	}
+	return &leafReadCountingTx{TemporalTx: tx, db: db}, nil
+}
+
+type leafReadCountingTx struct {
+	kv.TemporalTx
+	db *leafReadCountingDB
+}
+
+func (tx *leafReadCountingTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == kv.AccountsDomain || domain == kv.StorageDomain {
+		tx.db.mu.Lock()
+		tx.db.keys[string(k)] = struct{}{}
+		tx.db.mu.Unlock()
+	}
+	return tx.TemporalTx.GetLatest(domain, k, opts)
+}
+
 func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 	b := newHPHPrefetchBed(t, 256)
 	ctx, logger, db, addrs := b.ctx, b.logger, b.db, b.addrs
+	newAddrs := make([]common.Address, 32)
+	for i := range newAddrs {
+		newAddrs[i] = common.Address{0: 0xfe, 1: byte(i * 53), 19: byte(i + 1)}
+	}
 
-	root := func(prefetch, amsterdam bool) []byte {
+	root := func(prefetch, amsterdam bool) ([]byte, []string) {
 		defer func(readAhead bool, workers int) {
 			dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers
 		}(dbg.ReadAhead, dbg.TrieBALWarmupers)
@@ -122,31 +162,61 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		defer doms.Close()
 		doms.SetDisableInlineTouchKey(true)
 
-		in := make(chan applyResult, 64)
-		out := make(chan commitmentResult, 64)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		countingDB := &leafReadCountingDB{TemporalRoDB: db, keys: map[string]struct{}{}}
+		in := make(chan applyResult, 128)
+		out := make(chan commitmentResult, 128)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, countingDB, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
 		require.NoError(t, err)
 
-		const lastTxNum = 1 + 64
 		vm := newRawViewVM(2)
-		for i, addr := range addrs[:64] {
-			txNum := uint64(2 + i)
+		txNum := uint64(1)
+		for _, addr := range addrs[:64] {
+			txNum++
 			b.putAccount(t, doms, tx, addr, 2, txNum)
 			cc.handleMessage(ctx, recordTx(vm, 2, common.Hash{0x02}, txNum, &chain.Rules{IsAmsterdam: amsterdam}, nonceBalanceWrites(accounts.InternAddress(addr), 2, *uint256.NewInt(20))))
 		}
+		for _, addr := range newAddrs {
+			txNum++
+			b.putAccount(t, doms, tx, addr, 1, txNum)
+			cc.handleMessage(ctx, recordTx(vm, 2, common.Hash{0x02}, txNum, &chain.Rules{IsAmsterdam: amsterdam}, nonceBalanceWrites(accounts.InternAddress(addr), 1, *uint256.NewInt(10))))
+		}
 		started := cc.prefetch != nil
-		cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{0x02}, lastTxNum, false))
+		if cc.prefetch != nil {
+			require.NoError(t, cc.prefetch.WaitBufferFree(0))
+		}
+		cc.handleMessage(ctx, newTestBlockResult(2, common.Hash{0x02}, txNum, false))
 		running := cc.prefetch != nil
 		cc.Stop()
 		require.Equal(t, prefetch && !amsterdam, started, "the first touched key starts the prefetch, except on BAL blocks the read-ahead covers")
 		require.Equal(t, started, running, "the pool keeps running through the fold")
-		return (<-out).rootHash
+		return (<-out).rootHash, countingDB.readKeys()
 	}
 
-	want := root(false, false)
+	seed := make(map[string]struct{}, len(addrs))
+	for _, a := range addrs {
+		seed[string(a[:])] = struct{}{}
+	}
+	want, offReads := root(false, false)
 	require.NotEmpty(t, want, "computeAndCheck publishes the root with the header mismatch")
-	require.Equal(t, want, root(true, false), "prefetched branches must yield the same root as direct reads")
-	root(true, true)
+	require.Empty(t, offReads)
+	got, onReads := root(true, false)
+	require.Equal(t, want, got, "prefetched branches and leaf values must yield the same root as direct reads")
+	require.NotEmpty(t, onReads, "new accounts landing in occupied slots make the prefetch read the leaves there")
+	touched := make(map[string]struct{}, 64)
+	for _, a := range addrs[:64] {
+		touched[string(a[:])] = struct{}{}
+	}
+	displaced := 0
+	for _, k := range onReads {
+		require.Contains(t, seed, k, "the prefetch reads only leaves that existed before the block, %x is not one", k)
+		if _, ok := touched[k]; !ok {
+			displaced++
+		}
+	}
+	require.Positive(t, displaced, "the prefetch reads a leaf the block did not touch, displaced by a new account")
+	balRoot, balReads := root(true, true)
+	require.Equal(t, want, balRoot, "a BAL block yields the same root")
+	require.Empty(t, balReads, "a BAL block starts no prefetch, so it reads no leaf")
 }
 
 // The first-touch base cache must not change a root. Block 3 writes only balances, so
