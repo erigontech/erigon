@@ -31,9 +31,7 @@ jobs:
           go-version-file: cl/crypto/pq/go.mod
           cache-dependency-path: |
             cl/crypto/pq/go.sum
-            cl/crypto/pq/*.go
             golangci-lint.sum
-            .github/workflows/test-cl-crypto-pq.yml
 
       - name: Restore source mtimes for Go test caching
         working-directory: .
