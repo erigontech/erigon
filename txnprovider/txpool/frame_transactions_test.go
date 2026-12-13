@@ -65,6 +65,8 @@ type frameValidationBackend struct {
 	payer          common.Address
 	balance        uint64
 	paymaster      bool
+	canonical      bool
+	withdrawal     uint64
 	valid          bool
 	err            error
 	calls          []common.Hash
@@ -102,15 +104,17 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		}
 	}
 	return &remoteproto.FrameValidationReply{
-		Valid:             b.valid,
-		Payer:             gointerfaces.ConvertAddressToH160(b.payer),
-		PayerBalance:      gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
-		Paymaster:         b.paymaster,
-		Deadline:          expiry,
-		Dependencies:      dependencies,
-		CreationNonces:    b.creationNonces,
-		ProxyDependencies: b.proxies,
-		Signers:           b.signers,
+		Valid:              b.valid,
+		Payer:              gointerfaces.ConvertAddressToH160(b.payer),
+		PayerBalance:       gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
+		Paymaster:          b.paymaster,
+		Deadline:           expiry,
+		Dependencies:       dependencies,
+		CreationNonces:     b.creationNonces,
+		ProxyDependencies:  b.proxies,
+		Signers:            b.signers,
+		CanonicalPaymaster: b.canonical,
+		PendingWithdrawal:  gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.withdrawal)),
 	}, nil
 }
 
@@ -3455,4 +3459,120 @@ func TestAddedBlobsOfKeyedFrame(t *testing.T) {
 	require.Zero(t, pool.addedBlobs(keyed, senderPenalty{}), "replaces the pooled keyed frame")
 	require.EqualValues(t, 2, pool.addedBlobs(&ordinary, senderPenalty{}), "account nonces do not conflict with keyed ones")
 	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{lowest: pooled}), "the penalty already removed the frame from the admission view")
+}
+
+func canonicalPaymasterPoolEnv(t *testing.T) (context.Context, *TxPool, *frameValidationBackend, func(common.Address) (*TxnSlot, txpoolcfg.DiscardReason)) {
+	t.Helper()
+	chainConfig := chain.AllProtocolChanges.Copy()
+	chainConfig.BogotaTime = common.NewUint64(0)
+	ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, chainConfig)
+	backend := &frameValidationBackend{payer: common.Address{9}, paymaster: true, canonical: true, valid: true}
+	pool.ethBackend = backend
+	add := func(sender common.Address) (*TxnSlot, txpoolcfg.DiscardReason) {
+		slot := framePoolSlot(t, sender, 1, 2)
+		var txns TxnSlots
+		txns.Append(slot, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		return slot, reasons[0]
+	}
+	return ctx, pool, backend, add
+}
+
+func TestFramePoolCanonicalPaymaster(t *testing.T) {
+	ctx, pool, backend, add := canonicalPaymasterPoolEnv(t)
+	fee := frameMaxFee(framePoolSlot(t, common.Address{1}, 1, 2)).Uint64()
+	backend.balance = 2 * fee
+	sender := common.Address{1}
+	first, reason := add(sender)
+	require.Equal(t, txpoolcfg.Success, reason)
+	_, reason = add(common.Address{2})
+	require.Equal(t, txpoolcfg.Success, reason, "a canonical paymaster may back several senders")
+	_, reason = add(common.Address{3})
+	require.Equal(t, txpoolcfg.InsufficientFunds, reason)
+
+	backend.balance, backend.withdrawal = 3*fee, 1
+	_, reason = add(common.Address{3})
+	require.Equal(t, txpoolcfg.InsufficientFunds, reason, "a pending withdrawal is not available for fees")
+	backend.withdrawal = 0
+	_, reason = add(common.Address{3})
+	require.Equal(t, txpoolcfg.Success, reason)
+	require.Equal(t, frameReservation{cost: *uint256.NewInt(3 * fee)}, pool.frameReservations[backend.payer])
+
+	var mined TxnSlots
+	mined.Append(first, sender[:], false)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0), TxnSlots{}, TxnSlots{}, mined))
+	require.Equal(t, frameReservation{cost: *uint256.NewInt(2 * fee)}, pool.frameReservations[backend.payer])
+}
+
+func TestFramePoolCanonicalPaymasterRevalidation(t *testing.T) {
+	payerData := func(balance uint64) []byte {
+		return accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(balance), CodeHash: accounts.EmptyCodeHash})
+	}
+	for name, change := range map[string]func(*frameValidationBackend, *remoteproto.AccountChange, uint64){
+		"withdrawal requested": func(b *frameValidationBackend, c *remoteproto.AccountChange, fee uint64) {
+			b.withdrawal = 2 * fee
+			c.StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(common.Hash{31: 1})}}
+		},
+		"balance fell": func(b *frameValidationBackend, c *remoteproto.AccountChange, fee uint64) {
+			b.balance = fee
+			c.Data = payerData(fee)
+		},
+		"code replaced": func(b *frameValidationBackend, c *remoteproto.AccountChange, _ uint64) {
+			b.canonical = false
+			c.Action, c.Code = remoteproto.Action_UPSERT_CODE, []byte{0}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, backend, add := canonicalPaymasterPoolEnv(t)
+			fee := frameMaxFee(framePoolSlot(t, common.Address{1}, 1, 2)).Uint64()
+			backend.balance = 3 * fee
+			for _, sender := range []common.Address{{1}, {2}, {3}} {
+				_, reason := add(sender)
+				require.Equal(t, txpoolcfg.Success, reason)
+			}
+			payerChange := &remoteproto.AccountChange{
+				Action:  remoteproto.Action_UPSERT,
+				Address: gointerfaces.ConvertAddressToH160(backend.payer),
+				Data:    payerData(3 * fee),
+			}
+			change(backend, payerChange, fee)
+			block := newBlockChangeForAccounts(common.Hash{1}, 0)
+			block.ChangeBatch[0].Changes = []*remoteproto.AccountChange{payerChange}
+			require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			require.Len(t, pool.all.senderIDFrameTxn, 1)
+			reservation := frameReservation{cost: *uint256.NewInt(fee)}
+			if !backend.canonical {
+				reservation.paymasters = 1
+			}
+			require.Equal(t, reservation, pool.frameReservations[backend.payer])
+		})
+	}
+}
+
+func TestFramePoolCanonicalPaymasterDeposit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		canonical   bool
+		storage     bool
+		revalidated bool
+	}{
+		"canonical deposit":     {canonical: true},
+		"canonical storage":     {canonical: true, storage: true, revalidated: true},
+		"non-canonical deposit": {revalidated: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, backend, add := canonicalPaymasterPoolEnv(t)
+			backend.canonical, backend.balance = tc.canonical, common.Ether
+			_, reason := add(common.Address{1})
+			require.Equal(t, txpoolcfg.Success, reason)
+			calls := len(backend.calls)
+			block := newBlockChangeForAccounts(common.Hash{1}, 0, backend.payer)
+			if tc.storage {
+				block.ChangeBatch[0].Changes[0].StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(common.Hash{31: 1})}}
+			}
+			require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			require.Equal(t, tc.revalidated, len(backend.calls) > calls)
+			require.Len(t, pool.all.senderIDFrameTxn, 1)
+		})
+	}
 }

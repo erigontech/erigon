@@ -314,6 +314,8 @@ message FrameValidationReply {
   // Subset of dependencies that count toward the pool's per-proxy transaction limit.
   repeated types.H160 proxy_dependencies = 10;
   repeated FrameSignerDependency signers = 11;
+  bool canonical_paymaster = 12;
+  types.H256 pending_withdrawal = 13;
 }
 
 message BlockForTxNumRequest {

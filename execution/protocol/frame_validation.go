@@ -29,6 +29,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -49,15 +50,17 @@ import (
 // MaxCost is the amount debited from the payer at payment approval using the
 // simulated fees. The pool reserves the full signed MaxFee, which can be higher.
 type FrameValidation struct {
-	Payer             common.Address
-	MaxCost           uint256.Int
-	PayerBalance      uint256.Int
-	Paymaster         bool
-	Deadline          uint64
-	Dependencies      []common.Address
-	ProxyDependencies []common.Address
-	Signers           []FrameSignerDependency
-	CreationNonces    []FrameCreationNonce
+	Payer              common.Address
+	MaxCost            uint256.Int
+	PayerBalance       uint256.Int
+	Paymaster          bool
+	Deadline           uint64
+	Dependencies       []common.Address
+	ProxyDependencies  []common.Address
+	Signers            []FrameSignerDependency
+	CreationNonces     []FrameCreationNonce
+	CanonicalPaymaster bool
+	PendingWithdrawal  uint256.Int
 }
 
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
@@ -114,6 +117,12 @@ const (
 var errFrameValidationPrefix = errors.New("unrecognized frame validation prefix")
 
 var frameExpiryCode = common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
+
+var canonicalPaymasterCode = common.FromHex("0x3461004a5736610051575b60016001b415610084575f6001b45f5460601b60601c14156100845760026001b4610084573615610044576001355f5460a01c1115610084575b60015f5faa5b3661008457005b5f3560f81c80156101c857806005146101d7578060011461008857806002146100db578060031461013657600414610179575b5f5ffd5b50335f5460601b60601c146100bd5760016001b415610084575f6001b45f5460601b60601c14156100845760026001b4610084575b60025461008457600135801561008457600155426201518001600255005b50335f5460601b60601c146101105760016001b415610084575f6001b45f5460601b60601c14156100845760026001b4610084575b600254610084576001358015610084578060a01c61008457600355426201518001600255005b50335f5460601b60601c1461016b5760016001b415610084575f6001b45f5460601b60601c14156100845760026001b4610084575b5f6001555f6002555f600355005b60025480156100845742106100845760015480156101af575f6001555f6002555f5f5f5f845f5460601b60601c5af11561008457005b506003545f5460a01c60a01b175f555f6003555f600255005b5036602114156100845761000a565b50335f5460601b60601c1461020c5760016001b415610084575f6001b45f5460601b60601c14156100845760026001b4610084575b6001358060601c61008457805f5460a01c10156100845760a01b5f5460601b60601c175f5500")
+
+var canonicalPaymasterCodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(canonicalPaymasterCode))
+
+var canonicalPaymasterWithdrawalSlot = accounts.InternKey(common.Hash{31: 1})
 
 // FrameValidationTime estimates the next block's timestamp for pool validation.
 // If the next slot after the head has passed, it uses the current time.
@@ -361,6 +370,12 @@ func (v *frameValidationTracer) beforeFrame() error {
 				return err
 			}
 			v.Paymaster = !hash.IsEmpty()
+			if v.CanonicalPaymaster = hash == canonicalPaymasterCodeHash; v.CanonicalPaymaster {
+				v.PendingWithdrawal, err = v.evm.TransactionState().GetState(target, canonicalPaymasterWithdrawalSlot)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return v.err
@@ -419,6 +434,9 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		return
 	}
 	ctx := v.evm.FrameContext
+	if v.CanonicalPaymaster && ctx.Index == v.paymentFrame {
+		return
+	}
 	deploying := ctx.Index == v.deploymentFrame
 	stack := scope.StackData()
 	banned := false
