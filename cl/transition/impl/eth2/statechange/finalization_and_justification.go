@@ -79,6 +79,19 @@ func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTarg
 	return nil
 }
 
+// WarmTargetBalances caches the target balances of s, so the next pull-up on s does not scan the registry.
+func WarmTargetBalances(s abstract.BeaconState) error {
+	if s.Version() == clparams.Phase0Version || state.Epoch(s) <= s.BeaconConfig().GenesisEpoch+1 {
+		return nil
+	}
+	previous, current, err := computePreviousAndCurrentTargetBalancePostAltair(s, nil)
+	if err != nil {
+		return err
+	}
+	s.SetCachedTargetBalances(previous, current)
+	return nil
+}
+
 func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedParticipatingIndicies [][]bool) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessJustificationBitsAndFinalityTime).End()
 	currentEpoch := state.Epoch(s)
