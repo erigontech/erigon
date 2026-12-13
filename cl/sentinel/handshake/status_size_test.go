@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/p2p"
 	communication2 "github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -44,7 +45,8 @@ func validatePeerWithStatusResponse(t *testing.T, topic string, body []byte) boo
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, nil).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil)
+	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil, p2p.NewPeerHeads(fakeNetwork()))
 	valid, err := handshaker.ValidatePeer(t.Context(), peer.ID("peer"))
 	require.NoError(t, err)
 	return valid

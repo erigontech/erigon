@@ -73,6 +73,7 @@ type p2pManager struct {
 	host     host.Host
 	gater    *Gater
 	useful   *peerUsefulness
+	heads    *PeerHeads
 	deduper  *connDeduper
 	udpv5    *discover.UDPv5
 	ethClock eth_clock.EthereumClock
@@ -153,12 +154,14 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 		host:     host,
 		gater:    gater,
 		useful:   newPeerUsefulness(),
+		heads:    NewPeerHeads(host.Network()),
 		deduper:  newConnDeduper(host.ID(), host.Network()),
 		bwc:      bwc,
 		ethClock: ethClock,
 	}
 	host.Network().Notify(p.useful)
 	p.useful.addConnected(host.Network())
+	host.Network().Notify(p.heads)
 	host.Network().Notify(p.deduper)
 	p2pCtx, cancel := context.WithCancel(ctx)
 	initialized := false
@@ -285,6 +288,10 @@ func (p *p2pManager) MarkPeerUseful(pid peer.ID) {
 
 func (p *p2pManager) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 	return p.useful.lastUseful(pid)
+}
+
+func (p *p2pManager) PeerHeads() *PeerHeads {
+	return p.heads
 }
 
 func (p *p2pManager) ConsumeDuplicateLoss(pid peer.ID) bool {

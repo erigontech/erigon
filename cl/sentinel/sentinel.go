@@ -147,7 +147,7 @@ func New(
 	mux.Get("/", httpreqresp.NewRequestHandler(s.p2p.Host()))
 	s.httpApi = mux
 
-	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader)
+	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader, s.p2p.PeerHeads())
 
 	return s, nil
 }
@@ -188,6 +188,11 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 			log.Trace("[Sentinel] Peer disconnected", "peer", peerId, "direction", c.Stat().Direction, "addr", c.RemoteMultiaddr())
 		},
 	})
+	refreshTicker := time.NewTicker(statusRefreshInterval(s.cfg.BeaconConfig))
+	go func() {
+		defer refreshTicker.Stop()
+		s.statusRefreshLoop(refreshTicker.C)
+	}()
 	s.staticPeers = staticPeerIDs(s.cfg.NetworkConfig.StaticPeers)
 	go s.listenForPeers()
 	go s.proactiveSubnetPeerSearch() // Proactively search for peers when subnet coverage is low

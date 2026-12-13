@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
 	communication2 "github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -50,11 +52,12 @@ type HandShaker struct {
 	beaconConfig       *clparams.BeaconChainConfig
 	ethClock           eth_clock.EthereumClock
 	peerDasStateReader peerdasstate.PeerDasStateReader
+	peerHeads          *p2p.PeerHeads
 
 	mu sync.Mutex
 }
 
-func New(ctx context.Context, ethClock eth_clock.EthereumClock, beaconConfig *clparams.BeaconChainConfig, handler http.Handler, peerDasStateReader peerdasstate.PeerDasStateReader) *HandShaker {
+func New(ctx context.Context, ethClock eth_clock.EthereumClock, beaconConfig *clparams.BeaconChainConfig, handler http.Handler, peerDasStateReader peerdasstate.PeerDasStateReader, peerHeads *p2p.PeerHeads) *HandShaker {
 	// Compute initial fork digest so the status message is never all-zeros.
 	// Without this, peers connecting before SetStatus is called see a genesis-like
 	// status and may request blocks we cannot serve.
@@ -69,6 +72,7 @@ func New(ctx context.Context, ethClock eth_clock.EthereumClock, beaconConfig *cl
 		beaconConfig:       beaconConfig,
 		status:             initialStatus,
 		peerDasStateReader: peerDasStateReader,
+		peerHeads:          peerHeads,
 	}
 }
 
@@ -126,7 +130,20 @@ func (h *HandShaker) IsSet() bool {
 	return h.set
 }
 
+// ValidatePeer sends our status to the peer and checks its reply. The reply updates the peer's head sample.
 func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error) {
+	startedAt := time.Now()
+	valid, headSlot, err := h.requestStatus(ctx, id)
+	h.peerHeads.Observe(id, startedAt, headSlot, valid && h.plausibleHead(headSlot))
+	return valid, err
+}
+
+func (h *HandShaker) plausibleHead(headSlot uint64) bool {
+	currentSlot := h.ethClock.GetCurrentSlot()
+	return headSlot <= currentSlot || headSlot == currentSlot+1 && h.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(headSlot)
+}
+
+func (h *HandShaker) requestStatus(ctx context.Context, id peer.ID) (valid bool, headSlot uint64, err error) {
 	// Always validate fork digest — the constructor initialises it from
 	// ethClock, so we can reject wrong-network peers even before the CL
 	// stages call SetStatus with finalized/head info.
@@ -143,7 +160,7 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 		v1Status.EarliestAvailableSlot = nil
 		v1Buf := new(bytes.Buffer)
 		if err := ssz_snappy.EncodeAndWrite(v1Buf, &v1Status); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		fallbackBodyHex = hex.EncodeToString(v1Buf.Bytes())
 		topic = communication2.StatusProtocolV2 + "," + communication2.StatusProtocolV1
@@ -154,11 +171,11 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 
 	buf := new(bytes.Buffer)
 	if err := ssz_snappy.EncodeAndWrite(buf, status); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://service.internal/", buf)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	req.Header.Set("REQRESP-PEER-ID", id.String())
 	req.Header.Set("REQRESP-TOPIC", topic)
@@ -167,7 +184,7 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 	}
 	resp, err := httpreqresp.Do(h.handler, req)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer resp.Body.Close()
 
@@ -176,13 +193,13 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 		code, err := strconv.Atoi(responseCodeText)
 		if err != nil {
 			message, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-			return false, fmt.Errorf("hand shake error: %s, %s", responseCodeText, message)
+			return false, 0, fmt.Errorf("hand shake error: %s, %s", responseCodeText, message)
 		}
 		message, err := httpreqresp.ResponseCode(code).ErrorMessage(resp)
 		if err != nil {
-			return false, fmt.Errorf("hand shake error: %s, %w", responseCodeText, err)
+			return false, 0, fmt.Errorf("hand shake error: %s, %w", responseCodeText, err)
 		}
-		return false, fmt.Errorf("hand shake error: %s, %s", responseCodeText, message)
+		return false, 0, fmt.Errorf("hand shake error: %s, %s", responseCodeText, message)
 	}
 	responseStatus := &cltypes.Status{}
 
@@ -194,17 +211,17 @@ func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error)
 	}
 	if err := ssz_snappy.DecodeAndReadNoForkDigestExactPayload(resp.Body, responseStatus, respVersion, uint64(responseStatus.EncodingSizeSSZ())); err != nil {
 		log.Debug("DecodeAndReadNoForkDigest", "error", err)
-		return false, nil
+		return false, 0, nil
 	}
 	forkDigest, err := h.ethClock.CurrentForkDigest()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if responseStatus.ForkDigest != forkDigest {
 		respDigest := common.Bytes4{}
 		copy(respDigest[:], responseStatus.ForkDigest[:])
 		log.Trace("Fork digest mismatch", "responseStatus.ForkDigest", respDigest, "forkDigest", forkDigest, "responseStatus.HeadSlot", responseStatus.HeadSlot)
-		return false, nil
+		return false, 0, nil
 	}
-	return true, nil
+	return true, responseStatus.HeadSlot, nil
 }
