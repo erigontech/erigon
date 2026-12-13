@@ -27,9 +27,13 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -355,13 +359,82 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	})
 
 	t.Run("recipient read by a reverted call", func(t *testing.T) {
-		pe, be, _ := run(t, true, two, second)
+		pe, be, result := run(t, true, two, second)
+		write, ok := result.TxOut.GetBalance(second)
+		require.True(t, ok)
+		require.Equal(t, *uint256.NewInt(202), write.Val)
 		reads := be.blockIO.ReadSet(0)
 		read, ok := reads.GetBalance(second)
 		require.True(t, ok, "finalization keeps the recorded balance read")
 		require.Equal(t, *uint256.NewInt(200), read.Val)
+		_, freshRead := reads.GetBalance(recipient)
+		require.False(t, freshRead, "the fresh recipient's credit read stays out of the read set")
+		require.Equal(t, int64(3), be.blockIO.ReadCount())
 		require.Equal(t, int64(4), pe.readCount.Load(), "sender balance and nonce, the recorded recipient read, and one fresh credit read")
 	})
+}
+
+func TestParallelBalanceDeltaExecutorCountsCreditReads(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, err := db.BeginTemporalRo(ctx) //nolint:gocritic
+	require.NoError(t, err)
+	defer tx.Rollback()
+	domains, err := execctx.NewSharedDomains(ctx, tx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
+	pe := newSimExecutor(chainSpec.Config, db, domains, log.New())
+	pe.prevBlocks = state.NewPrevBlockList()
+	_, cancel, err := pe.run(ctx)
+	require.NoError(t, err)
+	defer cancel(nil)
+
+	first := accounts.InternAddress(common.Address{0xc4})
+	second := accounts.InternAddress(common.Address{0xc5})
+	replay := func(txTask *exec.TxTask, _ *vm.EVM, ts *state.TransactionState) *exec.TxResult {
+		result := &exec.TxResult{Dep: ts.DepTxIndex(), TxOut: &state.WriteSet{}}
+		switch txTask.TxIndex {
+		case 0:
+			for _, addr := range []accounts.Address{first, second} {
+				account := accounts.NewAccount()
+				account.Balance.SetUint64(100)
+				result.TxOut.SetAddress(addr, &state.VersionedWrite[*accounts.Account]{WriteHeader: state.WriteHeader{Address: addr, Path: state.AddressPath, Version: txTask.Version()}, Val: &account})
+			}
+		case 1:
+			if !txTask.NoDeferredCredits {
+				result.DeferredCredits = map[accounts.Address]uint256.Int{first: *uint256.NewInt(1), second: *uint256.NewInt(2)}
+			}
+		}
+		return result
+	}
+	for _, w := range pe.execWorkers {
+		w.SetExecuteOverride(replay)
+	}
+	txs := types.Transactions{simSelfSendTx(t, pe.cfg.chainConfig, 0), simSelfSendTx(t, pe.cfg.chainConfig, 1)}
+	bc := &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}, Txs: txs, Config: pe.cfg.chainConfig, Engine: pe.cfg.engine, Logger: pe.logger}
+	applyResults := make(chan applyResult, 1000)
+	consumers := newResultStream()
+	consumers.register("applyResults", applyResults)
+	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0, consumers: consumers}
+	var result *blockResult
+	for r := range applyResults {
+		var ok bool
+		if result, ok = r.(*blockResult); ok {
+			break
+		}
+	}
+	pe.cancelExecLoop(nil)
+	require.NoError(t, pe.wait())
+	require.NotNil(t, result)
+	require.NoError(t, result.Err)
+	writes := result.TxIO.WriteSet(1)
+	for addr, want := range map[accounts.Address]uint64{first: 101, second: 102} {
+		write, ok := writes.GetBalance(addr)
+		require.True(t, ok)
+		require.Equal(t, *uint256.NewInt(want), write.Val)
+	}
+	require.Equal(t, result.TxIO.ReadCount()+2, pe.readCount.Load())
 }
 
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
