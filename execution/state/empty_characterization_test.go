@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 // Characterization of Empty() over the parallel (versionMap) path, pinning the
@@ -277,8 +278,9 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	require.True(t, empty)
 }
 
-// A value credit to an EOA that is not the coinbase cannot be deferred, so deferral must
-// not add reads of it: a larger read set costs every such credit and widens validation.
+// A value credit to an EOA that is not the coinbase and has empty code in its base account
+// cannot be deferred, so deferral must not add reads of it: a larger read set costs every
+// such credit and widens validation.
 func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 	t.Parallel()
 	addr := getAddress(40)
@@ -456,12 +458,13 @@ func TestDeferredCredits_ToClearedDelegation(t *testing.T) {
 	delegation := types.AddressToDelegation(getAddress(43))
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(delegation))
 	reader := &codeReader{addr: addr, account: &account, code: delegation}
+	rules := (&evmtypes.BlockContext{BlockNumber: 1}).Rules(chain.TestChainOsakaConfig)
 	vm := NewVersionMap(nil)
 	clear := NewWithVersionMap(reader, vm)
 	clear.WithTxContext(0, 1)
 	require.NoError(t, clear.SetNonce(addr, 6, tracing.NonceChangeUnspecified))
 	require.NoError(t, clear.SetCode(addr, nil, tracing.CodeChangeUnspecified))
-	writes, err := clear.FinalizedWrites(&chain.Rules{IsPrague: true})
+	writes, err := clear.FinalizedWrites(rules)
 	require.NoError(t, err)
 	vm.FlushWrites(writes, true)
 
@@ -472,12 +475,21 @@ func TestDeferredCredits_ToClearedDelegation(t *testing.T) {
 			if deferCredits {
 				ts.EnableDeferredCredits(getAddress(41), getAddress(42))
 			}
+			empty, err := ts.Empty(addr)
+			require.NoError(t, err)
+			require.False(t, empty)
 			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 			if deferCredits {
 				require.Equal(t, map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}, ts.DeferredCredits())
-				empty, err := ts.Empty(addr)
-				require.NoError(t, err)
-				require.False(t, empty)
+				reads := ts.Reads()
+				codeHash, ok := reads.GetCodeHash(addr)
+				require.True(t, ok)
+				require.Equal(t, 1, codeHash.Version.TxIndex)
+				require.True(t, codeHash.Val.IsEmpty())
+				nonce, ok := reads.GetNonce(addr)
+				require.True(t, ok)
+				require.Equal(t, 1, nonce.Version.TxIndex)
+				require.Equal(t, uint64(6), nonce.Val)
 			} else {
 				require.Nil(t, ts.DeferredCredits())
 			}

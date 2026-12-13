@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -27,12 +28,18 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 var parallelHub = common.HexToAddress("0x00000000000000000000000000000000000000d3")
@@ -310,7 +317,9 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 	config := chain.TestChainOsakaConfig
 	clear, err := types.SignAuthorization(authorityKey, *config.ChainID, common.Address{}, 1)
 	require.NoError(t, err)
-	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+	m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithExecWorkerCount(8), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
+	signer := types.LatestSignerForChainID(config.ChainID)
+	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		for i := range n {
 			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
 			switch i {
@@ -331,6 +340,39 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 			}
 		}
 	})
+	require.NoError(t, err)
+	block := blocks.Blocks[0]
+	txs := block.Transactions()
+	clearIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.Type() == types.SetCodeTxType })
+	payerIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.GetTo() != nil && *txn.GetTo() == payer })
+	require.Less(t, clearIdx, payerIdx)
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		header := block.HeaderNoCopy()
+		reader := m.NewStateReader(tx)
+		blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
+		clearTs := state.AcquireExec(reader, nil, header.Number.Uint64(), clearIdx)
+		defer state.ReleaseExec(clearTs)
+		execute := func(ts *state.TransactionState, txIndex int) *exec.TxResult {
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
+			task := &exec.TxTask{TxIndex: txIndex, BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: txs, EvmBlockContext: blockContext, BlockState: clearTs.BlockState()}}
+			require.NoError(t, task.Reset(evm, ts))
+			result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
+			require.NoError(t, result.Err)
+			require.False(t, result.ExecutionResult.Failed())
+			return result
+		}
+		cleared := execute(clearTs, clearIdx)
+		clearTs.VersionMap().FlushWrites(cleared.TxOut, true)
+		payerTs := state.AcquireExec(reader, clearTs.BlockState(), header.Number.Uint64(), payerIdx)
+		defer state.ReleaseExec(payerTs)
+		paid := execute(payerTs, payerIdx)
+		authorityAddr := accounts.InternAddress(authority)
+		require.Equal(t, map[accounts.Address]uint256.Int{authorityAddr: *uint256.NewInt(1)}, paid.DeferredCredits)
+		_, wroteBalance := paid.TxOut.GetBalance(authorityAddr)
+		require.False(t, wroteBalance)
+		return nil
+	}))
+	require.NoError(t, m.InsertChain(blocks))
 	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
 		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(authority))
 		require.NoError(t, err)
