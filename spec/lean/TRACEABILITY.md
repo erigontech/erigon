@@ -339,6 +339,26 @@ block's own root. Each of those is now a rule.
 | `Availability.readable`, `Availability.a_member_below_the_frontier_is_refused` | `AVAILABILITY.md` § A level answers three things | `db/state/inverted_index.go` `admittedAbove` | every file-change notification | **full** |
 | `Availability.coverageFrom`, `Availability.remnants`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_listing_that_never_reached_the_frontier_is_behind`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles`, `Aggregator.CheckExecutable` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup, `SpawnExecuteBlocksStage` ← stage loop | **full** |
 
+## Archival.Lookup
+
+Availability states what one level may answer about a listing it has. This
+states the complement: what an acquisition may conclude when the levels it can
+reach do not hold what it needs. Written from soak cycle-003 leg M, where a
+mode-B unwind reported a history gap as a fact about the data while a reachable
+peer was advertising the very file — the classifier that selected candidates
+keyed on the `history/` subdirectory, which a peer's advertisement never
+carries, so the peer-fill branch could not match whatever any peer offered.
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `Lookup.offered`, `Lookup.holds`, `Lookup.the_union_covers_what_no_single_supplier_does`, `Lookup.reaching_a_supplier_that_offers_it_answers_value` | `LOOKUP.md` § Coverage: the union of what you can reach | `node/components/storage/provider_unwind_history_ensure.go` `itemsForHoles`, `isHistoryOrIdxOrAccessor` | `Provider.Unwind` ← `SetHead` mode B | **full** |
+| `Lookup.acquisition`, `Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable`, `Lookup.unreachability_never_answers_absent`, `Lookup.absent_means_the_catalogue_does_not_name_it` | `LOOKUP.md` § Coverage: the union of what you can reach | *unimplemented — the refusal still reports a gap, and no catalogue is consulted* | — | **rule only** |
+
+The second row is the work this failure left behind. Filling the hole from a
+peer is now possible, so the common case is served; what is still missing is a
+catalogue to distinguish a coordinate nobody can reach from one that does not
+exist, and a refusal that says which of those it means.
+
 The blame rule is worth the row on its own. `recalcVisibleFiles` folds the cap
 to a fixpoint, and it used to report the list that lowered on the *last* pass.
 Every pass after the first runs under a cap some other list already cut, so

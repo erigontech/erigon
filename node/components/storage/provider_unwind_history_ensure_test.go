@@ -573,6 +573,34 @@ func TestItemsForHoles_FillsSeamFromAPeerThatHoldsIt(t *testing.T) {
 			"and a file past the hole is not needed")
 }
 
+// A peer advertises bare file names: the subdirectory is the consumer's own
+// layout, not part of what a peer offers. A classifier keyed on "history/"
+// therefore drops every file a peer could fill a hole with, which makes the
+// peer-fill branch unreachable however much the peer advertises.
+func TestItemsForHoles_FillsSeamFromAPeersBareNames(t *testing.T) {
+	t.Parallel()
+
+	hash := [20]byte{0xab}
+	advertised := map[string]*snapshot.FileEntry{
+		"v2.1-accounts.403-404.v":    {Name: "v2.1-accounts.403-404.v", TorrentHash: hash},
+		"v3.1-accounts.403-404.ef":   {Name: "v3.1-accounts.403-404.ef", TorrentHash: hash},
+		"v2.0-accounts.403-404.vi":   {Name: "v2.0-accounts.403-404.vi", TorrentHash: hash},
+		"v2.0-accounts.403-404.kv":   {Name: "v2.0-accounts.403-404.kv", TorrentHash: hash},
+		"v2.0-accounts.403-404.kvi":  {Name: "v2.0-accounts.403-404.kvi", TorrentHash: hash},
+		"v2.0-accounts.403-404.bt":   {Name: "v2.0-accounts.403-404.bt", TorrentHash: hash},
+		"v2.0-accounts.403-404.kvei": {Name: "v2.0-accounts.403-404.kvei", TorrentHash: hash},
+	}
+
+	require.Equal(t,
+		[]string{
+			"v2.0-accounts.403-404.vi",
+			"v2.1-accounts.403-404.v",
+			"v3.1-accounts.403-404.ef",
+		},
+		namesOf(itemsForHoles(advertised, []historyHole{{"accounts", 403}}, testStepSize)),
+		"the walk reads history, the inverted index and their accessors; domain values are not walked")
+}
+
 // An entry with no info-hash names a file nothing can fetch, so offering
 // it would turn a loud gap into a silent failed download.
 func TestItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {

@@ -32,6 +32,10 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_holds
+var _ = traced.Lookup_offered
+var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
+var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
@@ -39,3 +43,9 @@ var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = consumerRetention
+
+// Lookup.holds, Lookup.offered, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_union_covers_what_no_single_supplier_does
+var _ = isHistoryOrIdxOrAccessor
+
+// Lookup.holds, Lookup.offered, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_union_covers_what_no_single_supplier_does
+var _ = itemsForHoles

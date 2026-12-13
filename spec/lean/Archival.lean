@@ -1,5 +1,6 @@
 import Archival.Admission
 import Archival.Availability
+import Archival.Lookup
 import Archival.Retention
 import Archival.Ownership
 import Archival.Quorum

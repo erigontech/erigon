@@ -64,6 +64,36 @@ elsewhere in this document wearing different clothes:
   identity lookup can stop at the first level that has the record, while an
   as-of lookup must be sure no nearer level holds a later value within range.
 
+## Coverage: the union of what you can reach
+
+The levels above are tiers of one node's own storage. The furthest one is not a
+disk, it is the archive, and the archive is partial suppliers. Its defining
+property is that the whole canonical set is available from them, which is a
+property of their **union** and of no single one of them.
+
+That makes two different questions easy to confuse, and the confusion is always
+in the same direction:
+
+| Question | Answered by | What a miss means |
+| --- | --- | --- |
+| does this coordinate exist? | the catalogue | `absent` |
+| is it proximate? | the union of the reachable offers | `unreadable` — a fetch not yet made, or a supplier not reached |
+
+A node asks the suppliers it happens to reach. Whatever they say, it has
+measured proximity. Publishing that as existence is the same
+`unreadable`-into-`absent` conversion the contract forbids within a level, one
+level up — and it is worse here, because the catalogue was never consulted, so
+nothing in the chain of reasoning was ever entitled to say `absent`.
+
+Two consequences for any code that fills a gap from suppliers:
+
+- **Ask the union, not a supplier.** A check of the form "does some one
+  supplier cover what I need" fails exactly where the archive is doing its job.
+- **Reaching fewer suppliers degrades latency, never truth.** A node that can
+  reach none of them still may not conclude that a coordinate the catalogue
+  names is missing.
+
+
 ## What the tier reading makes obvious
 
 Several requirements stop looking like separate rules and start looking like one

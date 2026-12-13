@@ -1230,3 +1230,50 @@ var FlowOfferedBlockTip = Translation{
 		Retention_narrowing_the_fetch_keeps_every_readable_member,
 	},
 }
+
+// StorageIsHistoryOrIdxOrAccessor is the recorded translation of 4 rules
+// into node/components/storage/provider_unwind_history_ensure.go,
+// isHistoryOrIdxOrAccessor.
+//
+// Rules carried:
+//   - Lookup.holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offered, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reaching_a_supplier_that_offers_it_answers_value, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 676e039c27e4f077; a test runs it.
+var StorageIsHistoryOrIdxOrAccessor = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "isHistoryOrIdxOrAccessor",
+	Hash:     "676e039c27e4f077",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_holds,
+		Lookup_offered,
+		Lookup_reaching_a_supplier_that_offers_it_answers_value,
+		Lookup_the_union_covers_what_no_single_supplier_does,
+	},
+}
+
+// StorageItemsForHoles is the recorded translation of 4 rules into
+// node/components/storage/provider_unwind_history_ensure.go, itemsForHoles.
+//
+// Rules carried:
+//   - Lookup.holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offered, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reaching_a_supplier_that_offers_it_answers_value, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
+//
+// Code hash e4faca7b796fc283; a test runs it.
+var StorageItemsForHoles = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "itemsForHoles",
+	Hash:     "e4faca7b796fc283",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_holds,
+		Lookup_offered,
+		Lookup_reaching_a_supplier_that_offers_it_answers_value,
+		Lookup_the_union_covers_what_no_single_supplier_does,
+	},
+}

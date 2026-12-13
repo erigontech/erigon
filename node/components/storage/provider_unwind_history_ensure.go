@@ -763,10 +763,23 @@ func filterMissingOnDisk(needed []snapcfg.PreverifiedItem, snapDir string) ([]db
 	return missing, paths, names
 }
 
+// walkFileExts are the files the compute walk reads: history values, the
+// inverted index, and the accessors of both. Domain values (.kv, .bt, .kvi,
+// .kvei) are not walked.
+var walkFileExts = map[string]struct{}{"v": {}, "ef": {}, "efi": {}, "vi": {}}
+
+// isHistoryOrIdxOrAccessor reports whether name is a file the compute walk
+// reads. The subdirectory is the local layout rather than part of the name, so
+// the registry carries "history/<file>" while a peer advertises the bare
+// "<file>" for the same thing: deciding on the extension admits both, and
+// deciding on the prefix silently admits only the registry.
 func isHistoryOrIdxOrAccessor(name string) bool {
-	return strings.HasPrefix(name, "history/") ||
-		strings.HasPrefix(name, "idx/") ||
-		strings.HasPrefix(name, "accessor/")
+	_, ext, ok := strings.CutLast(filepath.Base(name), ".")
+	if !ok {
+		return false
+	}
+	_, walked := walkFileExts[ext]
+	return walked
 }
 
 // isWalkDomain reports whether the state file's domain is one the
