@@ -3087,6 +3087,20 @@ func TestIsPayloadProcessedHashAndForkGraphVerdicts(t *testing.T) {
 	}
 }
 
+func TestSharedValidVerdictSurvivesEth2RootsEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	parent, sibling, hash := common.Hash{0xc1}, common.Hash{0xc2}, common.Hash{0xc3}
+	store.MarkPayloadStatus(parent, hash, execution_client.PayloadStatusNotValidated)
+	for i := range checkpointsPerCache - 1 {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	store.MarkPayloadStatus(sibling, hash, execution_client.PayloadStatusValidated)
+	_, mapped := store.eth2Roots.Peek(parent)
+	require.False(t, mapped)
+
+	require.True(t, store.IsPayloadProcessed(parent))
+}
+
 func TestIsPayloadProcessedByRootInvalidatedHash(t *testing.T) {
 	store := newPreGloasStore(t)
 	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.DenebVersion)

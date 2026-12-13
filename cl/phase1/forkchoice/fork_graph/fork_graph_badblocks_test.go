@@ -98,6 +98,9 @@ func TestForkGraphPrunesInvalidBlockBadBlocks(t *testing.T) {
 	_, status, _ = graph.AddChainSegment(blockC, true)
 	require.Equal(t, InvalidBlock, status)
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks))
+	rootC, err := blockC.Block.HashSSZ()
+	require.NoError(t, err)
+	require.False(t, graph.IsPayloadProcessed(rootC), "a failed state transition is not a verdict on the payload")
 
 	require.NoError(t, graph.Prune(blockC.Block.Slot))
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks),

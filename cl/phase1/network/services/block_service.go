@@ -98,6 +98,9 @@ type blockJob struct {
 	block            *cltypes.SignedBeaconBlock
 	creationTime     time.Time
 	scheduleSequence uint64
+	// The start of the current wait for an attempt: creation, or the last tick that saw an attempt. After creation only
+	// the service loop uses it.
+	waitingSince time.Time
 
 	mu                  sync.Mutex
 	store               func(context.Context) error
@@ -109,7 +112,6 @@ type blockJob struct {
 	lastAttempt         *blockJobAttempt
 	retryAfter          time.Time
 	retryDelay          time.Duration
-	retryAdmitted       time.Time
 	waitsForColumns     bool
 	storageErrorLogged  bool
 	finishPayloadImport func()
@@ -153,11 +155,13 @@ func newBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) e
 	if store != nil {
 		generation = 1
 	}
+	now := time.Now()
 	return &blockJob{
 		block:            block,
 		store:            store,
 		storeGeneration:  generation,
-		creationTime:     time.Now(),
+		creationTime:     now,
+		waitingSince:     now,
 		scheduleSequence: publishedBlockJobSequence.Add(1),
 		attempt:          &blockJobAttempt{done: make(chan struct{})},
 	}
@@ -1127,7 +1131,8 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	return nil
 }
 
-// isParentPayloadInvalidated walks up to the first VALID ancestor or finality, so it also reports a payload invalid only because an ancestor's payload is.
+// isParentPayloadInvalidated also reports a payload invalid only because an ancestor's payload is. It walks up to the
+// first VALID ancestor, finality or a missing header; ancestors past a missing header are not checked.
 func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *cltypes.BeaconBlockHeader, finalizedEpoch uint64) bool {
 	finalizedStartSlot, ok := safeMultiplyUint64(finalizedEpoch, b.beaconCfg.SlotsPerEpoch)
 	if !ok {
@@ -1630,8 +1635,12 @@ func (b *blockService) loop(ctx context.Context) {
 	processScheduled := func(root [32]byte, job *blockJob, now time.Time) {
 		job.mu.Lock()
 		importRetry := job.store == nil && job.pendingBlockWrite == nil
-		notDue := job.running || job.terminal || now.Before(job.retryAfter)
+		running := job.running
+		notDue := running || job.terminal || now.Before(job.retryAfter)
 		job.mu.Unlock()
+		if running || !importRetry {
+			job.waitingSince = now
+		}
 		if !importRetry {
 			updateStorageBackoff(b.processScheduledBlock(ctx, root, job, now))
 			return
@@ -1639,9 +1648,7 @@ func (b *blockService) loop(ctx context.Context) {
 		if !notDue {
 			select {
 			case retrySlots <- struct{}{}:
-				job.mu.Lock()
-				job.retryAdmitted = now
-				job.mu.Unlock()
+				job.waitingSince = now
 				go func() {
 					defer func() { <-retrySlots }()
 					if attempt := b.processScheduledBlock(ctx, root, job, now); attempt != nil {
@@ -1669,22 +1676,17 @@ func (b *blockService) loop(ctx context.Context) {
 				continue
 			}
 			type scheduledJob struct {
-				root     [32]byte
-				job      *blockJob
-				admitted time.Time
+				root [32]byte
+				job  *blockJob
 			}
 			var scheduled []scheduledJob
 			b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
-				job := value.(*blockJob)
-				job.mu.Lock()
-				admitted := job.retryAdmitted
-				job.mu.Unlock()
-				scheduled = append(scheduled, scheduledJob{key.([32]byte), job, admitted})
+				scheduled = append(scheduled, scheduledJob{key.([32]byte), value.(*blockJob)})
 				return true
 			})
-			// Jobs that wait on a dependency are due again on every tick, so the least recently admitted go first
+			// Jobs that wait on a dependency are due again on every tick, so the longest waiting go first
 			// to keep them from holding every retry slot.
-			slices.SortFunc(scheduled, func(x, y scheduledJob) int { return x.admitted.Compare(y.admitted) })
+			slices.SortFunc(scheduled, func(x, y scheduledJob) int { return x.job.waitingSince.Compare(y.job.waitingSince) })
 			for _, s := range scheduled {
 				now := time.Now()
 				// Storage failures delay further attempts for scheduled jobs, but expiry

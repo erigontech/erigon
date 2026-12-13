@@ -1264,7 +1264,12 @@ func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 }
 
 func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
-	if status, seen := f.GetRecentExecutionPayloadStatus(f.GetEth1Hash(blockRoot)); seen &&
+	// eth2Roots evicts much earlier than verifiedExecutionPayloadHashes.
+	executionBlockHash, ok := f.verifiedExecutionPayloadHashes.Get(blockRoot)
+	if !ok {
+		executionBlockHash = f.GetEth1Hash(blockRoot)
+	}
+	if status, seen := f.GetRecentExecutionPayloadStatus(executionBlockHash); seen &&
 		(status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated) {
 		return true
 	}

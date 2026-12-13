@@ -351,6 +351,139 @@ func TestLoopAdmitsReadyBlockWhileMoreThanRetrySlotsWait(t *testing.T) {
 	require.Eventually(t, func() bool { return waiting.readyCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "blocks waiting on dependencies must not keep every retry slot")
 }
 
+type targetReadyStore struct {
+	*onBlockErrorStore
+	target      common.Hash
+	ready       atomic.Bool
+	targetCalls atomic.Int32
+	readyCalls  atomic.Int32
+}
+
+func (s *targetReadyStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	if block.Block.StateRoot != s.target {
+		return forkchoice.ErrEIP7594ColumnDataNotAvailable
+	}
+	s.targetCalls.Add(1)
+	if !s.ready.Load() {
+		return forkchoice.ErrEIP7594ColumnDataNotAvailable
+	}
+	s.readyCalls.Add(1)
+	return s.onBlockErrorStore.OnBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability)
+}
+
+func TestLoopAdmitsWaitingBlockWhileFreshBlocksKeepArriving(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	service, block, store, _ := newAcceptFixture(t)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	next := 0
+	schedule := func() {
+		next++
+		copied := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+		require.NoError(t, copied.DecodeSSZ(encoded, int(block.Version())))
+		copied.Block.StateRoot = common.Hash{byte(next), byte(next >> 8)}
+		service.scheduleBlockForLaterProcessing(copied, nil, true, false)
+	}
+	waiting := &targetReadyStore{onBlockErrorStore: store.onBlockErrorStore, target: common.Hash{1}}
+	service.forkchoiceStore = waiting
+	schedule() // the target, admitted once while its dependency is missing
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go service.loop(ctx)
+	require.Eventually(t, func() bool { return waiting.targetCalls.Load() > 0 }, time.Second, time.Millisecond)
+	waiting.ready.Store(true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && waiting.readyCalls.Load() == 0 {
+		for range maxConcurrentGossipBlockImports {
+			schedule()
+		}
+		time.Sleep(blockJobsIntervalTick / 5)
+	}
+	require.Positive(t, waiting.readyCalls.Load(), "a block that waits longer must not be starved by blocks that arrived after it")
+}
+
+func TestLoopRetriesGossipImportWhileAcceptedBlockWriteKeepsFailing(t *testing.T) {
+	service, block, store, _ := newAcceptFixture(t)
+	db := &blockWriteOutageDB{RwDB: service.db}
+	db.failing.Store(true)
+	service.db = db
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	queued := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+	require.NoError(t, queued.DecodeSSZ(encoded, int(block.Version())))
+	queued.Block.StateRoot = common.Hash{1}
+	waiting := &targetReadyStore{onBlockErrorStore: store.onBlockErrorStore, target: queued.Block.StateRoot}
+	service.forkchoiceStore = waiting
+	service.scheduleBlockForLaterProcessing(block, nil, true, true)
+	service.scheduleBlockForLaterProcessing(queued, nil, true, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go service.loop(ctx)
+
+	require.Eventually(t, func() bool { return waiting.targetCalls.Load() > 0 }, 3*time.Second, time.Millisecond, "a failing block write must not keep later imports from running")
+}
+
+type heldRetriesStore struct {
+	*onBlockErrorStore
+	waiting      common.Hash
+	waitingCalls atomic.Int32
+	stalled      chan struct{}
+	finish       chan struct{}
+}
+
+func (s *heldRetriesStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	if block.Block.StateRoot == s.waiting {
+		s.waitingCalls.Add(1)
+		return forkchoice.ErrEIP7594ColumnDataNotAvailable
+	}
+	s.stalled <- struct{}{}
+	select {
+	case <-s.finish:
+	case <-ctx.Done():
+	}
+	return forkchoice.ErrEIP7594ColumnDataNotAvailable
+}
+
+func TestLoopAdmitsQueuedBlockBeforeStalledRetriesRunAgain(t *testing.T) {
+	service, block, store, _ := newAcceptFixture(t)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	schedule := func(id byte) {
+		copied := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+		require.NoError(t, copied.DecodeSSZ(encoded, int(block.Version())))
+		copied.Block.StateRoot = common.Hash{id}
+		service.scheduleBlockForLaterProcessing(copied, nil, true, false)
+	}
+	const waitingID = maxConcurrentGossipBlockImports + 1
+	stalling := &heldRetriesStore{
+		onBlockErrorStore: store.onBlockErrorStore,
+		waiting:           common.Hash{waitingID},
+		stalled:           make(chan struct{}, 2*maxConcurrentGossipBlockImports),
+		finish:            make(chan struct{}),
+	}
+	service.forkchoiceStore = stalling
+	for i := range maxConcurrentGossipBlockImports {
+		schedule(byte(i + 1))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go service.loop(ctx)
+	for range maxConcurrentGossipBlockImports {
+		receiveWithin(t, stalling.stalled)
+	}
+	schedule(waitingID)
+	time.Sleep(3 * blockJobsIntervalTick)
+	for range maxConcurrentGossipBlockImports {
+		stalling.finish <- struct{}{}
+	}
+
+	require.Eventually(t, func() bool { return stalling.waitingCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "a block that waited during the stall must run before the stalled retries take the slots again")
+}
+
 func receiveWithin[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {
