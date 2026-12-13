@@ -289,6 +289,59 @@ func TestParallelCreditToAuthorityCreatedInSameTxMatchesSerial(t *testing.T) {
 	}))
 }
 
+func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
+	delegate := common.HexToAddress("0x00000000000000000000000000000000000000e1")
+	const n = 8
+	alloc := types.GenesisAlloc{delegate: {Code: []byte{0x00}}}
+	authorityKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7a}, 32))
+	require.NoError(t, err)
+	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
+	alloc[authority] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: append([]byte{0xef, 0x01, 0x00}, delegate[:]...)}
+	senderKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7b}, 32))
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(senderKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	payerKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7c}, 32))
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(payerKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	payer := common.HexToAddress("0x00000000000000000000000000000000006f0002")
+	alloc[payer] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(authority, 1), 0x00)}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	alloc[parallelHub] = types.GenesisAccount{Balance: big.NewInt(100), Code: []byte{0x00}}
+	config := chain.TestChainOsakaConfig
+	clear, err := types.SignAuthorization(authorityKey, *config.ChainID, common.Address{}, 1)
+	require.NoError(t, err)
+	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+			switch i {
+			case 1:
+				setCode, err := types.SignTx(&types.SetCodeTransaction{
+					DynamicFeeTransaction: types.DynamicFeeTransaction{
+						CommonTx: types.CommonTx{GasLimit: 200_000, To: &delegate},
+						ChainID:  *config.ChainID,
+						TipCap:   *uint256.NewInt(1_000_000_000),
+						FeeCap:   *uint256.NewInt(10_000_000_000),
+					},
+					Authorizations: []types.Authorization{clear},
+				}, *signer, senderKey)
+				require.NoError(t, err)
+				b.AddTx(setCode)
+			case n / 2:
+				addSignedTx(t, b, signer, payerKey, payer, uint256.NewInt(0))
+			}
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(authority))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(1), account.Balance.Uint64())
+		require.Equal(t, uint64(2), account.Nonce)
+		require.True(t, account.CodeHash.IsEmpty())
+		return nil
+	}))
+}
+
 func TestParallelCreditToCoinbaseCreatedInSameTxMatchesSerial(t *testing.T) {
 	coinbase := common.HexToAddress("0x00000000000000000000000000000000000c0b01")
 	const n = 8

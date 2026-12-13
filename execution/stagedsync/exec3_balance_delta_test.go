@@ -107,6 +107,16 @@ func TestParallelBalanceDeltaCredits(t *testing.T) {
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
 
+func TestParallelBalanceDeltaCreditsWrap(t *testing.T) {
+	const txs = 3
+	fx := balanceCreditFixture(t, txs)
+	account := fx.Accounts[counterAddr]
+	account.Balance = new(uint256.Int).SetAllOne().Bytes32()
+	fx.Accounts[counterAddr] = account
+	err := runPoolReplay(t, context.Background(), fx, "4", counterBalanceIs(t, *uint256.NewInt(txs - 1)))
+	require.NoError(t, err)
+}
+
 type balanceDeltaFeeReader struct {
 	state.StateReader
 	burntAddress    accounts.Address
