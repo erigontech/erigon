@@ -459,7 +459,7 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 	}
 	epoch := state.Epoch(baseState.BeaconState)
 	var shuffledSet []uint32
-	if f.beaconCfg.MinSeedLookahead == 1 {
+	if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 {
 		dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
 		if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
 			shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)

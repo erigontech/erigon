@@ -43,14 +43,17 @@ import (
 
 func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		lookahead uint64
-	}{{"preset", 1}, {"zero_lookahead", 0}} {
+		name         string
+		lookahead    uint64
+		maxLookahead uint64
+		hit          bool
+	}{{"preset", 1, 4, true}, {"zero_lookahead", 0, 4, false}, {"zero_max_lookahead", 1, 0, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFreshPrecacheValidatorCaches(t)
 			cfg := clparams.MainnetBeaconConfig
 			clparams.ApplyMinimalPreset(&cfg)
 			cfg.MinSeedLookahead = tc.lookahead
+			cfg.MaxSeedLookahead = tc.maxLookahead
 			genesis, keys, err := devgenesis.BuildGenesisState("checkpoint", 64, &cfg, 0, common.Hash{})
 			require.NoError(t, err)
 			root, err := genesis.BlockRoot()
@@ -111,7 +114,7 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			require.Equal(t, common.Hash(root), checkpointRoot)
 			got := committee()
 			require.Equal(t, eager, got, "epoch 2, first committee after skipping epoch 1")
-			require.Equal(t, tc.lookahead == 1, &got[0] == &cached[0])
+			require.Equal(t, tc.hit, &got[0] == &cached[0])
 		})
 	}
 }
