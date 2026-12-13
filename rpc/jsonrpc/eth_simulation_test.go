@@ -588,8 +588,8 @@ func TestSanitizeCallTxGasCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, params.MaxTxnGasLimit, gas)
 
-	// The request's gas cap must not lower the gas below the cap before the check.
-	for _, gasCap := range []uint64{50_000_000, params.MaxTxnGasLimit} {
+	// The request's gas cap, also a used-up one, must not lower the gas below the cap before the check.
+	for _, gasCap := range []uint64{0, 50_000_000, params.MaxTxnGasLimit} {
 		_, err = sanitize(osaka, true, &aboveCap, 0, gasCap)
 		var customErr *rpc.CustomError
 		require.ErrorAs(t, err, &customErr)
