@@ -45,7 +45,7 @@ func TestOpCodeString(t *testing.T) {
 		}
 		assert.Equal(t, fmt.Sprintf("opcode 0x%x not defined", b), name)
 	}
-	assert.Equal(t, 164, defined)
+	assert.Equal(t, len(stringToOp), defined)
 	assert.Equal(t, "STOP", STOP.String())
 	assert.Equal(t, "SELFDESTRUCT", SELFDESTRUCT.String())
 	assert.Equal(t, "opcode 0xc not defined", OpCode(0x0c).String())

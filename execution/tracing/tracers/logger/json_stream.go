@@ -17,7 +17,6 @@
 package logger
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -25,7 +24,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"unsafe"
 
 	"github.com/holiman/uint256"
 
@@ -129,10 +127,6 @@ type stackJSON struct {
 func (s *stackJSON) encode(stack []uint256.Int) []byte {
 	n := min(len(stack), len(s.vals))
 	k := 0
-	// Most steps change only the top slot: one memequal over the rest is cheaper than a compare per slot.
-	if n > 1 && bytes.Equal(wordBytes(s.vals[:n-1]), wordBytes(stack[:n-1])) {
-		k = n - 1
-	}
 	for k < n && s.vals[k] == stack[k] {
 		k++
 	}
@@ -154,10 +148,6 @@ func (s *stackJSON) encode(stack []uint256.Int) []byte {
 	}
 	s.json = append(s.json, ']')
 	return s.json
-}
-
-func wordBytes(words []uint256.Int) []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), len(words)*32)
 }
 
 // hexWithPrefix encodes h into hexEncodeBuf as 0x-prefixed hex. It takes a hash
@@ -307,25 +297,18 @@ func (l *JsonStreamLogger) writePending() {
 		f = append(f, `,"refund":`...)
 		f = strconv.AppendUint(f, p.refund, 10)
 	}
+	l.fields = f
 	l.stream.WriteObjectStart()
+	l.stream.RawFields(f)
 	if p.err != nil {
 		// The message may need escaping, so it takes the checked path.
-		l.stream.RawFields(f)
 		l.stream.Field("error")
 		l.stream.WriteString(p.err.Error())
-		f = f[:0]
 	}
 	if !l.cfg.DisableStack {
-		if len(f) > 0 {
-			f = append(f, ',')
-		}
-		f = append(f, `"stack":`...)
-		f = append(f, l.stack.json...)
+		l.stream.Field("stack")
+		l.stream.WriteRawBytes(l.stack.json)
 	}
-	if len(f) > 0 {
-		l.stream.RawFields(f)
-	}
-	l.fields = f
 	if l.cfg.EnableMemory && len(l.memory) > 0 {
 		l.stream.Field("memory")
 		l.stream.WriteArrayStart()
