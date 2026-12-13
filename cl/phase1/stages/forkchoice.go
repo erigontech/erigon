@@ -768,7 +768,7 @@ func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store for
 var workingPreCacheNextShuffledValidatorSet atomic.Bool
 
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
-	if workingPreCacheNextShuffledValidatorSet.Load() {
+	if cfg.beaconCfg.MaxSeedLookahead == 0 || workingPreCacheNextShuffledValidatorSet.Load() {
 		return
 	}
 	workingPreCacheNextShuffledValidatorSet.Store(true)
