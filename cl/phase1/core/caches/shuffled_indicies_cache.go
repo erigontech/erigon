@@ -43,33 +43,19 @@ func (c *ShuffledIndiciesCache) Put(epoch uint64, root common.Hash, shuffledSet 
 	c.cache.Add(shuffledIndiciesCacheKey{epoch: epoch, root: root}, shuffledSet)
 }
 
-type decisionRootCache interface {
-	Get(epoch uint64, root common.Hash) ([]uint32, bool)
-}
-
-func getByDecisionRoots(
+func decisionRoots(
 	cfg *clparams.BeaconChainConfig,
 	epoch uint64,
-	main, lookahead decisionRootCache,
 	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
-) ([]uint32, bool) {
+) (common.Hash, common.Hash, bool) {
 	if epoch < 2 {
-		return nil, false
+		return common.Hash{}, common.Hash{}, false
 	}
 	blockRoot, stateRoot, ok := rootsAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
 	if !ok || blockRoot == (common.Hash{}) {
-		return nil, false
+		return common.Hash{}, common.Hash{}, false
 	}
-	if cached, hit := main.Get(epoch, blockRoot); hit && len(cached) > 0 {
-		return cached, true
-	}
-	if stateRoot == (common.Hash{}) {
-		return nil, false
-	}
-	if cached, hit := lookahead.Get(epoch, stateRoot); hit && len(cached) > 0 {
-		return cached, true
-	}
-	return nil, false
+	return blockRoot, stateRoot, true
 }
 
 func GetShuffledIndicies(
@@ -80,5 +66,15 @@ func GetShuffledIndicies(
 	if cfg.MinSeedLookahead == 0 || cfg.MaxSeedLookahead == 0 {
 		return nil, false
 	}
-	return getByDecisionRoots(cfg, epoch, ShuffledIndiciesCacheGlobal, LookaheadShuffledIndiciesCacheGlobal, rootsAtSlot)
+	blockRoot, stateRoot, ok := decisionRoots(cfg, epoch, rootsAtSlot)
+	if !ok {
+		return nil, false
+	}
+	if shuffled, hit := ShuffledIndiciesCacheGlobal.Get(epoch, blockRoot); hit {
+		return shuffled, true
+	}
+	if stateRoot != (common.Hash{}) {
+		return LookaheadShuffledIndiciesCacheGlobal.Get(epoch, stateRoot)
+	}
+	return nil, false
 }

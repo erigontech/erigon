@@ -272,9 +272,10 @@ func TestComputeCommitteeSharedShuffleCacheGate(t *testing.T) {
 	}
 }
 
-func newActiveSetTestState(t *testing.T, maxSeedLookahead uint64, epoch uint64, atDecisionSlot bool) (*state.CachingBeaconState, common.Hash, common.Hash, []uint32) {
+func newActiveSetTestState(t *testing.T, minSeedLookahead, maxSeedLookahead uint64, epoch uint64, atDecisionSlot bool) (*state.CachingBeaconState, common.Hash, common.Hash, []uint32) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = minSeedLookahead
 	cfg.MaxSeedLookahead = maxSeedLookahead
 	s := state.New(&cfg)
 	var otherFork []uint32
@@ -299,26 +300,29 @@ func newActiveSetTestState(t *testing.T, maxSeedLookahead uint64, epoch uint64, 
 func TestGetBeaconCommiteeSharedActiveSetCacheGate(t *testing.T) {
 	cases := []struct {
 		name             string
+		minSeedLookahead uint64
 		maxSeedLookahead uint64
 		lookaheadCache   bool
 	}{
-		{name: "MaxSeedLookahead 0 main cache", maxSeedLookahead: 0, lookaheadCache: false},
-		{name: "MaxSeedLookahead 0 lookahead cache", maxSeedLookahead: 0, lookaheadCache: true},
-		{name: "MaxSeedLookahead 1 main cache", maxSeedLookahead: 1, lookaheadCache: false},
-		{name: "MaxSeedLookahead 1 lookahead cache", maxSeedLookahead: 1, lookaheadCache: true},
+		{name: "MaxSeedLookahead 0 main cache", minSeedLookahead: 1, maxSeedLookahead: 0, lookaheadCache: false},
+		{name: "MaxSeedLookahead 0 lookahead cache", minSeedLookahead: 1, maxSeedLookahead: 0, lookaheadCache: true},
+		{name: "MaxSeedLookahead 1 main cache", minSeedLookahead: 1, maxSeedLookahead: 1, lookaheadCache: false},
+		{name: "MaxSeedLookahead 1 lookahead cache", minSeedLookahead: 1, maxSeedLookahead: 1, lookaheadCache: true},
+		{name: "MinSeedLookahead 0 MaxSeedLookahead 1 main cache", minSeedLookahead: 0, maxSeedLookahead: 1, lookaheadCache: false},
+		{name: "MinSeedLookahead 0 MaxSeedLookahead 1 lookahead cache", minSeedLookahead: 0, maxSeedLookahead: 1, lookaheadCache: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			const epoch = uint64(2)
 			useFreshSharedCaches(t)
-			clean, _, _, _ := newActiveSetTestState(t, tc.maxSeedLookahead, epoch, tc.lookaheadCache)
+			clean, _, _, _ := newActiveSetTestState(t, tc.minSeedLookahead, tc.maxSeedLookahead, epoch, tc.lookaheadCache)
 			targetSlot := epoch * clean.BeaconConfig().SlotsPerEpoch
 			want, err := clean.GetBeaconCommitee(targetSlot, 0)
 			require.NoError(t, err)
 			require.NotEmpty(t, want)
 
 			useFreshSharedCaches(t)
-			s, decisionRoot, lookaheadRoot, otherFork := newActiveSetTestState(t, tc.maxSeedLookahead, epoch, tc.lookaheadCache)
+			s, decisionRoot, lookaheadRoot, otherFork := newActiveSetTestState(t, tc.minSeedLookahead, tc.maxSeedLookahead, epoch, tc.lookaheadCache)
 			if tc.lookaheadCache {
 				caches.LookaheadActiveValidatorsCacheGlobal.Put(epoch, lookaheadRoot, otherFork)
 			} else {

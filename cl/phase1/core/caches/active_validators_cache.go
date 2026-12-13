@@ -51,5 +51,18 @@ func GetActiveValidatorsIndicies(
 	if cfg.MaxSeedLookahead == 0 {
 		return nil, false
 	}
-	return getByDecisionRoots(cfg, epoch, ActiveValidatorsCacheGlobal, LookaheadActiveValidatorsCacheGlobal, rootsAtSlot)
+	blockRoot, stateRoot, ok := decisionRoots(cfg, epoch, rootsAtSlot)
+	if !ok {
+		return nil, false
+	}
+	if indicies, hit := ActiveValidatorsCacheGlobal.Get(epoch, blockRoot); hit && len(indicies) > 0 {
+		return indicies, true
+	}
+	if stateRoot == (common.Hash{}) {
+		return nil, false
+	}
+	if indicies, hit := LookaheadActiveValidatorsCacheGlobal.Get(epoch, stateRoot); hit && len(indicies) > 0 {
+		return indicies, true
+	}
+	return nil, false
 }

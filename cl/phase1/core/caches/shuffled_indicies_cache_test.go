@@ -114,4 +114,17 @@ func TestGetShuffledIndicies(t *testing.T) {
 		require.False(t, ok)
 		require.Nil(t, got)
 	})
+	t.Run("returns cached empty shuffle", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+		caches.ShuffledIndiciesCacheGlobal.Put(3, blockRoot, []uint32{})
+		caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
+
+		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			return blockRoot, stateRoot, true
+		})
+		require.True(t, ok)
+		require.NotNil(t, got)
+		require.Empty(t, got)
+	})
 }
