@@ -876,3 +876,42 @@ func TestEarliestStoredSlotIgnoresAColumnWithAnUnknownFirstOffset(t *testing.T) 
 		return buf.Bytes()
 	})
 }
+
+type readdirFailingFs struct {
+	afero.Fs
+	dir string
+}
+
+func (f *readdirFailingFs) Open(name string) (afero.File, error) {
+	fh, err := f.Fs.Open(name)
+	if err != nil || name != f.dir {
+		return fh, err
+	}
+	return &readdirFailingFile{File: fh}, nil
+}
+
+type readdirFailingFile struct {
+	afero.File
+	calls int
+}
+
+func (f *readdirFailingFile) Readdir(n int) ([]os.FileInfo, error) {
+	f.calls++
+	if f.calls == 1 {
+		return f.File.Readdir(n)
+	}
+	return nil, syscall.EIO
+}
+
+func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	s := newBatchHarness(t, mem).storage
+	writeLoose(t, s, common.Hash{1}, 35_123)
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_000, 0, 1)))
+	writeLoose(t, s, common.Hash{3}, 45_500)
+
+	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot()
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(35_000), slot)
+}

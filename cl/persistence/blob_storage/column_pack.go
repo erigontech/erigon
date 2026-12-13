@@ -455,8 +455,7 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	})
 	if err != nil {
-		s.earliest.markIncomplete()
-		return 0, false, err
+		noteOpenErr(err)
 	}
 	packs := bucket + "/packs"
 	err = s.eachEntry(packs, func(f os.FileInfo) {
