@@ -137,6 +137,32 @@ func TestPreCacheActiveValidatorsForEpochSkipsWithoutMaxSeedLookahead(t *testing
 	require.False(t, ok)
 }
 
+func TestPreCacheNextShuffledValidatorSetWithoutMinSeedLookahead(t *testing.T) {
+	useFreshPrecacheValidatorCaches(t)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MinSeedLookahead = 0
+	cfg.MaxSeedLookahead = 1
+	const validators = 2_048
+	head := preCacheTestState(t, &cfg, validators, 0xf6)
+	epoch := state.Epoch(head) + 1
+	root, err := head.GetBlockRootAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
+	require.NoError(t, err)
+	want := make([]uint32, validators)
+	for i := range want {
+		want[i] = uint32(i)
+	}
+
+	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
+	preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: &cfg}, head)
+	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
+
+	got, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, root)
+	require.True(t, ok)
+	require.Equal(t, want, got)
+	_, ok = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+	require.False(t, ok)
+}
+
 func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
 	cfg := &clparams.MainnetBeaconConfig

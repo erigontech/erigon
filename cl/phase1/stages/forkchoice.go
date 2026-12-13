@@ -814,7 +814,7 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 	if epoch == 0 || refSlot >= b.Slot() {
 		return shuffleInput{}, false
 	}
-	// Get the block root at the beginning of the previous epoch
+	// Get the block root at the last slot before the previous epoch
 	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(refSlot)
 	if err != nil {
 		logger.Warn("failed to get block root at slot for pre-caching shuffled set", "err", err)
@@ -825,6 +825,9 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 
 	// Pre-cache active validators if not already cached
 	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch, stateRoot)
+	if beaconConfig.MinSeedLookahead == 0 {
+		return shuffleInput{}, false
+	}
 
 	// Skip if the shuffled set is already pre-cached
 	if _, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok {
