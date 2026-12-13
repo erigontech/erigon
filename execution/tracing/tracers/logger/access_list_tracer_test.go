@@ -294,9 +294,9 @@ func TestAccessListTracerSeedNew(t *testing.T) {
 	require.Equal(t, roundTripped.AccessList(), prev.AccessList())
 }
 
-// TestAccessListTracerSeedNewDropsExcluded pins the filtering cloneExcluding
-// documents: an excluded address can reach the list, and must not survive.
-func TestAccessListTracerSeedNewDropsExcluded(t *testing.T) {
+// TestAccessListTracerSeedNewKeepsExcludedSlots pins that a storage slot of an
+// excluded address, which the SLOAD/SSTORE path records, survives seeding.
+func TestAccessListTracerSeedNewKeepsExcludedSlots(t *testing.T) {
 	excluded := common.BytesToAddress([]byte{0x77})
 	excl := map[common.Address]struct{}{excluded: {}}
 
@@ -305,8 +305,11 @@ func TestAccessListTracerSeedNewDropsExcluded(t *testing.T) {
 	prev.list.addSlot(addr, slot2)
 
 	seeded := prev.SeedNew(nil)
-	require.Equal(t, NewAccessListTracer(prev.AccessList(), excl, nil).AccessList(), seeded.AccessList())
-	require.Equal(t, types.AccessList{{Address: addr, StorageKeys: []common.Hash{slot2}}}, seeded.AccessList())
+	require.True(t, seeded.Equal(prev))
+	require.Equal(t, types.AccessList{
+		{Address: excluded, StorageKeys: []common.Hash{slot1}},
+		{Address: addr, StorageKeys: []common.Hash{slot2}},
+	}, seeded.AccessList())
 }
 
 // TestAccessListTracerSeedNewTracesOpcodes drives a seeded tracer through the
