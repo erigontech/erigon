@@ -269,8 +269,9 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		var cfg Config
 		if hooked {
 			cfg.Tracer = &tracing.Hooks{
-				OnOpcodeV2: func(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, _ tracing.OpContext, _ []byte, depth int, err error) {
-					events = append(events, fmt.Sprintf("%d:%v:%d:%+v:%d:%v", pc, OpCode(op), gas.Execution, cost, depth, err))
+				OnOpcodeV2: func(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+					events = append(events, fmt.Sprintf("%d:%v:%d:%+v:%d:%v stack=%v mem=%x ret=%x refund=%d",
+						pc, OpCode(op), gas.Execution, cost, depth, err, scope.StackData(), scope.MemoryData(), rData, scope.RefundBeforeOpcode()))
 				},
 				OnOpcodeMask: slowMask,
 			}
@@ -378,6 +379,8 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		// A failed frame returns no data, whatever the last CALL returned.
 		"callthenbadjump": {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL), byte(PUSH1), 0, byte(JUMP)},
 		"callthenend":     {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL)},
+		// Clearing a slot it set gives a refund, which the SLOAD hook then reads.
+		"refund": prog(PUSH1, 1, PUSH1, 0, SSTORE, PUSH1, 0, PUSH1, 0, SSTORE, PUSH1, 0, SLOAD, pushes(3)),
 	}
 	// A copy op's dst src len over 64 distinct bytes, returning all of memory. RETURNDATACOPY
 	// copies the 32 bytes the identity precompile returns.

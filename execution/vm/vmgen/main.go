@@ -492,15 +492,17 @@ func coldTable(ops []fastOp) string {
 // fastLoop returns runTraced in a file of its own, with fastPath set to true, fast
 // in place of the switchHere comment, and decls after it: as run, with anyTrace set
 // to false and without the code this makes dead, or, if hooked, as runHooked, which
-// keeps the tracing code.
+// keeps the tracing code but not the debug prints, as Run takes it only without them.
 func fastLoop(traced []byte, fast, decls string, hooked bool) []byte {
 	if !bytes.Contains(traced, []byte(switchHere)) {
 		log.Fatal("interpreter.go: the fast-path switch comment is missing")
 	}
 	src := bytes.Replace(traced, []byte(switchHere), []byte(fast), 1)
 	name, doc := "runHooked", "// runHooked is runTraced with the fast path, whose ops emit no opcode hook.\n"
-	if !hooked {
-		src = dropDeadCode(src)
+	if hooked {
+		src = dropDeadCode(src, printOnly)
+	} else {
+		src = dropDeadCode(src, traceOnly)
 		name, doc = "run", "// run is runTraced without the tracing code and with the fast path.\n"
 	}
 	fset := token.NewFileSet()
@@ -551,10 +553,10 @@ func fastLoop(traced []byte, fast, decls string, hooked bool) []byte {
 	return out
 }
 
-// dropDeadCode returns src without runTraced's statements that run with
-// anyTrace false never executes, the locals only they use, and their comments.
-// It edits the text, not the AST, so the printer leaves no gaps in their place.
-func dropDeadCode(src []byte) []byte {
+// dropDeadCode returns src without runTraced's if statements whose condition is
+// deadIf, the locals no other code reads, the assignments to them, and their
+// comments. It edits the text, not the AST, so the printer leaves no gaps in their place.
+func dropDeadCode(src []byte, deadIf func(ast.Expr) bool) []byte {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "interpreter.go", src, parser.ParseComments)
 	if err != nil {
@@ -571,19 +573,38 @@ func dropDeadCode(src []byte) []byte {
 		return slices.ContainsFunc(dead, func(n ast.Node) bool { return n.Pos() <= p && p < n.End() })
 	}
 	for n := range ast.Preorder(body) {
-		if s, ok := n.(*ast.IfStmt); ok && s.Init == nil && s.Else == nil && traceOnly(s.Cond) && !isDead(s.Pos()) {
+		if s, ok := n.(*ast.IfStmt); ok && s.Init == nil && s.Else == nil && deadIf(s.Cond) && !isDead(s.Pos()) {
 			dead = append(dead, s)
 		}
 	}
-	uses := map[string]int{}
+	written := map[*ast.Ident]bool{}
 	for n := range ast.Preorder(body) {
-		if id, ok := n.(*ast.Ident); ok && !isDead(id.Pos()) {
-			uses[id.Name]++
+		if s, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range s.Lhs {
+				written[assignedVar(l)] = true
+			}
+		}
+	}
+	reads := map[string]int{}
+	for n := range ast.Preorder(body) {
+		if id, ok := n.(*ast.Ident); ok && !isDead(id.Pos()) && !written[id] {
+			reads[id.Name]++
+		}
+	}
+	// Each name is read once by its own declaration.
+	unread := map[string]bool{}
+	for n := range ast.Preorder(body) {
+		if s, ok := n.(*ast.ValueSpec); ok && !isDead(s.Pos()) &&
+			!slices.ContainsFunc(s.Names, func(id *ast.Ident) bool { return reads[id.Name] > 1 }) {
+			dead = append(dead, s)
+			for _, id := range s.Names {
+				unread[id.Name] = true
+			}
 		}
 	}
 	for n := range ast.Preorder(body) {
-		if s, ok := n.(*ast.ValueSpec); ok && !isDead(s.Pos()) &&
-			!slices.ContainsFunc(s.Names, func(id *ast.Ident) bool { return uses[id.Name] > 1 }) {
+		if s, ok := n.(*ast.AssignStmt); ok && s.Tok != token.DEFINE && !isDead(s.Pos()) &&
+			!slices.ContainsFunc(s.Lhs, func(l ast.Expr) bool { id := assignedVar(l); return id == nil || !unread[id.Name] }) {
 			dead = append(dead, s)
 		}
 	}
@@ -599,6 +620,30 @@ func dropDeadCode(src []byte) []byte {
 		src = append(src[:from:from], src[to:]...)
 	}
 	return src
+}
+
+// assignedVar returns the variable that l, the left side of an assignment, sets
+// whole or in part, or nil.
+func assignedVar(l ast.Expr) *ast.Ident {
+	if sel, ok := l.(*ast.SelectorExpr); ok {
+		l = sel.X
+	}
+	id, _ := l.(*ast.Ident)
+	return id
+}
+
+// printOnly reports whether cond is a conjunction with trace or dbg.TraceDynamicGas,
+// so is false in runHooked.
+func printOnly(cond ast.Expr) bool {
+	switch c := cond.(type) {
+	case *ast.Ident:
+		return c.Name == "trace"
+	case *ast.SelectorExpr:
+		return c.Sel.Name == "TraceDynamicGas"
+	case *ast.BinaryExpr:
+		return c.Op == token.LAND && (printOnly(c.X) || printOnly(c.Y))
+	}
+	return false
 }
 
 // traceOnly reports whether cond is anyTrace or anyTrace && x, so is false in run.

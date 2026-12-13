@@ -24,18 +24,36 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
+	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
+	_ "github.com/erigontech/erigon/execution/tracing/tracers/native"
 	"github.com/erigontech/erigon/execution/vm"
 )
 
-// TestStateAccessTracersKeepFastPath fails when an op of the access-list and prestate
-// tracers' mask joins the fast path, which would send these tracers back to runTraced.
+// TestStateAccessTracersKeepFastPath fails when the access-list or prestate tracer
+// would go back to runTraced: an op of their mask joins the fast path, or they get
+// a gas change or fault hook.
 func TestStateAccessTracersKeepFastPath(t *testing.T) {
 	t.Parallel()
-	hooks := &tracing.Hooks{
+	prestate, err := tracers.New("prestateTracer", &tracers.Context{}, nil)
+	require.NoError(t, err)
+	for name, hooks := range map[string]*tracing.Hooks{
+		"accessList": logger.NewAccessListTracer(nil, nil, nil).Hooks(),
+		"prestate":   prestate.Hooks,
+	} {
+		require.True(t, vm.KeepsFastPath(hooks), name)
+	}
+
+	base := tracing.Hooks{
 		OnOpcodeV2:   func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {},
 		OnOpcodeMask: tracers.StateAccessOpcodes,
 	}
-	require.True(t, vm.KeepsFastPath(hooks))
-	hooks.OnOpcodeMask = nil
-	require.False(t, vm.KeepsFastPath(hooks), "a hook on every op needs runTraced")
+	allOps := base
+	allOps.OnOpcodeMask = nil
+	require.False(t, vm.KeepsFastPath(&allOps), "a hook on every op needs runTraced")
+	gasChange := base
+	gasChange.OnGasChangeV2 = func(mdgas.MdGas, mdgas.MdGas, tracing.GasChangeReason) {}
+	require.False(t, vm.KeepsFastPath(&gasChange), "a gas change hook needs runTraced")
+	fault := base
+	fault.OnFaultV2 = func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, int, error) {}
+	require.False(t, vm.KeepsFastPath(&fault), "a fault hook needs runTraced")
 }
