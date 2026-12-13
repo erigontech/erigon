@@ -356,7 +356,11 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 
 	t.Run("recipient read by a reverted call", func(t *testing.T) {
 		pe, be, _ := run(t, true, two, second)
-		require.Equal(t, be.blockIO.ReadCount()+1, pe.readCount.Load(), "a recipient whose balance read is recorded is counted once")
+		reads := be.blockIO.ReadSet(0)
+		read, ok := reads.GetBalance(second)
+		require.True(t, ok, "finalization keeps the recorded balance read")
+		require.Equal(t, *uint256.NewInt(200), read.Val)
+		require.Equal(t, int64(4), pe.readCount.Load(), "sender balance and nonce, the recorded recipient read, and one fresh credit read")
 	})
 }
 

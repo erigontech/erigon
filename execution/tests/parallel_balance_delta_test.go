@@ -375,7 +375,7 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 		codeHash, ok := paid.TxIn.GetCodeHash(authorityAddr)
 		require.True(t, ok)
 		require.Equal(t, clearIdx, codeHash.Version.TxIndex)
-		require.True(t, codeHash.Val.IsEmpty())
+		require.Equal(t, accounts.EmptyCodeHash, codeHash.Val)
 		nonce, ok := paid.TxIn.GetNonce(authorityAddr)
 		require.True(t, ok)
 		require.Equal(t, clearIdx, nonce.Version.TxIndex)
