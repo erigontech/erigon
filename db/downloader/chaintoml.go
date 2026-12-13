@@ -117,7 +117,8 @@ func BuildChainTomlTorrent(snapDir string, torrentFS *AtomicTorrentFS) (metainfo
 	_ = torrentFS.Delete(ChainTomlFileName)
 
 	// Build new torrent from the chain.toml file.
-	ok, err := BuildTorrentIfNeed(context.Background(), ChainTomlFileName, snapDir, torrentFS)
+	// Consumers reject v2 metadata for chain.toml (validateChainTomlInfo), so it stays v1.
+	ok, err := buildTorrentIfNeed(context.Background(), ChainTomlFileName, snapDir, torrentFS, false, metainfo.Hash{})
 	if err != nil {
 		return metainfo.Hash{}, fmt.Errorf("building chain.toml torrent: %w", err)
 	}

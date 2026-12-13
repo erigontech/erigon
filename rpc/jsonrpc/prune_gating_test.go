@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -41,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -311,6 +313,40 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"debug_traceBlockByHash", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return streamedResult(func(stream *jsonstream.Stream) error {
 			return apis.debug.TraceBlockByHash(ctx, ref.hash, &tracersConfig.TraceConfig{}, stream)
+		})
+	}},
+	// A supplied block is traced on its parent's end state, which only the state history keeps.
+	{"debug_traceBlock", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		rawParent, err := apis.debug.GetRawHeader(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true))
+		if err != nil {
+			return nil, err
+		}
+		var parent types.Header
+		if err := rlp.DecodeBytes(rawParent, &parent); err != nil {
+			return nil, err
+		}
+		tx, err := apis.debug.db.BeginTemporalRo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		chainConfig, err := apis.debug.chainConfig(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		header := &types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1, Difficulty: parent.Difficulty}
+		// The parent is before London, so the header has no base fee, but past the merge height it must pass the
+		// proof-of-stake header rules, which want one and difficulty 0.
+		if chainConfig.IsPostMerge(ref.num+1, header.Time) {
+			header.BaseFee = uint256.NewInt(params.InitialBaseFee)
+			header.Difficulty.Clear()
+		}
+		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(header, nil))
+		if err != nil {
+			return nil, err
+		}
+		return streamedResult(func(stream *jsonstream.Stream) error {
+			return apis.debug.TraceBlock(ctx, raw, &tracersConfig.TraceConfig{}, stream)
 		})
 	}},
 	{"debug_traceTransaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {

@@ -1,7 +1,6 @@
 package stages
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -106,9 +105,8 @@ const (
 	maxAncestorLookupRequests = 4
 )
 
-// fetchBlocksFromReqResp retrieves blocks starting from a specified block number and continues for a given count.
-// It sends a request to fetch the blocks, verifies the associated blobs, and inserts them into the blob store.
-// It returns a PeeredObject containing the blocks and the peer ID, or an error if something goes wrong.
+// fetchBlocksFromReqResp requests blocks for a slot range, retrying on error while the context is active.
+// It returns the blocks with the responding peer's ID, or nil for an empty reply.
 func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count uint64) (*peers.PeeredObject[[]*cltypes.SignedBeaconBlock], error) {
 	blocks, pid, err := cfg.rpc.SendBeaconBlocksByRangeReq(ctx, from, count)
 	for err != nil {
@@ -129,10 +127,6 @@ func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count ui
 	if len(blocks) == 0 {
 		return nil, nil
 	}
-
-	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
-		return cmp.Compare(a.Block.Slot, b.Block.Slot)
-	})
 
 	// Return the blocks and the peer ID wrapped in a PeeredObject
 	return &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{
@@ -336,8 +330,8 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 	return append(ancestors, batch.Data...)
 }
 
-// fetchLinkedAncestors asks the peer for the slots from start below the orphan until what it
-// returned links the orphan's parent to a known block.
+// fetchLinkedAncestors requests slots from start through the slot before the orphan.
+// It returns the missing blocks once they connect the orphan to a block known to fork choice.
 func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cltypes.SignedBeaconBlock, start uint64) ([]*cltypes.SignedBeaconBlock, error) {
 	var fetched []*cltypes.SignedBeaconBlock
 	next, end := start, orphan.Block.Slot
@@ -352,8 +346,6 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsIncreasingWithin(blocks, next, next+count):
-			return nil, errors.New("response slots out of range or not increasing")
 		}
 		fetched = append(fetched, blocks...)
 		if linked, ok := linkedAncestors(cfg, fetched, orphan.Block.ParentRoot); ok {
@@ -365,15 +357,6 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 		return nil, fmt.Errorf("request cap of %d reached", maxAncestorLookupRequests)
 	}
 	return nil, errors.New("window does not link the orphan to a known block")
-}
-
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, to uint64) bool {
-	for i, block := range blocks {
-		if block.Block.Slot < from || block.Block.Slot >= to || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
-			return false
-		}
-	}
-	return true
 }
 
 // linkedAncestors returns the blocks that chain by parent root from missing down to a block fork

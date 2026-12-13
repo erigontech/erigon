@@ -111,7 +111,7 @@ func TestUnwindStateNotificationCompleteness(t *testing.T) {
 
 			const unwindTo = uint64(1)
 			head := unwindTo + tc.depth
-			key := dbutils.GenerateStoragePlainKey(types.FrameRecentRootVerifier, common.Hash{1})
+			key := dbutils.GenerateStoragePlainKey(common.Address{1}, common.Hash{1})
 			var parent common.Hash
 			for block := uint64(0); block <= head; block++ {
 				header := makeHeader(block, common.Hash{})
@@ -135,9 +135,9 @@ func TestUnwindStateNotificationCompleteness(t *testing.T) {
 			require.NoError(t, UnwindExecutionStage(u, s, doms, tx, ctx, cfg, logger))
 			value, _, err := doms.GetLatest(kv.StorageDomain, tx, key)
 			require.NoError(t, err)
-			require.Empty(t, value, "the root written on the removed branch must be gone")
+			require.Empty(t, value, "the storage write on the removed branch must be gone")
 
-			// The replacement block does not rewrite the removed root. Its complete
+			// The replacement block does not write to the same slot. Its complete
 			// notification must not hide omissions from the unwind in the same batch.
 			header := makeHeader(unwindTo+1, common.Hash{2})
 			accumulator.StartChange(header, nil, false)

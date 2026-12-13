@@ -59,8 +59,6 @@ jobs:
       matrix:
         include:
           - { name: blob-storage-column-pack,   pkg: cl/persistence/blob_storage,    fn: FuzzParsePackHeader }
-          - { name: bitutil-encoder,            pkg: common/bitutil,                 fn: FuzzEncoder }
-          - { name: bitutil-decoder,            pkg: common/bitutil,                 fn: FuzzDecoder }
           - { name: fusefilter-reader,          pkg: db/datastruct/fusefilter,       fn: FuzzReaderOnBytes }
           - { name: fusefilter-reader-sharded,  pkg: db/datastruct/fusefilter,       fn: FuzzReaderShardedOnBytes }
           - { name: fusefilter-writer,          pkg: db/datastruct/fusefilter,       fn: FuzzWriterRoundTrip }

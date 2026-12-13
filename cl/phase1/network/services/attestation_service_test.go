@@ -93,6 +93,7 @@ type attestationTestSuite struct {
 	attService      AttestationService
 	beaconConfig    *clparams.BeaconChainConfig
 	emitters        *beaconevents.EventEmitter
+	currentSlotCall *gomock.Call
 }
 
 func (t *attestationTestSuite) SetupTest() {
@@ -453,7 +454,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestationAt(version clparam
 	slot := headState.Slot() + slotOffset
 	epoch := slot / cfg.SlotsPerEpoch
 	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
-	t.ethClock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
+	t.currentSlotCall = t.ethClock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
 	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, slot, slotsPerEpoch uint64) uint64 {
 		return headState.CommitteeCount(slot / slotsPerEpoch)
 	}
@@ -581,6 +582,8 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetShuf
 	}
 	t.addTargetShufflingAncestors(data)
 	t.attService.(*attestationService).validatorVotes.claim(attester, epoch)
+	// Since Electra the seen check runs first, before the propagation range check reads the clock.
+	t.currentSlotCall.Times(0)
 
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data},
@@ -588,6 +591,40 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetShuf
 	})
 	t.Require().ErrorIs(err, ErrIgnore)
 	t.Require().ErrorIs(err, ErrAttestationAlreadySeen)
+	t.Require().Zero(targetCalls)
+}
+
+func (t *attestationTestSuite) TestElectraAttestationClaimedBeforeTargetShufflingBuild() {
+	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
+	targetCalls := 0
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		targetCalls++
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
+	}
+	blsCalls := 0
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		blsCalls++
+		return true, nil
+	})
+	t.addTargetShufflingAncestors(data)
+	// The clock is read after the early seen check, so a vote claimed here races past it and has to be
+	// caught by the seen check that runs before the target state build.
+	t.currentSlotCall.DoAndReturn(func() uint64 {
+		t.Require().True(t.attService.(*attestationService).validatorVotes.claim(attester, epoch))
+		return slot
+	})
+
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data},
+		ImmediateProcess:  true,
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorIs(err, ErrAttestationAlreadySeen)
+	t.Require().Zero(blsCalls)
 	t.Require().Zero(targetCalls)
 }
 
@@ -874,6 +911,8 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetAnce
 	t.mockForkChoice.FinalizedCheckpointVal = finalized
 	attester := uint64(committee[0])
 	t.attService.(*attestationService).validatorVotes.claim(attester, epoch)
+	// Since Electra the seen check runs first, before the propagation range check reads the clock.
+	t.currentSlotCall.Times(0)
 
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data},
@@ -1712,7 +1751,13 @@ func TestAttestation(t *testing.T) {
 	suite.Run(t, &attestationTestSuite{})
 }
 
-func newLateBlockAttestationService(t *testing.T, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
+func newLateBlockAttestationService(t *testing.T, ctx context.Context, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
+	t.Helper()
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
+}
+
+func newLateBlockAttestationServiceWithConfig(t *testing.T, ctx context.Context, beaconCfg *clparams.BeaconChainConfig, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
 	t.Helper()
 	saveSignatureGlobals(t)
 	saveCommitteeGlobals(t)
@@ -1741,8 +1786,7 @@ func newLateBlockAttestationService(t *testing.T, aggregationPool aggregation.Ag
 
 	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
 	verifier.Start()
-	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
-	service := NewAttestationService(t.Context(), forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
+	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
 	return service, forkChoice
 }
 
@@ -1753,7 +1797,7 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 		close(processed)
 		return nil
 	}).Times(1)
-	service, forkChoice := newLateBlockAttestationService(t, aggregationPool, nil)
+	service, forkChoice := newLateBlockAttestationService(t, t.Context(), aggregationPool, nil)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 
 	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{Attestation: att})
@@ -1778,10 +1822,8 @@ func (s *recordingBanSentinel) BanPeer(_ context.Context, p *sentinelproto.Peer,
 }
 
 func TestAttestationForLateBlockWithInvalidSignatureBansSender(t *testing.T) {
-	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
-	aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
 	sentinel := &recordingBanSentinel{banned: make(chan string, 1)}
-	service, forkChoice := newLateBlockAttestationService(t, aggregationPool, sentinel)
+	service, forkChoice := newLateBlockAttestationService(t, t.Context(), noVerifiedAttestations(t), sentinel)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return false, nil })
 
 	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{
@@ -1796,6 +1838,183 @@ func TestAttestationForLateBlockWithInvalidSignatureBansSender(t *testing.T) {
 		require.Equal(t, "sender", pid)
 	case <-time.After(5 * time.Second):
 		t.Fatal("sender of the replayed attestation was not banned")
+	}
+}
+
+func TestReplayedAttestationBansSenderOnlyWhenRejected(t *testing.T) {
+	tests := []struct {
+		name         string
+		subnet       uint64
+		beforeReplay func(*attestationService, *lateBlockForkChoice)
+		wantBan      bool
+	}{
+		{
+			name:    "wrong subnet",
+			subnet:  2,
+			wantBan: true,
+		},
+		{
+			name:   "target block is not an ancestor",
+			subnet: 1,
+			beforeReplay: func(_ *attestationService, forkChoice *lateBlockForkChoice) {
+				forkChoice.Ancestors[mockEpoch*mockSlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: common.Hash{9}}
+			},
+			wantBan: true,
+		},
+		{
+			name:   "finalized checkpoint is not an ancestor",
+			subnet: 1,
+			beforeReplay: func(_ *attestationService, forkChoice *lateBlockForkChoice) {
+				forkChoice.FinalizedCheckpointVal = solid.Checkpoint{Root: common.Hash{9}, Epoch: forkChoice.FinalizedCheckpointVal.Epoch}
+			},
+		},
+		{
+			name:   "not synced",
+			subnet: 1,
+			beforeReplay: func(s *attestationService, _ *lateBlockForkChoice) {
+				s.syncedDataManager.UnsetHeadState()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+			service, forkChoice := newLateBlockAttestationService(t, cancelledContext(t), noVerifiedAttestations(t), sentinel)
+			msg := &AttestationForGossip{Attestation: att, Receiver: &sentinelproto.Peer{Pid: "sender"}}
+
+			banned := replayLateAttestation(t, service.(*attestationService), forkChoice, sentinel, tt.subnet, msg, tt.beforeReplay)
+			if tt.wantBan {
+				require.Equal(t, []string{"sender"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
+}
+
+// Gossip always decodes a SingleAttestation, so every replay in production runs the Electra-or-later path.
+func TestReplayedElectraAttestationBansSenderOnlyWhenRejected(t *testing.T) {
+	tests := []struct {
+		name        string
+		member      bool
+		alreadySeen bool
+		wantBan     bool
+	}{
+		{
+			name:    "attester is not in the committee",
+			wantBan: true,
+		},
+		{
+			// Since Electra the seen check comes first, so this is IGNORE and not the REJECT for a non-member.
+			name:        "already seen and attester is not in the committee",
+			alreadySeen: true,
+		},
+		{
+			name:        "already seen committee member",
+			member:      true,
+			alreadySeen: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+			// Electra runs at the test epoch, with the later forks after it.
+			beaconCfg := &clparams.BeaconChainConfig{
+				SlotsPerEpoch:        mockSlotsPerEpoch,
+				SecondsPerSlot:       12,
+				MaxCommitteesPerSlot: 64,
+				ElectraForkEpoch:     mockEpoch,
+				FuluForkEpoch:        mockEpoch + 1,
+				GloasForkEpoch:       mockEpoch + 2,
+			}
+			service, forkChoice := newLateBlockAttestationServiceWithConfig(t, cancelledContext(t), beaconCfg, noVerifiedAttestations(t), sentinel)
+			attService := service.(*attestationService)
+
+			var (
+				committee      []uint32
+				validatorCount int
+			)
+			require.NoError(t, attService.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+				var err error
+				committee, err = headState.GetBeaconCommitee(mockSlot, 0)
+				validatorCount = headState.ValidatorLength()
+				return err
+			}))
+			require.NotEmpty(t, committee)
+			attester := validatorOutsideCommittee(t, validatorCount, committee)
+			if tt.member {
+				attester = uint64(committee[0])
+			}
+			data := *attData
+			data.CommitteeIndex = 0
+			msg := &AttestationForGossip{
+				SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: &data},
+				Receiver:          &sentinelproto.Peer{Pid: "sender"},
+			}
+
+			banned := replayLateAttestation(t, attService, forkChoice, sentinel, 1, msg, func(s *attestationService, _ *lateBlockForkChoice) {
+				if tt.alreadySeen {
+					// Once a vote for this validator and target epoch is claimed, every later message for the pair is IGNORE.
+					require.True(t, s.validatorVotes.claim(attester, mockEpoch))
+				}
+			})
+			if tt.wantBan {
+				require.Equal(t, []string{"sender"}, banned)
+			} else {
+				require.Empty(t, banned)
+			}
+		})
+	}
+}
+
+// A cancelled service context stops the replay loop, so the test runs the replays itself.
+func cancelledContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
+
+func noVerifiedAttestations(t *testing.T) aggregation.AggregationPool {
+	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
+	aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
+	return aggregationPool
+}
+
+// replayLateAttestation queues msg for a block that has not arrived, runs beforeReplay, replays msg once the
+// block arrives and returns the peers that the replay banned.
+func replayLateAttestation(
+	t *testing.T,
+	service *attestationService,
+	forkChoice *lateBlockForkChoice,
+	sentinel *recordingBanSentinel,
+	subnet uint64,
+	msg *AttestationForGossip,
+	beforeReplay func(*attestationService, *lateBlockForkChoice),
+) []string {
+	t.Helper()
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+
+	err := service.ProcessMessage(t.Context(), common.NewUint64(subnet), msg)
+	require.ErrorIs(t, err, ErrBlockNotSeen)
+
+	if beforeReplay != nil {
+		beforeReplay(service, forkChoice)
+	}
+	forkChoice.arrived.Store(true)
+	service.awaitingBlock.replayArrived(t.Context(), time.Now())
+	service.batchSignatureVerifier.banPeer(&sentinelproto.Peer{Pid: "marker"})
+
+	var banned []string
+	for {
+		select {
+		case pid := <-sentinel.banned:
+			if pid == "marker" {
+				return banned
+			}
+			banned = append(banned, pid)
+		case <-time.After(5 * time.Second):
+			t.Fatal("peer bans were not processed")
+		}
 	}
 }
 

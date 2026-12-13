@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -450,7 +449,13 @@ func runPeer(
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
 
+	// prev is the previous iteration's message. Its bytes are cloned into
+	// whatever was forwarded, so it is released once the next iteration starts
+	// or the loop returns.
+	var prev p2p.Msg
+	defer func() { prev.Release() }()
 	for {
+		prev.Release()
 		if !peerPrinted {
 			if time.Now().After(printTime) {
 				logger.Trace("Peer stable", "id", hex.EncodeToString(peerID[:]), "name", peerInfo.peer.Fullname())
@@ -468,208 +473,84 @@ func runPeer(
 		if err != nil {
 			return p2p.NewPeerError(p2p.PeerErrorMessageReceive, p2p.DiscNetworkError, err, "sentry.runPeer: ReadMsg error")
 		}
+		prev = msg
 
-		if msg.Size > eth.ProtocolMaxMsgSize {
-			msg.Discard()
-			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize))
+		if len(msg.Data) > eth.ProtocolMaxMsgSize {
+			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize))
 		}
 
 		if protocol >= direct.ETH69 && (msg.Code == eth.NewBlockHashesMsg || msg.Code == eth.NewBlockMsg) {
-			msg.Discard()
 			return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: deprecated block announcement (code %d) on eth/%d", msg.Code, protocol))
 		}
 
 		givePermit := false
 		switch msg.Code {
 		case eth.StatusMsg:
-			msg.Discard()
 			// Status messages should never arrive after the handshake
 			return p2p.NewPeerError(p2p.PeerErrorStatusUnexpected, p2p.DiscSubprotocolError, nil, "sentry.runPeer: unexpected status message")
 		case eth.GetBlockHeadersMsg:
 			// Fast sequential downloads can exceed the rate limit.
 			// Waiting keeps the connection open but also delays later ETH messages on it.
 			if err := headerRequestsLimiter.Wait(ctx); err != nil {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, err, "sentry.runPeer: waiting for header request allowance")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockHeadersMsg:
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
+		case eth.BlockHeadersMsg, eth.BlockBodiesMsg, eth.BlockAccessListsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetBlockBodiesMsg:
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
+		case eth.GetBlockBodiesMsg, eth.GetBlockAccessListsMsg, eth.GetReceiptsMsg, eth.ReceiptsMsg,
+			eth.NewPooledTransactionHashesMsg, eth.GetPooledTransactionsMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockBodiesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetBlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL request. Mirrors GetBlockBodiesMsg:
-			// read-only request, no permit change, forward to subscribers.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL response. Mirrors BlockBodiesMsg:
-			// completes an in-flight request so release a request permit.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-			//log.Info(fmt.Sprintf("[%s] GetReceiptsMsg", peerID))
-		case eth.ReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-			//log.Info(fmt.Sprintf("[%s] ReceiptsMsg", peerID))
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.NewBlockHashesMsg:
-			if msg.Size > maxNewBlockHashesBytes {
-				msg.Discard()
-				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", msg.Size, maxNewBlockHashesBytes))
+			if len(msg.Data) > maxNewBlockHashesBytes {
+				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", len(msg.Data), maxNewBlockHashesBytes))
 			}
 			if !newBlockHashesLimiter.Allow() {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, "sentry.runPeer: NewBlockHashes rate limit exceeded")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
+			b := bytes.Clone(msg.Data)
 			if newBlockHashesExceedsCap(b) {
 				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: NewBlockHashes exceeds %d entries", maxBlockHashesPerMsg))
 			}
 			send(eth.ToProto[protocol][msg.Code], peerID, b)
 		case eth.NewBlockMsg:
 			if !newBlockLimiter.Allow() {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, "sentry.runPeer: NewBlock rate limit exceeded")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
 			//log.Debug("NewBlockMsg from", "peerId", fmt.Sprintf("%x", peerID)[:20], "name", peerInfo.peer.Name())
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.NewPooledTransactionHashesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetPooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.TransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.PooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockRangeUpdateMsg:
 			if !blockRangeUpdateLimiter.Allow() {
-				msg.Discard() // a later update carries the newer range
 				continue
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peerId", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		default:
 			if _, known := eth.ToProto[protocol][msg.Code]; known {
 				logger.Error("[p2p] Message code has no handler", "code", msg.Code, "protocol", protocol)
 			}
-			msg.Discard()
 			return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: unknown message code %d", msg.Code))
 		}
 
-		msg.Discard()
 		peerInfo.ClearDeadlines(time.Now(), givePermit)
 	}
 }
@@ -1015,7 +896,7 @@ func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode ui
 		default:
 		}
 
-		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Size: uint32(len(data)), Payload: bytes.NewReader(data)})
+		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})
 		if err != nil {
 			ss.removePeer(peerInfo.ID(), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
 		} else if ttl > 0 {

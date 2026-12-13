@@ -53,10 +53,10 @@ func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, li
 	return list, nil
 }
 
-// decodeJSONList decodes a JSON array of objects and rejects null elements.
-func decodeJSONList[T any](body io.Reader) ([]*T, error) {
-	var list []*T
-	if err := json.NewDecoder(body).Decode(&list); err != nil {
+// decodeBoundedJSONList decodes a JSON array of objects within limit and rejects null elements.
+func decodeBoundedJSONList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
+	list := []*T{}
+	if err := readJSONBody(w, r, limit, &list); err != nil {
 		return nil, err
 	}
 	if err := checkNoNullElements(list); err != nil {
