@@ -1,6 +1,7 @@
 package bls_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,4 +28,17 @@ func TestAggregateSignatureCached(t *testing.T) {
 		require.True(t, valid)
 	}
 	bls.SetEnabledCaching(false)
+}
+
+func TestPublicKeyEntryPointsRejectInvalidLengthsWithCachingEnabled(t *testing.T) {
+	bls.SetEnabledCaching(true)
+	t.Cleanup(func() { bls.SetEnabledCaching(false) })
+	for _, n := range []int{0, 47, 49} {
+		t.Run(fmt.Sprintf("len%d", n), func(t *testing.T) {
+			k := make([]byte, n)
+			_, err := bls.NewPublicKeyFromBytes(k)
+			require.Error(t, err)
+			require.ErrorIs(t, bls.LoadPublicKeyIntoCache(k, true), bls.ErrDeserializePublicKey)
+		})
+	}
 }

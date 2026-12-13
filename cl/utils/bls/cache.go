@@ -6,13 +6,18 @@ import (
 	"github.com/erigontech/erigon/common/maphash"
 )
 
+type cachedPublicKey struct {
+	compressed [publicKeyLength]byte
+	affine     blst.P1Affine
+}
+
 var (
-	pkCache      *maphash.Map[*blst.P1Affine]
+	pkCache      *maphash.Map[*cachedPublicKey]
 	enabledCache bool
 )
 
 func init() {
-	pkCache = maphash.NewMap[*blst.P1Affine]()
+	pkCache = maphash.NewMap[*cachedPublicKey]()
 }
 
 func SetEnabledCaching(caching bool) {
@@ -26,7 +31,7 @@ func LoadPublicKeyIntoCache(publicKey []byte, validate bool) error {
 	if len(publicKey) != publicKeyLength {
 		return ErrDeserializePublicKey
 	}
-	if _, ok := pkCache.Get(publicKey); ok {
+	if getAffineFromCache(publicKey) != nil {
 		return nil
 	}
 	// Subgroup check NOT done when decompressing pubkey.
@@ -38,7 +43,7 @@ func LoadPublicKeyIntoCache(publicKey []byte, validate bool) error {
 	if validate && !publicKeyDecompressed.KeyValidate() {
 		return ErrInfinitePublicKey
 	}
-	pkCache.Set(publicKey, publicKeyDecompressed)
+	loadAffineIntoCache(publicKey, publicKeyDecompressed)
 	return nil
 }
 
@@ -46,16 +51,17 @@ func loadAffineIntoCache(key []byte, affine *blst.P1Affine) {
 	if !enabledCache {
 		return
 	}
-	pkCache.Set(key, affine)
+	pkCache.Set(key, &cachedPublicKey{compressed: [publicKeyLength]byte(key), affine: *affine})
 }
 
 func getAffineFromCache(key []byte) *blst.P1Affine {
-	if !enabledCache {
+	if !enabledCache || len(key) != publicKeyLength {
 		return nil
 	}
-	if len(key) != publicKeyLength {
+	// maphash.Map keys entries by a 64-bit hash only, so a hit must match the full key.
+	e, ok := pkCache.Get(key)
+	if !ok || e.compressed != [publicKeyLength]byte(key) {
 		return nil
 	}
-	v, _ := pkCache.Get(key)
-	return v
+	return &e.affine
 }
