@@ -760,6 +760,22 @@ func TestCreateAccessListTracesStorage(t *testing.T) {
 	}
 }
 
+func TestCallRejectsFeeCapBelowOverriddenBaseFeeNearMax(t *testing.T) {
+	m, bankAddress, _, receiverAddress := chainWithDeployedContractAndConfig(t, chain.AllProtocolChanges)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, stubTxPoolClient{}, nil)
+	maxFee := hexutil.U256(*uint256.NewInt(1_000_000_000))
+	tip := hexutil.U256(*uint256.NewInt(1))
+	baseFee := hexutil.U256(*new(uint256.Int).SetAllOne())
+	args := ethapi.CallArgs{From: &bankAddress, To: &receiverAddress, MaxFeePerGas: &maxFee, MaxPriorityFeePerGas: &tip}
+	blockOverrides := &ethapi.BlockOverrides{BaseFeePerGas: &baseFee}
+
+	_, err := ethCall(api, context.Background(), args, nil, nil, blockOverrides)
+	require.ErrorIs(t, err, protocol.ErrFeeCapTooLow)
+
+	_, err = api.EstimateGas(context.Background(), &args, nil, nil, blockOverrides)
+	require.ErrorIs(t, err, protocol.ErrFeeCapTooLow)
+}
+
 func TestCreateAccessList(t *testing.T) {
 	m, bankAddress, contractAddress, receiverAddress := chainWithDeployedContractAndConfig(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)

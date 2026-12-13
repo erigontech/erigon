@@ -266,6 +266,19 @@ func TestToMessageGasPriceWithDynamicFee(t *testing.T) {
 	require.ErrorContains(t, err, "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 }
 
+// The gas price is capped by maxFeePerGas even when the tip plus the base fee
+// exceeds 2^256 - 1.
+func TestToMessageGasPriceTipPlusBaseFeeOverflow(t *testing.T) {
+	maxFee := hexutil.U256(*uint256.NewInt(1_000_000_000))
+	tip := hexutil.U256(*uint256.NewInt(1))
+	args := CallArgs{MaxFeePerGas: &maxFee, MaxPriorityFeePerGas: &tip}
+	baseFee := new(uint256.Int).SetAllOne()
+
+	msg, err := args.ToMessage(50_000_000, baseFee)
+	require.NoError(t, err)
+	require.Equal(t, uint256.NewInt(1_000_000_000), msg.GasPrice())
+}
+
 // RPCMarshalHeader aliases the header it is given: the U256 quantities, the
 // extraData slice and the fields callers may null out all point straight at it.
 // RPCMarshalBlock must therefore hand it a copy — the result is mutable and

@@ -328,7 +328,10 @@ func (args *CallArgs) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*typ
 			// Backfill the legacy gasPrice for EVM execution, unless we're all zeroes
 			gasPrice = new(uint256.Int)
 			if !gasFeeCap.IsZero() || !gasTipCap.IsZero() {
-				min := u256.Min(*new(uint256.Int).Add(gasTipCap, baseFee), *gasFeeCap)
+				min := *gasFeeCap
+				if sum, overflow := u256.AddOverflow(*gasTipCap, *baseFee); !overflow {
+					min = u256.Min(sum, *gasFeeCap)
+				}
 				gasPrice = &min
 			}
 		}
