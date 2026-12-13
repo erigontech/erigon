@@ -622,6 +622,24 @@ ranges that are checked against the piece layer of the same root.
    independent of SHA-1 (G2).
 8. Extension to cocoon data (§8.5, §8.6): anchors per component, small and empty objects,
    and the CID form of a root.
+9. Whether auxiliary data should be vouched by quorum. The `auxiliary` section bundles two
+   independent properties: what a file is *for*, and how its authenticity is *established*.
+   `chainTomlV2ToItems` skips the section, so an auxiliary entry reaches no items view and
+   therefore never gets a vote — a consumer has only the deriver's word for it, which sits
+   badly against "a visible file is a verified file".
+
+   Purpose and vouching are separate axes. Vouching follows **reproducibility**: a file any
+   voter can recompute from canonical inputs can be voted on, whatever it is for. The state
+   indices that serve RPC — `logaddrs`, `logtopics`, `tracesfrom`, `tracesto`, and the `rcache`
+   fat receipts — are auxiliary in this section's exact sense (derived, not chain data, not
+   needed to validate the chain) *and* reproducible from execution over a step range. Nothing
+   stops a quorum vouching for them. `Provenance` is the path for derived data that cannot be
+   recomputed — a third-party extract from a tool we do not run — so it is an additional
+   mechanism, not a substitute for the vote.
+
+   What auxiliary-ness does legitimately decide is whether a consumer **needs** the file: a node
+   that does not serve `eth_getLogs` has no use for `logaddrs`. That belongs on the residency
+   axis, where absence gates nothing, rather than on the vouching axis.
 
 ---
 
