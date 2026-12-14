@@ -114,7 +114,9 @@ is the range a node configuring a block-expressed horizon has by construction.
 
 The migration-afterwards set, and the reason any of this is in release 1: `auxiliary` out of
 `ChainTomlV2`, an extension's files in their own document named by the capability segment, and
-`/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` reserved as narrowings. Free while v2 has
+`/snapshot/advertise/<role>` and `/snapshot/attest/<role>` reserved as narrowings. The segment is
+the role token the file name already carries, so there is no extension vocabulary to define and no
+mapping to maintain; a parent segment is available if roles ever need grouping. Free while v2 has
 not shipped; afterwards it needs the breaking-format quorum `MAPPING.md` records as absent.
 
 Format-only, so it carries little soak risk — nothing writes `auxiliary` today.

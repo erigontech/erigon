@@ -923,8 +923,15 @@ this answer changes.
 
 ### 12.11 Open
 
-- The `<ext>` vocabulary and the extension → roles mapping. File names carry the role token, not
-  the extension, so the extension name must never be required in order to classify a file.
+- ~~The `<ext>` vocabulary and the extension → roles mapping.~~ **Closed: there is no separate
+  vocabulary.** An extension is a path over role tokens, not a name needing a mapping table. The
+  capability namespace already narrows hierarchically, so grouping is expressed by path depth
+  (`/snapshot/advertise/logaddrs`, or `/snapshot/advertise/logs/logaddrs` if a parent is ever
+  wanted) and the leaf is the role token the file name already carries. Nothing to invent, nothing
+  to keep in step, and classifying a file never needs the extension name because the leaf is the
+  role. A real grouping would only be needed for roles that must be adopted together, and there are
+  none: `.ef` and `.efi` are file kinds of one role, already covered by its file set, and holding
+  `logaddrs` without `logtopics` is legitimate.
 - Whether a grant may narrow below an extension to individual roles. Proposed: no — the extension
   is the smallest grantable unit, or a publisher could serve half of one and every consumer would
   have to reason about partial sets.
