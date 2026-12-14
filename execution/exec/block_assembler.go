@@ -112,12 +112,13 @@ func (mb *AssembledBlock) TxnsRlpSize(withAdditional ...types.Transaction) int {
 
 type BlockAssembler struct {
 	*AssembledBlock
-	cfg        AssemblerCfg
-	balBuilder *state.BlockAccessListBuilder
-	balReserve uint64
-	writeSets  []*state.WriteSet // per-phase writes, applied by the builder in order
-	blockRules *chain.Rules
-	gasUsed    protocol.GasUsed // EIP-8037: cumulative per-dimension gas across AddTransactions calls
+	cfg            AssemblerCfg
+	balBuilder     *state.BlockAccessListBuilder
+	balReserve     uint64
+	balRejectedGas uint64
+	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
+	blockRules     *chain.Rules
+	gasUsed        protocol.GasUsed // EIP-8037: cumulative per-dimension gas across AddTransactions calls
 }
 
 func (ba *BlockAssembler) CumulativeGasUsed() protocol.GasUsed { return ba.gasUsed }
@@ -372,13 +373,20 @@ LOOP:
 			return coalescedLogs, true, err
 		}
 		if ba.balReserve != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems-ba.balReserve) {
+			// Bound the work spent on BAL rejections across batches without charging the block.
+			ba.balRejectedGas += gasUsed.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
 				fmt.Sprintf("[%s] Skipping transaction that exceeds the remaining BAL budget", logPrefix),
 				"block", header.Number.Uint64(), "hash", txn.Hash(),
 				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", ba.balReserve, "maxItems", maxItems,
+				"rejectedExecutionGas", ba.balRejectedGas,
 			)
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
 			state.ReleaseExec(cur)
+			if ba.balRejectedGas >= header.GasLimit {
+				done = true
+				break
+			}
 			gasPool = ba.remainingGasPool()
 			continue
 		}
