@@ -515,6 +515,12 @@ func (v *ValidatorSet) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &validators); err != nil {
 		return err
 	}
+	size := v.list.elemSize()
+	for i, val := range validators {
+		if len(val) != size {
+			return fmt.Errorf("validator set json: validator %d: record size %d, want %d", i, len(val), size)
+		}
+	}
 	v.Clear()
 	for _, val := range validators {
 		v.Append(val)

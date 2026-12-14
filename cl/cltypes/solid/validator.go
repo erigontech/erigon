@@ -499,7 +499,7 @@ func (v *Validator) UnmarshalJSON(input []byte) error {
 		return err
 	}
 	key := tmp.PublicKey
-	if len(key) == 0 {
+	if key == nil {
 		key = make([]byte, blsValidatorLayout.PubKeySize)
 	}
 	var layout ValidatorLayout

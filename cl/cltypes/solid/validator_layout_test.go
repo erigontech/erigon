@@ -307,3 +307,65 @@ func TestValidatorJSONVrfRootErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, json.Unmarshal(unexpected, &decoded), "vrf_root")
 }
+
+func TestValidatorJSONExplicitEmptyPubkey(t *testing.T) {
+	var decoded Validator
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"pubkey":"0x"}`), &decoded), "unsupported public key size 0")
+
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &decoded))
+	require.Len(t, decoded, ValidatorSize)
+}
+
+func TestValidatorSetJSONBLSRoundTrip(t *testing.T) {
+	v := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+	set := NewValidatorSet(16)
+	set.Append(v)
+
+	data, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	decoded := NewValidatorSet(16)
+	require.NoError(t, decoded.UnmarshalJSON(data))
+	require.Equal(t, 1, decoded.Length())
+	require.Equal(t, v, decoded.Get(0).Clone())
+}
+
+func TestValidatorSetJSONPQRoundTrip(t *testing.T) {
+	v := pqValidatorFixture()
+	root := goldenHash(0x33)
+	copy(v[pqValidatorLayout.PubKeySize:], root[:])
+
+	set := NewValidatorSetWithSize(16, MaxValidatorSize)
+	set.Append(v)
+
+	data, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	decoded := NewValidatorSetWithSize(16, MaxValidatorSize)
+	require.NoError(t, decoded.UnmarshalJSON(data))
+	require.Equal(t, 1, decoded.Length())
+	require.Equal(t, v, decoded.Get(0).Clone())
+}
+
+func TestValidatorSetJSONRejectsWidthMismatch(t *testing.T) {
+	bls := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+	blsJSON, err := json.Marshal(bls)
+	require.NoError(t, err)
+	pqJSON, err := json.Marshal(pqValidatorFixture())
+	require.NoError(t, err)
+
+	blsSet := NewValidatorSet(16)
+	blsSet.Append(bls)
+	require.ErrorContains(t, blsSet.UnmarshalJSON([]byte("["+string(pqJSON)+"]")), "record size")
+	require.Equal(t, 1, blsSet.Length())
+
+	pqSet := NewValidatorSetWithSize(16, MaxValidatorSize)
+	pqSet.Append(pqValidatorFixture())
+	require.ErrorContains(t, pqSet.UnmarshalJSON([]byte("["+string(blsJSON)+"]")), "record size")
+	require.Equal(t, 1, pqSet.Length())
+
+	mixed, err := json.Marshal([]Validator{bls, pqValidatorFixture()})
+	require.NoError(t, err)
+	require.ErrorContains(t, blsSet.UnmarshalJSON(mixed), "record size")
+	require.Equal(t, 1, blsSet.Length())
+}
