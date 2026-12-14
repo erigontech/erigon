@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 func TestFrameTransactionEncoding(t *testing.T) {
@@ -70,12 +71,11 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	require.Equal(t, txn.Hash(), decoded.Hash())
 }
 
-func TestFrameTransactionRequiresEmptyNonceKeys(t *testing.T) {
+func TestFrameTransactionRequiresNonceKeyList(t *testing.T) {
 	for name, nonceFields := range map[string][]any{
-		"missing list": {uint64(0)},
-		"empty string": {[]byte{}, uint64(0)},
-		"zero key":     {[]uint64{0}, uint64(0)},
-		"two keys":     {[]uint64{1, 2}, uint64(0)},
+		"missing list":     {uint64(0)},
+		"empty string":     {[]byte{}, uint64(0)},
+		"non-empty string": {[]byte{1}, uint64(0)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fields := append([]any{uint64(1)}, nonceFields...)
@@ -87,19 +87,40 @@ func TestFrameTransactionRequiresEmptyNonceKeys(t *testing.T) {
 	}
 }
 
-func TestFrameTransactionExhaustedNonce(t *testing.T) {
-	tx := &FrameTransaction{Nonce: math.MaxUint64, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
-	var bare bytes.Buffer
-	require.NoError(t, tx.MarshalBinary(&bare))
-	decoded, err := DecodeTransaction(bare.Bytes())
-	require.NoError(t, err)
-	require.ErrorContains(t, decoded.(*FrameTransaction).Validate(), "nonce has max value")
+func TestFrameTransactionInvalidNonceFields(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keys    any
+		nonce   uint64
+		wantErr string
+	}{
+		{"zero key", []uint64{0}, 0, "nonce keys must be empty"},
+		{"two keys", []uint64{1, 2}, 0, "nonce keys must be empty"},
+		{"wide key", []*big.Int{new(big.Int).Lsh(big.NewInt(1), 256)}, 0, "nonce keys must be empty"},
+		{"exhausted nonce", []uint64{}, math.MaxUint64, "nonce has max value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := rlp.EncodeToBytes([]any{
+				uint64(1), tc.keys, tc.nonce, common.Address{}, []Frame{{}}, FrameFees{}, []common.Hash{{1}},
+			})
+			require.NoError(t, err)
+			encoded := append([]byte{FrameTxType}, payload...)
+			decoded, err := DecodeTransaction(encoded)
+			require.NoError(t, err)
+			tx := decoded.(*FrameTransaction)
+			require.Equal(t, len(encoded), tx.EncodingSize())
+			var bare bytes.Buffer
+			require.NoError(t, tx.MarshalBinary(&bare))
+			require.Equal(t, encoded, bare.Bytes())
+			require.ErrorContains(t, tx.Validate(), tc.wantErr)
 
-	wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
-	var network bytes.Buffer
-	require.NoError(t, wrapper.MarshalBinaryWrapped(&network))
-	_, err = DecodeWrappedTransaction(network.Bytes())
-	require.ErrorContains(t, err, "nonce has max value")
+			wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
+			var network bytes.Buffer
+			require.NoError(t, wrapper.MarshalBinaryWrapped(&network))
+			_, err = DecodeWrappedTransaction(network.Bytes())
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestFrameTransactionEncodingSize(t *testing.T) {
@@ -544,6 +565,18 @@ func TestFrameTransactionSenderDoesNotValidateSignatures(t *testing.T) {
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 	_, err = tx.AsMessage(*signer, nil, &chain.Rules{IsBogota: true, ChainID: &tx.ChainID})
 	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
+}
+
+func TestFrameNonceKeysJSON(t *testing.T) {
+	var keys FrameNonceKeys
+	require.NoError(t, rlp.DecodeBytes([]byte{0xc1, 1}, &keys))
+	_, err := json.Marshal(keys)
+	require.ErrorIs(t, err, errFrameNonceKeys)
+	_, err = jsonstream.Marshal(keys)
+	require.ErrorIs(t, err, errFrameNonceKeys)
+
+	require.NoError(t, json.Unmarshal([]byte("[]"), &keys))
+	require.Equal(t, FrameNonceKeys{}, keys)
 }
 
 func TestFrameTransactionJSON(t *testing.T) {

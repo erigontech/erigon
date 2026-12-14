@@ -163,10 +163,48 @@ type FrameTransaction struct {
 	verifiedProofs      atomic.Pointer[[]nativeProofKey] `rlp:"-"`
 }
 
-// FrameNonceKeys reserves the RLP field for keyed nonces. Its only valid value is an empty list.
-type FrameNonceKeys [0]uint256.Int
-
 type frameTransactionRLP FrameTransaction
+
+// FrameNonceKeys is a reserved list. Its zero value encodes the required empty
+// list. Keep a non-empty list intact so the fetcher can verify the transaction
+// root before execution rejects the block.
+type FrameNonceKeys struct {
+	raw *rlp.RawValue
+}
+
+var (
+	emptyFrameNonceKeys = rlp.RawValue{rlp.EmptyListCode}
+	errFrameNonceKeys   = errors.New("frame nonce keys must be empty")
+)
+
+func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
+	kind, size, err := s.Kind()
+	if err != nil {
+		return err
+	}
+	if kind == rlp.List && size > 0 {
+		keys.raw = new(rlp.RawValue)
+		return s.Decode(keys.raw)
+	}
+	// Consume the valid empty list without allocating a copy.
+	if _, err := s.List(); err != nil {
+		return err
+	}
+	keys.raw = nil
+	return s.ListEnd()
+}
+
+func (keys FrameNonceKeys) encoding() []byte {
+	if keys.raw == nil {
+		return emptyFrameNonceKeys
+	}
+	return *keys.raw
+}
+
+func (keys FrameNonceKeys) EncodeRLP(w io.Writer) error {
+	_, err := w.Write(keys.encoding())
+	return err
+}
 
 func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
 	if frame.Target == nil {
@@ -430,8 +468,11 @@ func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
 	return s.Decode((*frameTransactionRLP)(tx))
 }
 
-// ValidateNonce checks that the sender nonce can be incremented.
+// ValidateNonce checks the reserved list and whether the sender nonce can be incremented.
 func (tx *FrameTransaction) ValidateNonce() error {
+	if tx.NonceKeys.raw != nil {
+		return errFrameNonceKeys
+	}
 	if tx.Nonce == math.MaxUint64 {
 		return errors.New("nonce has max value")
 	}
@@ -465,7 +506,7 @@ func (frame *Frame) encodingSize() int {
 }
 
 func (tx *FrameTransaction) EncodingSize() int {
-	payloadSize := rlp.Uint256Len(tx.ChainID) + rlp.ListLen(0) // chain ID and empty nonce keys
+	payloadSize := rlp.Uint256Len(tx.ChainID) + len(tx.NonceKeys.encoding())
 	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
 
 	framesSize := 0

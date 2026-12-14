@@ -1681,6 +1681,54 @@ func TestFramePoolRevalidationReleasesLock(t *testing.T) {
 	require.Equal(t, 1, pool.pending.Len())
 }
 
+func TestFramePoolHeadChangeDiscardsInFlightRevalidation(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	mt, reservation := pool.byHash[string(frame.IDHash[:])], pool.frameReservations[sender]
+
+	headA, headB := common.Hash{1}, common.Hash{2}
+	pool.lock.Lock()
+	parked, generation := pool.invalidateFrames(newBlockChangeForAccounts(headA, 1, sender)), pool.stateGeneration
+	pool.lock.Unlock()
+
+	backend := pool.ethBackend.(*frameValidationBackend)
+	release, doneB := make(chan struct{}), make(chan error, 1)
+	releaseB := sync.OnceFunc(func() { close(release) })
+	defer releaseB()
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		if gointerfaces.ConvertH256ToHash(req.ExpectedBlockHash) == headA {
+			go func() {
+				doneB <- pool.OnNewBlock(t.Context(), newBlockChangeForAccounts(headB, 1), TxnSlots{}, TxnSlots{}, TxnSlots{})
+			}()
+			require.True(t, pool.waitForStateChange(ctx, generation))
+			return &remoteproto.FrameValidationReply{}, nil
+		}
+		<-release
+		return backend.FrameValidation(ctx, req)
+	}}
+	require.NoError(t, pool.revalidateFrames(ctx, parked, generation, headA))
+	pool.lock.Lock()
+	pooled, subPool, reserved := pool.byHash[string(frame.IDHash[:])], mt.currentSubPool, pool.frameReservations[sender]
+	pool.lock.Unlock()
+	require.Same(t, mt, pooled)
+	require.Zero(t, subPool)
+	require.Equal(t, reservation, reserved)
+
+	releaseB()
+	require.NoError(t, <-doneB)
+	require.Equal(t, PendingSubPool, mt.currentSubPool)
+	require.Equal(t, reservation, pool.frameReservations[sender])
+	var selected TxnsRlp
+	_, err = pool.PeekBest(ctx, 1, &selected, 0)
+	require.NoError(t, err)
+	require.Len(t, selected.Txns, 1)
+}
+
 func framePoolSlotWithBlob(t *testing.T, frame *types.FrameTransaction) *TxnSlot {
 	t.Helper()
 	wrapped, err := types.DecodeWrappedTransaction(makeWrappedBlobTxnRlpWithCellProofs(t, &frame.ChainID, 1))

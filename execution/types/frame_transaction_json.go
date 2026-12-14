@@ -126,15 +126,26 @@ func (tx *FrameTransaction) UnmarshalJSON(input []byte) error {
 	return tx.Validate()
 }
 
-func (*FrameNonceKeys) UnmarshalJSON(input []byte) error {
+func (keys *FrameNonceKeys) UnmarshalJSON(input []byte) error {
 	rest, ok := bytes.CutPrefix(bytes.TrimSpace(input), []byte("["))
 	if !ok || !bytes.Equal(bytes.TrimSpace(rest), []byte("]")) {
 		return errors.New("frame nonceKeys must be an empty array")
 	}
+	keys.raw = nil
 	return nil
 }
 
-func (FrameNonceKeys) MarshalFastJSONTo(s *jsonstream.Stream) error {
+func (keys FrameNonceKeys) MarshalJSON() ([]byte, error) {
+	if keys.raw != nil {
+		return nil, errFrameNonceKeys
+	}
+	return []byte("[]"), nil
+}
+
+func (keys FrameNonceKeys) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	if keys.raw != nil {
+		return errFrameNonceKeys
+	}
 	s.WriteEmptyArray()
 	return nil
 }
