@@ -100,6 +100,7 @@ type Pool interface {
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
 	GetBlobs(blobhashes []common.Hash) []PoolBlobBundle
 	AddNewGoodPeer(peerID PeerID)
+	PeerDisconnected(peerID PeerID)
 }
 
 var (
@@ -1028,6 +1029,10 @@ func (p *TxPool) IsLocal(idHash []byte) bool {
 
 func (p *TxPool) AddNewGoodPeer(peerID PeerID) {
 	p.recentlyConnectedPeers.AddPeer(peerID)
+}
+
+func (p *TxPool) PeerDisconnected(peerID PeerID) {
+	p.recentlyConnectedPeers.RemovePeer(peerID)
 }
 
 func (p *TxPool) Started() bool {

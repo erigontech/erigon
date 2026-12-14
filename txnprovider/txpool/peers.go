@@ -17,6 +17,7 @@
 package txpool
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -25,8 +26,8 @@ import (
 
 type PeerID *typesproto.H512
 
-// recentlyConnectedPeers buffers the IDs of newly connected peers, so the new-peer sync reaches them all at once. It
-// does not track disconnects: a peer that has left is skipped when the sync sends.
+// recentlyConnectedPeers buffers the IDs of newly connected peers, so the new-peer sync reaches them all at once. A peer
+// leaves it when it disconnects, so peers kept for a later sync stay bounded by the connected ones.
 type recentlyConnectedPeers struct {
 	peers  []PeerID
 	listed map[[64]byte]struct{}
@@ -46,6 +47,17 @@ func (l *recentlyConnectedPeers) AddPeer(p PeerID) {
 	}
 	l.listed[id] = struct{}{}
 	l.peers = append(l.peers, p)
+}
+
+func (l *recentlyConnectedPeers) RemovePeer(p PeerID) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	id := gointerfaces.ConvertH512ToHash(p)
+	if _, ok := l.listed[id]; !ok {
+		return
+	}
+	delete(l.listed, id)
+	l.peers = slices.DeleteFunc(l.peers, func(q PeerID) bool { return gointerfaces.ConvertH512ToHash(q) == id })
 }
 
 func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
