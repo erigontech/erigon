@@ -3069,11 +3069,11 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 }
 
 // intermediateRootsTransferChain returns a chain of two blocks with two transfers each, with commitment history.
-func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func intermediateRootsTransferChain(t *testing.T, config *chain.Config) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
-	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), Alloc: types.GenesisAlloc{
+	gspec := &types.Genesis{Config: config, Alloc: types.GenesisAlloc{
 		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
@@ -3094,7 +3094,7 @@ func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleT
 }
 
 func TestIntermediateRootsRejectsTxNumBoundsNotMatchingBody(t *testing.T) {
-	m, chain := intermediateRootsTransferChain(t)
+	m, chain := intermediateRootsTransferChain(t, chain.TestChainOsakaConfig.Copy())
 	block := chain.Blocks[1]
 	// Moving the parent's last txNum by one moves this block's first txNum, so the bounds hold one transaction less.
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {

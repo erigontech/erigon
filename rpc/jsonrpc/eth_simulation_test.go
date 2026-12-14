@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -245,7 +246,7 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			err:           "block timestamp overflows after 18446744073709551604",
 		},
 	} {
-		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
+		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}, chainConfig: chainspec.Mainnet.Config}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)
 		if err != nil {
 			if err.Error() == tc.err {
@@ -281,10 +282,37 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 	}
 }
 
+func TestSimulateV1DefaultTimestampIsChainBlockTime(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config    *chain.Config
+		blockTime uint64
+	}{
+		"mainnet": {chainspec.Mainnet.Config, 12},
+		"gnosis":  {chainspec.Gnosis.Config, 5},
+		"chiado":  {chainspec.Chiado.Config, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, _ := fundedBankGenesis(t, tc.config)
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(3)}}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 3)
+			genesisTime := m.Genesis.Time()
+			for i, block := range result {
+				assert.Equal(t, uint64(i+1), block.Number.Uint64())
+				assert.Equal(t, genesisTime+uint64(i+1)*tc.blockTime, uint64(block.Timestamp), "block %d", i+1)
+			}
+		})
+	}
+}
+
 func TestSimulateSanitizeBlockNumberAbove64Bits(t *testing.T) {
 	n := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
 	n.AddUint64(n, 11)
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}, chainConfig: chainspec.Mainnet.Config}
 	_, err := sim.sanitizeSimulatedBlocks([]SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(n)}}})
 	if err == nil {
 		t.Fatal("block number 2^64+11 accepted")
@@ -379,7 +407,7 @@ func TestMakeHeadersDifficultyOverride(t *testing.T) {
 
 // TestSanitizeBlocksTooMany verifies the maxSimulateBlocks limit.
 func TestSanitizeBlocksTooMany(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(0), Time: 0}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(0), Time: 0}, chainConfig: chainspec.Mainnet.Config}
 	// Requesting block 257 (gap from 0) exceeds the 256-block limit.
 	blocks := []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(maxSimulateBlocks + 1)}}}
 	_, err := sim.sanitizeSimulatedBlocks(blocks)
@@ -394,7 +422,7 @@ func TestSanitizeBlocksTooMany(t *testing.T) {
 
 // TestSanitizeBlocksSameNumber verifies that duplicate block numbers are rejected.
 func TestSanitizeBlocksSameNumber(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(5), Time: 100}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(5), Time: 100}, chainConfig: chainspec.Mainnet.Config}
 	blocks := []SimulatedBlock{
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(7)}},
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(7)}},
@@ -406,7 +434,7 @@ func TestSanitizeBlocksSameNumber(t *testing.T) {
 
 // TestSanitizeBlocksEqualToBase verifies that a block number equal to base is rejected.
 func TestSanitizeBlocksEqualToBase(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 100}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 100}, chainConfig: chainspec.Mainnet.Config}
 	blocks := []SimulatedBlock{
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(10)}},
 	}
@@ -588,8 +616,8 @@ func TestSanitizeCallTxGasCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, params.MaxTxnGasLimit, gas)
 
-	// The request's gas cap must not lower the gas below the cap before the check.
-	for _, gasCap := range []uint64{50_000_000, params.MaxTxnGasLimit} {
+	// The request's gas cap, also a used-up one, must not lower the gas below the cap before the check.
+	for _, gasCap := range []uint64{0, 50_000_000, params.MaxTxnGasLimit} {
 		_, err = sanitize(osaka, true, &aboveCap, 0, gasCap)
 		var customErr *rpc.CustomError
 		require.ErrorAs(t, err, &customErr)
