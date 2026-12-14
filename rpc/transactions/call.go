@@ -208,7 +208,7 @@ type ReusableCaller struct {
 	message        *types.Message
 }
 
-// Close returns the EVM's state to its pools.
+// Close releases the EVM's state.
 func (r *ReusableCaller) Close() {
 	if ts := r.evm.TransactionState(); ts != nil {
 		state.ReleasePooled(ts)
