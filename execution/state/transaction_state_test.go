@@ -1239,6 +1239,42 @@ func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
 	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty slot map is not a read")
 }
 
+// A call re-run on the same base starts from nothing of the previous run, while
+// the read set keeps its maps.
+func TestResetCallKeepsTheReadMaps(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	_, err := ts.GetState(addr, key)
+	require.NoError(t, err)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	ts.AddLog(&types.Log{Address: addr.Value()})
+	ts.AddAddressToAccessList(addr)
+	require.NotEmpty(t, ts.reads.storage[addr])
+
+	ts.ResetCall()
+	require.Contains(t, ts.reads.storage, addr, "the read set keeps its maps")
+	require.Empty(t, ts.reads.storage[addr])
+	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty map is not a read")
+
+	balance, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	require.Empty(t, ts.GetRawLogs(0))
+	require.False(t, ts.AddressInAccessList(addr))
+}
+
+// Maps never shrink, so a run that grew the read set past the bound does not keep it.
+func TestResetCallDropsAnOversizedReadSet(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries + 1 {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+	require.Nil(t, ts.reads.codeSize)
+}
+
 func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts := New(NewNoopReader())

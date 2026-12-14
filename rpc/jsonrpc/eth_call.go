@@ -1089,14 +1089,13 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	}
 
 	// Convergence re-runs the whole message, so the state is reset per iteration
-	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
+	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
 	ts := state.NewPooled(reader)
 	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ts.Reset()
 		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
@@ -1170,6 +1169,7 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			return result, nil
 		}
 		prevTracer = tracer
+		ts.ResetCall()
 	}
 }
 
