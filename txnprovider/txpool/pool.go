@@ -2001,6 +2001,10 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	return batch, nil
 }
 
+func (a txnAdmission) readyForPreparation() bool {
+	return a.needsPreparation && a.reason == txpoolcfg.NotSet
+}
+
 func (a *txnAdmission) hasRemoteBlobs() bool {
 	return !a.local && a.txn.HasBlobs()
 }
@@ -2074,29 +2078,12 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 			// slots it would have freed, so recheck them before preparing them.
 			needsNewPlan = true
 		}
-		eligible := a.needsPreparation && a.reason == txpoolcfg.NotSet
+		eligible := a.readyForPreparation()
 		if (eligible || a.prepareExtra) && !needsNewPlan && (a.local || !deferred.skip(a.source)) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !a.local && offenders.skip(a.source) {
-				if a.prepareExtra {
-					// Keep the policy rejection unless the input qualifies at insertion.
-					// Without a conditional result, every retry requests the same work.
-					a.conditionalReason = txpoolcfg.SkippedAfterKZGFailure
-				} else {
-					a.reason = txpoolcfg.SkippedAfterKZGFailure
-				}
-			} else if a.conditionalReason == txpoolcfg.NotSet {
-				reason := p.prepareCandidate(a.txn, cells)
-				// Pool membership and planned evictions can change across retries.
-				// Keep the result separate until we know whether it applies.
-				if a.prepareExtra || a.pooledAtPrecheck || a.proofUsesEvictions {
-					a.conditionalReason = reason
-				} else if reason != txpoolcfg.Success {
-					a.reason = reason
-				}
-			}
+			p.prepareCandidate(a, cells, &offenders)
 			if a.conditionalReason == txpoolcfg.UnmatchedBlobTxExt {
 				// Pause preparation for this peer. If the failure no longer
 				// applies on the next locked pass, its later inputs still need work.
@@ -2104,7 +2091,6 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 			}
 			if eligible {
 				a.needsPreparation = false
-				a.fixedReason = a.reason
 			}
 		}
 		if !a.needsPreparation {
@@ -2119,13 +2105,33 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 	return ctx.Err()
 }
 
-func (p *TxPool) prepareCandidate(txn *TxnSlot, cells blobCells) txpoolcfg.DiscardReason {
-	if txn.TxType() == SetCodeTxnType {
-		p.recoverAuthorizations(txn)
-	} else if !p.reusePooledSidecar(txn, cells) {
-		return p.validateBlobSidecar(txn, cells)
+func (p *TxPool) prepareCandidate(a *txnAdmission, cells blobCells, offenders *kzgOffenders) {
+	if !a.local && offenders.skip(a.source) {
+		if a.prepareExtra {
+			// Keep the policy rejection unless the input qualifies at insertion.
+			// Without a conditional result, every retry requests the same work.
+			a.conditionalReason = txpoolcfg.SkippedAfterKZGFailure
+		} else {
+			a.fixedReason = txpoolcfg.SkippedAfterKZGFailure
+		}
+		return
 	}
-	return txpoolcfg.Success
+	if a.conditionalReason != txpoolcfg.NotSet {
+		return
+	}
+	reason := txpoolcfg.Success
+	if a.txn.TxType() == SetCodeTxnType {
+		p.recoverAuthorizations(a.txn)
+	} else if !p.reusePooledSidecar(a.txn, cells) {
+		reason = p.validateBlobSidecar(a.txn, cells)
+	}
+	// Pool membership and planned evictions can change across retries.
+	// Keep the result separate until we know whether it applies.
+	if a.prepareExtra || a.pooledAtPrecheck || a.proofUsesEvictions {
+		a.conditionalReason = reason
+	} else if reason != txpoolcfg.Success {
+		a.fixedReason = reason
+	}
 }
 
 // A skipped penalty can make these inputs eligible for preparation. Other
@@ -2304,9 +2310,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		// A nonce update can leave nothing to prepare. A pass that skipped validation
 		// or assumed remote proofs would pass must still retry before insertion.
-		preparing = view.partial || slices.ContainsFunc(batch.txns, func(a txnAdmission) bool {
-			return a.needsPreparation && a.reason == txpoolcfg.NotSet
-		})
+		preparing = view.partial || slices.ContainsFunc(batch.txns, txnAdmission.readyForPreparation)
 	}
 	extra := hasRemoteBlobs && p.planConditionalPreparation(batch, preparing)
 	if preparing || extra {
@@ -2614,7 +2618,7 @@ func (p *TxPool) recheckAfterSkippedPenalty(a *txnAdmission, batch *admissionBat
 	if err := p.precheckCandidate(a, batch, view); err != nil {
 		return err
 	}
-	if a.reason == txpoolcfg.NotSet && a.needsPreparation && a.conditionalReason == txpoolcfg.NotSet {
+	if a.readyForPreparation() && a.conditionalReason == txpoolcfg.NotSet {
 		return fmt.Errorf("missing preparation after skipped sender penalty for %x", a.txn.IDHash)
 	}
 	return nil
