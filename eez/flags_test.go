@@ -767,3 +767,54 @@ func TestComposerFlags(t *testing.T) {
 		require.NotContains(t, err.Error(), "KEY", name)
 	}
 }
+
+// TestComposerProcessFlags: --eez.composer.sequencer makes the node a
+// composer process of that sequencer, following the heads of
+// --eez.sequencer.address; it takes the fronts and --eez.batch.maxtxs and
+// refuses what the sequencer holds: its keys, the settlement, the overlay
+// and another source of heads.
+func TestComposerProcessFlags(t *testing.T) {
+	const signer = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+	process := []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer", "--eez.composer.sequencer=http://127.0.0.1:9550", "--eez.sequencer.address=" + signer}
+	cfg, err := parse(t, process...)
+	require.NoError(t, err)
+	require.Nil(t, cfg.Sequencer)
+	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxTxs: 50}, cfg.Composer)
+	require.Equal(t, common.HexToAddress(signer), *cfg.SequencerAddress)
+
+	cfg, err = parse(t, append(slices.Clone(process), "--eez.composer.name= east ", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000",
+		"--eez.composer.l1front=127.0.0.1:8601", "--eez.composer.l2front=127.0.0.1:8602", "--eez.composer.l2rpc=http://127.0.0.1:8545", "--eez.batch.maxtxs=7")...)
+	require.NoError(t, err)
+	require.Equal(t, &ComposerProcessConfig{
+		Sequencer: "http://127.0.0.1:9550", Name: "east", FeeRecipient: common.HexToAddress("0xfee0000000000000000000000000000000000000"),
+		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxTxs: 7,
+	}, cfg.Composer)
+
+	without := func(flag string) []string {
+		return slices.DeleteFunc(slices.Clone(process), func(a string) bool { return strings.HasPrefix(a, flag) })
+	}
+	for _, c := range []struct {
+		name string
+		args []string
+	}{
+		{"no --eez.composer", slices.DeleteFunc(slices.Clone(process), func(a string) bool { return a == "--eez.composer" })},
+		{"with --eez.sequencer", append(slices.Clone(process), "--eez.sequencer", "--eez.proof.time=5s")},
+		{"no signer", without("--eez.sequencer.address")},
+		{"no L1 node", without("--eez.l1.rpc")},
+		{"a settlement flag", append(slices.Clone(process), "--eez.poster.keyfile=/k")},
+		{"the link's listener", append(slices.Clone(process), "--eez.compose.listen=127.0.0.1:9551")},
+		{"the overlay", append(slices.Clone(process), "--eez.p2p.listen=/ip4/0.0.0.0/tcp/9100")},
+		{"another head source", append(slices.Clone(process), "--eez.sequencer.rpc=http://seq:8545")},
+		{"beside its L1", append(slices.Clone(process), "--eez.chain=chiado-699169")},
+		{"over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
+		{"no port", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1")},
+		{"an L2 front without its RPC", append(slices.Clone(process), "--eez.composer.l2front=127.0.0.1:8602")},
+		{"a name without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.name=east"}},
+		{"a fee recipient without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := parse(t, c.args...)
+			require.ErrorIs(t, err, ErrConfig)
+		})
+	}
+}
