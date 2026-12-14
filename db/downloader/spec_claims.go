@@ -32,6 +32,10 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_Windows
+var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
+var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
+var _ = traced.Lookup_one_window_is_a_legal_disposition
 var _ = traced.Quorum_mayAdvertise
 var _ = traced.Residency_Holding
 var _ = traced.Residency_a_lapsed_lease_stops_counting
@@ -51,6 +55,9 @@ var _ = BuildResidency
 
 // Quorum.mayAdvertise
 var _ = FilterManifestByServable
+
+// Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
+var _ = GenerateV2
 
 // Residency.a_lease_outlasts_its_period, Residency.leaseEnd, Residency.same_period_same_lease
 var _ = residencyLeaseEnd

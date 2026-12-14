@@ -92,6 +92,31 @@ var CommandsScanCommitmentKVFiles = Translation{
 	},
 }
 
+// DownloaderGenerateV2 is the recorded translation of 4 rules into
+// db/downloader/chaintoml_v2.go, GenerateV2.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.GenerateV2].
+//
+// Code hash 2c45d2586522aef8; a test runs it.
+var DownloaderGenerateV2 = Translation{
+	File:     "db/downloader/chaintoml_v2.go",
+	Decl:     "GenerateV2",
+	Hash:     "2c45d2586522aef8",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
+	},
+}
+
 // DownloaderFilterManifestByServable is the recorded translation of one
 // rule into db/downloader/chaintoml_v2_servable_filter.go,
 // FilterManifestByServable.
@@ -1617,6 +1642,108 @@ var StorageOverrideActionForDomain = Translation{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
 		Lookup_naming_from_residency_unnames_an_absent_role,
+	},
+}
+
+// SnapshotDefaultRoleDisposition is the recorded translation of 4 rules
+// into node/components/storage/snapshot/disposition.go,
+// DefaultRoleDisposition.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.DefaultRoleDisposition].
+//
+// Code hash 37afade294341c0b; no test runs it.
+var SnapshotDefaultRoleDisposition = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "DefaultRoleDisposition",
+	Hash:     "37afade294341c0b",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
+	},
+}
+
+// SnapshotInventoryAdvertises is the recorded translation of 4 rules into
+// node/components/storage/snapshot/disposition.go, Inventory.Advertises.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.Advertises].
+//
+// Code hash 5e6c9836f5182b4e; no test runs it.
+var SnapshotInventoryAdvertises = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "Inventory.Advertises",
+	Hash:     "5e6c9836f5182b4e",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
+	},
+}
+
+// SnapshotInventoryAdvertisesRole is the recorded translation of 4 rules
+// into node/components/storage/snapshot/disposition.go,
+// Inventory.AdvertisesRole.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.AdvertisesRole].
+//
+// Code hash ff37c36641decaa6; no test runs it.
+var SnapshotInventoryAdvertisesRole = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "Inventory.AdvertisesRole",
+	Hash:     "ff37c36641decaa6",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
+	},
+}
+
+// SnapshotRoleDisposition is the recorded translation of 4 rules into
+// node/components/storage/snapshot/disposition.go, RoleDisposition.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.RoleDisposition].
+//
+// Code hash f2c160db8312feb1; the profile that produced this record does not describe it.
+var SnapshotRoleDisposition = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "RoleDisposition",
+	Hash:     "f2c160db8312feb1",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
 	},
 }
 

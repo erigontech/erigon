@@ -274,6 +274,11 @@ type Inventory struct {
 	nextHold uint64
 	actorSeq uint64
 
+	// dispositions is what this node decides about each role - the produce,
+	// hold and advertise depths - keyed by the role token a file name
+	// carries. A role absent from it takes the default. See disposition.go.
+	dispositions map[string]RoleDisposition
+
 	// nowFn lets tests inject deterministic timestamps. Production
 	// leaves this nil and time.Now() is used. Set via WithClock.
 	nowFn func() time.Time

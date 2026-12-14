@@ -932,9 +932,10 @@ this answer changes.
   role. A real grouping would only be needed for roles that must be adopted together, and there are
   none: `.ef` and `.efi` are file kinds of one role, already covered by its file set, and holding
   `logaddrs` without `logtopics` is legitimate.
-- Whether a grant may narrow below an extension to individual roles. Proposed: no — the extension
-  is the smallest grantable unit, or a publisher could serve half of one and every consumer would
-  have to reason about partial sets.
+- ~~Whether a grant may narrow below an extension to individual roles.~~ **Decided: no.** The role
+  is the smallest grantable unit. Finer narrowing would let a publisher serve half a role's file
+  set and make every consumer reason about partial sets, and no use case asks for it — revisit if
+  one appears rather than carrying the complexity now.
 - Caveats finer than path narrowing must fit `EvaluatePolicy`, which understands only equality
   against a named argument.
 

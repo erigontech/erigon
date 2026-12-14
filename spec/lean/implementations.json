@@ -24,6 +24,18 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/downloader/chaintoml_v2.go",
+    "decl": "GenerateV2",
+    "rules": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.one_window_is_a_legal_disposition"
+    ],
+    "hash": "2c45d2586522aef8",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/downloader/chaintoml_v2_servable_filter.go",
     "decl": "FilterManifestByServable",
     "rules": [
@@ -825,6 +837,64 @@
     ],
     "hash": "74d6604235b5f0aa",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/disposition.go",
+    "decl": "DefaultRoleDisposition",
+    "rules": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.one_window_is_a_legal_disposition"
+    ],
+    "hash": "37afade294341c0b",
+    "evidence": "untested",
+    "tags": [
+      "Lookup.one_window_is_a_legal_disposition"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/disposition.go",
+    "decl": "Inventory.Advertises",
+    "rules": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.one_window_is_a_legal_disposition"
+    ],
+    "hash": "5e6c9836f5182b4e",
+    "evidence": "untested"
+  },
+  {
+    "file": "node/components/storage/snapshot/disposition.go",
+    "decl": "Inventory.AdvertisesRole",
+    "rules": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.one_window_is_a_legal_disposition"
+    ],
+    "hash": "ff37c36641decaa6",
+    "evidence": "untested",
+    "tags": [
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/disposition.go",
+    "decl": "RoleDisposition",
+    "rules": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.one_window_is_a_legal_disposition"
+    ],
+    "hash": "f2c160db8312feb1",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Windows",
+      "Lookup.a_node_may_hold_past_what_it_offers"
+    ]
   },
   {
     "file": "node/components/storage/snapshot/inventory.go",

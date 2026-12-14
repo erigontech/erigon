@@ -568,6 +568,9 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 		if f.TorrentHash == [20]byte{} {
 			continue
 		}
+		if !inv.Advertises(f.Name) {
+			continue
+		}
 		entry := BlockFileEntry{
 			Name:  f.Name,
 			Range: [2]uint64{f.FromBlock, f.ToBlock},
@@ -625,6 +628,9 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	for _, domain := range inv.Domains() {
 		files := inv.LocalFiles(domain)
 		if len(files) == 0 {
+			continue
+		}
+		if !inv.AdvertisesRole(string(domain)) {
 			continue
 		}
 
