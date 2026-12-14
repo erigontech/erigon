@@ -41,6 +41,17 @@ already answers it - `unreadable`, not a horizon of zero.
 A carrier is the one actor that cannot translate, because it holds and serves by name without
 running the chain. It does not need to: it is not evaluating a block-expressed horizon.
 
+**This was already resolved for block files, and the answer is reused rather than reinvented.**
+`receipt_root_validator.go` meets the same problem - `FindBlockNum` returning `ok=false` while the
+headers are loaded and the receipt domain is not - and returns `validation.ErrPause`, "validator
+paused; retry on next sweep": transient, no quarantine tick. An unresolvable coordinate is a pause,
+not a failure and not an absence.
+
+It also carries a hazard to inherit with it. `commitment_validator.go` records the deadlock that
+shape produced: "validator ErrPauses -> statePending stays > 0 -> InitialStateReady stays 0 ->
+validator ErrPauses forever". A pause whose precondition sits downstream of what the pause blocks
+never clears, so any new pause has to be checked against what it is waiting for.
+
 ## Steps
 
 ### S1 — The role-level record
