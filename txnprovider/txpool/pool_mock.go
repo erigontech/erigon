@@ -85,15 +85,15 @@ func (c *MockPoolAddLocalTxnsCall) DoAndReturn(f func(context.Context, TxnSlots)
 }
 
 // AddNewGoodPeer mocks base method.
-func (m *MockPool) AddNewGoodPeer(peerID PeerID) {
+func (m *MockPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "AddNewGoodPeer", peerID)
+	m.ctrl.Call(m, "AddNewGoodPeer", sentry, peerID)
 }
 
 // AddNewGoodPeer indicates an expected call of AddNewGoodPeer.
-func (mr *MockPoolMockRecorder) AddNewGoodPeer(peerID any) *MockPoolAddNewGoodPeerCall {
+func (mr *MockPoolMockRecorder) AddNewGoodPeer(sentry, peerID any) *MockPoolAddNewGoodPeerCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddNewGoodPeer", reflect.TypeOf((*MockPool)(nil).AddNewGoodPeer), peerID)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddNewGoodPeer", reflect.TypeOf((*MockPool)(nil).AddNewGoodPeer), sentry, peerID)
 	return &MockPoolAddNewGoodPeerCall{Call: call}
 }
 
@@ -109,13 +109,13 @@ func (c *MockPoolAddNewGoodPeerCall) Return() *MockPoolAddNewGoodPeerCall {
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockPoolAddNewGoodPeerCall) Do(f func(PeerID)) *MockPoolAddNewGoodPeerCall {
+func (c *MockPoolAddNewGoodPeerCall) Do(f func(sentryproto.SentryClient, PeerID)) *MockPoolAddNewGoodPeerCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockPoolAddNewGoodPeerCall) DoAndReturn(f func(PeerID)) *MockPoolAddNewGoodPeerCall {
+func (c *MockPoolAddNewGoodPeerCall) DoAndReturn(f func(sentryproto.SentryClient, PeerID)) *MockPoolAddNewGoodPeerCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -426,15 +426,15 @@ func (c *MockPoolOnNewBlockCall) DoAndReturn(f func(context.Context, *remoteprot
 }
 
 // PeerDisconnected mocks base method.
-func (m *MockPool) PeerDisconnected(peerID PeerID) {
+func (m *MockPool) PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "PeerDisconnected", peerID)
+	m.ctrl.Call(m, "PeerDisconnected", sentry, peerID)
 }
 
 // PeerDisconnected indicates an expected call of PeerDisconnected.
-func (mr *MockPoolMockRecorder) PeerDisconnected(peerID any) *MockPoolPeerDisconnectedCall {
+func (mr *MockPoolMockRecorder) PeerDisconnected(sentry, peerID any) *MockPoolPeerDisconnectedCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerDisconnected", reflect.TypeOf((*MockPool)(nil).PeerDisconnected), peerID)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerDisconnected", reflect.TypeOf((*MockPool)(nil).PeerDisconnected), sentry, peerID)
 	return &MockPoolPeerDisconnectedCall{Call: call}
 }
 
@@ -450,13 +450,13 @@ func (c *MockPoolPeerDisconnectedCall) Return() *MockPoolPeerDisconnectedCall {
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockPoolPeerDisconnectedCall) Do(f func(PeerID)) *MockPoolPeerDisconnectedCall {
+func (c *MockPoolPeerDisconnectedCall) Do(f func(sentryproto.SentryClient, PeerID)) *MockPoolPeerDisconnectedCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockPoolPeerDisconnectedCall) DoAndReturn(f func(PeerID)) *MockPoolPeerDisconnectedCall {
+func (c *MockPoolPeerDisconnectedCall) DoAndReturn(f func(sentryproto.SentryClient, PeerID)) *MockPoolPeerDisconnectedCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
