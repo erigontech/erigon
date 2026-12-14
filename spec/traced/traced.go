@@ -182,11 +182,11 @@ var DownloaderContentDeclaration = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.GenerateV2].
 //
-// Code hash d0b2b0111b05c5a4; a test runs it.
+// Code hash 918945552ba792f1; a test runs it.
 var DownloaderGenerateV2 = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "GenerateV2",
-	Hash:     "d0b2b0111b05c5a4",
+	Hash:     "918945552ba792f1",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,

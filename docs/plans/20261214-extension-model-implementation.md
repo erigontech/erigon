@@ -126,7 +126,28 @@ when nothing is declared.
 A consumer does not relay its supplier's declaration: its own chain runs on download, so what it
 later offers is what it checked. An attestation is always the offering node speaking for itself.
 
-**Not landed:** the terminal lifecycle state's split into readable-here and publishable-to-peers.
+**Landed (publishing only what is held):** a peer-advertised entry carries its supplier's torrent
+hash, so a hash never meant this node had the bytes. The domain loop read `LocalFiles` and was
+safe; blocks, caplin, meta and salt did not, and would offer a file the node could not serve. They
+now ask per entry.
+
+**Not landed, and why.** `GenerateV2` still does not require the terminal lifecycle state itself.
+In production the seeding chain makes that near-redundant - a file is seeded only once
+Advertisable, and seeing its `.torrent` promotes it - so a torrent hash already implies the state
+both ways. Requiring it explicitly would make the invariant structural rather than procedural,
+which is what `FileEntry.Advertisable`'s own comment asks for, and it is worth doing. Two things
+should come first: a large number of tests seed `Local: true` as shorthand for "published" and
+would all need to say `Advertisable: true`, and a restarted publisher currently cannot clear its
+first-publish gate at all, because a validator that *pauses* is neither Advertisable nor
+quarantined. Tightening the publish filter while that is open hardens a path that already has no
+exit.
+
+The terminal state does not want splitting. A lifecycle state is a forward ratchet per file -
+`AdvanceTo` refuses to go backward - while an advertise horizon is reversible policy per role,
+raised and lowered by configuration or by a grant being revoked. Modelling reversible policy as a
+monotone state would be wrong. The two meanings separate as a composition instead: the state says
+the file is good, the horizon says whether it is offered. What remains is the name, which still
+says `Advertisable` for a state that now only means validated.
 
 ### S4 — Hold horizons for the four indices
 

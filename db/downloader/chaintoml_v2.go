@@ -589,6 +589,12 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	// BlockFileEntry. The range is derived from the file's block-unit
 	// FromBlock/ToBlock fields; trust comes from the inventory record.
 	for _, f := range inv.BlockFiles() {
+		// A peer-advertised entry carries its supplier's torrent hash, so the
+		// hash says nothing about whether this node holds the bytes. The
+		// domain loop reads LocalFiles; blocks and caplin ask per entry.
+		if !f.Local {
+			continue
+		}
 		if f.TorrentHash == [20]byte{} {
 			continue
 		}
@@ -615,14 +621,14 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 
 	// Meta files (chain config).
 	for _, f := range inv.MetaFiles() {
-		if f.TorrentHash != [20]byte{} {
+		if f.Local && f.TorrentHash != [20]byte{} {
 			manifest.Meta = append(manifest.Meta, plainEntry(f))
 		}
 	}
 
 	// Salt files (hash-derivation seeds).
 	for _, f := range inv.SaltFiles() {
-		if f.TorrentHash != [20]byte{} {
+		if f.Local && f.TorrentHash != [20]byte{} {
 			manifest.Salt = append(manifest.Salt, plainEntry(f))
 		}
 	}
@@ -637,7 +643,7 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	caplin := inv.CaplinFiles()
 	sort.Slice(caplin, func(i, j int) bool { return caplin[i].Name < caplin[j].Name })
 	for _, f := range caplin {
-		if f.TorrentHash == [20]byte{} {
+		if !f.Local || f.TorrentHash == [20]byte{} {
 			continue
 		}
 		manifest.Caplin = append(manifest.Caplin, CaplinFileEntry{

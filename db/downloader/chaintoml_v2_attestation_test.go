@@ -123,3 +123,32 @@ func TestGenerateV2_DeclaresWhatTheInventoryRecorded(t *testing.T) {
 	require.NotEmpty(t, m.Domains["accounts"].Files)
 	require.Equal(t, "unvouched", m.Domains["accounts"].Files[0].Attestation)
 }
+
+// A peer-advertised entry carries its supplier's torrent hash, so a hash alone
+// does not mean this node has the bytes. Publishing one would offer a file the
+// node cannot serve.
+func TestGenerateV2_DoesNotPublishAFileThisNodeOnlyHeardAbout(t *testing.T) {
+	t.Parallel()
+
+	inv := seedInventory(t)
+	_ = inv.AddFile(&snapshotinv.FileEntry{
+		Name:      "v1.0-000500-001000-headers.seg",
+		FromBlock: 500, ToBlock: 1000,
+		TorrentHash: [20]byte{0xcc, 0xdd},
+		Trust:       snapshotinv.TrustConsensus,
+	})
+	_ = inv.AddFile(&snapshotinv.FileEntry{
+		Name:        "caplin/v1.0-000000-000100-beaconblocks.seg",
+		TorrentHash: [20]byte{0xee, 0xff},
+		Trust:       snapshotinv.TrustConsensus,
+	})
+
+	m := GenerateV2(inv)
+
+	for _, b := range m.Blocks {
+		require.NotEqual(t, "v1.0-000500-001000-headers.seg", b.Name,
+			"the node holds no copy of this file")
+	}
+	require.Empty(t, m.Caplin, "the node holds no copy of the caplin file either")
+	require.Len(t, m.Blocks, 1, "the held block file is still published")
+}
