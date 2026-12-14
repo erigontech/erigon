@@ -416,6 +416,25 @@ func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
 	require.Empty(t, pool.recentlyConnectedPeers.peers)
 }
 
+// A peer that disconnects while it waits for the new-peer sync leaves the waiting list, so the list stays bounded by
+// the connected peers while the state view is stale.
+func TestSyncNewPeersDropsDisconnectedPeers(t *testing.T) {
+	_, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	gone, kept := [64]byte{1}, [64]byte{2}
+	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(gone))
+	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(kept))
+	pool.MarkStateStale()
+	pool.syncNewPeers()
+
+	pool.PeerDisconnected(gointerfaces.ConvertHashToH512(gone))
+	waiting := pool.recentlyConnectedPeers.peers
+	require.Len(t, waiting, 1)
+	require.Equal(t, kept, gointerfaces.ConvertH512ToHash(waiting[0]))
+
+	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(gone))
+	require.Len(t, pool.recentlyConnectedPeers.peers, 2, "a peer that connects again waits again")
+}
+
 // Restored txns were announced to no peer, so their next entry into pending announces them.
 func TestRestoredTxnsAreAnnouncedWhenTheyReturnToPending(t *testing.T) {
 	cfg := txpoolcfg.DefaultConfig

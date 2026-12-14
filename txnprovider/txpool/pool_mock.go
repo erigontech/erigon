@@ -426,6 +426,42 @@ func (c *MockPoolOnNewBlockCall) DoAndReturn(f func(context.Context, *remoteprot
 	return c
 }
 
+// PeerDisconnected mocks base method.
+func (m *MockPool) PeerDisconnected(peerID PeerID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PeerDisconnected", peerID)
+}
+
+// PeerDisconnected indicates an expected call of PeerDisconnected.
+func (mr *MockPoolMockRecorder) PeerDisconnected(peerID any) *MockPoolPeerDisconnectedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerDisconnected", reflect.TypeOf((*MockPool)(nil).PeerDisconnected), peerID)
+	return &MockPoolPeerDisconnectedCall{Call: call}
+}
+
+// MockPoolPeerDisconnectedCall wrap *gomock.Call
+type MockPoolPeerDisconnectedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPoolPeerDisconnectedCall) Return() *MockPoolPeerDisconnectedCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPoolPeerDisconnectedCall) Do(f func(PeerID)) *MockPoolPeerDisconnectedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPoolPeerDisconnectedCall) DoAndReturn(f func(PeerID)) *MockPoolPeerDisconnectedCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // PooledSenders mocks base method.
 func (m *MockPool) PooledSenders(hashes Hashes) []accounts.Address {
 	m.ctrl.T.Helper()
