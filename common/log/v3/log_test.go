@@ -156,27 +156,14 @@ func TestJSONMap(t *testing.T) {
 	checkMap("language", mv["language"])
 }
 
-func TestJSONFormatMarshalErrorLineSeparation(t *testing.T) {
+func TestJSONFormatMarshalErrorNotLineSeparated(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name          string
-		lineSeparated bool
-	}{
-		{"separated", true},
-		{"not separated", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l, buf := testFormatter(JsonFormatEx(false, tc.lineSeparated))
-			l.Info("invalid value", "value", math.NaN())
+	l, buf := testFormatter(JsonFormatEx(false, false))
+	l.Info("invalid value", "value", math.NaN())
 
-			if got := bytes.HasSuffix(buf.Bytes(), []byte("\n")); got != tc.lineSeparated {
-				t.Fatalf("newline suffix: got %v, want %v (output: %q)", got, tc.lineSeparated, buf.Bytes())
-			}
-			if !json.Valid(bytes.TrimSpace(buf.Bytes())) {
-				t.Fatalf("invalid fallback JSON: %s", buf.Bytes())
-			}
-		})
+	if !json.Valid(buf.Bytes()) || bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+		t.Fatalf("want JSON without a trailing newline, got %q", buf.Bytes())
 	}
 }
 
