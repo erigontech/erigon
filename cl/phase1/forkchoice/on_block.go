@@ -390,13 +390,19 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			if validationErr := validatePayloadValidationResult(payloadStatus, err); validationErr != nil {
 				return validationErr
 			}
-			if payloadStatus == execution_client.PayloadStatusInvalidated {
+			// Another beacon root may have received VALID while newPayload was in flight.
+			// Check that this copy produces the same execution hash before reusing the verdict.
+			reuseValid := payloadStatus == execution_client.PayloadStatusNotValidated && f.cachedValidPayload(executionBlockHash)
+			if payloadStatus == execution_client.PayloadStatusInvalidated || reuseValid {
 				var requestsHash common.Hash
 				if block.Version() >= clparams.ElectraVersion {
 					requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
 				}
 				if _, hashErr := block.Block.Body.ExecutionPayload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil); hashErr != nil {
 					return invalidBlockError(fmt.Errorf("OnBlock: invalid execution payload hash: %w", hashErr))
+				}
+				if reuseValid {
+					payloadStatus = execution_client.PayloadStatusValidated
 				}
 			}
 

@@ -183,6 +183,55 @@ func TestGloasHeadVerdictSurvivesLatePreGloasNewPayload(t *testing.T) {
 	require.True(t, store.cachedValidPayload(hash))
 }
 
+func TestGloasHeadVerdictSurvivesLateNewPayloadForAnotherRoot(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	fixture := newOverlapTestStore(t, anchor, engine, false)
+	store, block := fixture.store, blocks[0]
+	importOverlapSetupBlock(t, fixture, block) // Forward sync skipped newPayload.
+	hash := block.Block.Body.ExecutionPayload.BlockHash
+	root := mustRoot(t, block)
+
+	// Only the second beacon root is tracked as optimistic for this execution hash.
+	other := cloneOverlapFixture(t, block)
+	other.Block.Body.Graffiti[0] ^= 1
+	otherRoot := mustRoot(t, other)
+	require.NotEqual(t, root, otherRoot)
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusNotValidated, nil)
+	require.NoError(t, store.OnBlock(t.Context(), other, true, false, false))
+	require.True(t, store.IsRootOptimistic(otherRoot))
+
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+			require.False(t, store.ApplyGloasHeadVerdict(hash, true, nil))
+			require.True(t, store.cachedValidPayload(hash))
+			return execution_client.PayloadStatusNotValidated, nil
+		})
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	require.True(t, store.cachedValidPayload(hash))
+	for _, r := range []common.Hash{root, otherRoot} {
+		status, known := store.GetRecentExecutionPayloadStatusByRoot(r)
+		require.True(t, known)
+		require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+		require.False(t, store.IsRootOptimistic(r))
+	}
+}
+
+func TestOnBlockChecksPayloadHashBeforeReusingValidVerdict(t *testing.T) {
+	engine := newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	store, block := buildExAnteStorePendingLast(t, engine)
+	selfConsistentPayload(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	require.False(t, store.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+	payload.GasUsed++
+
+	err := store.OnBlock(t.Context(), block, true, false, false)
+	require.ErrorIs(t, err, ErrBlockInvalid)
+	require.ErrorContains(t, err, "invalid execution payload hash")
+	require.True(t, store.cachedValidPayload(payload.BlockHash))
+}
+
 func TestGloasVerdictClearsPreGloasRootOptimism(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
