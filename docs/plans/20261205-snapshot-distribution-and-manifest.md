@@ -876,11 +876,19 @@ record that the per-file machine reports into.
 readable-here and publishable-at-once, so there is no representation for a file that is readable
 and withheld. Every row above marked *state no* is this gap.
 
-**Validation of a type the node cannot interpret is undefined.** `holding_need_not_produce` allows
-a node to carry and serve an extension whose contents it cannot read, but the validation chain
-that gates `Advertisable` presupposes interpretation. A carrier can check a name, a size and a
-root; it cannot check what the bytes mean. So either validation splits into an
-integrity half and an interpretation half, or a carrier can never reach a publishable state.
+**Validation of a type the node cannot interpret — resolved.** Validation is a step in the
+process that may default to a no-op, and *where* it happens is negotiated rather than fixed.
+Integrity — the bytes are the ones the name binds — is checkable by anyone without understanding
+the contents and is never negotiable. The content check is separate: a consumer may require an
+attestation, refusing anything nobody vouched for, or validate locally instead. Requiring one is
+what it gives up in order to use storage nobody vouches for.
+
+The capability namespace already separates the two: `/snapshot/advertise` offers bytes,
+`/snapshot/attest` vouches for them, and a carrier holds the first without the second. So the
+attestation travels with the offer rather than being implied by it — **and it has to be declared.**
+An offer silent about the content check cannot be told from one that was checked, so silence is
+refused exactly as an explicit refusal to vouch would be. Entries therefore carry the attestation
+state explicitly, and `undeclared` is a distinct value, not a default to vouched.
 
 Two smaller ones, recorded and not resolved: a grant **revoked** while a role is held and
 advertised has no defined outcome (stop offering is clear, what happens to the holding is not),

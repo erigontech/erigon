@@ -244,6 +244,31 @@ caught up - a consumer that cannot tell those apart waits forever for a depth
 nobody holds. So the states are `idle`, `backfilling`, `caughtUp` and
 `boundedBy`, recorded for the role.
 
+## Validation is a step, and where it happens is negotiated
+
+Two checks, not one. **Integrity** - that the bytes are the ones the name binds -
+is checkable by anyone, needs no understanding of the contents, and is never
+negotiable. Whether the contents *mean* what the type says is a separate check,
+and it is a step in the process that may default to doing nothing.
+
+A supplier that cannot interpret a type still offers sound bytes. A consumer
+decides where the content check happens: it may **require an attestation**, in
+which case it refuses anything nobody vouched for, or it may validate locally
+instead. That is the trade - requiring an attestation is what a consumer gives
+up in exchange for being able to use storage nobody vouches for.
+
+The capability namespace already separates these. `/snapshot/advertise` offers
+bytes; `/snapshot/attest` vouches that they are right. A carrier holds the first
+without the second.
+
+> **An attestation must be declared, or it is hidden.**
+
+An offer silent about the content check cannot be told from one that was
+checked, so silence is refused exactly as an explicit refusal to vouch would be.
+Reading an undeclared attestation as assent would let an unchecked file pass as
+a checked one - the same move as reading `unreadable` as `absent`, on the
+vouching axis rather than the availability one.
+
 > **A node's own disposition is never evidence about the chain.**
 
 Whatever a node decides, a read of a role it does not hold answers `unreadable`.
