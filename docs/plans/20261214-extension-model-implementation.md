@@ -1,0 +1,137 @@
+# Implementing the extension model
+
+Companion to `20261205-snapshot-distribution-and-manifest.md` § 12, which holds the model, and to
+its N7, which says what has to be in the release-1 cut. This says how to get there.
+
+The spec is written and builds: `spec/lean/Archival/Lookup.lean` plus `spec/lean/LOOKUP.md`
+§ Extension disposition, § Communicating the validation state and § Accumulation. None of it is
+claimed, because the code does not satisfy it yet. Every step below ends by claiming the rules it
+makes true, which is what stops the spec and the code drifting apart.
+
+## The cycle, per step
+
+Spec-driven, so the rule comes before the fix:
+
+1. The rule exists already — if a step needs one that does not, write it in Lean first and build it.
+2. **Red**: a test that fails because the behaviour is missing, not because a name is.
+3. **Green**: the least code that satisfies it.
+4. **Record**: add the claim row, `go run ./spec/trace/cmd/spectrace -root . -retest -record -godoc
+   -assert`, then `go test ./spec/...`.
+5. `make lint` until clean, then push.
+
+A step is not done until its claim row exists. A row that cannot be written honestly means the
+step is not finished, whatever the tests say.
+
+## Steps
+
+### S1 — The role-level record
+
+The state widening of § 12.9. A per-role record holding the three horizons, the accumulation
+property, whether a declared vouching is required, and progress (`idle`, `backfilling`,
+`caughtUp`, `boundedBy`). Keyed by the **role token** the file name carries, so it covers domains,
+standalone indices and block types with one key — the four indices name no domain.
+
+Defaults reproduce today's behaviour exactly: core roles produce in full, hold at `prune`, and
+advertise what they hold.
+
+- **Red**: a role the node holds and does not advertise is absent from the published manifest.
+- **Exit**: core behaviour unchanged across the existing suites.
+- **Claims**: the disposition rules, `one_window_is_a_legal_disposition`,
+  `a_file_count_cannot_tell_idle_from_backfilling`, `bounded_is_not_caught_up`.
+
+Everything else needs this, so it goes first.
+
+### S2 — The read answer
+
+A read of a role the node does not hold must not return "no value" with a nil error. A sentinel
+error rather than a third return value: the signature already carries an error, and 202 call sites
+do not need to change to learn one more fact. Callers that ignore it get a loud failure instead of
+a silently wrong answer.
+
+`commitment_convert.go` narrows a conversion view to commitment alone and is the one caller that
+relies on the quiet behaviour; check it rather than assume.
+
+- **Red**: `GetLatest` against `rcache` on a default node — the live defect, since the domain
+  defaults to disabled and nothing turns it on outside the custom-trace stage.
+- **Claims**: `a_disposition_never_answers_absent`, and extends the **partial**
+  `unreachability_never_answers_absent` row from the flow layer to the read path.
+
+### S3 — The advertise gate and the declared attestation
+
+`GenerateV2` consults the role record instead of emitting whatever carries a torrent hash, and the
+terminal lifecycle state's two meanings separate into readable-here and publishable-to-peers,
+collapsing for core. Entries carry the attestation state, with `undeclared` a distinct value. The
+publish half checks the grant.
+
+- **Red**: an entry silent about the content check is refused by a consumer that requires one.
+- **Claims**: `advertiseWithinHold`, `a_private_holding_is_an_advertise_horizon_of_zero`,
+  `a_private_holding_still_reads`, the attestation rules, `revocation_leaves_the_holding`.
+
+### S4 — Hold horizons for the four indices
+
+`prune.Mode` names `Receipts` but has no axis for `logaddrs`, `logtopics`, `tracesfrom` or
+`tracesto`, so there is no horizon to declare for them. Extend it. Prune already accepts a window
+change in either direction, so the mutable-horizon behaviour comes for free on this axis.
+
+- **Claims**: `produceWithinHold`, `produce_and_advertise_do_not_bound_each_other`,
+  `a_rising_floor_does_not_unhold`.
+
+### S5 — Carriage and grants
+
+The migration-afterwards set, and the reason any of this is in release 1: `auxiliary` out of
+`ChainTomlV2`, an extension's files in their own document named by the capability segment, and
+`/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` reserved as narrowings. Free while v2 has
+not shipped; afterwards it needs the breaking-format quorum `MAPPING.md` records as absent.
+
+Format-only, so it carries little soak risk — nothing writes `auxiliary` today.
+
+### S6 — The conformance suite
+
+The automation: one table-driven suite parameterised by a role descriptor, so registering a type
+earns its tests rather than having them written. Per role it asserts the lifecycle reaches a
+terminal state, the carriage round-trips, the advertise gate withholds, the horizons contain one
+another, the read answer is `unreadable` when not held, and the role survives an unwind.
+
+This comes before the worked examples, so that they are tested by it rather than beside it.
+
+### S7 — The two worked examples
+
+`rcache` and the `logaddrs`/`logtopics`/`tracesfrom`/`tracesto` group through the generic path,
+with S6 green for both. They fail differently, which is the point of using both: one is
+domain-shaped with an existing declaration, the other index-shaped with none.
+
+### S8 — Unwind exercises them
+
+Unwind is what exercises a lifecycle, stressing produce, hold, advertise and the read answer in one
+operation. The four indices are absent from `AllDomains` and explicitly excluded from
+`walkDomains`, on the stated grounds that they are "never consulted by either consumer" — true
+today, and false the moment S9 queries them. So their lifecycle is unwritten rather than wrong, and
+this is where it gets written.
+
+- **Exit**: both roles survive the soak's unwind modes, deep cases included.
+
+### S9 — One Otto operation end to end
+
+A log query answered from the index extension on a node configured for it, and reported unreadable
+rather than empty on a node that is not. Otto consumes rather than contributes, so S1 to S3 have to
+be on the reference branch before it can be exercised.
+
+## Scope boundaries
+
+- **What `validated` means** is specific to a type and its trust root, and is out of scope except
+  for core files. The mechanism communicates the state; it does not define the check.
+- **Managing need** is Otto's product area. This provides the interface and the two examples.
+- **Core files are not made pluggable.** Produce is implicit there and the horizons coincide. The
+  auxiliary roles are the in-tree instance of the pluggable path, which is why they matter.
+- **The bounded-availability window is not exercised.** Neither worked example has an expiry, so
+  § 12.8 ships tested only by the first extension that actually has one.
+
+## Soak interaction
+
+S1 through S4 and S7 through S8 change behaviour the soak covers. The standing discipline applies:
+develop in parallel, do not restart to pick up a fix, and batch only validated work. But this
+batch is release-blocking, so a stop will be needed — and stopping a green run restarts a two-week
+clock that has never been reached (best so far 63h). That is a release-timing decision, not an
+engineering one.
+
+S5 and S6 are safe to land mid-soak: one is a format change nothing writes yet, the other is tests.
