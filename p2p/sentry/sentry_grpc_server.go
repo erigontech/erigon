@@ -435,10 +435,11 @@ const (
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
 
-	// The txpool decodes the whole request before limiting its reply. Allow
-	// twice the ETH soft limit of 256 hashes. RLP uses 33 bytes per hash,
-	// two 3-byte list prefixes and up to 9 bytes for the request ID.
-	maxPooledTxRequestBytes = 512*33 + 2*3 + 9
+	// Some peers request all 4,096 hashes from one announcement at once.
+	// Bound the request before the txpool decodes the entire list. At this
+	// size RLP uses 33 bytes per hash, two 4-byte list prefixes and up to
+	// 9 bytes for the request ID.
+	maxPooledTxRequestBytes = 4096*33 + 2*4 + 9
 	// A new peer can request transactions from several announcements at once.
 	// The burst covers two 4,096-hash announcements at 256 hashes per request.
 	pooledTxRequestsBurst = 32

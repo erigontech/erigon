@@ -1054,7 +1054,7 @@ func TestPooledTxRequestsKeepUpWithAnnouncements(t *testing.T) {
 func TestPooledTxRequestsLimitEncodedSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const maxRequestID = ^uint64(0)
-		atLimit, err := rlp.EncodeToBytes([]any{maxRequestID, make([]common.Hash, 512)})
+		atLimit, err := rlp.EncodeToBytes([]any{maxRequestID, make([]common.Hash, 4096)})
 		require.NoError(t, err)
 		overLimit := make([]byte, len(atLimit)+1)
 		var forwarded []int
@@ -1066,7 +1066,7 @@ func TestPooledTxRequestsLimitEncodedSize(t *testing.T) {
 		q.forward(t.Context(), overLimit)
 		q.forward(t.Context(), atLimit)
 		synctest.Wait()
-		require.Equal(t, []int{len(atLimit)}, forwarded, "an oversized request must not consume credit")
+		require.Equal(t, []int{len(atLimit)}, forwarded, "an oversized request must leave credit for a full announcement")
 
 		q.forward(t.Context(), atLimit)
 		q.forward(t.Context(), overLimit)
