@@ -19,7 +19,6 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 )
@@ -35,7 +34,7 @@ const (
 
 // readJSONBody reads the body to EOF before decoding, so data after the JSON value counts against limit too.
 func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	body, err := readChunked(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		return err
 	}
