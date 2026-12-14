@@ -19,6 +19,7 @@ package execmoduletester
 import (
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/tests/chaos_monkey"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -202,6 +204,31 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, "validate checkpoint child %d: %s", child.NumberU64(), validation.ValidationStatus)
 	require.Equal(t, child.Hash(), validation.LatestValidHash)
 	insertAndSwitchTo(t, m, []*types.Block{validTip})
+}
+
+func TestForkchoiceRetriesAfterIncompleteExecution(t *testing.T) {
+	// Use a catch-up batch so the executor enables deterministic fault injection.
+	const count = 20
+	var dropped atomic.Bool
+	m := New(t, func(opts *options) {
+		opts.executionFaults = &chaos_monkey.Faults{
+			DropBlockResult: func(n uint64) bool { return n == count && !dropped.Swap(true) },
+		}
+	})
+	chain, err := m.GenerateChain(count, nil)
+	require.NoError(t, err)
+	requireBlocksInserted(t, m, chain.Blocks...)
+	head := chain.TopBlock.Header()
+
+	result, err := m.UpdateForkChoice(t.Context(), head)
+	require.True(t, dropped.Load())
+	require.ErrorContains(t, err, "without a blockResult", "unexpected forkchoice result %+v", result)
+	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+
+	result, err = m.UpdateForkChoice(t.Context(), head)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	require.Equal(t, head.Hash(), result.LatestValidHash)
 }
 
 func requireBlocksInserted(t *testing.T, m *ExecModuleTester, blocks ...*types.Block) {

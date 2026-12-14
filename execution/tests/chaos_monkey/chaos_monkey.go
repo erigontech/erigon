@@ -41,6 +41,7 @@ type Faults struct {
 	TaskPanic         error
 	ExecLoopPanic     error
 	ApplyLoopPanic    error
+	DropBlockResult   func(blockNum uint64) bool
 }
 
 type faultsContextKey struct{}
