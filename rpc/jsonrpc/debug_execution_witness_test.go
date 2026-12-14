@@ -920,9 +920,14 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	bn := rpc.BlockNumber(1)
-	got, err := api.GetWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.ErrorContains(t, err, "requires commitment history")
+	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+	got, err := api.GetWitness(ctx, at)
+	require.ErrorContains(t, err, "eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	require.Nil(t, got)
+
+	witness, err := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	require.Nil(t, witness)
 }
 
 // A witness whose state nodes are wrong is caught only by the stateless replay, so the
