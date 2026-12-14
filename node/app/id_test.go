@@ -17,7 +17,6 @@
 package app_test
 
 import (
-	"os"
 	"strconv"
 	"testing"
 
@@ -26,26 +25,26 @@ import (
 	"github.com/erigontech/erigon/node/app"
 )
 
-func TestMain(m *testing.M) {
-	_ = m
-	os.Exit(0)
-}
-
 func TestCreateDomains(t *testing.T) {
+	var start uint64
 	for i := range 10 {
 		d, err := app.NewDomain[int]()
 		require.NoError(t, err)
 		require.NotNil(t, d)
-		require.Equal(t, d.Id().String(), strconv.Itoa(i))
+		if i == 0 {
+			start, err = strconv.ParseUint(d.Id().String(), 10, 64)
+			require.NoError(t, err)
+		}
+		require.Equal(t, strconv.FormatUint(start+uint64(i), 10), d.Id().String())
 	}
 
 	d, err := app.NewNamedDomain[int]("test")
 	require.NoError(t, err)
 	require.NotNil(t, d)
-	require.Equal(t, d.Id().String(), "test")
+	require.Equal(t, "test", d.Id().String())
 	d1, err := app.NewNamedDomain[int]("test")
 	require.NoError(t, err)
 	require.NotNil(t, d1)
-	require.Equal(t, d.Id().String(), "test")
+	require.Equal(t, "test", d1.Id().String())
 	require.True(t, d == d1)
 }
