@@ -38,7 +38,6 @@ import (
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
@@ -103,12 +102,9 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
 	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
-	// The gossip spec recognizes a bid's parent payload only after its envelope passes
-	// gossip validation. Caplin's production lookup also includes payloads imported during sync.
-	seenPayloadGasLimits map[common.Hash]uint64
-	finalized            *solid.Checkpoint
-	config               *clparams.BeaconChainConfig
-	timeMs               uint64
+	finalized  *solid.Checkpoint
+	config     *clparams.BeaconChainConfig
+	timeMs     uint64
 	// minTimeMs keeps fork-choice time at or after the slot of the newest imported block, which
 	// Caplin requires even though fixture message times may be earlier.
 	minTimeMs uint64
@@ -128,16 +124,6 @@ func (s *gossipFixtureStore) ClaimExecutionPayloadEnvelopeForGossip(ctx context.
 
 func (s *gossipFixtureStore) FinishExecutionPayloadEnvelopeForGossip(token forkchoice.ExecutionPayloadEnvelopeAdmissionToken, seen bool) {
 	s.admissions.Finish(token, seen)
-}
-
-func (s *gossipFixtureStore) GetExecutionPayloadGasLimit(hash common.Hash) (uint64, bool) {
-	limit, ok := s.seenPayloadGasLimits[hash]
-	return limit, ok
-}
-
-func (s *gossipFixtureStore) GetRecentExecutionPayloadStatus(hash common.Hash) (execution_client.PayloadStatus, bool) {
-	_, seen := s.seenPayloadGasLimits[hash]
-	return execution_client.PayloadStatusNotValidated, seen
 }
 
 func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state.CachingBeaconState) error) error {
@@ -206,7 +192,7 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
-	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg, seenPayloadGasLimits: make(map[common.Hash]uint64)}
+	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg}
 	store.timeMs = (anchorState.GenesisTime() + anchorState.Slot()*cfg.SecondsPerSlot) * 1000
 	store.minTimeMs = store.timeMs
 	if err := store.setFinalizedCheckpoint(root, c, meta.FinalizedCheckpoint); err != nil {
@@ -374,9 +360,6 @@ func (s gloasGossipServices) process(ctx context.Context, root fs.FS, version cl
 		msg, err := s.envelope.DecodeGossipMessage("", data, version)
 		if err == nil {
 			err = s.envelope.ProcessMessage(ctx, nil, msg)
-			if err == nil {
-				s.store.seenPayloadGasLimits[msg.Message.Payload.BlockHash] = msg.Message.Payload.GasLimit
-			}
 		}
 		return err, nil
 	case strings.HasPrefix(name, "payload_attestation_message_"):

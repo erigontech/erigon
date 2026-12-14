@@ -1186,6 +1186,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
+	a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
 	if contents == nil {
 		a.emitters.NotifyEnvelopeArrived(signedEnvelope.Message.BeaconBlockRoot)
 	}

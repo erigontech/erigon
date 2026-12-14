@@ -105,6 +105,10 @@ type executionPayloadService struct {
 	// Cache to track seen envelopes: (beaconBlockRoot, builderIndex) -> struct{}
 	seenEnvelopesCache *lru.Cache[seenEnvelopeKey, struct{}]
 
+	// SSZ root of the persisted envelope by beacon block root
+	persistedEnvelopeRoots   *lru.Cache[common.Hash, common.Hash]
+	persistedEnvelopeRootsMu sync.Mutex
+
 	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
@@ -128,17 +132,22 @@ func NewExecutionPayloadService(
 	if err != nil {
 		panic(err)
 	}
+	persistedEnvelopeRoots, err := lru.New[common.Hash, common.Hash]("persisted_envelope_roots", seenEnvelopeCacheSize)
+	if err != nil {
+		panic(err)
+	}
 	s := &executionPayloadService{
-		ctx:                   ctx,
-		syncedData:            syncedData,
-		forkchoiceStore:       forkchoiceStore,
-		ethClock:              ethClock,
-		beaconCfg:             beaconCfg,
-		emitters:              emitters,
-		gossipManager:         gossipManager,
-		seenEnvelopesCache:    seenEnvelopesCache,
-		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
-		now:                   time.Now,
+		ctx:                    ctx,
+		syncedData:             syncedData,
+		forkchoiceStore:        forkchoiceStore,
+		ethClock:               ethClock,
+		beaconCfg:              beaconCfg,
+		emitters:               emitters,
+		gossipManager:          gossipManager,
+		seenEnvelopesCache:     seenEnvelopesCache,
+		persistedEnvelopeRoots: persistedEnvelopeRoots,
+		backgroundImportBytes:  semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
+		now:                    time.Now,
 	}
 	s.pending = s.newPendingQueue(ctx)
 	return s
@@ -308,6 +317,7 @@ func (s *executionPayloadService) processMessage(
 		builderIndex:    builderIndex,
 	}
 	if s.seenEnvelopesCache.Contains(seenKey) {
+		s.recordIfPersistedCopy(block, signedEnvelope, nil)
 		return fmt.Errorf("%w: already seen envelope for block %v from builder %d", ErrIgnore, beaconBlockRoot, builderIndex)
 	}
 
@@ -317,6 +327,7 @@ func (s *executionPayloadService) processMessage(
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
+				s.recordIfPersistedCopy(block, signedEnvelope, persisted)
 				return fmt.Errorf("%w: %w", ErrIgnore, err)
 			}
 			s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
@@ -328,6 +339,8 @@ func (s *executionPayloadService) processMessage(
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
+			} else {
+				s.recordIfPersistedCopy(block, signedEnvelope, nil)
 			}
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
@@ -343,6 +356,7 @@ func (s *executionPayloadService) processMessage(
 		}
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
+	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
@@ -388,6 +402,56 @@ func (s *executionPayloadService) processMessage(
 	}()
 
 	return nil
+}
+
+// recordIfPersistedCopy records the payload of a gossip envelope that is identical to the
+// already validated persisted one, which gossip otherwise drops as a duplicate.
+// A nil persisted envelope is read from disk.
+func (s *executionPayloadService) recordIfPersistedCopy(block *cltypes.SignedBeaconBlock, received, persisted *cltypes.SignedExecutionPayloadEnvelope) {
+	if block == nil || block.Block == nil || block.Block.Body == nil {
+		return
+	}
+	bid := block.Block.Body.GetSignedExecutionPayloadBid()
+	payload := received.Message.Payload
+	if bid == nil || bid.Message == nil || payload.BlockHash != bid.Message.BlockHash {
+		return
+	}
+	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
+		return
+	}
+	beaconBlockRoot := received.Message.BeaconBlockRoot
+	persistedRoot, ok := s.persistedEnvelopeRoot(beaconBlockRoot, persisted)
+	if !ok {
+		return
+	}
+	gossipRoot, err := received.HashSSZ()
+	if err != nil || gossipRoot != persistedRoot {
+		return
+	}
+	s.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
+}
+
+// persistedEnvelopeRoot returns the SSZ root of the persisted envelope, reading and hashing it
+// at most once per block root. A nil persisted envelope is read from disk.
+func (s *executionPayloadService) persistedEnvelopeRoot(beaconBlockRoot common.Hash, persisted *cltypes.SignedExecutionPayloadEnvelope) (common.Hash, bool) {
+	s.persistedEnvelopeRootsMu.Lock()
+	defer s.persistedEnvelopeRootsMu.Unlock()
+	if root, ok := s.persistedEnvelopeRoots.Get(beaconBlockRoot); ok {
+		return root, true
+	}
+	if persisted == nil {
+		var err error
+		persisted, err = s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
+		if err != nil || persisted == nil || persisted.Message == nil {
+			return common.Hash{}, false
+		}
+	}
+	root, err := persisted.HashSSZ()
+	if err != nil {
+		return common.Hash{}, false
+	}
+	s.persistedEnvelopeRoots.Add(beaconBlockRoot, root)
+	return root, true
 }
 
 func (s *executionPayloadService) importEnvelope(
@@ -635,6 +699,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	}
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
 	if s.seenEnvelopesCache.Contains(seenKey) {
+		s.recordIfPersistedCopy(block, job.envelope, nil)
 		s.pendingLookupRetryAt.Delete(seenKey)
 		return pendingJobRemoveThenProcess
 	}
@@ -658,6 +723,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
+				s.recordIfPersistedCopy(block, job.envelope, persisted)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})
 				return pendingJobRemoveThenProcess
@@ -669,6 +735,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 			job.processing.Store(false)
 			return pendingJobKeep
 		}
+		s.recordIfPersistedCopy(block, job.envelope, nil)
 		return pendingJobRemoveThenProcess
 	}
 	err = s.processMessage(ctx, job.envelope, job.receivedAt, &admissionToken)
