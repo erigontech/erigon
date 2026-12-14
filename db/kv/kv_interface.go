@@ -625,6 +625,7 @@ type TemporalDebugTx interface {
 	Retire(ctx context.Context, cutoffs RetireCutoffs) (retiredCount int, err error)
 	Dirs() datadir.Dirs
 
+	// NewMemBatch returns nil when the transaction reads a remote database.
 	NewMemBatch(ioMetrics any) TemporalMemBatch
 }
 
