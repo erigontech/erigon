@@ -129,7 +129,7 @@ func (evm *EVM) consumeFrameNonce() error {
 	return nil
 }
 
-// ExecuteTransactionFrame enters one frame with its caller and gas budgets.
+// ExecuteTransactionFrame runs a frame after AsMessage has checked its structure and native proofs.
 // Nested calls share its state-gas pool; the protocol executor owns frame rollback
 // and transaction-level sequencing, receipts and fee settlement.
 func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err error) {
@@ -156,7 +156,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				typ = STATICCALL
 			}
 			input := frame.Data
-			if frame.Mode == types.FrameProof && len(input) >= types.FrameProofHeaderSize && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
+			if frame.Mode == types.FrameProof && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
 				input = proofCallData(input, ctx.SigningHash)
 			}
 			left := mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}
@@ -167,9 +167,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		if len(frame.Data) < types.FrameProofHeaderSize {
-			return nil, 0, ErrFrameParameter
-		}
 		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash)
 		if evm.IsProtocolVerifier(target) {
 			// AsMessage has already checked the native proof and its minimum gas.
