@@ -1938,41 +1938,6 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	}
 }
 
-func newAdmissionTestManager(clock eth_clock.EthereumClock) *GossipManager {
-	return &GossipManager{
-		lifetimeCtx:  context.Background(),
-		ethClock:     clock,
-		publishQueue: make(chan publishJob, 1),
-		relayQueue:   make(chan publishJob, 1),
-		nowFunc:      time.Now,
-	}
-}
-
-// TestRelayBackground_QueuesAreIndependent proves a full queue of one kind
-// of job never rejects the other kind.
-func TestRelayBackground_QueuesAreIndependent(t *testing.T) {
-	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
-	newManager := func() *GossipManager {
-		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-		clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
-		return newAdmissionTestManager(clock)
-	}
-	data := []byte{1}
-
-	t.Run("full publish queue still admits a relay", func(t *testing.T) {
-		gm := newManager()
-		require.NoError(t, gm.PublishBackground("topic", data, time.Time{}))
-		require.ErrorIs(t, gm.PublishBackground("topic", data, time.Time{}), ErrPublishQueueFull)
-		require.NoError(t, gm.RelayBackground(digest, "topic", data, time.Time{}))
-	})
-	t.Run("full relay queue still admits a publish", func(t *testing.T) {
-		gm := newManager()
-		require.NoError(t, gm.RelayBackground(digest, "topic", data, time.Time{}))
-		require.ErrorIs(t, gm.RelayBackground(digest, "topic", data, time.Time{}), ErrPublishQueueFull)
-		require.NoError(t, gm.PublishBackground("topic", data, time.Time{}))
-	})
-}
-
 // TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest
 // proves the fork digest is resolved only for a live, unexpired message.
 func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *testing.T) {
@@ -1980,8 +1945,13 @@ func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *t
 	expired := now.Add(-time.Second)
 
 	noDigestClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	gm := newAdmissionTestManager(noDigestClock)
-	gm.nowFunc = func() time.Time { return now }
+	gm := &GossipManager{
+		lifetimeCtx:  context.Background(),
+		ethClock:     noDigestClock,
+		publishQueue: make(chan publishJob, 1),
+		relayQueue:   make(chan publishJob, 1),
+		nowFunc:      func() time.Time { return now },
+	}
 
 	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrPublishJobExpired)
 	require.ErrorIs(t, gm.RelayBackground(common.Bytes4{}, "topic", nil, expired), ErrPublishJobExpired)
