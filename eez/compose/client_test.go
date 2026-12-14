@@ -18,6 +18,7 @@ package compose
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -237,4 +238,35 @@ func TestFramesPassedOnOnce(t *testing.T) {
 	take(1)
 	require.Equal(t, []string{"taken 1"}, passed())
 	require.Contains(t, position.follow(second, 3), "afresh in numbering 3")
+}
+
+// TestClientReconnectsWithinItsRetryBound: after a sequencer outage the
+// composer subscribes again within its own retry bound of the sequencer's
+// return, not on the connection's slower backoff.
+func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a 30 s outage")
+	}
+	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+	h := signedHarness(t)
+	client, err := NewClient("http://"+addr, testConfig, testSequencer, testDomain, "test", log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	go func() {
+		_ = client.Follow(ctx, make(chan *seqsig.VerifiedHead, 8), make(chan Request, 8), NewNewestTicket())
+	}()
+	time.Sleep(30 * time.Second)
+	back, err := new(net.ListenConfig).Listen(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+	g := h.server.GRPC()
+	go func() { _ = g.Serve(back) }()
+	t.Cleanup(g.Stop)
+	start := time.Now()
+	require.Eventually(t, client.welcomed.Load, 150*time.Second, 20*time.Millisecond)
+	require.LessOrEqual(t, time.Since(start), reconnectMax+time.Second)
 }
