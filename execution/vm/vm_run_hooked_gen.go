@@ -921,6 +921,7 @@ run:
 			logged = false
 			pcCopy = pc
 			oldGas = callContext.Gas()
+			callContext.refund = evm.intraBlockState.GetRefund()
 		}
 		// Get the operation from the jump table and validate the stack to ensure there are
 		// enough stack items available to perform the operation.
