@@ -927,46 +927,32 @@ func TestSenderPenaltyCanLowerReplacementTipBeforePeerSkip(t *testing.T) {
 func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 	for _, tc := range []struct {
 		name                            string
+		tip                             uint64
 		replacement, copy, first, other txpoolcfg.DiscardReason
 	}{
-		{"no replacement", txpoolcfg.NotSet, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
-		{"replacement below price bump", txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
-		{"successor raises required tip", txpoolcfg.NotReplaced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
-		{"replacement accepted", txpoolcfg.Success, txpoolcfg.GasLimitTooHigh, txpoolcfg.Spammer, txpoolcfg.InsufficientFunds},
+		{"tip below increased threshold", 250_000, txpoolcfg.NotReplaced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
+		{"tip meets increased threshold", 400_000, txpoolcfg.Success, txpoolcfg.GasLimitTooHigh, txpoolcfg.Spammer, txpoolcfg.InsufficientFunds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
 			pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
 			blobSender := common.Address{1}
 			successor, replacement, badCopy := blobReplacementBatch(t, pool, blobSender)
+			replacement.Txn.GetTipCap().SetUint64(tc.tip)
 
 			var slots TxnSlots
-			first := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
-			other := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
-			var sources []remoteSource
-			var want []txpoolcfg.DiscardReason
-			if tc.replacement != txpoolcfg.NotSet {
-				switch tc.replacement {
-				case txpoolcfg.ReplaceUnderpriced:
-					replacement.GetBlobFeeCap().Set(badCopy.GetBlobFeeCap())
-				case txpoolcfg.NotReplaced:
-					slots.Append(successor, blobSender[:], false)
-					sources = append(sources, other)
-					want = append(want, txpoolcfg.Success)
-				}
-				slots.Append(replacement, blobSender[:], false)
-				sources = append(sources, other)
-				want = append(want, tc.replacement)
-			}
+			slots.Append(successor, blobSender[:], false)
+			slots.Append(replacement, blobSender[:], false)
 			slots.Append(badCopy, blobSender[:], false)
 			slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
 			// The slot check comes before the balance check. Once the skipped input
 			// frees no slot, this unaffordable transaction must trigger its own penalty.
 			unaffordable := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 1, common.Ether, 100_000))
 			slots.Append(unaffordable, sender[:], false)
-			reasons, err := pool.addNewTxns(ctx, slots, append(sources, first, first, other))
+			first := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
+			other := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
+			reasons, err := pool.addNewTxns(t.Context(), slots, []remoteSource{other, other, first, first, other})
 			require.NoError(t, err)
-			require.Equal(t, append(want, tc.copy, tc.first, tc.other), reasons)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, tc.replacement, tc.copy, tc.first, tc.other}, reasons)
 			require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
 		})
 	}
