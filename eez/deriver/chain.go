@@ -445,12 +445,9 @@ func (c *ExecChain) parameters(in HeaderInputs, txs txnprovider.TxnProvider, str
 	return params
 }
 
-// commit inserts block, built from inputs in, validates it and makes it the
-// head.
+// commit inserts block, built from inputs in and checked against them,
+// validates it and makes it the head.
 func (c *ExecChain) commit(ctx context.Context, in HeaderInputs, block *types.Block, safe, finalized common.Hash) error {
-	if err := in.check(block.Header()); err != nil {
-		return err
-	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, []*types.Block{block})
 		return s, s == execmodule.ExecutionStatusBusy, err
