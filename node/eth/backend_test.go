@@ -188,14 +188,10 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
 	for _, stored := range []bool{false, true} {
 		t.Run(strconv.FormatBool(stored), func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			db := temporaltest.NewTestDB(t, dirs)
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
-				err := checkAndSetCommitmentHistoryFlag(tx, dirs, &ethconfig.Config{KeepExecutionProofs: !stored})
-				require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
-				return nil
-			}))
+			_, tx := mdbxtest.NewTestTx(t)
+			require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
+			err := checkAndSetCommitmentHistoryFlag(tx, datadir.Dirs{}, &ethconfig.Config{KeepExecutionProofs: !stored})
+			require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
 		})
 	}
 }
