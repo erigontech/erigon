@@ -2,6 +2,7 @@ package merkle_tree_test
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -179,6 +180,51 @@ func TestMerkleTreeBaseLevel(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestMerkleTreeAppendAfterCopy(t *testing.T) {
+	const count = 200
+	leaves := progressiveTestChunks(count)
+	leaf := func(idx int, out []byte) { copy(out, leaves[idx][:]) }
+	fresh := func(n int) common.Hash {
+		tree := new(merkle_tree.MerkleTree)
+		tree.Initialize(n, merkle_tree.OptimalMaxTreeCacheDepth, leaf, nil)
+		return tree.ComputeRoot()
+	}
+	tree := new(merkle_tree.MerkleTree)
+	tree.Initialize(60, merkle_tree.OptimalMaxTreeCacheDepth, leaf, nil)
+	tree.ComputeRoot()
+	for n := 60; n < count; n++ {
+		copied := new(merkle_tree.MerkleTree)
+		tree.CopyInto(copied)
+		copied.AppendLeaf()
+		copied.MarkLeafAsDirty(n)
+		leaves[n-60][0] ^= 1
+		copied.MarkLeafAsDirty(n - 60)
+		pending := new(merkle_tree.MerkleTree)
+		copied.CopyInto(pending)
+		require.Equal(t, fresh(n+1), copied.ComputeRoot(), "%d leaves", n+1)
+		require.Equal(t, fresh(n+1), pending.ComputeRoot(), "copy of a dirty tree, %d leaves", n+1)
+		tree = copied
+	}
+}
+
+func TestMerkleTreeCopyHasNoSpareSpace(t *testing.T) {
+	const leaves = 1 << 16
+	tree := new(merkle_tree.MerkleTree)
+	tree.Initialize(leaves, merkle_tree.OptimalMaxTreeCacheDepth, func(idx int, out []byte) { out[0] = byte(idx) }, nil)
+	want := tree.ComputeRoot()
+	copied := new(merkle_tree.MerkleTree)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	tree.CopyInto(copied)
+	runtime.ReadMemStats(&after)
+
+	const layers = leaves * length.Hash // the layers above the leaves hold one hash per leaf in total
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(layers)*102/100)
+	copied.MarkLeafAsDirty(0)
+	require.Equal(t, want, copied.ComputeRoot())
 }
 
 func TestMerkleTreeBaseLevelRequiresLimit(t *testing.T) {

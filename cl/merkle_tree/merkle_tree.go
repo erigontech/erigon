@@ -2,6 +2,7 @@ package merkle_tree
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -25,7 +26,7 @@ type MerkleTree struct {
 
 	baseLevel int // height of the leaves above the bottom of the full tree
 
-	dirtyLeaves []atomic.Bool
+	dirtyLeaves []atomic.Uint64 // one bit per leaf
 	mu          sync.RWMutex
 }
 
@@ -49,7 +50,7 @@ func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf 
 		m.limit = new(uint64)
 		*m.limit = *limitOptional
 	}
-	m.dirtyLeaves = make([]atomic.Bool, leavesCount)
+	m.dirtyLeaves = make([]atomic.Uint64, (leavesCount+63)/64)
 }
 
 // SetBaseLevel makes the leaves stand for subtrees of height level, so padding
@@ -69,7 +70,7 @@ func (m *MerkleTree) SetComputeLeafFn(computeLeaf func(idx int, out []byte)) {
 func (m *MerkleTree) MarkLeafAsDirty(idx int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.dirtyLeaves[idx].Store(true)
+	m.dirtyLeaves[idx/64].Or(1 << (idx % 64))
 }
 
 // MarkLeafAsDirty resets the leaf at the given index, so that it will be recomputed on the next call to ComputeRoot.
@@ -104,8 +105,10 @@ func (m *MerkleTree) AppendLeaf() {
 	for i := 0; i < len(m.layers); i++ {
 		m.extendLayer(i)
 	}
+	if m.leavesCount%64 == 0 {
+		m.dirtyLeaves = append(m.dirtyLeaves, atomic.Uint64{})
+	}
 	m.leavesCount++
-	m.dirtyLeaves = append(m.dirtyLeaves, atomic.Bool{})
 }
 
 // extendLayer extends the layer with the given index by 1.5x, by marking the new leaf as dirty.
@@ -151,11 +154,15 @@ func (m *MerkleTree) ComputeRoot() common.Hash {
 	if len(m.layers) == 0 {
 		return ZeroHashes[0]
 	}
-	for idx := range m.dirtyLeaves {
-		if m.dirtyLeaves[idx].Load() {
-			m.markLeafAsDirty(idx)
-			m.dirtyLeaves[idx].Store(false)
+	for i := range m.dirtyLeaves {
+		word := m.dirtyLeaves[i].Load()
+		if word == 0 {
+			continue
 		}
+		for ; word != 0; word &= word - 1 {
+			m.markLeafAsDirty(i*64 + bits.TrailingZeros64(word))
+		}
+		m.dirtyLeaves[i].Store(0)
 	}
 
 	if m.leavesCount == 0 {
@@ -227,44 +234,43 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		other.limit = nil
 	}
 
-	// Ensure `other.layers` has enough capacity (with +50% buffer for future growth)
+	// Ensure `other.layers` has enough capacity
 	requiredLayersLen := len(m.layers)
 	if cap(other.layers) < requiredLayersLen {
-		other.layers = make([][]byte, requiredLayersLen, requiredLayersLen+(requiredLayersLen/2))
+		other.layers = make([][]byte, requiredLayersLen)
 	} else {
 		other.layers = other.layers[:requiredLayersLen]
 	}
 
-	// Copy layers while reusing memory. Layers that do not fit get +50% extra
-	// space, cut from one allocation.
+	// Copy layers while reusing memory. Layers that do not fit are cut from one
+	// allocation with no spare space: most copies never grow, and AppendLeaf adds
+	// its own.
 	missing := 0
 	for i := range m.layers {
 		if n := len(m.layers[i]); cap(other.layers[i]) < n {
-			missing += n + n/2
+			missing += n
 		}
 	}
 	slab := make([]byte, missing)
 	for i := range m.layers {
 		n := len(m.layers[i])
 		if cap(other.layers[i]) < n {
-			other.layers[i], slab = slab[:n:n+n/2], slab[n+n/2:]
+			other.layers[i], slab = slab[:n:n], slab[n:]
 		} else {
 			other.layers[i] = other.layers[i][:n]
 		}
 		copy(other.layers[i], m.layers[i])
 	}
 
-	// Ensure `other.dirtyLeaves` has enough capacity (with +50% buffer for future growth)
-	requiredLeavesLen := len(m.dirtyLeaves)
-	if cap(other.dirtyLeaves) < requiredLeavesLen {
-		other.dirtyLeaves = make([]atomic.Bool, requiredLeavesLen, requiredLeavesLen+(requiredLeavesLen/2))
+	if n := len(m.dirtyLeaves); cap(other.dirtyLeaves) < n {
+		other.dirtyLeaves = make([]atomic.Uint64, n)
 	} else {
-		other.dirtyLeaves = other.dirtyLeaves[:requiredLeavesLen]
+		other.dirtyLeaves = other.dirtyLeaves[:n]
 	}
-
-	// Copy atomic dirty leaves state
 	for i := range m.dirtyLeaves {
-		other.dirtyLeaves[i].Store(m.dirtyLeaves[i].Load())
+		if word := m.dirtyLeaves[i].Load(); other.dirtyLeaves[i].Load() != word {
+			other.dirtyLeaves[i].Store(word)
+		}
 	}
 }
 
