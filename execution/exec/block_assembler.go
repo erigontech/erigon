@@ -113,7 +113,6 @@ func (mb *AssembledBlock) TxnsRlpSize(withAdditional ...types.Transaction) int {
 type BlockAssembler struct {
 	*AssembledBlock
 	cfg        AssemblerCfg
-	balIO      *state.VersionedIO // nil when the block carries no access list
 	balBuilder *state.BlockAccessListBuilder
 	balReserve uint64
 	writeSets  []*state.WriteSet // per-phase writes, applied by the builder in order
@@ -125,9 +124,6 @@ func (ba *BlockAssembler) CumulativeGasUsed() protocol.GasUsed { return ba.gasUs
 
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
-	if ba.HasBAL() {
-		ba.balIO = &state.VersionedIO{}
-	}
 	blockContext := protocol.NewEVMBlockContext(
 		block.Header, protocol.GetHashFn(block.Header, nil), cfg.Engine, accounts.NilAddress, cfg.ChainConfig,
 	)
@@ -144,11 +140,10 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 	return ba.writeSets
 }
 
-// recordPhase keeps a finished phase's writes for the builder and, for a block with an access list, its I/O.
 func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
-	if ba.balIO != nil {
-		ts.MergeTxIOInto(ba.balIO, writes)
+	if ba.balBuilder != nil {
+		ba.balBuilder.Add(ts.TxnIndex(), ts.Reads(), writes)
 	}
 }
 
@@ -204,19 +199,35 @@ func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalT
 	if err != nil {
 		return err
 	}
-	ba.recordPhase(cur, writes)
+	if ba.HasBAL() {
+		ba.balBuilder = state.NewBlockAccessListBuilder()
+	}
 	// Explicit lists must be included in full and are checked against the final BAL.
 	if ba.blockRules.IsBogota && ba.blockRules.IsEIPEnabled(7928) && !ba.cfg.RequireAllTransactions {
 		ba.balReserve, err = ba.finalizationBALReserve(ts.StateReader())
 		if err != nil {
 			return err
 		}
-		ba.balBuilder = state.NewBlockAccessListBuilder()
-		ba.balBuilder.Add(cur.TxnIndex(), cur.Reads(), writes)
 	}
+	ba.recordPhase(cur, writes)
 	// Publish block-init writes (EIP-4788, etc.) to the versionMap so the first tx observes them.
 	cur.FlushWritesToVersionMap(writes)
 	return nil
+}
+
+// Only accepted transactions contribute to the cumulative gas counters. Use
+// them to restore all three gas budgets after a failed or rejected transaction.
+func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
+	header := ba.Header
+	var blobBudget uint64
+	if header.BlobGasUsed != nil {
+		blobBudget = ba.cfg.ChainConfig.GetMaxBlobGasPerBlock(header.Time) - *header.BlobGasUsed
+	}
+	return protocol.NewBlockGasPool(
+		header.GasLimit-ba.gasUsed.BlockExecution,
+		header.GasLimit-ba.gasUsed.BlockState,
+		blobBudget,
+	)
 }
 
 func (ba *BlockAssembler) AddTransactions(
@@ -238,40 +249,14 @@ func (ba *BlockAssembler) AddTransactions(
 		return fmt.Errorf("transaction %d (%s): %w", txnIdx, txn.Hash(), err)
 	}
 	header := ba.AssembledBlock.Header
-	// EIP-8037: execution and state gas pools deplete independently. The
-	// builder calls AddTransactions repeatedly with batches from the txpool,
-	// so each call must initialise both dimensions from their own cumulative
-	// usage. Seeding both from BlockExecution only would over-inflate the
-	// state pool whenever state gas has run ahead of execution gas.
-	blobBudget := uint64(0)
-	if header.BlobGasUsed != nil {
-		blobBudget = ba.cfg.ChainConfig.GetMaxBlobGasPerBlock(header.Time) - *header.BlobGasUsed
+	maxItems := header.GasLimit / types.BalItemCost
+	if ba.balReserve > maxItems {
+		return nil, true, nil
 	}
-	gasPool := protocol.NewBlockGasPool(
-		header.GasLimit-ba.gasUsed.BlockExecution,
-		header.GasLimit-ba.gasUsed.BlockState,
-		blobBudget,
-	)
+	gasPool := ba.remainingGasPool()
 	signer := types.MakeSigner(ba.cfg.ChainConfig, header.Number.Uint64(), header.Time)
 
 	var coalescedLogs types.Logs
-	applyTx := func(txn types.Transaction, cur *state.TransactionState, gasUsed *protocol.GasUsed) (*types.Receipt, error) {
-		// EIP-8037: execution and state gas pool dimensions can deplete
-		// independently — execution-time state-gas (e.g. CREATE code deposit)
-		// is not visible to the txpool's intrinsic-state-gas filter and may
-		// drain the state pool faster than the execution pool. Snapshot both
-		// dimensions so a failed-inclusion restore puts each one back.
-		executionGasSnap := gasPool.ExecutionGasAvailable()
-		stateGasSnap := gasPool.StateGasAvailable()
-		blobGasSnap := gasPool.BlobGas()
-
-		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
-			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, gasUsed, *vmConfig)
-		if err != nil {
-			gasPool = protocol.NewBlockGasPool(executionGasSnap, stateGasSnap, blobGasSnap)
-		}
-		return receipt, err
-	}
 
 	var stopped *time.Ticker
 	defer func() {
@@ -353,53 +338,51 @@ LOOP:
 			continue
 		}
 
-		// Execute the transaction on its own per-transaction state over the shared
-		// block store; a rejected tx is dropped simply by releasing it.
+		// Keep writes and cumulative gas local until the candidate fits.
 		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), txnIdx)
 		gasUsed := ba.gasUsed
-		receipt, err := applyTx(txn, cur, &gasUsed)
-		if err == nil {
-			writes, ioErr := cur.FinalizedWrites(ba.blockRules)
-			if ioErr != nil {
-				state.ReleaseExec(cur)
-				return coalescedLogs, true, ioErr
-			}
-			if ba.balBuilder != nil {
-				ba.balBuilder.Add(txnIdx, cur.Reads(), writes)
-				if ba.balBuilder.ItemCount()+ba.balReserve > header.GasLimit/types.BalItemCost {
-					// The incremental list includes this candidate. Rebuild from
-					// accepted phases only when we hit the limit.
-					ba.balBuilder = nil
-					cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
-					state.ReleaseExec(cur)
-					return coalescedLogs, true, nil
-				}
-			}
-			ba.recordPhase(cur, writes)
-			cur.FlushWritesToVersionMap(writes)
-			ba.gasUsed = gasUsed
-			protocol.SetGasUsed(header, &ba.gasUsed)
-			ba.AddTxn(txn)
-			ba.Receipts = append(ba.Receipts, receipt)
-		} else if ba.cfg.RequireAllTransactions {
+		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
+			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasUsed, *vmConfig)
+		if err != nil {
 			state.ReleaseExec(cur)
-			return coalescedLogs, true, inclusionError(txn, err)
+			if ba.cfg.RequireAllTransactions {
+				return coalescedLogs, true, inclusionError(txn, err)
+			}
+			gasPool = ba.remainingGasPool()
+			switch {
+			case errors.Is(err, protocol.ErrGasLimitReached):
+				logger.Debug(fmt.Sprintf("[%s] Gas limit exceeded for env block", logPrefix), "hash", txn.Hash(), "sender", from)
+			case errors.Is(err, protocol.ErrNonceTooLow):
+				logger.Debug(fmt.Sprintf("[%s] Skipping transaction with low nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "err", err)
+			case errors.Is(err, protocol.ErrNonceTooHigh):
+				logger.Debug(fmt.Sprintf("[%s] Skipping transaction with high nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce())
+			default:
+				logger.Debug(fmt.Sprintf("[%s] Skipping transaction", logPrefix), "hash", txn.Hash(), "sender", from, "err", err)
+			}
+			continue
 		}
+
+		writes, err := cur.FinalizedWrites(ba.blockRules)
+		if err != nil {
+			state.ReleaseExec(cur)
+			return coalescedLogs, true, err
+		}
+		if ba.balReserve != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems-ba.balReserve) {
+			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
+			state.ReleaseExec(cur)
+			gasPool = ba.remainingGasPool()
+			continue
+		}
+		ba.recordPhase(cur, writes)
+		cur.FlushWritesToVersionMap(writes)
 		state.ReleaseExec(cur)
-		switch {
-		case errors.Is(err, protocol.ErrGasLimitReached):
-			logger.Debug(fmt.Sprintf("[%s] Gas limit exceeded for env block", logPrefix), "hash", txn.Hash(), "sender", from)
-		case errors.Is(err, protocol.ErrNonceTooLow):
-			logger.Debug(fmt.Sprintf("[%s] Skipping transaction with low nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "err", err)
-		case errors.Is(err, protocol.ErrNonceTooHigh):
-			logger.Debug(fmt.Sprintf("[%s] Skipping transaction with high nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce())
-		case err == nil:
-			logger.Trace(fmt.Sprintf("[%s] Added transaction", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "payload", ba.PayloadId)
-			coalescedLogs = append(coalescedLogs, receipt.Logs...)
-			txnIdx++
-		default:
-			logger.Debug(fmt.Sprintf("[%s] Skipping transaction", logPrefix), "hash", txn.Hash(), "sender", from, "err", err)
-		}
+		ba.gasUsed = gasUsed
+		protocol.SetGasUsed(header, &ba.gasUsed)
+		ba.AddTxn(txn)
+		ba.Receipts = append(ba.Receipts, receipt)
+		logger.Trace(fmt.Sprintf("[%s] Added transaction", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "payload", ba.PayloadId)
+		coalescedLogs = append(coalescedLogs, receipt.Logs...)
+		txnIdx++
 	}
 
 	return coalescedLogs, done, nil
@@ -438,11 +421,7 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 	// written earlier in the block (fee recipient, withdrawal target) must be
 	// visible there or the commit reuses the stale pre-finalize value.
 	cur.FlushWritesToVersionMap(writes)
-	if ba.HasBAL() {
-		if ba.balBuilder == nil {
-			ba.balBuilder = state.NewBlockAccessListBuilder()
-		}
-		ba.balBuilder.AddRemaining(ba.balIO)
+	if ba.balBuilder != nil {
 		ba.BlockAccessList = ba.balBuilder.Build()
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {
 			balHash := ba.BlockAccessList.Hash()

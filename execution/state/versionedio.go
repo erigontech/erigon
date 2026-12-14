@@ -2678,6 +2678,44 @@ func (b *BlockAccessListBuilder) Next() int { return b.next }
 // ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
 func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
 
+// CanAdd reports whether the next transaction fits without changing the list.
+func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems uint64) bool {
+	// Each path can add one item, plus the address for each group of storage keys.
+	items := b.ItemCount()
+	upper := rs.Len() + len(rs.storage) + len(rs.access)
+	if writes != nil {
+		upper += writes.Count() + len(writes.storage)
+	}
+	if items+uint64(upper) <= maxItems {
+		return true
+	}
+
+	// Near the limit, use Add's inclusion rules to deduplicate just this candidate.
+	candidate := NewBlockAccessListBuilder()
+	candidate.Add(candidate.Next(), rs, writes)
+	for addr, account := range candidate.ac {
+		prev := b.ac[addr]
+		if prev == nil {
+			items += uint64(1 + account.slotCount())
+		} else {
+			for _, key := range account.storageReads {
+				if !prev.hasSlot(key) {
+					items++
+				}
+			}
+			for _, change := range account.changes.StorageChanges {
+				if !prev.hasSlot(change.Slot) {
+					items++
+				}
+			}
+		}
+		if items > maxItems {
+			return false
+		}
+	}
+	return items <= maxItems
+}
+
 // AddRemaining adds every index of io from Next on.
 func (b *BlockAccessListBuilder) AddRemaining(io *VersionedIO) {
 	for txIndex := b.next; txIndex <= io.Len()-1; txIndex++ {
@@ -3104,6 +3142,11 @@ func (account *accountState) slotCount() int {
 		return 0
 	}
 	return len(account.storageReads) + len(account.changes.StorageChanges)
+}
+
+func (account *accountState) hasSlot(key accounts.StorageKey) bool {
+	_, read := account.storageReadValues[key]
+	return read || account.hasStorageWrite(key)
 }
 
 func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint256.Int, accessIndex uint32) {

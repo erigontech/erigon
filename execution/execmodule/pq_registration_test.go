@@ -42,21 +42,25 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 	cfg.BogotaTime = common.NewUint64(1)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
+	otherKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other := crypto.PubkeyToAddress(otherKey.PublicKey)
 	reader := program.New()
 	for i := range 512 {
 		reader.Push(i).Op(vm.SLOAD, vm.POP)
 	}
-	// Each transaction reads 512 distinct slots. Draining both full queues needs
-	// 9,216 data slots, leaving room for just one transaction in a 10,000-item BAL.
+	reader.Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
+	// Draining both full queues takes 9,216 data slots out of 10,000 BAL items.
+	// Only one 512-slot contract fits, but a second call to it reuses those slots.
 	for _, tc := range []struct {
 		name       string
 		head, tail int64
 		wantTxns   int
 	}{
-		{"empty", 0, 0, 2},
-		{"partially drained", 512, 1024, 2},
-		{"full", 0, 1024, 1},
-		{"over dequeue limit", 0, 2048, 1},
+		{"empty", 0, 0, 3},
+		{"partially drained", 512, 1024, 3},
+		{"full", 0, 1024, 2},
+		{"over dequeue limit", 0, 2048, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			queue := func(code []byte) types.GenesisAccount {
@@ -71,7 +75,8 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 			genesis := &types.Genesis{
 				Config: cfg, GasLimit: 20_000_000,
 				Alloc: types.GenesisAlloc{
-					crypto.PubkeyToAddress(key.PublicKey):            {Balance: big.NewInt(common.Ether)},
+					crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(common.Ether)},
+					other:                                 {Balance: big.NewInt(common.Ether)},
 					cfg.GetValidatorPQRegistrationContract().Value(): queue(misc.ValidatorPQRegistrationRequestCode),
 					cfg.GetBuilderPQRegistrationContract().Value():   queue(misc.BuilderPQRegistrationRequestCode),
 					{1}: {Code: reader.Bytes()},
@@ -88,6 +93,11 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 				signed.SetSender(accounts.InternAddress(m.Address))
 				txns = append(txns, signed)
 			}
+			tx := types.NewTransaction(0, common.Address{1}, new(uint256.Int), 2_000_000, m.Genesis.BaseFee(), nil)
+			last, err := types.SignTx(tx, *signer, otherKey)
+			require.NoError(t, err)
+			last.SetSender(accounts.InternAddress(other))
+			txns = append(txns, last)
 			params := &builder.Parameters{
 				ParentHash:            m.Genesis.Hash(),
 				Timestamp:             *cfg.BogotaTime,
@@ -99,6 +109,11 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), tc.wantTxns)
+			require.Len(t, built.Receipts, tc.wantTxns)
+			receipt := built.Receipts[tc.wantTxns-1]
+			require.Equal(t, last.Hash(), receipt.TxHash)
+			require.Len(t, receipt.Logs, 1)
+			require.Equal(t, hexutil.Uint(tc.wantTxns-1), receipt.Logs[0].Index)
 			if tc.wantTxns < len(txns) {
 				params.RequireAllTransactions = true
 				_, err = m.BlockBuilder.Build(t.Context(), params, nil)
