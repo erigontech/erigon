@@ -435,6 +435,10 @@ const (
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
 
+	// The txpool decodes the whole request before limiting its reply. Allow
+	// twice the ETH soft limit of 256 hashes. RLP uses 33 bytes per hash,
+	// two 3-byte list prefixes and up to 9 bytes for the request ID.
+	maxPooledTxRequestBytes = 512*33 + 2*3 + 9
 	// A new peer can request transactions from several announcements at once.
 	// The burst covers two 4,096-hash announcements at 256 hashes per request.
 	pooledTxRequestsBurst = 32
@@ -473,23 +477,20 @@ func newBlockHashesExceedsCap(payload []byte) bool {
 // pooledTxRequests forwards requests directly when the peer has credit and
 // the worker is idle. Otherwise the worker waits for credit and forwards
 // requests in order so the reader can keep handling other ETH messages.
-// Requests that would exceed either queue limit are dropped.
+// It drops oversized requests and any request that would overflow the queue.
 type pooledTxRequests struct {
-	limiter *rate.Limiter
-	send    func([]byte)
-	pending chan []byte
-	bytes   atomic.Int64 // queued bytes, including the worker's request until send returns
-	worker  sync.WaitGroup
-}
-
-// Count an empty request as one byte so a zero total means the worker is idle.
-func queuedRequestSize(data []byte) int64 {
-	return int64(max(1, len(data)))
+	limiter     *rate.Limiter
+	send        func([]byte)
+	pending     chan []byte
+	outstanding atomic.Int32 // includes the worker's request until send returns
+	worker      sync.WaitGroup
 }
 
 func (q *pooledTxRequests) forward(ctx context.Context, data []byte) {
-	queuedBytes := q.bytes.Load()
-	if queuedBytes == 0 && q.limiter.Allow() {
+	if len(data) > maxPooledTxRequestBytes {
+		return
+	}
+	if q.outstanding.Load() == 0 && q.limiter.Allow() {
 		q.send(bytes.Clone(data))
 		return
 	}
@@ -497,12 +498,11 @@ func (q *pooledTxRequests) forward(ctx context.Context, data []byte) {
 		q.pending = make(chan []byte, pooledTxRequestsQueueSize)
 		q.worker.Go(func() { q.drain(ctx) })
 	}
-	size := queuedRequestSize(data)
-	// Only the peer reader enqueues, so the worker can only free space before the send.
-	if len(q.pending) == cap(q.pending) || queuedBytes+size > eth.ProtocolMaxMsgSize {
+	// Only the peer reader enqueues, so an available slot stays free until the send.
+	if len(q.pending) == cap(q.pending) {
 		return
 	}
-	q.bytes.Add(size)
+	q.outstanding.Add(1)
 	q.pending <- bytes.Clone(data)
 }
 
@@ -516,7 +516,7 @@ func (q *pooledTxRequests) drain(ctx context.Context) {
 				return
 			}
 			q.send(data)
-			q.bytes.Add(-queuedRequestSize(data))
+			q.outstanding.Add(-1)
 		}
 	}
 }

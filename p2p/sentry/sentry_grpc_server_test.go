@@ -1027,7 +1027,7 @@ func TestPooledTxRequestsPreserveOrderWhileSending(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		require.Equal(t, [][]byte{{1}, nil, {3}}, forwarded)
-		require.Zero(t, q.bytes.Load())
+		require.Zero(t, q.outstanding.Load())
 	})
 }
 
@@ -1051,53 +1051,59 @@ func TestPooledTxRequestsKeepUpWithAnnouncements(t *testing.T) {
 	})
 }
 
-func TestPooledTxRequestsBoundQueuedData(t *testing.T) {
+func TestPooledTxRequestsLimitEncodedSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var forwarded [][]byte
+		const maxRequestID = ^uint64(0)
+		atLimit, err := rlp.EncodeToBytes([]any{maxRequestID, make([]common.Hash, 512)})
+		require.NoError(t, err)
+		overLimit := make([]byte, len(atLimit)+1)
+		var forwarded []int
 		q := pooledTxRequests{
-			limiter: rate.NewLimiter(rate.Inf, 1),
-			send:    func(data []byte) { forwarded = append(forwarded, data) },
-			pending: make(chan []byte, 2),
+			limiter: rate.NewLimiter(1, 1),
+			send:    func(data []byte) { forwarded = append(forwarded, len(data)) },
 		}
-		const reservedBytes int64 = eth.ProtocolMaxMsgSize - 3
-		q.bytes.Store(reservedBytes)
-		data := []byte{1, 2}
-		q.forward(t.Context(), data)
-		clear(data)
-		q.forward(t.Context(), []byte{3, 4})
-		q.forward(t.Context(), []byte{5})
-		q.forward(t.Context(), nil)
-		require.Len(t, q.pending, 2)
-		require.Equal(t, int64(eth.ProtocolMaxMsgSize), q.bytes.Load())
 
-		go q.drain(t.Context())
+		q.forward(t.Context(), overLimit)
+		q.forward(t.Context(), atLimit)
 		synctest.Wait()
-		// The next request needs all three bytes released by the first two.
-		q.forward(t.Context(), []byte{6, 7, 8})
+		require.Equal(t, []int{len(atLimit)}, forwarded, "an oversized request must not consume credit")
+
+		q.forward(t.Context(), atLimit)
+		q.forward(t.Context(), overLimit)
+		require.Equal(t, int32(1), q.outstanding.Load(), "an oversized request must not enter the queue")
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		require.Equal(t, [][]byte{{1, 2}, {5}, {6, 7, 8}}, forwarded)
-		require.Equal(t, reservedBytes, q.bytes.Load())
+		require.Equal(t, []int{len(atLimit), len(atLimit)}, forwarded, "queued requests obey the same size limit")
 	})
 }
 
 func TestPooledTxRequestsForwardBeforePeerTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		var forwarded int
+		var forwarded []byte
 		var lastForwarded time.Duration
 		q := pooledTxRequests{
 			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
-			send: func([]byte) {
-				forwarded++
+			send: func(data []byte) {
+				forwarded = append(forwarded, data[0])
 				lastForwarded = time.Since(start)
 			},
 		}
-		for range pooledTxRequestsBurst + 4*pooledTxRequestsQueueSize {
-			q.forward(t.Context(), make([]byte, 8<<10))
+		data := []byte{1}
+		for range pooledTxRequestsBurst + 1 {
+			q.forward(t.Context(), data)
 		}
+		synctest.Wait() // The worker holds one request while waiting for credit.
+		for range pooledTxRequestsQueueSize {
+			q.forward(t.Context(), data)
+		}
+		// Reusing the read buffer for the excess request must leave queued data intact.
+		data[0] = 2
+		q.forward(t.Context(), data)
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		require.Greater(t, forwarded, pooledTxRequestsBurst, "the worker must forward a queued request")
+		const accepted = pooledTxRequestsBurst + 1 + pooledTxRequestsQueueSize
+		require.Equal(t, bytes.Repeat([]byte{1}, accepted), forwarded)
 		require.Less(t, lastForwarded, 5*time.Second)
 	})
 }
