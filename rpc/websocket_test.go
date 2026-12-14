@@ -146,7 +146,7 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	// This call sends slightly more than the limit and shouldn't work.
 	arg = strings.Repeat("x", MaxRequestContentLength)
-	if err := client.Call(&result, "test_echo", arg); err == nil {
+	if err := client.Call(&result, "test_echo", arg, 1); err == nil {
 		t.Fatal("no error for too large call")
 	}
 }
