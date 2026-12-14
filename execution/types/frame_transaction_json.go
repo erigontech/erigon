@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 )
@@ -136,17 +137,34 @@ func (keys *FrameNonceKeys) UnmarshalJSON(input []byte) error {
 }
 
 func (keys FrameNonceKeys) MarshalJSON() ([]byte, error) {
-	if keys.raw != nil {
-		return nil, errFrameNonceKeys
+	if keys.raw == nil {
+		return []byte("[]"), nil
 	}
-	return []byte("[]"), nil
+	return jsonstream.Marshal(keys)
 }
 
 func (keys FrameNonceKeys) MarshalFastJSONTo(s *jsonstream.Stream) error {
-	if keys.raw != nil {
-		return errFrameNonceKeys
+	if keys.raw == nil {
+		s.WriteEmptyArray()
+		return nil
 	}
-	s.WriteEmptyArray()
+	// Bad blocks can contain arbitrary RLP in this reserved list. Show each
+	// encoded item as hex, keeping any malformed tail as a single item.
+	items, _, err := rlp.SplitList(*keys.raw)
+	if err != nil {
+		return err
+	}
+	s.WriteArrayStart()
+	for len(items) > 0 {
+		_, _, rest, err := rlp.Split(items)
+		if err != nil {
+			s.WriteHex(items)
+			break
+		}
+		s.WriteHex(items[:len(items)-len(rest)])
+		items = rest
+	}
+	s.WriteArrayEnd()
 	return nil
 }
 
