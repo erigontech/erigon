@@ -653,20 +653,28 @@ func TestParseTransactionRejectsEmptyBlobHashes(t *testing.T) {
 	}
 }
 
-func TestParseTransactionRejectsExhaustedFrameNonceBeforePoolPolicy(t *testing.T) {
+func TestParseTransactionRejectsInvalidFrameNonceBeforePoolPolicy(t *testing.T) {
 	chainID := uint256.NewInt(1)
+	var nonEmptyKeys types.FrameNonceKeys
+	require.NoError(t, rlp.DecodeBytes([]byte{0xc1, 0x01}, &nonEmptyKeys))
 	for _, tc := range []struct {
 		name    string
+		keys    types.FrameNonceKeys
+		nonce   uint64
 		wrapped bool
+		wantErr string
 	}{
-		{"unwrapped", false},
-		{"wrapped", true},
+		{"exhausted", types.FrameNonceKeys{}, math.MaxUint64, false, "nonce has max value"},
+		{"exhausted wrapped", types.FrameNonceKeys{}, math.MaxUint64, true, "nonce has max value"},
+		{"nonce keys", nonEmptyKeys, 0, false, "nonce keys must be empty"},
+		{"nonce keys wrapped", nonEmptyKeys, 0, true, "nonce keys must be empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := &types.FrameTransaction{
-				ChainID: *chainID,
-				Nonce:   math.MaxUint64,
-				Frames:  []types.Frame{{Mode: types.FrameSender}},
+				ChainID:   *chainID,
+				NonceKeys: tc.keys,
+				Nonce:     tc.nonce,
+				Frames:    []types.Frame{{Mode: types.FrameSender}},
 			}
 			var encoded bytes.Buffer
 			if tc.wrapped {
@@ -682,7 +690,7 @@ func TestParseTransactionRejectsExhaustedFrameNonceBeforePoolPolicy(t *testing.T
 			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, true /* wrappedWithBlobs */, nil)
 			require.ErrorIs(t, err, ErrParseTxn)
 			require.NotErrorIs(t, err, ErrRejected)
-			require.ErrorContains(t, err, "nonce has max value")
+			require.ErrorContains(t, err, tc.wantErr)
 			require.Empty(t, slot.BlobBundles)
 		})
 	}

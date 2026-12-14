@@ -635,12 +635,19 @@ func TestFetcherFetchBodiesPreservesEmptyBlobHashesForValidation(t *testing.T) {
 	})
 }
 
-func TestFetcherFetchBodiesPreservesExhaustedFrameNonceForValidation(t *testing.T) {
+func TestFetcherFetchBodiesPreservesInvalidFrameNoncesForValidation(t *testing.T) {
 	t.Parallel()
 	peerID := PeerIdFromUint64(1)
 	const requestID = uint64(1234)
-	tx := &types.FrameTransaction{Nonce: math.MaxUint64, Frames: []types.Frame{{}}}
-	body := &types.Body{Transactions: []types.Transaction{tx}, Withdrawals: []*types.Withdrawal{}}
+	var nonEmptyKeys types.FrameNonceKeys
+	require.NoError(t, rlp.DecodeBytes([]byte{0xc2, 1, 2}, &nonEmptyKeys))
+	body := &types.Body{
+		Transactions: []types.Transaction{
+			&types.FrameTransaction{NonceKeys: nonEmptyKeys, Frames: []types.Frame{{}}},
+			&types.FrameTransaction{Nonce: math.MaxUint64, Frames: []types.Frame{{}}},
+		},
+		Withdrawals: []*types.Withdrawal{},
+	}
 	header := newMockHeaderForBody(1, body)
 	test := newFetcherTest(t, newMockRequestGenerator(requestID))
 	test.mockSentryStreams(requestResponseMock{
@@ -657,9 +664,12 @@ func TestFetcherFetchBodiesPreservesExhaustedFrameNonceForValidation(t *testing.
 		require.NoError(t, err)
 		require.Len(t, result.Data, 1)
 		require.NoError(t, result.Data[0].MatchesHeader(header))
-		require.Len(t, result.Data[0].Transactions, 1)
-		_, err = result.Data[0].Transactions[0].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
-		require.ErrorContains(t, err, "nonce has max value")
+		txns := result.Data[0].Transactions
+		require.Len(t, txns, 2)
+		for i, wantErr := range []string{"nonce keys must be empty", "nonce has max value"} {
+			_, err = txns[i].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
+			require.ErrorContains(t, err, wantErr)
+		}
 	})
 }
 
