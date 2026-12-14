@@ -983,6 +983,54 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 	})
 }
 
+func TestPooledTxRequestsBurstAfterIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var forwarded int
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send: func([]byte) {
+				time.Sleep(time.Millisecond)
+				forwarded++
+			},
+		}
+		// The first burst starts the worker. After idle, the peer has full credit again.
+		for _, requests := range []int{pooledTxRequestsBurst + 1, pooledTxRequestsBurst} {
+			for range requests {
+				q.forward(t.Context(), []byte{1})
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			require.Equal(t, requests, forwarded)
+			forwarded = 0
+		}
+	})
+}
+
+func TestPooledTxRequestsPreserveOrderWhileSending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var forwarded [][]byte
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(1, 1),
+			send: func(data []byte) {
+				if len(data) == 0 {
+					<-release
+				}
+				forwarded = append(forwarded, data)
+			},
+		}
+		q.forward(t.Context(), []byte{1})
+		q.forward(t.Context(), nil)
+		// Let the limiter refill while the worker is still sending the empty request.
+		time.Sleep(2 * time.Second)
+		q.forward(t.Context(), []byte{3})
+		close(release)
+		synctest.Wait()
+		require.Equal(t, [][]byte{{1}, nil, {3}}, forwarded)
+		require.Zero(t, q.bytes.Load())
+	})
+}
+
 func TestPooledTxRequestsKeepUpWithAnnouncements(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var forwarded int

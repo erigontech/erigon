@@ -470,32 +470,39 @@ func newBlockHashesExceedsCap(payload []byte) bool {
 	return false
 }
 
-// pooledTxRequests forwards requests directly until one must wait for credit.
-// From then on, the worker forwards accepted requests in arrival order, leaving
-// the peer reader free to handle other ETH messages. An incoming request is
-// dropped if it would exceed either queue limit.
+// pooledTxRequests forwards requests directly when the peer has credit and
+// the worker is idle. Otherwise the worker waits for credit and forwards
+// requests in order so the reader can keep handling other ETH messages.
+// Requests that would exceed either queue limit are dropped.
 type pooledTxRequests struct {
 	limiter *rate.Limiter
 	send    func([]byte)
 	pending chan []byte
-	bytes   atomic.Int64 // payload bytes in pending plus the size of the worker's current request
+	bytes   atomic.Int64 // queued bytes, including the worker's request until send returns
 	worker  sync.WaitGroup
 }
 
+// Count an empty request as one byte so a zero total means the worker is idle.
+func queuedRequestSize(data []byte) int64 {
+	return int64(max(1, len(data)))
+}
+
 func (q *pooledTxRequests) forward(ctx context.Context, data []byte) {
+	queuedBytes := q.bytes.Load()
+	if queuedBytes == 0 && q.limiter.Allow() {
+		q.send(bytes.Clone(data))
+		return
+	}
 	if q.pending == nil {
-		if q.limiter.Allow() {
-			q.send(bytes.Clone(data))
-			return
-		}
 		q.pending = make(chan []byte, pooledTxRequestsQueueSize)
 		q.worker.Go(func() { q.drain(ctx) })
 	}
-	// Only the peer reader enqueues, so an available slot stays free until the send.
-	if len(q.pending) == cap(q.pending) || q.bytes.Load()+int64(len(data)) > eth.ProtocolMaxMsgSize {
+	size := queuedRequestSize(data)
+	// Only the peer reader enqueues, so the worker can only free space before the send.
+	if len(q.pending) == cap(q.pending) || queuedBytes+size > eth.ProtocolMaxMsgSize {
 		return
 	}
-	q.bytes.Add(int64(len(data)))
+	q.bytes.Add(size)
 	q.pending <- bytes.Clone(data)
 }
 
@@ -509,7 +516,7 @@ func (q *pooledTxRequests) drain(ctx context.Context) {
 				return
 			}
 			q.send(data)
-			q.bytes.Add(-int64(len(data)))
+			q.bytes.Add(-queuedRequestSize(data))
 		}
 	}
 }
