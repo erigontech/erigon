@@ -42,8 +42,7 @@ func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint6
 	switch scope.Address() {
 	case params.BeaconRootsAddress, params.HistoryStorageAddress,
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
-		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
-		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract():
+		config.GetBuilderDepositContract(), config.GetBuilderExitContract():
 		return mdgas.MdGasCost{}, ErrWriteProtection
 	}
 	source := scope.peekAddress(evm)
