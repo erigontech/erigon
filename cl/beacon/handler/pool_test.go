@@ -710,6 +710,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 			t.Run("data after the value", func(t *testing.T) {
 				resp := post(slices.Concat(tc.body, []byte("x")))
 				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+				require.Contains(t, resp.Body.String(), "after top-level value")
 			})
 		})
 	}
