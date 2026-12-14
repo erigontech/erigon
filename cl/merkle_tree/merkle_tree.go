@@ -70,6 +70,9 @@ func (m *MerkleTree) SetComputeLeafFn(computeLeaf func(idx int, out []byte)) {
 func (m *MerkleTree) MarkLeafAsDirty(idx int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if idx >= m.leavesCount {
+		panic("merkle_tree: leaf index out of range")
+	}
 	m.dirtyLeaves[idx/64].Or(1 << (idx % 64))
 }
 
@@ -234,7 +237,6 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		other.limit = nil
 	}
 
-	// Ensure `other.layers` has enough capacity
 	requiredLayersLen := len(m.layers)
 	if cap(other.layers) < requiredLayersLen {
 		other.layers = make([][]byte, requiredLayersLen)

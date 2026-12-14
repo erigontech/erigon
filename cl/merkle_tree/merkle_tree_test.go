@@ -209,10 +209,27 @@ func TestMerkleTreeAppendAfterCopy(t *testing.T) {
 	}
 }
 
+func TestMerkleTreeMarkLeafOutOfRange(t *testing.T) {
+	tree := new(merkle_tree.MerkleTree)
+	tree.Initialize(5, merkle_tree.OptimalMaxTreeCacheDepth, func(_ int, out []byte) { clear(out) }, nil)
+	want := tree.ComputeRoot()
+
+	for _, idx := range []int{5, 10, 63, 64} {
+		require.Panics(t, func() { tree.MarkLeafAsDirty(idx) }, "leaf %d of 5", idx)
+	}
+
+	require.Equal(t, want, tree.ComputeRoot())
+	tree.AppendLeaf()
+	require.NotPanics(t, func() { tree.MarkLeafAsDirty(5) })
+}
+
 func TestMerkleTreeCopyHasNoSpareSpace(t *testing.T) {
 	const leaves = 1 << 16
 	tree := new(merkle_tree.MerkleTree)
-	tree.Initialize(leaves, merkle_tree.OptimalMaxTreeCacheDepth, func(idx int, out []byte) { out[0] = byte(idx) }, nil)
+	tree.Initialize(leaves, merkle_tree.OptimalMaxTreeCacheDepth, func(idx int, out []byte) {
+		clear(out)
+		out[0] = byte(idx)
+	}, nil)
 	want := tree.ComputeRoot()
 	copied := new(merkle_tree.MerkleTree)
 
