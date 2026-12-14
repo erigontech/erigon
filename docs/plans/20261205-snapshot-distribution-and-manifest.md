@@ -1033,6 +1033,14 @@ What is missing is narrower than it looked:
   (`Lookup.one_window_is_a_legal_disposition`); an extension may hold past what it offers. No new
   machine, no second lifecycle — the role's disposition parameterises the one that exists, the
   way the kind dispatch already parameterises its grouping.
+
+  **A private file falls out of this as an advertise horizon of zero** — held, readable here,
+  offered to nobody — with no state of its own. Which gives the acceptance criterion for the
+  whole shape: **deciding to publish later must be a configuration change, not a code change.**
+  Today it is a code change, because `LifecycleAdvertisable` means both things at once and
+  `GenerateV2` emits whatever carries a torrent hash, so there is no way to hold a file and not
+  offer it. That also makes the smallest useful red test: hold a role, advertise nothing, and
+  assert the published manifest omits it.
 - the read answer has to stop saying `absent`.
 
 **Where the code stands today**, surveyed for the five extension roles. The spec names four

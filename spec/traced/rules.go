@@ -162,6 +162,8 @@ const (
 	Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names                            Rule = "Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names"
 	Lookup_a_naming_read_off_the_name_ignores_residency                                      Rule = "Lookup.a_naming_read_off_the_name_ignores_residency"
 	Lookup_a_node_may_hold_past_what_it_offers                                               Rule = "Lookup.a_node_may_hold_past_what_it_offers"
+	Lookup_a_private_holding_is_an_advertise_horizon_of_zero                                 Rule = "Lookup.a_private_holding_is_an_advertise_horizon_of_zero"
+	Lookup_a_private_holding_still_reads                                                     Rule = "Lookup.a_private_holding_still_reads"
 	Lookup_a_settled_holding_still_covers                                                    Rule = "Lookup.a_settled_holding_still_covers"
 	Lookup_a_shared_feature_cannot_decide_the_tree                                           Rule = "Lookup.a_shared_feature_cannot_decide_the_tree"
 	Lookup_a_stale_holding_does_not_cover_itself                                             Rule = "Lookup.a_stale_holding_does_not_cover_itself"

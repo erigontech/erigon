@@ -215,6 +215,18 @@ a legal disposition — code that cannot tell the two apart is not wrong about a
 coordinate, it just cannot express the subset case — and a consumer reading an
 extension document sees the *advertise* window, never the hold window.
 
+A window of depth `w` covers the `w` coordinates nearest the tip, so **a
+private holding is an advertise horizon of zero**: held, readable here, offered
+to nobody. That needs no state of its own, because zero is the least value the
+offer window can take and it is inside any holding. It is also the reason the
+encoding matters — read the other way, a horizon of zero would publish the tip.
+
+**Deciding to publish later is then a configuration change, not a code change.**
+Raising the offer window is the same online operation as raising the holding
+one, and nothing about a role being private is compiled in. Raising it past the
+holding is a request to hold that depth, not an error: under the archive model
+a coordinate the node does not have is fetched.
+
 > **A node's own disposition is never evidence about the chain.**
 
 Whatever a node decides, a read of a role it does not hold answers `unreadable`.

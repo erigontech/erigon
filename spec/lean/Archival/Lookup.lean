@@ -414,8 +414,11 @@ structure Windows where
   /-- Offered to peers. -/
   advertise : Nat
 
-/-- A coordinate at depth `d` is inside a window of depth `w`. -/
-def within (w d : Nat) : Bool := d <= w
+/-- A coordinate at depth `d` is inside a window of depth `w`. A window of `w`
+    covers the `w` coordinates nearest the tip, so `0` covers none of them -
+    the encoding that lets a horizon of zero mean "offer nothing" rather than
+    "offer the tip". -/
+def within (w d : Nat) : Bool := d < w
 
 /-- **The offer sits inside the holding.** The boolean constraint read as
     depths: an advertised window reaching past the held one promises
@@ -441,9 +444,26 @@ theorem one_window_is_a_legal_disposition (n : Nat) :
 theorem an_offer_past_the_holding_has_an_unsatisfiable_depth (w : Windows)
     (h : w.hold < w.advertise) :
     ∃ d, within w.advertise d = true ∧ within w.hold d = false := by
-  refine ⟨w.advertise, ?_, ?_⟩
+  refine ⟨w.hold, ?_, ?_⟩
+  · simpa [within] using h
   · simp [within]
-  · simp [within]
-    exact h
+
+/-- **A private holding is an advertise horizon of zero.** Keeping a role for
+    this node's own reads while offering none of it needs no state of its own:
+    it is the least value the offer window can take, and it is within any
+    holding. -/
+theorem a_private_holding_is_an_advertise_horizon_of_zero (h : Nat) :
+    advertiseWithinHold { hold := h, advertise := 0 } ∧
+    ∀ d, within 0 d = false := by
+  refine ⟨Nat.zero_le h, ?_⟩
+  intro d
+  simp [within]
+
+/-- **Private still reads here.** A holding offered to nobody is still a
+    holding, so the read answer is unchanged by the offer window - which is
+    what distinguishes `advertise := 0` from not holding the role at all. -/
+theorem a_private_holding_still_reads :
+    readAnswer { produce := true, hold := true, advertise := false } =
+      Answer.value := rfl
 
 end Archival
