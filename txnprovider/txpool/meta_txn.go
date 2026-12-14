@@ -156,7 +156,7 @@ func frameExpiry(slot *TxnSlot) uint64 {
 
 // A deadline counts for eviction only within this many slots of the pending block.
 // A later one says little about the remaining value of a transaction.
-const frameExpiryWindowSlots = 12
+const frameExpiryWindowSlots = 2
 
 // closeExpiry returns minExpiry, or MaxUint64 when it is after expiryHorizon.
 func (mt *metaTxn) closeExpiry(expiryHorizon uint64) uint64 {
