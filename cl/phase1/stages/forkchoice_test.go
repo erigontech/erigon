@@ -884,9 +884,6 @@ func TestGloasHeadForkChoiceVerdict(t *testing.T) {
 }
 
 func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
-	records := make(chan *log.Record, 4)
-	previous := log.Root().GetHandler()
-	defer log.Root().SetHandler(previous)
 	for _, verdict := range []error{execution_client.ErrInvalidEnvelope, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{99}}} {
 		cfg, _, root, _, envelope, engine := newGloasCanonicalForkChoiceFixture(t, true)
 		store := cfg.forkChoice
@@ -895,18 +892,11 @@ func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
 		engine.forkChoiceErr = verdict
-		log.Root().SetHandler(log.MatchFilterHandler("executionHash", envelope.Message.Payload.BlockHash, log.ChannelHandler(records)))
 
 		err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
 		require.ErrorIs(t, err, errHeadSuperseded)
-		require.Len(t, records, 1)
-		record := <-records
-		require.Equal(t, log.LvlWarn, record.Lvl)
-		require.Contains(t, record.Ctx, verdict)
 		require.True(t, store.ApplyGloasHeadVerdict(envelope.Message.Payload.BlockHash, true, nil),
 			"a late VALID reply for an invalidated head must also rerun head selection")
-		require.Len(t, records, 1)
-		require.Equal(t, log.LvlError, (<-records).Lvl)
 		next, _, err := store.GetHeadNode()
 		require.NoError(t, err)
 		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)

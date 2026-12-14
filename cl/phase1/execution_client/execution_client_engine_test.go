@@ -267,72 +267,42 @@ func TestForkChoiceUpdateDoesNotCallEveryFailureATimeout(t *testing.T) {
 	require.NotErrorIs(t, err, ErrForkChoiceUpdateTimeout)
 }
 
-func TestForkChoiceUpdateRejectsMissingPayloadIDForPayloadBuild(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cc := &ExecutionClientEngine{
-		engine: &fcuEngineStub{response: &engine_types.ForkChoiceUpdatedResponse{
-			PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus},
-		}},
-		beaconCfg: &cfg,
-	}
-
-	id, _, err := cc.ForkChoiceUpdate(
-		t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.DenebVersion,
-	)
-
-	require.ErrorIs(t, err, ErrForkChoiceUpdateNoPayloadID)
-	require.Nil(t, id)
-}
-
-func TestGloasForkChoiceUpdateValidVerdict(t *testing.T) {
-	attributes := &engine_types.PayloadAttributes{}
+func TestForkChoiceUpdateHeadVerdictAndPayloadID(t *testing.T) {
+	build := &engine_types.PayloadAttributes{}
 	payloadID := engine_types.ConvertPayloadId(1)
+	syncing := &engine_types.ForkChoiceUpdatedResponse{
+		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus},
+	}
+	valid := &engine_types.ForkChoiceUpdatedResponse{
+		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
+	}
+	built := &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: valid.PayloadStatus, PayloadId: payloadID}
+
 	for _, tc := range []struct {
 		name       string
+		version    clparams.StateVersion
 		attributes *engine_types.PayloadAttributes
 		reply      *engine_types.ForkChoiceUpdatedResponse
 		wantValid  bool
 		wantID     []byte
 		wantErr    error
 	}{
-		{name: "missing build reply", attributes: attributes, wantErr: ErrForkChoiceUpdateNoPayloadID},
-		{
-			name: "valid head without a build",
-			reply: &engine_types.ForkChoiceUpdatedResponse{
-				PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
-			},
-			wantValid: true,
-		},
-		{
-			name:       "valid without a payload ID",
-			attributes: attributes,
-			reply: &engine_types.ForkChoiceUpdatedResponse{
-				PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
-			},
-			wantValid: true,
-			wantErr:   ErrForkChoiceUpdateNoPayloadID,
-		},
-		{
-			name:       "valid with a payload ID",
-			attributes: attributes,
-			reply: &engine_types.ForkChoiceUpdatedResponse{
-				PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
-				PayloadId:     payloadID,
-			},
-			wantValid: true,
-			wantID:    *payloadID,
-		},
+		{name: "syncing", version: clparams.DenebVersion, attributes: build, reply: syncing, wantErr: ErrForkChoiceUpdateNoPayloadID},
+		{name: "missing build reply", version: clparams.GloasVersion, attributes: build, wantErr: ErrForkChoiceUpdateNoPayloadID},
+		{name: "valid head without a build", version: clparams.GloasVersion, reply: valid, wantValid: true},
+		{name: "valid without a payload ID", version: clparams.GloasVersion, attributes: build, reply: valid, wantValid: true, wantErr: ErrForkChoiceUpdateNoPayloadID},
+		{name: "valid with a payload ID", version: clparams.GloasVersion, attributes: build, reply: built, wantValid: true, wantID: *payloadID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &ExecutionClientEngine{engine: &fcuEngineStub{response: tc.reply}}
-			id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, clparams.GloasVersion)
-			require.Equal(t, tc.wantValid, valid)
-			if tc.wantID == nil {
+			id, headValid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, tc.version)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantValid, headValid)
+			if tc.attributes == nil {
 				require.Empty(t, id)
 			} else {
 				require.Equal(t, tc.wantID, id)
 			}
-			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
 }
