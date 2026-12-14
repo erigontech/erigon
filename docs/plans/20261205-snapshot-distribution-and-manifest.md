@@ -1043,6 +1043,46 @@ What is missing is narrower than it looked:
   assert the published manifest omits it.
 - the read answer has to stop saying `absent`.
 
+**Where this leans: auxiliary types become pluggable.** Adding a data type should mean writing a
+producer and a consumer, not reasoning about the lifecycle — and the processes and tests around a
+new file type should be generated rather than hand-written per type. The generic side is carriage,
+validation, advertisement, the horizons, the manifest and the grant check; a type supplies only how
+its bytes are derived and how they are read.
+
+The producer end of that boundary already exists in Otto, which is where this is heading. Its
+`mapreduce.Runner` is an interface of `Identity()` and `Run(ctx, stdin, stdout)`, implemented by
+`Subprocess` and `Container`, so a map or reduce step is an out-of-process plugin fed Arrow on
+stdin; and its `schema` package states the boundary directly — "it imports no erigon package, so
+that a map built on it links none". `Identity()` is the deriver that `Provenance` names, and
+`PartialName(range, id)` already makes a partial's name carry its range and its transform identity,
+which is reproducibility by construction.
+
+What is missing is the erigon end: registering a type so a reduce output becomes a named, rooted,
+vouched, horizon-governed file the common lifecycle carries. (Otto is a separate branch and not
+merged into the reference, so this is the direction rather than a dependency.)
+
+**We write the lifecycle; the plugin writes producer and consumer.** And the instrument that
+exercises a lifecycle is the unwind — it stresses produce (boundary regen), hold (trim), advertise
+(withhold and re-advertise) and the read answer in one operation, which is why it is what the soak
+drives.
+
+By that measure the four indices have no lifecycle at all yet, rather than a faulty one. They are
+not in `AllDomains`, so no boundary step is regenerated for them, and they are explicitly excluded
+from the mode-B history gate:
+
+> Non-history files (block seg, tracesfrom/tracesto/logaddrs/logtopics) are never consulted by
+> either consumer and stay excluded.
+
+That reason is accurate today and expires the moment a consumer queries them — which is what an
+Otto operation over the index extension does. So writing their lifecycle means putting them through
+unwind, and the unwind legs the soak already runs are the test.
+
+**This is not a requirement for core files.** Core does not need to be pluggable — produce is
+implicit and the two horizons coincide. The reason our own auxiliary files matter is that they are
+the in-tree instance of the pluggable path: they let the whole flow be exercised before any
+third-party type exists. If `rcache` and the log and trace indices can travel the generic path, a
+new type can; if they cannot, no amount of plugin interface will help.
+
 **Where the code stands today**, surveyed for the five extension roles. The spec names four
 decisions (`LOOKUP.md` § Extension disposition); the code makes two of them, in subsystems that do
 not consult each other.
