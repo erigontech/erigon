@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/types"
@@ -64,4 +65,10 @@ func TestProposer(t *testing.T) {
 	require.Equal(t, h.genesis.Hash(), head.Hash(), "not committed")
 
 	require.Equal(t, *cc.FeeCollector, propose(common.Address{}).Coinbase())
+
+	p, err := sequencer.NewProposer(cc, sequencer.ProposerConfig{FeeRecipient: recipient}, h.follower, pool, log.New())
+	require.NoError(t, err)
+	l2 := cc.L2.(*config.L2Config)
+	require.Equal(t, deriver.HeaderInputs{Number: 1, ParentHash: h.genesis.Hash(), Time: h.genesis.Time + l2.BlockInterval, Coinbase: recipient, Extra: []byte{}, GasLimit: l2.BlockGasLimit},
+		p.Inputs(h.genesis), "the chain's next block")
 }

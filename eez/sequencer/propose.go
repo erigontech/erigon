@@ -52,7 +52,7 @@ type ProposerConfig struct {
 // the sequencer's signed head.
 type Proposer struct {
 	cfg         ProposerConfig
-	gasLimit    uint64
+	l2          *config.L2Config
 	beneficiary common.Address
 	chain       ProposeChain
 	pool        txnprovider.TxnProvider
@@ -66,7 +66,7 @@ func NewProposer(cc *chain.Config, cfg ProposerConfig, chain ProposeChain, pool 
 	if !ok {
 		return nil, fmt.Errorf("chain %s is not an EEZ chain", cc.ChainName)
 	}
-	return &Proposer{cfg: cfg, gasLimit: l2.BlockGasLimit, beneficiary: beneficiaryOf(cc, cfg.FeeRecipient), chain: chain, pool: pool, logger: logger}, nil
+	return &Proposer{cfg: cfg, l2: l2, beneficiary: beneficiaryOf(cc, cfg.FeeRecipient), chain: chain, pool: pool, logger: logger}, nil
 }
 
 // beneficiaryOf is fee recipient r of the blocks of the chain of cc, its fee
@@ -85,16 +85,24 @@ func (p *Proposer) Propose(ctx context.Context, parent *types.Header, ts uint64)
 	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
 		return nil, err
 	}
-	built, err := p.chain.Propose(ctx, deriver.HeaderInputs{
-		Number:     parent.Number.Uint64() + 1,
-		ParentHash: parent.Hash(),
-		Time:       ts,
-		Coinbase:   p.beneficiary,
-		Extra:      []byte{},
-		GasLimit:   p.gasLimit,
-	}, txs)
+	in := p.Inputs(parent)
+	in.Time = ts
+	built, err := p.chain.Propose(ctx, in, txs)
 	if err != nil {
 		return nil, err
 	}
 	return built.Block, nil
+}
+
+// Inputs returns the header inputs of the composer's block on parent, at
+// the chain's next timestamp.
+func (p *Proposer) Inputs(parent *types.Header) deriver.HeaderInputs {
+	return deriver.HeaderInputs{
+		Number:     parent.Number.Uint64() + 1,
+		ParentHash: parent.Hash(),
+		Time:       parent.Time + p.l2.BlockInterval,
+		Coinbase:   p.beneficiary,
+		Extra:      []byte{},
+		GasLimit:   p.l2.BlockGasLimit,
+	}
 }
