@@ -314,7 +314,7 @@ func (db *DB) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) (err e
 }
 
 func (tx *tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
-	panic("not implemented")
+	return nil
 }
 
 func (tx *tx) AggTx() any {
