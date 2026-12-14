@@ -446,14 +446,15 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 // chainTipGap is a chain-tip block that the ancestor lookup window does not link to fork choice. The first ForwardSync
 // part looks for its fork point; the later parts download the block's branch from there.
 type chainTipGap struct {
-	parent   common.Hash // the block's missing parent
-	slot     uint64      // the block's slot
-	peer     string      // the peer that served the block
-	need     common.Hash // the lowest unknown root on the block's branch while the fork point is searched
-	low      uint64      // the searched branch has no unknown block below need from this slot up
-	rest     uint64      // the first slot of the unanswered rest of the page below low; zero for a new page
-	forkSlot uint64      // the slot of the lowest unknown block on the branch; zero until it is found
-	next     uint64      // the first slot of the next download part
+	parent   common.Hash                          // the block's missing parent
+	slot     uint64                               // the block's slot
+	peer     string                               // the peer that served the block
+	need     common.Hash                          // the lowest unknown root on the block's branch while the fork point is searched
+	low      uint64                               // the searched branch has no unknown block below need from this slot up
+	rest     uint64                               // the first slot of the unanswered rest of the page below low; zero for a new page
+	page     map[common.Hash]*cltypes.BeaconBlock // the blocks answered so far for the page below low
+	forkSlot uint64                               // the slot of the lowest unknown block on the branch; zero until it is found
+	next     uint64                               // the first slot of the next download part
 }
 
 // chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after one ended without linking its block,
@@ -508,14 +509,16 @@ func endChainTipGap(cfg *Cfg, linked bool) {
 var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does not link to fork choice")
 
 // findChainTipGapForkPoint walks the gap's branch down from the block, one range page at a time, until a block's parent
-// is known to fork choice. Empty pages are skipped. A peer can answer with only the first blocks of a page, so a page
-// with blocks below the walked branch is asked again from the slot after its last block. A block in the slot right
-// below the branch is its parent on any chain, so if it is not gap.need, the peer is on another branch. It returns nil
-// without a fork point when ctx ends, so the next part continues.
+// is known to fork choice. A peer can answer with only the first blocks of a page, so the blocks of a page are kept and
+// the rest of the page is asked for, until the page holds gap.need, an answer is empty, or an answer reaches the top
+// of the page. Then the page is walked by parent roots. On a consistent chain every block of the page below the branch
+// is then on the walked part, so a block left over means the peer is on another branch. It returns nil without a fork
+// point when ctx ends, so the next part continues.
 func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) error {
 	floor := max(cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch, cfg.forkChoice.AnchorSlot())
 	for gap.low > floor {
-		start := max(gap.low-min(gap.low, maxChainTipRequestCount), floor, gap.rest)
+		pageStart := max(gap.low-min(gap.low, maxChainTipRequestCount), floor)
+		start := max(pageStart, gap.rest)
 		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, gap.peer, start, gap.low-start)
 		if ctx.Err() != nil {
 			return nil
@@ -523,32 +526,40 @@ func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) e
 		if err != nil {
 			return err
 		}
-		byRoot := make(map[common.Hash]*cltypes.BeaconBlock, len(blocks))
+		if gap.page == nil {
+			gap.page = make(map[common.Hash]*cltypes.BeaconBlock)
+		}
+		answered := start
 		for _, signed := range blocks {
+			if signed.Block.Slot < start || signed.Block.Slot >= gap.low {
+				continue
+			}
 			root, err := signed.Block.HashSSZ()
 			if err != nil {
 				return err
 			}
-			byRoot[root] = signed.Block
+			gap.page[root] = signed.Block
+			answered = max(answered, signed.Block.Slot+1)
 		}
-		for block, ok := byRoot[gap.need]; ok && block.Slot < gap.low; block, ok = byRoot[gap.need] {
+		if _, hasNeed := gap.page[gap.need]; !hasNeed && answered > start && answered < gap.low {
+			gap.rest = answered
+			continue
+		}
+		for block, ok := gap.page[gap.need]; ok; block, ok = gap.page[gap.need] {
+			delete(gap.page, gap.need)
 			gap.low = block.Slot
 			if _, known := cfg.forkChoice.GetHeader(block.ParentRoot); known {
 				gap.forkSlot = block.Slot
 				gap.next = block.Slot - 1
+				gap.page = nil
 				return nil
 			}
 			gap.need = block.ParentRoot
 		}
-		if len(blocks) == 0 || blocks[0].Block.Slot >= gap.low {
-			gap.low, gap.rest = start, 0
-			continue
+		for _, block := range gap.page {
+			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, block.Slot)
 		}
-		last := blocks[len(blocks)-1].Block.Slot
-		if last+1 >= gap.low {
-			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, last)
-		}
-		gap.rest = last + 1
+		gap.low, gap.rest = pageStart, 0
 	}
 	return errChainTipGapNotLinked
 }

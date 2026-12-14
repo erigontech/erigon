@@ -3276,6 +3276,56 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 	})
 }
 
+// The fork point search keeps the blocks of a page across partial answers, so on a dense branch it sends about one
+// request per block.
+func TestForwardSyncFindsTheForkPointOfADenseBranchInLinearRequests(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	const tipSlot = 160
+	slot := uint64(tipSlot)
+	f.pinCurrentSlot(&slot)
+	f.tickTo(tipSlot)
+	var branch []*cltypes.SignedBeaconBlock
+	parent := f.parent
+	for s := f.parent.Block.Slot + 1; s < tipSlot; s++ {
+		block, _ := f.child(parent, s)
+		branch = append(branch, block)
+		parent = block
+	}
+	tip, _ := f.child(parent, tipSlot)
+	recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
+	gap := f.cfg.chainTipGap
+	require.NotNil(t, gap)
+	f.sentinel.serve = servingChain(1, branch...)
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	pages := (tipSlot-int(f.parent.Block.Slot))/maxChainTipRequestCount + 1
+	require.LessOrEqual(t, len(f.sentinel.requests), len(branch)+pages)
+}
+
+// A block outside the requested range does not count as an answer, so a peer that repeats one cannot keep the search
+// going.
+func TestForwardSyncEndsAGapWhosePeerAnswersOutsideTheRange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		tip, ancestors := f.gapBelowTheLookupWindow()
+		slot := tip.Block.Slot
+		f.pinCurrentSlot(&slot)
+		f.tickTo(slot)
+		f.process(slot, make(map[common.Hash]error), tip)
+		require.True(t, gapPartSelected(t, f.cfg))
+		f.cfg.chainTipGapPartPending = true
+		f.sentinel.serve = func(int, uint64, uint64) []*cltypes.SignedBeaconBlock { return ancestors[:1] }
+
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+		require.Nil(t, f.cfg.chainTipGap)
+	})
+}
+
 // A block in the slot right below the walked branch that is not the missing parent is on another branch.
 func TestForwardSyncEndsAGapWhosePeerServesABlockRightBelowTheBranch(t *testing.T) {
 	f := newAncestorLookupFixture(t)
