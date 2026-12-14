@@ -307,21 +307,41 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	require.NoError(t, err)
 
 	lowerCode := accounts.NewCode([]byte{0x60, 0x00})
-	vm.WriteCode(addr, Version{TxIndex: 1}, lowerCode, true)
+	vm.WriteCode(addr, Version{TxIndex: ts.TxIndex() - 1}, lowerCode, true)
 	reader.account.CodeHash, reader.code = lowerCode.Hash, lowerCode.Bytes
 
-	got, err := ts.ResolveCode(addr, false)
-	require.NoError(t, err)
-	require.Equal(t, lowerCode, got)
+	for range 2 {
+		got, err := ts.ResolveCode(addr, false)
+		require.NoError(t, err)
+		require.Equal(t, lowerCode, got)
+	}
+	require.Equal(t, 1, reader.fullReads)
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
 
 	retry := NewWithVersionMap(reader, vm).WithTxContext(ts.BlockNumber(), ts.TxIndex())
 	t.Cleanup(retry.Close)
 	retry.SetVersion(1)
-	got, err = retry.ResolveCode(addr, false)
+	got, err := retry.ResolveCode(addr, false)
 	require.NoError(t, err)
 	require.Equal(t, lowerCode, got)
 	require.Equal(t, VersionValid, vm.ValidateReadSet(retry.TxIndex(), retry.Reads(), validateEqualVersion, false, ""))
+}
+
+// A lower transaction's code write that never reaches the backing state does not change the read.
+func TestCodeSegment_WithdrawnLowerTxCodeWriteKeepsTheRead(t *testing.T) {
+	vm := NewVersionMap(nil)
+	ts, _, addr, code := newSegmentRead(t, vm)
+	_, err := segmentOf(ts, addr, 5)
+	require.NoError(t, err)
+
+	lower := Version{TxIndex: ts.TxIndex() - 1}
+	vm.WriteCode(addr, lower, accounts.NewCode([]byte{0x60, 0x00}), true)
+	got, err := ts.ResolveCode(addr, false)
+	require.NoError(t, err)
+	require.Equal(t, accounts.NewCode(code), got)
+
+	vm.DropWrite(addr, CodePath, accounts.NilKey, lower)
+	require.Equal(t, VersionValid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
 }
 
 func TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead(t *testing.T) {
