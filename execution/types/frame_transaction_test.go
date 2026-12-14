@@ -112,6 +112,7 @@ func TestFrameTransactionInvalidNonceFields(t *testing.T) {
 			var bare bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&bare))
 			require.Equal(t, encoded, bare.Bytes())
+			require.Equal(t, crypto.Keccak256Hash(encoded), tx.SigningHash(nil))
 			require.ErrorContains(t, tx.Validate(), tc.wantErr)
 
 			wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
@@ -480,21 +481,31 @@ func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
 }
 
 func TestFrameProofHashesWithShortHeader(t *testing.T) {
-	frame := Frame{Mode: FrameProof, Data: bytes.Repeat([]byte{1}, FrameProofHeaderSize-1)}
+	checkFrameProofHashes(t, FrameProofHeaderSize-1, rlp.RawValue{0xc0}, "PROOF requires")
+}
+
+func TestFrameProofHashesWithNonceKeys(t *testing.T) {
+	checkFrameProofHashes(t, FrameProofHeaderSize, rlp.RawValue{0xc2, 1, 2}, "nonce keys must be empty")
+}
+
+func checkFrameProofHashes(t *testing.T, headerSize int, keys rlp.RawValue, wantErr string) {
+	t.Helper()
+	frame := Frame{Mode: FrameProof, Data: bytes.Repeat([]byte{1}, headerSize)}
 	tx := FrameTransaction{Frames: []Frame{frame}}
+	require.NoError(t, rlp.DecodeBytes(keys, &tx.NonceKeys))
 
 	// The signing hash commits to [claim, 0]. The transaction ID still
 	// includes the digest of the empty witness.
 	claimAndLength := []any{frame.Data, uint64(0)}
 	elided := []any{frame.Mode, frame.Flags, frame.Target, frame.Limits, &frame.Value, claimAndLength}
 	signingHash := prefixedRlpHash(FrameTxType, []any{
-		&tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, []any{elided}, &tx.Fees, tx.BlobVersionedHashes,
+		&tx.ChainID, keys, tx.Nonce, tx.SenderAddress, []any{elided}, &tx.Fees, tx.BlobVersionedHashes,
 	})
 	emptyDigest := crypto.Keccak256Hash(nil)
 	witnessHash := crypto.Keccak256Hash(emptyDigest[:])
 	require.Equal(t, signingHash, tx.SigningHash(nil))
 	require.Equal(t, prefixedRlpHash(FrameTxType, []common.Hash{signingHash, witnessHash}), tx.Hash())
-	require.ErrorContains(t, tx.Validate(), "PROOF requires")
+	require.ErrorContains(t, tx.Validate(), wantErr)
 }
 
 func TestFrameProofHashVectors(t *testing.T) {
@@ -569,12 +580,24 @@ func TestFrameTransactionSenderDoesNotValidateSignatures(t *testing.T) {
 
 func TestFrameNonceKeysJSON(t *testing.T) {
 	var keys FrameNonceKeys
-	require.NoError(t, rlp.DecodeBytes([]byte{0xc1, 1}, &keys))
-	_, err := json.Marshal(keys)
-	require.ErrorIs(t, err, errFrameNonceKeys)
-	_, err = jsonstream.Marshal(keys)
-	require.ErrorIs(t, err, errFrameNonceKeys)
+	for _, tc := range []struct {
+		encoded []byte
+		want    string
+	}{
+		{[]byte{0xc0}, `[]`},
+		{[]byte{0xc4, 0x80, 0x81, 0x80, 0xc0}, `["0x80","0x8180","0xc0"]`},
+		{[]byte{0xc1, 0x82}, `["0x82"]`}, // truncated item inside a complete list
+	} {
+		require.NoError(t, rlp.DecodeBytes(tc.encoded, &keys))
+		out, err := json.Marshal(keys)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, string(out))
+		fast, err := jsonstream.Marshal(keys)
+		require.NoError(t, err)
+		require.Equal(t, out, fast)
+	}
 
+	require.Error(t, json.Unmarshal([]byte(`["0x01"]`), &keys))
 	require.NoError(t, json.Unmarshal([]byte("[]"), &keys))
 	require.Equal(t, FrameNonceKeys{}, keys)
 }
