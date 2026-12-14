@@ -502,6 +502,18 @@ check-kurtosis:
 test-kurtosis-setup:
 	@bash .github/actions/setup-kurtosis/setup.test.sh
 
+.PHONY: test-reorg-devnet-driver
+test-reorg-devnet-driver:
+	python3 -m unittest tools/test_reorg_devnet_test.py
+
+## test-reorg-devnet:               move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
+.PHONY: test-reorg-devnet
+test-reorg-devnet: export KURTOSIS ?= kurtosis
+test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
+test-reorg-devnet:
+	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
+	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
+
 kurtosis-pectra-assertoor:	check-kurtosis
 	@$(call run-kurtosis-assertoor,".github/workflows/kurtosis/pectra.io")
 
