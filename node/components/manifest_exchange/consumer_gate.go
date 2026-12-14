@@ -85,6 +85,27 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 	}, nil
 }
 
+// spec:Quorum.the_catalogue_must_not_narrow_the_offer
+//
+// transitionalOffer is the entries an advertisement holds out of the quorum
+// count: what the fetch surface names minus what the counting surface does.
+// They stay out of the count so the swarm does not latch onto a shape a retire
+// supersedes, which is the same reason the count cannot decide whether they may
+// be fetched.
+func transitionalOffer(adv *downloader.ChainTomlV2) snapcfg.PreverifiedItems {
+	counted := make(map[string]struct{})
+	for _, it := range downloader.ChainTomlV2ToCanonicalItems(adv) {
+		counted[it.Name] = struct{}{}
+	}
+	var out snapcfg.PreverifiedItems
+	for _, it := range downloader.ChainTomlV2ToItems(adv) {
+		if _, ok := counted[it.Name]; !ok {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // spec:Quorum.offer_does_not_confer_quorum
 // CanonicalValidator filters each peer manifest to its entries the ledger holds canonical, after
 // counting it as a vote when its issuer was verified. A manifest with nothing canonical is
@@ -96,24 +117,31 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 func CanonicalValidator(view *snapshotsync.CanonicalView, inv *snapshotinv.Inventory, logger log.Logger) func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
 	return func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
 		advItems := downloader.ChainTomlV2ToItems(adv)
+		var transitional snapcfg.PreverifiedItems
 		if len(issuer) > 0 {
+			// The transitional exemption below follows from being held out of the count, so it
+			// belongs to an issuer whose vote would have been counted and to no other.
+			transitional = transitionalOffer(adv)
 			// Quorum accumulates only on non-transitional entries — jagged-step files from a
 			// fork-from non-aligned cut (PendingReplacement=true) must not lock the swarm onto a
 			// shape that a subsequent retire will supersede.
 			view.Observe(issuer, downloader.ChainTomlV2ToCanonicalItems(adv), time.Now())
 		}
 		validItems := snapshotsync.ValidateAdvertisement(advItems, []snapcfg.PreverifiedItems{view.Canonical()})
-		if dropped := len(advItems) - len(validItems); dropped > 0 {
-			seen, required := view.Quorum()
-			logger.Info("[canonical-view] peer advertisement filtered",
-				"kept", len(validItems), "dropped", dropped, "issuers", seen, "quorum", required)
-		}
-		if len(validItems) == 0 {
-			return nil
-		}
 		validSet := make(map[string]string, len(validItems))
 		for _, it := range validItems {
 			validSet[it.Name] = it.Hash
+		}
+		for _, it := range transitional {
+			validSet[it.Name] = it.Hash
+		}
+		if dropped := len(advItems) - len(validSet); dropped > 0 {
+			seen, required := view.Quorum()
+			logger.Info("[canonical-view] peer advertisement filtered",
+				"kept", len(validSet), "dropped", dropped, "issuers", seen, "quorum", required)
+		}
+		if len(validItems) == 0 {
+			return nil
 		}
 		filtered := filterManifest(adv, validSet)
 		if refused := filtered.RefuseUnattested(inv); len(refused) > 0 {

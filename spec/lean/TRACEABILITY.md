@@ -298,6 +298,7 @@ worth more than mapping further `Quorum` rows.
 | `Quorum.hasQuorum` | `AVAILABILITY.md` § Availability is a different axis | `db/snapshotsync/canonical_view.go` `CanonicalView.IsCanonical` | storage flow canonical oracle | **full** |
 | `Quorum.demote` | `AVAILABILITY.md` § Availability is a different axis | `db/snapshotsync/canonical_view.go` `CanonicalView.Demote` | unwind path | **full** |
 | `Quorum.offer_does_not_confer_quorum` | `AVAILABILITY.md` § Nodes are partial | `node/components/manifest_exchange/consumer_gate.go` `CanonicalValidator` | `Provider.SetCanonicalValidator` ← `node/eth/backend.go` | **partial** |
+| `Quorum.OfferEntry`, `Quorum.hasQuorumB`, `Quorum.votedFor`, `Quorum.keepCanonical`, `Quorum.offerFetchable`, `Quorum.a_transitional_entry_is_not_voted_for`, `Quorum.the_catalogue_must_not_narrow_the_offer`, `Quorum.fetchable_still_refuses_an_unvouched_entry`, `Quorum.a_canonical_entry_survives_either_filter`, `Quorum.offerFetchableFrom`, `Quorum.a_transitional_entry_needs_a_verified_issuer` | `AVAILABILITY.md` § The catalogue does not narrow the offer | `node/components/manifest_exchange/consumer_gate.go` `transitionalOffer`, `CanonicalValidator` | `Provider.SetCanonicalValidator` ← `node/eth/backend.go` | **full** |
 | `Quorum.mayAdvertise` | `AVAILABILITY.md` § Nodes are partial | `db/downloader/chaintoml_v2_servable_filter.go` `FilterManifestByServable` | publish round | **full** |
 
 `offer_does_not_confer_quorum` is **partial**, not full, and the demotion is the

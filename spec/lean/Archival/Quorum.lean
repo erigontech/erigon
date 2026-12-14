@@ -189,6 +189,91 @@ theorem offer_does_not_confer_quorum
   split_vote_promotes_nothing l b hshort
 
 
+/-! ## 4b. The catalogue does not narrow the offer
+
+  The converse of the separation above, and the one a consumer gets wrong. A
+  transitional entry is kept out of the count on purpose; a filter that reads
+  the count then erases it, and the two policies compose to withholding. -/
+
+/-- An entry of a peer's offer: the binding it names, and whether its issuer
+    marked it transitional — a shape a later retire supersedes. -/
+structure OfferEntry where
+  binding      : Binding
+  transitional : Bool
+  deriving DecidableEq, Repr
+
+/-- Quorum as a decision, so a filter can read it. -/
+def hasQuorumB (l : Ledger) (b : Binding) : Bool := decide (l.floor ≤ l.tally b)
+
+/-- What an offer counts as a vote for: its settled entries only. A transitional
+    entry must not lock the swarm onto a shape a retire will supersede. -/
+def votedFor (es : List OfferEntry) : List Binding :=
+  (es.filter (fun e => !e.transitional)).map (·.binding)
+
+/-- The offer narrowed to what the catalogue already holds canonical. -/
+def keepCanonical (l : Ledger) (es : List OfferEntry) : List OfferEntry :=
+  es.filter (fun e => hasQuorumB l e.binding)
+
+/-- The offer narrowed to what this node may fetch: canonical, or transitional
+    and so never a candidate for the count in the first place. -/
+def offerFetchable (l : Ledger) (es : List OfferEntry) : List OfferEntry :=
+  es.filter (fun e => e.transitional || hasQuorumB l e.binding)
+
+/-- A transitional entry is not in the vote. -/
+theorem a_transitional_entry_is_not_voted_for (e : OfferEntry)
+    (h : e.transitional = true) : votedFor [e] = [] := by
+  simp [votedFor, h]
+
+/-- **Keeping an entry out of the count and then filtering by the count
+    withholds it.** The exclusion is deliberate and right; the filter is the
+    error. Read together they erase from the offer exactly what was kept out of
+    the count, so the node refuses a fetch no peer ever declined. -/
+theorem the_catalogue_must_not_narrow_the_offer
+    (l : Ledger) (e : OfferEntry)
+    (htrans : e.transitional = true)
+    (hshort : hasQuorumB l e.binding = false) :
+    votedFor [e] = [] ∧ keepCanonical l [e] = [] ∧ offerFetchable l [e] = [e] := by
+  refine ⟨by simp [votedFor, htrans], ?_, ?_⟩
+  · simp [keepCanonical, hshort]
+  · simp [offerFetchable, htrans]
+
+/-- **The wider filter still refuses an entry nobody vouched.** A settled entry
+    short of the floor is dropped either way, so keeping transitional entries
+    offerFetchable is not a general opening of the gate. -/
+theorem fetchable_still_refuses_an_unvouched_entry
+    (l : Ledger) (e : OfferEntry)
+    (hsettled : e.transitional = false)
+    (hshort : hasQuorumB l e.binding = false) :
+    offerFetchable l [e] = [] := by
+  simp [offerFetchable, hsettled, hshort]
+
+/-- **A canonical entry is kept either way.** The fix changes one class of
+    entry, so nothing already accepted turns on it. -/
+theorem a_canonical_entry_survives_either_filter
+    (l : Ledger) (e : OfferEntry) (hq : hasQuorumB l e.binding = true) :
+    keepCanonical l [e] = [e] ∧ offerFetchable l [e] = [e] :=
+  ⟨by simp [keepCanonical, hq], by simp [offerFetchable, hq]⟩
+
+/-- The offer narrowed by a node that also weighs who is speaking: an offer
+    whose issuer it could not verify is held to the catalogue alone. -/
+def offerFetchableFrom (verified : Bool) (l : Ledger) (es : List OfferEntry) :
+    List OfferEntry :=
+  if verified then offerFetchable l es else keepCanonical l es
+
+/-- **An unverified offer gets no route around the count it cannot cast.** The
+    transitional exemption follows from being held out of the count, so it
+    belongs to an issuer whose vote would have been counted and to no other --
+    otherwise the flag is a way past the catalogue rather than a consequence of
+    it. -/
+theorem a_transitional_entry_needs_a_verified_issuer
+    (l : Ledger) (e : OfferEntry)
+    (htrans : e.transitional = true)
+    (hshort : hasQuorumB l e.binding = false) :
+    offerFetchableFrom true l [e] = [e] ∧ offerFetchableFrom false l [e] = [] := by
+  constructor
+  · simp [offerFetchableFrom, offerFetchable, htrans]
+  · simp [offerFetchableFrom, keepCanonical, hshort]
+
 /-! ## 5. Quorum changes: growth, shrinkage, and the barrier
 
   The issuer population is not fixed. Operators join and leave, so the

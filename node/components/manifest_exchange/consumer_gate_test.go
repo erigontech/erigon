@@ -33,6 +33,8 @@ import (
 const (
 	pinnedSeg  = "v1.1-000000-000500-headers.seg"
 	offeredSeg = "v1.1-000500-001000-headers.seg"
+
+	jaggedHistory = "history/v2.1-accounts.397-400.v"
 )
 
 func advertising(segs ...string) *downloader.ChainTomlV2 {
@@ -109,6 +111,63 @@ func TestCanonicalValidatorRefusesAnUnattestedEntryWithoutDroppingTheVote(t *tes
 	require.Empty(t, got.Domains["accounts"].Files,
 		"accounts requires a vouching and the entry declares none")
 	require.Len(t, got.Blocks, 1, "headers asked for no vouching")
+}
+
+// A transitional entry is held out of the count on purpose, so the filter that
+// reads the count must not then erase it — the two policies would compose to
+// withholding bytes a peer is seeding and advertising.
+func TestCanonicalValidatorKeepsATransitionalEntryItDidNotVoteFor(t *testing.T) {
+	view := pinnedView(1)
+	adv := advertising(pinnedSeg)
+	adv.Domains["accounts"].Files = append(adv.Domains["accounts"].Files,
+		downloader.DomainFileEntry{
+			Name:               jaggedHistory,
+			Range:              [2]uint64{397, 400},
+			Kind:               "history",
+			Hash:               "j1",
+			PendingReplacement: true,
+		})
+
+	got := CanonicalValidator(view, snapshotinv.NewInventory(), log.New())([]byte("issuer-1"), adv)
+
+	require.NotNil(t, got)
+	require.False(t, view.IsCanonical(jaggedHistory, "j1"),
+		"a transitional shape must not accumulate quorum")
+
+	var names []string
+	for _, f := range got.Domains["accounts"].Files {
+		names = append(names, f.Name)
+	}
+	require.Contains(t, names, jaggedHistory,
+		"kept out of the count, so the count must not decide whether it can be fetched")
+}
+
+// The transitional exemption follows from being held out of the count, so it
+// belongs to an issuer whose vote would have been counted. Otherwise the flag
+// is a way past the catalogue rather than a consequence of it.
+func TestCanonicalValidatorRefusesATransitionalEntryFromAnUnverifiedIssuer(t *testing.T) {
+	adv := advertising(pinnedSeg)
+	adv.Domains["accounts"].Files = append(adv.Domains["accounts"].Files,
+		downloader.DomainFileEntry{
+			Name:               jaggedHistory,
+			Range:              [2]uint64{397, 400},
+			Kind:               "history",
+			Hash:               "j1",
+			PendingReplacement: true,
+		})
+
+	got := CanonicalValidator(pinnedView(1), snapshotinv.NewInventory(), log.New())(nil, adv)
+
+	require.NotNil(t, got)
+	for _, dm := range got.Domains {
+		if dm == nil {
+			continue
+		}
+		for _, f := range dm.Files {
+			require.NotEqual(t, jaggedHistory, f.Name,
+				"an unverified offer casts no vote, so it gets no route around one")
+		}
+	}
 }
 
 func TestTrustConfigForRefusesNoRoot(t *testing.T) {

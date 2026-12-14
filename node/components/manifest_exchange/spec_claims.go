@@ -44,10 +44,24 @@ var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_usable
+var _ = traced.Quorum_OfferEntry
+var _ = traced.Quorum_a_canonical_entry_survives_either_filter
+var _ = traced.Quorum_a_transitional_entry_is_not_voted_for
+var _ = traced.Quorum_a_transitional_entry_needs_a_verified_issuer
+var _ = traced.Quorum_fetchable_still_refuses_an_unvouched_entry
+var _ = traced.Quorum_hasQuorumB
+var _ = traced.Quorum_keepCanonical
+var _ = traced.Quorum_offerFetchable
+var _ = traced.Quorum_offerFetchableFrom
 var _ = traced.Quorum_offer_does_not_confer_quorum
+var _ = traced.Quorum_the_catalogue_must_not_narrow_the_offer
+var _ = traced.Quorum_votedFor
 
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable, Quorum.offer_does_not_confer_quorum
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable, Quorum.OfferEntry, Quorum.a_canonical_entry_survives_either_filter, Quorum.a_transitional_entry_is_not_voted_for, Quorum.a_transitional_entry_needs_a_verified_issuer, Quorum.fetchable_still_refuses_an_unvouched_entry, Quorum.hasQuorumB, Quorum.keepCanonical, Quorum.offerFetchable, Quorum.offerFetchableFrom, Quorum.offer_does_not_confer_quorum, Quorum.the_catalogue_must_not_narrow_the_offer, Quorum.votedFor
 var _ = CanonicalValidator
+
+// Quorum.OfferEntry, Quorum.a_canonical_entry_survives_either_filter, Quorum.a_transitional_entry_is_not_voted_for, Quorum.a_transitional_entry_needs_a_verified_issuer, Quorum.fetchable_still_refuses_an_unvouched_entry, Quorum.hasQuorumB, Quorum.keepCanonical, Quorum.offerFetchable, Quorum.offerFetchableFrom, Quorum.the_catalogue_must_not_narrow_the_offer, Quorum.votedFor
+var _ = transitionalOffer
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
 var _ = v2ToPeerManifest

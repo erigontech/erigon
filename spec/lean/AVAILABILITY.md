@@ -76,6 +76,26 @@ denominator a function of who you had met. The lesson transfers: the population
 you measure against is agreed or configured, and reachability is evidence about
 it rather than the definition of it.
 
+### The catalogue does not narrow the offer
+
+The independence has a second direction, and it is the one a consumer gets
+wrong. An offer not conferring quorum keeps a node from voting itself
+canonical; the converse keeps the catalogue from deciding what a node may
+fetch. A peer's offer is evidence about bytes, and filtering it down to what
+the quorum already agreed answers a question nobody asked.
+
+An entry deliberately kept out of the count makes the error concrete. A
+transitional entry -- a jagged-step shape a later retire supersedes -- is
+excluded from the vote so the swarm does not latch onto a shape that is about
+to be replaced. That exclusion is right. But a filter that then narrows the
+offer to canonical entries erases exactly what the exclusion held back, and the
+two policies compose to withholding: the node refuses a fetch no peer declined,
+for bytes a peer is seeding and advertising.
+
+The fix is to filter the offer on what the node may fetch, not on what the
+swarm has agreed. Canonical or transitional is fetchable; a settled entry short
+of the floor stays refused, so the gate does not widen for anything else.
+
 ## Which population a count is measured against
 
 The denominator is a **granted role, pinned to an era**. Both halves are

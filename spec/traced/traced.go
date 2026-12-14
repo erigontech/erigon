@@ -1288,7 +1288,7 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 	},
 }
 
-// ManifestexchangeCanonicalValidator is the recorded translation of 10
+// ManifestexchangeCanonicalValidator is the recorded translation of 21
 // rules into node/components/manifest_exchange/consumer_gate.go,
 // CanonicalValidator.
 //
@@ -1302,15 +1302,26 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 //   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
 //   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//   - Quorum.OfferEntry, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_canonical_entry_survives_either_filter, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_transitional_entry_is_not_voted_for, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_transitional_entry_needs_a_verified_issuer, in spec/lean/Archival/Quorum.lean
+//   - Quorum.fetchable_still_refuses_an_unvouched_entry, in spec/lean/Archival/Quorum.lean
+//   - Quorum.hasQuorumB, in spec/lean/Archival/Quorum.lean
+//   - Quorum.keepCanonical, in spec/lean/Archival/Quorum.lean
+//   - Quorum.offerFetchable, in spec/lean/Archival/Quorum.lean
+//   - Quorum.offerFetchableFrom, in spec/lean/Archival/Quorum.lean
 //   - Quorum.offer_does_not_confer_quorum, in spec/lean/Archival/Quorum.lean
+//   - Quorum.the_catalogue_must_not_narrow_the_offer, in spec/lean/Archival/Quorum.lean
+//   - Quorum.votedFor, in spec/lean/Archival/Quorum.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/manifest_exchange.CanonicalValidator].
 //
-// Code hash 2eb485a5c425501a; a test runs it.
+// Code hash faf3e0b69544db2c; a test runs it.
 var ManifestexchangeCanonicalValidator = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "CanonicalValidator",
-	Hash:     "2eb485a5c425501a",
+	Hash:     "faf3e0b69544db2c",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
@@ -1322,7 +1333,56 @@ var ManifestexchangeCanonicalValidator = Translation{
 		Lookup_no_policy_accepts_broken_integrity,
 		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
 		Lookup_usable,
+		Quorum_OfferEntry,
+		Quorum_a_canonical_entry_survives_either_filter,
+		Quorum_a_transitional_entry_is_not_voted_for,
+		Quorum_a_transitional_entry_needs_a_verified_issuer,
+		Quorum_fetchable_still_refuses_an_unvouched_entry,
+		Quorum_hasQuorumB,
+		Quorum_keepCanonical,
+		Quorum_offerFetchable,
+		Quorum_offerFetchableFrom,
 		Quorum_offer_does_not_confer_quorum,
+		Quorum_the_catalogue_must_not_narrow_the_offer,
+		Quorum_votedFor,
+	},
+}
+
+// ManifestexchangeTransitionalOffer is the recorded translation of 11 rules
+// into node/components/manifest_exchange/consumer_gate.go,
+// transitionalOffer.
+//
+// Rules carried:
+//   - Quorum.OfferEntry, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_canonical_entry_survives_either_filter, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_transitional_entry_is_not_voted_for, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_transitional_entry_needs_a_verified_issuer, in spec/lean/Archival/Quorum.lean
+//   - Quorum.fetchable_still_refuses_an_unvouched_entry, in spec/lean/Archival/Quorum.lean
+//   - Quorum.hasQuorumB, in spec/lean/Archival/Quorum.lean
+//   - Quorum.keepCanonical, in spec/lean/Archival/Quorum.lean
+//   - Quorum.offerFetchable, in spec/lean/Archival/Quorum.lean
+//   - Quorum.offerFetchableFrom, in spec/lean/Archival/Quorum.lean
+//   - Quorum.the_catalogue_must_not_narrow_the_offer, in spec/lean/Archival/Quorum.lean
+//   - Quorum.votedFor, in spec/lean/Archival/Quorum.lean
+//
+// Code hash 6096c6ef4f582ac9; a test runs it.
+var ManifestexchangeTransitionalOffer = Translation{
+	File:     "node/components/manifest_exchange/consumer_gate.go",
+	Decl:     "transitionalOffer",
+	Hash:     "6096c6ef4f582ac9",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Quorum_OfferEntry,
+		Quorum_a_canonical_entry_survives_either_filter,
+		Quorum_a_transitional_entry_is_not_voted_for,
+		Quorum_a_transitional_entry_needs_a_verified_issuer,
+		Quorum_fetchable_still_refuses_an_unvouched_entry,
+		Quorum_hasQuorumB,
+		Quorum_keepCanonical,
+		Quorum_offerFetchable,
+		Quorum_offerFetchableFrom,
+		Quorum_the_catalogue_must_not_narrow_the_offer,
+		Quorum_votedFor,
 	},
 }
 
