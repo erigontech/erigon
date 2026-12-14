@@ -68,10 +68,10 @@ func TestBenchOtsGetBlockTransactionsAdvancesAfterRecordedDifference(t *testing.
 }
 
 func TestBenchOtsGetBlockTransactionsReturnsErigonErrors(t *testing.T) {
-	for _, tc := range []struct{ name, body string }{
-		{"rpc error", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"failed"}}`},
-		{"null result", `{"jsonrpc":"2.0","id":1,"result":null}`},
-		{"no full block", `{"jsonrpc":"2.0","id":1,"result":{}}`},
+	for _, tc := range []struct{ name, body, want string }{
+		{"rpc error", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"failed"}}`, "(Erigon): -32000 failed"},
+		{"null result", `{"jsonrpc":"2.0","id":1,"result":null}`, "missing transactions of block (Erigon) 1"},
+		{"no full block", `{"jsonrpc":"2.0","id":1,"result":{}}`, "missing transactions of block (Erigon) 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			erigon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -79,11 +79,9 @@ func TestBenchOtsGetBlockTransactionsReturnsErigonErrors(t *testing.T) {
 			}))
 			defer erigon.Close()
 
-			var err error
 			require.NotPanics(t, func() {
-				err = BenchOtsGetBlockTransactions(erigon.URL, "", true, false, 1, 1, "", "")
+				require.ErrorContains(t, BenchOtsGetBlockTransactions(erigon.URL, "", true, false, 1, 1, "", ""), tc.want)
 			})
-			require.ErrorContains(t, err, "(Erigon)")
 		})
 	}
 }
