@@ -182,13 +182,13 @@ func TestErc7562TracerTracedBytes(t *testing.T) {
 		{"ignored opcode", func() { opcode(vm.PUSH1, nil, nil) }, 0},
 		{"new slot read", func() { opcode(vm.SLOAD, nil, nil, 1) }, usedOpcodeSize + 8*2*slotSize},
 		{"same slot read", func() { opcode(vm.SLOAD, nil, nil, 1) }, 0},
-		{"new slot write", func() { opcode(vm.SSTORE, nil, nil, 0, 2) }, usedOpcodeSize + 8*slotSize},
+		{"new slot write", func() { opcode(vm.SSTORE, nil, nil, 0, 2) }, usedOpcodeSize + 8*countedSlotSize},
 		{"same slot write", func() { opcode(vm.SSTORE, nil, nil, 0, 2) }, 0},
 		{"read of a written slot", func() { opcode(vm.SLOAD, nil, nil, 2) }, 0},
-		{"new transient read", func() { opcode(vm.TLOAD, nil, nil, 1) }, usedOpcodeSize + 8*slotSize},
+		{"new transient read", func() { opcode(vm.TLOAD, nil, nil, 1) }, usedOpcodeSize + 8*countedSlotSize},
 		{"same transient read", func() { opcode(vm.TLOAD, nil, nil, 1) }, 0},
-		{"new transient write", func() { opcode(vm.TSTORE, nil, nil, 0, 1) }, usedOpcodeSize + 8*slotSize},
-		{"second transient write", func() { opcode(vm.TSTORE, nil, nil, 0, 2) }, slotSize},
+		{"new transient write", func() { opcode(vm.TSTORE, nil, nil, 0, 1) }, usedOpcodeSize + 8*countedSlotSize},
+		{"second transient write", func() { opcode(vm.TSTORE, nil, nil, 0, 2) }, countedSlotSize},
 		{"same transient write", func() { opcode(vm.TSTORE, nil, nil, 0, 1) }, 0},
 		{"new contract size", func() { opcode(vm.EXTCODEHASH, nil, nil, 1) }, usedOpcodeSize + 8*contractSizeSize},
 		{"second contract size", func() { opcode(vm.EXTCODESIZE, nil, nil, 2) }, usedOpcodeSize + contractSizeSize + hexutil.QuotedLen(length.Addr) + 1},
@@ -228,6 +228,25 @@ func TestErc7562TracerTracedBytes(t *testing.T) {
 	tracer.Stop(errors.New("execution timeout"))
 	_, err := tracer.GetResult()
 	require.ErrorIs(t, err, errTraceLimit)
+}
+
+// A counted slot fits the size counted for it in the result, with its count.
+func TestErc7562TracerSlotCountsFitCountedSize(t *testing.T) {
+	t.Parallel()
+	tracer := &erc7562Tracer{keccak: make(map[string]struct{})}
+	tracer.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	for _, op := range []vm.OpCode{vm.SSTORE, vm.TLOAD, vm.TSTORE} {
+		for slot := range uint64(10_000) {
+			scope := &fakeOpContext{stack: []uint256.Int{{}, *uint256.NewInt(slot)}}
+			for range 10 {
+				tracer.OnOpcodeV2(0, byte(op), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, nil)
+			}
+		}
+	}
+	tracer.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(res), tracer.tracedBytes)
 }
 
 // emptyCallLoop calls an empty account until out of gas, about 130 gas a call.

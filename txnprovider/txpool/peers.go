@@ -19,23 +19,32 @@ package txpool
 import (
 	"sync"
 
+	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
 type PeerID *typesproto.H512
 
-// recentlyConnectedPeers does buffer IDs of recently connected good peers
-// then sync of pooled Transaction can happen to all of then at once
-// DoS protection and performance saving
-// it doesn't track if peer disconnected, it's fine
+// recentlyConnectedPeers buffers the IDs of newly connected peers, so the new-peer sync reaches them all at once. It
+// does not track disconnects: a peer that has left is skipped when the sync sends.
 type recentlyConnectedPeers struct {
-	peers []PeerID
-	lock  sync.Mutex
+	peers  []PeerID
+	listed map[[64]byte]struct{}
+	lock   sync.Mutex
 }
 
+// AddPeer skips a peer that is already listed, so a peer that reconnects while it waits gets one sync.
 func (l *recentlyConnectedPeers) AddPeer(p PeerID) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
+	id := gointerfaces.ConvertH512ToHash(p)
+	if _, ok := l.listed[id]; ok {
+		return
+	}
+	if l.listed == nil {
+		l.listed = make(map[[64]byte]struct{})
+	}
+	l.listed[id] = struct{}{}
 	l.peers = append(l.peers, p)
 }
 
@@ -43,6 +52,6 @@ func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	peers := l.peers
-	l.peers = nil
+	l.peers, l.listed = nil, nil
 	return peers
 }
