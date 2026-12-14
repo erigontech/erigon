@@ -1454,7 +1454,8 @@ func (s *Ethereum) Start() error {
 		s.bgComponentsEg.Go(func() error {
 			defer s.logger.Info("[bsc] block downloader goroutine terminated")
 			s.execModule.Start(s.sentryCtx, hook) // startup snapshot catch-up; returns
-			chainRW := chainreader.NewChainReaderEth1(s.chainConfig, s.execModule, s.config.FcuTimeout)
+			// No timeout: a timed-out forkchoice returns Busy and drops a BadBlock verdict.
+			chainRW := chainreader.NewChainReaderEth1(s.chainConfig, s.execModule, 0)
 			err := bscsync.RunBlockDownloader(s.sentryCtx, s.logger, bscsync.Config{
 				ChainRW:     chainRW,
 				Svc:         s.bscP2PService,
