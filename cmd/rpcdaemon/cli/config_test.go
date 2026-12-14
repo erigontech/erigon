@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -429,10 +430,8 @@ func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 }
 
 func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	port, err := freeport.NextFreePort()
 	require.NoError(t, err)
-	port := ln.Addr().(*net.TCPAddr).Port
-	require.NoError(t, ln.Close())
 	cfg := &httpcfg.HttpCfg{
 		AuthRpcHTTPListenAddress: "127.0.0.1",
 		AuthRpcPort:              port,
@@ -454,7 +453,7 @@ func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("listening was not signalled")
 	}
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -469,15 +468,6 @@ func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing
 		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
 	}
 	listening := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
-	}()
-
-	select {
-	case <-listening:
-	case <-time.After(10 * time.Second):
-		t.Fatal("listening was not signalled after a failed start")
-	}
-	require.Error(t, <-done)
+	require.Error(t, StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New()))
+	<-listening
 }

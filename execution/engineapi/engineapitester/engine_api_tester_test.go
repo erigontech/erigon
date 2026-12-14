@@ -17,9 +17,11 @@
 package engineapitester
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,4 +111,44 @@ func TestEngineApiTesterSlowRequest(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &result))
 	require.Equal(t, 1, result.ID)
 	require.Contains(t, result.Result, "engine_newPayloadV5")
+}
+
+type endpointOrderHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *endpointOrderHandler) Log(r *log.Record) error {
+	if r.Msg == "HTTP endpoint opened for Engine API" || r.Msg == "[rpc] endpoint opened" {
+		h.mu.Lock()
+		h.msgs = append(h.msgs, r.Msg)
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *endpointOrderHandler) Enabled(context.Context, log.Lvl) bool { return true }
+
+func TestEngineApiPortOpensBeforeRpcPort(t *testing.T) {
+	genesis, _, err := DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	// A single start can open the ports in the right order by chance.
+	for range 10 {
+		handler := &endpointOrderHandler{}
+		logger := log.New()
+		logger.SetHandler(handler)
+		tester, err := InitialiseEngineApiTester(t.Context(), EngineApiTesterInitArgs{
+			Logger:        logger,
+			DataDir:       t.TempDir(),
+			Genesis:       genesis,
+			NoEmptyBlock1: true,
+			DisableTxPool: true,
+			DisableSentry: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tester.Close())
+		handler.mu.Lock()
+		require.Equal(t, []string{"HTTP endpoint opened for Engine API", "[rpc] endpoint opened"}, handler.msgs)
+		handler.mu.Unlock()
+	}
 }
