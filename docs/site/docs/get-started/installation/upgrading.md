@@ -12,8 +12,20 @@ Updating to the latest version of Erigon gives you access to the latest features
 ## General Recommendations Before Upgrade
 
 * **Read Release Notes**: Carefully review the [Release Notes](https://github.com/erigontech/erigon/releases) for breaking changes and new features relevant to your setup.
-* **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`.
+* **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`. Also stop every other process that uses the same `datadir`, such as a local `rpcdaemon`.
 * **Backup**: Always back up your `datadir` before performing major upgrades.
+
+## Upgrading to 3.10
+
+The first start on 3.10 converts the existing `chaindata/` to a new layout. The snapshot files do not change. Before that start, check the following:
+
+* **Stop a local `rpcdaemon`**: the conversion needs exclusive access to `chaindata/`. If an `rpcdaemon --datadir` or another tool still has it open, Erigon does not start. Upgrade `rpcdaemon` together with `erigon`, because an older one refuses the converted datadir.
+* **Free disk space**: the conversion needs space in `chaindata/` for a second copy of the latest-state tables, and in `temp/` for temporary files of the largest one. If it fails, the old `chaindata/` stays usable.
+* **Standalone `rpcdaemon` and `txpool`**: the private gRPC API changes, so upgrade them together with `erigon` even when they run on another machine.
+* **Other tools**: the standalone `downloader` and `erigon seg` refuse `chaindata/` until the first start converts it. Do not run an older `integration` or `erigon seg` on a converted datadir: they do not check its version.
+* **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](../../fundamentals/database).
+* **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
+* **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. A larger body gets a `400` response, so split large batches.
 
 ## Upgrading from 3.6 to 3.7
 
