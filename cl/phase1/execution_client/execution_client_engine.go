@@ -170,16 +170,16 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	attributes *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
 ) ([]byte, bool, error) {
+	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
+	if err != nil {
+		return nil, false, err
+	}
 	if attributes == nil {
-		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		valid, err := cc.checkHeadUpdate(resp)
 		if err != nil {
 			return nil, valid, err
 		}
 		return []byte{}, valid, nil
-	}
-	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
-	if err != nil {
-		return nil, false, err
 	}
 	if resp == nil {
 		return nil, false, ErrForkChoiceUpdateNoPayloadID
@@ -205,11 +205,7 @@ func forkChoiceHeadVerdict(status *engine_types.PayloadStatus) (bool, error) {
 	return status.Status == engine_types.ValidStatus && err == nil, err
 }
 
-func (cc *ExecutionClientEngine) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
-	if err != nil {
-		return false, err
-	}
+func (cc *ExecutionClientEngine) checkHeadUpdate(resp *engine_types.ForkChoiceUpdatedResponse) (bool, error) {
 	if resp == nil || resp.PayloadStatus == nil {
 		if cc.EnableFastConfirmation {
 			return false, errors.New("engine forkchoice response is missing payload status")
