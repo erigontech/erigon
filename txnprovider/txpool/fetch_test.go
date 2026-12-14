@@ -419,6 +419,60 @@ func TestFetchUnwindMissRecoversSender(t *testing.T) {
 	require.Equal(t, sender, restoredSender)
 }
 
+func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	signer := *types.LatestSignerForChainID(uint256.NewInt(1))
+	invalidSlot := func() *TxnSlot {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		txn := types.MustSignNewTx(key, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+		txn.R.Clear()
+		return encodeRemoteTxn(t, &TxnSlot{Txn: txn})
+	}
+	bad1, bad2 := invalidSlot(), invalidSlot()
+	fixtures := TxnParseMainnetTests[:3]
+	caller := common.Address{0xca}
+
+	var hashes Hashes
+	for _, h := range [][]byte{
+		decodeHex(fixtures[0].IdHashStr), decodeHex(fixtures[1].IdHashStr), bad1.IDHash[:], bad2.IDHash[:], decodeHex(fixtures[2].IdHashStr),
+	} {
+		hashes = append(hashes, h...)
+	}
+	senders := make([]accounts.Address, 5)
+	senders[0] = accounts.InternAddress(caller)
+	pool := NewMockPool(ctrl)
+	pool.EXPECT().PooledSenders(hashes).Return(senders)
+
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, u256.N1, log.New())
+	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
+	batch.ChangeBatch[0].Txs = [][]byte{
+		decodeHex(fixtures[0].PayloadStr), decodeHex(fixtures[1].PayloadStr), bad1.Rlp, bad2.Rlp, decodeHex(fixtures[2].PayloadStr),
+	}
+	fetch.collectStateChangeTxns(batch)
+
+	expected := []struct {
+		hash   string
+		sender common.Address
+	}{
+		{fixtures[0].IdHashStr, caller},
+		{fixtures[1].IdHashStr, common.HexToAddress(fixtures[1].SenderStr)},
+		{fixtures[2].IdHashStr, common.HexToAddress(fixtures[2].SenderStr)},
+	}
+	require.Len(t, fetch.pendingTxnChanges, len(expected))
+	for i, want := range expected {
+		change := fetch.pendingTxnChanges[i]
+		require.Equal(t, decodeHex(want.hash), change.txn.IDHash[:])
+		require.Equal(t, want.sender, common.Address(change.sender))
+		gotSender, ok := change.txn.Txn.GetSender()
+		require.True(t, ok)
+		require.Equal(t, want.sender, gotSender.Value())
+	}
+	for _, dropped := range fetch.pendingTxnChanges[len(expected):cap(fetch.pendingTxnChanges)] {
+		require.Nil(t, dropped.txn)
+	}
+}
+
 func TestFetchDisconnectParksFrames(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
