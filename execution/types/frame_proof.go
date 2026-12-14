@@ -38,13 +38,14 @@ var (
 // FrameProofHeaderSize covers the claim key and message that precede the witness.
 const FrameProofHeaderSize = 2 * length.Hash
 
-// Hashing and gas calculation can precede validation. Both treat a proof
-// with an incomplete header as ordinary frame data until validation rejects it.
+// Hashing can precede validation. A short PROOF frame is invalid, but its
+// hashes still use all available data as the header and an empty witness.
 func (frame *Frame) proofParts() (header, witness []byte, ok bool) {
-	if frame.Mode != FrameProof || len(frame.Data) < FrameProofHeaderSize {
+	if frame.Mode != FrameProof {
 		return nil, nil, false
 	}
-	return frame.Data[:FrameProofHeaderSize], frame.Data[FrameProofHeaderSize:], true
+	headerLen := min(len(frame.Data), FrameProofHeaderSize)
+	return frame.Data[:headerLen], frame.Data[headerLen:], true
 }
 
 // FrameClaim identifies exactly what one verifier has authorized.
