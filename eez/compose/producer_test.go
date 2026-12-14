@@ -100,9 +100,9 @@ func (c *fakeComposer) Dispose(*composepb.Dispose) { c.note("dispose") }
 
 func (c *fakeComposer) AwaitsL1Parent(context.Context, sequencer.L1Ref) bool { return c.awaits.Load() }
 
-func (c *fakeComposer) Requeue() (int, int) {
+func (c *fakeComposer) Requeue() (int, int, int) {
 	c.note("requeue")
-	return 0, 0
+	return 0, 0, 0
 }
 
 // producing is a running producer with its fakes.

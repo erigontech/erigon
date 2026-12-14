@@ -204,9 +204,10 @@ func TestLocalRequeue(t *testing.T) {
 	l.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil), l.pool.PopN(math.MaxInt))
 	require.True(t, l.pending())
 
-	blocks, txs := l.requeue()
+	blocks, txs, spent := l.requeue()
 	require.Equal(t, 2, blocks)
 	require.Equal(t, 2, txs)
+	require.Zero(t, spent)
 	require.Empty(t, l.answered)
 	require.Empty(t, l.staged)
 	require.False(t, l.pending())
@@ -238,4 +239,39 @@ func TestAwaitsL1Parent(t *testing.T) {
 	best = 9
 	c.local.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil), pool.PopN(math.MaxInt))
 	require.True(t, c.AwaitsL1Parent(ctx, parent), "a block awaiting its outcome")
+}
+
+// TestLocalRequeueSkipsReleased: a batch L1 confirmed (released, bodies
+// kept) holds no reservation; a sequencer restart does not requeue its
+// transactions but counts them spent.
+func TestLocalRequeueSkipsReleased(t *testing.T) {
+	out, in := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, out, in)
+	post := []byte{0xf}
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post}}))
+	keep, release := true, composepb.TxDisposition_TX_DISPOSITION_RELEASE
+	l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post, KeepReleased: &keep}, map[*Held]composepb.TxDisposition{out: release, in: release}, out, in))
+	blocks, txs, spent := l.requeue()
+	require.Equal(t, 1, blocks)
+	require.Zero(t, txs)
+	require.Equal(t, 2, spent)
+	require.Empty(t, l.pool.PopN(math.MaxInt), "confirmed transactions queued again")
+}
+
+// TestLocalAnswerOverStaged: answering a height again returns the
+// transactions of the block answered there before, staged or not,
+// uncharged.
+func TestLocalAnswerOverStaged(t *testing.T) {
+	a, b := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, a)
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	push(t, l.pool, b, 0)
+	other := block.Header()
+	other.Extra = []byte{1}
+	l.answer(types.NewBlockWithHeader(other, nil), l.pool.PopN(math.MaxInt))
+	require.Equal(t, []*Held{a}, l.pool.PopN(math.MaxInt), "the replaced block's")
+	_, txs, _ := l.requeue()
+	require.Equal(t, 1, txs)
+	require.Equal(t, []*Held{b}, l.pool.PopN(math.MaxInt))
+	require.Zero(t, a.Attempts)
 }

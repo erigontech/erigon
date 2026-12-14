@@ -49,8 +49,8 @@ type RichComposer interface {
 	// the L1 node to reach it.
 	AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool
 	// Requeue returns every held transaction in flight to the pool,
-	// uncharged.
-	Requeue() (blocks, txs int)
+	// uncharged, and counts those of batches L1 settled as spent.
+	Requeue() (blocks, txs, spent int)
 }
 
 // link is the client side of compose.v1 the producer answers through.
@@ -267,8 +267,8 @@ func (p *Producer) releaseRefused(b candidateBlock) {
 func (p *Producer) restarted(reason string) {
 	c := p.candidate
 	p.candidate = nil
-	blocks, txs := p.cfg.Composer.Requeue()
-	args := []any{"event", "eez.composer.sequencer.restarted", "reason", reason, "blocks", blocks, "txs", txs}
+	blocks, txs, spent := p.cfg.Composer.Requeue()
+	args := []any{"event", "eez.composer.sequencer.restarted", "reason", reason, "blocks", blocks, "txs", txs, "spent", spent}
 	if c != nil {
 		args = append(args, "candidateTicket", c.ticket, "candidateNumber", c.number)
 	}

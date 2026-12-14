@@ -55,14 +55,39 @@ func NewLocal(pool *HeldPool, logger log.Logger) *Local {
 	return &Local{pool: pool, logger: logger, answered: map[uint64]*answer{}, staged: map[common.Hash]uint64{}}
 }
 
-// answer records block, a rich Sync block answered holding txs, replacing
-// one answered at its height before.
+// answer records block, a rich Sync block answered holding txs, in place of
+// one answered at its height before, whose transactions return to the pool
+// uncharged: its block was not committed, or no ticket would ask again.
 func (l *Local) answer(block *types.Block, txs []*Held) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := block.NumberU64()
+	if old := l.answered[n]; old != nil {
+		l.giveBack(old.txs)
+	}
 	l.drop(n)
 	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs)}
+}
+
+// giveBack returns the transactions of txs still reserved to the pool,
+// uncharged, and forgets the others, whose batch L1 settled: their nonces are
+// spent. It returns how many of each.
+func (l *Local) giveBack(txs []*Held) (requeued, spent int) {
+	var back, gone []*Held
+	for _, tx := range txs {
+		if l.pool.Reserved(tx) {
+			back = append(back, tx)
+		} else {
+			gone = append(gone, tx)
+		}
+	}
+	if len(back) > 0 {
+		l.pool.PushFront(back)
+	}
+	if len(gone) > 0 {
+		l.pool.Forget(gone)
+	}
+	return len(back), len(gone)
 }
 
 // drop forgets the block answered at height n.
@@ -121,9 +146,10 @@ func (l *Local) pending() bool {
 	return len(l.answered) > len(l.staged)
 }
 
-// requeue returns the held transactions of every block answered, staged or
-// not, to the pool uncharged, oldest first, and forgets the blocks.
-func (l *Local) requeue() (blocks, txs int) {
+// requeue returns the held transactions every block answered, staged or
+// not, still reserves to the pool uncharged, oldest first, forgets those of
+// batches L1 settled, and forgets the blocks.
+func (l *Local) requeue() (blocks, txs, spent int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var all []*Held
@@ -133,10 +159,8 @@ func (l *Local) requeue() (blocks, txs int) {
 	blocks = len(l.answered)
 	clear(l.answered)
 	clear(l.staged)
-	if len(all) > 0 {
-		l.pool.PushFront(all)
-	}
-	return blocks, len(all)
+	txs, spent = l.giveBack(all)
+	return blocks, txs, spent
 }
 
 // Dispose applies the settlement's dispositions of the transactions of

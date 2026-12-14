@@ -325,10 +325,11 @@ func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	return err == nil && head.Number < p.Number
 }
 
-// Requeue returns the held transactions of every block answered, staged or
-// not, to the pool uncharged: a sequencer that restarted, or numbers this
-// composer's frames afresh, says nothing more of them.
-func (c *Composer) Requeue() (blocks, txs int) { return c.local.requeue() }
+// Requeue returns the held transactions every block answered, staged or not,
+// still reserves to the pool uncharged, and forgets those of batches L1
+// settled: a sequencer that restarted, or numbers this composer's frames
+// afresh, says nothing more of them.
+func (c *Composer) Requeue() (blocks, txs, spent int) { return c.local.requeue() }
 
 // Ticket answers t, a rich Sync ticket, within its time left: the Sync block
 // of the held transactions that compose, sealed and answered rich; nothing
