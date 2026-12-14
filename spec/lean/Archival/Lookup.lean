@@ -402,4 +402,48 @@ theorem a_disposition_never_answers_absent (d : Disposition) :
   unfold readAnswer
   cases d.hold <;> simp
 
+/-! ### Horizons
+
+    `hold` and `advertise` are not one window. A node may keep depth for its own
+    processing and offer only a recent part of it. -/
+
+/-- How far back each decision reaches, as a depth from the tip. -/
+structure Windows where
+  /-- Kept for this node's own reads. -/
+  hold : Nat
+  /-- Offered to peers. -/
+  advertise : Nat
+
+/-- A coordinate at depth `d` is inside a window of depth `w`. -/
+def within (w d : Nat) : Bool := d <= w
+
+/-- **The offer sits inside the holding.** The boolean constraint read as
+    depths: an advertised window reaching past the held one promises
+    coordinates no read of this node can answer. -/
+def advertiseWithinHold (w : Windows) : Prop := w.advertise <= w.hold
+
+/-- **Holding more than you offer is the point.** Depth kept for local
+    processing need not be depth promised to peers, so the two windows differ
+    on a node that is behaving correctly rather than only on a broken one. -/
+theorem a_node_may_hold_past_what_it_offers :
+    ∃ w : Windows, advertiseWithinHold w ∧ w.advertise < w.hold :=
+  ⟨{ hold := 2, advertise := 1 }, Nat.le_of_lt (by decide), by decide⟩
+
+/-- **One window is the degenerate case.** Deriving the offer from the holding
+    is a legal disposition, so code that cannot tell them apart is not wrong
+    about any coordinate - it is only unable to express the case above. -/
+theorem one_window_is_a_legal_disposition (n : Nat) :
+    advertiseWithinHold { hold := n, advertise := n } := Nat.le_refl n
+
+/-- **An offer past the holding cannot be met.** There is then a depth this
+    node advertises and does not hold, which by the disposition rule reads
+    `unreadable` - an offer whose own issuer cannot satisfy it. -/
+theorem an_offer_past_the_holding_has_an_unsatisfiable_depth (w : Windows)
+    (h : w.hold < w.advertise) :
+    ∃ d, within w.advertise d = true ∧ within w.hold d = false := by
+  refine ⟨w.advertise, ?_, ?_⟩
+  · simp [within]
+  · simp [within]
+    exact h
+
 end Archival

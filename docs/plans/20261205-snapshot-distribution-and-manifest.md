@@ -819,7 +819,9 @@ assumed.
 Three things the scheme has to carry as a result.
 
 **An extension document declares a window, not only coverage.** Coverage says which ranges exist
-now; a window says how much longer they will. A consumer deciding whether to configure a root
+now; a window says how much longer they will. The window a consumer reads is the *advertise*
+horizon, never the hold horizon — a supplier keeping ten years for its own processing while
+offering thirty days is offering thirty days. A consumer deciding whether to configure a root
 needs both, and they are different facts — a complete coverage list with a thirty-day window is
 not the same offer as the same list with no expiry.
 
@@ -1015,7 +1017,10 @@ What is missing is narrower than it looked:
 - `prune.Mode` names `Receipts` but has **no axis for the four log and trace indices**, so there is
   no horizon to declare for them.
 - `produce` has to become legible outside `db/state`.
-- `advertise` needs a per-role gate and a grant check.
+- `advertise` needs a per-role gate, a grant check, and **a horizon of its own**. `prune` gives
+  `hold` a distance per axis and advertisement then follows the inventory, so today the two are
+  forced equal by construction. A node that keeps depth for local processing and offers only a
+  recent part of it cannot be expressed at all.
 - the read answer has to stop saying `absent`.
 
 **Where the code stands today**, surveyed for the five extension roles. The spec names four

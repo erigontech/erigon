@@ -206,6 +206,15 @@ so the offer follows the holding and not the wish. And **an offer needs the
 grant**, which comes from the capability path, so a node may hold a role it is
 not entitled to advertise.
 
+**Hold and advertise are separate horizons**, not one window read twice. A node
+may keep depth for its own processing and offer only a recent part of it, so the
+constraint above is range containment rather than a boolean implication: the
+advertised window sits inside the held one. An offer reaching past the holding
+has a depth its own issuer cannot answer. Deriving the offer from the holding is
+a legal disposition — code that cannot tell the two apart is not wrong about any
+coordinate, it just cannot express the subset case — and a consumer reading an
+extension document sees the *advertise* window, never the hold window.
+
 > **A node's own disposition is never evidence about the chain.**
 
 Whatever a node decides, a read of a role it does not hold answers `unreadable`.
