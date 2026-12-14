@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -37,11 +38,14 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -365,6 +369,57 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 		return ba.Receipts[1].GasUsed
 	}
 	require.Equal(t, setCodeGasUsed(false), setCodeGasUsed(true))
+}
+
+func TestBlockAssemblerFinalizationBALReserve(t *testing.T) {
+	genesis := chainspec.DeveloperGenesisBlock()
+	genesis.GasLimit = 20_000_000
+	cfg := genesis.Config
+	cfg.AmsterdamTime = common.NewUint64(0)
+	cfg.BogotaTime = common.NewUint64(1)
+	genesis.Alloc[cfg.GetValidatorPQRegistrationContract().Value()] = types.GenesisAccount{Nonce: 1, Code: misc.ValidatorPQRegistrationRequestCode}
+	genesis.Alloc[cfg.GetBuilderPQRegistrationContract().Value()] = types.GenesisAccount{Nonce: 1, Code: misc.BuilderPQRegistrationRequestCode}
+	for _, addr := range []accounts.Address{
+		cfg.GetWithdrawalRequestContract(), cfg.GetConsolidationRequestContract(),
+		cfg.GetBuilderDepositContract(), cfg.GetBuilderExitContract(),
+		cfg.GetValidatorPQRegistrationContract(), cfg.GetBuilderPQRegistrationContract(),
+	} {
+		queue := genesis.Alloc[addr.Value()]
+		// Set the tail beyond every dequeue limit so each contract processes its maximum.
+		queue.Storage = map[common.Hash]common.Hash{{31: 3}: common.HexToHash("0x800")}
+		genesis.Alloc[addr.Value()] = queue
+	}
+	parent, parentState, err := genesiswrite.GenesisToBlock(genesis)
+	require.NoError(t, err)
+	defer parentState.Close()
+	_, tx := temporaltest.NewTestTx(t)
+	require.NoError(t, genesiswrite.WriteGenesisBesideState(parent, tx, genesis))
+	ts := state.New(parentState.VersionMap().View(1, parentState.StateReader()))
+	defer ts.Close()
+
+	// Distinct recipients keep the reservation exact. Repeated addresses share one BAL item.
+	withdrawals := make([]*types.Withdrawal, 16)
+	for i := range withdrawals {
+		withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Address: common.Address{1, byte(i)}, Amount: 1}
+	}
+	header := types.NewEmptyHeaderForAssembling()
+	header.ParentHash = parent.Hash()
+	header.Number.SetUint64(1)
+	header.Time = *cfg.BogotaTime
+	header.GasLimit = genesis.GasLimit
+	header.BaseFee = parent.BaseFee()
+	header.ParentBeaconBlockRoot = &common.Hash{}
+	header.BlobGasUsed, header.ExcessBlobGas = new(uint64), new(uint64)
+	header.SlotNumber = common.NewUint64(1)
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header, Withdrawals: withdrawals})
+	require.NoError(t, ba.Initialize(ts, tx, log.Root()))
+	before := ba.balBuilder.ItemCount()
+	_, err = ba.AssembleBlock(ts, tx, log.Root())
+	require.NoError(t, err)
+	require.Len(t, ba.Requests, 6)
+	require.Equal(t, ba.balBuilder.ItemCount()-before, ba.balReserve)
 }
 
 func TestAvailableRlpSpaceCoversFinalizedHeader(t *testing.T) {
