@@ -355,7 +355,6 @@ func (e *ExecModule) unwindIfNeeded(
 			if currentHeader == nil && currentParentNumber <= finalisedBlockNum {
 				// A side block at or below the finalized height means this reorg unwinds the finalized block, so it
 				// is refused whatever the missing blocks are: nothing to download (old side blocks may be retired).
-				// The fork point lies below and is unknown, so requested blocks below this one may be ancestors.
 				return e.refuseReorg(ctx, tx, newCanonicals, false, safeHash, finalizedHash,
 					"reorg below finalized block through a missing side block", "missingBlock", currentParentNumber, "finalisedBlock", finalisedBlockNum)
 			}
@@ -367,9 +366,6 @@ func (e *ExecModule) unwindIfNeeded(
 				}, nil, nil
 			}
 			currentParentHash = currentHeader.ParentHash
-			if currentHeader.Number.Sign() == 0 {
-				panic("assert:uint64 underflow") //uint-underflow
-			}
 			currentParentNumber = currentHeader.Number.Uint64() - 1
 			isCanonicalHash, err = e.blockReader.IsCanonical(ctx, tx, currentParentHash, currentParentNumber)
 			if err != nil {

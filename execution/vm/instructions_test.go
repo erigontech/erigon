@@ -1257,8 +1257,22 @@ func TestExpMatchesBigInt(t *testing.T) {
 		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
 		return *x.Rsh(&x, uint(rng.IntN(256)))
 	}
-	bases := append([]uint256.Int{{3}, {5}, {0x081f7721}, {1 << 32}, {^uint64(0) - 2, ^uint64(0), ^uint64(0), ^uint64(0)}}, edges...)
-	exponents := append([]uint256.Int(nil), edges...)
+	bases := append([]uint256.Int{
+		{3},
+		{5},
+		{0x081f7721},
+		{1 << 32},
+		{^uint64(0) - 2, ^uint64(0), ^uint64(0), ^uint64(0)},
+		{4},
+		{6},
+		{10},
+		{12},
+		{0x100},
+		{0, 6},
+		{2, 1},
+		{0, 0, 0, 1 << 62},
+	}, edges...)
+	exponents := append([]uint256.Int{{8}, {31}, {64}, {85}, {86}, {127}, {128}, {255}, {256}}, edges...)
 	for range 200 {
 		bases = append(bases, random())
 		exponents = append(exponents, random())
@@ -1274,6 +1288,17 @@ func TestExpMatchesBigInt(t *testing.T) {
 			got := scope.Stack.popCopy()
 			require.Zero(t, want.Cmp(got.ToBig()), "base=%x exponent=%x", &base, &exponent)
 		}
+	}
+}
+
+func TestExpEvenShortcuts(t *testing.T) {
+	for _, tc := range []struct{ base, exponent, want uint256.Int }{
+		{uint256.Int{12}, uint256.Int{128}, uint256.Int{}},
+		{uint256.Int{256}, uint256.Int{31}, uint256.Int{0, 0, 0, 1 << 56}},
+	} {
+		got := tc.exponent
+		require.True(t, expEven(&got, &tc.base, &tc.exponent), "base=%x exponent=%x", &tc.base, &tc.exponent)
+		require.Equal(t, tc.want, got)
 	}
 }
 

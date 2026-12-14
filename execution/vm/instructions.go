@@ -170,22 +170,44 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		}
 	case base[0]&1 != 0 && !exponent.IsUint64():
 		expOdd(exponent, base, exponent)
-	default:
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
+	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
+		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
 			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
+			factor *= factor
+			power >>= 1
 		}
+		exponent.SetUint64(result)
+	case base[0]&1 == 0 && expEven(exponent, base, exponent):
+	default:
+		exponent.Exp(base, exponent)
 	}
 	return pc, nil, nil
+}
+
+// expEven sets z = b**e mod 2**256 for even b = 2**k * m with odd m, and e >= 2, when the result is zero
+// (k*e >= 256) or a shift (m = 1), and reports whether it did.
+func expEven(z, b, e *uint256.Int) bool {
+	if !e.LtUint64(256) {
+		z.Clear()
+		return true
+	}
+	i := 0
+	for b[i] == 0 {
+		i++
+	}
+	k := uint64(i*64 + bits.TrailingZeros64(b[i]))
+	switch n := k * e.Uint64(); {
+	case n >= 256:
+		z.Clear()
+	case b.BitLen() == int(k)+1:
+		z.SetOne().Lsh(z, uint(n))
+	default:
+		return false
+	}
+	return true
 }
 
 // expOdd sets z = b**e mod 2**256 for odd b. Then p = b**(2**62) = 1 + u with u = 0 mod 2**64,
