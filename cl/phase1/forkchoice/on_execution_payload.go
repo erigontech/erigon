@@ -735,7 +735,8 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusNotValidated:
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
-		f.validateOptimisticPayloadChainLocked(payload)
+		untracked := f.validateOptimisticPayloadChainLocked(payload)
+		f.validateInlineAncestorsLocked(payload.BlockHash, untracked)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
 		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid, nil)
@@ -779,9 +780,9 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 	})
 }
 
-func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) {
+func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) common.Hash {
 	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	f.validateOptimisticAncestorsLocked(payload.ParentHash)
+	return f.validateOptimisticAncestorsLocked(payload.ParentHash)
 }
 
 // validateOptimisticAncestorsLocked returns the first hash outside the optimistic set.

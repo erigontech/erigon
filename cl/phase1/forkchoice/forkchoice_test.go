@@ -2719,13 +2719,16 @@ func (v *viabilityTree) addInlinePayload(t *testing.T, root, parentRoot common.H
 
 func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		full      bool
-		malformed bool
+		name            string
+		full            bool
+		newPayloadFirst bool
+		malformed       bool
 	}{
 		{name: "empty head"},
 		{name: "full head", full: true},
+		{name: "newPayload validates the full head first", full: true, newPayloadFirst: true},
 		{name: "unverified parent link", malformed: true},
+		{name: "newPayload with unverified parent link", full: true, newPayloadFirst: true, malformed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := newForkBoundaryTree(t)
@@ -2752,10 +2755,20 @@ func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
 				f.RecordGloasPayloadResult(tip, payload, execution_client.PayloadStatusNotValidated, nil)
 			}
 			require.True(t, f.IsRootOptimistic(parentRoot))
+			if tc.newPayloadFirst {
+				status, retained := f.RecordGloasPayloadResult(tip, payload, execution_client.PayloadStatusValidated, nil)
+				require.True(t, retained)
+				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+				require.Equal(t, tc.malformed, f.IsRootOptimistic(parentRoot), "ancestor status after newPayload, before forkchoiceUpdated")
+			}
 			require.False(t, f.ApplyGloasHeadVerdict(f.GetHeadExecutionHash(head), true, nil))
 			require.Equal(t, tc.malformed, f.IsRootOptimistic(parentRoot))
 			require.Equal(t, !tc.malformed, f.payloadValidatedLocked(parentRoot, parent.BlockHash))
 			status, ok := f.GetRecentExecutionPayloadStatus(child.BlockHash)
+			if tc.full && tc.malformed {
+				require.False(t, ok, "the engine confirmed only the tip and the inline payload did not match its hash")
+				return
+			}
 			require.True(t, ok)
 			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 		})

@@ -92,6 +92,10 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 
 func (f *ForkChoiceStore) validateExecutionHeadLocked(hash common.Hash) {
 	untracked := f.validateOptimisticAncestorsLocked(hash)
+	f.validateInlineAncestorsLocked(hash, untracked)
+}
+
+func (f *ForkChoiceStore) validateInlineAncestorsLocked(head, untracked common.Hash) {
 	if f.cachedValidPayload(untracked) {
 		return
 	}
@@ -100,7 +104,7 @@ func (f *ForkChoiceStore) validateExecutionHeadLocked(hash common.Hash) {
 	inline := f.retainedInlinePayloadsLocked()
 	for !f.executionHashMarkedInvalid(untracked) {
 		parent, verified := inline[untracked].verifiedParent()
-		if f.executionPayloadStatus != nil && (untracked == hash || verified) {
+		if f.executionPayloadStatus != nil && (untracked == head || verified) {
 			f.executionPayloadStatus.Add(untracked, execution_client.PayloadStatusValidated)
 		}
 		if !verified {
