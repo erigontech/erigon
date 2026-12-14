@@ -251,6 +251,7 @@ type blockService struct {
 	// blocks that should be scheduled for later execution (e.g missing blobs).
 	emitter                          *beaconevents.EventEmitter
 	blocksScheduledForLaterExecution sync.Map
+	gossipQueueMu                    sync.Mutex
 	blockJobsLifecycleMu             sync.RWMutex
 	blockJobsStopped                 bool
 	publishedBlockScheduled          chan common.Hash
@@ -412,7 +413,7 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 	// [IGNORE] The block is the first block with valid signature received for the proposer for the slot, signed_beacon_block.message.slot.
 	if err := b.validateFirstGossip(ctx, msg, func() {
 		b.timelines.seen(msg, arrived)
-		b.scheduleBlockForLaterProcessing(msg, nil, false, false)
+		b.queueGossipBlock(msg)
 	}, true); err != nil {
 		return err
 	}
@@ -1225,6 +1226,26 @@ func (b *blockService) publishBlockGossipEvent(block *cltypes.SignedBeaconBlock)
 		Slot:  block.Block.Slot,
 		Block: common.Hash(blockRoot),
 	})
+}
+
+// queueGossipBlock queues a block before its expected proposer is known. Any validator key can sign many such blocks,
+// so the queue is bounded, and one proposer can take only a part of it.
+func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock) {
+	b.gossipQueueMu.Lock()
+	defer b.gossipQueueMu.Unlock()
+	queued, fromProposer := 0, 0
+	b.blocksScheduledForLaterExecution.Range(func(_, value any) bool {
+		queued++
+		if value.(*blockJob).block.Block.ProposerIndex == block.Block.ProposerIndex {
+			fromProposer++
+		}
+		return true
+	})
+	if queued >= maxQueuedGossipBlocks || fromProposer >= maxQueuedGossipBlocksPerProposer {
+		log.Debug("Gossip block not queued: limit reached", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "queued", queued, "fromProposer", fromProposer)
+		return
+	}
+	b.scheduleBlockForLaterProcessing(block, nil, false, false)
 }
 
 // ScheduleBlockForLaterProcessing schedules a block for later processing.

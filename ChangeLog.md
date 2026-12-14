@@ -26,6 +26,10 @@
 - rpc: `eth_simulateV1` sets the time of a block without a `time` override to the previous block's time plus the block time of the chain, 5 seconds on AuRa chains such as Gnosis and Chiado, instead of always 12 seconds (#27787).
 - rpc: `eth_accounts` returns an empty list instead of a `-32000` "the method has been deprecated" error. Erigon holds no keys, so the list is always empty (#27785).
 
+### Security
+
+- caplin: limit the gossip blocks that wait for a missing parent to 32, and to 4 per proposer. Before, one validator key could fill memory with such blocks, each kept for up to 30 seconds (#27093).
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes

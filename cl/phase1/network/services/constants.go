@@ -36,6 +36,9 @@ const (
 	maximumGossipClockDisparity = 500 * time.Millisecond
 	// One mainnet slot of single attestations (~1M active validators / 32 slots), as seen on all subnets.
 	maxAttestationsAwaitingBlock = 1 << 15
+	// About ten times the blocks of one blockJobExpiry window on mainnet.
+	maxQueuedGossipBlocks            = 32
+	maxQueuedGossipBlocksPerProposer = 4
 )
 
 var (

@@ -31,9 +31,12 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -923,4 +926,65 @@ func TestPublishedBlockWakeOverflowFallsBackToTicker(t *testing.T) {
 			require.NoError(t, handle.Wait(t.Context()))
 		}
 	})
+}
+
+func TestGossipBlocksWaitingForParentAreBounded(t *testing.T) {
+	const proposers = 2 * maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	api, template, fcu, _, _ := newGloasGossipValidationFixture(t, nil)
+	service := api.(*blockService)
+	cfg := service.beaconCfg
+	privateKey, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var publicKey [48]byte
+	copy(publicKey[:], bls.CompressPublicKey(privateKey.PublicKey()))
+	headState := fcu.StateAtBlockRootVal[template.Block.ParentRoot]
+	for range proposers {
+		validator := solid.NewValidator()
+		validator.SetPublicKey(publicKey)
+		validator.SetExitEpoch(cfg.FarFutureEpoch)
+		validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		require.NoError(t, headState.AddValidator(validator, cfg.MaxEffectiveBalance))
+	}
+	require.NoError(t, service.syncedData.OnHeadState(headState))
+	domain, err := headState.GetDomain(cfg.DomainBeaconProposer, template.Block.Slot/cfg.SlotsPerEpoch)
+	require.NoError(t, err)
+
+	// Validator 0 belongs to the fixture.
+	sendOrphans := func(firstProposer, lastProposer int) {
+		const perProposer = 2 * maxQueuedGossipBlocksPerProposer
+		errs := make([]error, (lastProposer-firstProposer+1)*perProposer)
+		var wg sync.WaitGroup
+		for i := range errs {
+			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			block.Block.Slot = template.Block.Slot
+			block.Block.ProposerIndex = uint64(firstProposer + i/perProposer)
+			block.Block.ParentRoot = common.Hash{0xff, byte(i)}
+			signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
+			require.NoError(t, err)
+			copy(block.Signature[:], privateKey.Sign(signingRoot[:]).Bytes())
+			wg.Go(func() { errs[i] = service.ProcessMessage(t.Context(), nil, block) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorContains(t, err, "parent header not found")
+		}
+	}
+
+	sendOrphans(1, 1)
+	require.Equal(t, maxQueuedGossipBlocksPerProposer, scheduledBlockCount(t, service), "one proposer must not fill the queue")
+
+	sendOrphans(2, proposers)
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	service.ScheduleBlockForLaterProcessing(template)
+	require.Equal(t, maxQueuedGossipBlocks+1, scheduledBlockCount(t, service), "a full gossip queue must not drop other scheduled blocks")
+
+	service.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
+		service.processScheduledBlock(t.Context(), key.([32]byte), value.(*blockJob), time.Now().Add(blockJobExpiry+time.Second))
+		return true
+	})
+	require.Zero(t, scheduledBlockCount(t, service))
+	sendOrphans(1, 1)
+	require.Equal(t, maxQueuedGossipBlocksPerProposer, scheduledBlockCount(t, service), "expired blocks must free their place")
 }
