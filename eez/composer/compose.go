@@ -314,6 +314,22 @@ func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	return false
 }
 
+// AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
+// the L1 node: the composer holds transactions to compose, queued or in a
+// block awaiting its outcome, and the node's best block is below p.
+func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+	if c.x.Pool.Len() == 0 && !c.local.pending() {
+		return false
+	}
+	head, err := c.x.L1Head(ctx)
+	return err == nil && head.Number < p.Number
+}
+
+// Requeue returns the held transactions of every block answered, staged or
+// not, to the pool uncharged: a sequencer that restarted, or numbers this
+// composer's frames afresh, says nothing more of them.
+func (c *Composer) Requeue() (blocks, txs int) { return c.local.requeue() }
+
 // Ticket answers t, a rich Sync ticket, within its time left: the Sync block
 // of the held transactions that compose, sealed and answered rich; nothing
 // when none does, a transaction's effect failing at assembly evicting it;

@@ -17,6 +17,7 @@
 package composer
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -26,6 +27,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -186,4 +189,53 @@ func TestLocalDispose(t *testing.T) {
 		require.Zero(t, l.pool.Len())
 		require.Contains(t, l.answered, uint64(8))
 	})
+}
+
+// TestLocalRequeue: every block answered, staged or awaiting its outcome,
+// returns its transactions to the pool uncharged, oldest first; nothing is
+// left in flight.
+func TestLocalRequeue(t *testing.T) {
+	staged, waiting := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, staged)
+	require.True(t, l.pending())
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	require.False(t, l.pending(), "staged")
+	push(t, l.pool, waiting, 0)
+	l.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil), l.pool.PopN(math.MaxInt))
+	require.True(t, l.pending())
+
+	blocks, txs := l.requeue()
+	require.Equal(t, 2, blocks)
+	require.Equal(t, 2, txs)
+	require.Empty(t, l.answered)
+	require.Empty(t, l.staged)
+	require.False(t, l.pending())
+	got := l.pool.PopN(math.MaxInt)
+	require.Equal(t, []*Held{staged, waiting}, got)
+	for _, tx := range got {
+		require.Zero(t, tx.Attempts)
+	}
+}
+
+// TestAwaitsL1Parent: a rich Sync ticket waits for the L1 parent only while
+// the composer holds something to compose, queued or awaiting an outcome,
+// and its L1 node is below the parent; at it or past it, waiting gains
+// nothing.
+func TestAwaitsL1Parent(t *testing.T) {
+	ctx := t.Context()
+	pool := NewHeldPool()
+	var best uint64 = 9
+	c := NewComposer(&Batcher{}, nil, func() uint64 { return 0 }, &CrossChain{Pool: pool, L1Head: func(context.Context) (*l1.Header, error) {
+		return &l1.Header{Number: best}, nil
+	}}, log.New())
+	parent := sequencer.L1Ref{Number: 10}
+	require.False(t, c.AwaitsL1Parent(ctx, parent), "nothing to compose")
+	push(t, pool, held(addr(0xa), 0, Outbound, 1), 0)
+	require.True(t, c.AwaitsL1Parent(ctx, parent))
+	for _, best = range []uint64{10, 11} {
+		require.False(t, c.AwaitsL1Parent(ctx, parent), "best block %d", best)
+	}
+	best = 9
+	c.local.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil), pool.PopN(math.MaxInt))
+	require.True(t, c.AwaitsL1Parent(ctx, parent), "a block awaiting its outcome")
 }

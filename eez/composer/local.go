@@ -114,6 +114,31 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	}
 }
 
+// pending reports whether a block answered awaits its outcome.
+func (l *Local) pending() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.answered) > len(l.staged)
+}
+
+// requeue returns the held transactions of every block answered, staged or
+// not, to the pool uncharged, oldest first, and forgets the blocks.
+func (l *Local) requeue() (blocks, txs int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var all []*Held
+	for _, n := range slices.Sorted(maps.Keys(l.answered)) {
+		all = append(all, l.answered[n].txs...)
+	}
+	blocks = len(l.answered)
+	clear(l.answered)
+	clear(l.staged)
+	if len(all) > 0 {
+		l.pool.PushFront(all)
+	}
+	return blocks, len(all)
+}
+
 // Dispose applies the settlement's dispositions of the transactions of
 // staged batches, each named by its postBatch.
 func (l *Local) Dispose(d *composepb.Dispose) {
