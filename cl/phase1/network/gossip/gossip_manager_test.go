@@ -1457,60 +1457,6 @@ func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackground_PublishesToReal
 	s.Equal(payload, got)
 }
 
-// TestPublishBackground_ClonesPayloadAtEnqueueTime proves a queued job
-// publishes the bytes as they were at enqueue time, not whatever the
-// caller's buffer becomes before the worker gets around to draining it -
-// unlike the synchronous Publish, which reads data before returning, this
-// call hands the buffer to a worker that reads it later, so a caller
-// reusing or mutating its buffer afterward must not affect what publishes.
-func (s *subscribeUpcomingTopicsTestSuite) TestPublishBackground_ClonesPayloadAtEnqueueTime() {
-	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
-	topicName := "test_clone_topic"
-	topic := composeTopic(forkDigest, topicName)
-	topicHandle, err := s.gm.p2p.Pubsub().Join(topic)
-	s.Require().NoError(err)
-	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-		return pubsub.ValidationAccept
-	}
-	s.Require().NoError(s.gm.subscriptions.Add(topic, topicHandle, validator))
-
-	sub, err := topicHandle.Subscribe()
-	s.Require().NoError(err)
-	defer sub.Cancel()
-
-	original := []byte("original-payload")
-	payload := make([]byte, len(original))
-	copy(payload, original)
-
-	hookEntered := make(chan struct{})
-	unblock := make(chan struct{})
-	s.gm.publishHookForTest = func(name string, data []byte) {
-		close(hookEntered)
-		<-unblock
-	}
-
-	s.NoError(s.gm.PublishBackground(topicName, payload, time.Time{}))
-	select {
-	case <-hookEntered:
-	case <-time.After(2 * time.Second):
-		s.FailNow("worker never picked up the job")
-	}
-
-	for i := range payload {
-		payload[i] = 'X'
-	}
-	close(unblock)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	msg, err := sub.Next(ctx)
-	s.Require().NoError(err)
-
-	got, err := utils.DecompressSnappy(msg.GetData(), true)
-	s.Require().NoError(err)
-	s.Equal(original, got, "mutating the caller's buffer after PublishBackground returns must not affect the published bytes")
-}
-
 // TestPublishBackground_CapturesForkDigestAtEnqueueTime proves a message
 // publishes under the fork digest that was active when it was queued, not
 // whatever digest happens to be active once the worker gets around to
@@ -1637,7 +1583,7 @@ func TestPublishBackground_DropsAfterClose(t *testing.T) {
 		false, 0, datasize.ByteSize(1024*1024), datasize.ByteSize(1024*1024), false)
 
 	require.NoError(t, gm.Close())
-	<-gm.workerDone
+	gm.workers.Wait()
 
 	require.ErrorIs(t, gm.PublishBackground("test_topic", []byte("data"), time.Time{}), ErrGossipManagerShutdown)
 
@@ -1678,8 +1624,13 @@ func TestPublishBackground_SurvivesConcurrentClose(t *testing.T) {
 		}()
 		wg.Wait()
 
+		workersDone := make(chan struct{})
+		go func() {
+			gm.workers.Wait()
+			close(workersDone)
+		}()
 		select {
-		case <-gm.workerDone:
+		case <-workersDone:
 		case <-time.After(2 * time.Second):
 			t.Fatal("worker never returned after Close")
 		}
@@ -1954,9 +1905,9 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_PublishesOnSuppli
 
 // TestRelayBackground_DoesNotDelayPublishBackground proves a relay that
 // blocks its worker does not hold up PublishBackground jobs, and that the
-// relay queue still admits one full retry pass (128 relays) meanwhile.
+// relay queue still admits RelayQueueSize relays meanwhile.
 func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPublishBackground() {
-	relayStarted := make(chan struct{}, 129)
+	relayStarted := make(chan struct{}, RelayQueueSize+1)
 	releaseRelay := make(chan struct{})
 	defer close(releaseRelay)
 	published := make(chan struct{})
@@ -1975,7 +1926,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	case <-time.After(2 * time.Second):
 		s.FailNow("the relay worker never started the relay")
 	}
-	for range 128 {
+	for range RelayQueueSize {
 		s.Require().NoError(s.gm.RelayBackground(common.Bytes4{0x11, 0x22, 0x33, 0x44}, "relay", nil, time.Time{}))
 	}
 
@@ -1985,26 +1936,6 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	case <-time.After(2 * time.Second):
 		s.FailNow("a blocked relay delayed a PublishBackground job")
 	}
-}
-
-// TestRelayBackground_AdmissionOrder proves shutdown is
-// reported before expiry, and that an expired message is dropped before it
-// is queued.
-func TestRelayBackground_AdmissionOrder(t *testing.T) {
-	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
-	now := time.Now()
-	expired := now.Add(-time.Second)
-
-	shutdownCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	gm := newAdmissionTestManager(nil)
-	gm.lifetimeCtx = shutdownCtx
-	gm.nowFunc = func() time.Time { return now }
-	require.ErrorIs(t, gm.RelayBackground(digest, "topic", nil, expired), ErrGossipManagerShutdown)
-
-	gm.lifetimeCtx = context.Background()
-	require.ErrorIs(t, gm.RelayBackground(digest, "topic", nil, expired), ErrPublishJobExpired)
-	require.Empty(t, gm.relayQueue)
 }
 
 func newAdmissionTestManager(clock eth_clock.EthereumClock) *GossipManager {
@@ -2053,11 +1984,14 @@ func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *t
 	gm.nowFunc = func() time.Time { return now }
 
 	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrPublishJobExpired)
+	require.ErrorIs(t, gm.RelayBackground(common.Bytes4{}, "topic", nil, expired), ErrPublishJobExpired)
 
 	shutdownCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	gm.lifetimeCtx = shutdownCtx
 	require.ErrorIs(t, gm.PublishBackground("topic", nil, expired), ErrGossipManagerShutdown)
+	require.Empty(t, gm.publishQueue)
+	require.Empty(t, gm.relayQueue)
 }
 
 // TestRelayBackground_ForwardsAfterIgnore proves what the

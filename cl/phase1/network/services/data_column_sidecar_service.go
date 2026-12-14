@@ -34,7 +34,8 @@ const (
 	// maxPendingGloasSidecars caps the number of sidecars queued for later processing
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
-	maxPendingGloasVerificationsPerPass = 128
+	// The relay queue has the same size, so it can hold the relays of a whole pass.
+	maxPendingGloasVerificationsPerPass = gossipmgr.RelayQueueSize
 )
 
 var (
@@ -54,8 +55,6 @@ var (
 type pendingGloasSidecar struct {
 	sidecar *cltypes.DataColumnSidecar
 	source  pendingSidecarSource
-	// deadline is when the queue expires the entry; a relay is not worth publishing after it.
-	deadline time.Time
 }
 
 type pendingSidecarSource struct {
@@ -716,7 +715,7 @@ func (s *dataColumnSidecarService) scheduleSidecarForLaterProcessing(ctx context
 	if !verifyDataColumnSidecar(sidecar) || sidecar.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
 		return
 	}
-	pending := pendingGloasSidecar{sidecar: sidecar, deadline: time.Now().Add(pendingGloasSidecarExpiry)}
+	pending := pendingGloasSidecar{sidecar: sidecar}
 	if forwarder, ok := serviceinterface.GossipPeer(ctx); ok {
 		pending.source = pendingSidecarSource{peer: forwarder, subnet: computeSubnetForDataColumnSidecar(sidecar.Index)}
 		if !s.pendingQuota.acquire(pending.source) {
@@ -777,13 +776,13 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	}
 	log.Debug("[dataColumnSidecarService] successfully processed pending GLOAS sidecar",
 		"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
-	s.relayDeferredSidecar(sidecar, pending.deadline)
+	s.relayDeferredSidecar(sidecar)
 	return pendingJobRemove
 }
 
 // relayDeferredSidecar publishes a sidecar that gossip validation ignored for its missing block and that then
 // validated. Gossipsub did not forward the first copy, so the node publishes it itself.
-func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar, deadline time.Time) {
+func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar) {
 	encoded, err := sidecar.EncodeSSZ(nil)
 	if err != nil {
 		log.Debug("[dataColumnSidecarService] failed to encode a pending GLOAS sidecar for relay", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
@@ -795,5 +794,5 @@ func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataCol
 		return
 	}
 	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, deadline, "slot", sidecar.Slot, "index", sidecar.Index)
+		encoded, time.Now().Add(pendingGloasSidecarExpiry), "slot", sidecar.Slot, "index", sidecar.Index)
 }
