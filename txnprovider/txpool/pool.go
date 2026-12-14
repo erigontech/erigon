@@ -576,6 +576,9 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	}
 	frames.parked = p.invalidateFrames(stateChanges)
 
+	headTime := stateChanges.ChangeBatch[len(stateChanges.ChangeBatch)-1].BlockTime
+	horizon := protocol.FrameValidationTime(p.chainConfig, headTime) + frameExpiryWindowSlots*p.chainConfig.SecondsPerSlot()
+	p.pending.worst.expiryHorizon, p.baseFee.worst.expiryHorizon, p.queued.worst.expiryHorizon = horizon, horizon, horizon
 	p.pending.EnforceWorstInvariants()
 	p.baseFee.EnforceInvariants()
 	p.queued.EnforceInvariants()

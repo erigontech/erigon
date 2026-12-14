@@ -154,9 +154,21 @@ func frameExpiry(slot *TxnSlot) uint64 {
 	return math.MaxUint64
 }
 
+// A deadline counts for eviction only within this many slots of the pending block.
+// A later one says little about the remaining value of a transaction.
+const frameExpiryWindowSlots = 12
+
+// closeExpiry returns minExpiry, or MaxUint64 when it is after expiryHorizon.
+func (mt *metaTxn) closeExpiry(expiryHorizon uint64) uint64 {
+	if mt.minExpiry > expiryHorizon {
+		return math.MaxUint64
+	}
+	return mt.minExpiry
+}
+
 // worse orders transactions for eviction: first those less eligible at the current
-// head, then the nearest expiry, then the sub-pool's fee and nonce order.
-func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
+// head, then the nearest close expiry, then the sub-pool's fee and nonce order.
+func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizon uint64) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
 	if mt.minFeeCap.Cmp(&pendingBaseFee) >= 0 {
@@ -168,8 +180,8 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	if subPool != thanSubPool {
 		return subPool < thanSubPool
 	}
-	if mt.minExpiry != than.minExpiry {
-		return mt.minExpiry < than.minExpiry
+	if expiry, thanExpiry := mt.closeExpiry(expiryHorizon), than.closeExpiry(expiryHorizon); expiry != thanExpiry {
+		return expiry < thanExpiry
 	}
 
 	switch mt.currentSubPool {

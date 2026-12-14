@@ -90,6 +90,7 @@ func (p *BestQueue) Pop() any {
 type WorstQueue struct {
 	ms             []*metaTxn
 	pendingBaseFee uint256.Int
+	expiryHorizon  uint64 // changing it requires heap.Init
 }
 
 func (p *WorstQueue) Len() int {
@@ -97,7 +98,7 @@ func (p *WorstQueue) Len() int {
 }
 
 func (p *WorstQueue) Less(i, j int) bool {
-	return p.ms[i].worse(p.ms[j], p.pendingBaseFee)
+	return p.ms[i].worse(p.ms[j], p.pendingBaseFee, p.expiryHorizon)
 }
 
 func (p *WorstQueue) Swap(i, j int) {
