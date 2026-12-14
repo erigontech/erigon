@@ -362,7 +362,7 @@ func TestTracerAllowlist(t *testing.T) {
 		require.Contains(t, got, "unsupported tracer")
 	}
 
-	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer"} {
+	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer", "erc7562Tracer"} {
 		caller.method = ""
 		callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": tracer})
 		require.Equal(t, "debug_traceTransaction", caller.method, "%s: built-in tracer must be accepted", tracer)
