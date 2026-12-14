@@ -331,3 +331,59 @@ func TestProducerRestarted(t *testing.T) {
 	require.Equal(t, n, receive(t, x.link.acks))
 	require.Equal(t, []string{"ticket", "requeue"}, x.composer.seen())
 }
+
+// TestComposerProcessBuildsTheSequencersBlock: across the link, a composer
+// process adopts the parent from the sequencer's signed head, builds the
+// block the sequencer's ticket asks for and answers it; the sequencer takes
+// that block.
+func TestComposerProcessBuildsTheSequencersBlock(t *testing.T) {
+	h := signedHarness(t)
+	chain := sealedChain(common.Hash{}, 1)
+	parent := chain[0]
+	h.headers[parent.NumberU64()] = parent.Header()
+	h.heads.sign(parent)
+	f := follow(t, h, testConfig, testSequencer)
+	watch := NewHeadWatch()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		// The follower adopts each head the link verifies.
+		for {
+			select {
+			case head := <-f.heads:
+				watch.Moved(head.Head.BlockHash)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	tx := types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), 21_000, uint256.NewInt(1), nil)
+	p := NewProducer(ProducerConfig{
+		Header: func(_ context.Context, hash common.Hash) (*types.Header, error) {
+			if hash == parent.Hash() {
+				return parent.Header(), nil
+			}
+			return nil, nil
+		},
+		Propose: func(_ context.Context, parent *types.Header, ts uint64) (*types.Block, error) {
+			in := inputs(parent)
+			return types.NewBlock(&types.Header{Number: *uint256.NewInt(in.Number), ParentHash: in.ParentHash, Time: ts, GasLimit: in.GasLimit}, []types.Transaction{tx}, nil, nil, nil, nil), nil
+		},
+		Composer: &fakeComposer{},
+	}, f.client, f.requests, f.newest, watch, log.New())
+	done := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.Eventually(t, func() bool { return watch.Head() == parent.Hash() }, 5*time.Second, 10*time.Millisecond, "subscribed")
+	b, err := h.remote.Build(t.Context(), sequencer.Live, parent.Header(), parent.Time()+2, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, parent.Hash(), b.ParentHash())
+	require.Equal(t, []common.Hash{tx.Hash()}, []common.Hash{b.Transactions()[0].Hash()})
+	require.Equal(t, []common.Hash{b.Hash()}, h.imported)
+}
