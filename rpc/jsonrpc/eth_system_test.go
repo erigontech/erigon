@@ -558,8 +558,9 @@ func TestEthConfig(t *testing.T) {
 	toTimeArg := func(t hexutil.Uint64) *hexutil.Uint64 { return &t }
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
-	// A case reads the head only without blockTimeOverride, so at most one such case per genesis file may share its chain.
-	chains := map[string]*execmoduletester.ExecModuleTester{}
+	// One chain per genesis file. A case with a head writes to its chain, so it gets its own.
+	sharedChains := map[string]*execmoduletester.ExecModuleTester{}
+	parent := t
 	for _, test := range []struct {
 		name                 string
 		genesisFilePath      string
@@ -642,18 +643,21 @@ func TestEthConfig(t *testing.T) {
 			wantResponseFilePath: path.Join(".", "testdata", "eth_config", "steel_example_1_response_head_at_genesis.json"),
 		},
 	} {
-		m := chains[test.genesisFilePath]
-		if m == nil {
-			genesisBytes, err := os.ReadFile(test.genesisFilePath)
-			require.NoError(t, err)
-			var genesis types.Genesis
-			require.NoError(t, json.Unmarshal(genesisBytes, &genesis))
-			m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(&genesis), execmoduletester.WithKey(key))
-			chains[test.genesisFilePath] = m
-		}
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
+			m := sharedChains[test.genesisFilePath]
+			if m == nil || test.head != nil {
+				var genesis types.Genesis
+				require.NoError(t, common.LoadJSON(test.genesisFilePath, &genesis))
+				owner := parent
+				if test.head != nil {
+					owner = t
+				}
+				m = execmoduletester.New(owner, execmoduletester.WithGenesisSpec(&genesis), execmoduletester.WithKey(key))
+				if test.head == nil {
+					sharedChains[test.genesisFilePath] = m
+				}
+			}
 			eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 			if test.head != nil {
 				tx, err := m.DB.BeginTemporalRw(ctx)
