@@ -564,9 +564,8 @@ func (s *Sequencer) compose(ctx context.Context, kind Kind, parent *types.Header
 
 // own builds the block of kind after parent from the pool.
 func (s *Sequencer) own(ctx context.Context, kind Kind, parent *types.Header) (*types.Header, error) {
-	txs := newPoolTxns(s.pool, parent.Hash(), s.cfg.DABudget, s.logger)
-	txs.held, txs.refused, txs.number = s.cfg.Held, s.cfg.Refused, parent.Number.Uint64()
-	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
+	txs, err := blockTxns(ctx, s.pool, parent, s.cfg.DABudget, s.cfg.Held, s.cfg.Refused, s.logger)
+	if err != nil {
 		return nil, err
 	}
 	return s.build(ctx, kind, parent, txs)
@@ -600,14 +599,7 @@ func (s *Sequencer) insert(ctx context.Context, kind Kind, block *types.Block) (
 // Inputs returns the header inputs of the block the sequencer builds on
 // parent.
 func (s *Sequencer) Inputs(parent *types.Header) deriver.HeaderInputs {
-	return deriver.HeaderInputs{
-		Number:     parent.Number.Uint64() + 1,
-		ParentHash: parent.Hash(),
-		Time:       parent.Time + s.l2.BlockInterval,
-		Coinbase:   s.beneficiary,
-		Extra:      []byte{},
-		GasLimit:   s.l2.BlockGasLimit,
-	}
+	return nextInputs(s.l2, s.beneficiary, parent)
 }
 
 // commit runs put, which makes block number the head and runs hook, which

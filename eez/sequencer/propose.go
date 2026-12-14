@@ -80,9 +80,8 @@ func beneficiaryOf(cc *chain.Config, r common.Address) common.Address {
 
 // Propose builds the child of parent, the head, at ts.
 func (p *Proposer) Propose(ctx context.Context, parent *types.Header, ts uint64) (*types.Block, error) {
-	txs := newPoolTxns(p.pool, parent.Hash(), p.cfg.DABudget, p.logger)
-	txs.held, txs.refused, txs.number = p.cfg.Held, p.cfg.Refused, parent.Number.Uint64()
-	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
+	txs, err := blockTxns(ctx, p.pool, parent, p.cfg.DABudget, p.cfg.Held, p.cfg.Refused, p.logger)
+	if err != nil {
 		return nil, err
 	}
 	in := p.Inputs(parent)
@@ -97,12 +96,30 @@ func (p *Proposer) Propose(ctx context.Context, parent *types.Header, ts uint64)
 // Inputs returns the header inputs of the composer's block on parent, at
 // the chain's next timestamp.
 func (p *Proposer) Inputs(parent *types.Header) deriver.HeaderInputs {
+	return nextInputs(p.l2, p.beneficiary, parent)
+}
+
+// nextInputs returns the header inputs of the block on parent at the chain's
+// next timestamp, paying beneficiary: the rule the sequencer's blocks and a
+// composer's share, which the sequencer checks a composer's block against.
+func nextInputs(l2 *config.L2Config, beneficiary common.Address, parent *types.Header) deriver.HeaderInputs {
 	return deriver.HeaderInputs{
 		Number:     parent.Number.Uint64() + 1,
 		ParentHash: parent.Hash(),
-		Time:       parent.Time + p.l2.BlockInterval,
-		Coinbase:   p.beneficiary,
+		Time:       parent.Time + l2.BlockInterval,
+		Coinbase:   beneficiary,
 		Extra:      []byte{},
-		GasLimit:   p.l2.BlockGasLimit,
+		GasLimit:   l2.BlockGasLimit,
 	}
+}
+
+// blockTxns returns the provider of pool's transactions for one block on
+// parent within budget, none held or refused, once the pool has seen parent.
+func blockTxns(ctx context.Context, pool txnprovider.TxnProvider, parent *types.Header, budget int, held func(common.Hash) bool, refused func(common.Hash, uint64) bool, logger log.Logger) (*poolTxns, error) {
+	txs := newPoolTxns(pool, parent.Hash(), budget, logger)
+	txs.held, txs.refused, txs.number = held, refused, parent.Number.Uint64()
+	if err := txs.await(ctx, parent.Number.Uint64()); err != nil {
+		return nil, err
+	}
+	return txs, nil
 }
