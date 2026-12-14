@@ -247,12 +247,15 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		}
 		currentSlot.Store(progress)
 		// Keep peers up to date as we catch up. During a replay, the highest seen block can be later than this batch,
-		// so its slot goes with its root.
+		// so its slot goes with its root. The slot is read from the root's header, because fork choice stores the
+		// highest seen root and slot separately.
 		if progress > initialProgress {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
-			headRoot, headSlot := cfg.forkChoice.HighestSeenRoot(), cfg.forkChoice.HighestSeen()
-			if headRoot == (common.Hash{}) {
-				headRoot, headSlot = fc.Root, fc.Epoch*cfg.beaconCfg.SlotsPerEpoch
+			headRoot, headSlot := fc.Root, fc.Epoch*cfg.beaconCfg.SlotsPerEpoch
+			if root := cfg.forkChoice.HighestSeenRoot(); root != (common.Hash{}) {
+				if header, ok := cfg.forkChoice.GetHeader(root); ok {
+					headRoot, headSlot = root, header.Slot
+				}
 			}
 			if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, headSlot); err != nil {
 				logger.Debug("Could not update status during forward sync", "err", err)
