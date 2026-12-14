@@ -72,9 +72,6 @@ const (
 
 	// maxSimulateTotalCalls is the maximum total number of calls allowed across all simulated blocks in a single request.
 	maxSimulateTotalCalls = 10000
-
-	// timestampIncrement is the default increment between block timestamps.
-	timestampIncrement = 12
 )
 
 // SimulationRequest represents the parameters for an eth_simulateV1 request.
@@ -394,6 +391,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
 	prevTimestamp := s.base.Time
+	timestampIncrement := s.chainConfig.SecondsPerSlot()
 	for _, block := range blocks {
 		if block.BlockOverrides == nil {
 			block.BlockOverrides = &ethapi.BlockOverrides{}
@@ -419,7 +417,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t, err := nextTimestamp(prevTimestamp)
+				t, err := nextTimestamp(prevTimestamp, timestampIncrement)
 				if err != nil {
 					return nil, err
 				}
@@ -438,7 +436,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
 			var err error
-			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+			if timestamp, err = nextTimestamp(prevTimestamp, timestampIncrement); err != nil {
 				return nil, err
 			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
@@ -454,8 +452,8 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	return sanitizedBlocks, nil
 }
 
-func nextTimestamp(prev uint64) (uint64, error) {
-	t, overflow := math.SafeAdd(prev, timestampIncrement)
+func nextTimestamp(prev, increment uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, increment)
 	if overflow {
 		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
 	}
