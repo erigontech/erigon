@@ -542,13 +542,19 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredInvalidBlockBansTheForward
 	t.Empty(service.pendingQuota.used)
 }
 
+// isFreshRelayDeadline matches a deadline that counts from the relay, not from when the sidecar was queued.
+var isFreshRelayDeadline = gomock.Cond(func(deadline time.Time) bool {
+	left := time.Until(deadline)
+	return left > pendingGloasSidecarExpiry-5*time.Second && left <= pendingGloasSidecarExpiry
+})
+
 // expectRelay expects the one relay of sidecar on its subnet topic under the fork digest of its epoch.
 func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, sidecar *cltypes.DataColumnSidecar, digest common.Bytes4) {
 	encoded, err := sidecar.EncodeSSZ(nil)
 	t.Require().NoError(err)
 	t.mockEthClock.EXPECT().ComputeForkDigest(sidecar.Slot/testSlotsPerEpoch).Return(digest, nil)
-	gossip.EXPECT().PublishBackgroundToForkDigest(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
+	gossip.EXPECT().RelayBackground(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, isFreshRelayDeadline, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDigestOfItsEpochAtTheEpochBoundary() {
@@ -577,6 +583,18 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedOnTheDiges
 			t.Equal(storedColumn{root, 1}, (*stored)[len(*stored)-1])
 		})
 	}
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarValidatedLateGetsAFreshRelayDeadline() {
+	service, _, stored, _ := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+	t.backdate(service, sidecar, pendingGloasSidecarExpiry/2)
+	t.expectRelayOnNewGossipMock(service, sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Len(*stored, 1)
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenItsClaimIsLostDuringValidation() {
