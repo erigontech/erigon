@@ -1983,11 +1983,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		prevInc = prevIncarnation
 	}
 	prevInc = max(prevInc, prevPrevIncarnation)
-	// Incarnation rides the account record: a prior tx's create flushed it on the
-	// ValuesPath cell, and accountBase's ValuesPath read above already records the
-	// create's conflict dependency on it.
-	if acc, res, ok := ts.blockState.ReadAccountValues(addr, ts.txIndex); ok && res.resolved() && acc != nil {
-		prevInc = max(prevInc, acc.Incarnation)
+	// Incarnation rides an IN-BLOCK create's ValuesPath record cell (spec:R4a — a version/cell concern;
+	// the committed base's incarnation is carried by prevIncarnation above, only when self-destructed).
+	// Use the record-cell resolver, not ReadAccountValues' origin-value fallback, so the committed base
+	// never leaks into the new incarnation.
+	if val, res, ok := readFloorRecord(ts.blockState.VersionMap, addr, ts.txIndex); ok && res.resolved() && !val.IsNil() {
+		prevInc = max(prevInc, val.incarnation)
 	}
 	balSource, balVersion := StorageRead, UnknownVersion
 	var preTxBalance uint256.Int
@@ -2993,15 +2994,16 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	ts.origins.SetStorage(addr, key, vw)
 }
 
+// recordAddressOrigin seeds the committed base account into the shared origin layer at resolve time,
+// write-once and lock-free (spec:R4c, cell_store_rules.md). Seeding here rather than deferring to flush
+// means every observer — including a validator that has not executed this tx — resolves the same base
+// existence and version, and the account is marshalled from the domain exactly once. The former tx-local
+// deferral created a window where a base that existed but had not flushed read as absent to a validator.
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWAccountValues()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = accountValues{}
-	vw.Val.setAccount(addr, acc)
-	ts.origins.SetAccountValues(addr, vw)
+	ts.blockState.StoreOriginAccount(addr, acc)
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's

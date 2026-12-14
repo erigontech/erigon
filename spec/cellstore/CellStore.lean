@@ -62,6 +62,44 @@ theorem validate_sound (orig committed : Run) (txi : Nat)
   rw [hv]
   exact hR8 (orig.resolveVer txi)
 
+/-- **R4a — the version authority `ResolveVersion`.** The resolved version is a function of the
+    published cells alone (`cells k` = a cell sits at tx `k`): `origin` when no cell is at-or-below the
+    reader, else the greatest cell tx ≤ the reader. Note the type: it takes NO `Val`. This is the
+    half both observers share — a reader records it (R5), a validator re-runs it (R7). -/
+def greatestCell (cells : Nat → Bool) : Nat → Option Nat
+  | 0     => if cells 0 then some 0 else none
+  | (n+1) => if cells (n+1) then some (n+1) else greatestCell cells n
+
+def resolveVerC (cells : Nat → Bool) (txi : Nat) : Version :=
+  match greatestCell cells txi with
+  | some k => Version.tx k
+  | none   => Version.origin
+
+/-- Cell-absence at-or-below the reader forces the version `origin` — a property of the cells alone,
+    with no value involved. So a value-less observer (the validator, or a fee/commitment view) resolves
+    the same `origin` a reader did; the `origin` version does NOT depend on the base value being loaded. -/
+theorem resolveVerC_origin_of_absent (cells : Nat → Bool) (txi : Nat)
+    (h : ∀ k, k ≤ txi → cells k = false) : resolveVerC cells txi = Version.origin := by
+  have hg : greatestCell cells txi = none := by
+    induction txi with
+    | zero => simp [greatestCell, h 0 (Nat.le_refl 0)]
+    | succ n ih =>
+      simp [greatestCell, h (n+1) (Nat.le_refl (n+1))]
+      exact ih (fun k hk => h k (Nat.le_succ_of_le hk))
+  simp [resolveVerC, hg]
+
+/-- **Observer-independence (R4a).** A reader and the committed (validator) run that both resolve the
+    version through `ResolveVersion` over the SAME cells agree at every tx — even though their value
+    functions differ (the reader has loaded the base value, the validator has not). So R7 validation
+    holds by construction, with no base value materialized. The old `Resolve` bundled the value in, and
+    a value-less observer could land on a different version; splitting `ResolveVersion` off removes that
+    failure mode at the type level — `ResolveVersion` cannot see a value to depend on. -/
+theorem version_observer_independent
+    (cells : Nat → Bool) (vReader vCommitted : Version → Val) (txi : Nat) :
+    validates { resolveVer := resolveVerC cells, valAt := vCommitted }
+              ({ resolveVer := resolveVerC cells, valAt := vReader : Run }.read txi).1 txi := by
+  simp [validates, Run.read]
+
 /-
   Validation by DEPENDENCY, not by value — the organizing principle.
 

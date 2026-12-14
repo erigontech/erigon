@@ -1236,7 +1236,7 @@ func TestComputeAhead_WindowWrongRootPublishedOnce(t *testing.T) {
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, blockHash, 1, &chain.Rules{IsAmsterdam: true}, nonceBalanceWrites(addr, 1, value)))
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: blockHash, StateRoot: common.Hash{0xbe, 0xef}, lastTxNum: 1})
 	require.Len(t, out, 1)
-	require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+	require.ErrorIs(t, (<-out).err, ErrBALMismatch)
 	require.Nil(t, doms.GetCommitmentContext().PeekPendingUpdate())
 }
 
@@ -1398,7 +1398,8 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 					NonceChanges: []*types.NonceChange{{Index: 0, Value: 1}},
 				}}
 				// stateRoot is deliberately wrong, so a processed request publishes
-				// ErrWrongTrieRoot and a dropped one publishes nothing at all.
+				// ErrBALMismatch (the BAL-driven root does not reproduce the header)
+				// and a dropped one publishes nothing at all.
 				send := func() {
 					reqs <- &blockRequest{
 						blockNum:   i,
@@ -1429,7 +1430,7 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 
 				require.Len(t, results, 1,
 					"iteration %d: block %d's request was dropped by its own same-numbered result before compute-ahead could run", i, i)
-				require.ErrorIs(t, results[0].err, ErrWrongTrieRoot,
+				require.ErrorIs(t, results[0].err, ErrBALMismatch,
 					"iteration %d: block %d's request must be processed before its own result", i, i)
 			}
 		})

@@ -499,6 +499,10 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		if wipeFieldRead(s, addr, path, key, hdr, hdr.Version.TxIndex <= r.life.destroyedAt, commited, r) {
 			return
 		}
+		if (path == NoncePath || path == CodeHashPath) && createSupersedesField(r.life, hdr.Version) &&
+			fieldFromCreatedRecord(s, addr, path, commited, r) {
+			return
+		}
 		if path == StoragePath {
 			if storageClearedByCreate(r.life, true, hdr.Version.TxIndex) {
 				readClearedByCreate(s, hdr, r)
@@ -1016,6 +1020,36 @@ func readClearedByCreate(s *TransactionState, hdr ReadHeader, r *readPathResult)
 	r.recordVR = true
 	r.source = MapRead
 	r.version = hdr.Version
+}
+
+// fieldFromCreatedRecord re-anchors a nonce/code-hash read on the in-block creation that superseded
+// the field's floor cell, serving the field from the creation's record and versioning it there. It
+// reads the record floor directly, with no side effects — no ValuesPath read is recorded (that would
+// trip the origin/destruct cross-check into permanent invalidation) and no origin is seeded. Returns
+// false (keeping the caller's floor-cell result) when the record no longer resolves to a live account.
+func fieldFromCreatedRecord(s *TransactionState, addr accounts.Address, path AccountPath, commited bool, r *readPathResult) bool {
+	val, res, ok := readFloorRecord(s.blockState.VersionMap, addr, s.txIndex)
+	if !ok || !res.resolved() || val.IsNil() {
+		return false
+	}
+	switch path {
+	case NoncePath:
+		r.mapNonceVal = val.nonce
+	case CodeHashPath:
+		r.mapCodeHashVal = val.codeHash
+		if r.mapCodeHashVal.IsEmpty() {
+			r.mapCodeHashVal = accounts.EmptyCodeHash
+		}
+	default:
+		return false
+	}
+	hdr := ReadHeader{Source: MapRead, Version: Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}}
+	r.outcome = outcomeMapDone
+	r.hdr = hdr
+	r.recordVR = !commited
+	r.source = MapRead
+	r.version = hdr.Version
+	return true
 }
 
 // recordWipedStorageRead records a zero slot read at the destruct that wiped it,

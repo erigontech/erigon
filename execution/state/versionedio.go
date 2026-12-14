@@ -3138,23 +3138,6 @@ func HasReadDep(txFrom *WriteSet, txTo ReadSet) bool {
 	return false
 }
 
-// DependsOnAt is HasReadDep for the writes ws makes at addr.
-func (s ReadSet) DependsOnAt(ws *WriteSet, addr accounts.Address) bool {
-	if ws == nil {
-		return false
-	}
-	if anyCommonKey(ws.storage[addr], s.storage[addr]) {
-		return true
-	}
-	for _, p := range [...]AccountPath{ValuesPath, SelfDestructPath, BalancePath, NoncePath, CodePath, CodeHashPath, CodeSizePath, CreateContractPath} {
-		h := WriteHeader{Address: addr, Path: p}
-		if ws.hasHeader(h) && s.DependsOn(h) {
-			return true
-		}
-	}
-	return false
-}
-
 // anyCommonKey probes the smaller map's keys in the larger one.
 func anyCommonKey[K comparable, A, B any](a map[K]A, b map[K]B) bool {
 	if len(a) > len(b) {

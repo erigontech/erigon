@@ -122,6 +122,14 @@ var (
 
 var ErrWrongTrieRoot = fmt.Errorf("%w: wrong trie root", rules.ErrInvalidBlock)
 
+// ErrBALMismatch is the BAL-driven form of a wrong-root verdict: the commitment
+// computed purely from the block's access list does not reproduce the header's
+// state root, so the access list does not match the block. The committer detects
+// it ahead of execution; it carries the same invalid-block weight as a wrong root
+// found during execution, but reports as a block access list mismatch so it is
+// classified correctly rather than as a generic state-root error.
+var ErrBALMismatch = fmt.Errorf("%w: block access list mismatch", rules.ErrInvalidBlock)
+
 const (
 	maxUnwindJumpAllowance = 1000 // Maximum number of blocks we are allowed to unwind
 )

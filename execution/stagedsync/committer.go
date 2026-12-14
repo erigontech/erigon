@@ -695,7 +695,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	}
 	if !bytes.Equal(rh, req.stateRoot[:]) {
 		fail(fmt.Errorf("%w: BAL-driven block %d root %x expected %x",
-			ErrWrongTrieRoot, req.blockNum, rh, req.stateRoot))
+			ErrBALMismatch, req.blockNum, rh, req.stateRoot))
 		return
 	}
 	if flushOwn != nil {
