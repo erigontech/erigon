@@ -318,6 +318,40 @@ func TestDumpStepRangeToPathWithoutWrites(t *testing.T) {
 	files.CleanupOnError()
 }
 
+type failDomainValuesCursorTx struct {
+	kv.Tx
+	table string
+}
+
+func (tx failDomainValuesCursorTx) Cursor(table string) (kv.Cursor, error) {
+	if table == tx.table {
+		return nil, fmt.Errorf("injected values cursor error")
+	}
+	return tx.Tx.Cursor(table)
+}
+
+func TestDomain_CollateClosesCompressorOnCursorError(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	tx := beginRo(t, db)
+	_, err := d.collate(t.Context(), 0, 0, 16, failDomainValuesCursorTx{Tx: tx, table: d.ValuesTable})
+	require.ErrorContains(t, err, "injected values cursor error")
+	leftovers, err := dir.ListFiles(d.dirs.Tmp, ".idt")
+	require.NoError(t, err)
+	require.Empty(t, leftovers)
+}
+
+func TestDomain_CollateClosesHistoryOnCompressorError(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	tx := beginRo(t, db)
+	blocked := filepath.Join(d.dirs.Tmp, filepath.Base(d.kvNewFilePath(0, 1))+".idt")
+	require.NoError(t, os.MkdirAll(blocked, 0o755))
+	_, err := d.collate(t.Context(), 0, 0, 16, tx)
+	require.ErrorContains(t, err, "values compressor")
+	leftovers, err := dir.ListFiles(d.dirs.Tmp, ".idt")
+	require.NoError(t, err)
+	require.Empty(t, leftovers)
+}
+
 func TestDomain_CollateETLClosesCompressorOnError(t *testing.T) {
 	t.Parallel()
 	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16)
