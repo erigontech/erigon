@@ -178,11 +178,10 @@ type ended struct {
 // subscription. It returns once ctx ends, and ErrRefused once the sequencer
 // refuses this composer.
 func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
-	tracker := &seqsig.Tracker{}
 	var position framePosition
 	retry := reconnectMin
 	for {
-		e := c.subscribe(ctx, tracker, heads, requests, newest, &position)
+		e := c.subscribe(ctx, heads, requests, newest, &position)
 		c.welcomed.Store(false)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -209,7 +208,7 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 }
 
 // subscribe runs one subscription, from the welcome until it ends.
-func (c *Client) subscribe(ctx context.Context, tracker *seqsig.Tracker, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket, position *framePosition) ended {
+func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket, position *framePosition) ended {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := c.config.Request(c.secret)
@@ -244,7 +243,7 @@ func (c *Client) subscribe(ctx context.Context, tracker *seqsig.Tracker, heads c
 		}
 		switch k := f.GetKind().(type) {
 		case *composepb.Frame_Head:
-			c.head(tracker, k.Head, heads)
+			c.head(k.Head, heads)
 		case *composepb.Frame_Ticket:
 			c.handOver(sequencer, k.Ticket, time.Now(), newest)
 		case *composepb.Frame_Outcome, *composepb.Frame_Dispose:
@@ -302,9 +301,10 @@ func (c *Client) checkWelcome(f *composepb.Frame) (Instance, uint64, error) {
 	return instance, w.GetNumbering(), nil
 }
 
-// head hands enc, a signed head, to heads once verified and new; a full
-// queue drops it, logged.
-func (c *Client) head(tracker *seqsig.Tracker, enc []byte, heads chan<- *seqsig.VerifiedHead) {
+// head hands enc, a signed head, to heads once verified; a full queue drops
+// it, logged. The follower's tracker drops duplicate, stale and future heads,
+// so one dropped here is handed over when the sequencer sends it again.
+func (c *Client) head(enc []byte, heads chan<- *seqsig.VerifiedHead) {
 	e, err := seqsig.Decode(enc)
 	var h *seqsig.VerifiedHead
 	if err == nil {
@@ -312,16 +312,6 @@ func (c *Client) head(tracker *seqsig.Tracker, enc []byte, heads chan<- *seqsig.
 	}
 	if err != nil {
 		c.logger.Warn("[eez] signed head rejected", "event", "eez.composer.sequencer.head_rejected", "target", c.target, "err", err)
-		return
-	}
-	switch o, _ := tracker.Observe(h, uint64(time.Now().UnixMilli())); o {
-	case seqsig.ObservedNew:
-	case seqsig.ObservedDuplicate:
-		// The sequencer sends its current head on every subscription.
-		return
-	default:
-		c.logger.Warn("[eez] signed head not followed", "event", "eez.composer.sequencer.head_ignored",
-			"number", h.Head.Number, "hash", h.Head.BlockHash, "observation", o)
 		return
 	}
 	select {

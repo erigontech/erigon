@@ -270,3 +270,30 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	require.Eventually(t, client.welcomed.Load, 150*time.Second, 20*time.Millisecond)
 	require.LessOrEqual(t, time.Since(start), reconnectMax+time.Second)
 }
+
+// TestClientHandsOverAHeadDroppedAtAFullQueue: a head dropped because the
+// follower's queue was full is handed over when the sequencer sends it again
+// on the next subscription; duplicates are the follower's to drop.
+func TestClientHandsOverAHeadDroppedAtAFullQueue(t *testing.T) {
+	h := signedHarness(t)
+	chain := sealedChain(common.Hash{}, 9)
+	h.heads.sign(chain[0])
+	f := follow(t, h, testConfig, testSequencer)
+	require.Eventually(t, func() bool { return len(f.heads) == 1 }, 5*time.Second, 5*time.Millisecond)
+	for i, b := range chain[1:] {
+		h.heads.sign(b)
+		if i+2 <= cap(f.heads) {
+			require.Eventually(t, func() bool { return len(f.heads) == i+2 }, 5*time.Second, 5*time.Millisecond)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	for range cap(f.heads) {
+		receive(t, f.heads)
+	}
+	// The sequencer ends the subscription; the composer subscribes again.
+	h.remote.mu.Lock()
+	h.remote.sessions.get(f.client.Instance()).end("test")
+	h.remote.notify()
+	h.remote.mu.Unlock()
+	require.Equal(t, chain[8].Hash(), receive(t, f.heads).Head.BlockHash, "the head dropped at the full queue")
+}
