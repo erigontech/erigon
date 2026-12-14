@@ -1339,7 +1339,6 @@ type APIImpl struct {
 	headBlockFull               atomic.Pointer[ethapi.RPCBlock]
 	headBlockHashes             atomic.Pointer[ethapi.RPCBlock]
 	headBlockFill               singleflight.Group
-	simReplacedSlotsLimit       int
 }
 
 // NewEthAPI returns APIImpl instance
@@ -1367,7 +1366,6 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 		RpcTxSyncMaxTimeout:         cfg.RpcTxSyncMaxTimeout,
 		logger:                      logger,
 		gasOracleLogger:             logger.New("app", "gasPriceOracle"),
-		simReplacedSlotsLimit:       maxSimReplacedSlots,
 	}
 }
 

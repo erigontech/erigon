@@ -160,7 +160,9 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 // With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
 // override still is: the wipe holds every storage branch record, and the override costs the caller no gas.
 func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
-	const slotsLimit = 1_000
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	contract := types.CreateAddress(testAddr, 0)
 	zero := hexutil.Uint64(0)
 	empty := hexutil.Bytes{}
@@ -169,14 +171,13 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	// PUSH1 1 SLOAD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 	readSlot1 := hexutil.Bytes{byte(vm.PUSH1), 0x01, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
 	gas := hexutil.Uint64(100_000)
-	storage := make(map[common.Hash]common.Hash, slotsLimit+1)
-	for i := range slotsLimit + 1 {
+	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots+1)
+	for i := range maxSimReplacedSlots + 1 {
 		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 	}
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	api.simReplacedSlotsLimit = slotsLimit
 	for _, removal := range []struct {
 		name    string
 		block   SimulatedBlock
@@ -202,7 +203,7 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 					},
 				}}, base.base)
 				if removal.limited {
-					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", slotsLimit))
+					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
 					return
 				}
 				require.NoError(t, err)
@@ -218,10 +219,12 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 
 // A state override of an account whose storage is already removed replaces only the slots written since.
 func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
-	const slotsLimit = 1_000
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	contract := types.CreateAddress(testAddr, 0)
-	storage := make(map[common.Hash]common.Hash, slotsLimit*6/10)
-	for i := range slotsLimit * 6 / 10 {
+	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots*6/10)
+	for i := range maxSimReplacedSlots * 6 / 10 {
 		storage[common.BigToHash(big.NewInt(int64(i+1)))] = common.Hash{31: 1}
 	}
 	replace := func(address common.Address, storage map[common.Hash]common.Hash) SimulatedBlock {
@@ -231,7 +234,6 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 	runCommitmentV3Tests(t, func(t *testing.T, _ bool) {
 		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		api.simReplacedSlotsLimit = slotsLimit
 		for _, base := range simulateBases {
 			for name, blocks := range map[string][]SimulatedBlock{
 				"stored slots":  {replace(contract, nil), replace(contract, nil)},
