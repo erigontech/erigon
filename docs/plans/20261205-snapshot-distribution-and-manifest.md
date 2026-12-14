@@ -700,7 +700,7 @@ The interface must therefore be callable by an embedded consumer while the node 
 launch-time flag pinned in the datadir does not satisfy that: `kvcfg.PersistReceipts` is the
 example of the declaration, not the shape of the mechanism.
 
-### 12.4a Adding an extension is an operation, not a setting
+### 12.5 Adding an extension is an operation, not a setting
 
 The closest existing thing is online DDL. Adding an index costs something the first time — a
 download, a build, a catch-up — and has to be observable while it runs, but it is not performed
@@ -734,7 +734,63 @@ extension it cannot read. Only a processing consumer — the embedded Otto, or a
 needs to understand the format. The carrier mode of N5 is the same property taken further: hold
 and serve pieces without running the chain at all.
 
-### 12.5 The precondition
+### 12.6 Where an extension's data comes from
+
+A new source is an addition to the data model, and it is produced in two phases.
+
+**Initialize**, when history is required: a map-reduce over the canonical inputs, mapping ranges
+and reducing to the extension's files. This is the `CREATE INDEX` backfill, and it is where
+`Provenance` earns its fields — `Inputs`, `Transform`, `Version`, `Deriver` describe a derivation
+over a closed range of content-addressed inputs, which is what makes it checkable by recomputing
+it. Those fields belong in the extension's own document, not in the core manifest.
+
+**Maintain**, afterwards: participating nodes produce the extension at the tip as blocks arrive.
+Production is therefore federated, not single-publisher, and the capability grant is what says who
+may do it.
+
+Two consequences the rest of the scheme has to absorb.
+
+**History is optional, so need carries a horizon.** "From now on" is a legal answer — an index
+created without a backfill. A need declaration is therefore (extension, from where), not a
+boolean, and a tip-only extension is a normal state rather than an incomplete one. Whatever
+reports progress (§ 12.5) has to distinguish "caught up to its horizon" from "still backfilling".
+
+**Extension output still has to be reproducible**, for the same reason everything else does: a
+name must determine its bytes. Two participants covering the same range must agree, and extension
+output inherits the merge-ladder hazard rather than escaping it — a range cut by an unwind and
+rebuilt from other pieces produces a name whose bytes cannot match, and the same withhold
+discipline applies.
+
+### 12.7 A limited supplier set changes what a vote is worth
+
+App-specific data typically has few suppliers, and that is a difference in kind rather than
+degree.
+
+**Counting stops being evidence.** The quorum denominator is the observed issuers, so when the
+supplier *is* the population a majority is trivially satisfied, and a floor of three would make
+the extension unobtainable instead of safer. So the per-extension root is not a second route to
+the same quorum — **it is what replaces counting when there is nothing to count.** The consumer's
+decision moves from "how many vouched" to "do I configure this root at all", which is a decision
+it makes once, out of band, rather than per file.
+
+This is also why the chain's root is the right one for the RPC-support extensions: their supplier
+set is the whole publisher population, so counting works there. The supplier set, not the
+purpose, is what selects the mechanism.
+
+**Reproducibility stops being checkable by cross-reference** and becomes checkable only by
+recomputation. With one supplier there is no second computation to compare against, so
+`Provenance.Inputs` is the whole of the consumer's recourse: trust the deriver, or recompute from
+content-addressed inputs. Keeping the derivation reproducible is what preserves the second option,
+even though no quorum will exercise it.
+
+**Availability, not just belief, becomes the binding constraint.** Few suppliers means the data
+can simply stop being served, and belief-per-file says nothing about that. An extension with a
+small supplier set needs residency commitments to be useful at all, which is the axis that is
+cheap to ignore for chain data and load-bearing here. It is also where `unreadable` rather than
+`absent` does its real work: an app extension nobody is serving right now has not been shown not
+to exist.
+
+### 12.8 The precondition
 
 A role the node does not hold must read as **unreadable**, never **absent**. Today it does the
 opposite: with `Enabled: false`, `DomainRoTx.GetLatest`, `GetAsOf` and `GetLatestValSize` return
@@ -744,7 +800,7 @@ forbids, and it is why the existing flag has to be hard — a node whose files h
 indistinguishable from a chain where the value never existed. Need cannot safely be mutable until
 this answer changes.
 
-### 12.6 Open
+### 12.9 Open
 
 - The `<ext>` vocabulary and the extension → roles mapping. File names carry the role token, not
   the extension, so the extension name must never be required in order to classify a file.
@@ -885,7 +941,7 @@ Must be in release 1, because each is a migration afterwards:
   segment that grants them.
 - `/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` are reserved as narrowings, so a grant
   written now does not have to be reissued to mean what it will mean later.
-- An extension is carried, verified and served from its name, root and hashes alone (§ 12.4a), so
+- An extension is carried, verified and served from its name, root and hashes alone (§ 12.5), so
   a later extension needs no entry in a compiled table and no new binary.
 
 Can follow the cut:
@@ -893,7 +949,7 @@ Can follow the cut:
 - The need interface itself, and the two worked examples (`rcache`, the log/trace indices).
 - Pointing the phase-1 gate at declared need rather than at the peer's offer.
 
-Blocked on, and not by itself a format question: the read answer of § 12.5. Until a role the node
+Blocked on, and not by itself a format question: the read answer of § 12.8. Until a role the node
 does not hold reads `unreadable` rather than `absent`, need cannot be mutable at runtime, so the
 examples cannot be wired even though the format is settled.
 
