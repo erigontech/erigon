@@ -2871,6 +2871,15 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		got := root(t, func(sd *execctx.SharedDomains) { changeOther(sd); wipe(sd, unused) })
 		require.Equal(t, want, got)
 	})
+	t.Run("a wipe of an address with a new empty account", func(t *testing.T) {
+		emptyAcc := accounts.SerialiseV3(&accounts.Account{})
+		putEmpty := func(sd *execctx.SharedDomains) {
+			require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, unused[:], emptyAcc, 2, nil))
+		}
+		want := root(t, putEmpty)
+		require.NotEqual(t, want, root(t, func(*execctx.SharedDomains) {}))
+		require.Equal(t, want, root(t, func(sd *execctx.SharedDomains) { putEmpty(sd); wipe(sd, unused) }))
+	})
 	t.Run("a child reads the wipe of its parent", func(t *testing.T) {
 		parent, child := newWiping(t), newDomains(t)
 		child.SetParent(parent)
