@@ -66,3 +66,24 @@ func TestBenchOtsGetBlockTransactionsAdvancesAfterRecordedDifference(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, "Block difference for block=1\nBlock difference for block=1\n", string(data))
 }
+
+func TestBenchOtsGetBlockTransactionsReturnsErigonErrors(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"rpc error", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"failed"}}`},
+		{"null result", `{"jsonrpc":"2.0","id":1,"result":null}`},
+		{"no full block", `{"jsonrpc":"2.0","id":1,"result":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			erigon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer erigon.Close()
+
+			var err error
+			require.NotPanics(t, func() {
+				err = BenchOtsGetBlockTransactions(erigon.URL, "", true, false, 1, 1, "", "")
+			})
+			require.ErrorContains(t, err, "(Erigon)")
+		})
+	}
+}

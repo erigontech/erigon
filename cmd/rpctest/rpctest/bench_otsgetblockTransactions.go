@@ -58,10 +58,6 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 			var b OtsBlockTransactions
 			res = reqGen.Erigon("ots_getBlockTransactions", reqGen.otsGetBlockTransactions(bn, pageCount, 10), &b)
 
-			if len(b.Result.FullBlock.Transactions) < 1 || !visitAllPages {
-				pageEnded = true
-			}
-
 			if !needCompare {
 				resultsCh <- res
 			}
@@ -72,6 +68,14 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 
 			if b.Error != nil {
 				return fmt.Errorf("error retrieving transactions of block (Erigon): %d %s", b.Error.Code, b.Error.Message)
+			}
+
+			if b.Result == nil || b.Result.FullBlock == nil {
+				return fmt.Errorf("missing transactions of block (Erigon) %d", bn)
+			}
+
+			if len(b.Result.FullBlock.Transactions) < 1 || !visitAllPages {
+				pageEnded = true
 			}
 
 			if needCompare {
