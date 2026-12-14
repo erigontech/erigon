@@ -227,7 +227,7 @@ func (tx accountBytesTx) GetAsOf(kv.Domain, []byte, uint64) ([]byte, bool, error
 }
 
 func TestHistoryReaderV3ReadAccountIncarnationTruncated(t *testing.T) {
-	for _, enc := range [][]byte{{1, 1}, {0}, {1}, {0, 1}, {0, 0}, {0, 0, 1}, {0, 0, 0}, {0, 0, 0, 1}} {
+	for _, enc := range [][]byte{{2, 1, 1}, {0}, {1}, {0, 1}, {0, 0}, {0, 0, 1}, {0, 0, 0}, {0, 0, 0, 1}} {
 		t.Run(fmt.Sprintf("%x", enc), func(t *testing.T) {
 			var err error
 			require.NotPanics(t, func() {
