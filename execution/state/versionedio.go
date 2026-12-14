@@ -2663,8 +2663,9 @@ func (io *VersionedIO) AsBlockAccessList() types.BlockAccessList {
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
 // so a block's list can be built while its txs are published.
 type BlockAccessListBuilder struct {
-	ac   map[accounts.Address]*accountState
-	next int
+	ac    map[accounts.Address]*accountState
+	next  int
+	slots int
 }
 
 func NewBlockAccessListBuilder() *BlockAccessListBuilder {
@@ -2673,6 +2674,9 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 
 // Next is the tx index Add expects; indexes start at -1, the pre-block system calls.
 func (b *BlockAccessListBuilder) Next() int { return b.next }
+
+// ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
+func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
 
 // AddRemaining adds every index of io from Next on.
 func (b *BlockAccessListBuilder) AddRemaining(io *VersionedIO) {
@@ -2699,12 +2703,18 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		if addr.IsNil() {
 			continue
 		}
+		account := ac[addr]
+		before := account.slotCount()
 		for key, tr := range inner {
 			if tr.internal {
 				continue
 			}
-			ensureAccountState(ac, addr).updateReadStorage(key, tr.Val)
+			if account == nil {
+				account = ensureAccountState(ac, addr)
+			}
+			account.updateReadStorage(key, tr.Val)
 		}
+		b.slots += account.slotCount() - before
 	}
 	for addr, tr := range rs.address {
 		if addr.IsNil() || tr.internal {
@@ -2806,9 +2816,11 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 				continue
 			}
 			account := ensureAccountState(ac, addr)
+			before := account.slotCount()
 			for key, w := range byKey {
 				account.applyWriteStorage(key, w.Val, w.Version.blockAccessIndex())
 			}
+			b.slots += account.slotCount() - before
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
@@ -3085,6 +3097,13 @@ func ensureAccountState(accounts map[accounts.Address]*accountState, addr accoun
 	account := newAccountState(addr)
 	accounts[addr] = account
 	return account
+}
+
+func (account *accountState) slotCount() int {
+	if account == nil {
+		return 0
+	}
+	return len(account.storageReads) + len(account.changes.StorageChanges)
 }
 
 func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint256.Int, accessIndex uint32) {
