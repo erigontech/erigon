@@ -533,9 +533,9 @@ func (ts *TransactionState) Close() {
 	journal.release()
 }
 
-// TxOutputBuffer gives the first top-level frame after Prepare a buffer for its
-// output that the next transaction reuses, and nil to any other caller. Whoever
-// keeps a transaction's output past the next Prepare must copy it.
+// TxOutputBuffer gives the first top-level output after Prepare a buffer that the
+// next transaction reuses, and nil to any later one. Whoever keeps a transaction's
+// output past the next Prepare must copy it.
 func (ts *TransactionState) TxOutputBuffer() *[]byte {
 	if !ts.txOutputFree {
 		return nil

@@ -71,6 +71,7 @@ func TestModExpInputFromPreviousTxOutput(t *testing.T) {
 	out, _, err := Call(modExp, previous, cfg)
 	require.NoError(t, err)
 	require.Equal(t, want, out)
+	require.Equal(t, input, previous)
 
 	out, _, err = Call(modExp, bytes.Clone(input), cfg)
 	require.NoError(t, err)

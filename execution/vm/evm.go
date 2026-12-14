@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/holiman/uint256"
 
@@ -45,14 +44,15 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 }
 
 // runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
-// callee frame would use.
+// callee frame would use. A top-level call takes a fresh output instead, except identity: its caller
+// keeps the transaction's output, and may pass it as the input of the next transaction.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
 	_, identity := p.(*dataCopy)
 	var appender outputAppender
-	if !identity {
+	if !identity && evm.depth > 0 {
 		if _, stateful := p.(StatefulPrecompiledContract); !stateful {
 			appender, _ = p.(outputAppender)
 		}
@@ -61,8 +61,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
-	// A top-level input can be a slice of the previous transaction's output, which is this buffer.
-	if buf == nil || evm.depth == 0 && overlaps(input, (*buf)[:cap(*buf)]) {
+	if buf == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	gasCost := p.RequiredGas(input)
@@ -79,18 +78,10 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 		return slices.Clip(*buf), remaining, nil
 	}
 	out, err := appender.RunAppend((*buf)[:0], input)
-	if err == nil && (evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput) {
+	if err == nil && uint64(len(out)) <= maxKeptCallOutput {
 		*buf = out
 	}
 	return slices.Clip(out), remaining, err
-}
-
-func overlaps(a, b []byte) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	aStart, bStart := uintptr(unsafe.Pointer(unsafe.SliceData(a))), uintptr(unsafe.Pointer(unsafe.SliceData(b)))
-	return aStart < bStart+uintptr(len(b)) && bStart < aStart+uintptr(len(a))
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
@@ -115,8 +106,6 @@ type EVM struct {
 
 	// depth is the current call stack
 	depth int
-	// txOutput receives the top-level frame's output; nil means a fresh copy.
-	txOutput *[]byte
 	// outputs[depth] receives the output of a nested call at depth, a frame or a
 	// precompile. Only the caller reads it, and only until its next call.
 	outputs *[16][]byte
@@ -995,9 +984,6 @@ func (evm *EVM) callTraceDepth(depth int) int {
 }
 
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	evm.TraceFrame(from, to)
 	if traced {
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)

@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -257,15 +258,17 @@ func TestCachedPrecompileSharedResultIsNotTheOutputBuffer(t *testing.T) {
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	code := []byte{
 		byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY),
-		// STATICCALL(gas, 0x100, 0, 160, 0, 0): a valid P256VERIFY returns a shared 32-byte result
-		byte(PUSH0), byte(PUSH0), byte(PUSH1), 160, byte(PUSH0), byte(PUSH2), 1, 0, byte(GAS), byte(STATICCALL), byte(POP),
+		// STATICCALL(gas, 0x100, 0, 160, 0, 32): a valid P256VERIFY returns a shared 32-byte result
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH1), 160, byte(PUSH0), byte(PUSH2), 1, 0, byte(GAS), byte(STATICCALL), byte(POP),
 		// STATICCALL(gas, 0x04, 160, 32, 0, 0) at the same depth
 		byte(PUSH0), byte(PUSH0), byte(PUSH1), 32, byte(PUSH1), 160, byte(PUSH1), 4, byte(GAS), byte(STATICCALL), byte(POP),
+		byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
 	}
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-	_, _, _, err = evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	out, _, _, err := evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 	require.NoError(t, err)
+	require.Equal(t, common.LeftPadBytes([]byte{1}, 32), out, "P256VERIFY accepts the signature")
 	require.Equal(t, common.LeftPadBytes([]byte{1}, 32), true32Byte)
 }
 
@@ -274,13 +277,17 @@ func TestTopLevelPrecompileKeepsALargeTxOutput(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-	var buf []byte
-	evm.txOutput = &buf
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
 	input := make([]byte, maxKeptCallOutput+1)
-	out, _, err := evm.runPrecompile(&dataCopy{}, input, mdgas.MdGas{Execution: 1_000_000}, evm.Config().Tracer)
-	require.NoError(t, err)
-	require.Len(t, out, len(input))
-	require.GreaterOrEqual(t, cap(buf), len(input))
+	var outputs [2]*byte
+	for i := range outputs {
+		prepareTx(evm, ts, identity)
+		out, _, _, err := evm.Call(accounts.ZeroAddress, identity, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		require.Len(t, out, len(input))
+		outputs[i] = &out[0]
+	}
+	require.Same(t, outputs[0], outputs[1])
 }
 
 func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
@@ -340,6 +347,37 @@ func TestRunAfterTopLevelPrecompileKeepsItsOutput(t *testing.T) {
 	require.NoError(t, err)
 	want := sha256.Sum256([]byte("one"))
 	require.Equal(t, want[:], first)
+}
+
+// A top-level precompile call with empty input leaves the transaction output buffer unused.
+func TestTxOutputBufferServesOneResult(t *testing.T) {
+	returnZeros := Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}
+	gas := mdgas.MdGas{Execution: 100_000}
+	for _, addr := range []byte{2, 4} {
+		for _, sameEVM := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%#x/sameEVM=%t", addr, sameEVM), func(t *testing.T) {
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				to := accounts.InternAddress(common.BytesToAddress([]byte{addr}))
+				first := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+				prepareTx(first, ts, to)
+				_, _, _, err := first.Call(accounts.ZeroAddress, to, nil, gas, uint256.Int{}, false)
+				require.NoError(t, err)
+
+				second := first
+				if !sameEVM {
+					second = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+				}
+				first.Reset(evmtypes.TxContext{}, ts)
+				prepareTx(first, ts, to)
+				kept, _, _, err := first.Run(returnZeros, gas, nil, false)
+				require.NoError(t, err)
+				_, _, _, err = second.Call(accounts.ZeroAddress, to, bytes.Repeat([]byte{1}, 32), gas, uint256.Int{}, false)
+				require.NoError(t, err)
+				require.Equal(t, make([]byte, 32), kept)
+			})
+		}
+	}
 }
 
 func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
