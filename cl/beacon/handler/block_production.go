@@ -3070,17 +3070,22 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
-	// 1 MiB, and a body over the limit is never joined.
-	body := io.LimitReader(r.Body, limit+1)
+	body, err := readChunked(http.MaxBytesReader(nil, r.Body, limit))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
+	}
+	return body, err
+}
+
+// readChunked is io.ReadAll with chunks that stop growing at 1 MiB: a large body wastes at most
+// 1 MiB, and a body that ends in an error is never joined.
+func readChunked(r io.Reader) ([]byte, error) {
 	size := 512
 	var chunks [][]byte
-	var n int64
 	c := make([]byte, 0, size)
 	for {
-		k, err := body.Read(c[len(c):cap(c)])
+		k, err := r.Read(c[len(c):cap(c)])
 		c = c[:len(c)+k]
-		n += int64(k)
 		if err == io.EOF {
 			break
 		}
@@ -3092,9 +3097,6 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 			size = min(size+size/2, 1<<20)
 			c = make([]byte, 0, size)
 		}
-	}
-	if n > limit {
-		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
 	if len(c) > 0 || len(chunks) == 0 {
 		chunks = append(chunks, c)
@@ -3305,10 +3307,16 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion {
+	if blk.Version() < clparams.FuluVersion && len(blobsSidecarsBytes) > 0 {
+		// Blob topics exist only on pre-Fulu digests, so a late pre-Fulu block's sidecars go to its own digest.
+		blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
 		for idx, blob := range blobsSidecarsBytes {
-			if err := a.publishGossip(ctx, gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
-				return err
+			topic := gossip.TopicNameBlobSidecar(uint64(idx))
+			if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, blob); err != nil {
+				return fmt.Errorf("publish %s: %w", topic, err)
 			}
 		}
 	}
@@ -3513,11 +3521,38 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	if err != nil {
 		return err
 	}
+	headVersion := a.beaconChainCfg.GetCurrentStateVersion(headSlot / a.beaconChainCfg.SlotsPerEpoch)
+	isGloas := headVersion >= clparams.GloasVersion
+	if isGloas {
+		unlock, ok := a.forkchoiceStore.TryLockExecutionHead()
+		if !ok {
+			log.Debug("BlockProduction: the execution head lock is held, skipping the head update", "root", headRoot)
+			return nil
+		}
+		defer unlock()
+	}
 	finalizedHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.FinalizedCheckpoint().Root)
 	safeHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.JustifiedCheckpoint().Root)
-	headVersion := a.beaconChainCfg.GetCurrentStateVersion(headSlot / a.beaconChainCfg.SlotsPerEpoch)
+	var executionHead common.Hash
+	if isGloas {
+		// A moved head is left to the canonical stage, so publication never sends an older payload status.
+		current, _, headErr := a.forkchoiceStore.GetHeadNode()
+		if headErr != nil {
+			return headErr
+		}
+		if current.Root != headRoot {
+			return nil
+		}
+		executionHead = a.forkchoiceStore.GetHeadExecutionHash(current)
+	} else {
+		executionHead = a.forkchoiceStore.GetEth1Hash(headRoot)
+	}
 	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
-	if _, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, a.forkchoiceStore.GetEth1Hash(headRoot), nil, headVersion); err != nil {
+	_, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
+	if isGloas {
+		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
+	}
+	if err != nil {
 		// Storing the block does not depend on the execution layer acknowledging the head in time,
 		// and the next head sends another update.
 		if !errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout) && !errors.Is(err, execution_client.ErrForkChoiceUpdateBusy) && !errors.Is(err, execution_client.ErrForkChoiceUpdateSyncing) {
@@ -3529,7 +3564,7 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	if _, err := a.attestationProducer.ProduceAndCacheAttestationData(headState, headRoot, block.Block.Slot); err != nil {
 		return err
 	}
-	if err := a.syncedData.OnHeadStateWithBlockRoot(headState, headRoot); err != nil {
+	if err := a.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot); err != nil {
 		return fmt.Errorf("failed to update synced data: %w", err)
 	}
 
@@ -3586,7 +3621,7 @@ func (a *ApiHandler) writeColumnSidecarsBatched(ctx context.Context, slot uint64
 }
 
 func (a *ApiHandler) selectedHeadState(auxiliaryRoot common.Hash) (common.Hash, uint64, *state.CachingBeaconState, error) {
-	auxiliaryState, err := a.forkchoiceStore.GetStateAtBlockRoot(auxiliaryRoot)
+	auxiliaryState, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(auxiliaryRoot, nil)
 	if err != nil {
 		return common.Hash{}, 0, nil, err
 	}
@@ -3600,7 +3635,7 @@ func (a *ApiHandler) selectedHeadState(auxiliaryRoot common.Hash) (common.Hash, 
 	if headRoot == auxiliaryRoot {
 		return headRoot, headSlot, auxiliaryState, nil
 	}
-	headState, err := a.forkchoiceStore.GetStateAtBlockRoot(headRoot)
+	headState, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(headRoot, nil)
 	if err != nil {
 		return common.Hash{}, 0, nil, err
 	}

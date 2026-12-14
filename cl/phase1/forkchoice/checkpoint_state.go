@@ -35,12 +35,9 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 )
 
-const randaoMixesLength = 65536
-
 // We only keep in memory a fraction of the beacon state when it comes to checkpoint.
 type checkpointState struct {
 	beaconConfig *clparams.BeaconChainConfig
-	randaoMixes  solid.HashVectorSSZ
 	shuffledSet  []uint32 // shuffled set of active validators
 	// validator data
 	balances []uint64
@@ -89,13 +86,13 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 		writeToBitset(slasheds, i, validator.Slashed())
 	}
 
-	mixes := solid.NewHashVector(randaoMixesLength)
-	randaoMixes.CopyTo(mixes)
+	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
+		beaconConfig.EpochsPerHistoricalVector
+	mix := randaoMixes.Get(int(mixPosition))
 
 	// bitsets size
 	c := &checkpointState{
 		beaconConfig:           beaconConfig,
-		randaoMixes:            mixes,
 		balances:               balances,
 		genesisValidatorsRoot:  genesisValidatorsRoot,
 		fork:                   fork,
@@ -107,13 +104,11 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 		epoch:                  epoch,
 		publicKeysRegistry:     publicKeysRegistry,
 	}
-	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
-		beaconConfig.EpochsPerHistoricalVector
 	activeIndicies := c.getActiveIndicies()
 	monitor.ObserveActiveValidatorsCount(len(activeIndicies))
 	c.shuffledSet = make([]uint32, len(activeIndicies))
 	start := time.Now()
-	c.shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, c.randaoMixes.Get(int(mixPosition)), c.shuffledSet, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
+	c.shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, mix, c.shuffledSet, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
 	shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
 	return c
 }

@@ -410,10 +410,6 @@ func relName(root, fname string) string {
 // (canonical mode) against the per-block executionWitness, returning a non-nil
 // error on block-import failure or witness divergence.
 func runWitnessTest(test *testutil.WitnessBlockTest, witnesses map[zkevmWitnessKey]*testutil.ExpectedWitness, name string) error {
-	// Every zkevm block carries a blockAccessList, so the BAL (parallel) executor
-	// must be enabled.
-	test.ExperimentalBAL = true
-
 	m, err := test.RunWithTesterCLI()
 	if m != nil {
 		defer m.Close()

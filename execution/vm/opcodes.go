@@ -243,13 +243,9 @@ const (
 	REVERT       OpCode = 0xfd
 	INVALID      OpCode = 0xfe
 	SELFDESTRUCT OpCode = 0xff
-	// SENDALL is Bogota's name for SELFDESTRUCT. The assembler accepts both
-	// names, and OpCode.String returns "SELFDESTRUCT" for trace compatibility.
-	SENDALL OpCode = SELFDESTRUCT
 )
 
-// Since the opcodes aren't all in order we can't use a regular slice.
-var opCodeToString = map[OpCode]string{
+var opCodeToString = [256]string{
 	// 0x0 range - arithmetic ops.
 	STOP:       "STOP",
 	ADD:        "ADD",
@@ -611,10 +607,10 @@ var stringToOp = map[string]OpCode{
 	"REVERT":         REVERT,
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
-	"SENDALL":        SENDALL,
 }
 
-// StringToOp finds the opcode whose name is stored in `str`.
+// StringToOp returns the opcode for an uppercase mnemonic.
+// Unknown mnemonics return zero (STOP).
 func StringToOp(str string) OpCode {
 	return stringToOp[str]
 }

@@ -48,7 +48,7 @@ type Phase0Data struct {
 }
 
 type ValidatorSet struct {
-	list cowList
+	list cowList[validatorRecord]
 
 	// We have phase0 data below
 	phase0Data   []Phase0Data
@@ -149,9 +149,26 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int) error {
 	if err := v.checkEncodedLen(n); err != nil {
 		return err
 	}
-	if err := v.list.decodeFrom(r, n/ValidatorSize); err != nil {
+	var err error
+	chunks := v.list.build(v.list.layout, n/ValidatorSize, func(dst []byte, from int) {
+		if err != nil {
+			return
+		}
+		if _, err = io.ReadFull(r, dst); err != nil {
+			return
+		}
+		for i := 88; i < len(dst); i += ValidatorSize {
+			if dst[i] > 1 {
+				err = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/ValidatorSize, dst[i])
+				return
+			}
+		}
+	})
+	if err != nil {
 		return err
 	}
+	v.list.chunks, v.list.l = chunks, n/ValidatorSize
+	v.list.dropTop()
 	v.resetDerived()
 	return nil
 }

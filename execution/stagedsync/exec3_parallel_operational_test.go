@@ -240,7 +240,7 @@ func TestParallelStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 	ts := state.New(failingAccountStateReader{NoopReader: state.NewNoopReader(), err: cause})
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.Zero(t, result.TxIn.Len())
@@ -279,7 +279,7 @@ func TestParallelBlockhashHeaderReadErrorUsesOperationalBlockResult(t *testing.T
 	ts := state.New(state.NewNoopReader())
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)
@@ -307,7 +307,7 @@ func TestParallelTransitionPanicUsesOperationalBlockResult(t *testing.T) {
 	ts := state.New(panickingAccountStateReader{NoopReader: state.NewNoopReader(), panicValue: panicValue})
 	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ts, nil))
+	require.NoError(t, task.Reset(evm, ts))
 	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)

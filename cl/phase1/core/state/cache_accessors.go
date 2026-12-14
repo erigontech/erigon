@@ -424,7 +424,7 @@ func (b *CachingBeaconState) ComputeNextSyncCommittee() (*solid.SyncCommittee, e
 	activeValidatorIndicies := b.GetActiveValidatorsIndices(epoch)
 	activeValidatorCount := uint64(len(activeValidatorIndicies))
 	if activeValidatorCount == 0 {
-		return nil, fmt.Errorf("cannot compute next sync committee: no active validators at epoch %d", epoch)
+		return nil, fmt.Errorf("cannot compute next sync committee: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 		beaconConfig.EpochsPerHistoricalVector
@@ -682,6 +682,10 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 			return nil, err
 		}
 		indices = append(indices, committee...)
+	}
+
+	if len(indices) == 0 && len(b.GetActiveValidatorsIndices(epoch)) == 0 {
+		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 
 	// compute_balance_weighted_selection with shuffle_indices=false

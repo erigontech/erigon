@@ -318,7 +318,7 @@ type downloaderTest struct {
 
 // newDownloaderTest creates a Downloader with proper cleanup handling.
 // All resources (cfg.TorrentLogFile and downloader) are automatically cleaned up via t.Cleanup.
-func newDownloaderTest(t *testing.T) *downloaderTest {
+func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *downloaderTest {
 	require := require.New(t)
 
 	dirs := datadir.New(t.TempDir())
@@ -343,6 +343,9 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		// on UDP bind).
 		cfg.ClientConfig.DisableUTP = true
 	}
+	for _, f := range configure {
+		f(cfg)
+	}
 
 	d, err := New(t.Context(), cfg, log.New())
 	require.NoError(err)
@@ -361,6 +364,17 @@ func newDownloaderTest(t *testing.T) *downloaderTest {
 		cfg:        cfg,
 		downloader: d,
 	}
+}
+
+func TestNewWaitsForPublicIpBeforeTorrentClient(t *testing.T) {
+	var waited bool
+	newDownloaderTest(t, func(cfg *downloadercfg.Cfg) {
+		cfg.WaitPublicIp = func() {
+			require.Nil(t, cfg.ClientConfig.DefaultStorage, "torrent client created before the public IP is final")
+			waited = true
+		}
+	})
+	require.True(t, waited, "New did not wait for the public IP")
 }
 
 func TestDownloaderCompletedAndResetProgress(t *testing.T) {
@@ -1345,6 +1359,36 @@ func TestKeptLocalSnapshotWithInfolessMetainfoIsSeeded(t *testing.T) {
 	require.True(registered, "an info-less .torrent left the kept snapshot unseedable")
 	require.NotNil(tor.Info(), "the kept snapshot is registered against an info-less torrent")
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
+}
+
+// A kept snapshot without a .torrent gets metainfo built with the configured layout and piece
+// length, whatever its preverified infohash was built with.
+func TestKeptLocalSnapshotWithoutMetainfoUsesConfiguredMetainfo(t *testing.T) {
+	for _, hybrid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hybrid=%v", hybrid), func(t *testing.T) {
+			require := require.New(t)
+			setHybridTorrents(t, hybrid)
+			setPieceSize(t, 16<<20)
+			d, _, name, path := newLocalSnapshotTest(t)
+			markInitialDownloadComplete(t, d)
+			published, err := newMetaInfoFromFile(path, name, false, 2<<20)
+			require.NoError(err)
+
+			require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
+
+			mi, err := metainfo.LoadFromFile(d.metainfoFilePathForName(name))
+			require.NoError(err)
+			info, err := mi.UnmarshalInfo()
+			require.NoError(err)
+			require.EqualValues(16<<20, info.PieceLength)
+			require.Equal(hybrid, info.HasV2())
+			d.lock.RLock()
+			tor, registered := d.torrentsByName[name]
+			d.lock.RUnlock()
+			require.True(registered)
+			require.Equal(mi.HashInfoBytes(), tor.InfoHash())
+		})
+	}
 }
 
 // metainfoFilePathForName appends .torrent unconditionally, AtomicTorrentFS.Delete only when it is

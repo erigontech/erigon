@@ -47,21 +47,6 @@ import (
 )
 
 func TestEngineApiClearsFreshTouchedEmptyAccount(t *testing.T) {
-	tests := []struct {
-		name            string
-		experimentalBAL bool
-	}{
-		{name: "serial builder"},
-		{name: "experimental BAL builder", experimentalBAL: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			testEngineApiClearsFreshTouchedEmptyAccount(t, test.experimentalBAL)
-		})
-	}
-}
-
-func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL bool) {
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlError)
 	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
@@ -81,9 +66,6 @@ func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL b
 
 	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
 		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: coinbaseKey,
-		EthConfigTweaker: func(cfg *ethconfig.Config) {
-			cfg.ExperimentalBAL = experimentalBAL
-		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, eat.Close()) })
