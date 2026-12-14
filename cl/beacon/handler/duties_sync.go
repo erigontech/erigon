@@ -123,9 +123,12 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	}
 	// Now we can iterate over the sync committee and fill the response
 	for idx, committeeParticipantPublicKey := range syncCommittee.GetCommittee() {
-		committeeParticipantIndex, _, err := a.syncedData.ValidatorIndexByPublicKey(committeeParticipantPublicKey)
+		committeeParticipantIndex, found, err := a.syncedData.ValidatorIndexByPublicKey(committeeParticipantPublicKey)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not find validator with public key %x: %w", committeeParticipantPublicKey, err))
+		}
+		if !found {
+			continue
 		}
 		if _, ok := dutiesSet[committeeParticipantIndex]; !ok {
 			continue

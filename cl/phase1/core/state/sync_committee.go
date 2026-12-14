@@ -17,7 +17,10 @@
 package state
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
@@ -41,4 +44,26 @@ func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.Syn
 		return s.NextSyncCommittee(), nil
 	}
 	return nil, ErrSyncCommitteeNotInState
+}
+
+func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	committee := b.CurrentSyncCommittee()
+	if committee == nil {
+		return nil, errors.New("nil current sync committee in s")
+	}
+	data := committee.Bytes()
+	if m := b.publicKeyIndices.syncCommittee; m != nil && bytes.Equal(m.committee, data) {
+		return slices.Clone(m.indices), nil
+	}
+	indices := make([]uint64, committee.CommitteeSize())
+	for i := range indices {
+		key := committee.PublicKeyAt(i)
+		index, ok := b.ValidatorIndexByPubkey(key)
+		if !ok {
+			return nil, fmt.Errorf("validator public key does not exist in state: %x", key)
+		}
+		indices[i] = index
+	}
+	b.publicKeyIndices.syncCommittee = &syncCommitteeIndices{committee: bytes.Clone(data), indices: indices}
+	return slices.Clone(indices), nil
 }

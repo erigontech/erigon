@@ -21,7 +21,10 @@ import (
 )
 
 func (b *CachingBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
-	return b.publicKeyIndices.get(key)
+	if b.BeaconState == nil {
+		return 0, false
+	}
+	return b.publicKeyIndices.get(key, b.ValidatorSet())
 }
 
 // PreviousStateRoot gets the previously saved state root and then deletes it.

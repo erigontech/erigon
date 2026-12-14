@@ -59,7 +59,7 @@ func BenchmarkBeaconStateDecodeSSZ2400k(b *testing.B) {
 }
 
 // BenchmarkBeaconStateDecodeSSZ2400kWithReference decodes the source with and without a reference
-// that is a few slots ahead of it. retained-MB is the heap one decoded state keeps alive on its own.
+// that is a few slots ahead of it. retained-MiB is the heap one decoded state keeps alive on its own.
 // The adversarial case differs from the source in one validator of every registry chunk but chunk 0.
 func BenchmarkBeaconStateDecodeSSZ2400kWithReference(b *testing.B) {
 	for _, version := range benchmarkVersions {
@@ -116,7 +116,7 @@ func BenchmarkBeaconStateDecodeSSZ2400kWithReference(b *testing.B) {
 					}
 					b.StopTimer()
 					b.ReportMetric(float64(viewTime)/float64(time.Microsecond)/float64(b.N), "view-us")
-					b.ReportMetric(retainedMB(func() *CachingBeaconState { return decodeShared(reference.ref) }), "retained-MB")
+					b.ReportMetric(retainedMiB(func() *CachingBeaconState { return decodeShared(reference.ref) }), "retained-MiB")
 				})
 			}
 			b.Run("plain", func(b *testing.B) {
@@ -126,13 +126,13 @@ func BenchmarkBeaconStateDecodeSSZ2400kWithReference(b *testing.B) {
 					decodePlain()
 				}
 				b.StopTimer()
-				b.ReportMetric(retainedMB(decodePlain), "retained-MB")
+				b.ReportMetric(retainedMiB(decodePlain), "retained-MiB")
 			})
 		})
 	}
 }
 
-func retainedMB(build func() *CachingBeaconState) float64 {
+func retainedMiB(build func() *CachingBeaconState) float64 {
 	var alive, dropped runtime.MemStats
 	func() {
 		decoded := build()
@@ -142,7 +142,7 @@ func retainedMB(build func() *CachingBeaconState) float64 {
 	}()
 	runtime.GC()
 	runtime.ReadMemStats(&dropped)
-	return float64(int64(alive.HeapAlloc)-int64(dropped.HeapAlloc)) / 1e6
+	return float64(int64(alive.HeapAlloc)-int64(dropped.HeapAlloc)) / (1 << 20)
 }
 
 // BenchmarkUpgradeToGloas2400k times UpgradeToGloas and the first HashSSZ on a fresh Fulu state per iteration.

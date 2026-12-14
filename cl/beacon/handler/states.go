@@ -607,9 +607,12 @@ func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitt
 	}
 	for i, publicKey := range committee {
 		// get the validator index of the committee
-		validatorIndex, _, err := a.syncedData.ValidatorIndexByPublicKey(publicKey)
+		validatorIndex, found, err := a.syncedData.ValidatorIndexByPublicKey(publicKey)
 		if err != nil {
 			return nil, fmt.Errorf("could not read validator index: %x. %w", publicKey, err)
+		}
+		if !found {
+			return nil, fmt.Errorf("sync committee public key %x is not in the validator registry", publicKey)
 		}
 		idx := strconv.FormatInt(int64(validatorIndex), 10)
 		response.Validators[i] = idx

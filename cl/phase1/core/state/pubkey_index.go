@@ -17,36 +17,74 @@
 package state
 
 import (
+	"encoding/binary"
+	"math"
+
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
 // pubkeyIndexBase is immutable after construction and shared by a state and its copies.
 type pubkeyIndexBase struct {
-	entries map[[48]byte]uint64
-	length  int
+	// prefixes maps the first 8 key bytes to the index, or to collidedPrefix when several keys share them.
+	prefixes   map[uint64]uint64
+	collided   map[[48]byte]uint64
+	length     int
+	duplicates bool
+}
+
+const collidedPrefix = math.MaxUint64
+
+func pubkeyPrefix(key *[48]byte) uint64 { return binary.LittleEndian.Uint64(key[:8]) }
+
+func (b *pubkeyIndexBase) addCollided(key [48]byte, index uint64) {
+	if b.collided == nil {
+		b.collided = make(map[[48]byte]uint64)
+	}
+	if _, ok := b.collided[key]; ok {
+		b.duplicates = true
+	}
+	b.collided[key] = index
 }
 
 // pubkeyIndex answers from delta first, then from base entries below limit.
 // A state whose registry is shorter than base's must not see the entries past limit.
 type pubkeyIndex struct {
-	base  *pubkeyIndexBase
-	limit int
-	delta map[[48]byte]uint64
+	base          *pubkeyIndexBase
+	limit         int
+	delta         map[[48]byte]uint64
+	syncCommittee *syncCommitteeIndices
+}
+
+// syncCommitteeIndices is immutable after construction and shared by a state and its copies.
+type syncCommitteeIndices struct {
+	committee []byte
+	indices   []uint64
 }
 
 func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 	length := validators.Length()
-	entries := make(map[[48]byte]uint64, length)
+	base := &pubkeyIndexBase{prefixes: make(map[uint64]uint64, length), length: length}
 	for index, validator := range validators.All(0, length) {
-		entries[validator.PublicKey()] = uint64(index)
+		key := validator.PublicKey()
+		prefix := pubkeyPrefix(&key)
+		first, seen := base.prefixes[prefix]
+		switch {
+		case !seen:
+			base.prefixes[prefix] = uint64(index)
+			continue
+		case first != collidedPrefix:
+			base.addCollided(validators.Get(int(first)).PublicKey(), first)
+			base.prefixes[prefix] = collidedPrefix
+		}
+		base.addCollided(key, uint64(index))
 	}
-	return pubkeyIndex{base: &pubkeyIndexBase{entries: entries, length: length}, limit: length}
+	return pubkeyIndex{base: base, limit: length}
 }
 
 func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkeyIndex {
 	from := min(src.limit, validators.Length())
 	// A duplicate key keeps its last index, which a shorter registry may not see.
-	if src.base == nil || (from < src.base.length && len(src.base.entries) != src.base.length) {
+	if src.base == nil || (from < src.base.length && src.base.duplicates) {
 		return newPubkeyIndex(validators)
 	}
 	copied := pubkeyIndex{base: src.base, limit: from}
@@ -64,17 +102,20 @@ func (p *pubkeyIndex) add(key [48]byte, index uint64) {
 		p.delta = make(map[[48]byte]uint64)
 	}
 	p.delta[key] = index
+	p.syncCommittee = nil
 }
 
-func (p *pubkeyIndex) get(key [48]byte) (uint64, bool) {
-	if index, ok := p.delta[key]; ok {
-		return index, true
+func (p *pubkeyIndex) get(key [48]byte, validators *solid.ValidatorSet) (uint64, bool) {
+	index, ok := p.delta[key]
+	if !ok && p.base != nil {
+		index, ok = p.base.prefixes[pubkeyPrefix(&key)]
+		if index == collidedPrefix {
+			index, ok = p.base.collided[key]
+		}
+		ok = ok && index < uint64(p.limit)
 	}
-	if p.base == nil {
+	if !ok || index >= uint64(validators.Length()) || validators.Get(int(index)).PublicKey() != key {
 		return 0, false
 	}
-	if index, ok := p.base.entries[key]; ok && index < uint64(p.limit) {
-		return index, true
-	}
-	return 0, false
+	return index, true
 }

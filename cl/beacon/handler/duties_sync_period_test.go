@@ -111,3 +111,51 @@ func TestGetSyncDutiesNextPeriodBoundary(t *testing.T) {
 		})
 	}
 }
+
+func setupSyncDutiesWithMixedCommittee(t *testing.T) *ApiHandler {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	db, _, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	h.beaconChainCfg.AltairForkEpoch = 0
+	validatorZero, err := postState.ValidatorPublicKey(0)
+	require.NoError(t, err)
+	absent := common.Bytes48{0xaa}
+	keys := make([]common.Bytes48, cfg.SyncCommitteeSize)
+	for i := range keys {
+		keys[i] = validatorZero
+		if i%2 == 1 {
+			keys[i] = absent
+		}
+	}
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	committee := solid.NewSyncCommitteeFromParameters(keys, validatorZero)
+	require.NoError(t, tx.Put(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(0), committee.Bytes()))
+	require.NoError(t, tx.Commit())
+	return h
+}
+
+func TestGetSyncDutiesIgnoresUnknownCommitteeKey(t *testing.T) {
+	h := setupSyncDutiesWithMixedCommittee(t)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/sync/0", strings.NewReader(`["0"]`))
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var out struct {
+		Data []struct {
+			ValidatorIndex string   `json:"validator_index"`
+			Indices        []string `json:"validator_sync_committee_indices"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&out))
+	require.Len(t, out.Data, 1)
+	require.Equal(t, "0", out.Data[0].ValidatorIndex)
+	want := make([]string, 0, h.beaconChainCfg.SyncCommitteeSize/2)
+	for i := 0; i < int(h.beaconChainCfg.SyncCommitteeSize); i += 2 {
+		want = append(want, strconv.Itoa(i))
+	}
+	require.Equal(t, want, out.Data[0].Indices)
+}

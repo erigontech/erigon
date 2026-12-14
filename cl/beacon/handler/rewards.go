@@ -219,9 +219,12 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	participantReward := int64(a.syncParticipantReward(totalActiveBalance))
 
 	for committeeIdx, v := range committee {
-		idx, _, err := a.syncedData.ValidatorIndexByPublicKey(v)
+		idx, found, err := a.syncedData.ValidatorIndexByPublicKey(v)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
+		}
+		if !found {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("sync committee public key %x is not in the validator registry", v))
 		}
 		if len(filterIndiciesSet) > 0 {
 			if _, ok := filterIndiciesSet[idx]; !ok {
