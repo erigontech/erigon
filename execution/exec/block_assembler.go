@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -114,7 +116,6 @@ type BlockAssembler struct {
 	*AssembledBlock
 	cfg            AssemblerCfg
 	balBuilder     *state.BlockAccessListBuilder
-	balReserve     uint64
 	balRejectedGas uint64
 	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
 	blockRules     *chain.Rules
@@ -152,7 +153,10 @@ func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.
 // at overridden addresses, with no extra account or storage accesses.
 // Only requests from earlier blocks need a reservation for their data slots.
 // Enqueuing a request already adds those slots to the current block's BAL.
-func (ba *BlockAssembler) finalizationBALReserve(reader state.StateReader) (uint64, error) {
+func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error {
+	for _, w := range ba.Withdrawals {
+		ba.balBuilder.Reserve(accounts.InternAddress(w.Address), uint256.Int{}, 0)
+	}
 	cfg := ba.cfg.ChainConfig
 	queues := [...]struct {
 		address                      accounts.Address
@@ -165,30 +169,35 @@ func (ba *BlockAssembler) finalizationBALReserve(reader state.StateReader) (uint
 		{cfg.GetValidatorPQRegistrationContract(), 1024, 5},
 		{cfg.GetBuilderPQRegistrationContract(), 1024, 4},
 	}
-	// Each queue touches its address and four slots (excess, count, head, tail).
+	// The first four slots hold excess, count, head and tail. Queue records
+	// follow in order, starting at slot 4 for request index zero.
+	const dataStart = 4
 	headKey := accounts.InternKey(common.Hash{31: 2})
 	tailKey := accounts.InternKey(common.Hash{31: 3})
-	items := uint64(len(ba.Withdrawals) + 5*len(queues))
 	for _, q := range queues {
+		ba.balBuilder.Reserve(q.address, uint256.Int{}, dataStart)
 		tail, _, err := reader.ReadAccountStorage(q.address, tailKey)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if tail.IsZero() {
 			continue
 		}
 		head, _, err := reader.ReadAccountStorage(q.address, headKey)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		pending := tail.Sub(&tail, &head)
 		count := q.maxRequests
 		if pending.LtUint64(count) {
 			count = pending.Uint64()
 		}
-		items += count * q.slotsPerRequest
+		var first uint256.Int
+		first.Mul(&head, uint256.NewInt(q.slotsPerRequest))
+		first.AddUint64(&first, dataStart)
+		ba.balBuilder.Reserve(q.address, first, count*q.slotsPerRequest)
 	}
-	return items, nil
+	return nil
 }
 
 func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) error {
@@ -207,8 +216,7 @@ func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalT
 	}
 	// Explicit lists must be included in full and are checked against the final BAL.
 	if ba.blockRules.IsBogota && ba.blockRules.IsEIPEnabled(7928) && !ba.cfg.RequireAllTransactions {
-		ba.balReserve, err = ba.finalizationBALReserve(ts.StateReader())
-		if err != nil {
+		if err := ba.reserveFinalizationBAL(ts.StateReader()); err != nil {
 			return err
 		}
 	}
@@ -253,10 +261,14 @@ func (ba *BlockAssembler) AddTransactions(
 	}
 	header := ba.AssembledBlock.Header
 	maxItems := header.GasLimit / types.BalItemCost
-	if ba.balReserve > maxItems {
+	var reservedItems uint64
+	if ba.balBuilder != nil {
+		reservedItems = ba.balBuilder.ReservedItems()
+	}
+	if reservedItems > maxItems {
 		logger.Debug(
 			fmt.Sprintf("[%s] Stopping transaction selection because the BAL reservation exceeds the limit", logPrefix),
-			"block", header.Number.Uint64(), "reservedItems", ba.balReserve, "maxItems", maxItems,
+			"block", header.Number.Uint64(), "reservedItems", reservedItems, "maxItems", maxItems,
 		)
 		return nil, true, nil
 	}
@@ -374,13 +386,13 @@ LOOP:
 			state.ReleaseExec(cur)
 			return coalescedLogs, true, err
 		}
-		if ba.balReserve != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems-ba.balReserve) {
+		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
 			ba.balRejectedGas += gasUsed.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
 				fmt.Sprintf("[%s] Skipping transaction that exceeds the remaining BAL budget", logPrefix),
 				"block", header.Number.Uint64(), "hash", txn.Hash(),
-				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", ba.balReserve, "maxItems", maxItems,
+				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", reservedItems, "maxItems", maxItems,
 				"rejectedExecutionGas", ba.balRejectedGas,
 			)
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
