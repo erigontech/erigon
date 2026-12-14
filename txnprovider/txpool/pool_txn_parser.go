@@ -174,7 +174,7 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 			return nil, types.ErrBlobTxnEmptyBlobs
 		}
 	case *types.FrameTransaction:
-		// Classify an exhausted nonce as malformed gossip before checking pool policy.
+		// Classify invalid nonce fields as malformed gossip before checking pool policy.
 		if err := tx.ValidateNonce(); err != nil {
 			return nil, err
 		}

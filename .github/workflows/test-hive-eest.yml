@@ -137,7 +137,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 14197 # Missing EIP-8483 registration calls and unmapped nonce key errors (#27619, #25241).
-              wirex-max-failures: 28372 # Both BAL delivery modes, including frame decoding failures (#26421, #25241).
+              wirex-max-failures: 28366 # Both BAL delivery modes, including frame gas and fee overflows (#26421, #25241).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
