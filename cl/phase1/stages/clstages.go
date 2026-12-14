@@ -101,14 +101,12 @@ type Cfg struct {
 	forkChoiceIndicesChanged     <-chan struct{}
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
-	// chainTipGapParent is the missing parent of a chain-tip block that the ancestor lookup window does not link to fork
-	// choice. The fork point is further back, so ForwardSync then starts from the finalized slot. MetaCatchingUp does not
-	// choose ForwardSync while blocks built on the stale head, such as the node's own proposals, keep the highest seen
-	// slot current.
-	chainTipGapParent common.Hash
-	// chainTipGapForwardSyncSlot is the slot at which the last ForwardSync for such a gap returned. A peer can serve
-	// unlinked chains at will, so such a ForwardSync starts at most once per epoch.
-	chainTipGapForwardSyncSlot uint64
+	// chainTipGap is set while ForwardSync parts cover a chain-tip block whose fork point is below the ancestor lookup
+	// window.
+	chainTipGap *chainTipGap
+	// chainTipGapRetrySlot is the first slot at which a new chain-tip gap can be recorded. A peer can serve unlinked
+	// chains at will, so a gap is followed by a back-off.
+	chainTipGapRetrySlot uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
 	pendingTipFetch    *chainTipFetch
@@ -473,6 +471,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 				TransitionFunc: func(cfg *Cfg, args Args, err error) string {
 					if cfg.pendingBlockWrite != nil {
 						return ChainTipSync
+					}
+					// ForkChoice runs between the parts of a chain-tip gap, so the head and the forkchoice update stay current.
+					if cfg.chainTipGap != nil {
+						return ForkChoice
 					}
 					// If forward sync is stale (no progress), go directly to ChainTipSync
 					// so gossip can deliver blocks that range requests cannot.

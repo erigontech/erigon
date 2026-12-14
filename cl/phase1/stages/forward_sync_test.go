@@ -105,13 +105,15 @@ func TestForwardSyncFlushesBlockCollectorAfterInsertion(t *testing.T) {
 }
 
 func TestForwardSyncStartSlot(t *testing.T) {
-	require.EqualValues(t, 700, forwardSyncStartSlot(1000, 64, 63, false), "maxReorgRange below the highest seen slot")
-	require.EqualValues(t, 100, forwardSyncStartSlot(200, 64, 100, false), "not below the anchor")
-	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, true), "a chain-tip gap starts at the finalized slot")
+	require.EqualValues(t, 700, forwardSyncStartSlot(1000, 64, 63, nil), "maxReorgRange below the highest seen slot")
+	require.EqualValues(t, 100, forwardSyncStartSlot(200, 64, 100, nil), "not below the anchor")
+	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{}), "the first part of a chain-tip gap starts at the finalized slot")
+	require.EqualValues(t, 500, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 500}), "a later part starts where the previous one stopped")
 }
 
-// A ForwardSync run takes a recorded chain-tip gap and starts the throttle when it returns.
-func TestForwardSyncTakesTheChainTipGap(t *testing.T) {
+// A ForwardSync part that makes no progress ends the gap without linking it, so the next gap waits for the long
+// back-off.
+func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	cfg, _, _, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	anchorSlot := cfg.forkChoice.AnchorSlot()
 	cfg.beaconCfg.GloasForkEpoch = anchorSlot/cfg.beaconCfg.SlotsPerEpoch + 1
@@ -120,12 +122,12 @@ func TestForwardSyncTakesTheChainTipGap(t *testing.T) {
 	clock.EXPECT().GetCurrentEpoch().Return(anchorSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(anchorSlot).AnyTimes()
 	cfg.ethClock = clock
-	cfg.chainTipGapParent = common.Hash{1}
+	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10}
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
 
-	require.Zero(t, cfg.chainTipGapParent)
-	require.Equal(t, anchorSlot, cfg.chainTipGapForwardSyncSlot)
+	require.Nil(t, cfg.chainTipGap)
+	require.Equal(t, anchorSlot+chainTipGapUnlinkedBackoffEpochs*cfg.beaconCfg.SlotsPerEpoch, cfg.chainTipGapRetrySlot)
 }
 
 // Forward sync imports blocks without their columns, so it asks for a backfill of the range it
