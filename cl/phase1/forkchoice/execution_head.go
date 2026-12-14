@@ -67,54 +67,85 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	knownInvalid := f.executionHashMarkedInvalid(hash)
-	switch {
-	case engineReportedValid && knownInvalid:
-		log.Error("[Caplin] Execution layer confirmed a rejected fork choice head", "executionHash", hash)
-		return true
-	case engineReportedValid:
+	if engineReportedValid {
+		if knownInvalid {
+			log.Error("[Caplin] Execution layer confirmed a rejected fork choice head", "executionHash", hash)
+			return true
+		}
 		f.validateExecutionHeadLocked(hash)
 		return false
-	case !knownInvalid && f.executionHashWasValidatedLocked(hash):
+	}
+
+	var verified map[common.Hash]bool
+	if !knownInvalid || rejectedWithHash {
+		verified = f.verifiedPayloadsLocked(hash)
+	}
+	if !knownInvalid && verified[hash] {
 		log.Error("[Caplin] Execution layer rejected a validated fork choice head", "executionHash", hash, "err", err)
 		f.validateExecutionHeadLocked(hash)
 		return true
 	}
 	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
-	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid)
+	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid, verified)
 	return true
 }
 
 func (f *ForkChoiceStore) validateExecutionHeadLocked(hash common.Hash) {
-	if payload := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated); payload != nil {
-		f.validateOptimisticAncestorsLocked(payload.parentHash)
-	} else if f.executionPayloadStatus != nil {
-		f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
+	untracked := f.validateOptimisticAncestorsLocked(hash)
+	if f.cachedValidPayload(untracked) {
+		return
+	}
+	// The engine confirms the head hash even without a local payload.
+	// Only follow an inline parent link if the payload matches its hash.
+	inline := f.retainedInlinePayloadsLocked()
+	for !f.executionHashMarkedInvalid(untracked) {
+		parent, verified := inline[untracked].verifiedParent()
+		if f.executionPayloadStatus != nil && (untracked == hash || verified) {
+			f.executionPayloadStatus.Add(untracked, execution_client.PayloadStatusValidated)
+		}
+		if !verified {
+			return
+		}
+		delete(inline, untracked)
+		untracked = f.validateOptimisticAncestorsLocked(parent)
 	}
 }
 
-func (f *ForkChoiceStore) executionHashWasValidatedLocked(hash common.Hash) bool {
-	if f.executionPayloadStatus != nil {
-		if status, _ := f.executionPayloadStatus.Peek(hash); status == execution_client.PayloadStatusValidated {
-			return true
-		}
-	}
-	if f.forkGraph == nil {
+func (f *ForkChoiceStore) cachedValidPayload(hash common.Hash) bool {
+	if f.executionPayloadStatus == nil {
 		return false
 	}
-	// Another beacon root can still carry the verified payload after its hash is evicted.
+	status, _ := f.executionPayloadStatus.Get(hash)
+	return status == execution_client.PayloadStatusValidated
+}
+
+// After cache eviction another root can still carry a verified copy of the
+// head or an ancestor. Inline ancestors can be absent from optimisticPayloads.
+func (f *ForkChoiceStore) verifiedPayloadsLocked(head common.Hash) map[common.Hash]bool {
+	if f.cachedValidPayload(head) {
+		return map[common.Hash]bool{head: true}
+	}
+	if f.forkGraph == nil {
+		return nil
+	}
+	verified := make(map[common.Hash]bool)
 	for root, block := range f.forkGraph.RangeRetainedBlocks {
+		var hash common.Hash
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
-			if bid.Message.BlockHash != hash {
+			hash = bid.Message.BlockHash
+			if _, optimistic := f.optimisticPayloads.Load(hash); !optimistic && hash != head {
 				continue
 			}
-		} else if payload := block.Body.ExecutionPayload; payload == nil || payload.BlockHash != hash {
+		} else if payload := block.Body.ExecutionPayload; payload != nil {
+			hash = payload.BlockHash
+		} else {
 			continue
 		}
-		if verified, _ := f.forkGraph.PayloadAccepted(root); verified {
-			return true
+		if valid, _ := f.forkGraph.PayloadAccepted(root); valid {
+			verified[hash] = true
 		}
 	}
-	return false
+	return verified
 }
 
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.

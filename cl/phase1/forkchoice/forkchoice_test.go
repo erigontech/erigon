@@ -2699,33 +2699,85 @@ func (v *viabilityTree) addForkBoundaryBlock(root, parent common.Hash, slot uint
 	}
 }
 
+func (v *viabilityTree) addInlinePayload(t *testing.T, root, parentRoot common.Hash, slot uint64, parentHash common.Hash, malformed bool) *cltypes.Eth1Block {
+	t.Helper()
+	v.addForkBoundaryBlock(root, parentRoot, slot, &cltypes.Eth1Block{ParentHash: parentHash})
+	block := v.graph.blocks[root].Block
+	payload := block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Extra = solid.NewExtraData()
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
+	hash, err := payload.ComputeBlockHash(&parentRoot, requestsHash, nil)
+	require.NoError(t, err)
+	if malformed {
+		hash = common.Hash{99}
+	}
+	payload.BlockHash = hash
+	v.store.applyExecutionHashLocked(block, root, block.Version())
+	return payload
+}
+
+func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		full      bool
+		malformed bool
+	}{
+		{name: "empty head"},
+		{name: "full head", full: true},
+		{name: "unverified parent link", malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newForkBoundaryTree(t)
+			f := v.store
+			var err error
+			f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
+			require.NoError(t, err)
+			parentRoot, childRoot, tip := common.Hash{2}, common.Hash{3}, common.Hash{4}
+			validHash := common.Hash{10}
+			v.addForkBoundaryBlock(v.justified.Root, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
+			parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+			f.MarkPayloadStatus(parentRoot, parent.BlockHash, execution_client.PayloadStatusNotValidated)
+			f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
+			require.NoError(t, f.optimisticStore.AddOptimisticCandidate(parentRoot, v.graph.blocks[parentRoot].Block))
+
+			// Forward sync imports the last inline payload without calling newPayload.
+			child := v.addInlinePayload(t, childRoot, parentRoot, 63, parent.BlockHash, tc.malformed)
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash}
+			v.addForkBoundaryBlock(tip, childRoot, 65, payload)
+			head := ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}
+			if tc.full {
+				head.PayloadStatus = cltypes.PayloadStatusFull
+				v.graph.noEnvelope[tip] = false
+				f.RecordGloasPayloadResult(tip, payload, execution_client.PayloadStatusNotValidated, nil)
+			}
+			require.True(t, f.IsRootOptimistic(parentRoot))
+			require.False(t, f.ApplyGloasHeadVerdict(f.GetHeadExecutionHash(head), true, nil))
+			require.Equal(t, tc.malformed, f.IsRootOptimistic(parentRoot))
+			require.Equal(t, !tc.malformed, f.payloadValidatedLocked(parentRoot, parent.BlockHash))
+			status, ok := f.GetRecentExecutionPayloadStatus(child.BlockHash)
+			require.True(t, ok)
+			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+		})
+	}
+}
+
 func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 	validHash := common.Hash{10}
-	for _, name := range []string{"parent", "child", "malformed child"} {
+	for _, name := range []string{"parent", "child", "malformed child", "verified copy of parent"} {
 		t.Run(name, func(t *testing.T) {
 			v := newForkBoundaryTree(t)
 			justified := v.justified.Root
 			parentRoot, childRoot, tip, sibling := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
 			v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
-			addInline := func(root, parentRoot common.Hash, slot uint64, parentHash common.Hash, malformed bool) *cltypes.Eth1Block {
-				t.Helper()
-				v.addForkBoundaryBlock(root, parentRoot, slot, &cltypes.Eth1Block{ParentHash: parentHash})
-				block := v.graph.blocks[root].Block
-				payload := block.Body.ExecutionPayload
-				payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
-				payload.Extra = solid.NewExtraData()
-				requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
-				hash, err := payload.ComputeBlockHash(&parentRoot, requestsHash, nil)
-				require.NoError(t, err)
-				if malformed {
-					hash = common.Hash{99}
-				}
-				payload.BlockHash = hash
-				v.store.applyExecutionHashLocked(block, root, block.Version())
-				return payload
+			parent := v.addInlinePayload(t, parentRoot, justified, 40, validHash, false)
+			child := v.addInlinePayload(t, childRoot, parentRoot, 63, parent.BlockHash, name == "malformed child")
+			if name == "verified copy of parent" {
+				otherRoot := common.Hash{1}
+				other := v.addInlinePayload(t, otherRoot, justified, 40, validHash, false)
+				require.Equal(t, parent.BlockHash, other.BlockHash)
+				v.graph.acceptedPayloads[otherRoot] = true
 			}
-			parent := addInline(parentRoot, justified, 40, validHash, false)
-			child := addInline(childRoot, parentRoot, 63, parent.BlockHash, name == "malformed child")
 			v.addForkBoundaryBlock(tip, childRoot, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash})
 			v.addForkBoundaryBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{14}, ParentHash: validHash})
 			v.store.setLatestMessage(0, LatestMessage{Slot: 65, Root: tip})
@@ -2741,7 +2793,9 @@ func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 			head, _, err = v.store.GetHeadNode()
 			require.NoError(t, err)
 			require.Equal(t, sibling, head.Root)
-			require.Equal(t, name != "malformed child", v.store.IsBlockInvalid(parentRoot))
+			wantParentInvalid := name == "parent" || name == "child"
+			require.Equal(t, wantParentInvalid, v.store.IsBlockInvalid(parentRoot))
+			require.Equal(t, wantParentInvalid, v.store.executionHashMarkedInvalid(parent.BlockHash))
 			require.True(t, v.store.IsBlockInvalid(childRoot))
 			require.Zero(t, v.store.gloasWeightTree.GetAttestationScore(ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}))
 		})

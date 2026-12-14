@@ -738,7 +738,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
-		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid)
+		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid, nil)
 	}
 	return effective, true
 }
@@ -784,11 +784,12 @@ func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.
 	f.validateOptimisticAncestorsLocked(payload.ParentHash)
 }
 
-func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) {
+// validateOptimisticAncestorsLocked returns the first hash outside the optimistic set.
+func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) common.Hash {
 	for {
 		payload := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
 		if payload == nil {
-			return
+			return hash
 		}
 		hash = payload.parentHash
 	}
@@ -839,8 +840,8 @@ func (f *ForkChoiceStore) invalidationParentLocked(hash common.Hash, inline *ret
 	return inline.verifiedParent()
 }
 
-// Pre-Gloas blocks imported without newPayload still carry the links needed to
-// invalidate their branch. Only a rejection while such blocks are retained needs this scan.
+// Pre-Gloas blocks imported without newPayload can connect two parts of an
+// optimistic chain even though they have no entries in optimisticPayloads.
 func (f *ForkChoiceStore) retainedInlinePayloadsLocked() map[common.Hash]*retainedInlinePayload {
 	if f.forkGraph == nil || f.beaconCfg == nil || f.beaconCfg.GloasForkEpoch == 0 {
 		return nil
@@ -866,7 +867,7 @@ func (f *ForkChoiceStore) retainedInlinePayloadsLocked() map[common.Hash]*retain
 	return inline
 }
 
-func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError) {
+func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError, verified map[common.Hash]bool) {
 	inline := f.retainedInlinePayloadsLocked()
 	if parentHash == (common.Hash{}) {
 		parentHash, _ = f.invalidationParentLocked(hash, inline[hash])
@@ -881,6 +882,13 @@ func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.H
 	if invalid != nil {
 		visited := make(map[common.Hash]bool)
 		for parent := parentHash; parent != invalid.LatestValidHash; {
+			if verified[parent] && !f.executionHashMarkedInvalid(parent) {
+				// The reported boundary conflicts with a verified payload.
+				// Keep that verdict and apply the rejection only to the head and its descendants.
+				f.validateExecutionHeadLocked(parent)
+				invalidHashes = invalidHashes[:1]
+				break
+			}
 			next, known := f.invalidationParentLocked(parent, inline[parent])
 			if parent == (common.Hash{}) || visited[parent] || !known {
 				invalidHashes = invalidHashes[:1]
