@@ -268,7 +268,7 @@ func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
 		if err != nil {
 			return fmt.Errorf("failed to get proposer validator: %w", err)
 		}
-		pk = [48]byte(validator.PublicKeyBytes())
+		pk = validator.PublicKey()
 	} else {
 		// Builder: use the builder's pubkey
 		builders := blockState.GetBuilders()

@@ -318,7 +318,7 @@ func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.I
 		if err != nil {
 			return err
 		}
-		pks[i] = common.Bytes48(val.PublicKeyBytes())
+		pks[i] = val.PublicKey()
 		return nil
 	}); err != nil {
 		return nil, err

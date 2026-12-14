@@ -186,21 +186,6 @@ func (v Validator) Layout() (ValidatorLayout, error) {
 	return layout, nil
 }
 
-// Validate reports whether the record length matches a registered layout.
-func (v Validator) Validate() error {
-	_, err := v.Layout()
-	return err
-}
-
-// PubKeySize returns the public key size for v's layout, or 0 if the length is unknown.
-func (v Validator) PubKeySize() int {
-	layout, ok := LayoutForRecordLen(len(v))
-	if !ok {
-		return 0
-	}
-	return layout.PubKeySize
-}
-
 func (v Validator) CopyTo(dst Validator) {
 	copy(dst[:], v[:])
 }
@@ -275,29 +260,18 @@ func (v Validator) SetPublicKey(o [48]byte) {
 }
 
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
-	layout, ok := LayoutForRecordLen(len(v))
-	if !ok {
-		return o
-	}
-	off := layout.PubKeySize + layout.vrfRootSize()
+	off := len(v) - validatorTailSize
 	copy(o[:], v[off:off+32])
 	return o
 }
 
 func (v Validator) EffectiveBalance() uint64 {
-	off, ok := v.tailOffset(32)
-	if !ok {
-		return 0
-	}
+	off := len(v) - validatorTailSize + 32
 	return binary.LittleEndian.Uint64(v[off : off+8])
 }
 
 func (v Validator) Slashed() bool {
-	off, ok := v.tailOffset(40)
-	if !ok {
-		return false
-	}
-	return v[off] != 0
+	return v[len(v)-validatorTailSize+40] != 0
 }
 
 func (v Validator) ActivationEligibilityEpoch() uint64 {
@@ -317,19 +291,8 @@ func (v Validator) WithdrawableEpoch() uint64 {
 }
 
 func (v Validator) epochAt(offset int) uint64 {
-	off, ok := v.tailOffset(offset)
-	if !ok {
-		return 0
-	}
+	off := len(v) - validatorTailSize + offset
 	return binary.LittleEndian.Uint64(v[off : off+8])
-}
-
-func (v Validator) tailOffset(offset int) (int, bool) {
-	layout, ok := LayoutForRecordLen(len(v))
-	if !ok {
-		return 0, false
-	}
-	return layout.PubKeySize + layout.vrfRootSize() + offset, true
 }
 
 // CopyHashBufferTo writes one 32-byte leaf per Validator field into o.
@@ -395,26 +358,17 @@ func (v Validator) SetPublicKeyBytes(key []byte) {
 }
 
 func (v Validator) SetWithdrawalCredentials(o common.Hash) {
-	off, ok := v.tailOffset(0)
-	if !ok {
-		panic(errUnknownValidatorLen)
-	}
+	off := len(v) - validatorTailSize
 	copy(v[off:off+32], o[:])
 }
 
 func (v Validator) SetEffectiveBalance(i uint64) {
-	off, ok := v.tailOffset(32)
-	if !ok {
-		panic(errUnknownValidatorLen)
-	}
+	off := len(v) - validatorTailSize + 32
 	binary.LittleEndian.PutUint64(v[off:off+8], i)
 }
 
 func (v Validator) SetSlashed(b bool) {
-	off, ok := v.tailOffset(40)
-	if !ok {
-		panic(errUnknownValidatorLen)
-	}
+	off := len(v) - validatorTailSize + 40
 	if b {
 		v[off] = 1
 		return
@@ -439,10 +393,7 @@ func (v Validator) SetWithdrawableEpoch(i uint64) {
 }
 
 func (v Validator) setEpochAt(offset int, i uint64) {
-	off, ok := v.tailOffset(offset)
-	if !ok {
-		panic(errUnknownValidatorLen)
-	}
+	off := len(v) - validatorTailSize + offset
 	binary.LittleEndian.PutUint64(v[off:off+8], i)
 }
 

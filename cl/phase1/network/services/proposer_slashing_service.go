@@ -130,7 +130,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			if err != nil {
 				return fmt.Errorf("unable to get domain: %w", err)
 			}
-			pk := [48]byte(proposer.PublicKeyBytes())
+			pk := proposer.PublicKey()
 			signingRoot, err := computeSigningRoot(signedHeader.Header, domain)
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)

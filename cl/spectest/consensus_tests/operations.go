@@ -145,7 +145,7 @@ func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 		if err != nil {
 			return fmt.Errorf("unable to compute signing root: %w", err)
 		}
-		pk := [48]byte(proposer.PublicKeyBytes())
+		pk := proposer.PublicKey()
 		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
 		if err != nil || !valid {
 			if expectedError {
@@ -309,7 +309,7 @@ func operationVoluntaryExitHandler(t *testing.T, root fs.FS, c spectest.TestCase
 		if err != nil {
 			return err
 		}
-		pk = [48]byte(validator.PublicKeyBytes())
+		pk = validator.PublicKey()
 	}
 
 	valid, err := bls.Verify(vo.Signature[:], signingRoot[:], pk[:])

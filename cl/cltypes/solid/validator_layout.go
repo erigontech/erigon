@@ -67,17 +67,9 @@ func LayoutForRecordLen(n int) (ValidatorLayout, bool) {
 // LayoutForVersion returns the Validator layout of the given state version.
 // Every version in production today uses the BLS layout; an unknown version is
 // an error rather than a fallback.
-func LayoutForVersion(version clparams.StateVersion) (ValidatorLayout, error) {
-	if version > clparams.HighestStateVersion {
-		return ValidatorLayout{}, fmt.Errorf("unknown state version %d", version)
-	}
-	return blsValidatorLayout, nil
-}
-
-// layoutForVersionInt validates an SSZ boundary version before narrowing it.
-func layoutForVersionInt(version int) (ValidatorLayout, error) {
+func LayoutForVersion(version int) (ValidatorLayout, error) {
 	if version < 0 || version > int(clparams.HighestStateVersion) {
 		return ValidatorLayout{}, fmt.Errorf("unknown state version %d", version)
 	}
-	return LayoutForVersion(clparams.StateVersion(version))
+	return blsValidatorLayout, nil
 }

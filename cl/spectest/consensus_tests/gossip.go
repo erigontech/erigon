@@ -626,7 +626,7 @@ func validateProposerSlashing(
 		if err != nil {
 			return "reject"
 		}
-		pk := [48]byte(proposer.PublicKeyBytes())
+		pk := proposer.PublicKey()
 		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
 		if err != nil || !valid {
 			return "reject"

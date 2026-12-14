@@ -52,22 +52,24 @@ func TestValidatorLayouts(t *testing.T) {
 }
 
 func TestLayoutForVersion(t *testing.T) {
-	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+	for version := int(clparams.Phase0Version); version <= int(clparams.HighestStateVersion); version++ {
 		layout, err := LayoutForVersion(version)
 		require.NoError(t, err)
 		require.Equal(t, ValidatorSize, layout.RecordSize())
 	}
-	_, err := LayoutForVersion(clparams.HighestStateVersion + 1)
+	_, err := LayoutForVersion(int(clparams.HighestStateVersion) + 1)
 	require.Error(t, err)
 	_, err = LayoutForVersion(255)
+	require.Error(t, err)
+	_, err = LayoutForVersion(-1)
 	require.Error(t, err)
 }
 
 func TestValidatorSelfDescribingPQ(t *testing.T) {
 	v := pqValidatorFixture()
 	require.Len(t, []byte(v), 137)
-	require.NoError(t, v.Validate())
-	require.Equal(t, 32, v.PubKeySize())
+	_, err := v.Layout()
+	require.NoError(t, err)
 	require.Equal(t, pqKey(0x41), v.PublicKeyBytes())
 	require.Equal(t, goldenHash(0x42), v.WithdrawalCredentials())
 	require.Equal(t, uint64(31_000_000_000), v.EffectiveBalance())
@@ -99,8 +101,8 @@ func TestValidatorDecodeRejectsBadSizes(t *testing.T) {
 	require.Error(t, short.DecodeSSZ(make([]byte, MaxValidatorSize), 0))
 
 	odd := make(Validator, 120)
-	require.Error(t, odd.Validate())
-	require.Zero(t, odd.PubKeySize())
+	_, ok := LayoutForRecordLen(len(odd))
+	require.False(t, ok)
 	require.Nil(t, odd.PublicKeyBytes())
 
 	for _, n := range []int{120, 138} {

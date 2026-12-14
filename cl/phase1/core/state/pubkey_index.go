@@ -21,7 +21,7 @@ import (
 )
 
 // maxPubKeySize bounds the key sizes a validator record can carry today.
-const maxPubKeySize = 64
+const maxPubKeySize = 48
 
 // pubKeyKey is a comparable map key for a variable-length public key.
 type pubKeyKey struct {

@@ -336,7 +336,8 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 		binary.LittleEndian.PutUint64(b, epoch)
 		signingRoot := crypto.Sha256(b, domain)
 
-		sigs, msgs, pubKeys = append(sigs, randao[:]), append(msgs, signingRoot[:]), append(pubKeys, proposer.PublicKeyBytes())
+		pk := proposer.PublicKey()
+		sigs, msgs, pubKeys = append(sigs, randao[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
 	}
 	if err = impl.ProcessRandao(s, randao, proposerIndex); err != nil {
 		return nil, nil, nil, fmt.Errorf("processBlock: failed to process RANDAO reveal: %w", err)
@@ -364,7 +365,8 @@ func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconSta
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
-			sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, proposer.PublicKeyBytes())
+			pk := proposer.PublicKey()
+			sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
 		}
 
 		if err = impl.ProcessProposerSlashing(s, propSlashing); err != nil {
@@ -407,7 +409,7 @@ func processVoluntaryExits(impl BlockOperationProcessor, s abstract.BeaconState,
 				if err != nil {
 					return err
 				}
-				pk = [48]byte(validator.PublicKeyBytes())
+				pk = validator.PublicKey()
 			}
 			sigs, msgs, pubKeys = append(sigs, exit.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
 		}

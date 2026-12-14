@@ -200,7 +200,7 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 	b.ValidatorSet().Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.ActivationEpoch() == b.BeaconConfig().FarFutureEpoch {
 			validators = append(validators, tempValidator{
-				pubkey:      [48]byte(v.PublicKeyBytes()),
+				pubkey:      v.PublicKey(),
 				creds:       v.WithdrawalCredentials(),
 				eligibility: v.ActivationEligibilityEpoch(),
 				index:       uint64(i),

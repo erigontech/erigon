@@ -129,7 +129,7 @@ func progressiveCowLayout(limit, h int) cowLayout {
 // share.
 type cowList[E cowElem] struct {
 	layout cowLayout
-	size   int // element size; 0 means len(E). Fixed at construction, never changed in place.
+	size   int // element size; 0 means len(E). Decode and copy replace it together with the chunks.
 	l      int
 
 	chunks  []cowSlot

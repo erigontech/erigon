@@ -175,7 +175,7 @@ func QueueExcessActiveBalance(s abstract.BeaconState, vindex uint64, validator s
 		// Use bls.G2_POINT_AT_INFINITY as a signature field placeholder
 		// and GENESIS_SLOT to distinguish from a pending deposit request
 		s.AppendPendingDeposit(&solid.PendingDeposit{
-			PubKey:                common.Bytes48(validator.PublicKeyBytes()),
+			PubKey:                validator.PublicKey(),
 			WithdrawalCredentials: validator.WithdrawalCredentials(),
 			Amount:                excessBalance,
 			Signature:             bls.InfiniteSignature,

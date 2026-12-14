@@ -97,6 +97,6 @@ func VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlo
 	if err != nil {
 		return false, err
 	}
-	pk := [48]byte(proposer.PublicKeyBytes())
+	pk := proposer.PublicKey()
 	return bls.Verify(block.Signature[:], sigRoot[:], pk[:])
 }

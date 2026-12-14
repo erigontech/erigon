@@ -74,11 +74,7 @@ func NewValidatorSetWithSize(c, recordSize int) *ValidatorSet {
 }
 
 func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
-	return NewValidatorSetWithLengthAndSize(c, l, progressive, ValidatorSize)
-}
-
-func NewValidatorSetWithLengthAndSize(c, l int, progressive bool, recordSize int) *ValidatorSet {
-	v := NewValidatorSetWithSize(c, recordSize)
+	v := NewValidatorSetWithSize(c, ValidatorSize)
 	v.SetProgressiveHashing(progressive)
 	v.list.reset(l, nil)
 	v.attesterBits = make([]byte, l)
@@ -154,7 +150,7 @@ func (v *ValidatorSet) resetDerived() {
 }
 
 func (v *ValidatorSet) DecodeSSZ(buf []byte, version int) error {
-	layout, err := layoutForVersionInt(version)
+	layout, err := LayoutForVersion(version)
 	if err != nil {
 		return err
 	}
@@ -166,9 +162,6 @@ func (v *ValidatorSet) decodeWithLayout(buf []byte, layout ValidatorLayout) erro
 	if err := v.checkEncodedLen(len(buf), size); err != nil {
 		return err
 	}
-	if v.list.l != 0 && v.list.elemSize() != size {
-		return fmt.Errorf("validator set record size %d does not match layout %d", v.list.elemSize(), size)
-	}
 	v.list.size = size
 	v.list.decode(buf)
 	v.resetDerived()
@@ -177,16 +170,13 @@ func (v *ValidatorSet) decodeWithLayout(buf []byte, layout ValidatorLayout) erro
 
 // DecodeSSZFrom decodes exactly n bytes from r straight into chunk storage.
 func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int, version int) error {
-	layout, err := layoutForVersionInt(version)
+	layout, err := LayoutForVersion(version)
 	if err != nil {
 		return err
 	}
 	size := layout.RecordSize()
 	if err := v.checkEncodedLen(n, size); err != nil {
 		return err
-	}
-	if v.list.l != 0 && v.list.elemSize() != size {
-		return fmt.Errorf("validator set record size %d does not match layout %d", v.list.elemSize(), size)
 	}
 	previous := v.list.size
 	v.list.size = size

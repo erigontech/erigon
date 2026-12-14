@@ -25,7 +25,7 @@ func verifyExecutionPayloadEnvelopeSignature(s abstract.BeaconState, signedEnvel
 		if err != nil {
 			return false, fmt.Errorf("verifyExecutionPayloadEnvelopeSignature: failed to get proposer validator: %w", err)
 		}
-		pk = [48]byte(validator.PublicKeyBytes())
+		pk = validator.PublicKey()
 	} else {
 		// Builder: use the builder's pubkey
 		builders := s.GetBuilders()
