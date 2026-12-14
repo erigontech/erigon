@@ -2704,6 +2704,7 @@ func (v *viabilityTree) addInlinePayload(t *testing.T, root, parentRoot common.H
 	v.addForkBoundaryBlock(root, parentRoot, slot, &cltypes.Eth1Block{ParentHash: parentHash})
 	block := v.graph.blocks[root].Block
 	payload := block.Body.ExecutionPayload
+	payload.Time = uint64(v.store.ethClock.GetSlotTime(slot).Unix())
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Extra = solid.NewExtraData()
 	requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
@@ -2813,6 +2814,27 @@ func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 			require.Zero(t, v.store.gloasWeightTree.GetAttestationScore(ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}))
 		})
 	}
+}
+
+func TestGloasHeadRejectionIgnoresUnverifiedChildLink(t *testing.T) {
+	v := newForkBoundaryTree(t)
+	justified, validHash := v.justified.Root, common.Hash{10}
+	parentRoot, siblingRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
+	parent := v.addInlinePayload(t, parentRoot, justified, 40, validHash, false)
+	sibling := v.addInlinePayload(t, siblingRoot, justified, 41, validHash, false)
+	require.NotEqual(t, parent.BlockHash, sibling.BlockHash)
+
+	// The unverified child claims the sibling's hash but names a different parent.
+	v.addForkBoundaryBlock(childRoot, parentRoot, 42, &cltypes.Eth1Block{
+		ParentHash: parent.BlockHash,
+		BlockHash:  sibling.BlockHash,
+	})
+
+	require.True(t, v.store.ApplyGloasHeadVerdict(parent.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, v.store.IsBlockInvalid(parentRoot))
+	require.False(t, v.store.executionHashMarkedInvalid(sibling.BlockHash))
+	require.False(t, v.store.IsBlockInvalid(siblingRoot))
 }
 
 func TestGloasHeadVerdictRejectsInlineBlockAtPruneBoundary(t *testing.T) {
