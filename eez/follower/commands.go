@@ -124,6 +124,22 @@ func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []
 	return built, err
 }
 
+// Propose builds the block of inputs in on the head, with the transactions
+// of txs that fit, without committing it. A head other than in's parent
+// fails it with ErrStaleParent.
+func (f *Follower) Propose(ctx context.Context, in deriver.HeaderInputs, txs txnprovider.TxnProvider) (*types.BlockWithReceipts, error) {
+	var built *types.BlockWithReceipts
+	err := f.doWithin(ctx, func(ctx context.Context) error {
+		if err := f.requireHead(ctx, in.ParentHash); err != nil {
+			return err
+		}
+		var err error
+		built, err = f.chain.Propose(ctx, in, txs)
+		return err
+	})
+	return built, err
+}
+
 // Import stores block, a child of the head, and executes it without making
 // it the head, view reading its executed state. A block execution refuses
 // fails it with deriver.ErrRejected; a head other than its parent with

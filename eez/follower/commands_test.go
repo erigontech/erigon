@@ -410,3 +410,32 @@ func TestAssemble(t *testing.T) {
 	_, err = n.follower.Assemble(ctx, inputs(b1.Header()), txs[:1])
 	require.Error(t, err)
 }
+
+// TestPropose: Propose builds on the head a block of the transactions that
+// fit, without committing it, and refuses a parent that is not the head.
+func TestPropose(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	n := newNode(t, c.L1)
+	n.run(t)
+	ctx := t.Context()
+	genesis, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	txs := provide(t, c.Transfer(bob, 1), c.Transfer(bob, 2))
+	want := []common.Hash{txs.txs[0].Hash(), txs.txs[1].Hash()}
+	in := inputs(genesis)
+	built, err := n.follower.Propose(ctx, in, txs)
+	require.NoError(t, err)
+	var got []common.Hash
+	for _, tx := range built.Block.Transactions() {
+		got = append(got, tx.Hash())
+	}
+	require.Equal(t, want, got)
+	require.True(t, in.Matches(built.Block.Header()))
+	head, err := n.chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, genesis.Hash(), head.Hash(), "not committed")
+
+	require.NoError(t, n.follower.Insert(ctx, []*types.Block{built.Block}, nil))
+	_, err = n.follower.Propose(ctx, inputs(genesis), provide(t))
+	require.ErrorIs(t, err, follower.ErrStaleParent)
+}
