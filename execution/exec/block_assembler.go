@@ -148,8 +148,10 @@ func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.
 	}
 }
 
-// Only the parent backlog needs a reservation. Requests added by transactions
-// in this block already put their data slots in the BAL when they are enqueued.
+// The reservation assumes the standard queue layouts and dequeue limits even
+// at overridden addresses, with no extra account or storage accesses.
+// Only requests from earlier blocks need a reservation for their data slots.
+// Enqueuing a request already adds those slots to the current block's BAL.
 func (ba *BlockAssembler) finalizationBALReserve(reader state.StateReader) (uint64, error) {
 	cfg := ba.cfg.ChainConfig
 	queues := [...]struct {

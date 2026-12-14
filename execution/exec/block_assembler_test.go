@@ -477,7 +477,19 @@ func TestBlockAssemblerLimitsBALRejectionsAcrossBatches(t *testing.T) {
 }
 
 func TestBlockAssemblerFinalizationBALReserve(t *testing.T) {
-	genesis := chainspec.DeveloperGenesisBlock()
+	t.Run("default addresses", func(t *testing.T) {
+		checkFinalizationBALReserve(t, chainspec.DeveloperGenesisBlock())
+	})
+	t.Run("PQ address overrides", func(t *testing.T) {
+		genesis := chainspec.DeveloperGenesisBlock()
+		genesis.Config.ValidatorPQRegistrationContract = &common.Address{0xa1}
+		genesis.Config.BuilderPQRegistrationContract = &common.Address{0xb1}
+		checkFinalizationBALReserve(t, genesis)
+	})
+}
+
+func checkFinalizationBALReserve(t *testing.T, genesis *types.Genesis) {
+	t.Helper()
 	genesis.GasLimit = 20_000_000
 	cfg := genesis.Config
 	cfg.AmsterdamTime = common.NewUint64(0)
