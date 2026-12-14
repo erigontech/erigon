@@ -43,8 +43,13 @@ type frameJSON struct {
 
 func (frame Frame) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameJSON{
-		hexutil.Uint64(frame.Mode), hexutil.Uint64(frame.Flags), frame.Target,
-		hexutil.Uint64(frame.Limits.Execution), hexutil.Uint64(frame.Limits.State), hexutil.U256(frame.Value), frame.Data,
+		Mode:          hexutil.Uint64(frame.Mode),
+		Flags:         hexutil.Uint64(frame.Flags),
+		Target:        frame.Target,
+		GasLimit:      hexutil.Uint64(frame.Limits.Execution),
+		StateGasLimit: hexutil.Uint64(frame.Limits.State),
+		Value:         hexutil.U256(frame.Value),
+		Data:          frame.Data,
 	})
 }
 
@@ -56,7 +61,17 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 	if dec.Mode > 255 || dec.Flags > 255 || !validModeAndFlags(uint8(dec.Mode), uint8(dec.Flags)) {
 		return errors.New("invalid frame mode or flags")
 	}
-	*frame = Frame{uint8(dec.Mode), uint8(dec.Flags), dec.Target, mdgas.MdGas{Execution: uint64(dec.GasLimit), State: uint64(dec.StateGasLimit)}, uint256.Int(dec.Value), dec.Data}
+	*frame = Frame{
+		Mode:   uint8(dec.Mode),
+		Flags:  uint8(dec.Flags),
+		Target: dec.Target,
+		Limits: mdgas.MdGas{
+			Execution: uint64(dec.GasLimit),
+			State:     uint64(dec.StateGasLimit),
+		},
+		Value: uint256.Int(dec.Value),
+		Data:  dec.Data,
+	}
 	return nil
 }
 
@@ -75,11 +90,16 @@ type frameTransactionJSON struct {
 
 func (tx *FrameTransaction) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameTransactionJSON{
-		Type: FrameTxType, ChainID: (*hexutil.U256)(&tx.ChainID),
-		NonceKeys: tx.NonceKeys, Nonce: (*hexutil.Uint64)(&tx.Nonce), Sender: &tx.SenderAddress,
-		Frames: tx.Frames, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
-		MaxFee:              (*hexutil.U256)(&tx.Fees.MaxFee),
-		BlobVersionedHashes: tx.BlobVersionedHashes, Hash: tx.Hash(),
+		Type:                 FrameTxType,
+		ChainID:              (*hexutil.U256)(&tx.ChainID),
+		NonceKeys:            tx.NonceKeys,
+		Nonce:                (*hexutil.Uint64)(&tx.Nonce),
+		Sender:               &tx.SenderAddress,
+		Frames:               tx.Frames,
+		MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
+		MaxFee:               (*hexutil.U256)(&tx.Fees.MaxFee),
+		BlobVersionedHashes:  tx.BlobVersionedHashes,
+		Hash:                 tx.Hash(),
 	})
 }
 
@@ -92,10 +112,16 @@ func (tx *FrameTransaction) UnmarshalJSON(input []byte) error {
 		return errors.New("missing required frame transaction field")
 	}
 	*tx = FrameTransaction{
-		ChainID: uint256.Int(*dec.ChainID), NonceKeys: dec.NonceKeys,
-		Nonce: uint64(*dec.Nonce), SenderAddress: *dec.Sender,
-		Frames: dec.Frames, BlobVersionedHashes: dec.BlobVersionedHashes,
-		Fees: FrameFees{MaxFee: uint256.Int(*dec.MaxFee), TipCap: uint256.Int(*dec.MaxPriorityFeePerGas)},
+		ChainID:       uint256.Int(*dec.ChainID),
+		NonceKeys:     dec.NonceKeys,
+		Nonce:         uint64(*dec.Nonce),
+		SenderAddress: *dec.Sender,
+		Frames:        dec.Frames,
+		Fees: FrameFees{
+			MaxFee: uint256.Int(*dec.MaxFee),
+			TipCap: uint256.Int(*dec.MaxPriorityFeePerGas),
+		},
+		BlobVersionedHashes: dec.BlobVersionedHashes,
 	}
 	return tx.Validate()
 }

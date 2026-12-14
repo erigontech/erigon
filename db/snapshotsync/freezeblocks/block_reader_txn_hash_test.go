@@ -189,8 +189,8 @@ func TestTxnHashByIdxInBlockReusesGrownBuffer(t *testing.T) {
 	}
 }
 
-// Looking up a transaction in the block files only hashes its stored encoding: the cost does not
-// depend on what decoding the transaction would allocate.
+// Snapshot lookups hash ordinary transactions without decoding fields such as
+// authorization lists. Frame transactions require decoding to compute their ID.
 func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
@@ -400,8 +400,7 @@ func signTxns(t *testing.T, n int) []types.Transaction {
 	return txns
 }
 
-// Txns read from the files for a caller that reads every txn hash get the hashes of their stored
-// encodings, which must be the hashes of the txns.
+// IDs cached during a snapshot read must match those computed by the transactions themselves.
 func TestTxsFromSnapshotWithTxnHashes(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)

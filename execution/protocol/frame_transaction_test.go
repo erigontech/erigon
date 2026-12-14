@@ -28,6 +28,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/crypto/leansphincs"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -198,11 +200,12 @@ func TestContractProof(t *testing.T) {
 func TestLeanSphincsProof(t *testing.T) {
 	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/top-leaf.bin")
 	require.NoError(t, err)
-	require.Len(t, input, 36+36+5646)
+	require.Len(t, input, leansphincs.MessageSize+leansphincs.PublicKeySize+leansphincs.SignatureSize)
+	message, witness := input[:leansphincs.MessageSize], input[leansphincs.MessageSize:]
 	claim := types.FrameClaim{
 		Verifier: types.FrameLeanSphincsVerifier,
-		Key:      crypto.Keccak256Hash(input[36:72]),
-		Message:  common.Hash(input[:32]),
+		Key:      crypto.Keccak256Hash(witness[:leansphincs.PublicKeySize]),
+		Message:  common.Hash(message[:length.Hash]),
 	}
 	evm, tx := frameTestEnv(t)
 	ibs := evm.TransactionState()
@@ -211,7 +214,7 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		claim.ProofFrame(input[36:], 21_300),
+		claim.ProofFrame(witness, 21_300),
 		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}

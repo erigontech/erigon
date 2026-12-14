@@ -249,10 +249,9 @@ func (v *frameValidationTracer) fail(err error) {
 }
 
 // checkTarget records the accounts whose code affects prefix validation.
-// At the top level, contract bytecode stored at the sender's own address is
-// exempt from the static scan. If the sender delegates under EIP-7702, the pool
-// follows the delegation once, records the target as a dependency, and scans
-// any contract bytecode stored there.
+// Outside PROOF frames, the sender's own top-level code is exempt from the
+// static scan. If the sender delegates under EIP-7702, the pool follows the
+// delegation once, records the target as a dependency and scans its code.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return
@@ -263,6 +262,8 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	}
 	ctx := v.evm.FrameContext
 	sender := address.Value() == ctx.Transaction.SenderAddress
+	mode := ctx.Transaction.Frames[ctx.Index].Mode
+	senderCodeExempt := top && sender && mode != types.FrameProof
 	ts := v.evm.TransactionState()
 	code, err := ts.ResolveCode(address, false)
 	if err != nil {
@@ -270,7 +271,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		return
 	}
 	if delegated, ok := types.ParseDelegation(code.Bytes); ok {
-		if !top || !sender || ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
+		if !senderCodeExempt {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
@@ -284,11 +285,11 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		if _, nested := types.ParseDelegation(code.Bytes); nested {
 			return
 		}
-	} else if top && sender && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameProof {
+	} else if senderCodeExempt {
 		return
 	}
 	if code.IsEmpty() {
-		if !sender && !(top && ctx.Transaction.Frames[ctx.Index].Mode == types.FrameVerify) {
+		if !sender && !(top && mode == types.FrameVerify) {
 			v.fail(errors.New("validation target has no code"))
 		}
 		return

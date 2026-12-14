@@ -182,10 +182,9 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	return txn, nil
 }
 
-// A frame transaction's ID commits to its signing hash and ordered proof digests.
-// Other transaction types use the Keccak-256 hash of their encoded bytes.
 func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
 	if tx.Type() == FrameTxnType {
+		// FrameTransaction.Hash needs the proof fields we already decoded.
 		return tx.Hash()
 	}
 	return crypto.Keccak256Hash(encoded)

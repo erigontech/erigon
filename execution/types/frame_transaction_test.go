@@ -357,7 +357,6 @@ func TestMalformedProofFrames(t *testing.T) {
 	valid := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
 	for name, change := range map[string]func(*FrameTransaction){
 		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
-		"length":               func(tx *FrameTransaction) { tx.Frames[0].Data = make([]byte, 63) },
 		"state":                func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
 		"reserved flag":        func(tx *FrameTransaction) { tx.Frames[0].Flags = 0x08 },
 		"scope":                func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth },
@@ -457,6 +456,24 @@ func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs)
+}
+
+func TestFrameProofHashesWithShortHeader(t *testing.T) {
+	frame := Frame{Mode: FrameProof, Data: bytes.Repeat([]byte{1}, FrameProofHeaderSize-1)}
+	tx := FrameTransaction{Frames: []Frame{frame}}
+
+	// The signing hash commits to [claim, 0]. The transaction ID still
+	// includes the digest of the empty witness.
+	claimAndLength := []any{frame.Data, uint64(0)}
+	elided := []any{frame.Mode, frame.Flags, frame.Target, frame.Limits, &frame.Value, claimAndLength}
+	signingHash := prefixedRlpHash(FrameTxType, []any{
+		&tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, []any{elided}, &tx.Fees, tx.BlobVersionedHashes,
+	})
+	emptyDigest := crypto.Keccak256Hash(nil)
+	witnessHash := crypto.Keccak256Hash(emptyDigest[:])
+	require.Equal(t, signingHash, tx.SigningHash(nil))
+	require.Equal(t, prefixedRlpHash(FrameTxType, []common.Hash{signingHash, witnessHash}), tx.Hash())
+	require.ErrorContains(t, tx.Validate(), "PROOF requires")
 }
 
 func TestFrameProofHashVectors(t *testing.T) {

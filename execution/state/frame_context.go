@@ -65,8 +65,9 @@ func (ctx *FrameContext) SigningHash() common.Hash {
 	return ctx.signingHash
 }
 
-// RecordClaim publishes a successful proof. A failed proof rejects the whole
-// transaction, so the claim set needs no rollback journal.
+// RecordClaim makes a verified claim available to later frames. PROOF frames
+// run first and reject the transaction on failure. No later frame or atomic
+// batch can roll back a claim, so claims need no journal.
 func (ctx *FrameContext) RecordClaim(claim types.FrameClaim) {
 	if ctx.claims == nil {
 		ctx.claims = make(map[types.FrameClaim]struct{})
