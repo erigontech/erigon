@@ -2505,7 +2505,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
   - Default: `30000`
 
 - `--txpool.globalqueue value`: Sets the maximum number of non-executable transaction slots for all accounts.
-  - Default: `30000`
+  - Default: `10000`
 
 - `--txpool.trace.senders value`: A comma-separated list of addresses whose transactions will be traced.
 - `--txpool.commit.every value`: Sets how often transactions are committed to storage.
@@ -2517,6 +2517,10 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.queued.dormancy value`: Evicts queued transactions from senders with no on-chain state changes for at least this duration (e.g. `3h`, `2h30m`).
   - Default: `3h0m0s`
   - Set to `0` to disable dormancy-based eviction.
+
+- `--txpool.newpeer.announcements value`: Sets the maximum number of transaction hashes announced to a newly connected peer. Pending transactions go first, then base-fee transactions, each in best-first order. Queued transactions are never announced to new peers.
+  - Default: `4096`
+  - Set to `0` to disable the limit.
 
 ### Network and Peers
 
@@ -3273,6 +3277,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 - `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
 
 `DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
+
+`DOWNLOADER_HYBRID_TORRENTS` makes those `.torrent` files hybrid, BitTorrent v1 and v2 (default: `true`). Set it to `false` to build v1-only torrents. Hybrid and v1-only torrents of the same file have different infohashes.
 
 ### Memory and Debugging Variables
 
@@ -5082,9 +5088,10 @@ Flags:
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
       --txpool.commit.every duration       How often transactions should be committed to the storage (default 15s)
       --txpool.globalbasefeeslots int      Maximum number of non-executable transactions where only not enough baseFee (default 30000)
-      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 30000)
+      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 10000)
       --txpool.globalslots int             Maximum number of executable transaction slots for all accounts (default 10000)
       --txpool.gossip.disable              Disabling p2p gossip of txs. Any txs received by p2p - will be dropped. Some networks like 'Optimism execution engine'/'Optimistic Rollup' - using it to protect against MEV attacks
+      --txpool.newpeer.announcements uint  Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit) (default 4096)
       --txpool.pricebump uint              Price bump percentage to replace an already existing transaction (default 10)
       --txpool.pricelimit uint             Minimum gas price (fee cap) limit to enforce for acceptance into the pool (default 1)
       --txpool.totalblobpoollimit uint     Total limit of number of all blobs in txs within the txpool (default 480)
@@ -6584,12 +6591,15 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `callTracer` | `onlyTopCall`, `withLog`, `includePrecompiles` (default `true`) |
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
+| `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
 | `4byteTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
 `callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+`erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
 
 #### Errors
 

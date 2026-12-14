@@ -26,11 +26,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
-
 	"github.com/erigontech/erigon/common"
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -49,8 +48,6 @@ const (
 	Syncing
 	Synced
 )
-
-const badHeaderCacheSize = 96
 
 type BadHeaderEntry struct {
 	ancestor      ValidAncestor
@@ -107,10 +104,6 @@ func NewEngineBlockDownloader(
 ) *EngineBlockDownloader {
 	var s atomic.Value
 	s.Store(Idle)
-	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](badHeaderCacheSize)
-	if err != nil {
-		panic(fmt.Errorf("failed to create badHeaders cache: %w", err))
-	}
 	// the block downloader has fcuTimeout=0 to avoid having to deal with async fcu
 	chainRW := chainreader.NewChainReaderEth1(config, executionClient, 0 /* fcuTimeout */)
 	return &EngineBlockDownloader{
@@ -122,7 +115,7 @@ func NewEngineBlockDownloader(
 		blockReader:   blockReader,
 		chainRW:       chainRW,
 		bbd:           bbd,
-		badHeaders:    badHeaders,
+		badHeaders:    lru.NewCache[common.Hash, BadHeaderEntry](execmodule.BadHeaderCacheSize),
 	}
 }
 
@@ -166,7 +159,7 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	parentsToCheck := make([]common.Hash, 0, 1)
 	// The initial entry can be outside the cache. Bound the walk even if other
 	// requests replace entries while it runs.
-	for checked := 0; len(pending) > 0 && checked <= badHeaderCacheSize; checked++ {
+	for checked := 0; len(pending) > 0 && checked <= execmodule.BadHeaderCacheSize; checked++ {
 		last := len(pending) - 1
 		entry := pending[last]
 		pending = pending[:last]
@@ -245,26 +238,40 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 	if rejected := result.RejectedHeaders; rejected != nil && len(rejected.Hashes) > 0 {
 		hashes, parent = rejected.Hashes, rejected.ParentHash
 	}
+	reportedTip, failedHash := hashes[0], hashes[len(hashes)-1]
+
 	var ancestor ValidAncestor
 	var err error
 	if parent != (common.Hash{}) && result.LatestValidHash == parent {
 		ancestor, err = e.ResolveValidAncestor(ctx, parent)
 	} else {
-		entry, _ := e.BadHeader(hashes[len(hashes)-1])
+		entry, _ := e.BadHeader(failedHash)
 		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
 	}
-	return e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...).latestValidHash(), err
+
+	ancestor = e.recordRejectedBranch(hashes, parent, ancestor, result.ValidationError, descendants...)
+	if head != reportedTip {
+		return e.ReportBadHeaderWithParent(head, common.Hash{}, ancestor, result.ValidationError), err
+	}
+	return ancestor.latestValidHash(), err
 }
 
 func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	tip := parent
 	for _, hash := range slices.Backward(hashes) {
-		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, reason)
-		parent = hash
+		ancestor = e.reportBadHeaderLocked(hash, tip, ancestor, reason)
+		tip = hash
 	}
+	// The forkchoice head and download target may descend from the reported tip.
+	// Link them to it so retries can follow the rejection across gaps left by cleanup.
+	// A self-link would make ValidAncestorForBadPayload skip the validity check for the tip's parent.
+	ancestor.BadAncestorHash = tip
 	for _, hash := range descendants {
-		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
+		if hash != tip {
+			e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, reason)
+		}
 	}
 	return ancestor
 }
