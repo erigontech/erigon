@@ -1331,6 +1331,52 @@
           "name": "accounts",
           "item": [
             {
+              "name": "accounts",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "id": "49fab8c4-6858-4475-89f9-2c06a0acaaa0",
+                    "exec": [
+                      "var expected = {",
+                      "  \"jsonrpc\": \"2.0\",",
+                      "  \"id\": \"1\",",
+                      "  \"result\": []",
+                      "}",
+                      "",
+                      "pm.test('Has correct result', function() {",
+                      "    pm.expect(pm.response.json()).to.be.deep.equal(expected);",
+                      "})",
+                      ""
+                    ],
+                    "type": "text/javascript"
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n\t\"jsonrpc\":\"2.0\",\n\t\"method\":\"eth_accounts\",\n\t\"params\":[],\n\t\"id\":\"1\"\n}",
+                  "options": {
+                    "raw": {}
+                  }
+                },
+                "url": {
+                  "raw": "{{HOST}}",
+                  "host": ["{{HOST}}"]
+                },
+                "description": "Returns a list of addresses owned by the client.\r\n\r\n**Parameters**\r\n\r\nNone\r\n\r\n**Returns**\r\n\r\nArray of DATA, 20 Bytes - addresses owned by the client"
+              },
+              "response": []
+            },
+            {
               "name": "getBalance",
               "event": [
                 {
@@ -3362,41 +3408,6 @@
         {
           "name": "eth",
           "item": [
-            {
-              "name": "accounts (deprecated)",
-              "event": [
-                {
-                  "listen": "test",
-                  "script": {
-                    "id": "49fab8c4-6858-4475-89f9-2c06a0acaaa0",
-                    "exec": ["utils.isDeprecated(\"eth_accounts\", pm.response.json())", ""],
-                    "type": "text/javascript"
-                  }
-                }
-              ],
-              "request": {
-                "method": "POST",
-                "header": [
-                  {
-                    "key": "Content-Type",
-                    "value": "application/json"
-                  }
-                ],
-                "body": {
-                  "mode": "raw",
-                  "raw": "{\n\t\"jsonrpc\":\"2.0\",\n\t\"method\":\"eth_accounts\",\n\t\"params\":[],\n\t\"id\":\"1\"\n}",
-                  "options": {
-                    "raw": {}
-                  }
-                },
-                "url": {
-                  "raw": "{{HOST}}",
-                  "host": ["{{HOST}}"]
-                },
-                "description": "Returns a list of addresses owned by the client.\r\n\r\n**Deprecated** This function will be removed in the future.\r\n\r\n**Parameters**\r\n\r\nNone\r\n\r\n**Returns**\r\n\r\nArray of DATA, 20 Bytes - addresses owned by the client"
-              },
-              "response": []
-            },
             {
               "name": "getCompilers (deprecated)",
               "event": [

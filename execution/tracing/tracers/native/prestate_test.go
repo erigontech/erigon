@@ -44,11 +44,12 @@ var _ tracing.TransactionState = (*postTxIBS)(nil)
 // codeless-but-existent (EmptyCodeHash).
 type postTxIBS struct {
 	deletedAddr accounts.Address
+	err         error // returned by GetCode and GetState
 }
 
 func (m *postTxIBS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
 func (m *postTxIBS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
-func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
+func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, m.err }
 func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	if addr == m.deletedAddr {
 		return accounts.NilCodeHash, nil
@@ -57,7 +58,7 @@ func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error
 }
 
 func (m *postTxIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
-	return uint256.Int{}, nil
+	return uint256.Int{}, m.err
 }
 func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return false, nil }
 func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
