@@ -362,3 +362,14 @@ func TestFrontServerTimeouts(t *testing.T) {
 	require.Equal(t, rpccfg.DefaultHTTPTimeouts.IdleTimeout, srv.srv.IdleTimeout)
 	require.Positive(t, srv.srv.ReadHeaderTimeout)
 }
+
+// TestComposerProcessBudgetIsTheSequencers: a composer process and a
+// sequencer given the same --eez.batch.maxgas size a block alike: the
+// sequencer refuses a composer's block over its own budget.
+func TestComposerProcessBudgetIsTheSequencers(t *testing.T) {
+	l2 := &config.L2Config{L1BlockTime: 12, BlockInterval: 2}
+	for _, gas := range []uint64{4_000_000, composer.MaxPostBatchGas} {
+		seq := &eez.SequencerConfig{Composer: &eez.ComposerConfig{MaxGas: gas}}
+		require.Equal(t, daBudget(seq, sequencerTiming(l2, seq).K()), processBudget(l2, &eez.ComposerProcessConfig{MaxGas: gas}), "gas %d", gas)
+	}
+}

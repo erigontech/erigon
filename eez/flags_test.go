@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/execution/chain"
@@ -779,15 +780,16 @@ func TestComposerProcessFlags(t *testing.T) {
 	cfg, err := parse(t, process...)
 	require.NoError(t, err)
 	require.Nil(t, cfg.Sequencer)
-	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxTxs: 50}, cfg.Composer)
+	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxTxs: 50, MaxGas: composer.MaxPostBatchGas}, cfg.Composer)
 	require.Equal(t, common.HexToAddress(signer), *cfg.SequencerAddress)
 
 	cfg, err = parse(t, append(slices.Clone(process), "--eez.composer.name= east ", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000",
-		"--eez.composer.l1front=127.0.0.1:8601", "--eez.composer.l2front=127.0.0.1:8602", "--eez.composer.l2rpc=http://127.0.0.1:8545", "--eez.batch.maxtxs=7")...)
+		"--eez.composer.l1front=127.0.0.1:8601", "--eez.composer.l2front=127.0.0.1:8602", "--eez.composer.l2rpc=http://127.0.0.1:8545", "--eez.batch.maxtxs=7",
+		"--eez.batch.maxgas=4000000")...)
 	require.NoError(t, err)
 	require.Equal(t, &ComposerProcessConfig{
 		Sequencer: "http://127.0.0.1:9550", Name: "east", FeeRecipient: common.HexToAddress("0xfee0000000000000000000000000000000000000"),
-		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxTxs: 7,
+		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxTxs: 7, MaxGas: 4_000_000,
 	}, cfg.Composer)
 
 	without := func(flag string) []string {
@@ -809,6 +811,7 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
 		{"no port", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1")},
 		{"an L2 front without its RPC", append(slices.Clone(process), "--eez.composer.l2front=127.0.0.1:8602")},
+		{"a batch gas limit out of range", append(slices.Clone(process), "--eez.batch.maxgas=1000")},
 		{"a name without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.name=east"}},
 		{"a fee recipient without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000"}},
 	} {

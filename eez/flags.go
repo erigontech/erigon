@@ -250,7 +250,7 @@ var (
 	}
 	BatchMaxGasFlag = cli.Uint64Flag{
 		Name:  "eez.batch.maxgas",
-		Usage: "Gas limit of a batch's L1 transaction, between 1,521,000 and 16,777,216 (EIP-7825)",
+		Usage: "Gas limit of a batch's L1 transaction, between 1,521,000 and 16,777,216 (EIP-7825); on a composer process, the sequencer's, which sizes its blocks",
 		Value: composer.MaxPostBatchGas,
 	}
 
@@ -390,6 +390,8 @@ type ComposerProcessConfig struct {
 	L1Front, L2Front string
 	L2RPC            string
 	MaxTxs           int
+	// MaxGas is the sequencer's --eez.batch.maxgas, which sizes a block.
+	MaxGas uint64
 }
 
 // Attester is a prover at URL whose attestations recover to Address, for
@@ -792,7 +794,7 @@ func checkFronts(node, l1Front, l2Front, l2RPC string) error {
 
 // processFlags are the composer flags a composer process takes; it leaves
 // the other composer flags, which settle, to its sequencer.
-var processFlags = []cli.Flag{&ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &BatchMaxTxsFlag}
+var processFlags = []cli.Flag{&ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag}
 
 // composerProcessConfig reads the flags of a composer process, nil without
 // --eez.composer.sequencer.
@@ -846,6 +848,11 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 	}
 	if c.MaxTxs <= 0 {
 		return nil, fmt.Errorf("%w: --%s must be positive", ErrConfig, BatchMaxTxsFlag.Name)
+	}
+	var ok bool
+	if c.MaxGas, ok = composer.PostBatchGasCeiling(cmd.Uint64(BatchMaxGasFlag.Name)); !ok {
+		return nil, fmt.Errorf("%w: --%s %d is not between %d and %d", ErrConfig, BatchMaxGasFlag.Name, cmd.Uint64(BatchMaxGasFlag.Name),
+			composer.MinPostBatchGas, composer.MaxPostBatchGas)
 	}
 	return c, nil
 }

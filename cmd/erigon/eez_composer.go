@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -101,8 +102,7 @@ func (p *composerProcess) build(ctx context.Context, chainConfig *chain.Config, 
 		return nil, errors.New("the composer process needs the txpool")
 	}
 	l2 := chainConfig.L2.(*config.L2Config)
-	// The sequencer refuses a block over its budget, which is at most this.
-	budget := sequencer.DABudget(l2.L1BlockTime/l2.BlockInterval, sequencer.MaxBatchGas)
+	budget := processBudget(l2, c)
 	held := composer.NewHeldPool()
 	proposer, err := sequencer.NewProposer(chainConfig, sequencer.ProposerConfig{FeeRecipient: c.FeeRecipient, DABudget: budget, Held: held.Holds, Refused: chain.Refusals().Refuses}, f, pool, p.logger)
 	if err != nil {
@@ -168,4 +168,12 @@ func (p *composerProcess) Err() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.err
+}
+
+// processBudget is the DA budget of a block of the composer process of c:
+// the sequencer's for the same --eez.batch.maxgas, since it refuses a block
+// over its own.
+func processBudget(l2 *config.L2Config, c *eez.ComposerProcessConfig) int {
+	k := sequencer.Timing{L1: time.Duration(l2.L1BlockTime) * time.Second, L2: time.Duration(l2.BlockInterval) * time.Second}.K()
+	return sequencer.DABudget(k, c.MaxGas)
 }
