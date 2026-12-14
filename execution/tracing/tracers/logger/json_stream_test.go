@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -654,7 +655,7 @@ func TestJsonStreamLogger_StackFollowsValueChanges(t *testing.T) {
 	l := NewJsonStreamLogger(&LogConfig{DisableStorage: true}, context.Background(), stream)
 	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
-	steps := [][]uint64{{0, 1}, {0, 1}, {0, 2}, {5, 0}, {5, 0, 7}, {5}, {}, {3}}
+	steps := [][]uint64{{0, 1}, {0, 1}, {0, 2}, {5, 0}, {5, 0, 7}, {5, 9, 7}, {5}, {}, {3}}
 	for i, step := range steps {
 		stack := make([]uint256.Int, len(step))
 		for j, v := range step {
@@ -974,4 +975,85 @@ func TestJsonStreamLogger_InvalidImmediateKeepsOpName(t *testing.T) {
 	require.Len(t, steps, 1)
 	require.JSONEq(t, `"DUPN"`, string(steps[0]["op"]))
 	require.Contains(t, steps[0], "error")
+}
+
+// The members of a step keep their order and encoding byte for byte, with every optional
+// member present and with the stack switched off.
+func TestJsonStreamLogger_StepBytes(t *testing.T) {
+	halt := errors.New(`stack "underflow"`)
+	tests := []struct {
+		name string
+		cfg  LogConfig
+		want string
+	}{
+		{
+			name: "all members",
+			cfg:  LogConfig{EnableMemory: true, EnableReturnData: true},
+			want: `{"structLogs":[` +
+				`{"pc":0,"op":"PUSH1","gas":100,"gasCost":3,"stateGasReservoir":50,"depth":1,"refund":4,"stack":["0x5"],"memory":["0x` + strings.Repeat("11", 32) + `"],"returnData":"0x22"},` +
+				`{"pc":2,"op":"SSTORE","gas":97,"gasCost":8,"stateGasCost":-20,"stateGasReservoir":50,"depth":1,"refund":4,"stack":["0x7","0x5"],"memory":["0x` + strings.Repeat("11", 32) + `"],"returnData":"0x22","storage":{"0x0000000000000000000000000000000000000000000000000000000000000005":"0x0000000000000000000000000000000000000000000000000000000000000007"}},` +
+				`{"pc":3,"op":"POP","gas":89,"gasCost":0,"depth":2,"error":"stack \"underflow\"","stack":[],"memory":["0x` + strings.Repeat("11", 32) + `"],"returnData":"0x22"}` +
+				`],"gas":0,"failed":false}`,
+		},
+		{
+			name: "no stack",
+			cfg:  LogConfig{DisableStack: true, DisableStorage: true},
+			want: `{"structLogs":[` +
+				`{"pc":0,"op":"PUSH1","gas":100,"gasCost":3,"stateGasReservoir":50,"depth":1,"refund":4},` +
+				`{"pc":2,"op":"SSTORE","gas":97,"gasCost":8,"stateGasCost":-20,"stateGasReservoir":50,"depth":1,"refund":4},` +
+				`{"pc":3,"op":"POP","gas":89,"gasCost":0,"depth":2,"error":"stack \"underflow\""}` +
+				`],"gas":0,"failed":false}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			stream := jsonstream.New(&buf)
+			l := NewJsonStreamLogger(&tt.cfg, t.Context(), stream)
+			l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+			rData := []byte{0x22}
+			scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32), refund: 4}
+			l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
+			scope.stack = []uint256.Int{*uint256.NewInt(7), *uint256.NewInt(5)}
+			l.OnOpcodeV2(2, byte(vm.SSTORE), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: -20}, scope, rData, 1, nil)
+			scope.stack, scope.refund = nil, 0
+			l.OnOpcodeV2(3, byte(vm.POP), mdgas.MdGas{Execution: 89}, mdgas.MdGasCost{Execution: 2}, scope, rData, 2, halt)
+			closeStreamLikeCaller(l, stream)
+			require.NoError(t, stream.Flush())
+			require.Equal(t, tt.want, buf.String())
+		})
+	}
+}
+
+// Each contract reports only the slots it read or wrote, whatever other contracts and steps
+// without storage ran in between.
+func TestJsonStreamLogger_StorageIsPerContract(t *testing.T) {
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	l := NewJsonStreamLogger(&LogConfig{DisableStack: true}, t.Context(), stream)
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
+	a := &mockOpContext{address: accounts.InternAddress(common.HexToAddress("0xa"))}
+	b := &mockOpContext{address: accounts.InternAddress(common.HexToAddress("0xb"))}
+	gas, cost := mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}
+
+	l.OnOpcodeV2(0, byte(vm.ADD), gas, cost, a, nil, 1, nil)
+	a.stack = []uint256.Int{*uint256.NewInt(5)}
+	l.OnOpcodeV2(1, byte(vm.SLOAD), gas, cost, a, nil, 1, nil)
+	b.stack = []uint256.Int{*uint256.NewInt(9), *uint256.NewInt(6)}
+	l.OnOpcodeV2(0, byte(vm.SSTORE), gas, cost, b, nil, 2, nil)
+	a.stack = []uint256.Int{*uint256.NewInt(7)}
+	l.OnOpcodeV2(2, byte(vm.SLOAD), gas, cost, a, nil, 1, nil)
+	closeStreamLikeCaller(l, stream)
+	require.NoError(t, stream.Flush())
+
+	var result struct {
+		StructLogs []map[string]json.RawMessage `json:"structLogs"`
+	}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &result), "output: %s", buf.Bytes())
+	require.Len(t, result.StructLogs, 4)
+	slot := func(n byte) string { return common.BytesToHash([]byte{n}).Hex() }
+	require.NotContains(t, result.StructLogs[0], "storage")
+	require.JSONEq(t, `{"`+slot(5)+`":"`+slot(0)+`"}`, string(result.StructLogs[1]["storage"]))
+	require.JSONEq(t, `{"`+slot(6)+`":"`+slot(9)+`"}`, string(result.StructLogs[2]["storage"]))
+	require.JSONEq(t, `{"`+slot(5)+`":"`+slot(0)+`","`+slot(7)+`":"`+slot(0)+`"}`, string(result.StructLogs[3]["storage"]))
 }
