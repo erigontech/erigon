@@ -186,7 +186,8 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 				return
 			}
 			storageRoot = storageRoots[task]
-			if !plan.found && plan.entry.update == nil && storageRoot == empty.RootHash {
+			writesAccount := plan.entry.update != nil && plan.entry.update.Flags != 0
+			if !plan.found && !writesAccount && storageRoot == empty.RootHash {
 				plan.skip = true
 				return
 			}
