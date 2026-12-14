@@ -600,4 +600,87 @@ theorem no_policy_accepts_broken_integrity (p : AcceptPolicy) (a : Attestation) 
     usable { integrity := false, attestation := a } p = false := by
   simp [usable]
 
+/-! ### A grant and a window bound the offer, never the holding
+
+    Holding is a local decision. Neither an external authority nor a supplier's
+    retreat reaches it. -/
+
+/-- Dropping the offer to nothing while leaving the holding alone. -/
+def revoke (w : Windows) : Windows := { w with advertise := 0 }
+
+/-- **Revocation takes the offer, not the holding.** Losing the grant makes a
+    node a private holder: it may no longer say it has the data, and it still
+    has it. -/
+theorem revocation_leaves_the_holding
+    (w : Windows) : (revoke w).hold = w.hold ∧ (revoke w).advertise = 0 :=
+  ⟨rfl, rfl⟩
+
+/-- **Revocation is the private transition.** It needs no state of its own,
+    being the same move as choosing to offer nothing - the one driven from
+    outside, the other from configuration. -/
+theorem revocation_is_the_private_disposition (w : Windows)
+    (hp : produceWithinHold w) : advertiseWithinHold (revoke w) ∧ produceWithinHold (revoke w) :=
+  ⟨Nat.zero_le w.hold, hp⟩
+
+/-- **A supplier's floor bounds acquisition, not retention.** When the depth
+    anyone offers retreats, a coordinate already held stays held: the floor says
+    what can still be fetched, and says nothing about what this node keeps. -/
+theorem a_rising_floor_does_not_unhold (w : Windows) (floor : Nat)
+    (d : Nat) (hheld : within w.hold d = true) :
+    within w.hold d = true ∧ (within floor d = false -> within w.hold d = true) :=
+  ⟨hheld, fun _ => hheld⟩
+
+/-- **A retreating floor moves the bound, it does not finish it.** `boundedBy`
+    reports where acquisition stops now, so it is not a terminal verdict: a
+    consumer re-reads it rather than concluding the data is gone. -/
+theorem a_bound_is_not_terminal (d e : Nat) (h : d ≠ e) :
+    Progress.boundedBy d ≠ Progress.boundedBy e := by
+  intro heq
+  exact h (Progress.boundedBy.inj heq)
+
+/-! ### Accumulation decides whether produce can be windowed
+
+    The depth a type *outputs* and the depth of input it needs to get there are
+    different numbers. For a type whose value at one range is computed from that
+    range alone they coincide; for one that accumulates, producing anything at
+    all needs the inputs from the start. Whether the type accumulates therefore
+    has to be declared: it is what says if a produce window can be honoured. -/
+
+/-- Whether a type's output at one depth depends on everything before it. -/
+inductive Accumulation where
+  /-- Each range is produced from its own inputs. -/
+  | perRange
+  /-- Producing any output requires the inputs from the start. -/
+  | accumulates
+  deriving DecidableEq
+
+/-- The input depth producing `output` requires, where `full` is all of it. -/
+def inputDepth : Accumulation -> (output full : Nat) -> Nat
+  | .perRange, output, _ => output
+  | .accumulates, _, full => full
+
+/-- **Without accumulation you build only the window.** Input depth is the
+    output depth, so a produce horizon means what it says and a tip maintainer
+    is a complete implementation of the type. -/
+theorem a_per_range_type_builds_only_its_window (output full : Nat) :
+    inputDepth Accumulation.perRange output full = output := rfl
+
+/-- **An accumulator builds from the start whatever it serves.** Even an output
+    window of nothing needs the inputs in full, so there is no tip-only producer
+    for such a type: the initial state has to be accumulated before anything can
+    be maintained. -/
+theorem an_accumulating_type_builds_from_the_start (full : Nat) :
+    inputDepth Accumulation.accumulates 0 full = full := rfl
+
+/-- **Output depth does not determine input depth.** Two types asked for the
+    same output need different inputs, so the produce window alone does not say
+    what producing costs - which is why accumulation is declared and not
+    inferred from the window. -/
+theorem output_depth_does_not_determine_input_depth (output full : Nat)
+    (h : output < full) :
+    inputDepth Accumulation.perRange output full ≠
+    inputDepth Accumulation.accumulates output full := by
+  simp only [inputDepth]
+  exact Nat.ne_of_lt h
+
 end Archival

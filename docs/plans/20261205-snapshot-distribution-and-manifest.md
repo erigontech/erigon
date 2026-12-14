@@ -855,6 +855,16 @@ asks whether the model gives a defined outcome, and whether the *state* can repr
 
 Four gaps follow, and the first two are the ones that widen the model rather than the code.
 
+**Accumulation decides whether a produce window can be honoured.** The depth a type outputs and
+the depth of input it needs are different numbers, because backfilling may be needed to create
+initial state irrespective of what is served. A per-range type builds only the window it serves; an
+accumulating one needs the inputs from the start to produce anything, so it has no tip-only
+producer — the initial state has to be accumulated first. The produce window alone does not say
+what producing costs, so **accumulation is a declared property of the type descriptor**, and it is
+what says whether a produce horizon means anything. The `produce` inside `hold` containment is
+about the type's own output; its inputs are other roles' files under their own horizons, so an
+accumulating type's need reaches through to its inputs at full depth.
+
 **Produce is a horizon, not a boolean.** The production model is a map-reduce that initializes
 history *if history is required*, then maintenance at the tip. Those are two different produce
 depths, so `produce` belongs with `hold` and `advertise` as a window and not a flag — an
@@ -892,10 +902,14 @@ An offer silent about the content check cannot be told from one that was checked
 refused exactly as an explicit refusal to vouch would be. Entries therefore carry the attestation
 state explicitly, and `undeclared` is a distinct value, not a default to vouched.
 
-Two smaller ones, recorded and not resolved: a grant **revoked** while a role is held and
-advertised has no defined outcome (stop offering is clear, what happens to the holding is not),
-and a window that **moves while a consumer backfills** turns "cannot be satisfied past here" into
-a floor that rises during the operation.
+Two smaller ones, both resolved by one rule: **a grant and a supplier's window bound the offer,
+never the holding, because holding is a local decision.** Revoking a grant drops the advertise
+horizon to zero and leaves the holding alone — the node becomes a private holder, which is the
+same transition as choosing to offer nothing, driven from outside instead of from configuration,
+so it needs no state of its own. And a window that moves while a consumer is filling bounds
+acquisition rather than retention: a coordinate already held stays held, and `boundedBy` reports
+where acquisition stops *now*, so it is not terminal. The failures to avoid are reading a rising
+floor as data loss and re-requesting below it forever.
 
 ### 12.10 The precondition
 

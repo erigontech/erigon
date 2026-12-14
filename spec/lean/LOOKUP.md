@@ -273,6 +273,41 @@ Reading an undeclared attestation as assent would let an unchecked file pass as
 a checked one - the same move as reading `unreadable` as `absent`, on the
 vouching axis rather than the availability one.
 
+> **A grant and a supplier's window bound the offer, never the holding.**
+
+Holding is a local decision, and neither an external authority nor a supplier's
+retreat reaches it. **Revoking a grant takes the offer and not the holding**: the
+node may no longer say it has the data, and it still has it. That needs no state
+of its own, being the same transition as choosing to offer nothing - one driven
+from outside, the other from configuration.
+
+The same follows for a window that **moves while a consumer is filling**. A
+supplier's floor bounds acquisition, not retention: a coordinate already held
+stays held, and the floor only says what can still be fetched. So `boundedBy` is
+not a terminal verdict - it reports where acquisition stops *now*, and a consumer
+re-reads it rather than concluding the data is gone or re-requesting below it
+forever.
+
+## Accumulation decides whether produce can be windowed
+
+The depth a type **outputs** and the depth of **input** it needs to get there are
+different numbers, and backfilling may be needed to create initial state
+irrespective of what is served. For a type computed from one range at a time they
+coincide: build only the window you serve. For a type that accumulates, producing
+anything at all needs the inputs from the start, so there is no tip-only producer
+- the initial state has to be accumulated before anything can be maintained.
+
+> **Whether a type accumulates has to be declared.**
+
+The produce window alone does not say what producing costs: two types asked for
+the same output need different inputs. So accumulation is a declared property of
+the type, not something inferred from the window, and it is what says whether a
+produce horizon can be honoured at all.
+
+The containment `produce` inside `hold` is about the type's own **output** - the
+files it holds. Its inputs are other roles' files, under their own horizons, so
+an accumulating type's need reaches through to its inputs at full depth.
+
 > **A node's own disposition is never evidence about the chain.**
 
 Whatever a node decides, a read of a role it does not hold answers `unreadable`.
