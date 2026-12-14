@@ -225,8 +225,8 @@ func (v Validator) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (v Validator) DecodeSSZ(buf []byte, _ int) error {
-	if len(v) == 0 {
-		return fmt.Errorf("validator decode: empty record buffer")
+	if _, ok := LayoutForRecordLen(len(v)); !ok {
+		return fmt.Errorf("%w: %d bytes", errUnknownValidatorLen, len(v))
 	}
 	if len(buf) != len(v) {
 		return fmt.Errorf("validator decode: buffer size %d does not match record size %d", len(buf), len(v))

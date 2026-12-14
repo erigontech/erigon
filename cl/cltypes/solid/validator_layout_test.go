@@ -102,6 +102,11 @@ func TestValidatorDecodeRejectsBadSizes(t *testing.T) {
 	require.Error(t, odd.Validate())
 	require.Zero(t, odd.PubKeySize())
 	require.Nil(t, odd.PublicKeyBytes())
+
+	for _, n := range []int{120, 138} {
+		unregistered := make(Validator, n)
+		require.Error(t, unregistered.DecodeSSZ(make([]byte, n), 0))
+	}
 }
 
 func TestValidatorHashPQMatchesReference(t *testing.T) {
