@@ -57,6 +57,9 @@ type RichComposer interface {
 type link interface {
 	Submit(ctx context.Context, a *composepb.Answer) (*composepb.SubmitReply, error)
 	Acknowledge(ctx context.Context, n FrameNumber)
+	// Remember keeps a block the sequencer accepted, which a signed head may
+	// name next.
+	Remember(b *types.Block)
 }
 
 // ProducerConfig is what a Producer builds and composes with.
@@ -383,6 +386,7 @@ func (p *Producer) build(ctx context.Context, in *TicketIn, parent *types.Header
 	took := time.Since(start)
 	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_Block{Block: enc}}, func(reply *composepb.SubmitReply) {
 		if reply.GetAccepted() != nil {
+			p.link.Remember(block)
 			p.logger.Info("[eez] built the block the sequencer asked for", "event", "eez.composer.block.built",
 				"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "number", block.NumberU64(), "hash", block.Hash(), "txs", len(block.Transactions()), "build", took)
 			return

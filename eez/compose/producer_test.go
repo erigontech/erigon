@@ -52,6 +52,8 @@ func (l *fakeLink) Submit(_ context.Context, a *composepb.Answer) (*composepb.Su
 
 func (l *fakeLink) Acknowledge(_ context.Context, n FrameNumber) { l.acks <- n }
 
+func (l *fakeLink) Remember(*types.Block) {}
+
 // fakeComposer records what a producer has it do, in order.
 type fakeComposer struct {
 	mu     sync.Mutex

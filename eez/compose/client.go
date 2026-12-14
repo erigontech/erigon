@@ -21,6 +21,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +51,9 @@ const (
 	// Blocks call.
 	submitTimeout = 2 * time.Second
 	blocksTimeout = 5 * time.Second
+	// builtBlocks bounds the blocks this process built that Blocks serves
+	// from memory.
+	builtBlocks = 16
 )
 
 // ErrRefused reports a sequencer that refused this composer: for its
@@ -127,6 +132,11 @@ type Client struct {
 	// welcomed reports a subscription the sequencer welcomed and that has
 	// not ended.
 	welcomed atomic.Bool
+
+	// built are the blocks this process built that the sequencer accepted,
+	// oldest first: a signed head naming one needs no request.
+	mu    sync.Mutex
+	built []*types.Block
 }
 
 // NewClient returns a client of the sequencer at url, http://host:port,
@@ -398,16 +408,53 @@ func (c *Client) Acknowledge(ctx context.Context, n FrameNumber) {
 	}
 }
 
+// Peers counts the sequencer as the one peer while subscribed to it.
+func (c *Client) Peers() uint64 {
+	if c.welcomed.Load() {
+		return 1
+	}
+	return 0
+}
+
+// Remember keeps b, a block this process built and the sequencer accepted,
+// for Blocks to serve when a signed head names it.
+func (c *Client) Remember(b *types.Block) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.built) == builtBlocks {
+		c.built = slices.Delete(c.built, 0, 1)
+	}
+	c.built = append(c.built, b)
+}
+
+// remembered returns the block with hash this process built, nil for none.
+func (c *Client) remembered(hash common.Hash) *types.Block {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i := slices.IndexFunc(c.built, func(b *types.Block) bool { return b.Hash() == hash }); i >= 0 {
+		return c.built[i]
+	}
+	return nil
+}
+
 // Blocks returns up to count blocks from from down through parent hashes,
-// newest first, as the sequencer serves them.
+// newest first: those this process built from memory, the rest as the
+// sequencer serves them.
 func (c *Client) Blocks(ctx context.Context, from common.Hash, count uint64) ([]*types.Block, error) {
+	var blocks []*types.Block
+	for b := c.remembered(from); b != nil && uint64(len(blocks)) < count; b = c.remembered(from) {
+		blocks, from = append(blocks, b), b.ParentHash()
+	}
+	if len(blocks) > 0 {
+		return blocks, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, blocksTimeout)
 	defer cancel()
 	r, err := c.rpc.Blocks(ctx, &composepb.BlocksRequest{FromHash: from[:], Count: &count})
 	if err != nil {
 		return nil, fmt.Errorf("%s: Blocks: %w", c.target, err)
 	}
-	blocks := make([]*types.Block, 0, len(r.GetBlocks()))
+	blocks = make([]*types.Block, 0, len(r.GetBlocks()))
 	want := from
 	for _, enc := range r.GetBlocks() {
 		b, err := seqsig.DecodeBlock(enc)

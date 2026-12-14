@@ -297,3 +297,18 @@ func TestClientHandsOverAHeadDroppedAtAFullQueue(t *testing.T) {
 	h.remote.mu.Unlock()
 	require.Equal(t, chain[8].Hash(), receive(t, f.heads).Head.BlockHash, "the head dropped at the full queue")
 }
+
+// TestClientServesTheBlocksItBuilt: a block this process built and the
+// sequencer accepted is served without a request once a head names it.
+func TestClientServesTheBlocksItBuilt(t *testing.T) {
+	h := signedHarness(t)
+	chain := sealedChain(common.Hash{}, 2)
+	h.heads.sign(chain[0])
+	f := follow(t, h, testConfig, testSequencer)
+	receive(t, f.heads)
+	require.Equal(t, uint64(1), f.client.Peers())
+	f.client.Remember(chain[1])
+	blocks, err := f.client.Blocks(t.Context(), chain[1].Hash(), 64)
+	require.NoError(t, err)
+	require.Equal(t, []*types.Block{chain[1]}, blocks, "the sequencer serves neither")
+}

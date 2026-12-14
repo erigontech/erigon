@@ -90,7 +90,7 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 // follow has the follower of fc take its unsafe head from the link: the
 // sequencer's signed heads, the blocks under them from the sequencer.
 func (p *composerProcess) follow(fc *follower.Config, chain *deriver.ExecChain) {
-	fc.Heads, fc.Fetcher, fc.OnL2Head = p.heads, compose.NewFetcher(p.client, chain), p.watch.Moved
+	fc.Heads, fc.Fetcher, fc.OnL2Head = p.heads, follower.NewSourceFetcher(p.client, chain), p.watch.Moved
 }
 
 // build returns the fronts of the composer process of c, which builds its
