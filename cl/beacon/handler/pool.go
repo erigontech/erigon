@@ -619,13 +619,23 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err)
 	}
+	targetPerSlot, err := checkedMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
 	if contentType != "application/octet-stream" {
-		maxAggregates, err := checkedMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
+		itemBytes := aggregateAndProofJSONBytes + hexBitlistJSONBytes(maxAttestationsPerSlot(a.beaconChainCfg))
+		maxBytes, err := maxPoolJSONSize(targetPerSlot, itemBytes)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
-		itemBytes := aggregateAndProofJSONBytes + hexBitlistJSONBytes(maxAttestationsPerSlot(a.beaconChainCfg))
-		return decodePoolJSONList[cltypes.SignedAggregateAndProof](w, r, maxAggregates, itemBytes)
+		// In committees smaller than twice TARGET_AGGREGATORS_PER_COMMITTEE, every member qualifies.
+		// Allow twice the target in JSON within the same byte budget. SSZ uses the Beacon API list limit.
+		items, err := decodeJSONList[cltypes.SignedAggregateAndProof](w, r, maxBytes, 2*targetPerSlot)
+		if err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		}
+		return items, nil
 	}
 	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
@@ -635,8 +645,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	limit := a.beaconChainCfg.MaxCommitteesPerSlot * a.beaconChainCfg.TargetAggregatorsPerCommittee
-	req, err := ssz.DecodeDynamicListStrict[*cltypes.SignedAggregateAndProof](body, 0, uint32(len(body)), limit, int(version))
+	req, err := ssz.DecodeDynamicListStrict[*cltypes.SignedAggregateAndProof](body, 0, uint32(len(body)), targetPerSlot, int(version))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}

@@ -731,20 +731,50 @@ func TestPostPoolAttestationsRejectsUnsupportedLimit(t *testing.T) {
 	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
 }
 
+func TestAggregatesOfSmallCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	const committeeSize = 31
+	data := &solid.AttestationData{
+		Slot:   cfg.ElectraForkEpoch * cfg.SlotsPerEpoch,
+		Target: solid.Checkpoint{Epoch: cfg.ElectraForkEpoch},
+	}
+	var batch []*cltypes.SignedAggregateAndProof
+	for index := range cfg.MaxCommitteesPerSlot * committeeSize {
+		proof := common.Bytes96{byte(index)}
+		require.True(t, state.IsAggregator(&cfg, committeeSize, proof))
+		single := solid.SingleAttestation{CommitteeIndex: index / committeeSize, AttesterIndex: index, Data: data}
+		aggregate, err := single.ToAttestation(int(index%committeeSize), committeeSize, int(cfg.MaxCommitteesPerSlot), &cfg)
+		require.NoError(t, err)
+		batch = append(batch, &cltypes.SignedAggregateAndProof{
+			Message: &cltypes.AggregateAndProof{AggregatorIndex: index, Aggregate: aggregate, SelectionProof: proof},
+		})
+	}
+
+	body, err := json.Marshal(batch)
+	require.NoError(t, err)
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	items, err := handler.decodeSignedAggregatesAndProofs(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	require.Len(t, items, 124)
+}
+
 func TestAggregateJSONListCount(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxCommitteesPerSlot = 2
 	cfg.TargetAggregatorsPerCommittee = 3
 	handler := &ApiHandler{beaconChainCfg: &cfg}
 	const item = `{"message":{"aggregator_index":"1"}}`
-	atLimit := "[" + strings.Repeat(item+",", 5) + item
+	const maxItems = 12
+	atLimit := "[" + strings.Repeat(item+",", maxItems-1) + item
 
 	for _, tc := range []struct {
 		name, suffix, wantError string
 	}{
 		{"at limit", "]", ""},
-		{"one more", "," + item + "]", "at most 6"},
-		{"count checked before decoding next item", `,{"signature":"invalid"}]`, "at most 6"},
+		{"one more", "," + item + "]", "at most 12"},
+		{"count checked before decoding next item", `,{"signature":"invalid"}]`, "at most 12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(atLimit+tc.suffix))
@@ -755,7 +785,7 @@ func TestAggregateJSONListCount(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Len(t, items, 6)
+			require.Len(t, items, maxItems)
 		})
 	}
 }
@@ -892,7 +922,7 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 	}
 }
 
-// A mainnet batch at its item cap must fit within its byte limit when encoded as compact JSON.
+// Mainnet batches of attestations or BLS-to-execution changes must fit at their item caps in compact JSON.
 // Use independent item counts so a missing factor in the handler cannot also lower the expected size.
 func TestPoolBodyLimitElementCounts(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
