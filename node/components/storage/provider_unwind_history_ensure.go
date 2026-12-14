@@ -61,6 +61,16 @@ var walkDomains = map[string]struct{}{
 	"receipt":  {},
 }
 
+// walkStateDomains is walkDomains in kv terms, for the checks that ask a
+// domain rather than read a file name. One set, so a probe cannot quantify
+// over fewer domains than the gate it feeds.
+var walkStateDomains = []kv.Domain{
+	kv.AccountsDomain,
+	kv.StorageDomain,
+	kv.CodeDomain,
+	kv.ReceiptDomain,
+}
+
 // ensureHistoryForUnwindWalk downloads any preverified history files
 // needed for the mode-B compute walk (baselineStep, walkEndStep] that
 // aren't currently present on disk, and returns a cleanup callback
@@ -141,7 +151,7 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 		return skip("no preverified config for chain", "chain", chainName)
 	}
 
-	historyStart := walkDomainHistoryStart(opts.Tx.Debug().HistoryStartFrom)
+	historyStart := walkDomainHistoryStart(opts.Tx.Debug())
 	if !walkNeedsHistoryFiles(baselineStep*stepSize, historyStart) {
 		return skip("walk already readable",
 			"walkStartTxNum", baselineStep*stepSize, "historyStartTxNum", historyStart)
@@ -341,21 +351,29 @@ func walkNeedsHistoryFiles(walkStartTxNum, historyStartTxNum uint64) bool {
 	return walkStartTxNum < historyStartTxNum
 }
 
-// walkDomainHistoryStart is the lowest txNum the walk can read. With no
-// history files a domain reports its first txNum recorded in MDBX, which is
-// where it last changed and not where it becomes readable — a domain written
-// sparsely (code above all) reports a txNum well past the prune floor, and
-// the txNums before it read correctly as "no change". Every per-domain first
-// is therefore an upper bound on the one floor pruning left behind, so the
-// earliest binds. Same definition as state.StateHistoryStartTxNum.
-func walkDomainHistoryStart(startOf func(kv.Domain) (uint64, error)) uint64 {
-	start, _ := startOf(kv.AccountsDomain)
-	for _, d := range []kv.Domain{kv.StorageDomain, kv.CodeDomain} {
-		if s, _ := startOf(d); s < start {
+// spec:Lookup.the_first_record_is_not_the_coverage_start
+//
+// walkDomainHistoryStart is the lowest txNum the walk can read. A domain
+// answers for a range, and the first txNum it holds a record at sits above
+// that range's start whenever its opening transactions changed nothing —
+// pruning stops on a step boundary and the boundary txNum is the last of the
+// step below, so no domain records a change on the floor itself. Each domain
+// answers for its own range and the walk reads all of them, so the latest
+// start binds.
+func walkDomainHistoryStart(store historyCoverage) uint64 {
+	var start uint64
+	for _, d := range walkStateDomains {
+		if s := store.HistoryCoverageStart(d); s > start {
 			start = s
 		}
 	}
 	return start
+}
+
+// historyCoverage is the single question the walk puts to the live store, named
+// so that the broader debug surface cannot answer a different one by accident.
+type historyCoverage interface {
+	HistoryCoverageStart(kv.Domain) uint64
 }
 
 // walkDomainNames is walkDomains in iteration order. Every check that

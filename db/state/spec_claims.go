@@ -66,9 +66,16 @@ var _ = traced.Coordinates_stepOf
 var _ = traced.Coordinates_step_contains_its_txNums
 var _ = traced.Coordinates_straddler_sits_above_the_last_fully_covered_step
 var _ = traced.Coordinates_the_handover_is_total_and_disjoint
+var _ = traced.Lookup_Near
 var _ = traced.Lookup_a_disposition_never_answers_absent
 var _ = traced.Lookup_a_private_holding_still_reads
+var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
+var _ = traced.Lookup_descend
+var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
+var _ = traced.Lookup_nearCovers
+var _ = traced.Lookup_nearCoversByRecord
 var _ = traced.Lookup_readAnswer
+var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
 var _ = traced.Retention_a_rewind_lowers_the_answer
 var _ = traced.Retention_a_served_span_is_not_in_the_read_listing
 var _ = traced.Retention_a_wider_window_lowers_the_answer
@@ -107,6 +114,9 @@ var _ = (*DomainRoTx).GetAsOf
 
 // Lookup.a_disposition_never_answers_absent, Lookup.a_private_holding_still_reads, Lookup.readAnswer
 var _ = (*DomainRoTx).GetLatestValSize
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ = (*DomainRoTx).HistoryCoverageStart
 
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
 var _ = (*DomainRoTx).debugIteratePrefixLatest

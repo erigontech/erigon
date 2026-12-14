@@ -64,6 +64,22 @@ elsewhere in this document wearing different clothes:
   identity lookup can stop at the first level that has the record, while an
   as-of lookup must be sure no nearer level holds a later value within range.
 
+### A level covers a range, not its first record
+
+The descent stops at the first level that covers the coordinate, so every
+level has to be asked the right question. A level's coverage is the range it
+answers for. The lowest coordinate it happens to hold a *record* at is a
+different number: a level written sparsely records nothing at the opening of
+its own range, so the first record sits above the start and a probe built on it
+reports a coordinate inside the range as outside.
+
+The two readings differ by exactly the coordinates between the range's start
+and the first record, and those are the ones the descent then loses. It walks
+past a level holding the value and asks the archive for a coordinate the
+archive has no reason to offer — and when the coordinate is one no supplier can
+ever have, because it is still being produced, the descent refuses a read the
+node could have served from the level it skipped.
+
 ## Coverage: the union of what you can reach
 
 The levels above are tiers of one node's own storage. The furthest one is not a

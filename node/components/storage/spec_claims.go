@@ -32,18 +32,24 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_Near
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
 var _ = traced.Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
+var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
 var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
 var _ = traced.Lookup_acquisition
 var _ = traced.Lookup_coveredByOffer
 var _ = traced.Lookup_coveredBySpelling
 var _ = traced.Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer
+var _ = traced.Lookup_descend
+var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
 var _ = traced.Lookup_gatePasses
 var _ = traced.Lookup_holds
 var _ = traced.Lookup_independentOfResidency
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
+var _ = traced.Lookup_nearCovers
+var _ = traced.Lookup_nearCoversByRecord
 var _ = traced.Lookup_offerOf
 var _ = traced.Lookup_offered
 var _ = traced.Lookup_one_set_lets_the_fill_satisfy_the_gate
@@ -51,6 +57,7 @@ var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
 var _ = traced.Lookup_placing_preserves_the_offer
 var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
+var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
 var _ = traced.Lookup_unreachability_never_answers_absent
@@ -79,3 +86,15 @@ var _ = itemsForHoles
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
 var _ = overrideActionForDomain
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ = walkDomainHistoryStart
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ = walkNeedsHistoryFiles
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ = walkStateDomains
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ historyCoverage

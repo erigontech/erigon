@@ -994,6 +994,37 @@ var StateDomainRoTxGetLatestValSize = Translation{
 	},
 }
 
+// StateDomainRoTxHistoryCoverageStart is the recorded translation of 7
+// rules into db/state/domain.go, DomainRoTx.HistoryCoverageStart.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DomainRoTx.HistoryCoverageStart].
+//
+// Code hash 40cd4696609f970f; a test runs it.
+var StateDomainRoTxHistoryCoverageStart = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.HistoryCoverageStart",
+	Hash:     "40cd4696609f970f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
 // StateDomainRoTxGetLatest is the recorded translation of 7 rules into
 // db/state/domain.go, DomainRoTx.getLatest.
 //
@@ -1798,6 +1829,36 @@ var StorageFindStarvedCoverage = Translation{
 	},
 }
 
+// StorageHistoryCoverage is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// historyCoverage.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 3bf9d13edad23ced; the profile that produced this record does not describe it.
+var StorageHistoryCoverage = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "historyCoverage",
+	Hash:     "3bf9d13edad23ced",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
 // StorageIsHistoryOrIdxOrAccessor is the recorded translation of 12 rules
 // into node/components/storage/provider_unwind_history_ensure.go,
 // isHistoryOrIdxOrAccessor.
@@ -1874,6 +1935,96 @@ var StorageItemsForHoles = Translation{
 		Lookup_reaching_a_supplier_that_offers_it_answers_value,
 		Lookup_the_offer_does_not_depend_on_the_spelling,
 		Lookup_the_union_covers_what_no_single_supplier_does,
+	},
+}
+
+// StorageWalkDomainHistoryStart is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// walkDomainHistoryStart.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 7c83197e12d9d613; a test runs it.
+var StorageWalkDomainHistoryStart = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "walkDomainHistoryStart",
+	Hash:     "7c83197e12d9d613",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
+// StorageWalkNeedsHistoryFiles is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// walkNeedsHistoryFiles.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 7e1cdd8f6c539840; a test runs it.
+var StorageWalkNeedsHistoryFiles = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "walkNeedsHistoryFiles",
+	Hash:     "7e1cdd8f6c539840",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
+// StorageWalkStateDomains is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// walkStateDomains.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash c31e637bf7af11bc; the profile that produced this record does not describe it.
+var StorageWalkStateDomains = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "walkStateDomains",
+	Hash:     "c31e637bf7af11bc",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
 

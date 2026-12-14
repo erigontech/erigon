@@ -109,6 +109,62 @@ theorem reaching_a_supplier_that_offers_it_answers_value
     exact Or.inl ho
   simp [acquisition, this]
 
+/-- The nearest level as a descent sees it: the span it answers for, and the
+    lowest coordinate it happens to hold a record at. A level written sparsely
+    records nothing at the opening of its own span, so the two differ. -/
+structure Near where
+  span        : Span
+  firstRecord : Boundary
+
+/-- Coverage read off the span the level answers for. -/
+def nearCovers (n : Near) (c : Boundary) : Bool := covers n.span c
+
+/-- Coverage read off the first record instead. The first record is an upper
+    bound on the start of the span, never the start itself, so this is the
+    narrower of the two. -/
+def nearCoversByRecord (n : Near) (c : Boundary) : Bool :=
+  decide (n.firstRecord ≤ c) && decide (c < n.span.stop)
+
+/-- A descent: the nearest level, then the archive for what it does not cover.
+    `coversNear` is the question the descent asks the nearest level, which is
+    where this goes wrong. -/
+def descend (coversNear : Near → Boundary → Bool) (n : Near)
+    (cat : Catalogue) (ss : Suppliers) (c : Boundary) : Answer :=
+  if coversNear n c then Answer.value else acquisition cat ss c
+
+/-- **A level covers a span, not its first record.** Asking what the level
+    holds a record at reports a coordinate inside its span as outside. -/
+theorem the_first_record_is_not_the_coverage_start :
+    ∃ (n : Near) (c : Boundary),
+      nearCovers n c = true ∧ nearCoversByRecord n c = false := by
+  exact ⟨{ span := ⟨4, 8⟩, firstRecord := 5 }, 4, by decide, by decide⟩
+
+/-- **Descending past a level that covers the coordinate loses its answer.**
+    The nearest level holds the value; measured by its first record it looks
+    not to, and the descent asks suppliers for a coordinate they have no reason
+    to offer. Whatever they answer, it is not the value that was already in
+    hand - and where the coordinate is one no supplier can ever have, the
+    descent refuses a read the node could serve. -/
+theorem descending_past_a_covering_level_loses_its_answer
+    (n : Near) (cat : Catalogue) (ss : Suppliers) (c : Boundary)
+    (hcov : nearCovers n c = true)
+    (hrec : nearCoversByRecord n c = false)
+    (hmiss : holds (offered ss) c = false) :
+    descend nearCovers n cat ss c = Answer.value ∧
+    descend nearCoversByRecord n cat ss c ≠ Answer.value := by
+  refine ⟨by simp [descend, hcov], ?_⟩
+  simp only [descend, hrec, ite_false, acquisition, hmiss, Bool.false_eq_true, ite_false]
+  split <;> simp
+
+/-- **A record at the start of the span makes the two agree.** The converse, so
+    the rule cannot be met by narrowing the span to the record: it is the
+    coordinates between the two that the descent loses, and there are none
+    when a level records a change at its own opening. -/
+theorem a_record_at_the_start_makes_the_checks_agree (n : Near) (c : Boundary)
+    (hstart : n.firstRecord = n.span.start) :
+    nearCoversByRecord n c = nearCovers n c := by
+  simp [nearCoversByRecord, nearCovers, covers, hstart]
+
 /-- A supplier's advertisement as it arrives. Both halves name the same span:
     a catalogue that doubles as the consumer's own index spells it in that
     consumer's layout, a peer has no layout to spell and offers it bare. -/

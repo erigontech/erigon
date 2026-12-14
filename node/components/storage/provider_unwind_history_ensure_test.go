@@ -638,32 +638,57 @@ func TestItemsForHoles_SkipsAnEntryWithNoInfoHash(t *testing.T) {
 	require.Empty(t, itemsForHoles(advertised, []historyHole{{"accounts", 375}}, testStepSize))
 }
 
-// TestWalkDomainHistoryStartIgnoresASparseDomain pins that a domain nobody
-// wrote to early in the range does not move where history begins.
+type historyStore struct {
+	coverageStart map[kv.Domain]uint64
+}
+
+func (h historyStore) HistoryCoverageStart(d kv.Domain) uint64 { return h.coverageStart[d] }
+
+// TestWalkDomainHistoryStart_AFloorOnAStepBoundaryLeavesNoRecordOnIt pins the
+// shape a live prune floor actually has.
 //
-// With no history files, a domain reports the first txNum recorded in MDBX.
-// That is where the domain last changed, not where it becomes readable: a step
-// whose opening transactions deploy no contract has its earliest code key
-// hundreds of txNums in, and code history for the txNums before it reads
-// correctly as "no change". Taking the latest of the per-domain firsts calls a
-// walk unreadable that MDBX serves in full, and the ensure step then demands a
-// file for the step still being produced — which no publisher can ever have.
-func TestWalkDomainHistoryStartIgnoresASparseDomain(t *testing.T) {
+// Pruning stops at the frozen files' end, and that boundary txNum is the last
+// one of the step below it — on the pruned side. Every domain's earliest
+// surviving record therefore sits strictly above the floor, so reading the
+// floor off those records overstates it however many domains are consulted.
+// The walk a shallow unwind runs starts exactly at that boundary, and the DB
+// covers it in full; the step it asks about is the one still being produced,
+// which no publisher can ever hold a file for.
+func TestWalkDomainHistoryStart_AFloorOnAStepBoundaryLeavesNoRecordOnIt(t *testing.T) {
 	t.Parallel()
 
-	stepStart := 395 * testStepSize
-	starts := map[kv.Domain]uint64{
-		kv.AccountsDomain: stepStart,
-		kv.StorageDomain:  stepStart + 6,
-		kv.CodeDomain:     stepStart + 237,
-		kv.ReceiptDomain:  stepStart,
+	floor := 406 * testStepSize
+	store := historyStore{
+		coverageStart: map[kv.Domain]uint64{
+			kv.AccountsDomain: floor,
+			kv.StorageDomain:  floor,
+			kv.CodeDomain:     floor,
+			kv.ReceiptDomain:  floor,
+		},
 	}
 
-	got := walkDomainHistoryStart(func(d kv.Domain) (uint64, error) { return starts[d], nil })
+	got := walkDomainHistoryStart(store)
 
-	require.Equal(t, stepStart, got, "history begins where the DB was pruned to, not at the sparsest domain's first write")
-	require.False(t, walkNeedsHistoryFiles(stepStart, got),
-		"a walk starting at the step boundary is readable from MDBX")
+	require.Equal(t, floor, got, "history begins where the domain covers from, not where it first recorded a change")
+	require.False(t, walkNeedsHistoryFiles(floor, got),
+		"a walk at the files frontier is readable from the DB")
+}
+
+// TestWalkDomainHistoryStartTakesTheLatestDomain pins which domain binds. Each
+// answers for its own range and the walk reads all of them, so a walk is
+// readable only from where the last of them starts covering.
+func TestWalkDomainHistoryStartTakesTheLatestDomain(t *testing.T) {
+	t.Parallel()
+
+	store := historyStore{coverageStart: map[kv.Domain]uint64{
+		kv.AccountsDomain: 384 * testStepSize,
+		kv.StorageDomain:  384 * testStepSize,
+		kv.CodeDomain:     400 * testStepSize,
+		kv.ReceiptDomain:  384 * testStepSize,
+	}}
+
+	require.Equal(t, 400*testStepSize, walkDomainHistoryStart(store),
+		"a domain that covers from later leaves the walk below it unreadable")
 }
 
 // A floor every domain sits above is a real floor: the walk below it needs
@@ -672,14 +697,14 @@ func TestWalkDomainHistoryStartFollowsThePruneFloor(t *testing.T) {
 	t.Parallel()
 
 	floor := 395 * testStepSize
-	starts := map[kv.Domain]uint64{
+	store := historyStore{coverageStart: map[kv.Domain]uint64{
 		kv.AccountsDomain: floor,
-		kv.StorageDomain:  floor + 6,
-		kv.CodeDomain:     floor + 237,
+		kv.StorageDomain:  floor,
+		kv.CodeDomain:     floor,
 		kv.ReceiptDomain:  floor,
-	}
+	}}
 
-	got := walkDomainHistoryStart(func(d kv.Domain) (uint64, error) { return starts[d], nil })
+	got := walkDomainHistoryStart(store)
 
 	require.True(t, walkNeedsHistoryFiles(394*testStepSize, got),
 		"a walk below the floor still needs files")

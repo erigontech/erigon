@@ -505,6 +505,21 @@
   },
   {
     "file": "db/state/domain.go",
+    "decl": "DomainRoTx.HistoryCoverageStart",
+    "rules": [
+      "Lookup.Near",
+      "Lookup.a_record_at_the_start_makes_the_checks_agree",
+      "Lookup.descend",
+      "Lookup.descending_past_a_covering_level_loses_its_answer",
+      "Lookup.nearCovers",
+      "Lookup.nearCoversByRecord",
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ],
+    "hash": "40cd4696609f970f",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain.go",
     "decl": "DomainRoTx.getLatest",
     "rules": [
       "Coordinates.answeredByFiles",
@@ -925,6 +940,21 @@
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "historyCoverage",
+    "rules": [
+      "Lookup.Near",
+      "Lookup.a_record_at_the_start_makes_the_checks_agree",
+      "Lookup.descend",
+      "Lookup.descending_past_a_covering_level_loses_its_answer",
+      "Lookup.nearCovers",
+      "Lookup.nearCoversByRecord",
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ],
+    "hash": "3bf9d13edad23ced",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
     "decl": "isHistoryOrIdxOrAccessor",
     "rules": [
       "Lookup.coveredByOffer",
@@ -962,6 +992,54 @@
     ],
     "hash": "cb93be74ea09739c",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "walkDomainHistoryStart",
+    "rules": [
+      "Lookup.Near",
+      "Lookup.a_record_at_the_start_makes_the_checks_agree",
+      "Lookup.descend",
+      "Lookup.descending_past_a_covering_level_loses_its_answer",
+      "Lookup.nearCovers",
+      "Lookup.nearCoversByRecord",
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ],
+    "hash": "7c83197e12d9d613",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "walkNeedsHistoryFiles",
+    "rules": [
+      "Lookup.Near",
+      "Lookup.a_record_at_the_start_makes_the_checks_agree",
+      "Lookup.descend",
+      "Lookup.descending_past_a_covering_level_loses_its_answer",
+      "Lookup.nearCovers",
+      "Lookup.nearCoversByRecord",
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ],
+    "hash": "7e1cdd8f6c539840",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "walkStateDomains",
+    "rules": [
+      "Lookup.Near",
+      "Lookup.a_record_at_the_start_makes_the_checks_agree",
+      "Lookup.descend",
+      "Lookup.descending_past_a_covering_level_loses_its_answer",
+      "Lookup.nearCovers",
+      "Lookup.nearCoversByRecord",
+      "Lookup.the_first_record_is_not_the_coverage_start"
+    ],
+    "hash": "c31e637bf7af11bc",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
