@@ -120,14 +120,7 @@ func (p *composerProcess) build(ctx context.Context, chainConfig *chain.Config, 
 		Header:   chain.HeaderByHash,
 		Propose:  proposer.Propose,
 		Composer: comp,
-		Refuse: func(ctx context.Context, txs []common.Hash) {
-			head, err := chain.Head(ctx)
-			if err != nil {
-				p.logger.Warn("[eez] transactions the sequencer refuses not refused: no head", "count", len(txs), "err", err)
-				return
-			}
-			chain.Refusals().Refuse(txs, head.Number.Uint64())
-		},
+		Refuse:   chain.Refusals().Refuse,
 	}, p.client, p.requests, p.newest, p.watch, p.logger)
 	p.logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "instance", p.client.Instance(), "name", c.Name,
 		"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)

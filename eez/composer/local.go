@@ -106,8 +106,12 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	n := o.GetBlock().GetNumber()
 	a := l.answered[n]
 	if a == nil || a.block != common.BytesToHash(o.GetBlock().GetHash()) {
+		l.logger.Error("[eez] outcome for a rich Sync block this composer does not hold, not applied", "event", "eez.composer.outcome.refused",
+			"ticket", o.GetTicketId(), "number", n, "hash", common.BytesToHash(o.GetBlock().GetHash()))
 		return
 	}
+	l.logger.Info("[eez] sequencer's outcome for the rich Sync block applied", "event", "eez.composer.outcome.applied",
+		"ticket", o.GetTicketId(), "number", n, "hash", a.block, "outcome", outcomeName(o))
 	txs := a.txs
 	switch k := o.GetKind().(type) {
 	case *composepb.Outcome_Staged:
@@ -139,6 +143,43 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	}
 }
 
+// release gives back the transactions of the block answered with hash
+// while it awaits its outcome, and forgets the block.
+func (l *Local) release(hash common.Hash) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for n, a := range l.answered {
+		if a.block == hash && !l.isStaged(n) {
+			l.giveBack(a.txs)
+			l.drop(n)
+			return
+		}
+	}
+}
+
+// releaseUnstaged gives back the transactions of every block answered and
+// awaiting its outcome, and forgets those blocks.
+func (l *Local) releaseUnstaged() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, n := range slices.Sorted(maps.Keys(l.answered)) {
+		if !l.isStaged(n) {
+			l.giveBack(l.answered[n].txs)
+			l.drop(n)
+		}
+	}
+}
+
+// isStaged reports whether the block answered at height n is staged.
+func (l *Local) isStaged(n uint64) bool {
+	for _, h := range l.staged {
+		if h == n {
+			return true
+		}
+	}
+	return false
+}
+
 // pending reports whether a block answered awaits its outcome.
 func (l *Local) pending() bool {
 	l.mu.Lock()
@@ -161,6 +202,23 @@ func (l *Local) requeue() (blocks, txs, spent int) {
 	clear(l.staged)
 	txs, spent = l.giveBack(all)
 	return blocks, txs, spent
+}
+
+// outcomeName names o's kind in logs.
+func outcomeName(o *composepb.Outcome) string {
+	switch o.GetKind().(type) {
+	case *composepb.Outcome_Staged:
+		return "staged"
+	case *composepb.Outcome_NotPosted:
+		return "not_posted"
+	case *composepb.Outcome_ProverFailed:
+		return "prover_failed"
+	case *composepb.Outcome_Rejected:
+		return "rejected"
+	case *composepb.Outcome_BlockRefused:
+		return "block_refused"
+	}
+	return "unknown"
 }
 
 // Dispose applies the settlement's dispositions of the transactions of

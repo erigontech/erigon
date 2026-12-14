@@ -275,3 +275,28 @@ func TestLocalAnswerOverStaged(t *testing.T) {
 	require.Equal(t, []*Held{b}, l.pool.PopN(math.MaxInt))
 	require.Zero(t, a.Attempts)
 }
+
+// TestLocalRelease: a block awaiting its outcome gives its transactions back
+// uncharged, released by hash or with every other such block; a staged
+// block keeps them in flight.
+func TestLocalRelease(t *testing.T) {
+	waiting, staged := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, staged)
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	push(t, l.pool, waiting, 0)
+	next := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil)
+	l.answer(next, l.pool.PopN(math.MaxInt))
+
+	l.release(block.Hash())
+	l.release(common.Hash{0xe})
+	require.Zero(t, l.pool.Len(), "a staged block and an unknown one release nothing")
+	l.release(next.Hash())
+	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
+	require.Zero(t, waiting.Attempts)
+	require.NotContains(t, l.answered, uint64(9))
+
+	l.answer(next, []*Held{waiting})
+	l.releaseUnstaged()
+	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
+	require.Contains(t, l.answered, uint64(8), "staged")
+}

@@ -24,10 +24,10 @@ import (
 	"github.com/erigontech/erigon/eez/compose/composepb"
 )
 
-// TicketIn is a ticket as this process took it: from sequencer process
+// ticketIn is a ticket as this process took it: from sequencer process
 // Sequencer, due by Deadline on this process's clock, counted from its
 // arrival.
-type TicketIn struct {
+type ticketIn struct {
 	Ticket    *composepb.Ticket
 	Sequencer Instance
 	Deadline  time.Time
@@ -38,7 +38,7 @@ type TicketIn struct {
 // takes the place of one not taken.
 type NewestTicket struct {
 	mu      sync.Mutex
-	waiting *TicketIn
+	waiting *ticketIn
 	// arrived has a value after each put.
 	arrived chan struct{}
 }
@@ -48,7 +48,7 @@ func NewNewestTicket() *NewestTicket { return &NewestTicket{arrived: make(chan s
 
 // put puts t in place of the ticket waiting, and returns that one,
 // superseded.
-func (n *NewestTicket) put(t *TicketIn) *TicketIn {
+func (n *NewestTicket) put(t *ticketIn) *ticketIn {
 	n.mu.Lock()
 	old := n.waiting
 	n.waiting = t
@@ -61,14 +61,14 @@ func (n *NewestTicket) put(t *TicketIn) *TicketIn {
 }
 
 // peek returns the ticket waiting, nil for none; it stays.
-func (n *NewestTicket) peek() *TicketIn {
+func (n *NewestTicket) peek() *ticketIn {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.waiting
 }
 
 // take takes t if it is still the ticket waiting.
-func (n *NewestTicket) take(t *TicketIn) bool {
+func (n *NewestTicket) take(t *ticketIn) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if t == nil || n.waiting != t {
@@ -80,7 +80,7 @@ func (n *NewestTicket) take(t *TicketIn) bool {
 
 // superseded logs t, which gets no answer: ticket later arrived after it,
 // so the sequencer has closed it.
-func superseded(logger log.Logger, t *TicketIn, later uint64) {
+func superseded(logger log.Logger, t *ticketIn, later uint64) {
 	logger.Info("[eez] ticket superseded, not answered", "event", "eez.composer.ticket.superseded",
 		"ticket", t.Ticket.GetId(), "kind", kindName(t.Ticket), "supersededBy", later)
 }

@@ -91,7 +91,7 @@ func (c *fakeComposer) Ticket(_ context.Context, t *composepb.Ticket) *composepb
 }
 
 func (c *fakeComposer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
-	c.note("outcome " + outcomeName(o))
+	c.note("outcome " + kindOf(o))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.outcomes = append(c.outcomes, o)
@@ -101,6 +101,19 @@ func (c *fakeComposer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
 func (c *fakeComposer) Dispose(*composepb.Dispose) { c.note("dispose") }
 
 func (c *fakeComposer) AwaitsL1Parent(context.Context, sequencer.L1Ref) bool { return c.awaits.Load() }
+
+func (c *fakeComposer) Release(*composepb.RichSyncBlock) { c.note("release") }
+
+// kindOf names o's kind.
+func kindOf(o *composepb.Outcome) string {
+	switch o.GetKind().(type) {
+	case *composepb.Outcome_Staged:
+		return "staged"
+	case *composepb.Outcome_NotPosted:
+		return "not_posted"
+	}
+	return "other"
+}
 
 func (c *fakeComposer) Requeue() (int, int, int) {
 	c.note("requeue")
@@ -130,7 +143,7 @@ func newProducing(t *testing.T) *producing {
 		composer: &fakeComposer{}, requests: make(chan Request, 8), newest: NewNewestTicket(), heads: NewHeadWatch(),
 		parent: parent, refused: make(chan []common.Hash, 1),
 	}
-	x.p = newProducer(ProducerConfig{
+	x.p = NewProducer(ProducerConfig{
 		Header: func(_ context.Context, hash common.Hash) (*types.Header, error) {
 			if hash == parent.Hash() {
 				return parent, nil
@@ -142,7 +155,7 @@ func newProducing(t *testing.T) *producing {
 			return types.NewBlock(&types.Header{Number: *uint256.NewInt(parent.Number.Uint64() + 1), ParentHash: parent.Hash(), Time: ts, GasLimit: testGasLimit}, x.txs, nil, nil, nil, nil), nil
 		},
 		Composer: x.composer,
-		Refuse:   func(_ context.Context, txs []common.Hash) { x.refused <- txs },
+		Refuse:   func(txs []common.Hash, _ uint64) { x.refused <- txs },
 	}, x.link, x.requests, x.newest, x.heads, log.New())
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -166,7 +179,7 @@ func (x *producing) ticket(id uint64, parent common.Hash, within time.Duration, 
 	} else {
 		t.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
 	}
-	x.newest.put(&TicketIn{Ticket: t, Sequencer: Instance{9}, Deadline: time.Now().Add(within)})
+	x.newest.put(&ticketIn{Ticket: t, Sequencer: Instance{9}, Deadline: time.Now().Add(within)})
 }
 
 // none checks that no answer goes out for a while.
@@ -266,8 +279,8 @@ func outcomeOf(id uint64, b *types.Block, o *composepb.Outcome) *composepb.Outco
 var notPosted = &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}
 
 // TestProducerRichSync: a rich Sync ticket waits for the L1 node to reach
-// its L1 parent, then is answered with the composed block, which awaits its
-// outcome; an outcome for another block is not applied.
+// its L1 parent, then is answered with the composed block; outcome frames
+// reach the composer, which keeps the block, and are acknowledged.
 func TestProducerRichSync(t *testing.T) {
 	x := newProducing(t)
 	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
@@ -278,14 +291,9 @@ func TestProducerRichSync(t *testing.T) {
 	x.composer.awaits.Store(false)
 	require.NotNil(t, receive(t, x.link.answers).GetRich())
 
-	other := types.NewBlock(&types.Header{Number: *uint256.NewInt(8), Extra: []byte{1}}, nil, nil, nil, nil, nil)
-	staged := &composepb.Outcome_Staged{Staged: []byte{0xf}}
-	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1}
-	for i, b := range []*types.Block{other, x.composer.rich} {
-		n.Seq = uint64(i + 1)
-		x.requests <- Request{Frame: n, Outcome: outcomeOf(1, b, &composepb.Outcome{Kind: staged})}
-		require.Equal(t, n, receive(t, x.link.acks))
-	}
+	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1, Seq: 1}
+	x.requests <- Request{Frame: n, Outcome: outcomeOf(1, x.composer.rich, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}})}
+	require.Equal(t, n, receive(t, x.link.acks))
 	require.Equal(t, []string{"ticket", "outcome staged"}, x.composer.seen())
 }
 
@@ -301,26 +309,11 @@ func TestProducerReleasesARefusedRichAnswer(t *testing.T) {
 	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
 	receive(t, x.link.answers)
 	require.Eventually(t, func() bool { return len(x.composer.seen()) == 2 }, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, []string{"ticket", "outcome not_posted"}, x.composer.seen())
-	require.Equal(t, x.composer.rich.Hash(), common.BytesToHash(x.composer.outcomes[0].GetBlock().GetHash()))
+	require.Equal(t, []string{"ticket", "release"}, x.composer.seen())
 }
 
-// TestProducerReleasesTheCandidateAtTheNextComposition: a rich Sync block
-// that got no outcome by the next rich Sync ticket is released, uncharged,
-// before the composition.
-func TestProducerReleasesTheCandidateAtTheNextComposition(t *testing.T) {
-	x := newProducing(t)
-	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
-	x.heads.Moved(x.parent.Hash())
-	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
-	receive(t, x.link.answers)
-	x.ticket(2, x.parent.Hash(), 5*time.Second, richSync())
-	receive(t, x.link.answers)
-	require.Equal(t, []string{"ticket", "outcome not_posted", "ticket"}, x.composer.seen())
-}
-
-// TestProducerRestarted: a sequencer restart requeues what is in flight and
-// drops the block awaiting its outcome, whose outcome is then not applied.
+// TestProducerRestarted: a sequencer restart requeues what is in flight; the
+// frame after it is applied and acknowledged as any other.
 func TestProducerRestarted(t *testing.T) {
 	x := newProducing(t)
 	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
@@ -331,7 +324,7 @@ func TestProducerRestarted(t *testing.T) {
 	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1, Seq: 1}
 	x.requests <- Request{Frame: n, Outcome: outcomeOf(1, x.composer.rich, &composepb.Outcome{Kind: notPosted})}
 	require.Equal(t, n, receive(t, x.link.acks))
-	require.Equal(t, []string{"ticket", "requeue"}, x.composer.seen())
+	require.Equal(t, []string{"ticket", "requeue", "outcome not_posted"}, x.composer.seen())
 }
 
 // TestComposerProcessBuildsTheSequencersBlock: across the link, a composer
@@ -382,7 +375,7 @@ func TestComposerProcessBuildsTheSequencersBlock(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	require.Eventually(t, func() bool { return watch.Head() == parent.Hash() }, 5*time.Second, 10*time.Millisecond, "subscribed")
+	require.Eventually(t, func() bool { head, _ := watch.Watch(); return head == parent.Hash() }, 5*time.Second, 10*time.Millisecond, "subscribed")
 	b, err := h.remote.Build(t.Context(), sequencer.Live, parent.Header(), parent.Time()+2, 2*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, parent.Hash(), b.ParentHash())

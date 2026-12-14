@@ -44,10 +44,17 @@ const (
 
 // RichComposer composes a composer process's rich Sync blocks.
 type RichComposer interface {
+	// Ticket answers a rich Sync ticket, releasing first the block answered
+	// before and still awaiting its outcome. Outcome and Dispose apply the
+	// sequencer's frames; an outcome for a block not awaiting one is
+	// logged and left alone.
 	Composer
 	// AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
 	// the L1 node to reach it.
 	AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool
+	// Release returns the transactions of rich, whose answer the sequencer
+	// refused, to the pool uncharged.
+	Release(rich *composepb.RichSyncBlock)
 	// Requeue returns every held transaction in flight to the pool,
 	// uncharged, and counts those of batches L1 settled as spent.
 	Requeue() (blocks, txs, spent int)
@@ -69,17 +76,9 @@ type ProducerConfig struct {
 	// Propose builds the child of parent, the head, at ts, uncommitted.
 	Propose  func(ctx context.Context, parent *types.Header, ts uint64) (*types.Block, error)
 	Composer RichComposer
-	// Refuse refuses txs, of a block the sequencer refused for them, in the
-	// blocks this composer builds next.
-	Refuse func(ctx context.Context, txs []common.Hash)
-}
-
-// candidateBlock is a rich Sync block this composer answered a ticket with.
-type candidateBlock struct {
-	sequencer Instance
-	ticket    uint64
-	number    uint64
-	hash      common.Hash
+	// Refuse refuses txs, of a block on the block numbered parent that the
+	// sequencer refused for them, in the blocks this composer builds next.
+	Refuse func(txs []common.Hash, parent uint64)
 }
 
 // Producer serves the sequencer's requests one at a time: its outcome and
@@ -91,9 +90,7 @@ type candidateBlock struct {
 // deadline is answered "not ready", a failed build "failed"; a later ticket
 // ends the wait, unanswered. It never adopts a block itself: the
 // sequencer's signed head says which block it took. Answers go out on
-// goroutines of their own, so that a round trip holds up no request; the
-// refusal of a rich Sync answer comes back to the loop, which releases the
-// block's transactions uncharged.
+// goroutines of their own, so that a round trip holds up no request.
 type Producer struct {
 	cfg      ProducerConfig
 	link     link
@@ -102,33 +99,20 @@ type Producer struct {
 	heads    *HeadWatch
 	logger   log.Logger
 
-	// refused carries the rich Sync blocks whose answers the sequencer
-	// refused, from the answers' goroutines.
-	refused chan candidateBlock
 	// acks holds the newest frame applied, for the acknowledging goroutine.
 	acks chan FrameNumber
 	// waiting are the frames taken while a ticket waited, oldest first.
 	waiting []Request
-	// candidate is the rich Sync block answered last and awaiting its
-	// outcome: its outcome, its answer's refusal, a restart or the next
-	// composition releases it.
-	candidate *candidateBlock
 	// life bounds the answers' round trips, which outlive their tickets.
 	life    context.Context
 	answers sync.WaitGroup
 }
 
-// NewProducer returns the producer of the requests the client of link
-// passes on in requests and newest, on the chain whose head heads watches.
-func NewProducer(cfg ProducerConfig, client *Client, requests <-chan Request, newest *NewestTicket, heads *HeadWatch, logger log.Logger) *Producer {
-	return newProducer(cfg, client, requests, newest, heads, logger)
-}
-
-func newProducer(cfg ProducerConfig, l link, requests <-chan Request, newest *NewestTicket, heads *HeadWatch, logger log.Logger) *Producer {
-	return &Producer{
-		cfg: cfg, link: l, requests: requests, newest: newest, heads: heads, logger: logger,
-		refused: make(chan candidateBlock, 8), acks: make(chan FrameNumber, 1),
-	}
+// NewProducer returns the producer of the requests a client passes on in
+// requests and newest, answering through l, on the chain whose head heads
+// watches.
+func NewProducer(cfg ProducerConfig, l link, requests <-chan Request, newest *NewestTicket, heads *HeadWatch, logger log.Logger) *Producer {
+	return &Producer{cfg: cfg, link: l, requests: requests, newest: newest, heads: heads, logger: logger, acks: make(chan FrameNumber, 1)}
 }
 
 // Run serves the requests until ctx ends.
@@ -148,12 +132,6 @@ func (p *Producer) Run(ctx context.Context) {
 	defer acking.Wait()
 	defer p.answers.Wait()
 	for {
-		select {
-		case b := <-p.refused:
-			p.releaseRefused(b)
-			continue
-		default:
-		}
 		// The client passes a frame on before it puts the ticket after it:
 		// once the ticket is noted, every frame before it is queued.
 		noted := p.newest.peek()
@@ -169,8 +147,6 @@ func (p *Producer) Run(ctx context.Context) {
 			continue
 		}
 		select {
-		case b := <-p.refused:
-			p.releaseRefused(b)
 		case r := <-p.requests:
 			p.waiting = append(p.waiting, r)
 		case <-p.newest.arrived:
@@ -196,110 +172,44 @@ func (p *Producer) drain() {
 func (p *Producer) apply(r Request) {
 	switch {
 	case r.Restarted != "":
-		p.restarted(r.Restarted)
+		blocks, txs, spent := p.cfg.Composer.Requeue()
+		p.logger.Warn("[eez] nothing the sequencer sends says what became of the transactions in flight, requeued uncharged", "event", "eez.composer.sequencer.restarted",
+			"reason", r.Restarted, "blocks", blocks, "txs", txs, "spent", spent)
 		return
 	case r.Outcome != nil:
-		p.outcome(r.Frame.Sequencer, r.Outcome)
+		p.cfg.Composer.Outcome(r.Outcome)
 	case r.Dispose != nil:
 		p.cfg.Composer.Dispose(r.Dispose)
 	}
-	p.acknowledge(r.Frame)
-}
-
-// acknowledge has frame n, and every frame before it, acknowledged without
-// holding up the next request: of frames applied while an acknowledgement
-// is in flight, only the newest goes.
-func (p *Producer) acknowledge(n FrameNumber) {
-	for {
-		select {
-		case p.acks <- n:
-			return
-		default:
-			select {
-			case <-p.acks:
-			default:
-			}
-		}
+	// Of frames applied while an acknowledgement is in flight, only the
+	// newest goes: it covers those before it.
+	select {
+	case <-p.acks:
+	default:
 	}
-}
-
-// outcome applies o, from sequencer process sequencer, to the rich Sync
-// block awaiting it; one naming another block is logged and left alone.
-func (p *Producer) outcome(sequencer Instance, o *composepb.Outcome) {
-	b := candidateBlock{sequencer: sequencer, ticket: o.GetTicketId(), number: o.GetBlock().GetNumber(), hash: common.BytesToHash(o.GetBlock().GetHash())}
-	if p.candidate == nil || *p.candidate != b {
-		args := []any{"event", "eez.composer.outcome.refused", "ticket", b.ticket, "number", b.number, "hash", b.hash}
-		if c := p.candidate; c != nil {
-			args = append(args, "heldTicket", c.ticket, "heldHash", c.hash)
-		}
-		p.logger.Error("[eez] outcome for a rich Sync block this composer does not hold, not applied", args...)
-		return
-	}
-	p.candidate = nil
-	p.logger.Info("[eez] sequencer's outcome for the rich Sync block applied", "event", "eez.composer.outcome.applied",
-		"ticket", b.ticket, "number", b.number, "hash", b.hash, "outcome", outcomeName(o))
-	p.cfg.Composer.Outcome(o)
-}
-
-// release returns the transactions of the rich Sync block awaiting its
-// outcome to the pool, uncharged.
-func (p *Producer) release() {
-	c := p.candidate
-	if c == nil {
-		return
-	}
-	p.candidate = nil
-	ticket := c.ticket
-	p.cfg.Composer.Outcome(&composepb.Outcome{
-		TicketId: &ticket, Block: &composepb.BlockRef{Number: &c.number, Hash: c.hash[:]},
-		Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}},
-	})
-}
-
-// releaseRefused releases b, a rich Sync block whose answer the sequencer
-// refused, while it awaits its outcome: a refused answer gets none.
-func (p *Producer) releaseRefused(b candidateBlock) {
-	if p.candidate != nil && *p.candidate == b {
-		p.release()
-	}
-}
-
-// restarted drops the rich Sync block awaiting an outcome and returns every
-// transaction in flight to the pool, uncharged: the sequencer that sends
-// from now on says nothing of them.
-func (p *Producer) restarted(reason string) {
-	c := p.candidate
-	p.candidate = nil
-	blocks, txs, spent := p.cfg.Composer.Requeue()
-	args := []any{"event", "eez.composer.sequencer.restarted", "reason", reason, "blocks", blocks, "txs", txs, "spent", spent}
-	if c != nil {
-		args = append(args, "candidateTicket", c.ticket, "candidateNumber", c.number)
-	}
-	p.logger.Warn("[eez] nothing the sequencer sends says what became of the transactions in flight, requeued uncharged", args...)
+	p.acks <- r.Frame
 }
 
 // produce builds or composes in's block, unless a later ticket arrives
 // while it waits.
-func (p *Producer) produce(ctx context.Context, in *TicketIn) {
+func (p *Producer) produce(ctx context.Context, in *ticketIn) {
 	t := in.Ticket
 	now := time.Now()
 	if !in.Deadline.After(now) {
 		p.notReady(in, "no time was left when the producer took it")
 		return
 	}
-	readyBy := in.Deadline.Add(-notReadyMargin)
-	if readyBy.Before(now) {
-		readyBy = now
-	}
+	ready := time.NewTimer(max(time.Until(in.Deadline.Add(-notReadyMargin)), 0))
+	defer ready.Stop()
 	want := common.BytesToHash(t.GetParent().GetHash())
 	for {
-		moved := p.heads.Changed()
-		if p.heads.Head() == want {
+		head, moved := p.heads.Watch()
+		if head == want {
 			break
 		}
-		switch p.wait(ctx, in, readyBy, moved, nil) {
+		switch p.wait(ctx, in, ready.C, moved, nil) {
 		case waitTimedOut:
-			p.notReady(in, fmt.Sprintf("the parent was not adopted in time; this composer's head is %x", p.heads.Head()))
+			p.notReady(in, fmt.Sprintf("the parent was not adopted in time; this composer's head is %x", head))
 			return
 		case waitEnded:
 			return
@@ -316,7 +226,7 @@ func (p *Producer) produce(ctx context.Context, in *TicketIn) {
 		return
 	}
 	if s := t.GetSync(); s != nil {
-		p.compose(ctx, in, readyBy, s)
+		p.compose(ctx, in, ready.C, s)
 		return
 	}
 	p.build(ctx, in, parent)
@@ -330,28 +240,23 @@ const (
 	waitWoke waited = iota
 	// waitTimedOut is the time to answer "not ready".
 	waitTimedOut
-	// waitEnded is a later ticket, which supersedes the one waiting, or the end
-	// of the producer.
+	// waitEnded is a later ticket, which supersedes the one waiting, or the
+	// end of the producer.
 	waitEnded
 )
 
-// wait waits for moved or poll, a later ticket or readyBy, applying
-// meanwhile the refusal of a rich Sync answer. Frames that arrive are
-// queued, unapplied, so that the client keeps reading the stream the wait
-// depends on.
-func (p *Producer) wait(ctx context.Context, in *TicketIn, readyBy time.Time, moved <-chan struct{}, poll <-chan time.Time) waited {
-	timer := time.NewTimer(time.Until(readyBy))
-	defer timer.Stop()
+// wait waits for moved or poll, a later ticket or ready. Frames that arrive
+// are queued, unapplied, so that the client keeps reading the stream the
+// wait depends on.
+func (p *Producer) wait(ctx context.Context, in *ticketIn, ready <-chan time.Time, moved <-chan struct{}, poll <-chan time.Time) waited {
 	for {
 		select {
 		case <-moved:
 			return waitWoke
 		case <-poll:
 			return waitWoke
-		case <-timer.C:
+		case <-ready:
 			return waitTimedOut
-		case b := <-p.refused:
-			p.releaseRefused(b)
 		case r := <-p.requests:
 			p.waiting = append(p.waiting, r)
 		case <-p.newest.arrived:
@@ -367,7 +272,7 @@ func (p *Producer) wait(ctx context.Context, in *TicketIn, readyBy time.Time, mo
 
 // build answers in, a Live, Future or plain Sync ticket, with the block it
 // proposes on parent.
-func (p *Producer) build(ctx context.Context, in *TicketIn, parent *types.Header) {
+func (p *Producer) build(ctx context.Context, in *ticketIn, parent *types.Header) {
 	start := time.Now()
 	block, err := p.cfg.Propose(ctx, parent, in.Ticket.GetTimestamp())
 	if err != nil {
@@ -379,10 +284,6 @@ func (p *Producer) build(ctx context.Context, in *TicketIn, parent *types.Header
 		p.failed(in, err)
 		return
 	}
-	carried := make(map[common.Hash]bool, len(block.Transactions()))
-	for _, tx := range block.Transactions() {
-		carried[tx.Hash()] = true
-	}
 	took := time.Since(start)
 	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_Block{Block: enc}}, func(reply *composepb.SubmitReply) {
 		if reply.GetAccepted() != nil {
@@ -391,13 +292,20 @@ func (p *Producer) build(ctx context.Context, in *TicketIn, parent *types.Header
 				"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "number", block.NumberU64(), "hash", block.Hash(), "txs", len(block.Transactions()), "build", took)
 			return
 		}
-		p.refuseCarried(in.Ticket.GetId(), reply, carried)
+		p.refuseCarried(in.Ticket.GetId(), reply, block)
 	})
 }
 
-// refuseCarried refuses the transactions of a block, which carried them,
-// that the sequencer refused it for; only those.
-func (p *Producer) refuseCarried(ticket uint64, reply *composepb.SubmitReply, carried map[common.Hash]bool) {
+// refuseCarried refuses the transactions of block that the sequencer refused
+// it for; only those it carries.
+func (p *Producer) refuseCarried(ticket uint64, reply *composepb.SubmitReply, block *types.Block) {
+	if len(reply.GetRefusedTxs()) == 0 {
+		return
+	}
+	carried := make(map[common.Hash]bool, len(block.Transactions()))
+	for _, tx := range block.Transactions() {
+		carried[tx.Hash()] = true
+	}
 	var txs []common.Hash
 	others := 0
 	for _, h := range reply.GetRefusedTxs() {
@@ -414,75 +322,54 @@ func (p *Producer) refuseCarried(ticket uint64, reply *composepb.SubmitReply, ca
 	if len(txs) > 0 {
 		p.logger.Warn("[eez] the sequencer refused the block for cross-chain transactions of a Sync block it dropped, refused here too", "event", "eez.composer.txs.refused",
 			"ticket", ticket, "count", len(txs), "txs", txs)
-		p.cfg.Refuse(p.life, txs)
+		p.cfg.Refuse(txs, block.NumberU64()-1)
 	}
 }
 
 // compose answers in, a rich Sync ticket on s, once the L1 node holds its L1
-// parent, or "not ready" at readyBy.
-func (p *Producer) compose(ctx context.Context, in *TicketIn, readyBy time.Time, s *composepb.SyncTicket) {
+// parent, or "not ready" at ready.
+func (p *Producer) compose(ctx context.Context, in *ticketIn, ready <-chan time.Time, s *composepb.SyncTicket) {
 	l1 := s.GetL1Parent()
 	ref := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
+	poll := time.NewTicker(l1ParentPoll)
+	defer poll.Stop()
 	for p.cfg.Composer.AwaitsL1Parent(ctx, ref) {
-		if !time.Now().Before(readyBy) {
+		switch p.wait(ctx, in, ready, nil, poll.C) {
+		case waitTimedOut:
 			p.notReady(in, fmt.Sprintf("this composer's L1 node has not reached the L1 parent %d %x", ref.Number, ref.Hash))
 			return
-		}
-		poll := time.NewTimer(l1ParentPoll)
-		w := p.wait(ctx, in, readyBy, nil, poll.C)
-		poll.Stop()
-		if w == waitEnded {
+		case waitEnded:
 			return
 		}
 	}
-	// A block answered before and awaiting its outcome got none: the
-	// sequencer sends a slot's outcome before the next slot's ticket.
-	p.release()
 	a := p.cfg.Composer.Ticket(ctx, in.Ticket)
 	rich := a.GetRich()
 	if rich == nil {
 		p.answer(in, a, nil)
 		return
 	}
-	header, err := richHeader(rich)
-	if err != nil {
-		p.failed(in, err)
-		return
-	}
-	b := candidateBlock{sequencer: in.Sequencer, ticket: in.Ticket.GetId(), number: header.Number.Uint64(), hash: header.Hash()}
-	// Held before the answer goes out: the sequencer may take it though the
-	// reply is lost.
-	p.candidate = &b
 	p.answer(in, a, func(reply *composepb.SubmitReply) {
-		if reply.GetAccepted() != nil {
-			p.logger.Info("[eez] composed the rich Sync block the sequencer asked for", "event", "eez.composer.block.built",
-				"ticket", b.ticket, "kind", "sync", "number", b.number, "hash", b.hash, "held", len(rich.GetTxs()))
+		if reply.GetAccepted() == nil {
+			// A refused answer gets no outcome.
+			p.cfg.Composer.Release(rich)
 			return
 		}
-		// A refused answer gets no outcome: the loop releases the block.
-		select {
-		case p.refused <- b:
-		case <-p.life.Done():
+		var b types.Block
+		if err := rlp.DecodeBytes(rich.GetBlock(), &b); err == nil {
+			p.link.Remember(&b)
 		}
+		p.logger.Info("[eez] composed the rich Sync block the sequencer asked for", "event", "eez.composer.block.built",
+			"ticket", in.Ticket.GetId(), "kind", "sync", "number", b.NumberU64(), "hash", b.Hash(), "held", len(rich.GetTxs()))
 	})
 }
 
-// richHeader returns the header of r's block.
-func richHeader(r *composepb.RichSyncBlock) (*types.Header, error) {
-	var b types.Block
-	if err := rlp.DecodeBytes(r.GetBlock(), &b); err != nil {
-		return nil, fmt.Errorf("the rich Sync block does not decode: %w", err)
-	}
-	return b.Header(), nil
-}
-
-func (p *Producer) notReady(in *TicketIn, reason string) {
+func (p *Producer) notReady(in *ticketIn, reason string) {
 	p.logger.Warn("[eez] not ready for the ticket", "event", "eez.composer.ticket.not_ready",
 		"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "parent", in.Ticket.GetParent().GetNumber(), "reason", reason)
 	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_NotReady{NotReady: reason}}, nil)
 }
 
-func (p *Producer) failed(in *TicketIn, err error) {
+func (p *Producer) failed(in *ticketIn, err error) {
 	p.logger.Warn("[eez] could not build the ticket's block", "event", "eez.composer.ticket.failed",
 		"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "parent", in.Ticket.GetParent().GetNumber(), "err", err)
 	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_Failed{Failed: err.Error()}}, nil)
@@ -491,7 +378,7 @@ func (p *Producer) failed(in *TicketIn, err error) {
 // answer sends a, in's answer, on a goroutine of its own, which hands the
 // reply to onReply, when set; refusals and failed calls are logged. The
 // round trip outlives the ticket's deadline, not the producer.
-func (p *Producer) answer(in *TicketIn, a *composepb.Answer, onReply func(*composepb.SubmitReply)) {
+func (p *Producer) answer(in *ticketIn, a *composepb.Answer, onReply func(*composepb.SubmitReply)) {
 	id := in.Ticket.GetId()
 	a.TicketId, a.SequencerInstance = &id, slices.Clone(in.Sequencer[:])
 	p.answers.Go(func() {
@@ -508,23 +395,6 @@ func (p *Producer) answer(in *TicketIn, a *composepb.Answer, onReply func(*compo
 			onReply(reply)
 		}
 	})
-}
-
-// outcomeName names o's kind in logs.
-func outcomeName(o *composepb.Outcome) string {
-	switch o.GetKind().(type) {
-	case *composepb.Outcome_Staged:
-		return "staged"
-	case *composepb.Outcome_NotPosted:
-		return "not_posted"
-	case *composepb.Outcome_ProverFailed:
-		return "prover_failed"
-	case *composepb.Outcome_Rejected:
-		return "rejected"
-	case *composepb.Outcome_BlockRefused:
-		return "block_refused"
-	}
-	return "unknown"
 }
 
 // HeadWatch watches the hash of the node's head, which the follower reports
@@ -547,16 +417,10 @@ func (w *HeadWatch) Moved(hash common.Hash) {
 	w.changed = make(chan struct{})
 }
 
-// Head returns the hash of the head last reported.
-func (w *HeadWatch) Head() common.Hash {
+// Watch returns the hash of the head last reported and a channel closed at
+// the next move.
+func (w *HeadWatch) Watch() (common.Hash, <-chan struct{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.head
-}
-
-// Changed returns a channel closed at the next move.
-func (w *HeadWatch) Changed() <-chan struct{} {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.changed
+	return w.head, w.changed
 }

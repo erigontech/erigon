@@ -340,7 +340,7 @@ func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, received time
 		c.logger.Warn("[eez] malformed ticket dropped", "event", "eez.composer.ticket.malformed", "target", c.target, "id", t.GetId())
 		return
 	}
-	in := &TicketIn{Ticket: t, Sequencer: sequencer, Deadline: received.Add(time.Duration(t.GetTimeLeftMs()) * time.Millisecond)}
+	in := &ticketIn{Ticket: t, Sequencer: sequencer, Deadline: received.Add(time.Duration(t.GetTimeLeftMs()) * time.Millisecond)}
 	if old := newest.put(in); old != nil {
 		superseded(c.logger, old, t.GetId())
 	}

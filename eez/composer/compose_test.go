@@ -2437,3 +2437,24 @@ func TestComposeDrainEvent(t *testing.T) {
 	require.Regexp(t, `event=eez.composer.sync_slot.drain .*pool=3 drained=2`, lines.String())
 	require.Equal(t, 1, f.pool.Len(), "the third waits")
 }
+
+// TestTicketReleasesAnAnswerAwaitingItsOutcome: a rich Sync block that got
+// no outcome by the next rich Sync ticket gives its transactions back
+// uncharged, which compose again.
+func TestTicketReleasesAnAnswerAwaitingItsOutcome(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	ticket := func() *composepb.RichSyncBlock {
+		t.Helper()
+		tk := c.syncTicket(&emission{cursor: 462, target: post.Target{Block: 101, Time: ts}}, chain[467].Header(), ts, l1Parent, time.Minute)
+		return f.c.Ticket(t.Context(), tk).GetRich()
+	}
+	require.NotNil(t, ticket())
+	again := ticket()
+	require.NotNil(t, again, "the transaction of the block awaiting its outcome composes again")
+	require.Len(t, again.GetTxs(), 1)
+	require.Equal(t, trigger.Hash[:], again.GetTxs()[0].GetHash())
+	require.Zero(t, trigger.Attempts)
+}
