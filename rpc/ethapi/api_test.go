@@ -298,6 +298,21 @@ func TestToMessageGasPriceFeeCapClamp(t *testing.T) {
 	}
 }
 
+// A mined transaction's gas price takes the same clamp as ToMessage: when
+// tip + baseFee overflows, the fee cap applies instead of the wrapped sum.
+func TestNewRPCTransactionGasPriceFeeCapClamp(t *testing.T) {
+	maxU256 := new(uint256.Int).SetAllOne()
+	tx := &types.DynamicFeeTransaction{
+		CommonTx: types.CommonTx{GasLimit: 21000},
+		ChainID:  *uint256.NewInt(1),
+		TipCap:   *maxU256,
+		FeeCap:   *maxU256,
+	}
+	result := NewRPCTransaction(tx, common.Hash{1}, 1, 1, 0, uint256.NewInt(1), nil, 0)
+	require.NotNil(t, result.GasPrice)
+	require.Equal(t, maxU256, (*uint256.Int)(result.GasPrice))
+}
+
 // RPCMarshalHeader aliases the header it is given: the U256 quantities, the
 // extraData slice and the fields callers may null out all point straight at it.
 // RPCMarshalBlock must therefore hand it a copy — the result is mutable and
