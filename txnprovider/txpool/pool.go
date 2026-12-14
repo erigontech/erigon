@@ -2234,7 +2234,17 @@ func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, vi
 		if txn.SenderID != a.txn.SenderID || txn.Nonce != a.txn.Nonce || !txn.HasBlobs() {
 			continue
 		}
-		if prev.reason == txpoolcfg.NotSet || (len(view.bySender) != 0 && prev.mayQualifyAfterSkippedPenalty()) {
+		canQualify := prev.reason == txpoolcfg.NotSet || (len(view.bySender) != 0 && prev.mayQualifyAfterSkippedPenalty())
+		if !canQualify {
+			continue
+		}
+		// For a higher transfer value, checkReplacement scales the required
+		// tip by the sender's entry count. A planned eviction can lower it.
+		original := p.byHash[string(a.txn.IDHash[:])]
+		if view.bySender[txn.SenderID].count != 0 && txn.GetValue().Cmp(original.TxnSlot.GetValue()) > 0 {
+			return false
+		}
+		if p.checkReplacement(newMetaTxn(txn, prev.local, 0), original).reason == txpoolcfg.NotSet {
 			return false
 		}
 	}

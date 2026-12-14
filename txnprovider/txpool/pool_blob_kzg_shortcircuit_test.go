@@ -793,28 +793,44 @@ func TestPooledProofStopsPreparationForItsPeer(t *testing.T) {
 	}
 }
 
-func TestRejectedReplacementDoesNotDelayPeerSkip(t *testing.T) {
-	ctx := t.Context()
-	pool := seedBlobKZGTestPool(t, ctx)
-	require.NoError(t, pool.start(ctx))
-	sender, other := common.Address{1}, common.Address{2}
-	bad := badCopyOfPooledBlob(t, pool, sender, 11)
-	pool.cfg.MinFeeCap = bad.GetFeeCap().Uint64() + 1
-	replacement := makeBlobSlot(12, false)
-	replacement.Txn.GetFeeCap().SetUint64(bad.GetFeeCap().Uint64() - 1)
-	// If preparation checks this second bad proof, its fixed rejection
-	// survives the retry and we see UnmatchedBlobTxExt instead of a peer skip.
-	next := makeBlobSlot(13, true)
-	next.Txn.GetFeeCap().SetUint64(pool.cfg.MinFeeCap)
+func TestReplacementFeeBumpDecidesPeerSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		feeCap, blobFeeCap      uint64
+		replacement, copy, next txpoolcfg.DiscardReason
+	}{
+		{"below remote minimum", 200_000, 200_000, txpoolcfg.UnderPriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure},
+		{"insufficient blob fee bump", 500_000, 200_000, txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure},
+		{"insufficient fee cap bump", 300_000, 500_000, txpoolcfg.NotReplaced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure},
+		{"replacement accepted", 500_000, 500_000, txpoolcfg.Success, txpoolcfg.UnderPriced, txpoolcfg.UnmatchedBlobTxExt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool := seedBlobKZGTestPool(t, ctx)
+			require.NoError(t, pool.start(ctx))
+			sender, other := common.Address{1}, common.Address{2}
+			bad := badCopyOfPooledBlob(t, pool, sender, 11)
+			pool.cfg.MinFeeCap = bad.GetFeeCap().Uint64() + 1
+			replacement := makeBlobSlot(12, false)
+			tx := replacement.Txn.(*types.BlobTx)
+			tx.TipCap.SetUint64(200_000)
+			tx.FeeCap.SetUint64(tc.feeCap)
+			tx.MaxFeePerBlobGas.SetUint64(tc.blobFeeCap)
+			// If preparation checks this second bad proof, its fixed rejection
+			// survives the retry and we see UnmatchedBlobTxExt instead of a peer skip.
+			next := makeBlobSlot(13, true)
+			next.Txn.GetFeeCap().SetUint64(pool.cfg.MinFeeCap)
 
-	var slots TxnSlots
-	slots.Append(&replacement, sender[:], false)
-	slots.Append(bad, sender[:], false)
-	slots.Append(&next, other[:], false)
-	pool.AddRemoteTxns(ctx, slots, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
-	reasons, err := pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnderPriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+			var slots TxnSlots
+			slots.Append(&replacement, sender[:], false)
+			slots.Append(bad, sender[:], false)
+			slots.Append(&next, other[:], false)
+			pool.AddRemoteTxns(ctx, slots, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+			reasons, err := pool.processRemoteBatch(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{tc.replacement, tc.copy, tc.next}, reasons)
+		})
+	}
 }
 
 func TestPooledProofKeepsCompletedSidecarRejection(t *testing.T) {
@@ -851,14 +867,46 @@ func TestPooledProofKeepsCompletedSidecarRejection(t *testing.T) {
 }
 
 // The copy exceeds the new block gas limit, so its proof matters only while
-// the original stays pooled. The replacement fits but needs a fee bump to win.
+// the original stays pooled. The replacement clears the price bump but fails
+// the pending blob fee check at insertion.
 func blobReplacementAndBadCopy(t *testing.T, pool *TxPool, sender common.Address) (*TxnSlot, *TxnSlot) {
 	t.Helper()
 	badCopy := badCopyOfPooledBlob(t, pool, sender, 11)
 	pool.blockGasLimit.Store(badCopy.GetGas() - 1)
 	replacement := makeBlobSlot(12, false)
-	replacement.Txn.(*types.BlobTx).GasLimit = 100_000
+	tx := replacement.Txn.(*types.BlobTx)
+	tx.GasLimit = 100_000
+	tx.TipCap.SetUint64(500_000)
+	tx.FeeCap.SetUint64(500_000)
+	tx.MaxFeePerBlobGas.SetUint64(500_000)
+	pool.setBlobFee(tx.MaxFeePerBlobGas.Uint64() + 1)
 	return &replacement, badCopy
+}
+
+func TestSenderPenaltyCanLowerReplacementTipBeforePeerSkip(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender, other := common.Address{1}, common.Address{2}
+	replacement, badCopy := blobReplacementAndBadCopy(t, pool, sender)
+	pool.setBlobFee(replacement.GetBlobFeeCap().Uint64())
+	pool.cfg.AccountSlots = 1
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success},
+		submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 1)))
+
+	// A higher transfer value ties the tip threshold to the sender's entry
+	// count. The tip is sufficient only after the penalty evicts nonce 1.
+	replacement.Txn.GetValue().AddUint64(badCopy.Txn.GetValue(), 1)
+	replacement.Txn.GetTipCap().SetUint64(250_000)
+	next := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 300_000, 300_000, 100_000))
+	var slots TxnSlots
+	slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+	slots.Append(replacement, sender[:], false)
+	slots.Append(badCopy, sender[:], false)
+	slots.Append(next, other[:], false)
+	reasons, err := pool.addNewTxns(ctx, slots, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.GasLimitTooHigh, txpoolcfg.Success}, reasons)
 }
 
 func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
@@ -867,7 +915,8 @@ func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 		replacement, copy, first, other txpoolcfg.DiscardReason
 	}{
 		{"no replacement", txpoolcfg.NotSet, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
-		{"replacement rejected", txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
+		{"replacement below price bump", txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
+		{"replacement below pending blob fee", txpoolcfg.FeeTooLow, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer},
 		{"replacement accepted", txpoolcfg.Success, txpoolcfg.GasLimitTooHigh, txpoolcfg.Spammer, txpoolcfg.InsufficientFunds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -882,11 +931,11 @@ func TestPooledSidecarFailureSkipsPenaltyBeforeNextPeer(t *testing.T) {
 			var sources []remoteSource
 			var want []txpoolcfg.DiscardReason
 			if tc.replacement != txpoolcfg.NotSet {
-				if tc.replacement == txpoolcfg.Success {
-					tx := replacement.Txn.(*types.BlobTx)
-					tx.TipCap.SetUint64(500_000)
-					tx.FeeCap.SetUint64(500_000)
-					tx.MaxFeePerBlobGas.SetUint64(500_000)
+				switch tc.replacement {
+				case txpoolcfg.ReplaceUnderpriced:
+					replacement.GetBlobFeeCap().Set(badCopy.GetBlobFeeCap())
+				case txpoolcfg.Success:
+					pool.setBlobFee(replacement.GetBlobFeeCap().Uint64())
 				}
 				slots.Append(replacement, blobSender[:], false)
 				sources = append(sources, other)
@@ -948,7 +997,7 @@ func TestSkippedPenaltyKeepsValidatedAccountState(t *testing.T) {
 	require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
 	require.NoError(t, admit())
 	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.Spammer, txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt,
+		txpoolcfg.Spammer, txpoolcfg.FeeTooLow, txpoolcfg.UnmatchedBlobTxExt,
 		txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.InsufficientFunds, txpoolcfg.TypeNotActivated,
 	}, batch.reasons())
 	require.Equal(t, 2, pool.all.count(chain[0].SenderID))
@@ -984,22 +1033,25 @@ func TestSkippedPenaltyKeepsOtherPeersAdmissionResults(t *testing.T) {
 		laterBlob.Txn.(*types.BlobTx).GasLimit = 100_000
 		laterBlob.Nonce, laterBlob.Txn.(*types.BlobTx).Nonce = 3, 3
 		second.Append(&laterBlob, overLimit[:], false)
+		// The blob relies on the first peer's planned eviction. If that eviction
+		// is canceled, the blob fails the slot check and its bad proof must
+		// not cause the pool to skip this peer's next transaction.
+		second.Append(ordinary(1), atLimit[:], false)
 		pool.AddRemoteTxns(ctx, second, gointerfaces.ConvertHashToH512([64]byte{2}), sentry)
 
-		// Both inputs must see the sender's slot count from before the batch.
-		third.Append(ordinary(1), atLimit[:], false)
+		// Both transactions from atLimit must see its slot count from before the batch.
 		third.Append(ordinary(2), atLimit[:], false)
 		pool.AddRemoteTxns(ctx, third, gointerfaces.ConvertHashToH512([64]byte{3}), sentry)
 
 		reasons, err := pool.processRemoteBatch(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, []txpoolcfg.DiscardReason{
-			txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
+			txpoolcfg.FeeTooLow, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
 			txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success,
 		}, reasons)
 		_, retained := pool.byHash[string(highest.IDHash[:])]
 		assert.False(t, retained, "the second peer's input charges the sender penalty")
-		assert.Equal(t, 3, pool.all.count(pool.senders.senderIDs[atLimit]), "the third peer's sender keeps both inputs")
+		assert.Equal(t, 3, pool.all.count(pool.senders.senderIDs[atLimit]), "the sender at the limit keeps both inputs")
 		synctest.Wait()
 	})
 }
@@ -1043,7 +1095,7 @@ func TestSkippedConditionalPreparationKeepsBlobSlotRejection(t *testing.T) {
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.ReplaceUnderpriced, txpoolcfg.UnmatchedBlobTxExt,
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.FeeTooLow, txpoolcfg.UnmatchedBlobTxExt,
 		txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.BlobSlotsOverflow,
 	}, reasons)
 	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
@@ -1112,6 +1164,34 @@ func TestPooledProofUsesMembershipAtAdmission(t *testing.T) {
 			require.NotContains(t, pool.byHash, string(bad.IDHash[:]))
 		})
 	}
+}
+
+func TestPooledProofDoesNotSkipPeerAfterNonceGapOpens(t *testing.T) {
+	ctx := t.Context()
+	pool, overLimit, _ := blobPoolWithSenderOverAccountSlots(t)
+	pool.cfg.MaxNonceGap = 1
+	sender, other := common.Address{1}, common.Address{3}
+	nonceRetrySender(t, pool, 8)
+	original := makeBlobSlot(11, false)
+	original.Nonce, original.Txn.(*types.BlobTx).Nonce = 8, 8
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &original))
+
+	// The original leaves the pool after preparation. A later sender penalty
+	// triggers the final nonce-gap check, which rejects the copy before its
+	// bad proof can affect the peer's next transaction.
+	onAdmissionView(pool, func() { nonceRetrySender(t, pool, 0) })
+	bad := makeBlobSlot(11, true)
+	bad.Nonce, bad.Txn = original.Nonce, original.Txn
+	next := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 300_000, 300_000, 100_000))
+	var slots TxnSlots
+	slots.Append(&bad, sender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
+	slots.Append(next, other[:], false)
+	peer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
+	another := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
+	reasons, err := pool.addNewTxns(ctx, slots, []remoteSource{peer, another, peer})
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
 }
 
 func TestPooledProofStaysConditionalAcrossPreparationRetry(t *testing.T) {
