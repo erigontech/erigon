@@ -815,21 +815,33 @@ type retainedInlinePayload struct {
 	checked bool
 }
 
-// Forward sync can skip newPayload. Only follow a parent link if the inline
-// fields actually hash to the execution hash whose verdict we are applying.
+// Forward sync can skip newPayload. Check each copy independently because
+// different beacon blocks can claim the same execution hash.
+func (p *retainedInlinePayload) verifiedCopies(yield func(common.Hash, *cltypes.Eth1Block) bool) {
+	if p == nil {
+		return
+	}
+	for root, block := range p.blocks {
+		payload := block.Body.ExecutionPayload
+		requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
+		if _, err := payload.RlpHeader(&block.ParentRoot, requestsHash, nil); err != nil {
+			continue
+		}
+		if !yield(root, payload) {
+			return
+		}
+	}
+}
+
 func (p *retainedInlinePayload) verifiedParent() (common.Hash, bool) {
 	if p == nil {
 		return common.Hash{}, false
 	}
 	if !p.checked {
 		p.checked = true
-		for _, block := range p.blocks {
-			payload := block.Body.ExecutionPayload
-			requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
-			if _, err := payload.RlpHeader(&block.ParentRoot, requestsHash, nil); err == nil {
-				p.parent = &payload.ParentHash
-				break
-			}
+		for _, payload := range p.verifiedCopies {
+			p.parent = &payload.ParentHash
+			break
 		}
 	}
 	if p.parent == nil {

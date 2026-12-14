@@ -158,6 +158,31 @@ func TestValidPreGloasBlockVerifiesAncestorAcrossForwardSyncGap(t *testing.T) {
 	require.False(t, store.IsNodeOptimistic(head))
 }
 
+func TestGloasHeadVerdictSurvivesLatePreGloasNewPayload(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	engine, entered, release := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+	fixture := newOverlapTestStore(t, anchor, engine, false)
+	store, block := fixture.store, blocks[0]
+	importOverlapSetupBlock(t, fixture, block) // Forward sync skipped newPayload.
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	hash := block.Block.Body.ExecutionPayload.BlockHash
+
+	done := make(chan error, 1)
+	go func() { done <- store.OnBlock(t.Context(), block, true, true, false) }()
+	awaitSignal(t, entered, "newPayload")
+	discard := store.ApplyGloasHeadVerdict(hash, true, nil)
+	close(release)
+	require.NoError(t, <-done)
+	require.False(t, discard)
+
+	status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, known)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	require.False(t, store.IsRootOptimistic(root))
+	require.True(t, store.cachedValidPayload(hash))
+}
+
 func TestGloasVerdictClearsPreGloasRootOptimism(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

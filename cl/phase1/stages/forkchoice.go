@@ -165,8 +165,7 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 			if discardHead {
 				return head, update, fcuErr, cfg.retryAfterHeadRejection(update, fcuErr)
 			}
-		}
-		if engineReportedValid && headVersion < clparams.GloasVersion {
+		} else if engineReportedValid {
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.executionHead)
 		}
 	}

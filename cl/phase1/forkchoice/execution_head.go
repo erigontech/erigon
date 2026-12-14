@@ -99,19 +99,23 @@ func (f *ForkChoiceStore) validateInlineAncestorsLocked(head, untracked common.H
 	if f.cachedValidPayload(untracked) {
 		return
 	}
-	// The engine confirms the head hash even without a local payload.
-	// Only follow an inline parent link if the payload matches its hash.
 	inline := f.retainedInlinePayloadsLocked()
 	for !f.executionHashMarkedInvalid(untracked) {
-		parent, verified := inline[untracked].verifiedParent()
-		if f.executionPayloadStatus != nil && (untracked == head || verified) {
-			f.executionPayloadStatus.Add(untracked, execution_client.PayloadStatusValidated)
+		var parent *common.Hash
+		for root, payload := range inline[untracked].verifiedCopies {
+			// A late SYNCING reply from newPayload must see the verdict on this root.
+			f.markPayloadStatusIfRetainedLocked(root, untracked, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+			parent = &payload.ParentHash
 		}
-		if !verified {
+		if parent == nil {
+			// The engine confirms the head hash even without a matching local payload.
+			if untracked == head && f.executionPayloadStatus != nil {
+				f.executionPayloadStatus.Add(head, execution_client.PayloadStatusValidated)
+			}
 			return
 		}
 		delete(inline, untracked)
-		untracked = f.validateOptimisticAncestorsLocked(parent)
+		untracked = f.validateOptimisticAncestorsLocked(*parent)
 	}
 }
 

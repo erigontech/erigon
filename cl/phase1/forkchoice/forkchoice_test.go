@@ -2776,6 +2776,24 @@ func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
 	}
 }
 
+func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
+	v := newForkBoundaryTree(t)
+	f := v.store
+	f.forkGraph = payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads}
+	justified, validHash := v.justified.Root, common.Hash{10}
+	v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
+	first, second, mismatch := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	payload := v.addInlinePayload(t, first, justified, 63, validHash, false)
+	other := v.addInlinePayload(t, second, justified, 63, validHash, false)
+	require.Equal(t, payload.BlockHash, other.BlockHash)
+	v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
+
+	require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+	require.True(t, v.graph.acceptedPayloads[first])
+	require.True(t, v.graph.acceptedPayloads[second])
+	require.NotContains(t, v.graph.acceptedPayloads, mismatch)
+}
+
 func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 	validHash := common.Hash{10}
 	for _, name := range []string{"parent", "child", "malformed child", "verified copy of parent"} {

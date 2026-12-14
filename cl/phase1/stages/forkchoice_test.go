@@ -658,19 +658,31 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 
 func TestGloasForkChoiceWithFuluHead(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		valid bool
+		name         string
+		valid        bool
+		hashMismatch bool
 	}{
 		{name: "reject optimistic head"},
 		{name: "validate optimistic head", valid: true},
+		{name: "valid hash with mismatched inline payload", valid: true, hashMismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, graph, block, engine := newForwardSyncPersistenceFixture(t)
 			store := cfg.forkChoice
+			payload := block.Block.Body.ExecutionPayload
+			payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+			payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.beaconCfg.MaxWithdrawalsPerPayload), 44)
+			payload.Extra = solid.NewExtraData()
+			requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+			hash, err := payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+			require.NoError(t, err)
+			payload.BlockHash = hash
+			if tc.hashMismatch {
+				payload.GasUsed++
+			}
 			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
-			hash := block.Block.Body.ExecutionPayload.BlockHash
 			store.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNotValidated)
 			firstGloasSlot := cfg.beaconCfg.GloasForkEpoch * cfg.beaconCfg.SlotsPerEpoch
 			store.OnTick(utils.SecondsToMilliseconds(store.GenesisTime() + firstGloasSlot*cfg.beaconCfg.SecondsPerSlot))
@@ -697,7 +709,11 @@ func TestGloasForkChoiceWithFuluHead(t *testing.T) {
 				require.Equal(t, hash, store.LastExecutionHead())
 				status, found := store.GetRecentExecutionPayloadStatusByRoot(head.Root)
 				require.True(t, found)
-				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+				if tc.hashMismatch {
+					require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+				} else {
+					require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+				}
 				require.False(t, publishHeadBeforeExecution(cfg.beaconCfg, store, head.Root))
 				unlock, err := store.LockExecutionHead(t.Context())
 				require.NoError(t, err)
