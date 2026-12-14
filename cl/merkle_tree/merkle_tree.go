@@ -244,24 +244,25 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		other.layers = other.layers[:requiredLayersLen]
 	}
 
-	// Copy layers while reusing memory. Layers that do not fit are cut from one
-	// allocation with no spare space: most copies never grow, and AppendLeaf adds
-	// its own.
-	missing := 0
-	for i := range m.layers {
-		if n := len(m.layers[i]); cap(other.layers[i]) < n {
-			missing += n
+	// Reuse the layers of other when all of them fit. Otherwise cut all layers from one new
+	// allocation: a kept layer would hold the whole old one in memory. There is no spare
+	// space, because most copies never grow, and AppendLeaf adds its own.
+	total, fits := 0, true
+	for i, layer := range m.layers {
+		total += len(layer)
+		fits = fits && len(layer) <= cap(other.layers[i])
+	}
+	if !fits {
+		clear(other.layers)
+		slab := make([]byte, total)
+		for i, layer := range m.layers {
+			if n := len(layer); n > 0 {
+				other.layers[i], slab = slab[:0:n], slab[n:]
+			}
 		}
 	}
-	slab := make([]byte, missing)
-	for i := range m.layers {
-		n := len(m.layers[i])
-		if cap(other.layers[i]) < n {
-			other.layers[i], slab = slab[:n:n], slab[n:]
-		} else {
-			other.layers[i] = other.layers[i][:n]
-		}
-		copy(other.layers[i], m.layers[i])
+	for i, layer := range m.layers {
+		other.layers[i] = append(other.layers[i][:0], layer...)
 	}
 
 	if n := len(m.dirtyLeaves); cap(other.dirtyLeaves) < n {

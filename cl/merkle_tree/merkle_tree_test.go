@@ -186,11 +186,6 @@ func TestMerkleTreeAppendAfterCopy(t *testing.T) {
 	const count = 200
 	leaves := progressiveTestChunks(count)
 	leaf := func(idx int, out []byte) { copy(out, leaves[idx][:]) }
-	fresh := func(n int) common.Hash {
-		tree := new(merkle_tree.MerkleTree)
-		tree.Initialize(n, merkle_tree.OptimalMaxTreeCacheDepth, leaf, nil)
-		return tree.ComputeRoot()
-	}
 	tree := new(merkle_tree.MerkleTree)
 	tree.Initialize(60, merkle_tree.OptimalMaxTreeCacheDepth, leaf, nil)
 	tree.ComputeRoot()
@@ -199,12 +194,15 @@ func TestMerkleTreeAppendAfterCopy(t *testing.T) {
 		tree.CopyInto(copied)
 		copied.AppendLeaf()
 		copied.MarkLeafAsDirty(n)
-		leaves[n-60][0] ^= 1
-		copied.MarkLeafAsDirty(n - 60)
+		for _, idx := range []int{n - 60, n - 58} {
+			leaves[idx][0] ^= 1
+			copied.MarkLeafAsDirty(idx)
+		}
 		pending := new(merkle_tree.MerkleTree)
 		copied.CopyInto(pending)
-		require.Equal(t, fresh(n+1), copied.ComputeRoot(), "%d leaves", n+1)
-		require.Equal(t, fresh(n+1), pending.ComputeRoot(), "copy of a dirty tree, %d leaves", n+1)
+		want := getExpectedRoot(t, flatChunks(leaves[:n+1]))
+		require.Equal(t, want, copied.ComputeRoot(), "%d leaves", n+1)
+		require.Equal(t, want, pending.ComputeRoot(), "copy of a dirty tree, %d leaves", n+1)
 		tree = copied
 	}
 }
@@ -242,6 +240,29 @@ func TestMerkleTreeCopyHasNoSpareSpace(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(layers)*102/100)
 	copied.MarkLeafAsDirty(0)
 	require.Equal(t, want, copied.ComputeRoot())
+}
+
+func TestMerkleTreeRepeatedCopyKeepsOneAllocation(t *testing.T) {
+	const leaves = 1 << 16
+	copied := new(merkle_tree.MerkleTree)
+	heap := func() uint64 {
+		var stats runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+
+	before := heap()
+	for _, n := range []int{leaves + 1, leaves + 5, leaves + 7} {
+		tree := new(merkle_tree.MerkleTree)
+		tree.Initialize(n, merkle_tree.OptimalMaxTreeCacheDepth, func(_ int, out []byte) { clear(out) }, nil)
+		tree.ComputeRoot()
+		tree.CopyInto(copied)
+	}
+	after := heap()
+
+	require.Less(t, after, before+leaves*length.Hash*11/10)
+	runtime.KeepAlive(copied)
 }
 
 func TestMerkleTreeBaseLevelRequiresLimit(t *testing.T) {
