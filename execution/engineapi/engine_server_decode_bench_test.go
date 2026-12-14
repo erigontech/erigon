@@ -49,7 +49,7 @@ func BenchmarkDecodePayloadTransactions(b *testing.B) {
 	srv := NewEngineServer(log.New(), config, &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, _, status := srv.decodePayloadTransactions(raw, 150_000_000, false, false, nil); status != nil {
+		if _, _, status := srv.decodePayloadTransactions(raw, 150_000_000, false); status != nil {
 			b.Fatal(status.ValidationError.Error())
 		}
 	}

@@ -53,7 +53,7 @@ func newAdoptionChain(t *testing.T, adopters []common.Address, opts ...Option) (
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	genesis := &types.Genesis{Config: config, Alloc: alloc}
-	m := New(t, append(opts, WithKey(key), WithGenesisSpec(genesis), WithExperimentalBAL())...)
+	m := New(t, append(opts, WithKey(key), WithGenesisSpec(genesis))...)
 	signer := *types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
 	pack, err := m.GenerateChain(len(adopters), func(i int, b *blockgen.BlockGen) {

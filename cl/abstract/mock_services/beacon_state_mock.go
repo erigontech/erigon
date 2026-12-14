@@ -744,6 +744,46 @@ func (c *MockBeaconStateBlockRootsCall) DoAndReturn(f func() solid.HashVectorSSZ
 	return c
 }
 
+// CachedTargetBalances mocks base method.
+func (m *MockBeaconState) CachedTargetBalances() (uint64, uint64, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CachedTargetBalances")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(bool)
+	return ret0, ret1, ret2
+}
+
+// CachedTargetBalances indicates an expected call of CachedTargetBalances.
+func (mr *MockBeaconStateMockRecorder) CachedTargetBalances() *MockBeaconStateCachedTargetBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CachedTargetBalances", reflect.TypeOf((*MockBeaconState)(nil).CachedTargetBalances))
+	return &MockBeaconStateCachedTargetBalancesCall{Call: call}
+}
+
+// MockBeaconStateCachedTargetBalancesCall wrap *gomock.Call
+type MockBeaconStateCachedTargetBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateCachedTargetBalancesCall) Return(previous, current uint64, ok bool) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.Return(previous, current, ok)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateCachedTargetBalancesCall) Do(f func() (uint64, uint64, bool)) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateCachedTargetBalancesCall) DoAndReturn(f func() (uint64, uint64, bool)) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Clone mocks base method.
 func (m *MockBeaconState) Clone() clonable.Clonable {
 	m.ctrl.T.Helper()
@@ -3996,6 +4036,42 @@ func (c *MockBeaconStateSetBuildersCall) Do(f func(*solid.ListSSZ[*cltypes.Build
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetBuildersCall) DoAndReturn(f func(*solid.ListSSZ[*cltypes.Builder])) *MockBeaconStateSetBuildersCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetCachedTargetBalances mocks base method.
+func (m *MockBeaconState) SetCachedTargetBalances(previous, current uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetCachedTargetBalances", previous, current)
+}
+
+// SetCachedTargetBalances indicates an expected call of SetCachedTargetBalances.
+func (mr *MockBeaconStateMockRecorder) SetCachedTargetBalances(previous, current any) *MockBeaconStateSetCachedTargetBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetCachedTargetBalances", reflect.TypeOf((*MockBeaconState)(nil).SetCachedTargetBalances), previous, current)
+	return &MockBeaconStateSetCachedTargetBalancesCall{Call: call}
+}
+
+// MockBeaconStateSetCachedTargetBalancesCall wrap *gomock.Call
+type MockBeaconStateSetCachedTargetBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetCachedTargetBalancesCall) Return() *MockBeaconStateSetCachedTargetBalancesCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetCachedTargetBalancesCall) Do(f func(uint64, uint64)) *MockBeaconStateSetCachedTargetBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetCachedTargetBalancesCall) DoAndReturn(f func(uint64, uint64)) *MockBeaconStateSetCachedTargetBalancesCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

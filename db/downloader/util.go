@@ -157,10 +157,10 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 // BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
 // and v2) when dbg.DownloaderHybridTorrents is set.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
-	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents, metainfo.Hash{})
 }
 
-func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool) (ok bool, err error) {
+func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool, published metainfo.Hash) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -180,33 +180,53 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 	}
 
 	fPath := filepath.Join(root, fName)
-
-	if !hybrid {
-		info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
-		if err = info.BuildFromFilePath(fPath); err != nil {
-			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-		}
-		info.Name = fName
-		return torrentFiles.CreateWithMetaInfo(info, nil)
-	}
-
-	fi, err := os.Stat(fPath)
-	if err != nil {
-		return false, err
-	}
-	info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize, Name: fName, Length: fi.Size()}
-	pieceLayers, err := info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
-		return os.Open(fPath)
-	})
+	mi, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.PieceSize)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
-	mi, err := CreateMetaInfo(info, nil)
-	if err != nil {
-		return false, err
+	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published && downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
+		if ctx.Err() != nil {
+			return false, context.Cause(ctx)
+		}
+		legacy, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.LegacyPieceSize)
+		if err != nil {
+			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
+		}
+		if legacy.HashInfoBytes() == published {
+			mi = legacy
+		}
 	}
-	mi.PieceLayers = pieceLayers
-	return torrentFiles.CreateWithMetaInfo(info, mi)
+	return torrentFiles.Create(fName, mi)
+}
+
+func newMetaInfoFromFile(fPath, name string, hybrid bool, pieceLength int64) (*metainfo.MetaInfo, error) {
+	fi, err := os.Stat(fPath)
+	if err != nil {
+		return nil, err
+	}
+	info := metainfo.Info{Name: name, Length: fi.Size(), PieceLength: pieceLength}
+	open := func(metainfo.FileInfo) (io.ReadCloser, error) { return os.Open(fPath) }
+	var pieceLayers map[string]string
+	if hybrid {
+		pieceLayers, err = info.GenerateHybrid(open)
+	} else {
+		err = info.GeneratePieces(open)
+	}
+	if err != nil {
+		return nil, err
+	}
+	infoBytes, err := bencode.Marshal(&info)
+	if err != nil {
+		return nil, err
+	}
+	return &metainfo.MetaInfo{
+		CreationDate: time.Now().Unix(),
+		// TODO: Differentiate direct web source vs generated locally.
+		CreatedBy:    "erigon",
+		InfoBytes:    infoBytes,
+		AnnounceList: Trackers,
+		PieceLayers:  pieceLayers,
+	}, nil
 }
 
 // BuildTorrentFilesIfNeed - create .torrent files from .seg files (big IO) - if .seg files were added manually
@@ -260,25 +280,6 @@ Loop:
 		return int(createdAmount.Load()), err
 	}
 	return int(createdAmount.Load()), nil
-}
-
-func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
-	if mi == nil {
-		infoBytes, err := bencode.Marshal(info)
-		if err != nil {
-			return nil, err
-		}
-		mi = &metainfo.MetaInfo{
-			CreationDate: time.Now().Unix(),
-			// TODO: Differentiate direct web source vs generated locally.
-			CreatedBy:    "erigon",
-			InfoBytes:    infoBytes,
-			AnnounceList: Trackers,
-		}
-	} else {
-		mi.AnnounceList = Trackers
-	}
-	return mi, nil
 }
 
 func AllTorrentPaths(dirs datadir.Dirs) ([]string, error) {

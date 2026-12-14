@@ -291,6 +291,10 @@ func (s *StaticValidatorTable) SetReplayEnabled(enabled bool) {
 	s.replayDisabled = !enabled
 }
 
+func (s *StaticValidatorTable) ReplayEnabled() bool {
+	return !s.replayDisabled
+}
+
 func (s *StaticValidatorTable) AddValidator(v solid.ValidatorView, validatorIndex, slot uint64) error {
 	s.sync.Lock()
 	defer s.sync.Unlock()

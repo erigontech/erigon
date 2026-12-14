@@ -100,6 +100,20 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 	return prepared
 }
 
+// applyExecutionHashLocked records the execution head for a block from its payload or, in Gloas, its bid.
+func (f *ForkChoiceStore) applyExecutionHashLocked(block *cltypes.BeaconBlock, blockRoot common.Hash, blockVersion clparams.StateVersion) {
+	if block.Body.ExecutionPayload != nil {
+		f.eth2Roots.Add(blockRoot, block.Body.ExecutionPayload.BlockHash)
+	} else if blockVersion >= clparams.GloasVersion {
+		// Until the envelope arrives the head is the bid's parent hash.
+		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
+			f.eth2Roots.Add(blockRoot, bid.Message.ParentBlockHash)
+		} else if parentHash, ok := f.eth2Roots.Get(block.ParentRoot); ok {
+			f.eth2Roots.Add(blockRoot, parentHash)
+		}
+	}
+}
+
 // applyBlockImportLocked applies the store writes of a block import under f.mu, in the order on_block applies them.
 func (f *ForkChoiceStore) applyBlockImportLocked(
 	block *cltypes.BeaconBlock,
@@ -131,22 +145,12 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		headBeforeBlock = head
 	}
 	f.updateChildren(block.Slot-1, block.ParentRoot, blockRoot) // parent slot can be innacurate
-	if block.Body.ExecutionPayload != nil {
-		f.eth2Roots.Add(blockRoot, block.Body.ExecutionPayload.BlockHash)
-	} else if blockVersion >= clparams.GloasVersion {
-		// [New in Gloas:EIP7732] No ExecutionPayload in beacon block (GLOAS separates them).
-		// Inherit parent's execution head as a placeholder so FCU sends a valid (non-zero) hash.
-		// OnExecutionPayload will overwrite this with the real payload hash if the envelope arrives (FULL path).
-		// If the envelope never arrives (EMPTY path), the parent hash is the correct EL head anyway.
-		if parentHash, ok := f.eth2Roots.Get(block.ParentRoot); ok {
-			f.eth2Roots.Add(blockRoot, parentHash)
-		}
-	}
+	f.applyExecutionHashLocked(block, blockRoot, blockVersion)
 	// Remove the parent from the head set
 	delete(f.headSet, block.ParentRoot)
 	f.headSet[blockRoot] = struct{}{}
 	// update_proposer_boost_root: only a timely block gets the boost, and a timely block's call time is in its
-	// slot. While the store time is still in that slot, onBlock has already run the boost reset of the slot.
+	// slot. While the store time is still in that slot, admission has already run the slot start.
 	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, block.Slot)
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)

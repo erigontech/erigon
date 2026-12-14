@@ -350,6 +350,74 @@ theorem preFork_always_burns (fk : Fork) (keptBalance : Bool) (h : fk.eip8246 = 
 end Lifecycle
 
 /-
+  **Reverting a committed self-destruct must drop the cell it allocated.**
+
+  A SELFDESTRUCT with no prior ValuesPath write for the account records its marker by
+  allocating a bare cell (nil address, no account record) on the shared ValuesPath. The
+  consolidation moved that marker onto the shared cell but not its revert, so a reverted
+  self-destruct left the cleared cell in place — content-less (no record, no marker). The Go
+  existence read (accountBase) treats any ValuesPath cell that is not an account record as
+  absent, so that leftover reads as a *removal*: the reverted account vanishes.
+
+  The law is stated over `existsRead` — the read the Go code actually performs — so it is
+  falsifiable: the fixed `revert` satisfies it, the regressed `revertBuggy` does NOT
+  (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
+  by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
+  (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
+  leftover — so no single "clear-and-drop" models them; `TestZZReview4_RevertOfRepeatDestructKeepsFirst`
+  pins the repeat case the drop would wrongly erase.
+-/
+namespace Revert
+
+/-- The ValuesPath cell's lifecycle content: a materialised account record, and the two markers. -/
+structure Cell where
+  hasRecord : Bool
+  selfDestruct : Bool
+  createContract : Bool
+deriving DecidableEq, Repr
+
+/-- No record and no live marker: the cell carries nothing. -/
+def Cell.contentless (c : Cell) : Bool :=
+  !c.hasRecord && !c.selfDestruct && !c.createContract
+
+/-- The existence read the Go code performs (`accountBase` → `readAccount != nil`): a cell is
+    present only if it is an account record or a create; every other cell — a bare self-destruct
+    marker and a content-less leftover alike — reads as absent; no cell reads the base. This is
+    the read the bug lives under, where a content-less leftover reads as a removal. -/
+def existsRead : Option Cell → Bool → Bool
+  | none,   base => base
+  | some c, _ => bif c.hasRecord || c.createContract then true else false
+
+/-- A burning self-destruct of an account with no prior ValuesPath write allocates a bare marker. -/
+def applyBurn : Option Cell := some ⟨false, true, false⟩
+
+/-- The fixed revert: clear the marker, and drop the cell when that leaves it content-less. -/
+def revert : Option Cell → Option Cell
+  | none   => none
+  | some c => let cleared := { c with selfDestruct := false }
+              bif cleared.contentless then none else some cleared
+
+/-- The regressed revert: clear the marker but keep the now content-less cell. -/
+def revertBuggy : Option Cell → Option Cell
+  | none   => none
+  | some c => some { c with selfDestruct := false }
+
+/-- **LEFT-INVERSE LAW, over the Go read.** Reverting a committed burning self-destruct restores
+    the base existence read — for an account that existed and one that did not. Stated over
+    `existsRead`, so the fix is load-bearing: `revertBuggy` fails it (next theorem). -/
+theorem revert_restores_base (base : Bool) :
+    existsRead (revert applyBurn) base = base := by
+  cases base <;> rfl
+
+/-- **Falsifiability.** The regressed revert keeps the content-less cell, which the Go read
+    resolves as a removal, so a base-existing account reads absent — the law fails. This is what
+    makes the law discriminate the fix from the bug rather than hold vacuously. -/
+theorem revertBuggy_breaks_law :
+    existsRead (revertBuggy applyBurn) true = false := rfl
+
+end Revert
+
+/-
   Coverage basis: the model as the DENOMINATOR for the test suite.
 
   The problem the Go side has: ~674 tests, no intuition about completeness/robustness.

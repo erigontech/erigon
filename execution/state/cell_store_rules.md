@@ -337,6 +337,17 @@ tests only for genuine gaps. Representative existing coverage per rule:
 - **R7 cross-path SD-wipe / revival** — `TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead`,
   `destruct_wipe_consistency_test.go`, `TestVersionedAccountView_RevivalDropsPreDestructNonce`,
   `TestCreditAfterADestructReadsAFreshNonce`, `TestBaseReadOfZeroIsStaleAfterADestruct`.
+- **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
+  allocated the account's ValuesPath cell) must drop that cell, so the account reads its
+  committed base again; a content-less bare marker left behind reads as a removal. The create and
+  repeat-destruct paths revert by other journal entries (`deleteAddr`, `updateSelfDestruct(prev)`)
+  and never leave this leftover, so the rule is scoped to the allocating self-destruct.
+  Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` stated over `existsRead`
+  (the Go read) + `Revert.revertBuggy_breaks_law` (falsifiability — the regressed revert fails
+  it). Shared check: `accountValues.contentless()` (DelSelfDestruct + clearLifecycleCell).
+  Coverage: `TestBurnSelfDestructRevert_AccountSurvives`, `reverted_create_phantom_test.go`
+  (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
+  `TestEIP8246PreserveSelfDestructRevert`.
 - **R8 one-value-per-version / drop** — `TestOneValuePerVersion_WriteSide/StorageCell…`,
   `TestDropWrite*` (re-seed on drop).
 - **recordOverride / field-folded** — `TestFieldReadOfADroppedCellIsInvalid`,

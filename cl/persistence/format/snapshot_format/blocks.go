@@ -102,7 +102,11 @@ func readMetadataForBlock(r io.Reader, b []byte) (clparams.StateVersion, common.
 	if _, err := io.ReadFull(r, b); err != nil {
 		return 0, common.Hash{}, err
 	}
-	return clparams.StateVersion(b[0]), common.BytesToHash(b[1:]), nil
+	v := clparams.StateVersion(b[0])
+	if v > clparams.HighestStateVersion {
+		return 0, common.Hash{}, fmt.Errorf("unsupported snapshot block version %d", v)
+	}
+	return v, common.BytesToHash(b[1:]), nil
 }
 
 func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNumber, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, error) {

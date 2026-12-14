@@ -207,7 +207,6 @@ func phantomReadFixture(tb testing.TB, workload string, workers int) (*execmodul
 	m := execmoduletester.New(tb,
 		execmoduletester.WithGenesisSpec(genesis),
 		execmoduletester.WithKey(key),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithExecWorkerCount(workers),
 	)
 	pack, err := m.GenerateChain(1, func(_ int, gen *blockgen.BlockGen) {

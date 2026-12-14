@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -67,5 +68,72 @@ func TestValidJumpdest(t *testing.T) {
 	overflow := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
 	if contract.validJumpdest(overflow.AddUint64(overflow, 2)) {
 		t.Error("dest 2^64+2: expected false")
+	}
+}
+
+func TestValidJumpdestWithoutPushBeforeSkipsAnalysis(t *testing.T) {
+	t.Parallel()
+	code := make([]byte, 4096)
+	code[len(code)-1] = byte(JUMPDEST)
+	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = code
+	if !contract.validJumpdest(uint256.NewInt(uint64(len(code) - 1))) {
+		t.Fatal("last byte: expected a JUMPDEST")
+	}
+	if contract.validJumpdest(uint256.NewInt(uint64(len(code) - 2))) {
+		t.Fatal("STOP byte: expected no JUMPDEST")
+	}
+	if contract.analysis != nil {
+		t.Fatal("analysed code with no PUSH in the 32 bytes before the destinations")
+	}
+}
+
+func TestValidJumpdestKeepsAnalysisForALoopingFrame(t *testing.T) {
+	t.Parallel()
+	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = []byte{byte(JUMPDEST), byte(PUSH0), byte(JUMP)}
+	for jump := 1; jump <= 100; jump++ {
+		if !contract.validJumpdest(uint256.NewInt(0)) {
+			t.Fatal("dest 0: expected a JUMPDEST")
+		}
+		if analysed := contract.analysis != nil; analysed != (jump > maxJumpsWithoutAnalysis) {
+			t.Fatalf("jump %d: analysed %v", jump, analysed)
+		}
+	}
+}
+
+func TestValidJumpdestMatchesBitmap(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	ops := []byte{byte(JUMPDEST), byte(JUMPDEST), 0, byte(PUSH1), byte(PUSH2), byte(PUSH32), byte(PUSH32) - 1, byte(PUSH1) - 1, byte(PUSH32) + 1}
+	codes := [][]byte{append(append([]byte{byte(PUSH32)}, make([]byte, 31)...), byte(JUMPDEST))}
+	for range 200 {
+		code := make([]byte, 1+rng.IntN(300))
+		zeroOneIn := 1 + rng.IntN(64)
+		for i := range code {
+			code[i] = ops[rng.IntN(len(ops))]
+			if rng.IntN(zeroOneIn) != 0 {
+				code[i] = 0
+			}
+		}
+		codes = append(codes, code)
+	}
+	for _, code := range codes {
+		bits := codeBitmapGeneric(code)
+		// One frame with a jump to every dest crosses the switch to the full analysis.
+		frame := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		frame.Code = code
+		for _, dest := range rng.Perm(len(code)) {
+			if got, want := frame.validJumpdest(uint256.NewInt(uint64(dest))), bits.isJumpdest(uint64(dest)); got != want {
+				t.Fatalf("one frame, code %x dest %d: got %v, want %v", code, dest, got, want)
+			}
+		}
+		for dest := range code {
+			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+			contract.Code = code
+			if got, want := contract.validJumpdest(uint256.NewInt(uint64(dest))), bits.isJumpdest(uint64(dest)); got != want {
+				t.Fatalf("code %x dest %d: got %v, want %v", code, dest, got, want)
+			}
+		}
 	}
 }
