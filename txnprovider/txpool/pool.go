@@ -788,9 +788,9 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 
 // announcementsForNewPeers returns up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then base-fee
 // txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped. promote announces
-// a txn when it first enters pending, but not when it returns from queued, so a peer that connects while a txn is
-// queued does not get that hash from this node. It returns false while the state view is stale, because a failed
-// block update can leave the sub-pools out of order.
+// a txn only the first time it enters pending, so a peer that connects while a txn is not selected here does not get
+// its hash from this node later. It returns false while the state view is stale, because a failed block update can
+// leave the sub-pools out of order.
 func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -3385,7 +3385,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 // Run - does:
 // send pending byHash to p2p:
 //   - new byHash
-//   - all pooled byHash to recently connected peers
+//   - the best pending and base-fee byHash to recently connected peers
 //   - all local pooled byHash to random peers periodically
 //
 // promote/demote transactions
@@ -3846,6 +3846,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 
 	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
 		return frameRevalidationBatch{}, err
+	}
+	// The announcements of restored txns are dropped, so let promote announce each one when it next enters pending.
+	for _, a := range txns {
+		if mt := p.byHash[string(a.txn.IDHash[:])]; mt != nil {
+			mt.announced = false
+		}
 	}
 
 	// Restore persisted dormancy state. On the first run after this feature was introduced

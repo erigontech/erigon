@@ -85,7 +85,7 @@ var DefaultConfig = Config{
 
 	QueuedDormancyDuration: 3 * time.Hour,
 
-	NewPeerAnnouncementsLimit: 4096, // the devp2p soft limit per announcement message
+	NewPeerAnnouncementsLimit: 4096, // go-ethereum queues at most this many announced hashes per peer
 
 	NoGossip:     false,
 	MdbxWriteMap: false,

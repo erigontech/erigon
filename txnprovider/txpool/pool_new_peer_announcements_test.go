@@ -163,7 +163,7 @@ func TestNewPeerAnnouncementsLimitPrefersPending(t *testing.T) {
 
 	announced := announcedHashes(t, pool)
 	require.Len(t, announced, limit)
-	require.Subset(t, announced, pending)
+	require.ElementsMatch(t, pending, announced[:len(pending)])
 }
 
 func TestNewPeerAnnouncementsConfiguredLimit(t *testing.T) {
@@ -414,4 +414,45 @@ func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
 	require.Equal(t, sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, sent[0].Data.Id)
 	require.True(t, bytes.Contains(sent[0].Data.Data, pending[0][:]))
 	require.Empty(t, pool.recentlyConnectedPeers.peers)
+}
+
+// Restored txns were announced to no peer, so their next entry into pending announces them.
+func TestRestoredTxnsAreAnnouncedWhenTheyReturnToPending(t *testing.T) {
+	cfg := txpoolcfg.DefaultConfig
+	cfg.NewPeerAnnouncementsLimit = 1
+	ctx, pool, sender := newAnnouncementTestPool(t, cfg)
+	var stored [][32]byte
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		for nonce := uint64(5); nonce < 8; nonce++ {
+			txn := newTestTxnSlot(nonce, 0, 300_000, 300_000, 100_000)
+			var encoded bytes.Buffer
+			if err := txn.Txn.MarshalBinary(&encoded); err != nil {
+				return err
+			}
+			hash := txn.Txn.Hash()
+			stored = append(stored, hash)
+			if err := tx.Put(kv.PoolTransaction, hash[:], append(sender[:], encoded.Bytes()...)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, pool.fromDB(ctx))
+	require.Equal(t, len(stored), pool.pending.Len())
+
+	highBaseFee := announcementTestBlock(1, 1_000_000, fundedAccountChange(sender))
+	highBaseFee.PendingBlockBaseFee = 400_000
+	require.NoError(t, pool.OnNewBlock(ctx, highBaseFee, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, len(stored), pool.baseFee.Len())
+	require.NoError(t, pool.OnNewBlock(ctx, announcementTestBlock(2, 1_000_000, fundedAccountChange(sender)), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, len(stored), pool.pending.Len())
+
+	var announced [][32]byte
+	for len(pool.newPendingTxns) > 0 {
+		hashes := (<-pool.newPendingTxns).hashes
+		for i := 0; i < len(hashes); i += 32 {
+			announced = append(announced, [32]byte(hashes[i:i+32]))
+		}
+	}
+	require.ElementsMatch(t, stored, announced)
 }
