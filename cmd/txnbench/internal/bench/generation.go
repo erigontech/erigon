@@ -32,8 +32,10 @@ func GenerateBenchData(ctx context.Context, c *rpcclient.Client) (BenchData, err
 	for _, t := range targets {
 		num, hashes, err := findBlockWithTxs(ctx, c, t)
 		if err != nil {
+			if ctx.Err() != nil {
+				return BenchData{}, err
+			}
 			continue
-			// return BenchData{}, err
 		}
 
 		take := min(len(hashes), 100)
