@@ -326,4 +326,80 @@ theorem naming_from_residency_unnames_an_absent_role :
   have := h (fun _ => false) (fun _ => true) 0
   simp at this
 
+/-! ## Extension disposition
+
+    What a node decides about one role, per node. Four independent questions
+    that one boolean has been answering at once. -/
+
+/-- A node's disposition toward one role. -/
+structure Disposition where
+  /-- Build the files during execution. -/
+  produce : Bool
+  /-- Keep the files, whether produced here or fetched. -/
+  hold : Bool
+  /-- Offer them to peers. -/
+  advertise : Bool
+  deriving DecidableEq
+
+/-- Granted authority to offer a role, from the capability path. -/
+abbrev Granted := Bool
+
+/-- **Advertising is a claim about holding.** A node that offers what it does
+    not hold has signed a statement no read can satisfy, so the offer must
+    follow the holding rather than the wish. -/
+def advertiseImpliesHold (d : Disposition) : Prop :=
+  d.advertise = true -> d.hold = true
+
+/-- **Producing is holding, until retention says otherwise.** A node that built
+    a file has it; releasing it later is retention's decision and not this
+    one. -/
+def produceImpliesHold (d : Disposition) : Prop :=
+  d.produce = true -> d.hold = true
+
+/-- **An offer needs the grant.** Authority to advertise a role comes from the
+    capability path, so a node may hold a role it is not entitled to offer. -/
+def advertiseNeedsGrant (g : Granted) (d : Disposition) : Prop :=
+  d.advertise = true -> g = true
+
+/-- A disposition a node may hold. -/
+def wellFormed (g : Granted) (d : Disposition) : Prop :=
+  advertiseImpliesHold d /\ produceImpliesHold d /\ advertiseNeedsGrant g d
+
+/-- **Holding does not require producing.** The fetched case: a node holds and
+    serves a role it never built, which is what carries an extension whose
+    contents it cannot interpret. -/
+theorem holding_need_not_produce :
+    wellFormed true { produce := false, hold := true, advertise := true } := by
+  refine ⟨?_, ?_, ?_⟩ <;> intro _ <;> rfl
+
+/-- **Producing does not require advertising.** A node may build a role for its
+    own use and offer nothing, which is the ungranted and the private case
+    alike. -/
+theorem producing_need_not_advertise :
+    wellFormed false { produce := true, hold := true, advertise := false } := by
+  refine ⟨?_, ?_, ?_⟩ <;> intro h <;> first | rfl | exact absurd h (by simp)
+
+/-- **One boolean cannot carry three answers.** A single flag standing for all
+    three collapses the cases above into each other: read as `produce` it
+    denies the fetched holding, and read as `advertise` it denies the private
+    one. -/
+theorem no_single_flag_decides_a_disposition :
+    ∃ d e : Disposition, d.hold = e.hold /\ d.produce ≠ e.produce := by
+  refine ⟨{ produce := false, hold := true, advertise := true },
+          { produce := true, hold := true, advertise := false }, rfl, by simp⟩
+
+/-- **A role not held answers `unreadable`.** The disposition decides what a
+    read of an unheld role may say: never that the value is absent, because
+    this node's configuration is not evidence about the chain. -/
+def readAnswer (d : Disposition) : Answer :=
+  if d.hold then Answer.value else Answer.unreadable
+
+/-- **A disposition never answers `absent`.** Whatever a node decides about a
+    role, its own decision cannot establish that a coordinate holds no
+    value. -/
+theorem a_disposition_never_answers_absent (d : Disposition) :
+    readAnswer d ≠ Answer.absent := by
+  unfold readAnswer
+  cases d.hold <;> simp
+
 end Archival

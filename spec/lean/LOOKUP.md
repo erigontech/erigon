@@ -181,6 +181,40 @@ need the alternate quorum for a breaking format change that `MAPPING.md`
 records as absent.
 
 
+## Extension disposition: four questions, not one flag
+
+What a node decides about one role is four independent questions, and a single
+boolean has been answering all of them at once.
+
+| Question | What it decides |
+|---|---|
+| **produce** | build the files during execution |
+| **hold** | keep them, whether built here or fetched |
+| **advertise** | offer them to peers |
+| **read answer** | what a query gets when the role is not held |
+
+The combinations that matter are the ones a single flag cannot express.
+**Holding does not require producing** — a node fetches and serves a role it
+never built, which is what lets it carry an extension whose contents it cannot
+interpret. **Producing does not require advertising** — a node may build a role
+for its own use and offer nothing, which covers both the private case and the
+case where no grant authorises the offer.
+
+Two constraints tie them together. **Advertising is a claim about holding**: an
+offer of what the node does not hold is a signed statement no read can satisfy,
+so the offer follows the holding and not the wish. And **an offer needs the
+grant**, which comes from the capability path, so a node may hold a role it is
+not entitled to advertise.
+
+> **A node's own disposition is never evidence about the chain.**
+
+Whatever a node decides, a read of a role it does not hold answers `unreadable`.
+Deciding not to hold something is a statement about this node; answering
+`absent` turns it into a statement about the chain, which is the conversion the
+contract forbids. This is the same rule as § Coverage, reached from the
+configuration side rather than the reachability side — and it is the reason a
+flag that stands for `produce` must not be read as if it answered the query.
+
 ## What the tier reading makes obvious
 
 Several requirements stop looking like separate rules and start looking like one
