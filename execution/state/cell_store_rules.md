@@ -28,7 +28,9 @@ by a write-side test.
 ## Entry classification
 
 - **R1 — `account` is a READ.** It is the committed DB baseline at **origin**
-  (immutable). It is never stamped at a tx version.
+  (immutable). It is never stamped at a tx version, with one documented exception —
+  the coinbase fee-revival materialized record (see the R6 refinement below), which
+  the relative-balance work removes at its root.
 - **R2 — `selfDestruct` / `createContract` are WRITES.** Lifecycle, at the tx
   version. Existence, creation, and destruction are answered *here*.
 - **R3 — field cells (balance/nonce/incarnation/codeHash/code/storage) are

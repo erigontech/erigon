@@ -1306,17 +1306,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 	// The single accountValues VW carries the record plus the selfDestruct and
 	// createContract markers. Under self-destruct, drop the surviving record but keep
 	// the markers (account = nil): fee finalization and the BAL need the creation
-	// marker, and the destruct marker records the wipe. Self-destructed addresses also
-	// drop their nonce/code/codeHash/codeSize below, so collect them first.
-	var selfDestructed map[accounts.Address]struct{}
+	// marker, and the destruct marker records the wipe.
 	for addr, vw := range ws.accountValues {
 		c := clonePooled(vw, getVWAccountValues)
 		if vw.Val.selfDestruct {
 			c.Val.address = accounts.NilAddress
-			if selfDestructed == nil {
-				selfDestructed = make(map[accounts.Address]struct{})
-			}
-			selfDestructed[addr] = struct{}{}
 		}
 		out.SetAccountValues(addr, c)
 	}
@@ -1328,9 +1322,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			out.SetStorage(addr, k, clonePooled(vw, getVWStorage))
 		}
 	}
+	// Self-destructed addresses drop their nonce/code/codeHash/codeSize below; the
+	// selfDestruct marker lives on the address's accountValues write.
 	isSelfDestructed := func(addr accounts.Address) bool {
-		_, ok := selfDestructed[addr]
-		return ok
+		vw, ok := ws.accountValues[addr]
+		return ok && vw.Val.selfDestruct
 	}
 	for addr, vw := range ws.nonce {
 		if !isSelfDestructed(addr) {

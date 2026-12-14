@@ -1738,108 +1738,42 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 		return 0, false
 	}
 
-	fk := UnknownDep
 	switch path {
-	case ValuesPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
-	case SelfDestructPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+	case ValuesPath, SelfDestructPath:
+		return highestBelow(vm, &e.AccountValues, txIdxLimit, false)
 	case BalancePath:
-		if e.Balance.Len() > 0 {
-			e.Balance.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Balance, txIdxLimit, false)
 	case NoncePath:
-		if e.Nonce.Len() > 0 {
-			e.Nonce.Descend(txIdxLimit, func(k int, v *WriteCell[uint64]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Nonce, txIdxLimit, false)
 	case CodePath:
-		if e.Code.Len() > 0 {
-			e.Code.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.Code]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Code, txIdxLimit, false)
 	case CodeHashPath:
-		if e.CodeHash.Len() > 0 {
-			e.CodeHash.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.CodeHash]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.CodeHash, txIdxLimit, false)
 	case CodeSizePath:
-		if e.CodeSize.Len() > 0 {
-			e.CodeSize.Descend(txIdxLimit, func(k int, v *WriteCell[int]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.CodeSize, txIdxLimit, false)
 	case CreateContractPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				if !v.Value.createContract {
-					return true
-				}
-				fk = k
-				return false
-			})
+		// Only a creation cell counts here, so this path keeps its own predicate
+		// rather than the shared highestBelow scan.
+		fk := UnknownDep
+		e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
+			if hiddenFromFloor(vm, k, v) || !v.Value.createContract {
+				return true
+			}
+			fk = k
+			return false
+		})
+		if fk == UnknownDep {
+			return 0, false
 		}
+		return fk, true
 	case StoragePath:
 		if cells, ok := e.Storage.Load(key); ok {
-			cells.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if hiddenFromFloor(vm, k, v) {
-					return true
-				}
-				fk = k
-				return false
-			})
+			return highestBelow(vm, cells, txIdxLimit, false)
 		}
+		return 0, false
 	default:
 		return 0, false
 	}
-	if fk == UnknownDep {
-		return 0, false
-	}
-	return fk, true
 }
 
 // AccountLifecycleState enumerates an account's existence at a txIdx, resolved once so
