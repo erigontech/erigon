@@ -873,8 +873,8 @@ func (s *simulator) simulateBlock(
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
-		parent: parent,
+		Reader:  consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		headers: ancestors,
 	}
 	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
 	if s.traceTransfers {
@@ -1206,23 +1206,27 @@ func (s *simulator) simulateCall(
 	return &callResult, txn, receipt, nil
 }
 
-// simulatedChainReader lets the rules engine read a parent built earlier in the
-// same simulation, even when it exists only in memory.
+// simulatedChainReader lets the rules engine read the blocks built earlier in the
+// same simulation, even when they exist only in memory.
 type simulatedChainReader struct {
 	*consensuschain.Reader
-	parent *types.Header
+	headers []*types.Header
 }
 
 func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if parent := matchingParent(s.parent, hash, number); parent != nil {
-		return parent
+	for _, header := range s.headers {
+		if header := matchingParent(header, hash, number); header != nil {
+			return header
+		}
 	}
 	return s.Reader.GetHeader(hash, number)
 }
 
 func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
-	if s.parent.Hash() == hash {
-		return s.parent
+	for _, header := range s.headers {
+		if header.Hash() == hash {
+			return header
+		}
 	}
 	return s.Reader.GetHeaderByHash(hash)
 }

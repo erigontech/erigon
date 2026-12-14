@@ -1484,8 +1484,8 @@ func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
 	simulated := types.CopyHeader(stored)
 	simulated.Time = 20
 	reader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
-		parent: simulated,
+		Reader:  consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
+		headers: []*types.Header{simulated},
 	}
 	requireHeader := func(t *testing.T, want, got *types.Header) {
 		t.Helper()
@@ -1618,6 +1618,30 @@ func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 		results = append(results, result)
 	}
 	require.Equal(t, results[0], results[1])
+}
+
+// TestSimulateV1AuRaValidatorSetChange finalizes a validator set change signalled in the third simulated block, so
+// the engine has to read the simulated blocks before the parent. Gnosis has one validator until block 1300, where the
+// validator contract takes over; here that is block 3.
+func TestSimulateV1AuRaValidatorSetChange(t *testing.T) {
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	auraCfg := *genesis.Config.Aura
+	validators := *auraCfg.Validators
+	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: auraCfg.Validators.Multi[0], 3: auraCfg.Validators.Multi[1300]}
+	auraCfg.Validators = &validators
+	genesis.Config.Aura = &auraCfg
+	engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(engine)))
+	validator := common.Address(validators.Multi[0].List[0])
+	blocks := make([]SimulatedBlock, 3)
+	for i := range blocks {
+		blocks[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &validator}
+	}
+	result, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, rpc.BlockNumberOrHashWithNumber(0))
+	require.NoError(t, err)
+	require.Len(t, result, 3)
 }
 
 func TestSimulateV1HistoricalRootsFollowSimulatedChain(t *testing.T) {

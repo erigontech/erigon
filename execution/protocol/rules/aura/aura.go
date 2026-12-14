@@ -343,14 +343,11 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 // kept in memory. The copy shares the database, so it must not be closed.
 func (c *AuRa) ForSimulation() rules.Engine {
 	sim := &AuRa{
-		e:                  c.e.withMemoryWrites(),
-		exitCh:             c.exitCh,
-		step:               PermissionedStep{inner: c.step.inner},
-		cfg:                c.cfg,
-		receivedStepHashes: c.receivedStepHashes,
-		EmptyStepsSet:      c.EmptyStepsSet,
-		EpochManager:       NewEpochManager(),
-		db:                 c.db,
+		e:            c.e.withMemoryWrites(),
+		step:         PermissionedStep{inner: c.step.inner},
+		cfg:          c.cfg,
+		EpochManager: NewEpochManager(),
+		db:           c.db,
 	}
 	sim.certifier.Store(c.certifier.Load())
 	return sim
