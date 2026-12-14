@@ -901,15 +901,16 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 
 func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const burst = pooledTxRequestsBurst
 		for _, tc := range []struct {
 			requests       int
 			hasSubscribers bool
 			wantForwarded  int
 		}{
-			{requests: 16, hasSubscribers: true, wantForwarded: 16},
+			{requests: burst, hasSubscribers: true, wantForwarded: burst},
 			// The second peer gets a fresh burst before the clock advances.
-			{requests: 16, hasSubscribers: true, wantForwarded: 16},
-			{requests: 17, hasSubscribers: false, wantForwarded: 0},
+			{requests: burst, hasSubscribers: true, wantForwarded: burst},
+			{requests: burst + 1, hasSubscribers: false, wantForwarded: 0},
 		} {
 			peer, id := newTestPeerInfoWithEth(t)
 			rw := NewMockMsgReadWriter()
@@ -936,9 +937,9 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		peer, id := newTestPeerInfoWithEth(t)
 		rw := peer.rw.(*RLPReadWriter)
 		const (
-			burst    = pooledTxRequestsBurst
-			requests = burst + pooledTxRequestsQueueSize
-			interval = 250 * time.Millisecond
+			burst    = 32
+			requests = 4 * 12 // Each 100 KiB pool announcement can trigger 12 requests of up to 256 hashes.
+			interval = 100 * time.Millisecond
 		)
 		rw.readCh = make(chan p2p.Msg, requests+1)
 		for i := range requests {
@@ -979,6 +980,26 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		time.Sleep(interval)
 		synctest.Wait()
 		require.Empty(t, forwarded, "removing the peer cancels a deferred request")
+	})
+}
+
+func TestPooledTxRequestsKeepUpWithAnnouncements(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var forwarded int
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send:    func([]byte) { forwarded++ },
+		}
+		const (
+			interval = 100 * time.Millisecond
+			requests = int(time.Minute / interval)
+		)
+		for range requests {
+			q.forward(t.Context(), nil)
+			time.Sleep(interval)
+		}
+		synctest.Wait()
+		require.Equal(t, requests, forwarded)
 	})
 }
 

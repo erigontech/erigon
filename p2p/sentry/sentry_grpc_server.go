@@ -435,12 +435,15 @@ const (
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
 
-	// One announcement of 4,096 hashes can produce 16 requests of 256 hashes.
-	pooledTxRequestsBurst            = 16
-	pooledTxRequestsRate  rate.Limit = 4
-	// Buffer about four seconds of requests at the forwarding rate to leave time
-	// for a reply before go-ethereum's five-second fetch timeout. The worker may
-	// hold one more request while waiting for credit.
+	// A new peer can request transactions from several announcements at once.
+	// The burst covers two 4,096-hash announcements at 256 hashes per request.
+	pooledTxRequestsBurst = 32
+	// The txpool processes remote transactions every 100 ms by default.
+	// Each batch can trigger another request from the same peer.
+	pooledTxRequestsRate rate.Limit = 10
+	// At this rate, a full queue plus one request held by the worker takes
+	// 1.7 seconds to drain. This leaves time to reply before go-ethereum's
+	// five-second fetch timeout.
 	pooledTxRequestsQueueSize = 16
 )
 
