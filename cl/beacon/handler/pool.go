@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -99,15 +100,6 @@ func decodePoolJSONList[T any](w http.ResponseWriter, r *http.Request, maxItems,
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	return items, nil
-}
-
-// checkedMul returns a*b, or errJSONBodyLimitExceedsRange when the product wraps. A wrapped count
-// would size the limit from a small number and accept a body the caller meant to bound.
-func checkedMul(a, b uint64) (uint64, error) {
-	if a != 0 && b > math.MaxUint64/a {
-		return 0, errJSONBodyLimitExceedsRange
-	}
-	return a * b, nil
 }
 
 // hexBitlistJSONBytes is the hex length of an SSZ bitlist of up to maxBits bits.
@@ -619,9 +611,9 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err)
 	}
-	targetPerSlot, err := checkedMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
-	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	targetPerSlot, overflow := libmath.SafeMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
+	if overflow {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, errJSONBodyLimitExceedsRange)
 	}
 	if contentType != "application/octet-stream" {
 		itemBytes := aggregateAndProofJSONBytes + hexBitlistJSONBytes(maxAttestationsPerSlot(a.beaconChainCfg))
