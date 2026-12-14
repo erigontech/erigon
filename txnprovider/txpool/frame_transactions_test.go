@@ -3321,3 +3321,172 @@ func TestAddedBlobsOfFrameReplacement(t *testing.T) {
 	require.EqualValues(t, 1, pool.addedBlobs(&ordinary, senderPenalty{}), "only the additional blob counts for a replacement")
 	require.EqualValues(t, 1, pool.addedBlobs(pooled, senderPenalty{lowest: entry}), "the penalty already removed the frame from the admission view")
 }
+
+func TestFramePoolEvictionOrder(t *testing.T) {
+	type entry struct {
+		ordinary    bool
+		expiresIn   uint64 // seconds; zero means no expiry
+		tip, feeCap uint64
+	}
+	for _, tc := range []struct {
+		name    string
+		baseFee uint64
+		subPool SubPoolType
+		entries []entry
+		evicted []int // in eviction order
+	}{
+		{"earlier expiry before later", 1, PendingSubPool, []entry{{expiresIn: 2000, tip: 1, feeCap: 2}, {expiresIn: 1000, tip: 9, feeCap: 10}}, []int{1}},
+		{"expiry before no expiry", 1, PendingSubPool, []entry{{expiresIn: 2000, tip: 9, feeCap: 10}, {tip: 1, feeCap: 2}}, []int{0}},
+		{"equal deadlines, lowest effective tip", 1, PendingSubPool, []entry{{expiresIn: 1000, tip: 4, feeCap: 5}, {expiresIn: 1000, tip: 1, feeCap: 10}}, []int{1}},
+		{"effective tip at a low base fee", 1, PendingSubPool, []entry{{tip: 5, feeCap: 10}, {tip: 3, feeCap: 20}}, []int{1}},
+		{"effective tip at a high base fee", 8, PendingSubPool, []entry{{tip: 5, feeCap: 10}, {tip: 3, feeCap: 20}}, []int{0}},
+		{"expiring frame before ordinary", 1, PendingSubPool, []entry{{ordinary: true, tip: 1, feeCap: 2}, {expiresIn: 1000, tip: 9, feeCap: 10}}, []int{1}},
+		{"base fee sub-pool, earlier expiry before later", 50, BaseFeeSubPool, []entry{{expiresIn: 1000, tip: 9, feeCap: 10}, {expiresIn: 2000, tip: 1, feeCap: 2}}, []int{0}},
+		{"expiry, then effective tip, then fee cap", 1, PendingSubPool, []entry{
+			{ordinary: true, tip: 1, feeCap: 20},
+			{tip: 9, feeCap: 10},
+			{expiresIn: 2000, tip: 9, feeCap: 10},
+			{expiresIn: 1000, tip: 9, feeCap: 10},
+			{expiresIn: 1000, tip: 4, feeCap: 5},
+			{expiresIn: 1000, tip: 4, feeCap: 10},
+		}, []int{4, 5, 3, 2, 0, 1}},
+		{"frame without expiry and ordinary by effective tip", 1, PendingSubPool, []entry{{ordinary: true, tip: 1, feeCap: 20}, {tip: 9, feeCap: 10}}, []int{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, payer := framePoolEnv(t)
+			pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+			now := uint64(time.Now().Unix())
+			var slots []*TxnSlot
+			var txns TxnSlots
+			var ordinarySenders []common.Address
+			for i, e := range tc.entries {
+				sender := common.Address{100, byte(i)}
+				if e.ordinary {
+					ordinarySenders = append(ordinarySenders, sender)
+					slot := newTestTxnSlot(0, 0, e.tip, e.feeCap, 21_000)
+					slot.IDHash[0] = byte(i + 1)
+					slots = append(slots, slot)
+					txns.Append(slot, sender[:], false)
+					continue
+				}
+				tx := &types.FrameTransaction{
+					ChainID: *uint256.NewInt(1), SenderAddress: sender,
+					Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}}},
+					Fees:   types.FrameFees{TipCap: *uint256.NewInt(e.tip)},
+				}
+				if e.expiresIn != 0 {
+					expiry := types.Frame{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, now+e.expiresIn), Limits: mdgas.MdGas{Execution: 5_000}}
+					tx.Frames = append([]types.Frame{expiry}, tx.Frames...)
+				}
+				tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(e.feeCap))
+				slot := framePoolSlotFromTransaction(t, tx)
+				slots = append(slots, slot)
+				txns.Append(slot, sender[:], false)
+			}
+			change := newBlockChangeForAccounts(common.Hash{1}, 0, ordinarySenders...)
+			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			reasons, err := pool.addNewTxns(ctx, txns, nil)
+			require.NoError(t, err)
+			for _, reason := range reasons {
+				require.Equal(t, txpoolcfg.Success, reason)
+			}
+			require.Equal(t, len(slots), pool.pending.Len())
+
+			limit, overflow := &pool.pending.limit, txpoolcfg.PendingPoolOverflow
+			if tc.subPool == BaseFeeSubPool {
+				limit, overflow = &pool.baseFee.limit, txpoolcfg.BaseFeePoolOverflow
+			}
+			for step := range tc.evicted {
+				*limit = len(slots) - 1 - step
+				change = newBlockChangeForAccounts(common.Hash{byte(step + 2)}, 0)
+				change.PendingBlockBaseFee = tc.baseFee
+				require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+				var reserved uint256.Int
+				for i, slot := range slots {
+					mt, pooled := pool.byHash[string(slot.IDHash[:])]
+					require.Equal(t, !slices.Contains(tc.evicted[:step+1], i), pooled, "step %d, entry %d", step, i)
+					if !pooled {
+						reason, ok := pool.discardReasonsLRU.Get(string(slot.IDHash[:]))
+						require.True(t, ok)
+						require.Equal(t, overflow, reason)
+						require.Zero(t, pool.all.count(slot.SenderID))
+						require.NotContains(t, pool.all.senderIDFrameTxn, slot.SenderID)
+						continue
+					}
+					require.Equal(t, tc.subPool, mt.currentSubPool)
+					if frame, ok := slot.Txn.(*types.FrameTransaction); ok {
+						reserved.Add(&reserved, &frame.Fees.MaxFee)
+					}
+				}
+				require.Equal(t, reserved, pool.frameReservations[payer].cost)
+			}
+		})
+	}
+}
+
+func TestFramePoolEvictsIneligibleBeforeExpiring(t *testing.T) {
+	ctx, pool, payer := framePoolEnv(t)
+	ordinarySender := common.Address{2}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, ordinarySender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+	tx := &types.FrameTransaction{
+		ChainID: *uint256.NewInt(1), SenderAddress: payer,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, uint64(time.Now().Unix())+1000), Limits: mdgas.MdGas{Execution: 5_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		},
+		Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
+	}
+	tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(2))
+	frame := framePoolSlotFromTransaction(t, tx)
+	gapped := newTestTxnSlot(1, 0, 9, 10, 21_000)
+	gapped.IDHash[0] = 1
+	var txns TxnSlots
+	txns.Append(frame, payer[:], false)
+	txns.Append(gapped, ordinarySender[:], false)
+	reasons, err := pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, QueuedSubPool, pool.byHash[string(gapped.IDHash[:])].currentSubPool)
+
+	pool.ethBackend.(*frameValidationBackend).err = context.DeadlineExceeded
+	pool.pending.limit, pool.baseFee.limit, pool.queued.limit = 0, 0, 1
+	change = newBlockChangeForAccounts(common.Hash{2}, 0, payer)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(gapped.IDHash[:]))
+	require.Equal(t, tx.Fees.MaxFee, pool.frameReservations[payer].cost)
+}
+
+func TestFramePoolEvictionKeepsNonceChainOrder(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+	tx := &types.FrameTransaction{
+		ChainID: *uint256.NewInt(1), SenderAddress: sender,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, uint64(time.Now().Unix())+1000), Limits: mdgas.MdGas{Execution: 5_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		},
+		Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
+	}
+	tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(2))
+	frame := framePoolSlotFromTransaction(t, tx)
+	successor := newTestTxnSlot(1, 0, 1, 2, 21_000)
+	successor.IDHash[0] = 1
+	var txns TxnSlots
+	txns.Append(frame, sender[:], false)
+	txns.Append(successor, sender[:], false)
+	reasons, err := pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, 2, pool.pending.Len())
+
+	pool.pending.limit = 1
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+
+	require.NotContains(t, pool.byHash, string(successor.IDHash[:]))
+	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+}

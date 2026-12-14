@@ -3097,6 +3097,7 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	minFeeCap := uint256.NewInt(0).SetAllOne()
 	minBlobFeeCap := uint64(math.MaxUint64)
 	minTip := uint64(math.MaxUint64)
+	minExpiry := uint64(math.MaxUint64)
 	followsRemote := false
 	senderHasCode := !senderCodeHash.IsEmpty()
 	senderTxnKept := false
@@ -3157,6 +3158,8 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 			minTip = min(minTip, mt.TxnSlot.GetTipCap().Uint64())
 		}
 		mt.minTip = minTip
+		minExpiry = min(minExpiry, frameExpiry(mt.TxnSlot))
+		mt.minExpiry = minExpiry
 		mt.followsRemote = followsRemote
 		followsRemote = followsRemote || mt.subPool&IsLocal == 0
 

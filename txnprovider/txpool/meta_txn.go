@@ -17,10 +17,12 @@
 package txpool
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -38,6 +40,7 @@ func blobFeeCap(slot *TxnSlot, capSoFar uint64) uint64 {
 func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
 	mt := &metaTxn{TxnSlot: slot, worstIndex: -1, bestIndex: -1, timestamp: timestamp}
 	mt.minBlobFeeCap = math.MaxUint64 // set in onSenderStateChange
+	mt.minExpiry = frameExpiry(slot)
 	if isLocal {
 		mt.subPool = IsLocal
 	}
@@ -52,7 +55,8 @@ type metaTxn struct {
 	nonceDistance             uint64 // how far their nonces are from the state's nonce for the sender
 	cumulativeBalanceDistance uint64 // how far their cumulativeRequiredBalance are from the state's balance for the sender
 	minTip                    uint64
-	followsRemote             bool // a lower-nonce txn of the same sender is remote
+	minExpiry                 uint64 // nearest frame deadline up to this txn in its sender's nonce chain; MaxUint64 if none
+	followsRemote             bool   // a lower-nonce txn of the same sender is remote
 	bestIndex                 int
 	worstIndex                int
 	timestamp                 uint64 // when it was added to pool
@@ -139,6 +143,19 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	return mt.timestamp < than.timestamp
 }
 
+// frameExpiry returns the signed deadline of a frame transaction, or MaxUint64
+// for a transaction that never expires.
+func frameExpiry(slot *TxnSlot) uint64 {
+	if frame, ok := slot.Txn.(*types.FrameTransaction); ok && len(frame.Frames) > 0 {
+		if first := &frame.Frames[0]; first.IsExpiryVerifier() && len(first.Data) == 8 {
+			return binary.BigEndian.Uint64(first.Data)
+		}
+	}
+	return math.MaxUint64
+}
+
+// worse orders transactions for eviction: first those less eligible at the current
+// head, then the nearest expiry, then the sub-pool's fee and nonce order.
 func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
@@ -151,13 +168,23 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	if subPool != thanSubPool {
 		return subPool < thanSubPool
 	}
+	if mt.minExpiry != than.minExpiry {
+		return mt.minExpiry < than.minExpiry
+	}
 
 	switch mt.currentSubPool {
 	case 0, PendingSubPool:
 		// Parked frames have no sub-pool. Keep pending fee ordering while their
 		// eligibility markers qualify, even though they cannot be selected yet.
-		if (mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock) && mt.minFeeCap != than.minFeeCap {
-			return mt.minFeeCap.Cmp(&than.minFeeCap) < 0
+		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock {
+			mtTip := effectiveTip(&mt.minFeeCap, &pendingBaseFee, mt.minTip)
+			thanTip := effectiveTip(&than.minFeeCap, &pendingBaseFee, than.minTip)
+			if mtTip != thanTip {
+				return mtTip.Lt(&thanTip)
+			}
+			if mt.minFeeCap != than.minFeeCap {
+				return mt.minFeeCap.Lt(&than.minFeeCap)
+			}
 		}
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance > than.nonceDistance
