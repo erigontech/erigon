@@ -1135,11 +1135,11 @@ func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
 
 		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
 		synctest.Wait()
-		require.Equal(t, int64(len(next)), peer.queuedBytes.Load(), "a reply waiting for credit stays in the queue byte budget")
+		require.Equal(t, len(next), peer.queuedBytes, "a reply waiting for credit stays in the queue byte budget")
 		closedAt := time.Now()
 		peer.Close()
 		synctest.Wait()
-		require.Zero(t, peer.queuedBytes.Load(), "closing the connection releases deferred replies")
+		require.Zero(t, peer.queuedBytes, "closing the connection releases deferred replies")
 		require.Equal(t, closedAt, time.Now(), "closing the connection interrupts the bandwidth wait")
 		time.Sleep(250 * time.Millisecond)
 		synctest.Wait()
@@ -1908,66 +1908,55 @@ func blockPeerWorker(t *testing.T, pi *PeerInfo, size int) func() {
 		<-release
 	})
 	<-started
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 	return unblock
 }
 
 func TestPeerInfo_BoundsQueuedBytes(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, eth.ProtocolMaxMsgSize)
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, eth.ProtocolMaxMsgSize)
 
-	const size = 2 * 1024 * 1024
-	const tasks = 12
-	var mu sync.Mutex
-	var ran []int
-	for i := range tasks {
-		enqueueTestTask(pi, size, func() {
-			mu.Lock()
-			ran = append(ran, i)
-			mu.Unlock()
-		})
-		require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
-	}
-	kept := peerTasksByteLimit / size
-	require.Len(t, pi.tasks, kept)
-	require.Equal(t, int64(kept*size), pi.queuedBytes.Load())
+		const size = 2 * 1024 * 1024
+		const tasks = 12
+		var ran []int
+		for i := range tasks {
+			enqueueTestTask(pi, size, func() { ran = append(ran, i) })
+			require.LessOrEqual(t, pi.queuedBytes, peerTasksByteLimit)
+		}
+		kept := peerTasksByteLimit / size
+		require.Len(t, pi.tasks, kept)
+		require.Equal(t, kept*size, pi.queuedBytes)
 
-	unblock()
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(ran) == kept
-	}, time.Second, 5*time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
-	expected := make([]int, 0, kept)
-	for i := tasks - kept; i < tasks; i++ {
-		expected = append(expected, i)
-	}
-	require.Equal(t, expected, ran, "the newest tasks within the byte budget must run in order")
+		unblock()
+		synctest.Wait()
+		require.Zero(t, pi.queuedBytes)
+		expected := make([]int, 0, kept)
+		for i := tasks - kept; i < tasks; i++ {
+			expected = append(expected, i)
+		}
+		require.Equal(t, expected, ran, "the newest tasks within the byte budget must run in order")
+	})
 }
 
 func TestPeerInfo_AdmitsMaxSizeMessage(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, 0)
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, 0)
 
-	for range 4 {
-		enqueueTestTask(pi, 4*1024*1024, func() {})
-	}
-	ran := make(chan struct{})
-	enqueueTestTask(pi, eth.ProtocolMaxMsgSize, func() { close(ran) })
-	require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
+		for range 4 {
+			enqueueTestTask(pi, 4*1024*1024, func() {})
+		}
+		ran := false
+		enqueueTestTask(pi, eth.ProtocolMaxMsgSize, func() { ran = true })
+		require.LessOrEqual(t, pi.queuedBytes, peerTasksByteLimit)
 
-	unblock()
-	select {
-	case <-ran:
-	case <-time.After(time.Second):
-		t.Fatal("a maximum-size message must be queued and run")
-	}
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+		unblock()
+		synctest.Wait()
+		require.True(t, ran, "a maximum-size message must be queued and run")
+		require.Zero(t, pi.queuedBytes)
+	})
 }
 
 func TestPeerInfo_DropsMessageAboveByteLimit(t *testing.T) {
@@ -1977,25 +1966,31 @@ func TestPeerInfo_DropsMessageAboveByteLimit(t *testing.T) {
 	enqueueTestTask(pi, 1, func() {})
 	enqueueTestTask(pi, peerTasksByteLimit+1, func() {})
 	require.Len(t, pi.tasks, 1)
-	require.Equal(t, int64(1), pi.queuedBytes.Load())
+	require.Equal(t, 1, pi.queuedBytes)
 }
 
 func TestPeerInfo_CountEvictionReleasesBytes(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, 0)
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, 0)
 
-	for range peerTasksQueueSize {
-		enqueueTestTask(pi, 1, func() {})
-	}
-	require.Len(t, pi.tasks, peerTasksQueueSize/2)
-	require.Equal(t, int64(peerTasksQueueSize/2), pi.queuedBytes.Load())
+		for range peerTasksQueueSize {
+			enqueueTestTask(pi, 1, func() {})
+		}
+		require.Len(t, pi.tasks, peerTasksQueueSize/2)
+		require.Equal(t, peerTasksQueueSize/2, pi.queuedBytes)
 
-	unblock()
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+		unblock()
+		synctest.Wait()
+		require.Zero(t, pi.queuedBytes)
+	})
 }
 
 func TestPeerInfo_EnqueueAfterRemoveLeavesNoQueuedBytes(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
+	// Keep the writer from draining any task that slips through after removal.
+	blockPeerWorker(t, pi, 0)
+
 	cancel := pi.ctxCancel
 	pi.ctxCancel = func() {
 		assert.Nil(t, pi.RemoveReason(), "removal is published after the writer is canceled")
@@ -2004,10 +1999,9 @@ func TestPeerInfo_EnqueueAfterRemoveLeavesNoQueuedBytes(t *testing.T) {
 	pi.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
 	pi.ctxCancel = cancel
 
-	for range peerTasksQueueSize {
-		enqueueTestTask(pi, 1024, func() {})
-	}
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+	enqueueTestTask(pi, 1024, func() {})
+	require.Empty(t, pi.tasks)
+	require.Zero(t, pi.queuedBytes)
 }
 
 func TestRunPeer_InvalidMessageCodeKicksPeer(t *testing.T) {

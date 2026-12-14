@@ -103,11 +103,11 @@ type PeerInfo struct {
 	removeReason atomic.Pointer[p2p.PeerError]
 	removeOnce   sync.Once
 
-	// A single writer takes tasks under the peer lock and runs them after
-	// releasing it, so callers can keep queueing work during a slow write.
+	// The peer lock protects both the queue and its byte count. The single
+	// writer runs tasks outside the lock so callers can queue work during a slow write.
 	tasks            []peerTask
 	taskAdded        chan struct{}
-	queuedBytes      atomic.Int64
+	queuedBytes      int
 	pooledReplyBytes *rate.Limiter
 }
 
@@ -298,12 +298,12 @@ func (pi *PeerInfo) enqueueTask(task peerTask, logger log.Logger) {
 		return
 	}
 	dropped := false
-	for pi.queuedBytes.Load()+int64(task.size) > peerTasksByteLimit {
+	for pi.queuedBytes+task.size > peerTasksByteLimit {
 		pi.removeTaskLocked(0)
 		dropped = true
 	}
 	pi.tasks = append(pi.tasks, task)
-	pi.queuedBytes.Add(int64(task.size))
+	pi.queuedBytes += task.size
 	if len(pi.tasks) == peerTasksQueueSize {
 		for range peerTasksQueueSize / 2 {
 			pi.removeTaskLocked(0)
@@ -325,7 +325,7 @@ func (pi *PeerInfo) enqueueTask(task peerTask, logger log.Logger) {
 func (pi *PeerInfo) removeTaskLocked(i int) peerTask {
 	task := pi.tasks[i]
 	pi.tasks = slices.Delete(pi.tasks, i, i+1)
-	pi.queuedBytes.Add(-int64(task.size))
+	pi.queuedBytes -= task.size
 	return task
 }
 
