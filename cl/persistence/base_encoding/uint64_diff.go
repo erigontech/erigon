@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -53,12 +54,25 @@ func putZstdWriter(v *zstd.Encoder) {
 
 var zstdReaderPool = sync.Pool{
 	New: func() any {
-		decompressor, err := zstd.NewReader(nil)
+		decompressor, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxDecodedValueSize))
 		if err != nil {
 			panic(err)
 		}
 		return decompressor
 	},
+}
+
+// maxDecodedValueSize bounds a stored value that is decoded as a whole. State lists hold at
+// most ~200 bytes per entry, so 1 GiB leaves room for millions of entries. A reader from
+// GetZstdReader can stream past it, so its caller must bound what it reads.
+const maxDecodedValueSize = 1 << 30
+
+// DecompressZstd decodes a whole zstd value. It returns zstd.ErrDecoderSizeExceeded
+// when the decoded size would pass maxDecodedValueSize.
+func DecompressZstd(compressed []byte) ([]byte, error) {
+	decompressor := zstdReaderPool.Get().(*zstd.Decoder)
+	defer zstdReaderPool.Put(decompressor)
+	return decompressor.DecodeAll(compressed, nil)
 }
 
 // GetZstdReader returns a pooled decoder reading r. Release with PutZstdReader, not
@@ -192,6 +206,9 @@ func ApplyCompressedSerializedUint64ListDiff(in, out []byte, diff []byte, revers
 			return nil, io.EOF
 		}
 		entry.val = binary.BigEndian.Uint64(temp)
+		if uint64(len(out))+uint64(entry.count)*8 > maxDecodedValueSize {
+			return nil, fmt.Errorf("uint64 list diff: run of %d entries exceeds the %d byte limit", entry.count, maxDecodedValueSize)
+		}
 		for j := 0; j < int(entry.count); j++ {
 			if currIndex+8 > len(in) {
 				// Append the remaining new bytes that were not in the old slice

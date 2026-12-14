@@ -97,6 +97,9 @@ func ReadRabbits(out []uint64, r io.Reader) ([]uint64, error) {
 	if length > uint64(math.MaxInt) {
 		return nil, fmt.Errorf("rabbit: encoded length %d overflows int", length)
 	}
+	if length > maxDecodedValueSize/8 {
+		return nil, fmt.Errorf("rabbit: encoded length %d exceeds the limit of %d", length, maxDecodedValueSize/8)
+	}
 	if uint64(cap(out)) < length {
 		out = make([]uint64, 0, int(length))
 	}
