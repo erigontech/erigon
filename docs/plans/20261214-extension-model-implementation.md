@@ -164,17 +164,25 @@ be on the reference branch before it can be exercised.
 ## TODO — concessions to the current factoring
 
 Where a step cannot follow the spec, or follows it sub-optimally, because of a boundary that is
-being settled elsewhere, it is recorded here rather than argued in the code. These are not
-defects to fix in this track.
+being settled elsewhere, it is recorded here rather than argued in the code. These are not defects
+to fix in this track.
+
+Each entry names the rule the code does not meet, because that rule is the useful output: a rule
+holds as a statement of intended behaviour whether or not any code satisfies it yet, so an entry
+here is a **requirement the other track can be pointed at**, not just a deferral. The spec reaching
+the code late is a property of the process, not a gap in it.
 
 1. **A write to an unheld role still lands in the memory batch, and the write prologue reads an
    unreadable answer as "no previous value".** `SharedDomains.resolvePrevVal` handles
-   `kv.ErrDomainUnreadable` locally instead of refusing. Spec-wise an unheld role should not be
-   written at all, so this is a deviation: the decision "is this role held" sits on the storage
-   side while the write originates on the execution side, and there is no predicate across that
-   boundary to ask. The execution/storage boundary is unstable and under review on a parallel
-   track (internal node composition); this is left as it is until that lands. Deferring it costs
-   nothing here — the discarded write is invisible past the batch either way.
+   `kv.ErrDomainUnreadable` locally instead of refusing the write.
+   - **Rule not met**: `Lookup.readAnswer` — a disposition that does not hold answers
+     `unreadable`, and nothing downstream of that answer may proceed as though the role were held.
+   - **Why**: the decision "is this role held" sits on the storage side while the write originates
+     on the execution side, and no predicate crosses that boundary.
+   - **Where it belongs**: the internal node composition review, which is refining exactly that
+     boundary. The rule is its scope input: a held/unheld predicate the write side can ask, or a
+     write path that does not reach an unheld role at all.
+   - **Cost of leaving it**: none past the batch — the write is discarded at flush either way.
 
 ## Scope boundaries
 

@@ -35,6 +35,19 @@ So the lint this is heading for is two checks, not one: *is the rule
 implemented*, and *is the implementation reachable from a production entry
 point*. A rule whose Production entry column is empty is not covered.
 
+## An unclaimed rule is an output, not only a shortfall
+
+`TODO.md` lists the rules no code claims. Read as a backlog that is a count of
+work owed, but a rule holds as a statement of intended behaviour whether or not
+any code satisfies it, so the list is also something to hand out: a rule can be
+given to a track that is not this one as its requirement. The spec reaching the
+code late is a property of the process, not a gap in it.
+
+That is what makes a recorded deviation cheap. Where a boundary under review
+elsewhere forces code that does not meet a rule, the entry names the rule, and
+the other track inherits it as scope rather than rediscovering it. The
+concessions in the implementing plan are written that way on purpose.
+
 ## Levels come from MAPPING.md, not from here
 
 `MAPPING.md` already answers "where does this concept live, and how far does the
