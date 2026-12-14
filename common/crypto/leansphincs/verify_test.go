@@ -18,14 +18,41 @@ package leansphincs
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
+func TestReferenceVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/reference.json")
+	require.NoError(t, err)
+	var vectors []struct {
+		Name      string
+		Valid     bool
+		PublicKey hexutil.Bytes
+		Message   hexutil.Bytes
+		Signature hexutil.Bytes
+	}
+	require.NoError(t, json.Unmarshal(data, &vectors))
+	require.Len(t, vectors, 35)
+	for _, v := range vectors {
+		t.Run(v.Name, func(t *testing.T) {
+			// The invalid cases must reach the root or digit sum check.
+			require.Len(t, v.PublicKey, PublicKeySize)
+			require.Len(t, v.Message, MessageSize)
+			require.Len(t, v.Signature, SignatureSize)
+			require.Equal(t, v.Valid, Verify(v.PublicKey, v.Message, v.Signature))
+		})
+	}
+}
+
 func TestTopLeaf(t *testing.T) {
-	// The top_leaf_3ffff vector uses the last leaf of the 18-bit top tree.
+	// This uses the same key and last leaf as top_leaf_3ffff. The signature
+	// covers the 32-byte frame message padded with four zero bytes for EIP-8141.
 	input, err := os.ReadFile("testdata/top-leaf.bin")
 	require.NoError(t, err)
 	const keyEnd = MessageSize + PublicKeySize
