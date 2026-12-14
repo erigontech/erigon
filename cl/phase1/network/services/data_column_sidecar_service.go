@@ -57,6 +57,14 @@ type pendingGloasSidecar struct {
 	source  pendingSidecarSource
 }
 
+type pendingGloasRelay struct {
+	forkDigest common.Bytes4
+	topic      string
+	encoded    []byte
+	slot       uint64
+	expiry     time.Time
+}
+
 type pendingSidecarSource struct {
 	peer   peer.ID
 	subnet uint64
@@ -117,6 +125,7 @@ type dataColumnSidecarService struct {
 	// Key by the full sidecar root so an unverified candidate cannot suppress
 	// another candidate for the same block and column.
 	pendingGloasSidecars *pendingJobQueue[common.Hash, pendingGloasSidecar]
+	pendingGloasRelays   *pendingJobQueue[seenGloasSidecarKey, pendingGloasRelay]
 	pendingQuota         pendingSidecarQuota
 	// verificationsLeft and bannedInPass are only used by the queue's processing goroutine.
 	verificationsLeft int
@@ -213,6 +222,18 @@ func NewDataColumnSidecarService(
 	}
 	s.expectedProposer = newExpectedProposers(ctx, cfg, forkChoice, syncDataManager).get
 	s.pendingGloasSidecars = s.newPendingGloasSidecarQueue(ctx)
+	s.pendingGloasRelays = newPendingJobQueue(ctx, pendingJobQueueOptions{
+		name:          "gloas_data_column_sidecar_relay",
+		capacity:      gossipmgr.RelayQueueSize,
+		expiry:        pendingGloasSidecarExpiry,
+		checkInterval: pendingGloasSidecarTick,
+	},
+		s.tryProcessPendingGloasRelay,
+		nil,
+		func(key seenGloasSidecarKey, relay pendingGloasRelay) {
+			log.Debug("[dataColumnSidecarService] expired pending GLOAS sidecar relay",
+				"slot", relay.slot, "blockRoot", key.beaconBlockRoot.String(), "index", key.index)
+		})
 	return s
 }
 
@@ -793,6 +814,27 @@ func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataCol
 		log.Debug("[dataColumnSidecarService] failed to compute the fork digest of a pending GLOAS sidecar", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
 		return
 	}
-	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, time.Now().Add(pendingGloasSidecarExpiry), "slot", sidecar.Slot, "index", sidecar.Index)
+	relay := pendingGloasRelay{
+		forkDigest: forkDigest,
+		topic:      gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded:    encoded,
+		slot:       sidecar.Slot,
+		expiry:     time.Now().Add(pendingGloasSidecarExpiry),
+	}
+	key := seenGloasSidecarKey{beaconBlockRoot: sidecar.BeaconBlockRoot, index: sidecar.Index}
+	if s.tryProcessPendingGloasRelay(s.ctx, key, relay) == pendingJobRemove {
+		return
+	}
+	if _, err := s.pendingGloasRelays.enqueueLazy(relay, func() (seenGloasSidecarKey, error) { return key, nil }); err != nil {
+		log.Trace("[dataColumnSidecarService] pending GLOAS sidecar relays at capacity, dropping",
+			"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
+	}
+}
+
+func (s *dataColumnSidecarService) tryProcessPendingGloasRelay(_ context.Context, key seenGloasSidecarKey, relay pendingGloasRelay) pendingJobDecision {
+	err := s.gossipManager.RelayBackground(relay.forkDigest, relay.topic, relay.encoded, relay.expiry, "slot", relay.slot, "index", key.index)
+	if errors.Is(err, gossipmgr.ErrPublishQueueFull) {
+		return pendingJobKeep
+	}
+	return pendingJobRemove
 }

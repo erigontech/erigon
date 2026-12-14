@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/das"
 	gossipnames "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	gossipmgr "github.com/erigontech/erigon/cl/phase1/network/gossip"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/common"
@@ -549,11 +550,11 @@ var isFreshRelayDeadline = gomock.Cond(func(deadline time.Time) bool {
 })
 
 // expectRelay expects the one relay of sidecar on its subnet topic under the fork digest of its epoch.
-func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, sidecar *cltypes.DataColumnSidecar, digest common.Bytes4) {
+func (t *dataColumnSidecarTestSuite) expectRelay(gossip *gossipmock.MockGossip, sidecar *cltypes.DataColumnSidecar, digest common.Bytes4) *gomock.Call {
 	encoded, err := sidecar.EncodeSSZ(nil)
 	t.Require().NoError(err)
 	t.mockEthClock.EXPECT().ComputeForkDigest(sidecar.Slot/testSlotsPerEpoch).Return(digest, nil)
-	gossip.EXPECT().RelayBackground(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+	return gossip.EXPECT().RelayBackground(digest, gossipnames.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
 		encoded, isFreshRelayDeadline, "slot", sidecar.Slot, "index", sidecar.Index).Times(1)
 }
 
@@ -617,4 +618,58 @@ func (t *dataColumnSidecarTestSuite) expectRelayOnNewGossipMock(service *dataCol
 	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
 	service.gossipManager = gossipmock.NewMockGossip(t.gomockCtrl)
 	t.expectRelay(service.gossipManager.(*gossipmock.MockGossip), sidecar, common.Bytes4{1, 2, 3, 4})
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsRetriedAfterTheRelayQueueWasFull() {
+	_, counts, stored, gossip := t.setupDeferred()
+	ctx, cancel := context.WithCancel(t.T().Context())
+	defer cancel()
+	service := NewDataColumnSidecarService(ctx, t.beaconConfig, t.mockEthClock, t.mockForkChoice, t.mockSyncedData,
+		t.mockColumnSidecarStorage, t.emitters, gossip).(*dataColumnSidecarService)
+	service.pendingGloasSidecars.stopAndWait()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	admitted := make(chan struct{})
+	attempts := 0
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4}).Times(2).DoAndReturn(
+		func(common.Bytes4, string, []byte, time.Time, ...any) error {
+			attempts++
+			if attempts == 1 {
+				return gossipmgr.ErrPublishQueueFull
+			}
+			close(admitted)
+			return nil
+		})
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(ctx)
+
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.FailNow("the relay rejected by a full relay queue was not retried")
+	}
+	t.Equal(1, counts.kzg)
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsKeptOnlyWhileTheRelayQueueIsFull() {
+	service, _, _, gossip := t.setupDeferred()
+	sent := deferredCandidate(0, testBlockRoot, 1, true)
+	t.expectRelay(gossip, sent, common.Bytes4{1, 2, 3, 4})
+	service.relayDeferredSidecar(sent)
+	t.Zero(service.pendingGloasRelays.count.Load())
+
+	full := deferredCandidate(1, testBlockRoot, 2, true)
+	results := []error{gossipmgr.ErrPublishQueueFull, gossipmgr.ErrPublishQueueFull, nil}
+	t.expectRelay(gossip, full, common.Bytes4{1, 2, 3, 4}).Times(len(results)).DoAndReturn(
+		func(common.Bytes4, string, []byte, time.Time, ...any) error {
+			err := results[0]
+			results = results[1:]
+			return err
+		})
+	service.relayDeferredSidecar(full)
+	service.pendingGloasRelays.processPending(t.T().Context())
+	t.Equal(int32(1), service.pendingGloasRelays.count.Load())
+	service.pendingGloasRelays.processPending(t.T().Context())
+	t.Zero(service.pendingGloasRelays.count.Load())
 }

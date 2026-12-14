@@ -84,9 +84,9 @@ var (
 	ErrPublishForkDigest     = errors.New("gossip: failed to resolve fork digest")
 )
 
-// publishQueueDroppedCounter counts messages that were never admitted to
-// the queue. publishAcceptedCounter and publishOutcomeCounter below track
-// admitted work separately: a message counted here was never accepted, so
+// publishQueueDroppedCounter counts publish attempts that were never admitted
+// to the queue. publishAcceptedCounter and publishOutcomeCounter below track
+// admitted work separately: an attempt counted here was never accepted, so
 // it must not also appear in publishOutcomeCounter, and vice versa.
 var publishQueueDroppedCounter = metrics.GetOrCreateCounterVec(
 	"caplin_gossip_publish_queue_rejected_total",
