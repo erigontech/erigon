@@ -749,6 +749,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 
 `DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
 
+`DOWNLOADER_HYBRID_TORRENTS` makes those `.torrent` files hybrid, BitTorrent v1 and v2 (default: `true`). Set it to `false` to build v1-only torrents. Hybrid and v1-only torrents of the same file have different infohashes.
+
 ### Memory and Debugging Variables
 
 **Memory Management:**
