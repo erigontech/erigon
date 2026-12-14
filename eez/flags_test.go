@@ -812,6 +812,8 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
 		{"no port", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1")},
 		{"a path", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1:9550/x")},
+		{"credentials", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://user:secret@127.0.0.1:9550")},
+		{"credentials over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://user:secret@127.0.0.1:9550")},
 		{"an L2 front without its RPC", append(slices.Clone(process), "--eez.composer.l2front=127.0.0.1:8602")},
 		{"a batch gas limit out of range", append(slices.Clone(process), "--eez.batch.maxgas=1000")},
 		{"a name without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.name=east"}},
@@ -820,6 +822,7 @@ func TestComposerProcessFlags(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := parse(t, c.args...)
 			require.ErrorIs(t, err, ErrConfig)
+			require.NotContains(t, err.Error(), "secret")
 		})
 	}
 }

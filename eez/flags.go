@@ -834,11 +834,12 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 		Name:      strings.TrimSpace(cmd.String(ComposerNameFlag.Name)),
 		Fronts:    fronts(cmd, node),
 	}
-	if _, secure, err := prove.Target(c.Sequencer); err != nil || secure {
-		return nil, fmt.Errorf("%w: --%s %q is not http://host:port; compose.v1 runs in plaintext until mutual TLS is supported", ErrConfig, ComposerSequencerFlag.Name, c.Sequencer)
+	// gRPC sends no user info; credentials here would only reach the logs.
+	_, secure, err := prove.Target(c.Sequencer)
+	if u, _ := url.Parse(c.Sequencer); err != nil || secure || u.User != nil {
+		return nil, fmt.Errorf("%w: --%s %s is not http://host:port; compose.v1 runs in plaintext until mutual TLS is supported", ErrConfig, ComposerSequencerFlag.Name, l1.RedactURL(c.Sequencer))
 	}
 	if cmd.String(ComposerFeeRecipientFlag.Name) != "" {
-		var err error
 		if c.FeeRecipient, err = addressFlag(cmd, &ComposerFeeRecipientFlag); err != nil {
 			return nil, err
 		}

@@ -150,14 +150,14 @@ func NewClient(url string, config Config, sequencer common.Address, domain seqsi
 		return nil, err
 	}
 	if secure {
-		return nil, fmt.Errorf("%s: compose.v1 runs in plaintext; an https sequencer needs mutual TLS, not yet supported", url)
+		return nil, fmt.Errorf("sequencer %s: compose.v1 runs in plaintext; an https sequencer needs mutual TLS, not yet supported", target)
 	}
 	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageBytes), grpc.MaxCallRecvMsgSize(MaxMessageBytes)),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: keepaliveInterval, Timeout: keepaliveTimeout, PermitWithoutStream: true}),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: grpcbackoff.Config{BaseDelay: reconnectMin, Multiplier: 2, Jitter: 0.2, MaxDelay: reconnectMax}}))
 	if err != nil {
-		return nil, fmt.Errorf("sequencer %s: %w", url, err)
+		return nil, fmt.Errorf("sequencer %s: %w", target, err)
 	}
 	secret := make([]byte, length.Hash)
 	if _, err := rand.Read(secret); err != nil {
