@@ -293,29 +293,16 @@ func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
 	}))
 }
 
-type headerErrorEngine struct {
-	rules.Engine
-	hash common.Hash
-	err  error
-}
-
-func (e *headerErrorEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
-	if header.Hash() == e.hash {
-		return e.err
-	}
-	return e.Engine.VerifyHeader(chain, header, seal)
-}
-
 func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
-	engine := &headerErrorEngine{Engine: ethash.NewFaker()}
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
 	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
 	chain, err := m.GenerateChain(2, nil)
 	require.NoError(t, err)
 	parent, head := chain.Blocks[0], chain.Blocks[1]
 	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
 	require.NoError(t, err)
-	engine.hash = head.Hash()
-	engine.err = rules.ErrUnknownAncestor
+	engine.RejectedHash = head.Hash()
+	engine.Err = rules.ErrUnknownAncestor
 	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
 	m.ExecModule.WaitIdle(t.Context())
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
@@ -331,11 +318,11 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 		}
 		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
 	}))
-	engine.err = rules.ErrInvalidBlock
+	engine.Err = rules.ErrInvalidBlock
 	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
-	require.Contains(t, result.ValidationError, engine.err.Error())
+	require.Contains(t, result.ValidationError, engine.Err.Error())
 	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
 	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)
@@ -365,6 +352,30 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	stored, err = m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)
 	require.Nil(t, stored)
+}
+
+func TestUpdateForkChoiceRetainsRejectedHeadBeyondCacheCapacity(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	// Only the failed header and its descendants count toward the cache limit.
+	blocks, err := m.GenerateChain(execmodule.BadHeaderCacheSize+2, nil)
+	require.NoError(t, err)
+	_, err = m.InsertBlocks(t.Context(), blocks.Blocks)
+	require.NoError(t, err)
+	failed, head := blocks.Blocks[1], blocks.TopBlock.Hash()
+	engine.RejectedHash = failed.Hash()
+
+	result := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	stored, err := m.ExecModule.GetHeader(t.Context(), &head, nil)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	retry := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, retry.Status)
+	require.NotNil(t, retry.RejectedHeaders)
+	require.Contains(t, retry.RejectedHeaders.Hashes, failed.Hash())
+	require.Equal(t, failed.ParentHash(), retry.RejectedHeaders.ParentHash)
 }
 
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
