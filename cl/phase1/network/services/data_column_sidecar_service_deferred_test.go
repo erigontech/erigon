@@ -648,6 +648,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsRetriedAfterTheRela
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
 	t.False(t.isQueued(service, sidecar))
+	t.Empty(service.relayDeadlines)
 	t.Equal([]time.Time{deadlines[0], deadlines[0], deadlines[0]}, deadlines)
 	t.Equal(1, counts.kzg)
 	t.Len(*stored, 1)
@@ -685,4 +686,51 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredWhileItsRel
 	t.ElementsMatch([]string{gossipnames.TopicNameDataColumnSidecar(0), gossipnames.TopicNameDataColumnSidecar(1)}, admitted)
 	t.Equal(2, counts.kzg)
 	t.Zero(service.pendingGloasSidecars.count.Load())
+	t.Empty(service.relayDeadlines)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsDroppedWithItsExpiredEntry() {
+	service, _, stored, gossip := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	unimported := deferredCandidate(0, otherBlockRoot, 2, true)
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4}).Return(gossipmgr.ErrPublishQueueFull)
+	t.admit(service, peerN(1), sidecar)
+	t.admit(service, peerN(1), unimported)
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().Len(service.relayDeadlines, 1)
+	t.backdate(service, sidecar, pendingGloasSidecarExpiry+time.Second)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.False(t.isQueued(service, sidecar))
+	t.Empty(service.relayDeadlines)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
+	t.Len(*stored, 1)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelaysOfOnePassFitTheRelayQueue() {
+	service, _, stored, gossip := t.setupDeferred()
+	waiting := deferredCandidate(1, testBlockRoot, 2, true)
+	for i := range gossipmgr.RelayQueueSize {
+		root := common.Hash{0xee, byte(i)}
+		storePendingJob(t.T(), service.pendingGloasSidecars, root, pendingGloasSidecar{sidecar: waiting}, time.Now().Add(-time.Second))
+		service.relayDeadlines[root] = time.Now().Add(pendingGloasSidecarExpiry)
+	}
+	t.admit(service, peerN(1), deferredCandidate(0, testBlockRoot, 1, true))
+	t.mockEthClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	attempts := 0
+	gossip.EXPECT().RelayBackground(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(common.Bytes4, string, []byte, time.Time, ...any) error {
+			attempts++
+			return nil
+		}).AnyTimes()
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Equal(gossipmgr.RelayQueueSize, attempts)
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Equal(gossipmgr.RelayQueueSize+1, attempts)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+	t.Empty(service.relayDeadlines)
 }

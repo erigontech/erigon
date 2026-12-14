@@ -122,7 +122,7 @@ type dataColumnSidecarService struct {
 	verificationsLeft int
 	bannedInPass      map[peer.ID]struct{}
 	relayDeadlines    map[common.Hash]time.Time
-	relayQueueFull    bool
+	relaysLeft        int
 }
 
 // seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
@@ -237,7 +237,7 @@ func (s *dataColumnSidecarService) newPendingGloasSidecarQueue(ctx context.Conte
 			q.beforePass = func() {
 				s.verificationsLeft = maxPendingGloasVerificationsPerPass
 				clear(s.bannedInPass)
-				s.relayQueueFull = false
+				s.relaysLeft = gossipmgr.RelayQueueSize
 			}
 			q.onRemoved = func(root common.Hash, pending pendingGloasSidecar) {
 				if _, waiting := s.relayDeadlines[root]; waiting {
@@ -793,10 +793,13 @@ func (s *dataColumnSidecarService) tryRelayDeferredSidecar(root common.Hash, pen
 	if !waiting {
 		deadline = time.Now().Add(pendingGloasSidecarExpiry)
 	}
-	if !s.relayQueueFull && !errors.Is(s.relayDeferredSidecar(pending.sidecar, deadline), gossipmgr.ErrPublishQueueFull) {
-		return pendingJobRemove
+	if s.relaysLeft > 0 {
+		s.relaysLeft--
+		if !errors.Is(s.relayDeferredSidecar(pending.sidecar, deadline), gossipmgr.ErrPublishQueueFull) {
+			return pendingJobRemove
+		}
+		s.relaysLeft = 0
 	}
-	s.relayQueueFull = true
 	if !waiting {
 		s.relayDeadlines[root] = deadline
 		if pending.source.known() {
