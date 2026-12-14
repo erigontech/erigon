@@ -3339,7 +3339,7 @@ func TestMixedBlobReplacement(t *testing.T) {
 		{"frame to blob", frame, blob(22, 1_000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			decision := pool.checkReplacement(newMetaTxn(tc.replacement, true, 0), newMetaTxn(tc.previous, true, 0))
+			decision := pool.checkReplacement(newMetaTxn(tc.replacement, true, 0), newMetaTxn(tc.previous, true, 0), false)
 			require.Equal(t, txpoolcfg.BlobReplacementTypeMismatch, decision.reason)
 			require.Equal(t, txpoolproto.ImportResult_INVALID, mapDiscardReasonToProto(decision.reason))
 		})

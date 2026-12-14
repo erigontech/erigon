@@ -2235,16 +2235,12 @@ func (p *TxPool) proofFailureApplies(a *txnAdmission, earlier []txnAdmission, vi
 			continue
 		}
 		canQualify := prev.reason == txpoolcfg.NotSet || (len(view.bySender) != 0 && prev.mayQualifyAfterSkippedPenalty())
-		if !canQualify {
+		if !canQualify || p.belowPendingBlobFee(txn) {
 			continue
 		}
-		// For a higher transfer value, checkReplacement scales the required
-		// tip by the sender's entry count. A planned eviction can lower it.
 		original := p.byHash[string(a.txn.IDHash[:])]
-		if view.bySender[txn.SenderID].count != 0 && txn.GetValue().Cmp(original.TxnSlot.GetValue()) > 0 {
-			return false
-		}
-		if p.checkReplacement(newMetaTxn(txn, prev.local, 0), original).reason == txpoolcfg.NotSet {
+		senderCountMayDrop := view.bySender[txn.SenderID].count != 0
+		if p.checkReplacement(newMetaTxn(txn, prev.local, 0), original, senderCountMayDrop).reason == txpoolcfg.NotSet {
 			return false
 		}
 	}
@@ -2878,6 +2874,11 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 	}
 }
 
+// Even the queued subpool requires blobs to cover the pending blob base fee.
+func (p *TxPool) belowPendingBlobFee(txn *TxnSlot) bool {
+	return txn.HasBlobs() && txn.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load())
+}
+
 func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
 	// Find a replacement candidate within the sender's nonce domain.
 	// Account nonces and keyed sequences can have equal values without conflicting.
@@ -2888,7 +2889,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 	if found != nil {
-		decision := p.checkReplacement(mt, found)
+		decision := p.checkReplacement(mt, found, false)
 		if decision.rebroadcast {
 			// A local replacement attempt can help the existing transaction propagate.
 			announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
@@ -2898,8 +2899,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		}
 	}
 
-	// Don't add blob txn to queued if it's less than current pending blob base fee
-	if mt.TxnSlot.HasBlobs() && mt.TxnSlot.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
+	if p.belowPendingBlobFee(mt.TxnSlot) {
 		return txpoolcfg.FeeTooLow
 	}
 
