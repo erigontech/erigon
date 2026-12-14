@@ -613,11 +613,14 @@ func StartRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API,
 	return nil
 }
 
-func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
+// StartRpcServerWithJwtAuthentication closes listening once the Engine API listener is bound, or once binding it failed.
+func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, listening chan<- struct{}, logger log.Logger) error {
 	if len(rpcAPI) == 0 {
+		close(listening)
 		return nil
 	}
 	engineInfo, err := startAuthenticatedRpcServer(cfg, rpcAPI, logger)
+	close(listening)
 	if err != nil {
 		return err
 	}
