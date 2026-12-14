@@ -87,7 +87,6 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 					if rec != nil {
 						fmt.Fprintf(rec, "Block difference for block=%d\n", bn)
 						rec.Flush()
-						continue
 					} else {
 						return fmt.Errorf("block %d has different fields", bn)
 					}
