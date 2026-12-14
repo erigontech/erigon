@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/temporal"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -2756,14 +2757,7 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := newTestDb(t, 100)
-			rwTx, err := db.BeginTemporalRw(t.Context())
-			require.NoError(t, err)
-			defer rwTx.Rollback()
-			domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-			require.NoError(t, err)
-			defer domains.Close()
-
+			rwTx, domains := temporaltest.NewTestTxSD(t, newTestDb(t, 100))
 			require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
 			require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, storageKey, []byte{1}, 1, nil))
 			require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, addr[:], []byte{0x60, 0x00}, 1, nil))
@@ -2790,12 +2784,7 @@ func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	stored, writtenBefore, writtenAfter := composite(addr[:], slot(1)), composite(addr[:], slot(2)), composite(addr[:], slot(3))
 	otherSlot := composite(other[:], slot(1))
 
-	db := newTestDb(t, 100)
-	rwTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer rwTx.Rollback()
-	base, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-	require.NoError(t, err)
+	rwTx, base := temporaltest.NewTestTxSD(t, newTestDb(t, 100))
 	require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 1, nil))
 	require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, otherSlot, []byte{1}, 1, nil))
 	require.NoError(t, base.Flush(t.Context(), rwTx))

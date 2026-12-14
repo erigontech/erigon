@@ -18,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
@@ -1892,11 +1893,12 @@ func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 	require.NoError(t, err)
 	headers, err := sim.makeHeaders(blocks)
 	require.NoError(t, err)
-	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger)
+	sharedDomains, err := newSimulationDomains(ctx, tx, api.logger)
 	require.NoError(t, err)
 	defer sharedDomains.Close()
-	sharedDomains.SetDeferCommitmentUpdates(false)
 
+	storedSlot := make([]byte, length.Addr+length.Hash) // slot 0
+	copy(storedSlot, cleared[:])
 	parent := sim.base
 	blockHashOverrides := ethapi.BlockHashOverrides{}
 	for i := range blocks {
@@ -1909,6 +1911,8 @@ func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 		} else {
 			require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
 		}
+		_, _, slotInMem := sharedDomains.GetMemBatch().GetLatest(kv.StorageDomain, storedSlot)
+		require.Equal(t, !v3, slotInMem, "the removal writes a tombstone for a stored slot only without commitment v3")
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		headers[i] = current.Header()
 		parent = current.Header()
