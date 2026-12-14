@@ -385,11 +385,10 @@ type ComposerProcessConfig struct {
 	// FeeRecipient is the beneficiary of the blocks; zero selects the
 	// chain's fee collector.
 	FeeRecipient common.Address
-	// L1, L1Front, L2Front, L2RPC and MaxTxs are ComposerConfig's.
+	// L1, L1Front, L2Front and L2RPC are ComposerConfig's.
 	L1               string
 	L1Front, L2Front string
 	L2RPC            string
-	MaxTxs           int
 	// MaxGas is the sequencer's --eez.batch.maxgas, which sizes a block.
 	MaxGas uint64
 }
@@ -794,7 +793,7 @@ func checkFronts(node, l1Front, l2Front, l2RPC string) error {
 
 // processFlags are the composer flags a composer process takes; it leaves
 // the other composer flags, which settle, to its sequencer.
-var processFlags = []cli.Flag{&ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag}
+var processFlags = []cli.Flag{&ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &BatchMaxGasFlag}
 
 // composerProcessConfig reads the flags of a composer process, nil without
 // --eez.composer.sequencer.
@@ -832,7 +831,6 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 		L1Front:   cmd.String(ComposerL1FrontFlag.Name),
 		L2Front:   cmd.String(ComposerL2FrontFlag.Name),
 		L2RPC:     cmd.String(ComposerL2RPCFlag.Name),
-		MaxTxs:    int(cmd.Int(BatchMaxTxsFlag.Name)),
 	}
 	if u, err := url.Parse(c.Sequencer); err != nil || u.Scheme != "http" || u.Port() == "" {
 		return nil, fmt.Errorf("%w: --%s %q is not http://host:port; compose.v1 runs in plaintext until mutual TLS is supported", ErrConfig, ComposerSequencerFlag.Name, c.Sequencer)
@@ -845,9 +843,6 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 	}
 	if err := checkFronts(node, c.L1Front, c.L2Front, c.L2RPC); err != nil {
 		return nil, err
-	}
-	if c.MaxTxs <= 0 {
-		return nil, fmt.Errorf("%w: --%s must be positive", ErrConfig, BatchMaxTxsFlag.Name)
 	}
 	var ok bool
 	if c.MaxGas, ok = composer.PostBatchGasCeiling(cmd.Uint64(BatchMaxGasFlag.Name)); !ok {

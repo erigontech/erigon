@@ -130,7 +130,7 @@ func (p *composerProcess) build(ctx context.Context, chainConfig *chain.Config, 
 		},
 	}, p.client, p.requests, p.newest, p.watch, p.logger)
 	p.logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "instance", p.client.Instance(), "name", c.Name,
-		"feeRecipient", c.FeeRecipient, "maxTxs", c.MaxTxs, "l1Front", c.L1Front, "l2Front", c.L2Front)
+		"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)
 	return fronts, nil
 }
 

@@ -771,25 +771,25 @@ func TestComposerFlags(t *testing.T) {
 
 // TestComposerProcessFlags: --eez.composer.sequencer makes the node a
 // composer process of that sequencer, following the heads of
-// --eez.sequencer.address; it takes the fronts and --eez.batch.maxtxs and
-// refuses what the sequencer holds: its keys, the settlement, the overlay
-// and another source of heads.
+// --eez.sequencer.address; it takes the fronts and the sequencer's
+// --eez.batch.maxgas, and refuses what the sequencer holds: its keys, the
+// settlement and its bounds, the overlay and another source of heads.
 func TestComposerProcessFlags(t *testing.T) {
 	const signer = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 	process := []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer", "--eez.composer.sequencer=http://127.0.0.1:9550", "--eez.sequencer.address=" + signer}
 	cfg, err := parse(t, process...)
 	require.NoError(t, err)
 	require.Nil(t, cfg.Sequencer)
-	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxTxs: 50, MaxGas: composer.MaxPostBatchGas}, cfg.Composer)
+	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxGas: composer.MaxPostBatchGas}, cfg.Composer)
 	require.Equal(t, common.HexToAddress(signer), *cfg.SequencerAddress)
 
 	cfg, err = parse(t, append(slices.Clone(process), "--eez.composer.name= east ", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000",
-		"--eez.composer.l1front=127.0.0.1:8601", "--eez.composer.l2front=127.0.0.1:8602", "--eez.composer.l2rpc=http://127.0.0.1:8545", "--eez.batch.maxtxs=7",
+		"--eez.composer.l1front=127.0.0.1:8601", "--eez.composer.l2front=127.0.0.1:8602", "--eez.composer.l2rpc=http://127.0.0.1:8545",
 		"--eez.batch.maxgas=4000000")...)
 	require.NoError(t, err)
 	require.Equal(t, &ComposerProcessConfig{
 		Sequencer: "http://127.0.0.1:9550", Name: "east", FeeRecipient: common.HexToAddress("0xfee0000000000000000000000000000000000000"),
-		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxTxs: 7, MaxGas: 4_000_000,
+		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxGas: 4_000_000,
 	}, cfg.Composer)
 
 	without := func(flag string) []string {
@@ -804,6 +804,7 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"no signer", without("--eez.sequencer.address")},
 		{"no L1 node", without("--eez.l1.rpc")},
 		{"a settlement flag", append(slices.Clone(process), "--eez.poster.keyfile=/k")},
+		{"the sequencer's drain bound", append(slices.Clone(process), "--eez.batch.maxtxs=7")},
 		{"the link's listener", append(slices.Clone(process), "--eez.compose.listen=127.0.0.1:9551")},
 		{"the overlay", append(slices.Clone(process), "--eez.p2p.listen=/ip4/0.0.0.0/tcp/9100")},
 		{"another head source", append(slices.Clone(process), "--eez.sequencer.rpc=http://seq:8545")},
