@@ -138,8 +138,8 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 	for i := range 800 {
 		reader.Push(i).Op(vm.SLOAD, vm.POP)
 	}
-	// The sender can afford either transaction at nonce zero, but not both.
-	// Rejecting the first must free its balance as well as its blob slot.
+	// The sender can afford the transfer and only one blob transaction.
+	// Rejecting the first must free both its reserved balance and its blob slot.
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -151,8 +151,9 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
 	}
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-	var txns []types.Transaction
-	for i, to := range []common.Address{{1}, {2}} {
+	blobTx := func(id byte) types.Transaction {
+		t.Helper()
+		to := common.Address{id}
 		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
 			DynamicFeeTransaction: types.DynamicFeeTransaction{
 				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
@@ -161,12 +162,20 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 				FeeCap:   *uint256.NewInt(2_000_000_000),
 			},
 			MaxFeePerBlobGas:    *uint256.NewInt(1),
-			BlobVersionedHashes: []common.Hash{{1, byte(i)}},
+			BlobVersionedHashes: []common.Hash{{1, id}},
 		})
 		require.NoError(t, err)
 		tx.SetSender(accounts.InternAddress(sender))
-		txns = append(txns, tx)
+		return tx
 	}
+	original, replacement := blobTx(1), blobTx(2)
+	// The transfer passes the filter in the first batch. Once the original
+	// is rejected, the builder must retry the transfer after the replacement.
+	transfer := types.NewTransaction(1, common.Address{3}, new(uint256.Int), params.TxGas, uint256.NewInt(2_000_000_000), nil)
+	successor, err := types.SignTx(transfer, *signer, key)
+	require.NoError(t, err)
+	successor.SetSender(accounts.InternAddress(sender))
+	txns := []types.Transaction{original, successor, replacement}
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
@@ -181,8 +190,9 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
 			require.NoError(t, err)
-			require.Len(t, built.Block.Transactions(), 1)
-			require.Equal(t, txns[1].Hash(), built.Block.Transactions()[0].Hash())
+			require.Len(t, built.Block.Transactions(), 2)
+			require.Equal(t, replacement.Hash(), built.Block.Transactions()[0].Hash())
+			require.Equal(t, successor.Hash(), built.Block.Transactions()[1].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
 		})
 	}

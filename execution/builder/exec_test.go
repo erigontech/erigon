@@ -162,7 +162,7 @@ func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 				txnProvider:  &fakeTxnProvider{txns: []types.Transaction{tx}},
 			}
 			yielded := mapset.NewSet[[32]byte](tx.Hash())
-			nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
+			nonceTooHigh := make(nonceGaps)
 			got, provided, err := getNextTransactions(t.Context(), cfg, uint256.NewInt(1), header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, sim, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
@@ -239,7 +239,7 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 				txnProvider:  &prioritisedProvider{ordered: []types.Transaction{gapped, tx}},
 			}
 			yielded := mapset.NewSet[[32]byte]()
-			nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
+			nonceTooHigh := make(nonceGaps)
 			got, _, err := getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, st, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
@@ -249,7 +249,7 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 			require.Equal(t, []types.Transaction{tx}, got)
 			require.True(t, yielded.Contains(gapped.Hash()), "selection alone must not release the successor")
 			st.accounts[sender].Nonce = test.postNonce
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, st)
+			retry, err := nonceTooHigh.retry(yielded, st)
 			require.NoError(t, err)
 			require.Equal(t, test.postNonce != 0, retry)
 			require.Equal(t, test.postNonce == 0, yielded.Contains(gapped.Hash()))
@@ -319,7 +319,7 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 		txnProvider:  provider,
 	}
 	yielded := mapset.NewSet[[32]byte]()
-	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
+	nonceTooHigh := make(nonceGaps)
 	var got []types.Transaction
 	for range 5 {
 		txns, _, err := getNextTransactions(context.Background(), cfg, chain.AllProtocolChanges.ChainID, header, protocol.GasUsed{}, amount, 0,
@@ -330,7 +330,7 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 			sender, _ := txn.GetSender()
 			st.accounts[sender].Nonce++
 		}
-		_, err = retryNonceTooHighTransactions(nonceTooHigh, yielded, st)
+		_, err = nonceTooHigh.retry(yielded, st)
 		require.NoError(t, err)
 	}
 	return got

@@ -116,11 +116,13 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	defer ts.Close()
 
 	current.PayloadId = cfg.payloadId
+	gaps := make(nonceGaps)
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{
 		ChainConfig:            cfg.chainConfig,
 		Engine:                 cfg.engine,
 		BlockReader:            cfg.blockReader,
 		RequireAllTransactions: cfg.requireAllTransactions,
+		OnNonceTooHigh:         gaps.add,
 	}, current)
 
 	execCfg = execCfg.WithAuthor(accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase))
@@ -139,7 +141,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	coinbase := accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase)
 
 	yielded := mapset.NewSet[[32]byte]()
-	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
 	// Filtering must see accepted writes without adding reads to the BAL.
 	acceptedState := func() *state.VersionMapView {
 		return ts.VersionMap().ViewAtTxIndex(len(ba.Txns), stateReader)
@@ -149,7 +150,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	const amount = 50
 	filtration := &filtrationStats{}
 	for {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, nonceTooHigh, acceptedState(), logger, filtration)
+		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, gaps, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -164,7 +165,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, acceptedState())
+			retry, err := gaps.retry(yielded, acceptedState())
 			if err != nil {
 				return err
 			}
@@ -247,7 +248,7 @@ func getNextTransactions(
 	amount int,
 	executionAt uint64,
 	alreadyYielded mapset.Set[[32]byte],
-	nonceTooHigh map[accounts.Address][]nonceTooHighTxn,
+	gaps nonceGaps,
 	reader state.StateReader,
 	logger log.Logger,
 	stats *filtrationStats,
@@ -299,8 +300,7 @@ func getNextTransactions(
 	}
 
 	for _, txn := range nonceTooHighTxns {
-		sender, _ := txn.GetSender()
-		nonceTooHigh[sender] = append(nonceTooHigh[sender], nonceTooHighTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
+		gaps.add(txn)
 	}
 
 	return txns, len(allTxns), nil
@@ -311,11 +311,18 @@ type nonceTooHighTxn struct {
 	nonce uint64
 }
 
+type nonceGaps map[accounts.Address][]nonceTooHighTxn
+
+func (gaps nonceGaps) add(txn types.Transaction) {
+	sender, _ := txn.GetSender()
+	gaps[sender] = append(gaps[sender], nonceTooHighTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
+}
+
 // Keep nonce-gapped transactions yielded until execution reaches their nonce.
 // Frame code can advance account nonces through CREATE.
-func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
+func (gaps nonceGaps) retry(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
 	var retry bool
-	for sender, txns := range nonceTooHigh {
+	for sender, txns := range gaps {
 		account, err := reader.ReadAccountData(sender)
 		if err != nil {
 			return false, err
@@ -335,9 +342,9 @@ func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooH
 		}
 		clear(txns[len(pending):])
 		if len(pending) == 0 {
-			delete(nonceTooHigh, sender)
+			delete(gaps, sender)
 		} else {
-			nonceTooHigh[sender] = pending
+			gaps[sender] = pending
 		}
 	}
 	return retry, nil
