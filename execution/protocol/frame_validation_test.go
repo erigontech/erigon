@@ -67,6 +67,39 @@ func TestFrameValidationRejectsVerifyAfterPayment(t *testing.T) {
 	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
 }
 
+func TestFrameValidationExpiryPrefix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		mutate  func(expiry *types.Frame)
+		wantErr bool
+	}{
+		{"well-formed", func(*types.Frame) {}, false},
+		{"seven-byte deadline", func(expiry *types.Frame) { expiry.Data = expiry.Data[:7] }, true},
+		{"nine-byte deadline", func(expiry *types.Frame) { expiry.Data = append(expiry.Data, 0) }, true},
+		{"nonzero flags", func(expiry *types.Frame) { expiry.Flags = types.FrameApproveExecution }, true},
+		{"nonzero state gas", func(expiry *types.Frame) { expiry.Limits.State = 1 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx := &types.FrameTransaction{
+				SenderAddress: common.Address{1},
+				Frames: []types.Frame{
+					{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, 1)},
+					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth},
+				},
+			}
+			tc.mutate(&tx.Frames[0])
+			err := ValidateFrameTransactionPrefix(tx)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errFrameValidationPrefix)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestFrameValidationSharedExecutionBudget(t *testing.T) {
 	payer := common.Address{2}
 	tx := &types.FrameTransaction{
