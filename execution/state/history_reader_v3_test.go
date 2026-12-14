@@ -217,21 +217,12 @@ func TestHistoryReaderV3ReadAccountIncarnation(t *testing.T) {
 	})
 }
 
-type accountBytesTx struct {
-	kv.TemporalTx
-	enc []byte
-}
-
-func (tx accountBytesTx) GetAsOf(kv.Domain, []byte, uint64) ([]byte, bool, error) {
-	return tx.enc, true, nil
-}
-
 func TestHistoryReaderV3ReadAccountIncarnationTruncated(t *testing.T) {
 	for _, enc := range [][]byte{{2, 1, 1}, {0}, {1}, {0, 1}, {0, 0}, {0, 0, 1}, {0, 0, 0}, {0, 0, 0, 1}} {
 		t.Run(fmt.Sprintf("%x", enc), func(t *testing.T) {
 			var err error
 			require.NotPanics(t, func() {
-				_, err = NewHistoryReaderV3(accountBytesTx{enc: enc}, 10).ReadAccountIncarnation(accounts.InternAddress(common.Address{1}))
+				_, err = NewHistoryReaderV3(histMockTx{val: enc}, 10).ReadAccountIncarnation(accounts.InternAddress(common.Address{1}))
 			})
 			require.ErrorContains(t, err, "read account incarnation")
 		})
