@@ -27,13 +27,28 @@ import (
 type NonTransactionalEpochReader struct {
 	db       kv.RwDB
 	readonly bool
+	// When set, writes stay in these maps instead of the database, and reads look here first.
+	epochs, pendingEpochs map[epochKey][]byte
+}
+
+type epochKey struct {
+	number uint64
+	hash   common.Hash
 }
 
 func newEpochReader(db kv.RwDB) *NonTransactionalEpochReader {
 	return &NonTransactionalEpochReader{db: db}
 }
 
+// withMemoryWrites returns a reader over the same database that keeps its own writes in memory.
+func (cr *NonTransactionalEpochReader) withMemoryWrites() *NonTransactionalEpochReader {
+	return &NonTransactionalEpochReader{db: cr.db, epochs: map[epochKey][]byte{}, pendingEpochs: map[epochKey][]byte{}}
+}
+
 func (cr *NonTransactionalEpochReader) GetEpoch(hash common.Hash, number uint64) (v []byte, err error) {
+	if v, ok := cr.epochs[epochKey{number, hash}]; ok {
+		return v, nil
+	}
 	return v, cr.db.View(context.Background(), func(tx kv.Tx) error {
 		v, err = rawdb.ReadEpoch(tx, number, hash)
 		return err
@@ -41,6 +56,10 @@ func (cr *NonTransactionalEpochReader) GetEpoch(hash common.Hash, number uint64)
 }
 
 func (cr *NonTransactionalEpochReader) PutEpoch(hash common.Hash, number uint64, proof []byte) error {
+	if cr.epochs != nil {
+		cr.epochs[epochKey{number, hash}] = proof
+		return nil
+	}
 	if cr.readonly {
 		return nil
 	}
@@ -50,6 +69,9 @@ func (cr *NonTransactionalEpochReader) PutEpoch(hash common.Hash, number uint64,
 }
 
 func (cr *NonTransactionalEpochReader) GetPendingEpoch(hash common.Hash, number uint64) (v []byte, err error) {
+	if v, ok := cr.pendingEpochs[epochKey{number, hash}]; ok {
+		return v, nil
+	}
 	return v, cr.db.View(context.Background(), func(tx kv.Tx) error {
 		v, err = rawdb.ReadPendingEpoch(tx, number, hash)
 		return err
@@ -57,6 +79,10 @@ func (cr *NonTransactionalEpochReader) GetPendingEpoch(hash common.Hash, number 
 }
 
 func (cr *NonTransactionalEpochReader) PutPendingEpoch(hash common.Hash, number uint64, proof []byte) error {
+	if cr.pendingEpochs != nil {
+		cr.pendingEpochs[epochKey{number, hash}] = proof
+		return nil
+	}
 	if cr.readonly {
 		return nil
 	}
@@ -66,8 +92,17 @@ func (cr *NonTransactionalEpochReader) PutPendingEpoch(hash common.Hash, number 
 }
 
 func (cr *NonTransactionalEpochReader) FindBeforeOrEqualNumber(number uint64) (blockNum uint64, blockHash common.Hash, transitionProof []byte, err error) {
-	return blockNum, blockHash, transitionProof, cr.db.View(context.Background(), func(tx kv.Tx) error {
+	if err := cr.db.View(context.Background(), func(tx kv.Tx) (err error) {
 		blockNum, blockHash, transitionProof, err = rawdb.FindEpochBeforeOrEqualNumber(tx, number)
 		return err
-	})
+	}); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	// An epoch kept in memory belongs to the chain being built, so it wins over a stored one at the same number.
+	for k, proof := range cr.epochs {
+		if k.number <= number && (transitionProof == nil || k.number >= blockNum) {
+			blockNum, blockHash, transitionProof = k.number, k.hash, proof
+		}
+	}
+	return blockNum, blockHash, transitionProof, nil
 }

@@ -221,6 +221,10 @@ func epochTransitionFor(chain rules.ChainHeaderReader, e *NonTransactionalEpochR
 		panic(err)
 	}
 	if transitionProof == nil {
+		// A simulation can run on a node that never executed the AuRa blocks, so it has no epoch data.
+		if e.epochs != nil {
+			return transition, false
+		}
 		panic("genesis epoch transition must already be set")
 	}
 	return EpochTransition{BlockNumber: num, BlockHash: hash, ProofRlp: transitionProof}, true
@@ -333,6 +337,23 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 	}
 	c.e.readonly = true
 	return c, nil
+}
+
+// ForSimulation returns a copy of the engine for one simulated chain, with its own finality state and epoch writes
+// kept in memory. The copy shares the database, so it must not be closed.
+func (c *AuRa) ForSimulation() rules.Engine {
+	sim := &AuRa{
+		e:                  c.e.withMemoryWrites(),
+		exitCh:             c.exitCh,
+		step:               PermissionedStep{inner: c.step.inner},
+		cfg:                c.cfg,
+		receivedStepHashes: c.receivedStepHashes,
+		EmptyStepsSet:      c.EmptyStepsSet,
+		EpochManager:       NewEpochManager(),
+		db:                 c.db,
+	}
+	sim.certifier.Store(c.certifier.Load())
+	return sim
 }
 
 // A helper accumulator function mapping a step duration and a step duration transition timestamp

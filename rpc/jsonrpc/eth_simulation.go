@@ -360,6 +360,9 @@ func newSimulator(
 	if gasCap == 0 {
 		gasCap = math.MaxUint64 / 2
 	}
+	if e, ok := engine.(interface{ ForSimulation() protocolrules.Engine }); ok {
+		engine = e.ForSimulation()
+	}
 	// The gas budget is intentionally shared across all simulated blocks (similar to eth_call's
 	// gas cap). Each call takes its receipt gas off it. Per-block gas limits are enforced
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
@@ -939,7 +942,7 @@ func (s *simulator) simulateBlock(
 		return systemCallCustom(contract, data, endState, header, false)
 	}
 	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
-		receiptList, withdrawals, nil, systemCall, nil, s.logger)
+		receiptList, withdrawals, chainReader, systemCall, nil, s.logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1203,8 +1206,8 @@ func (s *simulator) simulateCall(
 	return &callResult, txn, receipt, nil
 }
 
-// simulatedChainReader lets block initialization read the timestamp of a parent
-// built earlier in the same simulation, even when it exists only in memory.
+// simulatedChainReader lets the rules engine read a parent built earlier in the
+// same simulation, even when it exists only in memory.
 type simulatedChainReader struct {
 	*consensuschain.Reader
 	parent *types.Header
@@ -1215,6 +1218,13 @@ func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types
 		return parent
 	}
 	return s.Reader.GetHeader(hash, number)
+}
+
+func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
+	if s.parent.Hash() == hash {
+		return s.parent
+	}
+	return s.Reader.GetHeaderByHash(hash)
 }
 
 type simulatedCanonicalReader struct {
