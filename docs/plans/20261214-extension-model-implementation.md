@@ -71,6 +71,10 @@ advertise what they hold.
 
 Everything else needs this, so it goes first.
 
+**Landed** as `dab5d2f721`, at level **partial**: the record carries all three horizons but only
+`advertise` is consulted, and `Progress` has no Go counterpart yet, so the two progress rules stay
+unclaimed. `hold` waits on S4, which is where `prune` becomes the horizon's source.
+
 ### S2 — The read answer
 
 A read of a role the node does not hold must not return "no value" with a nil error. A sentinel
@@ -85,6 +89,11 @@ relies on the quiet behaviour; check it rather than assume.
   defaults to disabled and nothing turns it on outside the custom-trace stage.
 - **Claims**: `a_disposition_never_answers_absent`, and extends the **partial**
   `unreachability_never_answers_absent` row from the flow layer to the read path.
+
+**Landed** as `f8a49249ec`. The conversion view was not the caller that mattered: the write
+prologue was. `Enabled=false` discards a domain at flush rather than at the memory batch, so a
+write to an unheld role still serves in-batch readers, and the get-before-put had to resolve the
+sentinel as "no previous value" instead of refusing. See TODO 1.
 
 ### S3 — The advertise gate and the declared attestation
 
@@ -151,6 +160,21 @@ this is where it gets written.
 A log query answered from the index extension on a node configured for it, and reported unreadable
 rather than empty on a node that is not. Otto consumes rather than contributes, so S1 to S3 have to
 be on the reference branch before it can be exercised.
+
+## TODO — concessions to the current factoring
+
+Where a step cannot follow the spec, or follows it sub-optimally, because of a boundary that is
+being settled elsewhere, it is recorded here rather than argued in the code. These are not
+defects to fix in this track.
+
+1. **A write to an unheld role still lands in the memory batch, and the write prologue reads an
+   unreadable answer as "no previous value".** `SharedDomains.resolvePrevVal` handles
+   `kv.ErrDomainUnreadable` locally instead of refusing. Spec-wise an unheld role should not be
+   written at all, so this is a deviation: the decision "is this role held" sits on the storage
+   side while the write originates on the execution side, and there is no predicate across that
+   boundary to ask. The execution/storage boundary is unstable and under review on a parallel
+   track (internal node composition); this is left as it is until that lands. Deferring it costs
+   nothing here — the discarded write is invisible past the batch either way.
 
 ## Scope boundaries
 
