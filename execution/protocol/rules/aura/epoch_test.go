@@ -24,6 +24,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestEpochReaderWithMemoryWrites(t *testing.T) {
@@ -66,4 +68,43 @@ func TestEpochReaderWithMemoryWrites(t *testing.T) {
 	requireFind(t, mem, 2, common.Hash{2})
 	requireFind(t, mem, 4, common.Hash{4})
 	requireFind(t, mem, 9, common.Hash{5})
+}
+
+// TestCheckEpochData walks a node's epoch store through the Gnosis validator sets: a list from genesis, then
+// validator contracts from blocks 1300 and 9186425.
+func TestCheckEpochData(t *testing.T) {
+	node, err := NewAuRa(chainspec.Gnosis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, err)
+	check := func(parent uint64) error { return node.ForSimulation().(*AuRa).checkEpochData(parent) }
+	require.ErrorIs(t, check(1), errNoEpochData)
+
+	// The genesis epoch alone, which an RPC call on block 1 also stores, covers the list but not a contract.
+	require.NoError(t, node.e.PutEpoch(common.Hash{}, 0, []byte{0}))
+	require.NoError(t, check(1299))
+	require.ErrorIs(t, check(1300), errNoEpochData)
+
+	// The first block of a contract stores a pending epoch: one at another number does not count, the copy's own and
+	// the stored one do.
+	require.NoError(t, node.e.PutPendingEpoch(common.Hash{1}, 1301, []byte{1}))
+	require.ErrorIs(t, check(1300), errNoEpochData)
+	sim := node.ForSimulation().(*AuRa)
+	require.NoError(t, sim.e.PutPendingEpoch(common.Hash{2}, 1300, []byte{2}))
+	require.NoError(t, sim.checkEpochData(1300))
+	require.NoError(t, node.e.PutPendingEpoch(common.Hash{3}, 1300, []byte{3}))
+	require.NoError(t, check(1300))
+
+	// It covers the contract until the next one starts.
+	require.NoError(t, check(9186424))
+	require.ErrorIs(t, check(9186425), errNoEpochData)
+
+	// A contract from genesis has no pending epoch, as genesis is never finalized, so the genesis epoch is enough.
+	spec := *chainspec.Gnosis.Config.Aura
+	validators := *spec.Validators
+	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: spec.Validators.Multi[1300]}
+	spec.Validators = &validators
+	fromGenesis, err := NewAuRa(&spec, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, err)
+	require.ErrorIs(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5), errNoEpochData)
+	require.NoError(t, fromGenesis.e.PutEpoch(common.Hash{}, 0, []byte{0}))
+	require.NoError(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5))
 }

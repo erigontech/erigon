@@ -1161,6 +1161,20 @@ func ReadPendingEpoch(tx kv.Tx, blockNum uint64, blockHash common.Hash) (transit
 	return tx.GetOne(kv.PendingEpoch, k)
 }
 
+// HasPendingEpochAt reports whether a pending epoch is stored at blockNum on any branch.
+func HasPendingEpochAt(tx kv.Tx, blockNum uint64) (bool, error) {
+	c, err := tx.Cursor(kv.PendingEpoch)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	k, _, err := c.Seek(hexutil.EncodeTs(blockNum))
+	if err != nil {
+		return false, err
+	}
+	return k != nil && binary.BigEndian.Uint64(k) == blockNum, nil
+}
+
 func WritePendingEpoch(tx kv.RwTx, blockNum uint64, blockHash common.Hash, transitionProof []byte) (err error) {
 	k := make([]byte, 8+32)
 	binary.BigEndian.PutUint64(k, blockNum)

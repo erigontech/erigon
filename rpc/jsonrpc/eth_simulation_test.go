@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func TestCheckStorageReplacementsBoundsTheRequest(t *testing.T) {
@@ -1644,6 +1645,67 @@ func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 2)
 	_, err = simulate(newEngine())
+	require.ErrorContains(t, err, "no AuRa epoch data")
+}
+
+// TestSimulateV1AuRaWithoutEpochDataAfterTrace finalizes a validator set change in block 2, so block 3 starts with
+// finalizeChange, which here writes a storage slot. A node without epoch data must keep failing after trace_block(1)
+// stores the genesis epoch, since that epoch alone does not cover the change.
+func TestSimulateV1AuRaWithoutEpochDataAfterTrace(t *testing.T) {
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	auraCfg := *genesis.Config.Aura
+	validators := *auraCfg.Validators
+	contract, validator := common.Address{0xaa}, common.Address(validators.Multi[0].List[0])
+	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: auraCfg.Validators.Multi[0], 2: {SafeContract: &contract}}
+	auraCfg.Validators = &validators
+	genesis.Config.Aura = &auraCfg
+	// b := calldata[0]; sstore(b + number, b == 0x75); return abi.encode([validator])
+	code := hexutil.MustDecode("0x6000356000" + "1a" + "80607514" + "90430155" + "6020600052" + "6001602052" + "73" + validator.Hex()[2:] + "604052" + "60606000f3")
+	genesis.Alloc[contract] = types.GenesisAccount{Code: code}
+
+	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
+	require.NoError(t, err)
+	newEngine := func() *aura.AuRa {
+		engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+		require.NoError(t, err)
+		return engine
+	}
+	engine := newEngine()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(engine)))
+	simulate := func(engine *aura.AuRa, base uint64) (SimulationResult, error) {
+		api := newBaseApiForTest(m)
+		api._engine = merge.New(engine)
+		return newEthApiForTest(api, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+			{BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &validator}},
+		}}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base)))
+	}
+	parent := genesisBlock.Header()
+	for range 2 {
+		header := builder.MakeEmptyHeader(parent, genesis.Config, parent.Time+5, nil)
+		header.Coinbase = validator
+		result, err := simulate(engine, parent.Number.Uint64())
+		require.NoError(t, err)
+		header.Root = result[0].StateRoot
+		header.UncleHash, header.TxHash, header.ReceiptHash = empty.UncleHash, empty.RootHash, empty.RootHash
+		header.Difficulty = engine.CalcDifficulty(nil, header.Time, 0, parent.Difficulty, 0, parent.Hash(), parent.UncleHash, parent.AuRaStep)
+		block := types.NewBlockWithHeader(header, nil)
+		require.NoError(t, m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{block}, Receipts: make([]types.Receipts, 1), TopBlock: block}))
+		parent = header
+	}
+
+	_, err = simulate(engine, 2)
+	require.NoError(t, err)
+
+	snapshotNode := newEngine()
+	_, err = simulate(snapshotNode, 2)
+	require.ErrorContains(t, err, "no AuRa epoch data")
+
+	base := newBaseApiForTest(m)
+	base._engine = merge.New(snapshotNode)
+	_, err = NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 1, nil)
+	require.NoError(t, err)
+	_, err = simulate(snapshotNode, 2)
 	require.ErrorContains(t, err, "no AuRa epoch data")
 }
 

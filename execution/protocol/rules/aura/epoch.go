@@ -91,6 +91,19 @@ func (cr *NonTransactionalEpochReader) PutPendingEpoch(hash common.Hash, number 
 	})
 }
 
+// hasPendingEpochAt reports whether a pending epoch is stored at number on any branch.
+func (cr *NonTransactionalEpochReader) hasPendingEpochAt(number uint64) (has bool, err error) {
+	for k := range cr.pendingEpochs {
+		if k.number == number {
+			return true, nil
+		}
+	}
+	return has, cr.db.View(context.Background(), func(tx kv.Tx) error {
+		has, err = rawdb.HasPendingEpochAt(tx, number)
+		return err
+	})
+}
+
 func (cr *NonTransactionalEpochReader) FindBeforeOrEqualNumber(number uint64) (blockNum uint64, blockHash common.Hash, transitionProof []byte, err error) {
 	if err := cr.db.View(context.Background(), func(tx kv.Tx) (err error) {
 		blockNum, blockHash, transitionProof, err = rawdb.FindEpochBeforeOrEqualNumber(tx, number)

@@ -47,6 +47,8 @@ import (
 
 var DEBUG_LOG_FROM = uint64(dbg.EnvInt("AURA_DEBUG_FROM", 999_999_999))
 
+var errNoEpochData = errors.New("no AuRa epoch data: the node did not execute the AuRa blocks")
+
 /*
 Not implemented features from OS:
  - two_thirds_majority_transition - because no chains in OE where this is != MaxUint64 - means 1/2 majority used everywhere
@@ -704,12 +706,8 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 	// A simulation copy can run on a node that took the AuRa blocks from snapshots and so has no epoch data. Without it
 	// the copy cannot tell whether a validator set change starts at this block, so it fails instead of guessing.
 	if c.e.epochs != nil {
-		_, _, proof, err := c.e.FindBeforeOrEqualNumber(blockNum - 1)
-		if err != nil {
+		if err := c.checkEpochData(blockNum - 1); err != nil {
 			return err
-		}
-		if proof == nil {
-			return errors.New("no AuRa epoch data: the node did not execute the AuRa blocks")
 		}
 	}
 
@@ -734,6 +732,31 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 		return err
 	}
 	// check_and_lock_block -> check_epoch_end_signal END (before enact)
+	return nil
+}
+
+// checkEpochData returns an error when the epoch store cannot be trusted up to parent: it has no epoch, or it misses
+// the pending epoch that executing the first block of the latest contract validator set stores. A node that took the
+// blocks from snapshots can still have the genesis epoch, which an RPC call on block 1 stores.
+func (c *AuRa) checkEpochData(parent uint64) error {
+	_, _, proof, err := c.e.FindBeforeOrEqualNumber(parent)
+	if err != nil {
+		return err
+	}
+	if proof == nil {
+		return errNoEpochData
+	}
+	start, ok := lastContractSetStart(c.cfg.Validators, parent)
+	if !ok {
+		return nil
+	}
+	pending, err := c.e.hasPendingEpochAt(start)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return errNoEpochData
+	}
 	return nil
 }
 

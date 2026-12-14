@@ -279,6 +279,21 @@ func (s *Multi) correctSetByNumber(parentNumber uint64) (uint64, ValidatorSet) {
 	panic("constructor validation ensures that there is at least one validator set for block 0; block 0 is less than any uint; qed")
 }
 
+// lastContractSetStart returns the block after genesis at which the latest validator set up to parent that is not a
+// fixed list started, if any. Genesis is never finalized, so a set that starts there has no pending epoch.
+func lastContractSetStart(validators ValidatorSet, parent uint64) (uint64, bool) {
+	multi, ok := validators.(*Multi)
+	if !ok {
+		return 0, false
+	}
+	for _, entry := range slices.Backward(multi.sorted) {
+		if _, list := entry.set.(*SimpleList); entry.num > 0 && entry.num <= parent && !list {
+			return entry.num, true
+		}
+	}
+	return 0, false
+}
+
 func (s *Multi) get(num uint64) (firstInEpoch bool, set ValidatorSet) {
 	block, set := s.correctSetByNumber(num)
 	firstInEpoch = block == num
