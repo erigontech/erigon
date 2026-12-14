@@ -54,6 +54,9 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	body := limitedRequestBody(w, r, maxBytes)
 	dec := json.NewDecoder(body)
 	first, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected end of JSON input")
+	}
 	if err != nil {
 		return nil, err
 	}
