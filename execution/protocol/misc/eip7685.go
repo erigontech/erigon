@@ -28,19 +28,19 @@ import (
 
 func dequeueRequests(
 	syscall rules.SystemCall, state *state.TransactionState, addr accounts.Address,
-	requestType byte, eip int, addressLabel string,
+	requestType byte, eip int,
 ) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(addr)
 	if err != nil {
 		return nil, err
 	}
 	if codeSize == 0 {
-		return nil, fmt.Errorf("[EIP-%d] Syscall failure: Empty Code at %s%x", eip, addressLabel, addr)
+		return nil, fmt.Errorf("[EIP-%d] Syscall failure: Empty Code at %x", eip, addr)
 	}
 
 	data, err := syscall(addr, nil)
 	if err != nil {
-		return nil, fmt.Errorf("[EIP-%d] Unprecedented Syscall failure: %s%x error=%s", eip, addressLabel, addr, err.Error())
+		return nil, fmt.Errorf("[EIP-%d] Unprecedented Syscall failure: %x error=%s", eip, addr, err.Error())
 	}
 	if len(data) == 0 {
 		return nil, nil

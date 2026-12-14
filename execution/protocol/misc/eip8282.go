@@ -41,10 +41,10 @@ var BuilderExitRequestCode = common.FromHex(
 
 // https://eips.ethereum.org/EIPS/eip-8282
 func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.TransactionState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
-	return dequeueRequests(syscall, state, builderDepositAddress, types.BuilderDepositRequestType, 8282, "BuilderDepositAddress=")
+	return dequeueRequests(syscall, state, builderDepositAddress, types.BuilderDepositRequestType, 8282)
 }
 
 // https://eips.ethereum.org/EIPS/eip-8282
 func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.TransactionState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
-	return dequeueRequests(syscall, state, builderExitAddress, types.BuilderExitRequestType, 8282, "BuilderExitAddress=")
+	return dequeueRequests(syscall, state, builderExitAddress, types.BuilderExitRequestType, 8282)
 }
