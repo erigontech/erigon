@@ -327,6 +327,21 @@ func TestTopLevelPrecompileOutputSurvivesLaterEntriesInOneTx(t *testing.T) {
 	require.Equal(t, want[:], first)
 }
 
+func TestRunAfterTopLevelPrecompileKeepsItsOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	prepareTx(evm, ts, addr)
+	gas := mdgas.MdGas{Execution: 100_000}
+	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte("one"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	_, _, _, err = evm.Run(Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}, gas, nil, false)
+	require.NoError(t, err)
+	want := sha256.Sum256([]byte("one"))
+	require.Equal(t, want[:], first)
+}
+
 func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()

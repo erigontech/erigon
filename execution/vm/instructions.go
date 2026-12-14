@@ -1421,7 +1421,9 @@ func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
 		return nil
 	}
 	if depth == 1 {
-		return evm.txOutput
+		buf := evm.txOutput
+		evm.txOutput = nil // the caller of the top-level frame keeps this output
+		return buf
 	}
 	if depth >= len(evm.outputs) || size > maxKeptCallOutput {
 		return nil

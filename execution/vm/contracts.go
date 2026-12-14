@@ -473,10 +473,6 @@ func (c *dataCopy) Run(in []byte) ([]byte, error) {
 	return bytes.Clone(in), nil
 }
 
-func (c *dataCopy) RunAppend(dst, in []byte) ([]byte, error) {
-	return append(dst, in...), nil
-}
-
 func (c *dataCopy) Name() string {
 	return "ID"
 }

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/holiman/uint256"
 
@@ -49,12 +50,19 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	appender, ok := p.(outputAppender)
-	if _, stateful := p.(StatefulPrecompiledContract); !ok || stateful || len(input) == 0 {
+	_, identity := p.(*dataCopy)
+	var appender outputAppender
+	if !identity {
+		if _, stateful := p.(StatefulPrecompiledContract); !stateful {
+			appender, _ = p.(outputAppender)
+		}
+	}
+	if !identity && appender == nil || len(input) == 0 {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
-	if buf == nil {
+	// A top-level input can be a slice of the previous transaction's output, which is this buffer.
+	if buf == nil || evm.depth == 0 && overlaps(input, (*buf)[:cap(*buf)]) {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	gasCost := p.RequiredGas(input)
@@ -66,11 +74,23 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
+	if identity {
+		*buf = append((*buf)[:0], input...)
+		return slices.Clip(*buf), remaining, nil
+	}
 	out, err := appender.RunAppend((*buf)[:0], input)
 	if err == nil && (evm.depth == 0 || uint64(len(out)) <= maxKeptCallOutput) {
 		*buf = out
 	}
 	return slices.Clip(out), remaining, err
+}
+
+func overlaps(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart, bStart := uintptr(unsafe.Pointer(unsafe.SliceData(a))), uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return aStart < bStart+uintptr(len(b)) && bStart < aStart+uintptr(len(a))
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
