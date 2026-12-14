@@ -621,68 +621,51 @@ func (t *dataColumnSidecarTestSuite) expectRelayOnNewGossipMock(service *dataCol
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsRetriedAfterTheRelayQueueWasFull() {
-	_, counts, stored, gossip := t.setupDeferred()
-	service := NewDataColumnSidecarService(t.T().Context(), t.beaconConfig, t.mockEthClock, t.mockForkChoice, t.mockSyncedData,
-		t.mockColumnSidecarStorage, t.emitters, gossip).(*dataColumnSidecarService)
-	service.pendingGloasSidecars.stopAndWait()
-	defer service.pendingGloasRelays.stopAndWait()
+	service, counts, stored, gossip := t.setupDeferred()
 	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
-	admitted := make(chan struct{})
+	unimported := deferredCandidate(0, otherBlockRoot, 2, true)
+	digest := common.Bytes4{1, 2, 3, 4}
+	t.mockEthClock.EXPECT().ComputeForkDigest(sidecar.Slot/testSlotsPerEpoch).Return(digest, nil).Times(2)
+	results := []error{gossipmgr.ErrPublishQueueFull, gossipmgr.ErrPublishQueueFull, nil}
 	var deadlines []time.Time
-	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4}).Times(2).DoAndReturn(
+	t.expectRelay(gossip, sidecar, digest).Times(len(results)).DoAndReturn(
 		func(_ common.Bytes4, _ string, _ []byte, deadline time.Time, _ ...any) error {
 			deadlines = append(deadlines, deadline)
-			if len(deadlines) == 1 {
-				return gossipmgr.ErrPublishQueueFull
-			}
-			close(admitted)
-			return nil
-		})
-	t.admit(service, peerN(1), sidecar)
-
-	service.pendingGloasSidecars.processPending(t.T().Context())
-
-	select {
-	case <-admitted:
-	case <-time.After(5 * time.Second):
-		t.FailNow("the relay rejected by a full relay queue was not retried")
-	}
-	t.Equal(deadlines[0], deadlines[1])
-	t.Equal(1, counts.kzg)
-	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
-}
-
-func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsKeptOnlyWhileTheRelayQueueIsFull() {
-	service, _, _, gossip := t.setupDeferred()
-	sent := deferredCandidate(0, testBlockRoot, 1, true)
-	t.expectRelay(gossip, sent, common.Bytes4{1, 2, 3, 4})
-	service.relayDeferredSidecar(sent)
-	t.Zero(service.pendingGloasRelays.count.Load())
-
-	full := deferredCandidate(1, testBlockRoot, 2, true)
-	results := []error{gossipmgr.ErrPublishQueueFull, gossipmgr.ErrPublishQueueFull, nil}
-	t.expectRelay(gossip, full, common.Bytes4{1, 2, 3, 4}).Times(len(results)).DoAndReturn(
-		func(common.Bytes4, string, []byte, time.Time, ...any) error {
 			err := results[0]
 			results = results[1:]
 			return err
 		})
-	service.relayDeferredSidecar(full)
-	service.pendingGloasRelays.processPending(t.T().Context())
-	t.Equal(int32(1), service.pendingGloasRelays.count.Load())
-	service.pendingGloasRelays.processPending(t.T().Context())
-	t.Zero(service.pendingGloasRelays.count.Load())
+	t.admit(service, peerN(1), sidecar)
+	t.admit(service, peerN(1), unimported)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().True(t.isQueued(service, sidecar))
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.True(t.isQueued(service, sidecar))
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.False(t.isQueued(service, sidecar))
+	t.Equal([]time.Time{deadlines[0], deadlines[0], deadlines[0]}, deadlines)
+	t.Equal(1, counts.kzg)
+	t.Len(*stored, 1)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarWaitsWhileTheRelayRetryQueueIsFull() {
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredWhileItsRelayWaits() {
 	service, counts, stored, gossip := t.setupDeferred()
-	service.pendingGloasRelays.capacity = 1
+	digest := common.Bytes4{1, 2, 3, 4}
+	t.mockEthClock.EXPECT().ComputeForkDigest(testSlot/testSlotsPerEpoch).Return(digest, nil)
 	full := true
+	attempts := 0
 	var admitted []string
 	for i := range uint64(2) {
 		sidecar := deferredCandidate(i, testBlockRoot, int(i)+1, true)
-		t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4}).AnyTimes().DoAndReturn(
+		t.expectRelay(gossip, sidecar, digest).AnyTimes().DoAndReturn(
 			func(_ common.Bytes4, topic string, _ []byte, _ time.Time, _ ...any) error {
+				attempts++
 				if full {
 					return gossipmgr.ErrPublishQueueFull
 				}
@@ -693,11 +676,13 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarWaitsWhileTheRelayR
 	}
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
-	full = false
-	service.pendingGloasRelays.processPending(t.T().Context())
-	service.pendingGloasSidecars.processPending(t.T().Context())
-
-	t.ElementsMatch([]string{gossipnames.TopicNameDataColumnSidecar(0), gossipnames.TopicNameDataColumnSidecar(1)}, admitted)
 	t.Equal(2, counts.kzg)
 	t.Len(*stored, 2)
+	t.Equal(1, attempts)
+
+	full = false
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.ElementsMatch([]string{gossipnames.TopicNameDataColumnSidecar(0), gossipnames.TopicNameDataColumnSidecar(1)}, admitted)
+	t.Equal(2, counts.kzg)
+	t.Zero(service.pendingGloasSidecars.count.Load())
 }
