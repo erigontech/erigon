@@ -84,3 +84,19 @@ func TestAMovedClaimIsReportedWithoutFailing(t *testing.T) {
 	require.Len(t, advisory, 1, "and the old site's departure is worth reading")
 	require.Contains(t, advisory[0], "Demo.rule")
 }
+
+// The table is the structure: a row naming a rule is a claim, while a
+// `// spec:` comment beside the code is advisory. A backlog built from the
+// comments alone lists work that is already done, and a backlog nobody trusts
+// is not a backlog - which matters over a year of carrying one.
+func TestTheBacklogExcludesWhatTheTableAlreadyClaims(t *testing.T) {
+	t.Parallel()
+
+	rep := Report{Rules: []string{"Demo.rule", "Demo.other"}, Untagged: []string{"Demo.rule", "Demo.other"}}
+	claims := []Claim{{File: "x.go", Decl: "Good", Rules: []string{"Demo.rule"}}}
+
+	list := TodoList(rep, claims)
+	require.NotContains(t, list, "Demo.rule", "a rule the table claims is not outstanding")
+	require.Contains(t, list, "Demo.other")
+	require.Contains(t, list, "1 of 2 rules are claimed", "and the count follows the same reckoning")
+}

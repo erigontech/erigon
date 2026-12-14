@@ -60,7 +60,12 @@ which is a visible edit to a Lean file rather than a silent one to a table.
 
 ## An unclaimed rule is an output, not only a shortfall
 
-Read as a backlog, `TODO.md` is a count of work owed. But a rule holds as a
+`TODO.md` counts a rule outstanding only when **neither** structure claims it:
+no row in the table, and no `// spec:` comment. The row is the claim and the
+comment is the note beside the code, so counting the comments alone listed 61
+rules that already had rows.
+
+Read as a backlog, that count is work owed. But a rule holds as a
 statement of intended behaviour whether or not any code satisfies it, so the
 list is also something to hand out: a rule can be given to a track that is not
 this one as its requirement. The spec reaching the code late is a property of

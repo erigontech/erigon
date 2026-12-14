@@ -174,7 +174,11 @@ func TestTheCheckedInTodoListIsCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("audit: %v", err)
 	}
-	want := TodoList(rep)
+	claims, _, err := TableClaims(root, nil)
+	if err != nil {
+		t.Fatalf("table claims: %v", err)
+	}
+	want := TodoList(rep, claims)
 
 	path := filepath.Join(root, "spec", "lean", "TODO.md")
 	got, err := os.ReadFile(path)

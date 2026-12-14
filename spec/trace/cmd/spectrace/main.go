@@ -87,7 +87,7 @@ func main() {
 		fail(err)
 	}
 
-	fmt.Printf("rules %d  claimed %d  untagged %d\n", len(rep.Rules), len(claims), len(rep.Untagged))
+	fmt.Printf("rules %d  claims %d  outstanding %d\n", len(rep.Rules), len(claims), len(trace.Outstanding(rep, claims)))
 	for _, c := range claims {
 		fmt.Printf("  %-64s %s %s\n", c.File+" "+c.Decl, c.Hash, evidence(c.Evidence))
 	}
@@ -122,10 +122,10 @@ func main() {
 	}
 
 	if *todo != "" {
-		if err := os.WriteFile(*todo, []byte(trace.TodoList(rep)), 0o644); err != nil {
+		if err := os.WriteFile(*todo, []byte(trace.TodoList(rep, claims)), 0o644); err != nil {
 			fail(err)
 		}
-		fmt.Printf("\nwrote %d unclaimed rules to %s\n", len(rep.Untagged), *todo)
+		fmt.Printf("\nwrote %d outstanding rules to %s\n", len(trace.Outstanding(rep, claims)), *todo)
 	}
 
 	if *record {
