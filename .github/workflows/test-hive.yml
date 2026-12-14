@@ -95,6 +95,16 @@ jobs:
             exit 1
           fi
 
+      - name: Set the gas cap the rpc-compat fixtures were recorded with
+        if: ${{ matrix.sim == 'ethereum/rpc-compat' }}
+        run: |
+          script=hive/clients/erigon/erigon.sh
+          sed -i 's|^FLAGS="$FLAGS --ws --ws.port=8546"$|FLAGS="$FLAGS --ws --ws.port=8546 --rpc.gascap=50000000"|' "$script"
+          if ! grep -Fxq 'FLAGS="$FLAGS --ws --ws.port=8546 --rpc.gascap=50000000"' "$script"; then
+            echo "Error: failed to set the RPC gas cap in hive's erigon.sh"
+            exit 1
+          fi
+
       - name: Setup go env and cache
         uses: actions/setup-go@v7
         with:
@@ -160,12 +170,6 @@ jobs:
           if ! grep -q "^ARG baseimage=hive/erigon$" clients/erigon/Dockerfile \
              || ! grep -q "^ARG tag=cilocal$" clients/erigon/Dockerfile; then
             echo "ERROR: failed to repoint hive's erigon client Dockerfile at hive/erigon:cilocal"
-            exit 1
-          fi
-          # The rpc-compat fixtures were recorded with a 50M gas cap.
-          sed -i 's|^\(FLAGS="$FLAGS --ws --ws.port=8546\)"$|\1 --rpc.gascap=50000000"|' clients/erigon/erigon.sh
-          if ! grep -q -- "--rpc.gascap=50000000" clients/erigon/erigon.sh; then
-            echo "ERROR: failed to set the RPC gas cap in hive's erigon.sh"
             exit 1
           fi
           # Pin the execution-apis ref used by the rpc-compat simulator so that
