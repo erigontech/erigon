@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 // jumpdestCodes returns two codes with a random tail after STOP, which keeps the process-global
@@ -126,4 +127,37 @@ func TestJumpDestCacheDelegateRedeployed(t *testing.T) {
 
 	require.NoError(t, callCode(t, cfg, delegate, newCode.Bytes),
 		"the redeployed delegate's code must not use the JUMPDEST analysis of its old code")
+}
+
+func TestJumpDestCacheMismatchedCodeHash(t *testing.T) {
+	t.Parallel()
+	callee := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	for name, call := range map[string]*program.Program{
+		"top-level":    nil,
+		"CALL":         program.New().Call(nil, callee.Value(), 0, 0, 0, 0, 0),
+		"CALLCODE":     program.New().CallCode(nil, callee.Value(), 0, 0, 0, 0, 0),
+		"DELEGATECALL": program.New().DelegateCall(nil, callee.Value(), 0, 0, 0, 0),
+		"STATICCALL":   program.New().StaticCall(nil, callee.Value(), 0, 0, 0, 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			owner, running := jumpdestCodes()
+			vmap := state.NewVersionMap(nil)
+			deployVersioned(vmap, callee, accounts.Code{Hash: owner.Hash, Bytes: running.Bytes}, state.Version{TxIndex: 0})
+			ts := state.NewWithVersionMap(state.NewNoopReader(), vmap).WithTxContext(1, 1)
+			defer ts.Close()
+			cfg := &Config{ChainConfig: chain.TestChainOsakaConfig, GasLimit: 100_000, State: ts}
+			if call == nil {
+				_, _, err := Call(callee, nil, cfg)
+				require.NoError(t, err)
+			} else {
+				ret, _, err := Execute(call.Push0().Op(vm.MSTORE).Return(31, 1).Bytes(), nil, cfg)
+				require.NoError(t, err)
+				require.Equal(t, []byte{1}, ret, "the nested call must succeed")
+			}
+
+			require.NoError(t, callCode(t, cfg.ChainConfig, callee, owner.Bytes),
+				"the original code must still use its own jump destinations")
+		})
+	}
 }

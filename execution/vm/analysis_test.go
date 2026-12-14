@@ -206,6 +206,8 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 			t.Cleanup(tx.Close)
 			code, err := tx.ResolveCode(addr, false)
 			require.NoError(t, err)
+			require.Equal(t, original.Hash, code.Hash)
+			require.Equal(t, next.Bytes, code.Bytes)
 
 			// A cold cache builds the bitmap from the new bytes. A warm cache uses
 			// the bitmap for the old hash. Validation discards this attempt, so either

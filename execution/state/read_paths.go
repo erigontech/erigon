@@ -54,10 +54,9 @@ func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accou
 	return res, nil
 }
 
-// originCodeDirect reads code from the backing state without loading a stateObject.
-// During parallel execution, that state can include writes from earlier transactions
-// in the same block. A contract created by this transaction has empty origin code
-// even if a previous contract at the same address had code.
+// originCodeDirect reads an account's pre-block origin code bytes straight from the
+// state reader, no stateObject. A contract this tx created has no code until SetCode
+// runs, so it reads empty rather than a prior incarnation's bytes.
 func (ts *TransactionState) originCodeDirect(addr accounts.Address) (accounts.Code, error) {
 	if cc, ok := ts.ownCreateContract(addr); ok && cc {
 		return accounts.EmptyCode, nil
@@ -85,9 +84,11 @@ func (ts *TransactionState) originCodeDirect(addr accounts.Address) (accounts.Co
 	return accounts.Code{Hash: codeHash, Bytes: code}, err
 }
 
-// codeSeed returns the code visible at addr before a write. It uses this
-// transaction's own write first, then earlier writes in the version map,
-// then the backing state.
+// codeSeed returns the code this tx sees at addr: its own Code write if any, else the
+// version-map value below txIndex, else the pre-block value. Its own write is returned
+// without recording a read; a value from a lower tx or the committed state is resolved
+// through the tracked code reader, so the comparison SetCode makes against it is covered
+// by an OCC read and resolves estimate cells like a normal read.
 func (ts *TransactionState) codeSeed(addr accounts.Address, currentHash accounts.CodeHash) (accounts.Code, error) {
 	if _, isDirty := ts.journal.dirties[addr]; isDirty {
 		if vw, ok := ts.writes.GetCode(addr); ok {
@@ -97,9 +98,10 @@ func (ts *TransactionState) codeSeed(addr accounts.Address, currentHash accounts
 	if currentHash == accounts.EmptyCodeHash {
 		return accounts.Code{Hash: accounts.EmptyCodeHash}, nil
 	}
-	// SetCode compares both the hash and the bytes before skipping an unchanged
-	// write. A tracked read records dependencies on in-flight writes and lets
-	// validation detect when an earlier transaction withdraws its write.
+	// An earlier tx in this block may have installed the code; its bytes live in the
+	// version map, not the pre-block origin. Reading it untracked lets a withdrawal of
+	// that earlier write validate stale, and drops the bytes that distinguish an
+	// identical SetCode from a real change — so resolve through the tracked reader.
 	code, _, _, err := readCode(ts, addr)
 	if err != nil {
 		return accounts.Code{}, err
@@ -107,9 +109,9 @@ func (ts *TransactionState) codeSeed(addr accounts.Address, currentHash accounts
 	return code, nil
 }
 
-// originCodeHash returns the code hash from the backing account record without
-// recording an OCC read. It returns EmptyCodeHash for a missing account or one
-// with no code.
+// originCodeHash returns the pre-block origin code hash from the state reader
+// (normalised to EmptyCodeHash for an absent or code-less account), without
+// recording an OCC read.
 func (ts *TransactionState) originCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	acc, err := ts.committedAccount(addr)
 	if err != nil {
@@ -121,9 +123,9 @@ func (ts *TransactionState) originCodeHash(addr accounts.Address) (accounts.Code
 	return acc.CodeHash, nil
 }
 
-// originCodeSizeDirect reads the code size without loading a stateObject.
-// On a cache miss it asks the backing state for the size because a witness
-// can supply the size without the bytecode.
+// originCodeSizeDirect reads an account's pre-block origin code size straight from the
+// state reader, no stateObject. Size-only for stateless-witness correctness (a witness
+// node carries the size but not the bytes).
 func (ts *TransactionState) originCodeSizeDirect(addr accounts.Address) (int, error) {
 	if cc, ok := ts.ownCreateContract(addr); ok && cc {
 		return 0, nil
@@ -1248,6 +1250,11 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	code, err := ts.originCodeDirect(addr)
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	// A write since the segment read can pair new bytes with the old hash.
+	// Rehash for jump bitmap reuse but keep the original version for validation.
+	if _, _, priorWrite := ts.blockState.ReadCode(addr, ts.txIndex); priorWrite {
+		code = accounts.NewCode(code.Bytes)
 	}
 	tr.Val = code
 	ts.reads.SetCode(addr, tr)

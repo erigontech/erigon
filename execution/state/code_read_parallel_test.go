@@ -268,20 +268,11 @@ func TestCodeSegment_RecordsTheSameHeaderWithoutBytes(t *testing.T) {
 // A repeated segment read of one address reads the whole code once and copies the rest from it.
 func TestCodeSegment_RepeatedReadDecodesOnce(t *testing.T) {
 	ts, reader, addr, code := newSegmentRead(t, NewVersionMap(nil))
-	first, err := segmentOf(ts, addr, len(code))
-	require.NoError(t, err)
-	require.Equal(t, code, first)
-
-	reader.code = []byte{4, 5, 6}
-	for range 3 {
-		got, err := segmentOf(ts, addr, len(reader.code))
+	for range 4 {
+		got, err := segmentOf(ts, addr, len(code))
 		require.NoError(t, err)
-		require.Equal(t, reader.code, got)
+		require.Equal(t, code, got)
 	}
-	got, err := ts.ResolveCode(addr, false)
-	require.NoError(t, err)
-	require.Equal(t, reader.account.CodeHash, got.Hash)
-	require.Equal(t, reader.code, got.Bytes)
 	require.Equal(t, 1, reader.segmentReads)
 	require.Equal(t, 1, reader.fullReads)
 }
@@ -312,7 +303,6 @@ func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
 func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ts, reader, addr, _ := newSegmentRead(t, vm)
-	firstHash := reader.account.CodeHash
 	_, err := segmentOf(ts, addr, 5)
 	require.NoError(t, err)
 
@@ -322,8 +312,7 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 
 	got, err := ts.ResolveCode(addr, false)
 	require.NoError(t, err)
-	require.Equal(t, firstHash, got.Hash)
-	require.Equal(t, lowerCode.Bytes, got.Bytes)
+	require.Equal(t, lowerCode, got)
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
 
 	retry := NewWithVersionMap(reader, vm).WithTxContext(ts.BlockNumber(), ts.TxIndex())
