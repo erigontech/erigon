@@ -35,13 +35,36 @@ So the lint this is heading for is two checks, not one: *is the rule
 implemented*, and *is the implementation reachable from a production entry
 point*. A rule whose Production entry column is empty is not covered.
 
+## A forward ratchet, not a replacement
+
+Full coverage is expected to take about a year, so for that whole period most
+rules will have no implementation. A check that treated that as a failure would
+be switched off in a week. This one is asymmetric instead:
+
+- **A rule no code claims is a TODO.** It costs nothing to carry and is never
+  fatal. The spec is meant to run ahead of the code.
+- **A rule that had a claim and no longer has one is refused.** Someone read
+  that rule against that code once; losing the reading with nothing recording
+  its absence is the failure the table exists to prevent.
+
+The unit is the rule, not the declaration. Which code carries a rule may change
+freely - a rename, a move, a better home - and `Drift` reports the departure for
+reading. Whether *any* code carries it may not: a rule losing its last claim is
+a **retraction**.
+
+`-record` is the step that enforces this, because the ledger is what a
+retraction would be measured against. Affirming a tree that dropped a rule would
+make the loss the new record and leave nothing to compare against afterwards, so
+recording refuses. Retracting on purpose means removing the rule from the spec,
+which is a visible edit to a Lean file rather than a silent one to a table.
+
 ## An unclaimed rule is an output, not only a shortfall
 
-`TODO.md` lists the rules no code claims. Read as a backlog that is a count of
-work owed, but a rule holds as a statement of intended behaviour whether or not
-any code satisfies it, so the list is also something to hand out: a rule can be
-given to a track that is not this one as its requirement. The spec reaching the
-code late is a property of the process, not a gap in it.
+Read as a backlog, `TODO.md` is a count of work owed. But a rule holds as a
+statement of intended behaviour whether or not any code satisfies it, so the
+list is also something to hand out: a rule can be given to a track that is not
+this one as its requirement. The spec reaching the code late is a property of
+the process, not a gap in it.
 
 That is what makes a recorded deviation cheap. Where a boundary under review
 elsewhere forces code that does not meet a rule, the entry names the rule, and

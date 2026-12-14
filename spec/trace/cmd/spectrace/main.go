@@ -27,7 +27,10 @@
 // - so a comment that moved or went is reported only under -tags.
 //
 // A rule no row names is a TODO, not a failure: the spec is meant to run ahead
-// of the code.
+// of the code, and on the current estimate will for about a year. The check is
+// a forward ratchet rather than a gate - what it refuses is a rule losing its
+// last claim, including under -record, which is the one step that could make
+// the loss the new record.
 //
 //	go test ./... -coverprofile=cover.out
 //	go run ./spec/trace/cmd/spectrace -cover cover.out
@@ -126,7 +129,7 @@ func main() {
 	}
 
 	if *record {
-		if err := trace.CanRecord(cov); err != nil {
+		if err := trace.CanRecord(cov, recorded, claims); err != nil {
 			fail(err)
 		}
 		body, marshalErr := trace.MarshalLedger(claims)

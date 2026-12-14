@@ -144,16 +144,21 @@ func unique(in []string) []string {
 	return out
 }
 
-// CanRecord reports whether there is anything to affirm. Recording says the
-// translations still hold, and the evidence beside each hash is most of what
-// that means; writing the ledger with nothing measured replaces every recorded
-// verdict with silence, which afterwards cannot be told from a claim no test
-// has ever reached.
-func CanRecord(cov Coverage) error {
+// CanRecord reports whether the ledger may be rewritten from the tree.
+//
+// Recording says the translations still hold, and the evidence beside each hash
+// is most of what that means; writing the ledger with nothing measured replaces
+// every recorded verdict with silence, which afterwards cannot be told from a
+// claim no test has ever reached.
+//
+// It is also the only step that can move the ratchet backwards, since the
+// ledger is what a retraction would be measured against. So a tree that drops a
+// rule the ledger holds is refused here rather than recorded as the new truth.
+func CanRecord(cov Coverage, recorded, current []Claim) error {
 	if len(cov) == 0 {
 		return errors.New("nothing was measured, so there is nothing to affirm: pass -cover with a profile, or -retest to run the tests")
 	}
-	return nil
+	return RetractionError(Retractions(recorded, current))
 }
 
 func MarshalLedger(claims []Claim) ([]byte, error) {
@@ -228,11 +233,21 @@ func Drift(recorded, current []Claim) (findings, advisory []string) {
 				where, listOrNone(c.Tags), listOrNone(old.Tags)))
 		}
 	}
+	claimedNow := rulesClaimed(current)
 	for key, c := range was {
-		if _, ok := now[key]; !ok {
-			findings = append(findings, fmt.Sprintf("%s: the ledger records %s as carrying %s, which the table no longer asserts",
-				c.File, c.Decl, strings.Join(c.Rules, ", ")))
+		if _, ok := now[key]; ok {
+			continue
 		}
+		// Which declaration carries a rule may change; whether any carries it
+		// may not. A departure that leaves every rule claimed elsewhere is the
+		// implementation moving, so it is read, not failed over.
+		if orphaned := unclaimed(c.Rules, claimedNow); len(orphaned) > 0 {
+			findings = append(findings, fmt.Sprintf("%s: the ledger records %s as carrying %s, which nothing claims now",
+				c.File, c.Decl, strings.Join(orphaned, ", ")))
+			continue
+		}
+		advisory = append(advisory, fmt.Sprintf("%s: %s no longer carries %s, which is claimed elsewhere",
+			c.File, c.Decl, strings.Join(c.Rules, ", ")))
 	}
 	sort.Strings(findings)
 	sort.Strings(advisory)

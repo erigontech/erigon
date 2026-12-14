@@ -157,7 +157,7 @@ func TestDriftReportsARecordTheTableDropped(t *testing.T) {
 
 	findings, _ := Drift([]Claim{{File: "x.go", Decl: "Good", Rules: []string{"Demo.rule"}, Hash: "h"}}, nil)
 	require.Len(t, findings, 1)
-	require.Contains(t, findings[0], "no longer asserts")
+	require.Contains(t, findings[0], "nothing claims now")
 }
 
 // A spec comment is advisory, so moving or deleting one is reported where it
@@ -219,7 +219,7 @@ func TestTheCheckedInLedgerMatchesTheTree(t *testing.T) {
 func TestRecordingWithoutAMeasurementIsRefused(t *testing.T) {
 	measured := Coverage{"a/a.go": {{StartLine: 1, EndLine: 9, Hits: 1}}}
 
-	require.NoError(t, CanRecord(measured))
-	require.Error(t, CanRecord(nil))
-	require.ErrorContains(t, CanRecord(Coverage{}), "nothing was measured")
+	require.NoError(t, CanRecord(measured, nil, nil))
+	require.Error(t, CanRecord(nil, nil, nil))
+	require.ErrorContains(t, CanRecord(Coverage{}, nil, nil), "nothing was measured")
 }
