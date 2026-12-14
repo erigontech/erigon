@@ -406,7 +406,7 @@ func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
 func TestExitHookKeepsTopLevelPrecompileOutput(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
-	addr := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{4}))
 	var outputs [][]byte
 	hooks := &tracing.Hooks{OnExit: func(depth int, output []byte, _ uint64, _ error, _ bool) {
 		outputs = append(outputs, output)
@@ -417,8 +417,7 @@ func TestExitHookKeepsTopLevelPrecompileOutput(t *testing.T) {
 		_, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte(input), mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 		require.NoError(t, err)
 	}
-	one, two := sha256.Sum256([]byte("one")), sha256.Sum256([]byte("two"))
-	require.Equal(t, [][]byte{one[:], two[:]}, outputs)
+	require.Equal(t, [][]byte{[]byte("one"), []byte("two")}, outputs)
 }
 
 type appendingPrecompile struct{ countingPrecompile }
@@ -432,11 +431,14 @@ func TestAppendingPrecompileReturnsRevertPayload(t *testing.T) {
 	defer ts.Close()
 	addr := accounts.InternAddress(common.BytesToAddress([]byte{0xff}))
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-	evm.SetPrecompiles(PrecompiledContracts{addr: &appendingPrecompile{countingPrecompile{output: []byte("reason"), err: ErrExecutionReverted}}})
+	p := &appendingPrecompile{countingPrecompile{output: []byte("reason"), err: ErrExecutionReverted}}
+	evm.SetPrecompiles(PrecompiledContracts{addr: p})
 	prepareTx(evm, ts, addr)
+	evm.depth = 1 // only a nested call appends to the output buffer
 	out, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte{1}, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.ErrorIs(t, err, ErrExecutionReverted)
 	require.Equal(t, []byte("reason"), out)
+	require.Zero(t, p.calls)
 }
 
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
