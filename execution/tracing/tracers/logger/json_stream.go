@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -239,7 +240,7 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 	}
 	l.pending = pendingStep{
 		ok: true, pc: pc, op: op, gas: gas, cost: cost, depth: depth,
-		refund: l.env.TransactionState.GetRefund(), err: err, contract: contractAddr, storage: outputStorage,
+		refund: scope.RefundBeforeOpcode(), err: err, contract: contractAddr, storage: outputStorage,
 	}
 	if !l.cfg.DisableStack {
 		l.stack.encode(stack)
@@ -270,7 +271,7 @@ func (l *JsonStreamLogger) writePending() {
 	l.stream.Field("pc")
 	l.stream.Uint(p.pc)
 	l.stream.Field("op")
-	l.stream.WriteString(p.op.String())
+	l.stream.WriteString(l.opName(p))
 	l.stream.Field("gas")
 	l.stream.Uint(p.gas.Execution)
 	l.stream.Field("gasCost")
@@ -326,4 +327,19 @@ func (l *JsonStreamLogger) writePending() {
 		l.stream.WriteObjectEnd()
 	}
 	l.stream.WriteObjectEnd()
+}
+
+// opName returns the name of the step's opcode at the fork of the block. A byte that the
+// fork does not define halts as an undefined opcode, and 0x44 is PREVRANDAO after the merge.
+func (l *JsonStreamLogger) opName(p *pendingStep) string {
+	if p.err != nil && p.op != vm.INVALID {
+		var invalid *vm.ErrInvalidOpCode
+		if errors.As(p.err, &invalid) && invalid.Undefined() {
+			return fmt.Sprintf("opcode %#x not defined", int(p.op))
+		}
+	}
+	if p.op == vm.DIFFICULTY && l.env.Random != nil {
+		return "PREVRANDAO"
+	}
+	return p.op.String()
 }

@@ -60,6 +60,7 @@ type ForkChoiceStorageMock struct {
 	HeadVal                               common.Hash
 	HeadSlotVal                           uint64
 	HeadPayloadStatusVal                  cltypes.PayloadStatus
+	lastExecutionHead                     atomic.Value
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
@@ -442,6 +443,11 @@ func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, 
 	return f.GetStateAtBlockRoot(blockRoot)
 }
 
+func (f *ForkChoiceStorageMock) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, func(), error) {
+	st, err := f.GetStateAtBlockRoot(blockRoot)
+	return st, func() {}, err
+}
+
 func (f *ForkChoiceStorageMock) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
 	if f.ViewNextEpochStateFn != nil {
 		return f.ViewNextEpochStateFn(parentRoot, slot, fn)
@@ -512,7 +518,7 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
-	test bool,
+	test, validateKnown bool,
 ) error {
 	f.Pool.AttesterSlashingsPool.Insert(
 		pool.ComputeKeyForAttesterSlashing(attesterSlashing),
@@ -903,6 +909,29 @@ func (f *ForkChoiceStorageMock) GetHeadNode() (forkchoice.ForkChoiceNode, uint64
 		return f.GetHeadNodeFn()
 	}
 	return forkchoice.ForkChoiceNode{Root: f.HeadVal, PayloadStatus: f.HeadPayloadStatusVal}, f.HeadSlotVal, nil
+}
+
+func (f *ForkChoiceStorageMock) GetHeadExecutionHash(head forkchoice.ForkChoiceNode) common.Hash {
+	return f.GetEth1Hash(head.Root)
+}
+
+func (f *ForkChoiceStorageMock) LockExecutionHead(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
+func (f *ForkChoiceStorageMock) TryLockExecutionHead() (func(), bool) {
+	return func() {}, true
+}
+
+func (f *ForkChoiceStorageMock) RecordExecutionHead(hash common.Hash, fcuErr error) {
+	if forkchoice.ForkChoiceUpdateApplied(fcuErr) {
+		f.lastExecutionHead.Store(hash)
+	}
+}
+
+func (f *ForkChoiceStorageMock) LastExecutionHead() common.Hash {
+	hash, _ := f.lastExecutionHead.Load().(common.Hash)
+	return hash
 }
 
 func (f *ForkChoiceStorageMock) TryGetHeadNode() (forkchoice.ForkChoiceNode, bool) {

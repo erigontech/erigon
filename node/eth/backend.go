@@ -763,7 +763,6 @@ func New(
 			blockReader,
 			config.Genesis,
 			config.Sync,
-			config.ExperimentalBAL,
 			backend.readAheader,
 		),
 		backend.notifications.Events,

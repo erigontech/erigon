@@ -160,7 +160,7 @@ type fakeForkChoice struct {
 	lastValid *types.Header
 }
 
-func (f *fakeForkChoice) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
+func (f *fakeForkChoice) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ExecutionStatus, *string, common.Hash, error) {
 	return execmodule.ExecutionStatusBadBlock, nil, f.lastValid.Hash(), nil
 }
 

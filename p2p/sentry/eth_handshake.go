@@ -42,12 +42,12 @@ func readAndValidatePeerStatus[T StatusPacket](
 	if err != nil {
 		return zero, p2p.NewPeerError(p2p.PeerErrorStatusReceive, p2p.DiscNetworkError, err, "readAndValidatePeerStatus rw.ReadMsg error")
 	}
-	defer msg.Discard()
+	defer msg.Release()
 	if msg.Code != eth.StatusMsg {
 		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("first msg has code %x (!= %x)", msg.Code, eth.StatusMsg), "readAndValidatePeerStatus wrong code")
 	}
-	if msg.Size > eth.ProtocolMaxMsgSize {
-		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize), "readAndValidatePeerStatus too large")
+	if len(msg.Data) > eth.ProtocolMaxMsgSize {
+		return zero, p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize), "readAndValidatePeerStatus too large")
 	}
 
 	var reply T
@@ -124,12 +124,12 @@ func readUpgradeStatusMsg(rw p2p.MsgReadWriter, status *eth.UpgradeStatusPacket)
 	if err != nil {
 		return p2p.NewPeerError(p2p.PeerErrorStatusReceive, p2p.DiscNetworkError, err, "readUpgradeStatusMsg rw.ReadMsg error")
 	}
-	defer msg.Discard()
+	defer msg.Release()
 	if msg.Code != eth.UpgradeStatusMsg {
 		return p2p.NewPeerError(p2p.PeerErrorStatusReceive, p2p.DiscProtocolError, fmt.Errorf("first msg has code %x (!= %x)", msg.Code, eth.UpgradeStatusMsg), "readUpgradeStatusMsg wrong code")
 	}
-	if msg.Size > eth.ProtocolMaxMsgSize {
-		return p2p.NewPeerError(p2p.PeerErrorStatusReceive, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize), "readUpgradeStatusMsg too large")
+	if len(msg.Data) > eth.ProtocolMaxMsgSize {
+		return p2p.NewPeerError(p2p.PeerErrorStatusReceive, p2p.DiscProtocolError, fmt.Errorf("message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize), "readUpgradeStatusMsg too large")
 	}
 	if err := msg.Decode(status); err != nil {
 		return p2p.NewPeerError(p2p.PeerErrorStatusDecode, p2p.DiscProtocolError, err, "readUpgradeStatusMsg decode error")

@@ -79,7 +79,7 @@ func runParallel(ctx context.Context, logger log.Logger, cfg Config) error {
 }
 
 type forkChoiceUpdater interface {
-	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error)
+	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ExecutionStatus, *string, common.Hash, error)
 	GetHeaderByHash(ctx context.Context, hash common.Hash) *types.Header
 }
 
