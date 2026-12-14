@@ -177,9 +177,13 @@ type ForkChoiceStore struct {
 
 	// Use go map because this is actually an unordered set
 	equivocatingIndicies []byte
-	forkGraph            fork_graph.ForkGraph
-	blobStorage          blob_storage.BlobStorage
-	peerDas              das.PeerDas
+	// Bit set of the indices in attester slashings that passed validation. It differs from equivocatingIndicies, which
+	// also gets the indices of a slashing with no slashable validator.
+	seenAttesterSlashingIndices []byte
+
+	forkGraph   fork_graph.ForkGraph
+	blobStorage blob_storage.BlobStorage
+	peerDas     das.PeerDas
 	// Per-block unrealized checkpoints (spec: store.unrealized_justifications)
 	unrealizedJustifications sync.Map // blockRoot -> solid.Checkpoint
 	unrealizedFinalizations  sync.Map // blockRoot -> solid.Checkpoint

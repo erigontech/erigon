@@ -275,3 +275,63 @@ func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
 	require.True(t, store.isUnequivocating(1))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
 }
+
+func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		validateKnown bool
+	}{
+		{"gossip", false},
+		{"api", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			setSlashed := func(slashed bool) {
+				require.NoError(t, s.SetValidatorSlashed(1, slashed))
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			}
+
+			setSlashed(true)
+			for range 2 {
+				require.EqualError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), "no slashable validators in intersection")
+			}
+			require.True(t, store.isUnequivocating(1))
+
+			setSlashed(false)
+			require.NoError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown))
+			require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrIgnore)
+		})
+	}
+}
+
+func TestRepeatedRejectedAttesterSlashingKeepsCachedHead(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	store.headHash = common.Hash{2}
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	require.Equal(t, common.Hash{2}, store.headHash)
+}
+
+func TestBlockAttesterSlashingIsSeenWhenHeadAlreadySlashed(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	require.EqualError(t, store.OnBlockAttesterSlashing(slashing), "no slashable validators in intersection")
+	require.True(t, store.isUnequivocating(1))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestInvalidBlockAttesterSlashingIsNotSeen(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{3}
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	for range 2 {
+		require.EqualError(t, store.OnBlockAttesterSlashing(slashing), "invalid aggregate signature")
+	}
+}

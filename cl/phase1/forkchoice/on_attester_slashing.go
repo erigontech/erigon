@@ -32,7 +32,10 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+var (
+	ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+	errNoSlashableValidators             = errors.New("no slashable validators in intersection")
+)
 
 // OnAttesterSlashing ignores an already known slashing without validating it, unless validateKnown is set.
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
@@ -71,6 +74,23 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		return err
 	}
 	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs, validateKnown)
+}
+
+// OnBlockAttesterSlashing processes a slashing from an imported block. The state transition has validated it, so it counts
+// as seen even if the head state has already slashed its validators: gossip must not reject a later copy.
+func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	err := f.OnAttesterSlashing(attesterSlashing, false, false)
+	if !errors.Is(err, errNoSlashableValidators) {
+		return err
+	}
+	intersection, intersectionErr := attesterSlashingIntersection(attesterSlashing)
+	if intersectionErr != nil {
+		return intersectionErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markAttesterSlashingIndicesSeen(intersection)
+	return err
 }
 
 // prepareAttesterSlashing either processes the slashing under the lock and returns done,
@@ -243,7 +263,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
 	var anySlashed bool
 	for _, index := range intersection {
-		if !seen {
+		if !f.isUnequivocating(index) {
 			f.setUnequivocating(index)
 		}
 		if !anySlashed {
@@ -257,11 +277,12 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 		}
 	}
 	if !anySlashed {
-		return errors.New("no slashable validators in intersection")
+		return errNoSlashableValidators
 	}
 	if seen {
 		return ErrIgnore
 	}
+	f.markAttesterSlashingIndicesSeen(intersection)
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
 	return nil
@@ -300,11 +321,20 @@ func intersectAttestingIndices(left, right solid.IterableSSZ[uint64]) []uint64 {
 
 func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool {
 	for _, index := range indices {
-		if !f.isUnequivocating(index) {
+		if !isEquivocating(f.seenAttesterSlashingIndices, index) {
 			return false
 		}
 	}
 	return true
+}
+
+func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {
+	for _, index := range indices {
+		if missing := int(index/8) + 1 - len(f.seenAttesterSlashingIndices); missing > 0 {
+			f.seenAttesterSlashingIndices = append(f.seenAttesterSlashingIndices, make([]byte, missing)...)
+		}
+		f.seenAttesterSlashingIndices[index/8] |= 1 << (index % 8)
+	}
 }
 
 func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation) ([]common.Bytes48, error) {

@@ -527,6 +527,10 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	return nil
 }
 
+func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.OnAttesterSlashing(attesterSlashing, false, false)
+}
+
 func (f *ForkChoiceStorageMock) OnBlock(
 	ctx context.Context,
 	block *cltypes.SignedBeaconBlock,
