@@ -27,13 +27,14 @@ import (
 type NonTransactionalEpochReader struct {
 	db       kv.RwDB
 	readonly bool
-	// When set, writes stay in these maps instead of the database, and reads look here first.
-	epochs, pendingEpochs map[epochKey][]byte
+	// When set, writes stay in these maps instead of the database, and reads look here first. They are kept by number:
+	// they come from one chain being built, whose block hashes change once the state root is set after finalization.
+	epochs, pendingEpochs map[uint64]memoryEpoch
 }
 
-type epochKey struct {
-	number uint64
-	hash   common.Hash
+type memoryEpoch struct {
+	hash  common.Hash // the block's hash from before its state root was set
+	proof []byte
 }
 
 func newEpochReader(db kv.RwDB) *NonTransactionalEpochReader {
@@ -42,12 +43,12 @@ func newEpochReader(db kv.RwDB) *NonTransactionalEpochReader {
 
 // withMemoryWrites returns a reader over the same database that keeps its own writes in memory.
 func (cr *NonTransactionalEpochReader) withMemoryWrites() *NonTransactionalEpochReader {
-	return &NonTransactionalEpochReader{db: cr.db, epochs: map[epochKey][]byte{}, pendingEpochs: map[epochKey][]byte{}}
+	return &NonTransactionalEpochReader{db: cr.db, epochs: map[uint64]memoryEpoch{}, pendingEpochs: map[uint64]memoryEpoch{}}
 }
 
 func (cr *NonTransactionalEpochReader) GetEpoch(hash common.Hash, number uint64) (v []byte, err error) {
-	if v, ok := cr.epochs[epochKey{number, hash}]; ok {
-		return v, nil
+	if e, ok := cr.epochs[number]; ok {
+		return e.proof, nil
 	}
 	return v, cr.db.View(context.Background(), func(tx kv.Tx) error {
 		v, err = rawdb.ReadEpoch(tx, number, hash)
@@ -57,7 +58,7 @@ func (cr *NonTransactionalEpochReader) GetEpoch(hash common.Hash, number uint64)
 
 func (cr *NonTransactionalEpochReader) PutEpoch(hash common.Hash, number uint64, proof []byte) error {
 	if cr.epochs != nil {
-		cr.epochs[epochKey{number, hash}] = proof
+		cr.epochs[number] = memoryEpoch{hash, proof}
 		return nil
 	}
 	if cr.readonly {
@@ -69,8 +70,8 @@ func (cr *NonTransactionalEpochReader) PutEpoch(hash common.Hash, number uint64,
 }
 
 func (cr *NonTransactionalEpochReader) GetPendingEpoch(hash common.Hash, number uint64) (v []byte, err error) {
-	if v, ok := cr.pendingEpochs[epochKey{number, hash}]; ok {
-		return v, nil
+	if e, ok := cr.pendingEpochs[number]; ok {
+		return e.proof, nil
 	}
 	return v, cr.db.View(context.Background(), func(tx kv.Tx) error {
 		v, err = rawdb.ReadPendingEpoch(tx, number, hash)
@@ -80,7 +81,7 @@ func (cr *NonTransactionalEpochReader) GetPendingEpoch(hash common.Hash, number 
 
 func (cr *NonTransactionalEpochReader) PutPendingEpoch(hash common.Hash, number uint64, proof []byte) error {
 	if cr.pendingEpochs != nil {
-		cr.pendingEpochs[epochKey{number, hash}] = proof
+		cr.pendingEpochs[number] = memoryEpoch{hash, proof}
 		return nil
 	}
 	if cr.readonly {
@@ -93,10 +94,8 @@ func (cr *NonTransactionalEpochReader) PutPendingEpoch(hash common.Hash, number 
 
 // hasPendingEpochAt reports whether a pending epoch is stored at number on any branch.
 func (cr *NonTransactionalEpochReader) hasPendingEpochAt(number uint64) (has bool, err error) {
-	for k := range cr.pendingEpochs {
-		if k.number == number {
-			return true, nil
-		}
+	if _, ok := cr.pendingEpochs[number]; ok {
+		return true, nil
 	}
 	return has, cr.db.View(context.Background(), func(tx kv.Tx) error {
 		has, err = rawdb.HasPendingEpochAt(tx, number)
@@ -112,9 +111,9 @@ func (cr *NonTransactionalEpochReader) FindBeforeOrEqualNumber(number uint64) (b
 		return 0, common.Hash{}, nil, err
 	}
 	// An epoch kept in memory belongs to the chain being built, so it wins over a stored one at the same number.
-	for k, proof := range cr.epochs {
-		if k.number <= number && (transitionProof == nil || k.number >= blockNum) {
-			blockNum, blockHash, transitionProof = k.number, k.hash, proof
+	for n, e := range cr.epochs {
+		if n <= number && (transitionProof == nil || n >= blockNum) {
+			blockNum, blockHash, transitionProof = n, e.hash, e.proof
 		}
 	}
 	return blockNum, blockHash, transitionProof, nil

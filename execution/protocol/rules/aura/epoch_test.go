@@ -61,9 +61,12 @@ func TestEpochReaderWithMemoryWrites(t *testing.T) {
 	requireEpoch(t, stored, common.Hash{4}, 3, nil, nil)
 	requireFind(t, stored, 4, common.Hash{3})
 
-	// The memory reader sees its own writes and the stored epochs; at the same number its own epoch wins.
+	// The memory reader sees its own writes and the stored epochs. Its own writes are found by number, as the hash of a
+	// block being built changes once its state root is set, so at the same number its own epoch wins.
 	requireEpoch(t, mem, common.Hash{2}, 2, []byte{2}, []byte{2})
-	requireEpoch(t, mem, common.Hash{3}, 3, []byte{3}, []byte{3})
+	requireEpoch(t, mem, common.Hash{9}, 2, []byte{2}, []byte{2})
+	requireEpoch(t, mem, common.Hash{3}, 3, []byte{4}, []byte{3})
+	requireEpoch(t, mem, common.Hash{5}, 5, []byte{5}, nil)
 	requireFind(t, mem, 1, common.Hash{1})
 	requireFind(t, mem, 2, common.Hash{2})
 	requireFind(t, mem, 4, common.Hash{4})
