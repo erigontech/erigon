@@ -221,10 +221,6 @@ func epochTransitionFor(chain rules.ChainHeaderReader, e *NonTransactionalEpochR
 		panic(err)
 	}
 	if transitionProof == nil {
-		// A simulation can run on a node that never executed the AuRa blocks, so it has no epoch data.
-		if e.epochs != nil {
-			return transition, false
-		}
 		panic("genesis epoch transition must already be set")
 	}
 	return EpochTransition{BlockNumber: num, BlockHash: hash, ProofRlp: transitionProof}, true
@@ -702,6 +698,18 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 		err = c.e.PutEpoch(header.ParentHash, 0, proof) // TODO: block 0 hardcoded - need fix it inside validators
 		if err != nil {
 			panic(err)
+		}
+	}
+
+	// A simulation copy can run on a node that took the AuRa blocks from snapshots and so has no epoch data. Without it
+	// the copy cannot tell whether a validator set change starts at this block, so it fails instead of guessing.
+	if c.e.epochs != nil {
+		_, _, proof, err := c.e.FindBeforeOrEqualNumber(blockNum - 1)
+		if err != nil {
+			return err
+		}
+		if proof == nil {
+			return errors.New("no AuRa epoch data: the node did not execute the AuRa blocks")
 		}
 	}
 

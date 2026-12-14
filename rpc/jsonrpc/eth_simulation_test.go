@@ -1615,9 +1615,9 @@ func TestSimulateV1AuRa(t *testing.T) {
 	}
 }
 
-// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis with an engine whose AuRa store is empty, as
-// on a node that synced the AuRa blocks from snapshots instead of executing them. The result must match the engine
-// that executed the blocks.
+// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis. The engine that executed the blocks answers;
+// one whose AuRa store is empty, as on a node that took the AuRa blocks from snapshots, cannot tell whether a validator
+// set change starts at a simulated block and fails.
 func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	genesis := chainspec.GnosisGenesisBlock()
 	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
@@ -1635,16 +1635,16 @@ func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	block := types.NewBlockWithHeader(header, nil)
 	require.NoError(t, m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{block}, Receipts: make([]types.Receipts, 1), TopBlock: block}))
 
-	var results []SimulationResult
-	for _, engine := range []*aura.AuRa{engine, newEngine()} {
+	simulate := func(engine *aura.AuRa) (SimulationResult, error) {
 		base := newBaseApiForTest(m)
 		base._engine = merge.New(engine)
-		result, err := newEthApiForTest(base, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}, {}}}, rpc.BlockNumberOrHashWithNumber(1))
-		require.NoError(t, err)
-		require.Len(t, result, 2)
-		results = append(results, result)
+		return newEthApiForTest(base, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}, {}}}, rpc.BlockNumberOrHashWithNumber(1))
 	}
-	require.Equal(t, results[0], results[1])
+	result, err := simulate(engine)
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+	_, err = simulate(newEngine())
+	require.ErrorContains(t, err, "no AuRa epoch data")
 }
 
 // TestSimulateV1AuRaValidatorSetChange finalizes a validator set change signalled in the third simulated block, so
