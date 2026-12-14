@@ -201,12 +201,15 @@ func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
 	}
 	toNewAccount, toSelf := transfer(common.Address{1}), transfer(sender)
 	for _, tc := range []struct {
-		name  string
-		items uint64
-		want  types.Transaction
+		name          string
+		items         uint64
+		reserveSender bool
+		want          types.Transaction
 	}{
-		{"both addresses fit", 2, toNewAccount},
-		{"only sender fits", 1, toSelf},
+		{"both addresses fit", 2, false, toNewAccount},
+		{"only sender fits", 1, false, toSelf},
+		{"reservation at limit includes sender", 1, true, toSelf},
+		{"reservation exceeds limit", 0, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := &types.Header{
@@ -223,10 +226,19 @@ func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
 			ba.recordPhase(ts, writes)
 			ts.FlushWritesToVersionMap(writes)
 			leaveBALItems(ba, tc.items)
+			if tc.reserveSender {
+				ba.balBuilder.Reserve(senderAcc, uint256.Int{}, 0)
+			}
 
-			_, _, err = ba.AddTransactions(t.Context(), nil, types.Transactions{toNewAccount, toSelf},
+			_, stopped, err := ba.AddTransactions(t.Context(), nil, types.Transactions{toNewAccount, toSelf},
 				senderAcc, &vm.Config{}, ts, nil, "test", log.Root())
 			require.NoError(t, err)
+			if tc.want == nil {
+				require.True(t, stopped)
+				require.Zero(t, ba.BALRejectedGas())
+				require.Empty(t, ba.Txns)
+				return
+			}
 			require.Len(t, ba.Txns, 1)
 			require.Equal(t, tc.want.Hash(), ba.Txns[0].Hash())
 		})

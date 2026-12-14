@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
@@ -119,24 +118,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 
 	stateReader := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 
-	// filterSd is a separate SharedDomains used only for filterBadTransactions.
-	// The filter makes speculative nonce/balance writes that may not match actual
-	// execution results (e.g., a tx passes the filter but fails in the EVM).
-	// These speculative writes must NOT pollute sd's commitment computation.
-	// filterSd must be backed by its own MemoryBatch to ensure full isolation.
-	filterMb, err := membatchwithdb.NewMemoryBatch(tx)
-	if err != nil {
-		return err
-	}
-	defer filterMb.Close()
-	filterSd, err := execctx.NewSharedDomains(ctx, filterMb, logger, execctx.WithoutDeferredBranchUpdates())
-	if err != nil {
-		return err
-	}
-	defer filterSd.Close()
-	filterWriter := state.NewWriter(filterSd.AsPutDel(filterMb), nil, txNum)
-	filterReader := state.NewReaderV3(filterSd.AsStateGetter(filterMb, execctxapi.StateGetterOptions{}))
-
 	ts := state.New(stateReader).WithTxContext(current.Header.Number.Uint64(), -1)
 	defer ts.Close()
 
@@ -165,18 +146,16 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 
 	yielded := mapset.NewSet[[32]byte]()
 	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
-	readNonce := func(sender accounts.Address) (uint64, error) {
-		// Filtering must observe executed writes without adding reads to the BAL.
-		view := state.NewVersionedAccountView(sender, len(ba.Txns), ts.VersionMap(), stateReader)
-		nonce := view.GetNonce()
-		return nonce, view.Err()
+	// Filtering must see accepted writes without adding reads to the BAL.
+	acceptedState := func() *state.VersionMapView {
+		return ts.VersionMap().ViewAtTxIndex(len(ba.Txns), stateReader)
 	}
 
 	interrupt := cfg.interrupt
 	const amount = 50
 	filtration := &filtrationStats{}
 	for {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, nonceTooHigh, filterReader, filterWriter, readNonce, logger, filtration)
+		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, nonceTooHigh, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -191,7 +170,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, readNonce)
+			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, acceptedState())
 			if err != nil {
 				return err
 			}
@@ -277,9 +256,7 @@ func getNextTransactions(
 	executionAt uint64,
 	alreadyYielded mapset.Set[[32]byte],
 	nonceTooHigh map[accounts.Address][]nonceTooHighTxn,
-	simStateReader state.StateReader,
-	simStateWriter state.StateWriter,
-	readNonce func(accounts.Address) (uint64, error),
+	reader state.StateReader,
 	logger log.Logger,
 	stats *filtrationStats,
 ) ([]types.Transaction, int, error) {
@@ -323,7 +300,7 @@ func getNextTransactions(
 	}
 
 	blockNum := executionAt + 1
-	txns, nonceTooHighTxns, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, simStateReader, simStateWriter, readNonce, logger, stats)
+	txns, nonceTooHighTxns, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, reader, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -343,12 +320,16 @@ type nonceTooHighTxn struct {
 
 // Keep nonce-gapped transactions yielded until execution reaches their nonce.
 // Frame code can advance account nonces through CREATE even when using keyed nonces.
-func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], readNonce func(accounts.Address) (uint64, error)) (bool, error) {
+func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
 	var retry bool
 	for sender, txns := range nonceTooHigh {
-		nonce, err := readNonce(sender)
+		account, err := reader.ReadAccountData(sender)
 		if err != nil {
 			return false, err
+		}
+		var nonce uint64
+		if account != nil {
+			nonce = account.Nonce
 		}
 		pending := txns[:0]
 		for _, txn := range txns {
@@ -407,13 +388,12 @@ func (s *filtrationStats) logArgs() []any {
 	return args
 }
 
-func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, simStateReader state.StateReader, simStateWriter state.StateWriter, readNonce func(accounts.Address) (uint64, error), logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
+func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
 	initialCnt := len(transactions)
 	var filtered []types.Transaction
-	gasBailout := false
-	// Predictions are local to this batch. Frame execution may advance the account
-	// nonce by more than one, so the next batch starts from actual execution state.
-	nonces := make(map[accounts.Address]uint64)
+	// Selection can overestimate costs or include transactions the assembler
+	// later rejects. Keep predicted balances and nonces local to this batch.
+	senders := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
 	badChainId := 0
@@ -440,35 +420,29 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			noSenderCnt++
 			continue
 		}
-		account, err := simStateReader.ReadAccountData(senderAddress)
-		if err != nil {
-			return nil, nil, err
-		}
-		if account == nil && isFrame {
-			emptyAccount := accounts.NewAccount()
-			account = &emptyAccount
-		}
-		if account == nil {
-			transactions = transactions[1:]
-			noAccountCnt++
-			continue
-		}
-		nonce, known := nonces[senderAddress]
+		account, known := senders[senderAddress]
 		if !known {
-			nonce, err = readNonce(senderAddress)
+			current, err := reader.ReadAccountData(senderAddress)
 			if err != nil {
 				return nil, nil, err
 			}
-			nonces[senderAddress] = nonce
+			if current == nil && !isFrame {
+				transactions = transactions[1:]
+				noAccountCnt++
+				continue
+			}
+			if current != nil {
+				account = *current
+			}
 		}
 		// Execution validates keyed nonces against nonce-manager storage.
 		if usesLegacyNonce {
-			if nonce > transaction.GetNonce() {
+			if account.Nonce > transaction.GetNonce() {
 				transactions = transactions[1:]
 				nonceTooLowCnt++
 				continue
 			}
-			if nonce < transaction.GetNonce() {
+			if account.Nonce < transaction.GetNonce() {
 				missedTxs++
 				transactions = append(transactions[1:], transaction)
 				continue
@@ -480,7 +454,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		if !account.IsEmptyCodeHash() && !isFrame {
 			isEoaCodeAllowed := false
 			if config.IsPrague(header.Time) {
-				code, err := simStateReader.ReadAccountCode(senderAddress)
+				code, err := reader.ReadAccountCode(senderAddress)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -502,6 +476,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			if isFrame {
 				var blobBaseFee uint256.Int
 				if header.ExcessBlobGas != nil && frame.GetBlobGas() != 0 {
+					var err error
 					blobBaseFee, err = misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
 					if err != nil {
 						return nil, nil, err
@@ -517,50 +492,31 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				continue
 			}
 		}
-		if isFrame {
-			if usesLegacyNonce {
-				nonces[senderAddress] = nonce + 1
+		if !isFrame {
+			want := uint256.NewInt(transaction.GetGasLimit())
+			want, overflow := want.MulOverflow(want, transaction.GetFeeCap())
+			if overflow {
+				transactions = transactions[1:]
+				overflowCnt++
+				continue
 			}
-			filtered = append(filtered, transaction)
-			transactions = transactions[1:]
-			continue
-		}
-		txnGasLimit := transaction.GetGasLimit()
-		value := transaction.GetValue()
-		accountBalance := account.Balance
-
-		want := uint256.NewInt(txnGasLimit)
-		want, overflow := want.MulOverflow(want, transaction.GetFeeCap())
-		if overflow {
-			transactions = transactions[1:]
-			overflowCnt++
-			continue
-		}
-		want, overflow = want.AddOverflow(want, value)
-		if overflow {
-			transactions = transactions[1:]
-			overflowCnt++
-			continue
-		}
-
-		if accountBalance.Cmp(want) < 0 {
-			if !gasBailout {
+			want, overflow = want.AddOverflow(want, transaction.GetValue())
+			if overflow {
+				transactions = transactions[1:]
+				overflowCnt++
+				continue
+			}
+			if account.Balance.Cmp(want) < 0 {
 				transactions = transactions[1:]
 				balanceTooLowCnt++
 				continue
 			}
+			account.Balance.Sub(&account.Balance, want)
 		}
-
-		newAccount := new(accounts.Account)
-		*newAccount = *account
-		// Updates account in the simulation
-		newAccount.Nonce = nonce + 1
-		nonces[senderAddress] = newAccount.Nonce
-		newAccount.Balance.Sub(&account.Balance, want)
-		if err := simStateWriter.UpdateAccountData(senderAddress, account, newAccount); err != nil {
-			return nil, nil, err
+		if usesLegacyNonce {
+			account.Nonce++
+			senders[senderAddress] = account
 		}
-		// Mark transaction as valid
 		filtered = append(filtered, transaction)
 		transactions = transactions[1:]
 	}

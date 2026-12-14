@@ -134,17 +134,21 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 	for i := range 800 {
 		reader.Push(i).Op(vm.SLOAD, vm.POP)
 	}
-	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{{1}: {Code: reader.Bytes()}})
+	// The sender can afford either transaction at nonce zero, but not both.
+	// Rejecting the first must free its balance as well as its blob slot.
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
+		{1}:    {Code: reader.Bytes()},
+		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
+	})
 	genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
 		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
 	}
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
 	var txns []types.Transaction
 	for i, to := range []common.Address{{1}, {2}} {
-		key, err := crypto.GenerateKey()
-		require.NoError(t, err)
-		sender := crypto.PubkeyToAddress(key.PublicKey)
-		genesis.Alloc[sender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
 			DynamicFeeTransaction: types.DynamicFeeTransaction{
 				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
