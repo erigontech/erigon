@@ -113,8 +113,14 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
 			m.ExecModule.WaitIdle(ctx)
+			var invalid *InvalidPayloadError
 			if tc.parentValidAtRejection {
 				require.Equal(t, parent.Hash(), result.LatestValidHash)
+				_, err = client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, head.Hash(), nil, clparams.FuluVersion)
+				require.Error(t, err)
+				require.NotErrorAs(t, err, &invalid)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+				m.ExecModule.WaitIdle(ctx)
 			} else {
 				require.Zero(t, result.LatestValidHash)
 				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
@@ -128,7 +134,6 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			err = update(ctx, head.Hash())
 			require.ErrorIs(t, err, readErr)
 			require.NotErrorIs(t, err, ErrInvalidEnvelope)
-			var invalid *InvalidPayloadError
 			require.NotErrorAs(t, err, &invalid)
 			m.ExecModule.WaitIdle(ctx)
 

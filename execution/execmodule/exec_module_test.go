@@ -354,6 +354,30 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	require.Nil(t, stored)
 }
 
+func TestUpdateForkChoiceRetainsRejectedHeadBeyondCacheCapacity(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	// Only the failed header and its descendants count toward the cache limit.
+	blocks, err := m.GenerateChain(execmodule.BadHeaderCacheSize+2, nil)
+	require.NoError(t, err)
+	_, err = m.InsertBlocks(t.Context(), blocks.Blocks)
+	require.NoError(t, err)
+	failed, head := blocks.Blocks[1], blocks.TopBlock.Hash()
+	engine.RejectedHash = failed.Hash()
+
+	result := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	stored, err := m.ExecModule.GetHeader(t.Context(), &head, nil)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	retry := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, retry.Status)
+	require.NotNil(t, retry.RejectedHeaders)
+	require.Contains(t, retry.RejectedHeaders.Hashes, failed.Hash())
+	require.Equal(t, failed.ParentHash(), retry.RejectedHeaders.ParentHash)
+}
+
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
 	forEachFlushingMode(t, func(t *testing.T, parallel bool) {
 		for _, field := range []string{"safe", "finalized"} {
