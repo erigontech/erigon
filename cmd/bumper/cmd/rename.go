@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,7 +11,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/erigontech/erigon/cmd/utils/flags"
-	dir2 "github.com/erigontech/erigon/common/dir"
 	datadir2 "github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -169,12 +169,11 @@ func renameFiles(domains []string, exts []string, dirs datadir2.Dirs) ([]string,
 		}]
 		if !f.Version.Eq(newVer) {
 			newFileName := version.ReplaceVersion(path, f.Version, newVer)
-			exists, err := dir2.Exist(newFileName)
-			if err != nil {
-				return err
-			}
-			if exists {
+			// Lstat also finds a dangling symlink, which os.Rename would replace.
+			if _, err := os.Lstat(newFileName); err == nil {
 				return fmt.Errorf("failed to rename %s to %s: %w", path, newFileName, fs.ErrExist)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
 			}
 			if err := os.Rename(path, newFileName); err != nil {
 				return fmt.Errorf("failed to rename %s: %w", path, err)

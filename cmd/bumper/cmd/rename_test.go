@@ -63,3 +63,21 @@ func TestRenameFilesKeepsExistingDestination(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "current", string(got))
 }
+
+func TestRenameFilesKeepsDanglingSymlinkDestination(t *testing.T) {
+	dirs := datadir2.New(t.TempDir())
+	current := statecfg.Schema.GetDomainCfg(kv.CodeDomain).GetVersions().II.DataEF.Current.String()
+	src := filepath.Join(dirs.SnapIdx, "v1.0-code.0-128.ef")
+	dst := filepath.Join(dirs.SnapIdx, current+"-code.0-128.ef")
+	target := filepath.Join(dirs.SnapIdx, "missing")
+	require.NoError(t, os.WriteFile(src, []byte("old"), 0o644))
+	require.NoError(t, os.Symlink(target, dst))
+
+	_, err := renameFiles([]string{"code"}, []string{".ef"}, dirs)
+	require.ErrorIs(t, err, os.ErrExist)
+
+	require.FileExists(t, src)
+	got, err := os.Readlink(dst)
+	require.NoError(t, err)
+	require.Equal(t, target, got)
+}
