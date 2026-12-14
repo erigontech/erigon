@@ -772,12 +772,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		fc.Peers = fetcher
 		fc.LoopBlockLimit = uint64(loopBlockLimit)
 	}
-	var process *composerProcess
+	var process *compose.Process
 	if cfg.Composer != nil {
-		if process, err = dialSequencer(ctx, chainConfig, chain, cfg.Composer, *cfg.SequencerAddress, stop, logger); err != nil {
+		if process, err = dialSequencer(ctx, chainConfig, chain, cfg.Composer, *cfg.SequencerAddress, &fc, stop, logger); err != nil {
 			return nil, err
 		}
-		process.follow(&fc, chain)
 	}
 	var publisher sequencer.Publisher
 	if cfg.P2PListen != nil {
@@ -796,15 +795,19 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	var seq *sequencer.Service
 	var signer *sequencer.HeadSigner
 	var fronts []front
-	if cfg.Sequencer != nil {
+	if cfg.Sequencer != nil || process != nil {
 		// Run hands heads only once started, after seq is set.
 		fc.OnHead = func(h l1.Header) {
 			// Boot is over: the fronts may hold transactions for the slots.
 			for _, f := range fronts {
 				f.Ready()
 			}
-			seq.Head(h)
+			if seq != nil {
+				seq.Head(h)
+			}
 		}
+	}
+	if cfg.Sequencer != nil {
 		fc.DropUnsettledTail = cfg.Sequencer.Composer != nil
 		if !announces(chainConfig) {
 			if signer, err = newHeadSigner(cfg.Sequencer, chainConfig, chain, publisher, logger); err != nil {
@@ -813,14 +816,6 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		}
 		if signer != nil {
 			fc.OnL2Head = signer.Moved
-		}
-	}
-	if process != nil {
-		// Boot is over: the fronts may hold transactions for the tickets.
-		fc.OnHead = func(l1.Header) {
-			for _, f := range fronts {
-				f.Ready()
-			}
 		}
 	}
 	// Those the sequencer signs, or those the follower takes with its blocks.
@@ -844,11 +839,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	}
 	f, err := follower.New(reader, chain, chainConfig, fc, logger)
 	if err == nil && process != nil {
-		fronts, err = process.build(ctx, chainConfig, engine, cfg.Composer, backend, chain, f)
+		fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, cfg.Composer, backend, chain, f, logger)
 	}
 	if err != nil {
 		if process != nil {
-			_ = process.client.Close()
+			_ = process.Client().Close()
 		}
 		closeStores()
 		return nil, err
@@ -958,6 +953,10 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				stopComposer()
 			}
 		}})
+	}
+	if process != nil {
+		// Stops after the fronts and the composer process, its users.
+		n.RegisterLifecycle(&onStop{stopComposer})
 	}
 	for _, f := range fronts {
 		n.RegisterLifecycle(newFrontServer(f, logger))
