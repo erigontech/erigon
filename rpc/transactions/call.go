@@ -208,8 +208,7 @@ type ReusableCaller struct {
 	message        *types.Message
 }
 
-// Close returns the state built by the last DoCallWithNewGas to its pools.
-// r.evm is never cleared: the timeout watcher goroutine reads it and is never awaited.
+// Close returns the EVM's state to its pools.
 func (r *ReusableCaller) Close() {
 	if ts := r.evm.TransactionState(); ts != nil {
 		state.ReleasePooled(ts)
@@ -238,8 +237,7 @@ func VersionedBlockState(ts *state.TransactionState) {
 // is reused and reset rather than rebuilt: Reset returns its objects to their pools,
 // which is what building a new one would have to allocate again.
 // The precompiles come with it because a MovePrecompileTo override changes them.
-// The state stays owned by the EVM, so Close must not run until the last probe: it
-// nils the journal Reset would then rewind.
+// The state stays owned by the EVM, so Close must not run until the last probe.
 func (r *ReusableCaller) InitialState() (*state.TransactionState, vm.PrecompiledContracts, error) {
 	ts := r.evm.TransactionState()
 	if ts == nil {
