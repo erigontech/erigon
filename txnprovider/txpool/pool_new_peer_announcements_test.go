@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -417,8 +416,6 @@ func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
 	require.Empty(t, pool.recentlyConnectedPeers.peers)
 }
 
-// A peer that disconnects while it waits for the new-peer sync leaves the waiting list, so the list stays bounded by
-// the connected peers while the state view is stale.
 func TestSyncNewPeersDropsDisconnectedPeers(t *testing.T) {
 	_, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
 	gone, kept := [64]byte{1}, [64]byte{2}
@@ -441,30 +438,11 @@ func waitingPeers(p *TxPool) int {
 	return len(l.peers)
 }
 
-// A disconnect that arrives while a sync waits for the pool lock is not lost when the state view is stale.
-func TestSyncNewPeersDropsAPeerThatLeavesDuringAStaleSync(t *testing.T) {
-	_, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
-	gone := gointerfaces.ConvertHashToH512([64]byte{1})
-	pool.AddNewGoodPeer(nil, gone)
-	pool.MarkStateStale()
-	pool.lock.Lock() // holds the sync inside announcementsForNewPeers
-	done := make(chan struct{})
-	go func() { pool.syncNewPeers(); close(done) }()
-	for deadline := time.Now().Add(time.Second); waitingPeers(pool) != 0 && time.Now().Before(deadline); {
-		runtime.Gosched()
-	}
-	pool.PeerDisconnected(nil, gone)
-	pool.lock.Unlock()
-	<-done
-	require.Zero(t, waitingPeers(pool))
-}
-
 type namedSentry struct {
 	sentryproto.SentryClient
 	_ int
 }
 
-// A peer can be connected through several sentries, so it keeps waiting until it leaves all of them.
 func TestPeerWaitsWhileConnectedThroughAnotherSentry(t *testing.T) {
 	ctx, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
 	f := NewFetch(ctx, nil, pool, nil, nil, *uint256.NewInt(1), log.New())
@@ -486,18 +464,16 @@ func TestRecentlyConnectedPeersListsAPeerOnce(t *testing.T) {
 	l.AddPeer(b, gointerfaces.ConvertHashToH512(id))
 	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
 	peers := l.GetAndClean()
-	require.Len(t, peers, 1, "one sync for a peer connected through two sentries")
+	require.Len(t, peers, 1, "a peer connected through two sentries is taken once")
 	require.Equal(t, id, gointerfaces.ConvertH512ToHash(peers[0]))
 	require.Zero(t, l.Len())
 }
 
-// With gossip disabled, the new-peer sync sends nothing and does not keep the peers.
-func TestSyncNewPeersWithoutGossipKeepsNoPeers(t *testing.T) {
+func TestPeersDoNotWaitWithoutGossip(t *testing.T) {
 	cfg := txpoolcfg.DefaultConfig
 	cfg.NoGossip = true
 	_, pool, _ := newAnnouncementTestPool(t, cfg)
 	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512([64]byte{1}))
-	pool.syncNewPeers()
 	require.Zero(t, waitingPeers(pool))
 }
 

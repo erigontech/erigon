@@ -795,6 +795,10 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	return p.announcementsForNewPeersLocked()
+}
+
+func (p *TxPool) announcementsForNewPeersLocked() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	if p.stateViewStale {
 		return nil, nil, nil, false
 	}
@@ -1038,6 +1042,9 @@ func (p *TxPool) IsLocal(idHash []byte) bool {
 }
 
 func (p *TxPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) {
+	if p.cfg.NoGossip {
+		return
+	}
 	p.recentlyConnectedPeers.AddPeer(sentry, peerID)
 }
 
@@ -3595,24 +3602,25 @@ func (p *TxPool) syncNewPeers() {
 	if p.recentlyConnectedPeers.Len() == 0 {
 		return
 	}
-	if p.cfg.NoGossip {
-		p.recentlyConnectedPeers.GetAndClean()
-		// avoid transaction gossiping for new peers
-		p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
-		return
-	}
 	t := time.Now()
-	types, sizes, hashes, ok := p.announcementsForNewPeers()
-	if !ok {
-		return
-	}
-	// The peers are taken only when the sync sends, so a disconnect before that removes them.
-	newPeers := p.recentlyConnectedPeers.GetAndClean()
+	newPeers, types, sizes, hashes := p.takeNewPeers()
 	if len(newPeers) == 0 {
 		return
 	}
 	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
 	propagateToNewPeerTimer.ObserveDuration(t)
+}
+
+// takeNewPeers takes the waiting peers and their announcements under the pool lock that marks the state view stale,
+// so the peers taken get a usable state view and a peer listed after the state view turns stale keeps waiting.
+func (p *TxPool) takeNewPeers() (peers []PeerID, types []byte, sizes []uint32, hashes []byte) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	types, sizes, hashes, ok := p.announcementsForNewPeersLocked()
+	if !ok {
+		return nil, nil, nil, nil
+	}
+	return p.recentlyConnectedPeers.GetAndClean(), types, sizes, hashes
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {

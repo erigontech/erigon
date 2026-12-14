@@ -27,7 +27,7 @@ import (
 type PeerID *typesproto.H512
 
 // recentlyConnectedPeers buffers newly connected peers, so the new-peer sync reaches them all at once. A peer is listed
-// per sentry and leaves the list when it disconnects from that sentry, so the list stays bounded by the connected peers.
+// per sentry and leaves the list on its disconnect event from that sentry.
 type recentlyConnectedPeers struct {
 	peers map[fetchPeer]struct{}
 	lock  sync.Mutex
@@ -55,7 +55,7 @@ func (l *recentlyConnectedPeers) Len() int {
 	return len(l.peers)
 }
 
-// GetAndClean returns each listed peer ID once, also when the peer is connected through several sentries.
+// GetAndClean returns each listed peer ID once; the sender tries every sentry for each ID.
 func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
 	l.lock.Lock()
 	defer l.lock.Unlock()
