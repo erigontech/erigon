@@ -87,17 +87,13 @@ func StageBuilderExecCfg(
 	}
 }
 
-// execBlock builds a block by executing transactions from the txpool,
-// then computes the state root from the accumulated domain writes.
+// execBlock assembles a block using versioned state. The assembler records a
+// write set for initialization, each included transaction and finalization.
+// Later phases see earlier writes through the version map.
 //
-// State changes flow through a single execution path:
-//  1. IBS executes transactions using a NoopWriter / in-memory buffer (no per-tx writes to sd)
-//  2. the builder applies the assembler's per-phase write sets to sd
-//  3. ComputeCommitment(sd) produces the state root
-//  4. sd writes are discarded when Builder.Build returns (tx is read-only, sd is never flushed)
-//
-// TODO:
-// - resubmitAdjustCh - variable is not implemented
+// After finalization, the builder applies the write sets to its temporary
+// domains in execution order. It can then compute the state root without
+// executing the block again. Build discards the temporary writes on return.
 func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, executionAt uint64, cfg BuilderExecCfg, execCfg stagedsync.ExecuteBlockCfg, logger log.Logger) (err error) {
 	const logPrefix = "BuilderExec"
 
@@ -108,8 +104,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	chainID := cfg.chainConfig.ChainID
 	current := cfg.builderState.BuiltBlock
 
-	// sd writes accumulate in-memory and are discarded when Build returns.
-	// We use sd directly for execution state writes and commitment computation.
 	txNum, _, err := sd.SeekCommitment(ctx, tx)
 	if err != nil {
 		return err
@@ -222,9 +216,8 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 
 	blockHeight := block.NumberU64()
 
-	// The versioned state holds the block's writes as per-phase write-sets (init/txs/finalize). Apply them to the
-	// domains in order with ApplyWrites, as the parallel executor and block generation do (rw_v3 handles the
-	// self-destruct delete, EIP-161 removal and storage-subtree cascade).
+	// If SELFDESTRUCT or EIP-161 removes an account, ApplyWrites must clear
+	// its storage before applying later writes to the same address.
 	for _, ws := range ba.WriteSets() {
 		if ws == nil || ws.IsEmpty() {
 			continue
@@ -234,7 +227,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		}
 	}
 
-	// The domains now hold every write of the block, so the state root needs no re-execution.
 	rh, err := sd.ComputeCommitment(ctx, tx, false, blockHeight, txNum, logPrefix, nil)
 	if err != nil {
 		return fmt.Errorf("compute commitment failed: %w", err)
@@ -278,8 +270,9 @@ func getNextTransactions(
 		txnprovider.WithParentBlockNum(executionAt),
 		txnprovider.WithParentBlockWaitStop(stopSignalsOf(ctx).parentBlockWaitStopped),
 		txnprovider.WithBlockTime(header.Time),
-		// EIP-8037: runtime state gas is enforced by post-execution rollback
-		// in the block assembler.
+		// The pool cannot predict how much state gas earlier transactions in
+		// the batch will use. Before each transaction runs, the executor checks
+		// its gas limits against the remaining budgets.
 		txnprovider.WithGasTarget(mdgas.NewFullMdGas(
 			header.GasLimit-gasUsed.BlockExecution,
 			header.GasLimit-gasUsed.BlockState,

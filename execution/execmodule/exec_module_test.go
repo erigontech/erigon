@@ -2849,28 +2849,16 @@ func TestAssembleBlockStateGasLimitSSTORE(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestAssembleBlockGasPoolSnapshotRestoreBug exercises the per-tx gas pool
-// snapshot/restore in the block assembler's commitTx path. Under EIP-8037 the
-// pool tracks execution and state gas as separate dimensions, so a restore that
-// only captures the execution dimension and seeds both on restore wrongly
-// inflates the state pool, letting a follow-up tx exceed the block's
-// state-gas limit.
-//
-// The scenario relies on a tx whose runtime state gas exceeds the remaining
-// pool. It reaches the assembler and fails ConsumeState inside
-// ApplyTransaction. The bug then surfaces if a successor tx in the same batch
-// consumes the inflated state pool that the restore wrongly handed back.
-//
-// Fresh senders (each at nonce 0) are required so a failed tx doesn't
-// nonce-block its successors within the batch.
+// TestAssembleBlockGasPoolSnapshotRestoreBug checks that the assembler restores
+// the execution and state gas budgets independently after rejecting a transaction.
+// Using the remaining execution gas for both could let the next transaction
+// exceed the block's state gas limit.
 func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	// Initcode that deploys a 100-byte runtime (100 zero bytes) via CODECOPY.
-	// Per byte deployed: 1530 state gas (CPSB) + 200 execution gas. So each
-	// CREATE consumes ~153K code-deposit state gas on top of the 183.6K runtime
-	// NEW_ACCOUNT charge — a total of ~337K state per tx.
+	// EIP-8037 charges 183,600 state gas for the new account and 1,530 per
+	// byte of runtime code. Each deployment therefore uses 336,600 state gas.
 	const runtimeLen = 100
 	initHeader := []byte{
 		0x60, byte(runtimeLen), // PUSH1 length
@@ -2885,10 +2873,8 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	deployCode = append(deployCode, initHeader...)
 	deployCode = append(deployCode, make([]byte, runtimeLen)...)
 
-	// With a 1_000_000 block gas limit, two txs (~337K state each) leave
-	// the pool at ~326K; a third needs 337K total and fails ConsumeState
-	// during execution. A fourth tx then succeeds against the wrongly
-	// inflated pool, pushing the block's total state gas past gas_limit.
+	// Separate senders ensure that the next transaction reaches the gas
+	// check after a rejection. A nonce gap could mask an incorrect restore.
 	const numSenders = 4
 	keys := make([]*ecdsa.PrivateKey, numSenders)
 	addrs := make([]common.Address, numSenders)
@@ -2925,6 +2911,9 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	baseFee := chainPack.TopBlock.BaseFee().Uint64()
 
+	// The declared gas limit must fit in the remaining state budget before
+	// execution. After two deployments, 400,000 still fits the execution
+	// budget but exceeds the remaining 326,800 state gas.
 	rlpTxs := make([][]byte, numSenders)
 	for i, k := range keys {
 		tx, err := types.SignTx(

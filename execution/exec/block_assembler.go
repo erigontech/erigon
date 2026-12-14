@@ -230,8 +230,9 @@ func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalT
 	return nil
 }
 
-// Only accepted transactions contribute to the cumulative gas counters. Use
-// them to restore all three gas budgets after a failed or rejected transaction.
+// A rejected transaction may have already drawn gas from the pool. Rebuild
+// the execution, state and blob gas budgets independently from the cumulative
+// counters. These count only included transactions, even if they revert.
 func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	header := ba.Header
 	var blobBudget uint64
@@ -320,7 +321,6 @@ func (ba *BlockAssembler) AddTransactions(
 			continue
 		}
 
-		// We use the eip155 signer regardless of the env hf.
 		from, err := txn.Sender(*signer)
 		if err != nil {
 			if ba.cfg.RequireAllTransactions {
@@ -330,8 +330,6 @@ func (ba *BlockAssembler) AddTransactions(
 			continue
 		}
 
-		// Check whether the txn is replay protected. If we're not in the EIP155 (Spurious Dragon) hf
-		// phase, start ignoring the sender until we do.
 		if txn.Protected() && !ba.cfg.ChainConfig.IsSpuriousDragon(header.Number.Uint64()) {
 			if ba.cfg.RequireAllTransactions {
 				return coalescedLogs, true, inclusionError(txn, errors.New("replay protection is not active"))
@@ -379,6 +377,9 @@ func (ba *BlockAssembler) AddTransactions(
 				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", reservedItems, "maxItems", maxItems,
 				"rejectedExecutionGas", ba.balRejectedGas,
 			)
+			// EndTransaction already copied the logs into the shared block state.
+			// Releasing the candidate's state leaves those copies behind, so remove
+			// them explicitly to preserve the next transaction's log indices.
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
 			state.ReleaseExec(cur)
 			if ba.balRejectedGas >= header.GasLimit {
