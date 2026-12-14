@@ -181,16 +181,15 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
-// maxReorgRange is how far below the highest seen slot ForwardSync starts, to cover reorgs. A ForwardSync part for a
-// chain-tip gap covers at most this many slots.
+// maxReorgRange is how far below the highest seen slot ForwardSync starts, to cover reorgs.
 const maxReorgRange = 300
 
-// chainTipGapStaleSlots is how long a ForwardSync part for a chain-tip gap waits for progress. The node is at the tip
-// while it runs.
-const chainTipGapStaleSlots = 4
+// chainTipGapPartSlots is the time limit of a ForwardSync part for a chain-tip gap, in slots. Parts run between
+// ForkChoice passes, so the limit bounds how long the published head and the forkchoice update can wait.
+const chainTipGapPartSlots = 4
 
 // forwardSyncStartSlot starts maxReorgRange slots below the highest seen slot, but not below the finalized slot or the
-// anchor. A chain-tip gap can fork further back, so its parts start at that bound or where the previous part stopped.
+// anchor. A part for a chain-tip gap starts where the gap's download continues.
 func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *chainTipGap) uint64 {
 	if gap != nil {
 		return max(gap.next, finalizedSlot, anchorSlot)
@@ -202,8 +201,46 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 	return max(start, finalizedSlot, anchorSlot)
 }
 
+// chainTipGapPart takes a part selected for an open chain-tip gap. A part first finds the fork point; once it is known,
+// parts download the branch. It reports whether the run downloads, and the gap it downloads for, if any.
+func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download bool, gap *chainTipGap) {
+	if !cfg.chainTipGapPartPending {
+		return true, nil
+	}
+	cfg.chainTipGapPartPending = false
+	if !chainTipGapOpen(cfg) {
+		return false, nil
+	}
+	gap = cfg.chainTipGap
+	if gap.forkSlot != 0 {
+		return true, gap
+	}
+	low := gap.low
+	err := findChainTipGapForkPoint(ctx, cfg, gap)
+	if err == nil && gap.forkSlot == 0 && gap.low == low {
+		err = errors.New("no progress")
+	}
+	if err != nil {
+		logger.Info("[Caplin] Forward sync: the chain-tip gap does not link", "orphanSlot", gap.slot, "err", err)
+		endChainTipGap(cfg, false)
+	} else if gap.forkSlot != 0 {
+		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.forkSlot, "orphanSlot", gap.slot)
+	}
+	return false, nil
+}
+
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+	partCtx := ctx
+	if cfg.chainTipGapPartPending {
+		var cancel context.CancelFunc
+		partCtx, cancel = context.WithTimeout(ctx, chainTipGapPartSlots*time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
+		defer cancel()
+	}
+	download, gap := chainTipGapPart(partCtx, logger, cfg)
+	if !download {
+		return nil
+	}
 	var (
 		shouldInsert  = cfg.executionClient != nil && cfg.executionClient.SupportInsertion() // Check if the execution client supports insertion
 		secsPerLog    = 30                                                                   // Interval in seconds for logging progress
@@ -212,10 +249,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		currentSlot   atomic.Uint64                                                          // Atomic variable to track the current slot
 		finalizedSlot = cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
 	)
-	var gap *chainTipGap
-	if chainTipGapOpen(cfg) {
-		gap = cfg.chainTipGap
-	}
 	startSlot := forwardSyncStartSlot(cfg.forkChoice.HighestSeen(), finalizedSlot, cfg.forkChoice.AnchorSlot(), gap)
 	if gap != nil {
 		defer func() { finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot()) }()
@@ -225,8 +258,11 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	// is on disk if the anchor was a FULL block. This must happen before any blocks are
 	// processed (via forward sync OR gossip), because blocks built on a FULL parent need
 	// the parent's envelope on disk so ProcessParentExecutionPayload can resolve it.
-	if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
-		logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
+	// A gap part skips it: a child of the anchor fetches the envelope when it is imported.
+	if gap == nil {
+		if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+			logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
+		}
 	}
 
 	// Set HTTP fallback URL for when P2P blocks_by_range fails.
@@ -246,17 +282,10 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			return progress, err
 		}
 		currentSlot.Store(progress)
-		// Keep peers up to date as we catch up. During a replay, the highest seen block can be later than this batch,
-		// so its slot goes with its root. The slot is read from the root's header, because fork choice stores the
-		// highest seen root and slot separately.
+		// Keep peers up to date as we catch up. During a replay, the highest seen block can be later than this batch.
 		if progress > initialProgress {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
-			headRoot, headSlot := fc.Root, fc.Epoch*cfg.beaconCfg.SlotsPerEpoch
-			if root := cfg.forkChoice.HighestSeenRoot(); root != (common.Hash{}) {
-				if header, ok := cfg.forkChoice.GetHeader(root); ok {
-					headRoot, headSlot = root, header.Slot
-				}
-			}
+			headRoot, headSlot := highestSeenStatusHead(cfg, fc)
 			if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, headSlot); err != nil {
 				logger.Debug("Could not update status during forward sync", "err", err)
 			}
@@ -266,9 +295,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Get the current slot of the chain tip
 	chainTipSlot := cfg.ethClock.GetCurrentSlot()
-	if gap != nil {
-		chainTipSlot = min(chainTipSlot, startSlot+maxReorgRange)
-	}
 	logger.Info("[Caplin] Forward Sync", "from", currentSlot.Load(), "to", chainTipSlot)
 	prevProgress := currentSlot.Load()
 
@@ -277,9 +303,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	staleTimeout := 2 * time.Minute
 	if cfg.beaconCfg.GetCurrentStateVersion(cfg.ethClock.GetCurrentEpoch()) < clparams.GloasVersion {
 		staleTimeout = 5 * time.Minute
-	}
-	if gap != nil {
-		staleTimeout = chainTipGapStaleSlots * time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second
 	}
 	lastProgressTime := time.Now()
 	lastProgressSlot := currentSlot.Load()
@@ -317,23 +340,25 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
 	for downloader.GetHighestProcessedSlot() < chainTipSlot {
-		if downloader.RequestMore(ctx) && downloader.ImportHeldGloasTip(ctx, gloasPayloadRetryBudget, importTip) {
+		atGloasTip := downloader.RequestMore(partCtx)
+		if ctx.Err() == nil && partCtx.Err() != nil {
+			break
+		}
+		if atGloasTip && downloader.ImportHeldGloasTip(partCtx, gloasPayloadRetryBudget, importTip) {
 			endedAtTip = true
 			logger.Info("[Caplin] Forward sync ended at a Gloas tip without a successor", "slot", downloader.GetHighestProcessedSlot())
 			break
 		}
 
-		// Detect stale progress: if no new slots processed for staleTimeout, exit.
-		// ChainTipSync will take over using gossip, which works better near the chain tip.
+		// Detect stale progress: if no new slots processed for staleTimeout, exit, so gossip can deliver the blocks.
 		if cur := currentSlot.Load(); cur > lastProgressSlot {
 			lastProgressSlot = cur
 			lastProgressTime = time.Now()
 		} else if time.Since(lastProgressTime) > staleTimeout {
-			logger.Info("[Caplin] Forward sync: no progress, handing off to ChainTipSync",
+			logger.Info("[Caplin] Forward sync: no progress, ending the run",
 				"progress", currentSlot.Load(), "targetSlot", chainTipSlot,
 				"stale", time.Since(lastProgressTime).Round(time.Second))
-			// Before handing off to ChainTipSync, try to set the head state so that
-			// gossip beacon_block messages won't be ignored (Syncing() becomes false).
+			// Set the head state, so that gossip beacon_block messages are not ignored (Syncing() becomes false).
 			setHeadStateFromForkChoice(cfg, logger)
 			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
 			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))

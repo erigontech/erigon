@@ -101,11 +101,11 @@ type Cfg struct {
 	forkChoiceIndicesChanged     <-chan struct{}
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
-	// chainTipGap is set while ForwardSync parts cover a chain-tip block whose fork point is below the ancestor lookup
-	// window.
+	// chainTipGap is set while ForwardSync parts handle a chain-tip block that the ancestor lookup window does not link.
 	chainTipGap *chainTipGap
-	// chainTipGapRetrySlot is the first slot at which a new chain-tip gap can be recorded. A peer can serve unlinked
-	// chains at will, so a gap is followed by a back-off.
+	// chainTipGapPartPending marks a ForwardSync run that ForkChoice selected for the gap; only such a run is a gap part.
+	chainTipGapPartPending bool
+	// chainTipGapRetrySlot is the first slot at which a new chain-tip gap can be recorded.
 	chainTipGapRetrySlot uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
@@ -472,7 +472,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.pendingBlockWrite != nil {
 						return ChainTipSync
 					}
-					// ForkChoice runs between the parts of a chain-tip gap, so the head and the forkchoice update stay current.
+					// ForkChoice runs between the parts of a chain-tip gap.
 					if cfg.chainTipGap != nil {
 						return ForkChoice
 					}
@@ -500,11 +500,8 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.pendingBlockWrite != nil {
 						return ChainTipSync
 					}
-					if cfg.safeUpdatePending {
+					if cfg.safeUpdatePending || chainTipGapOpen(cfg) {
 						return ForkChoice
-					}
-					if !args.headUnpublished && chainTipGapOpen(cfg) {
-						return ForwardSync
 					}
 					if x := catchUpPublishingHead(args); x != "" {
 						return x
@@ -523,8 +520,14 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.forkChoiceSuperseded {
 						return ForkChoice
 					}
-					if x := MetaCatchingUp(args); x != "" {
-						return x
+					next := MetaCatchingUp(args)
+					// A gap part runs only right after ForkChoice, so the head is published before it.
+					if (next == "" || next == ChainTipSync) && chainTipGapOpen(cfg) {
+						cfg.chainTipGapPartPending = true
+						return ForwardSync
+					}
+					if next != "" {
+						return next
 					}
 					return CleanupAndPruning
 				},
@@ -681,6 +684,17 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	})
 }
 
+// highestSeenStatusHead returns the highest seen root and its slot, or the finalized checkpoint without one. The slot
+// is read from the root's header, because fork choice stores the highest seen root and slot separately.
+func highestSeenStatusHead(cfg *Cfg, fc solid.Checkpoint) (common.Hash, uint64) {
+	if root := cfg.forkChoice.HighestSeenRoot(); root != (common.Hash{}) {
+		if header, ok := cfg.forkChoice.GetHeader(root); ok {
+			return root, header.Slot
+		}
+	}
+	return fc.Root, fc.Epoch * cfg.beaconCfg.SlotsPerEpoch
+}
+
 // refreshStatusFromForkChoice updates the advertised P2P status using local forkchoice state.
 func refreshStatusFromForkChoice(cfg *Cfg) {
 	fc := cfg.forkChoice.FinalizedCheckpoint()
@@ -691,14 +705,9 @@ func refreshStatusFromForkChoice(cfg *Cfg) {
 	headRoot, headSlot, err := cfg.forkChoice.GetHead(nil)
 	if err != nil {
 		// GetHead can fail during initial sync when the fork graph is sparse.
-		// Fall back to the highest-seen block root/slot so peers see a
+		// Fall back to the highest-seen block so peers see a
 		// consistent head rather than slot 0 which would get us banned.
-		headSlot = cfg.forkChoice.HighestSeen()
-		headRoot = cfg.forkChoice.HighestSeenRoot()
-		if headRoot == (common.Hash{}) {
-			headRoot = fc.Root
-			headSlot = fc.Epoch * cfg.beaconCfg.SlotsPerEpoch
-		}
+		headRoot, headSlot = highestSeenStatusHead(cfg, fc)
 	}
 	if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, headSlot); err != nil {
 		log.Trace("Could not refresh status", "err", err)

@@ -107,8 +107,8 @@ func TestForwardSyncFlushesBlockCollectorAfterInsertion(t *testing.T) {
 func TestForwardSyncStartSlot(t *testing.T) {
 	require.EqualValues(t, 700, forwardSyncStartSlot(1000, 64, 63, nil), "maxReorgRange below the highest seen slot")
 	require.EqualValues(t, 100, forwardSyncStartSlot(200, 64, 100, nil), "not below the anchor")
-	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{}), "the first part of a chain-tip gap starts at the finalized slot")
-	require.EqualValues(t, 500, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 500}), "a later part starts where the previous one stopped")
+	require.EqualValues(t, 500, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 500}), "a chain-tip gap part starts where its download continues")
+	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 10}), "not below the finalized slot")
 }
 
 // A ForwardSync part that makes no progress ends the gap without linking it, so the next gap waits for the long
@@ -122,7 +122,8 @@ func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	clock.EXPECT().GetCurrentEpoch().Return(anchorSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(anchorSlot).AnyTimes()
 	cfg.ethClock = clock
-	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10}
+	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10, forkSlot: anchorSlot + 1, next: anchorSlot}
+	cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
 

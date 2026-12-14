@@ -436,34 +436,44 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 			cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
 		}
 		if errors.Is(err, errAncestorsNotInWindow) && start > floor {
-			handChainTipGapToForwardSync(cfg, orphan, start)
+			recordChainTipGap(cfg, batch.Peer, orphan, start)
 		}
 		return batch.Data
 	}
 	return append(ancestors, batch.Data...)
 }
 
-// chainTipGap is a chain-tip block that the ancestor lookup window does not link to fork choice. Its fork point is
-// further back, so ForwardSync parts cover the slots from the finalized slot up to the block.
+// chainTipGap is a chain-tip block that the ancestor lookup window does not link to fork choice. The first ForwardSync
+// part looks for its fork point; the later parts download the block's branch from there.
 type chainTipGap struct {
-	parent common.Hash // the block's missing parent
-	slot   uint64      // the block's slot
-	next   uint64      // the first slot of the next ForwardSync part; zero before the first part
+	parent   common.Hash // the block's missing parent
+	slot     uint64      // the block's slot
+	peer     string      // the peer that served the block
+	need     common.Hash // the lowest unknown root on the block's branch while the fork point is searched
+	low      uint64      // the searched branch has no unknown block below need from this slot up
+	forkSlot uint64      // the slot of the lowest unknown block on the branch; zero until it is found
+	next     uint64      // the first slot of the next download part
 }
 
 // chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after one ended without linking its block,
 // because ForwardSync could not link it and a peer can repeat it.
 const chainTipGapUnlinkedBackoffEpochs = 4
 
-// handChainTipGapToForwardSync records a gap, so ChainTipSync goes to ForwardSync next. An open gap is kept, and a new
-// one is recorded only from cfg.chainTipGapRetrySlot.
-func handChainTipGapToForwardSync(cfg *Cfg, orphan *cltypes.SignedBeaconBlock, windowStart uint64) {
+// recordChainTipGap records a gap that a later ForwardSync part handles. An open gap is kept, and a new one is recorded
+// only from cfg.chainTipGapRetrySlot.
+func recordChainTipGap(cfg *Cfg, peer string, orphan *cltypes.SignedBeaconBlock, windowStart uint64) {
 	if chainTipGapOpen(cfg) || cfg.ethClock.GetCurrentSlot() < cfg.chainTipGapRetrySlot {
 		return
 	}
-	log.Info("[chainTipSync] the ancestor lookup window does not link a chain-tip block, running forward sync from the finalized slot",
+	log.Info("[chainTipSync] the ancestor lookup window does not link a chain-tip block, recording a gap for forward sync",
 		"orphanSlot", orphan.Block.Slot, "windowStart", windowStart)
-	cfg.chainTipGap = &chainTipGap{parent: orphan.Block.ParentRoot, slot: orphan.Block.Slot}
+	cfg.chainTipGap = &chainTipGap{
+		parent: orphan.Block.ParentRoot,
+		slot:   orphan.Block.Slot,
+		peer:   peer,
+		need:   orphan.Block.ParentRoot,
+		low:    orphan.Block.Slot,
+	}
 }
 
 // chainTipGapOpen reports whether a recorded chain-tip gap still needs ForwardSync. It ends the gap once fork choice
@@ -494,8 +504,46 @@ func endChainTipGap(cfg *Cfg, linked bool) {
 	cfg.chainTipGapRetrySlot = cfg.ethClock.GetCurrentSlot() + backoff*cfg.beaconCfg.SlotsPerEpoch
 }
 
-// finishChainTipGapPart runs when a ForwardSync part for gap returns. The gap ends if the part linked it, made no
-// progress, or passed the block's slot; otherwise the next part starts where this one stopped.
+var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does not link to fork choice")
+
+// findChainTipGapForkPoint walks the gap's branch down from the block, one range page at a time, until a block's parent
+// is known to fork choice. Empty pages are skipped. A page whose blocks do not chain by parent root from gap.need means
+// the peer is on another branch. It returns nil without a fork point when ctx ends, so the next part continues.
+func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) error {
+	floor := max(cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch, cfg.forkChoice.AnchorSlot())
+	for gap.low > floor {
+		start := max(gap.low-min(gap.low, maxChainTipRequestCount), floor)
+		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, gap.peer, start, gap.low-start)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, signed := range slices.Backward(blocks) {
+			block := signed.Block
+			root, err := block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			if root != gap.need {
+				return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, block.Slot)
+			}
+			gap.low = block.Slot
+			if _, known := cfg.forkChoice.GetHeader(block.ParentRoot); known {
+				gap.forkSlot = block.Slot
+				gap.next = block.Slot - 1
+				return nil
+			}
+			gap.need = block.ParentRoot
+		}
+		gap.low = start
+	}
+	return errChainTipGapNotLinked
+}
+
+// finishChainTipGapPart runs when a ForwardSync download part for gap returns. The gap ends if the part linked it, made
+// no progress, or passed the block's slot; otherwise the next part starts where this one stopped.
 func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64) {
 	if !chainTipGapOpen(cfg) {
 		return
