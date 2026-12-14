@@ -168,12 +168,12 @@ func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error
 		address                      accounts.Address
 		maxRequests, slotsPerRequest uint64
 	}{
-		{cfg.GetWithdrawalRequestContract(), 16, 3},
-		{cfg.GetConsolidationRequestContract(), 2, 4},
-		{cfg.GetBuilderDepositContract(), 64, 6},
-		{cfg.GetBuilderExitContract(), 16, 3},
-		{cfg.GetValidatorPQRegistrationContract(), 1024, 5},
-		{cfg.GetBuilderPQRegistrationContract(), 1024, 4},
+		{address: cfg.GetWithdrawalRequestContract(), maxRequests: 16, slotsPerRequest: 3},
+		{address: cfg.GetConsolidationRequestContract(), maxRequests: 2, slotsPerRequest: 4},
+		{address: cfg.GetBuilderDepositContract(), maxRequests: 64, slotsPerRequest: 6},
+		{address: cfg.GetBuilderExitContract(), maxRequests: 16, slotsPerRequest: 3},
+		{address: cfg.GetValidatorPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 5},
+		{address: cfg.GetBuilderPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 4},
 	}
 	// The first four slots hold excess, count, head and tail. Queue records
 	// follow in order, starting at slot 4 for request index zero.
@@ -193,15 +193,16 @@ func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error
 		if err != nil {
 			return err
 		}
-		pending := tail.Sub(&tail, &head)
-		count := q.maxRequests
-		if pending.LtUint64(count) {
-			count = pending.Uint64()
+		var pending uint256.Int
+		pending.Sub(&tail, &head)
+		dequeueCount := q.maxRequests
+		if pending.LtUint64(dequeueCount) {
+			dequeueCount = pending.Uint64()
 		}
-		var first uint256.Int
-		first.Mul(&head, uint256.NewInt(q.slotsPerRequest))
-		first.AddUint64(&first, dataStart)
-		ba.balBuilder.Reserve(q.address, first, count*q.slotsPerRequest)
+		var firstSlot uint256.Int
+		firstSlot.Mul(&head, uint256.NewInt(q.slotsPerRequest))
+		firstSlot.AddUint64(&firstSlot, dataStart)
+		ba.balBuilder.Reserve(q.address, firstSlot, dequeueCount*q.slotsPerRequest)
 	}
 	return nil
 }
@@ -341,9 +342,9 @@ func (ba *BlockAssembler) AddTransactions(
 		// Only included transactions advance the BAL index. Keep writes and
 		// cumulative gas local until the candidate fits.
 		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), len(ba.Txns))
-		gasUsed := ba.gasUsed
+		gasAfterTxn := ba.gasUsed
 		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
-			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasUsed, *vmConfig)
+			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasAfterTxn, *vmConfig)
 		if err != nil {
 			state.ReleaseExec(cur)
 			if ba.cfg.RequireAllTransactions {
@@ -370,7 +371,7 @@ func (ba *BlockAssembler) AddTransactions(
 		}
 		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
-			ba.balRejectedGas += gasUsed.BlockExecution - ba.gasUsed.BlockExecution
+			ba.balRejectedGas += gasAfterTxn.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
 				fmt.Sprintf("[%s] Skipping transaction that exceeds the remaining BAL budget", logPrefix),
 				"block", header.Number.Uint64(), "hash", txn.Hash(),
@@ -390,7 +391,7 @@ func (ba *BlockAssembler) AddTransactions(
 		}
 		ba.recordPhase(cur, writes)
 		state.ReleaseExec(cur)
-		ba.gasUsed = gasUsed
+		ba.gasUsed = gasAfterTxn
 		protocol.SetGasUsed(header, &ba.gasUsed)
 		ba.AddTxn(txn)
 		ba.Receipts = append(ba.Receipts, receipt)

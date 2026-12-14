@@ -2849,11 +2849,11 @@ func TestAssembleBlockStateGasLimitSSTORE(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestAssembleBlockGasPoolSnapshotRestoreBug checks that the assembler restores
-// the execution and state gas budgets independently after rejecting a transaction.
+// TestAssembleBlockRestoresGasBudgetsAfterRejection checks that the assembler
+// restores the execution and state gas budgets independently after a rejection.
 // Using the remaining execution gas for both could let the next transaction
 // exceed the block's state gas limit.
-func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
+func TestAssembleBlockRestoresGasBudgetsAfterRejection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 

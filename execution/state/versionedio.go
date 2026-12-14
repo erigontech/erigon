@@ -2741,13 +2741,13 @@ func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems u
 	// Near the limit, use Add's inclusion rules to deduplicate just this candidate.
 	candidate := NewBlockAccessListBuilder()
 	candidate.Add(candidate.Next(), rs, writes)
-	for addr, account := range candidate.ac {
-		prev := b.ac[addr]
-		if prev == nil {
-			items += uint64(1 + account.slotCount())
+	for addr, incoming := range candidate.ac {
+		accepted := b.ac[addr]
+		if accepted == nil {
+			items += uint64(1 + incoming.slotCount())
 		} else {
-			for key := range account.slots {
-				if !prev.hasSlot(key) {
+			for key := range incoming.slots {
+				if !accepted.hasSlot(key) {
 					items++
 				}
 			}
@@ -2764,14 +2764,14 @@ func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems u
 	// Count shared entries once. Checking the slots already touched against
 	// the reserved ranges avoids enumerating every slot in a long queue.
 	for addr, ranges := range b.reserved {
-		prev, next := b.ac[addr], candidate.ac[addr]
-		if prev == nil && next == nil {
+		accepted, incoming := b.ac[addr], candidate.ac[addr]
+		if accepted == nil && incoming == nil {
 			continue
 		}
 		items--
 		if len(ranges) != 0 {
-			items -= prev.reservedSlots(ranges, nil)
-			items -= next.reservedSlots(ranges, prev)
+			items -= accepted.reservedSlots(ranges, nil)
+			items -= incoming.reservedSlots(ranges, accepted)
 		}
 		if items <= maxItems {
 			return true
@@ -3226,10 +3226,10 @@ func (account *accountState) slots(yield func(accounts.StorageKey) bool) {
 	}
 }
 
-func (account *accountState) reservedSlots(ranges []slotRange, prev *accountState) uint64 {
+func (account *accountState) reservedSlots(ranges []slotRange, alreadyCounted *accountState) uint64 {
 	var count uint64
 	for key := range account.slots {
-		if prev != nil && prev.hasSlot(key) {
+		if alreadyCounted != nil && alreadyCounted.hasSlot(key) {
 			continue
 		}
 		slot := key.Value().U256()
