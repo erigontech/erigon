@@ -19,11 +19,36 @@ package state
 import (
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+func TestBlockAccessListBuilderItemCount(t *testing.T) {
+	a := accounts.InternAddress(common.Address{1})
+	b := accounts.InternAddress(common.Address{2})
+	key := accounts.InternKey(common.Hash{31: 1})
+	var reads ReadSet
+	reads.SetStorage(a, key, VersionedRead[uint256.Int]{})
+	reads.SetStorage(b, key, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{internal: true}})
+	builder := NewBlockAccessListBuilder()
+	builder.Add(-1, reads, nil)
+	require.Equal(t, uint64(2), builder.ItemCount())
+
+	writes := &WriteSet{}
+	writes.SetStorage(a, key, &VersionedWrite[uint256.Int]{Val: uint256.Int{1}})
+	writes.SetStorage(b, key, &VersionedWrite[uint256.Int]{Val: uint256.Int{2}})
+	builder.Add(0, reads, writes)
+	builder.Add(1, reads, nil)
+	require.Equal(t, uint64(4), builder.ItemCount())
+	gasLimit := builder.ItemCount() * types.BalItemCost
+	bal := builder.Build()
+	require.NoError(t, bal.ValidateMaxItems(gasLimit))
+	require.Error(t, bal.ValidateMaxItems(gasLimit-1))
+}
 
 func TestBlockAccessListBuilderRegistersValuelessWrites(t *testing.T) {
 	addr := accounts.InternAddress(common.Address{19: 0x42})
