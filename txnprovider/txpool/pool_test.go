@@ -4664,9 +4664,11 @@ func TestBlobNonceRetryFrameBypass(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 				pool.lock.Lock()
-				pool.removeFromSubPool(pool.byHash[string(frame.IDHash[:])], "test revalidation")
-				require.True(t, pool.hasParkedFrame(frame.SenderID))
+				pooled := pool.byHash[string(frame.IDHash[:])]
+				pool.removeFromSubPool(pooled, "test revalidation")
+				got := pool.parkedFrame(frame.SenderID)
 				pool.lock.Unlock()
+				require.Same(t, pooled, got)
 			} else {
 				txns.Append(frame, sender[:], true)
 			}

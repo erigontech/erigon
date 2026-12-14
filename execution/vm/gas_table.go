@@ -787,7 +787,8 @@ func gasProofStaticCall(evm *EVM, call *CallContext, gas mdgas.MdGas, memorySize
 	if _, stateful := p.(StatefulPrecompiledContract); !active || stateful {
 		return mdgas.MdGasCost{}, ErrProofStaticCallTarget
 	}
-	// Every eligible precompile starts warm in the proof's private access set.
+	// Eligible precompiles are always warm during proof execution, so pricing
+	// STATICCALL needs no lookup or update in the transaction's access list.
 	return gasStaticCall(evm, call, gas, memorySize)
 }
 

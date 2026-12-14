@@ -38,13 +38,23 @@ var (
 // FrameProofHeaderSize covers the claim key and message that precede the witness.
 const FrameProofHeaderSize = 2 * length.Hash
 
+// Hashing can precede validation. A short PROOF frame is invalid, but its
+// hashes still use all available data as the header and an empty witness.
+func (frame *Frame) proofParts() (header, witness []byte, ok bool) {
+	if frame.Mode != FrameProof {
+		return nil, nil, false
+	}
+	headerLen := min(len(frame.Data), FrameProofHeaderSize)
+	return frame.Data[:headerLen], frame.Data[headerLen:], true
+}
+
 // FrameClaim identifies exactly what one verifier has authorized.
 type FrameClaim struct {
 	Verifier     common.Address
 	Key, Message common.Hash
 }
 
-// ProofFrame encodes a claim and its witness. A zero Message selects the transaction signature hash.
+// ProofFrame encodes a claim and its witness. A zero Message selects the transaction's signing hash.
 func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
 	data := make([]byte, FrameProofHeaderSize+len(witness))
 	copy(data, claim.Key[:])
@@ -53,11 +63,12 @@ func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
 	return Frame{Mode: FrameProof, Target: &claim.Verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
 }
 
-// Claim resolves a zero message to the transaction signature hash. The frame must have passed structural validation.
-func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameClaim {
+// Claim reads a structurally valid proof frame. Only a zero message needs
+// the signing hash, which can require hashing the data of every other frame.
+func (frame *Frame) Claim(sender common.Address, signingHash func() common.Hash) FrameClaim {
 	msg := common.Hash(frame.Data[length.Hash:FrameProofHeaderSize])
 	if msg == (common.Hash{}) {
-		msg = signingHash
+		msg = signingHash()
 	}
 	return FrameClaim{
 		Verifier: frame.ResolvedTarget(sender),
@@ -66,8 +77,8 @@ func (frame *Frame) Claim(sender common.Address, signingHash common.Hash) FrameC
 	}
 }
 
-// FrameVerifierGas is zero for addresses that do not name a native verifier.
-func FrameVerifierGas(verifier common.Address) uint64 {
+// frameVerifierGas returns zero for addresses that do not name a native verifier.
+func frameVerifierGas(verifier common.Address) uint64 {
 	switch verifier {
 	case FrameSecp256k1Verifier:
 		return params.Secp256k1VerifyGasEIP8141
@@ -88,7 +99,13 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 	if previous := tx.verifiedProofs.Load(); previous != nil {
 		cached = *previous
 	}
-	var signingHash common.Hash
+	var hash common.Hash
+	signingHash := func() common.Hash {
+		if hash == (common.Hash{}) {
+			hash = tx.SigningHash(nil)
+		}
+		return hash
+	}
 	var updated []nativeProofKey
 	matched := 0
 	for i := range tx.Frames {
@@ -96,7 +113,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Mode != FrameProof {
 			break
 		}
-		cost := FrameVerifierGas(f.ResolvedTarget(tx.SenderAddress))
+		cost := frameVerifierGas(f.ResolvedTarget(tx.SenderAddress))
 		if cost == 0 {
 			continue
 		}
@@ -104,10 +121,6 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
 		claim := f.Claim(tx.SenderAddress, signingHash)
-		if claim.Message == (common.Hash{}) {
-			signingHash = tx.SigningHash(nil)
-			claim.Message = signingHash
-		}
 		witness := f.Data[FrameProofHeaderSize:]
 		key := nativeProofKey{claim, crypto.Keccak256Hash(witness)}
 		if updated == nil && matched < len(cached) && cached[matched] == key {

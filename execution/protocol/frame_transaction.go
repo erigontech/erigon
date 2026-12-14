@@ -202,7 +202,7 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		refund = min(st.state.GetRefund(), used.Total()/params.RefundQuotientEIP3529)
 	}
 	// Refunds reduce the payer's fee, but do not free block execution capacity.
-	// The calldata floor applies to execution gas; state gas is paid in addition.
+	// Apply the floor for RLP-encoded frames to execution gas before adding state gas.
 	blockExecution := max(used.Execution, floor)
 	paidExecution := floor
 	if used.Execution > refund {

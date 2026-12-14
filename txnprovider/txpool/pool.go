@@ -1960,7 +1960,7 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 		return nil
 	}
 	penalty := view.bySender[txn.SenderID]
-	if p.hasParkedFrame(txn.SenderID) && penalty.retains(p.all.senderIDFrameTxn[txn.SenderID]) {
+	if penalty.retains(p.parkedFrame(txn.SenderID)) {
 		return nil
 	}
 	nonce, _, _, err := p.senders.info(view.state, txn.SenderID)
@@ -2992,7 +2992,7 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	delete(p.frameAccountsToRefresh, sender)
 	// A frame awaiting restoration or revalidation cannot advance the account
 	// nonce. Keep its chain queued and defer gap eviction until it is usable or removed.
-	nonceChainBlocked := p.hasParkedFrame(senderID)
+	nonceChainBlocked := p.parkedFrame(senderID) != nil
 	reserved := p.frameReservations[sender]
 	if senderBalance.Gt(&reserved.cost) {
 		senderBalance.Sub(&senderBalance, &reserved.cost)
@@ -3231,7 +3231,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 	var blocked []*metaTxn
 	if len(p.all.senderIDFrameTxn) > 0 && p.queued.Len() > p.queued.limit {
 		for _, tx := range p.queued.best.ms {
-			if p.hasParkedFrame(tx.TxnSlot.SenderID) {
+			if p.parkedFrame(tx.TxnSlot.SenderID) != nil {
 				blocked = append(blocked, tx)
 			}
 		}
