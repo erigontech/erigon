@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/rawdb/rawdbhelpers"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execfinality"
@@ -177,10 +178,14 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 			"mgas", dbg.Exec0Gas.Swap(0)/1e6, "txs", dbg.Exec0Txs.Swap(0))
 		mark = dbg.Exec0Now()
 
+		stepsInDB := func() string {
+			return fmt.Sprintf("%.2f", rawdbhelpers.IdxStepsCountV3(tx, tx.Debug().StepSize()))
+		}
+		stepsBefore := stepsInDB()
 		if err := cfg.PruneFn(ctx, cfg.InitialCycle, tx, sd); err != nil {
 			return tx, sd, err
 		}
-		dbg.Exec0Log("prune", mark)
+		dbg.Exec0Log("prune", mark, "stepsBefore", stepsBefore, "stepsAfter", stepsInDB())
 		mark = dbg.Exec0Now()
 
 		if cfg.ShouldBreak != nil {
