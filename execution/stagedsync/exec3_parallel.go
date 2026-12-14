@@ -1004,9 +1004,10 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
-		// The errgroup cancels with err only after closeApplyChannels; publish it first
-		// so the apply loop does not read the leftover tx results as an invalid block.
-		if err != nil && !errors.Is(err, rules.ErrInvalidBlock) {
+		// The errgroup cancels the context only after the result channels close.
+		// Publish the error first so the apply loop gives it priority over missing
+		// results or a trie root mismatch caused by the interrupted batch.
+		if err != nil {
 			pe.cancelOperational(0, err)
 		}
 	}()
