@@ -660,6 +660,10 @@ As of now:
 processes them for itself. `rcache` carries the logs a query wants, so it is an extension
 alongside the indices it is read with.
 
+Extension is not the same property as auxiliary. This line is about who processes the data; being
+auxiliary is about how long it stays available (§ 12.8). The extensions this producer ships are
+not auxiliary — they are retained like domains.
+
 ### 12.2 One namespace, narrowed
 
 Capability commands already narrow along their path — holding `/snapshot` confers
@@ -752,8 +756,10 @@ Two consequences the rest of the scheme has to absorb.
 
 **History is optional, so need carries a horizon.** "From now on" is a legal answer — an index
 created without a backfill. A need declaration is therefore (extension, from where), not a
-boolean, and a tip-only extension is a normal state rather than an incomplete one. Whatever
-reports progress (§ 12.5) has to distinguish "caught up to its horizon" from "still backfilling".
+boolean, and a tip-only extension is a normal state rather than an incomplete one. But the
+consumer's horizon is only a *request*; what it can actually get is bounded by the suppliers'
+window (§ 12.8), so progress has three outcomes rather than two: still backfilling, caught up, and
+**cannot be satisfied past here**.
 
 **Extension output still has to be reproducible**, for the same reason everything else does: a
 name must determine its bytes. Two participants covering the same range must agree, and extension
@@ -790,7 +796,42 @@ cheap to ignore for chain data and load-bearing here. It is also where `unreadab
 `absent` does its real work: an app extension nobody is serving right now has not been shown not
 to exist.
 
-### 12.8 The precondition
+### 12.8 What makes data auxiliary: a bounded availability guarantee
+
+The horizon is not really the consumer's choice. In practice it is **how long the cooperating
+nodes are prepared to keep sharing the data**, and that is typically time-bounded. **That is what
+makes data auxiliary** — not that it is derived, and not that consensus does not need it.
+
+This separates two words this document had been using as one:
+
+| | What it is about | Test |
+|---|---|---|
+| **Extension** | who processes it | the node holds it only because something else will read it |
+| **Auxiliary** | how long it is available | it is held for as long as its suppliers choose, which is finite |
+
+The RPC-support extensions are extensions with **chain-grade availability**: their supplier set is
+the whole publisher population and they are retained like domains. An app dataset is an extension
+with a **window**. Both are extensions; only the second is auxiliary. Being an extension is why it
+is carried separately; being auxiliary is why its availability has to be stated rather than
+assumed.
+
+Three things the scheme has to carry as a result.
+
+**An extension document declares a window, not only coverage.** Coverage says which ranges exist
+now; a window says how much longer they will. A consumer deciding whether to configure a root
+needs both, and they are different facts — a complete coverage list with a thirty-day window is
+not the same offer as the same list with no expiry.
+
+**Expiry is the steady state, not a fault.** For chain data a file leaving the set is a defect; for
+an auxiliary extension it is routine. So the consistency checks and the retention machinery have
+to treat an extension's aging-out as ordinary — withdraw before release, and nothing alarms.
+
+**This is where `unreadable` rather than `absent` is load-bearing**, not merely correct. Data that
+has aged past its suppliers' window has not been shown never to have existed, and a consumer that
+reads it as absent will conclude the chain says something it does not. A bounded guarantee makes
+that failure the normal case rather than an edge case.
+
+### 12.9 The precondition
 
 A role the node does not hold must read as **unreadable**, never **absent**. Today it does the
 opposite: with `Enabled: false`, `DomainRoTx.GetLatest`, `GetAsOf` and `GetLatestValSize` return
@@ -800,7 +841,7 @@ forbids, and it is why the existing flag has to be hard — a node whose files h
 indistinguishable from a chain where the value never existed. Need cannot safely be mutable until
 this answer changes.
 
-### 12.9 Open
+### 12.10 Open
 
 - The `<ext>` vocabulary and the extension → roles mapping. File names carry the role token, not
   the extension, so the extension name must never be required in order to classify a file.
@@ -949,7 +990,7 @@ Can follow the cut:
 - The need interface itself, and the two worked examples (`rcache`, the log/trace indices).
 - Pointing the phase-1 gate at declared need rather than at the peer's offer.
 
-Blocked on, and not by itself a format question: the read answer of § 12.8. Until a role the node
+Blocked on, and not by itself a format question: the read answer of § 12.9. Until a role the node
 does not hold reads `unreadable` rather than `absent`, need cannot be mutable at runtime, so the
 examples cannot be wired even though the format is settled.
 
