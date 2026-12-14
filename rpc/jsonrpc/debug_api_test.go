@@ -1131,6 +1131,9 @@ func TestTraceBlockErrorBeforeWrite(t *testing.T) {
 		require.Contains(t, obj, "txHash", "tx entry %d missing txHash", i)
 		require.Contains(t, obj, "error", "tx entry %d: error must be inside the tx object, not at array level", i)
 		require.NotContains(t, obj, "result", "tx entry %d: result must not be written when error occurs before any write", i)
+		var reason string
+		require.NoError(t, json.Unmarshal(obj["error"], &reason), "tx entry %d: error must be a string, not an RPC error object: %s", i, obj["error"])
+		require.Contains(t, reason, "garbage", "tx entry %d", i)
 	}
 }
 
@@ -1145,13 +1148,14 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	s.WriteObjectStart()
 	s.Field("txHash")
 	s.WriteString("0xdeadbeef")
-	err := rpc.WriteFieldOrError(s, "result", func(*jsonstream.Stream) error {
+	err := rpc.WriteFieldOrRewind(s, "result", func(*jsonstream.Stream) error {
 		s.WriteObjectStart()
 		s.Field("from")
 		s.WriteString("0xabcd")
 		return errors.New("partial write error")
 	})
 	require.Error(t, err)
+	s.Field("error").WriteString(err.Error())
 	s.WriteObjectEnd()
 
 	s.WriteArrayEnd()
@@ -1165,6 +1169,9 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	require.Contains(t, obj, "txHash")
 	require.Contains(t, obj, "result", "a result the tracer started must be kept")
 	require.Contains(t, obj, "error", "error must be inside the tx object, not at array level")
+	var reason string
+	require.NoError(t, json.Unmarshal(obj["error"], &reason), "error must be a string: %s", obj["error"])
+	require.Equal(t, "partial write error", reason)
 	var resultObj map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(obj["result"], &resultObj), "result must be valid JSON: %s", obj["result"])
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -141,6 +142,54 @@ func createTestBodySegmentWithBody(t testing.TB, from, to uint64, dir string, ve
 	num := make([]byte, binary.MaxVarintLen64)
 	for i, g, pos := uint64(0), d.MakeGetter(), uint64(0); g.HasNext(); i++ {
 		require.NoError(t, idx.AddKey(num[:binary.PutUvarint(num, i)], pos))
+		pos, _ = g.Skip()
+	}
+	require.NoError(t, idx.Build(t.Context()))
+}
+
+// createTestHeaderSegment writes a headers file holding one header per block of [from, to), stored as
+// the block files store them: hash prefix byte, header encoding.
+func createTestHeaderSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, logger log.Logger) {
+	t.Helper()
+	createTestHeaderSegmentWithHeader(t, from, to, dir, ver, func(blockNum uint64) *types.Header {
+		return &types.Header{Number: *uint256.NewInt(blockNum), Extra: []byte("header")}
+	}, logger)
+}
+
+func createTestHeaderSegmentWithHeader(t testing.TB, from, to uint64, dir string, ver snaptype.Version, headerForHeight func(uint64) *types.Header, logger log.Logger) {
+	t.Helper()
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Headers))
+	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	var hashes []common.Hash
+	for blockNum := from; blockNum < to; blockNum++ {
+		h := headerForHeight(blockNum)
+		enc, encodeErr := rlp.EncodeToBytes(h)
+		require.NoError(t, encodeErr)
+		hashes = append(hashes, h.Hash())
+		require.NoError(t, c.AddWord(append([]byte{h.Hash()[0]}, enc...)))
+	}
+	require.NoError(t, c.Compress())
+
+	d, err := seg.NewDecompressor(segPath)
+	require.NoError(t, err)
+	defer d.Close()
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   len(hashes),
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.HeaderHash.Name)),
+		LeafSize:   8,
+		Enums:      true,
+		BaseDataID: from,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	for i, g, pos := 0, d.MakeGetter(), uint64(0); g.HasNext(); i++ {
+		require.NoError(t, idx.AddKey(hashes[i][:], pos))
 		pos, _ = g.Skip()
 	}
 	require.NoError(t, idx.Build(t.Context()))
@@ -454,4 +503,156 @@ func TestTxsFromSnapshotWithTxnHashes(t *testing.T) {
 	for i, txn := range read {
 		require.Equal(t, txns[i].Hash(), txn.Hash(), "txn %d", i)
 	}
+}
+
+// A block read from the files without decoding its txns has the txn hashes, size, uncles and
+// withdrawals of the block BlockWithSenders reads, and a side block at a frozen height is read from the db, like BlockWithSenders reads them.
+func TestBlockTxnHashesFromFiles(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	ver := version.V1_0
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	dynFee, err := types.SignTx(&types.DynamicFeeTransaction{
+		CommonTx: types.CommonTx{Nonce: 1, To: &common.Address{1}, GasLimit: 1_000_000, Data: make([]byte, 300)},
+		ChainID:  *uint256.NewInt(1),
+		TipCap:   *uint256.NewInt(1),
+		FeeCap:   *uint256.NewInt(2),
+	}, *types.LatestSignerForChainID(uint256.NewInt(1)), key)
+	require.NoError(t, err)
+	txns := signTxns(t, 6) // per block: system txn, txns, system txn
+	txns = append(txns[:2], append([]types.Transaction{dynFee}, txns[2:]...)...)
+	withdrawalsHash := common.Hash{0x0e}
+	createTestHeaderSegmentWithHeader(t, 1, 1000, dirs.Snap, ver, func(blockNum uint64) *types.Header {
+		h := &types.Header{Number: *uint256.NewInt(blockNum), Extra: []byte("header")}
+		if blockNum == 5 {
+			h.WithdrawalsHash = &withdrawalsHash
+		}
+		return h
+	}, logger)
+	createTestBodySegmentWithBody(t, 1, 1000, dirs.Snap, ver, func(blockNum uint64) *types.BodyForStorage {
+		switch blockNum {
+		case 5:
+			return &types.BodyForStorage{
+				BaseTxnID:   0,
+				TxCount:     4,
+				Uncles:      []*types.Header{{Number: *uint256.NewInt(4), Extra: []byte("uncle")}},
+				Withdrawals: []*types.Withdrawal{{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}},
+			}
+		case 6:
+			return &types.BodyForStorage{BaseTxnID: 4, TxCount: 3, Withdrawals: []*types.Withdrawal{}} // an empty list, but no withdrawals hash in the header
+		}
+		return &types.BodyForStorage{BaseTxnID: 7}
+	}, logger)
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, txns, logger)
+
+	side := &types.Header{Number: *uint256.NewInt(5), Extra: []byte("side")}
+	rwTx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	require.NoError(t, rawdb.WriteHeader(rwTx, side))
+	require.NoError(t, rawdb.WriteBody(rwTx, side.Hash(), 5, &types.Body{Transactions: signTxns(t, 1)}))
+	require.NoError(t, rwTx.Commit())
+
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	frozen5, err := blockReader.HeaderByNumber(t.Context(), tx, 5)
+	require.NoError(t, err)
+	for _, read := range []struct {
+		name string
+		hash common.Hash
+		num  uint64
+	}{
+		{"no hash", common.Hash{}, 5},
+		{"frozen hash", frozen5.Hash(), 5},
+		{"empty withdrawals without a withdrawals hash", common.Hash{}, 6},
+		{"side block", side.Hash(), 5},
+	} {
+		t.Run(read.name, func(t *testing.T) {
+			want, _, err := blockReader.BlockWithSenders(t.Context(), tx, read.hash, read.num)
+			require.NoError(t, err)
+			require.NotNil(t, want)
+			require.NotEmpty(t, want.Transactions())
+			if read.hash != (common.Hash{}) {
+				require.Equal(t, read.hash, want.Hash())
+			}
+
+			got, txnHashes, size, err := blockReader.BlockTxnHashes(t.Context(), tx, read.hash, read.num)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, want.Hash(), got.Hash())
+			require.Empty(t, got.Transactions())
+			wantHashes := make([]common.Hash, len(want.Transactions()))
+			for i, txn := range want.Transactions() {
+				wantHashes[i] = txn.Hash()
+			}
+			require.Equal(t, wantHashes, txnHashes)
+			require.Equal(t, uint64(want.Size()), size)
+			require.Equal(t, len(want.Uncles()), len(got.Uncles()))
+			for i, uncle := range want.Uncles() {
+				require.Equal(t, uncle.Hash(), got.Uncles()[i].Hash())
+			}
+			require.Equal(t, want.Withdrawals(), got.Withdrawals())
+		})
+	}
+}
+
+// A block read from the db without decoding its txns has the hashes and size of the full block,
+// and its header, uncles and withdrawals. A stored txn that is not framed as a txn is an error,
+// not the hash of the damaged bytes.
+func TestBlockTxnHashesFromDB(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	blockReader := NewBlockReader(db.(HasBlockFiles).DebugBlockFiles())
+
+	to := common.HexToAddress("0x1234")
+	txs := []types.Transaction{
+		types.NewTransaction(0, to, uint256.NewInt(100), 21000, uint256.NewInt(1000000000), []byte("legacy")),
+		&types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("dynamic fee")},
+			ChainID:  *uint256.NewInt(1),
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		},
+	}
+	uncles := []*types.Header{{Number: *uint256.NewInt(1), Extra: []byte("uncle")}}
+	withdrawals := []*types.Withdrawal{{Index: 1, Validator: 2, Address: to, Amount: 3}}
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), Extra: []byte("txn hashes")}, txs, uncles, nil, withdrawals, nil)
+	damaged := &types.Header{Number: *uint256.NewInt(2), Extra: []byte("damaged")}
+
+	rwTx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	require.NoError(t, rawdb.WriteBlock(rwTx, block))
+	require.NoError(t, rawdb.WriteHeader(rwTx, damaged))
+	_, err = rawdb.WriteRawBody(rwTx, damaged.Hash(), 2, &types.RawBody{Transactions: [][]byte{{0xc3, 0x01, 0x02}}})
+	require.NoError(t, err)
+	require.NoError(t, rwTx.Commit())
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	read, txnHashes, size, err := blockReader.BlockTxnHashes(t.Context(), tx, block.Hash(), block.NumberU64())
+	require.NoError(t, err)
+	require.NotNil(t, read)
+	require.Equal(t, block.Hash(), read.Hash())
+	require.Empty(t, read.Transactions())
+	require.Equal(t, []common.Hash{txs[0].Hash(), txs[1].Hash()}, txnHashes)
+	require.Equal(t, uint64(block.Size()), size)
+	require.Equal(t, block.Uncles()[0].Hash(), read.Uncles()[0].Hash())
+	require.Equal(t, block.Withdrawals(), read.Withdrawals())
+
+	missing, _, _, err := blockReader.BlockTxnHashes(t.Context(), tx, common.Hash{1}, 1)
+	require.NoError(t, err)
+	require.Nil(t, missing)
+
+	_, _, _, err = blockReader.BlockTxnHashes(t.Context(), tx, damaged.Hash(), 2)
+	require.Error(t, err)
 }
