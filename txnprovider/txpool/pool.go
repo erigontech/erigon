@@ -99,8 +99,8 @@ type Pool interface {
 	Started() bool
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
 	GetBlobs(blobhashes []common.Hash) []PoolBlobBundle
-	AddNewGoodPeer(peerID PeerID)
-	PeerDisconnected(peerID PeerID)
+	AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID)
+	PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID)
 }
 
 var (
@@ -1037,12 +1037,12 @@ func (p *TxPool) IsLocal(idHash []byte) bool {
 	return p.isLocalLRU.Contains(hashS)
 }
 
-func (p *TxPool) AddNewGoodPeer(peerID PeerID) {
-	p.recentlyConnectedPeers.AddPeer(peerID)
+func (p *TxPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) {
+	p.recentlyConnectedPeers.AddPeer(sentry, peerID)
 }
 
-func (p *TxPool) PeerDisconnected(peerID PeerID) {
-	p.recentlyConnectedPeers.RemovePeer(peerID)
+func (p *TxPool) PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID) {
+	p.recentlyConnectedPeers.RemovePeer(sentry, peerID)
 }
 
 func (p *TxPool) Started() bool {
@@ -3592,11 +3592,11 @@ func (p *TxPool) Run(ctx context.Context) error {
 // syncNewPeers announces pooled txns to the peers connected since the last call. While the state view is stale,
 // it keeps the peers for the next call.
 func (p *TxPool) syncNewPeers() {
-	newPeers := p.recentlyConnectedPeers.GetAndClean()
-	if len(newPeers) == 0 {
+	if p.recentlyConnectedPeers.Len() == 0 {
 		return
 	}
 	if p.cfg.NoGossip {
+		p.recentlyConnectedPeers.GetAndClean()
 		// avoid transaction gossiping for new peers
 		p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
 		return
@@ -3604,9 +3604,11 @@ func (p *TxPool) syncNewPeers() {
 	t := time.Now()
 	types, sizes, hashes, ok := p.announcementsForNewPeers()
 	if !ok {
-		for _, peer := range newPeers {
-			p.recentlyConnectedPeers.AddPeer(peer)
-		}
+		return
+	}
+	// The peers are taken only when the sync sends, so a disconnect before that removes them.
+	newPeers := p.recentlyConnectedPeers.GetAndClean()
+	if len(newPeers) == 0 {
 		return
 	}
 	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)

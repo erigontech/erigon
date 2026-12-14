@@ -1361,12 +1361,12 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
-		f.pool.PeerDisconnected(req.PeerId)
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil

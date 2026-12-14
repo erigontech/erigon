@@ -1816,8 +1816,8 @@ func newAnnounceFetchTest(t *testing.T) *announceFetchTest {
 			}
 			return unknown, a.filterErr
 		}).AnyTimes()
-	pool.EXPECT().AddNewGoodPeer(gomock.Any()).AnyTimes()
-	pool.EXPECT().PeerDisconnected(gomock.Any()).AnyTimes()
+	pool.EXPECT().AddNewGoodPeer(gomock.Any(), gomock.Any()).AnyTimes()
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).AnyTimes()
 	pool.EXPECT().HeldOrQueuedIdHashes(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ kv.Tx, hashes Hashes) (Hashes, Hashes, error) {
 			if a.onFilter != nil {
@@ -3157,7 +3157,7 @@ func TestDisconnectedPeerLeavesThePool(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	pool := NewMockPool(ctrl)
 	gone := [64]byte{0xb}
-	pool.EXPECT().PeerDisconnected(gomock.Any()).Do(func(peerID PeerID) {
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).Do(func(_ sentryproto.SentryClient, peerID PeerID) {
 		require.Equal(t, gone, gointerfaces.ConvertH512ToHash(peerID))
 	}).Times(1)
 	fetch := NewFetch(t.Context(), nil, pool, nil, nil, *uint256.NewInt(1), log.New())
