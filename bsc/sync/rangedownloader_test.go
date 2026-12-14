@@ -18,6 +18,7 @@ package bscsync
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -172,6 +173,31 @@ func TestDownloadRanges_StopsWhenPeersAgreeOnRejectedBlock(t *testing.T) {
 
 	require.ErrorIs(t, err, errRejectedByPeers)
 	require.Len(t, svc.penalized, maxRejectingPeers-1)
+}
+
+func TestDownloadRanges_DifferentRejectedForksDoNotStop(t *testing.T) {
+	t.Parallel()
+	n := 2 * rangeSize
+	good := makeChain(nil, n, "")
+	svc := &fakeRangeService{chains: map[p2p.PeerId][]*types.Block{}}
+	var forkPeers []*p2p.PeerId
+	for i := range maxRejectingPeers {
+		p := p2p.PeerIdFromUint64(uint64(i + 1))
+		svc.chains[*p] = makeChain(good[:5], n, fmt.Sprintf("fork %d", i))
+		forkPeers = append(forkPeers, p)
+	}
+	goodPeer := p2p.PeerIdFromUint64(100)
+	svc.chains[*goodPeer] = good
+	svc.peers = append(slices.Clone(forkPeers), goodPeer)
+	exec := newFakeExecutor(good)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err := downloadRanges(ctx, log.New(), svc, 1, uint64(n), good[0].Header(), 1, exec.insert, exec.commit)
+
+	require.NoError(t, err)
+	require.Equal(t, forkPeers, svc.penalized)
+	require.Equal(t, good[n].Hash(), exec.head.Hash())
 }
 
 // fakeForkChoice rejects every head and reports lastValid as the head it kept.
