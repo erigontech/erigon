@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestOnBlockHashMismatchPreservesVerifiedPayload(t *testing.T) {
@@ -178,6 +179,30 @@ func TestOnBlockRejectsKnownInvalidPayloadWithoutRepeatingEngineCall(t *testing.
 
 	require.Error(t, store.OnBlock(context.Background(), block, true, true, false))
 	require.Error(t, store.OnBlock(context.Background(), block, true, true, false))
+}
+
+func TestOnBlockLeavesMalformedNonBlobTransactionToEngine(t *testing.T) {
+	blocks, anchorState, _ := tests.GetElectraRandom()
+	encoded, err := blocks[0].EncodeSSZ(nil)
+	require.NoError(t, err)
+	block := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[0].Version())
+	require.NoError(t, block.DecodeSSZ(encoded, int(blocks[0].Version())))
+	payload := block.Block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{types.DynamicFeeTxType, 0xc0}})
+	payload.BlobGasUsed = 0
+	block.Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+	payload.BlockHash, err = payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+	require.NoError(t, err)
+
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	invalidTransaction := errors.New("invalid transaction")
+	engine.EXPECT().NewPayload(gomock.Any(), payload, gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusInvalidated, invalidTransaction)
+	store := newBellatrixForkChoiceStore(t, anchorState, engine)
+	store.OnTick((anchorState.GenesisTime() + block.Block.Slot*anchorState.BeaconConfig().SecondsPerSlot) * 1000)
+
+	require.ErrorIs(t, store.OnBlock(t.Context(), block, true, true, false), forkchoice.ErrBlockInvalid)
 }
 
 func TestOnBlockKnownInvalidRetryClearsOptimisticCandidate(t *testing.T) {
