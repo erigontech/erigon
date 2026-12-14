@@ -691,9 +691,11 @@ func TestWebsocketPingDuringSlowWriteKeepsConn(t *testing.T) {
 	wc := <-codecs
 	wc.writeTimeout = 3 * wsPingWriteTimeout
 	payload := rawResponse(`"` + strings.Repeat("x", 32<<20) + `"`)
-	wc.pingTimer.Reset(100 * time.Millisecond)
 	writeErr := make(chan error, 1)
-	go func() { writeErr <- wc.WriteJSON(context.Background(), payload) }()
+	go func() {
+		wc.pingTimer.Reset(time.Second)
+		writeErr <- wc.WriteJSON(context.Background(), payload)
+	}()
 
 	time.Sleep(wsPingWriteTimeout + 2*time.Second)
 	_, data, err := conn.Read(t.Context())
