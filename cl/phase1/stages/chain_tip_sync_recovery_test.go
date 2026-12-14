@@ -3230,6 +3230,52 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 	}
 }
 
+// A peer that answers slowly with one block at a time advances the search within a page, which counts as progress, and
+// the next part continues from the rest of the page.
+func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		const tipSlot = 301
+		slot := uint64(tipSlot)
+		f.pinCurrentSlot(&slot)
+		f.tickTo(tipSlot)
+		branch := []*cltypes.SignedBeaconBlock{}
+		parent := f.parent
+		for s := f.parent.Block.Slot + 100; s <= tipSlot; s += 4 {
+			block, _ := f.child(parent, s)
+			branch = append(branch, block)
+			parent = block
+		}
+		tip, _ := f.child(parent, tipSlot)
+		recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
+		gap := f.cfg.chainTipGap
+		require.NotNil(t, gap)
+		f.sentinel.serve = servingChain(1, branch...)
+		f.sentinel.onRequest = func(ctx context.Context) {
+			select {
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+			}
+		}
+		require.True(t, gapPartSelected(t, f.cfg))
+		f.cfg.chainTipGapPartPending = true
+
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+		require.Same(t, gap, f.cfg.chainTipGap, "a search that advances within a page is not stalled")
+		require.Zero(t, gap.forkSlot)
+		requests := len(f.sentinel.requests)
+		f.sentinel.onRequest = nil
+		require.True(t, gapPartSelected(t, f.cfg))
+		f.cfg.chainTipGapPartPending = true
+
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+		require.Greater(t, f.sentinel.requests[requests].start, f.sentinel.requests[0].start, "the next part asks for the rest of the page")
+		require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	})
+}
+
 // A block in the slot right below the walked branch that is not the missing parent is on another branch.
 func TestForwardSyncEndsAGapWhosePeerServesABlockRightBelowTheBranch(t *testing.T) {
 	f := newAncestorLookupFixture(t)

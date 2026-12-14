@@ -451,6 +451,7 @@ type chainTipGap struct {
 	peer     string      // the peer that served the block
 	need     common.Hash // the lowest unknown root on the block's branch while the fork point is searched
 	low      uint64      // the searched branch has no unknown block below need from this slot up
+	rest     uint64      // the first slot of the unanswered rest of the page below low; zero for a new page
 	forkSlot uint64      // the slot of the lowest unknown block on the branch; zero until it is found
 	next     uint64      // the first slot of the next download part
 }
@@ -513,9 +514,8 @@ var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does n
 // without a fork point when ctx ends, so the next part continues.
 func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) error {
 	floor := max(cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch, cfg.forkChoice.AnchorSlot())
-	var rest uint64 // the first slot of the unanswered rest of a page; zero for a new page
 	for gap.low > floor {
-		start := max(gap.low-min(gap.low, maxChainTipRequestCount), floor, rest)
+		start := max(gap.low-min(gap.low, maxChainTipRequestCount), floor, gap.rest)
 		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, gap.peer, start, gap.low-start)
 		if ctx.Err() != nil {
 			return nil
@@ -541,14 +541,14 @@ func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) e
 			gap.need = block.ParentRoot
 		}
 		if len(blocks) == 0 || blocks[0].Block.Slot >= gap.low {
-			gap.low, rest = start, 0
+			gap.low, gap.rest = start, 0
 			continue
 		}
 		last := blocks[len(blocks)-1].Block.Slot
 		if last+1 >= gap.low {
 			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, last)
 		}
-		rest = last + 1
+		gap.rest = last + 1
 	}
 	return errChainTipGapNotLinked
 }

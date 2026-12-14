@@ -215,9 +215,9 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 	if gap.forkSlot != 0 {
 		return true, gap
 	}
-	low := gap.low
+	low, rest := gap.low, gap.rest
 	err := findChainTipGapForkPoint(ctx, cfg, gap)
-	if err == nil && gap.forkSlot == 0 && gap.low == low {
+	if err == nil && gap.forkSlot == 0 && gap.low == low && gap.rest == rest {
 		err = errors.New("no progress")
 	}
 	if err != nil {
