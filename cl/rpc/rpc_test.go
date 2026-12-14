@@ -535,6 +535,34 @@ func TestBlobsRejectMoreChunksThanRequested(t *testing.T) {
 	require.Equal(t, pid, sentinel.bannedPeer, "blob callers do not ban, so the request must")
 }
 
+func TestBlobSidecarDecodeErrorReportsInvalidData(t *testing.T) {
+	client, digest := testClient(t, clparams.DenebVersion)
+	sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, 72)}
+	client.sentinel = sentinel
+	request := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	request.Append(&cltypes.BlobIdentifier{})
+
+	blobs, pid, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), request)
+	require.ErrorIs(t, err, ssz.ErrLowBufferSize)
+	require.Nil(t, blobs)
+	require.Equal(t, "malicious-peer", pid)
+	require.Equal(t, pid, sentinel.bannedPeer)
+	require.Empty(t, sentinel.rewardedPeers)
+}
+
+func TestBlockDecodeErrorReportsInvalidData(t *testing.T) {
+	client, digest := testClient(t, clparams.DenebVersion)
+	sentinel := &blockResponseSentinel{response: zeroChunk(t, digest, 72)}
+	client.sentinel = sentinel
+
+	blocks, pid, err := client.SendBeaconBlocksByRangeReq(t.Context(), 1, 1)
+	require.ErrorIs(t, err, ssz.ErrLowBufferSize)
+	require.Nil(t, blocks)
+	require.Equal(t, "malicious-peer", pid)
+	require.Equal(t, pid, sentinel.bannedPeer)
+	require.Empty(t, sentinel.rewardedPeers)
+}
+
 func TestExecutionPayloadEnvelopesByRootRejectsOverLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxRequestPayloads = 1
