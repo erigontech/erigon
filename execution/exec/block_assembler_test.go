@@ -162,6 +162,71 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 	}
 }
 
+func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	cfg.BlobSchedule = map[string]*params.BlobConfig{
+		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
+	}
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	senderAcc := accounts.InternAddress(sender)
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+
+	// Both transfers reserve the full execution and state gas budgets and the only blob.
+	// A transfer to a new account consumes all three kinds of gas and needs one extra BAL item.
+	const gasLimit = 1_000_000
+	transfer := func(to common.Address) types.Transaction {
+		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
+			DynamicFeeTransaction: types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{To: &to, Value: *uint256.NewInt(1), GasLimit: gasLimit},
+				ChainID:  *cfg.ChainID,
+				TipCap:   *uint256.NewInt(1),
+				FeeCap:   *uint256.NewInt(2),
+			},
+			MaxFeePerBlobGas:    *uint256.NewInt(1),
+			BlobVersionedHashes: []common.Hash{{1}},
+		})
+		require.NoError(t, err)
+		return tx
+	}
+	toNewAccount, toSelf := transfer(common.Address{1}), transfer(sender)
+	for _, tc := range []struct {
+		name  string
+		items uint64
+		want  types.Transaction
+	}{
+		{"both addresses fit", 2, toNewAccount},
+		{"only sender fits", 1, toSelf},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := &types.Header{
+				Number: *uint256.NewInt(1), Coinbase: sender, GasLimit: gasLimit,
+				BaseFee: uint256.NewInt(1), ExcessBlobGas: new(uint64), BlobGasUsed: new(uint64),
+			}
+			ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header})
+			ts := state.New(state.NewNoopReader()).WithTxContext(1, -1)
+			defer ts.Close()
+			require.NoError(t, ts.AddBalance(senderAcc, *uint256.NewInt(common.Ether), tracing.BalanceChangeUnspecified))
+			writes, err := ts.FinalizedWrites(ba.blockRules)
+			require.NoError(t, err)
+			ba.balBuilder = state.NewBlockAccessListBuilder()
+			ba.recordPhase(ts, writes)
+			ts.FlushWritesToVersionMap(writes)
+			ba.balReserve = gasLimit/types.BalItemCost - tc.items
+
+			_, _, err = ba.AddTransactions(t.Context(), nil, types.Transactions{toNewAccount, toSelf},
+				senderAcc, &vm.Config{}, ts, nil, "test", log.Root())
+			require.NoError(t, err)
+			require.Len(t, ba.Txns, 1)
+			require.Equal(t, tc.want.Hash(), ba.Txns[0].Hash())
+		})
+	}
+}
+
 func TestBlockAssemblerExplicitListLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
