@@ -153,6 +153,7 @@ type domainAheadExecStub struct {
 	checkpoint *types.Header
 	validated  *types.Header
 	rejected   *execmodule.RejectedHeaders
+	badBlock   *types.Header
 	fromCache  bool
 	headerErr  error
 	fcuCalls   int
@@ -167,6 +168,9 @@ func (s *domainAheadExecStub) UpdateForkChoice(_ context.Context, _, _, _ common
 	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", RejectedHeaders: s.rejected}
 	if s.checkpoint != nil {
 		result.LatestValidHash = s.checkpoint.Hash()
+	}
+	if s.badBlock != nil {
+		result.RejectedBlockHash = s.badBlock.Hash()
 	}
 	if s.rejected != nil && !s.fromCache {
 		for _, report := range reportRejected {
@@ -188,7 +192,7 @@ func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ 
 	if s.headerErr != nil {
 		return nil, s.headerErr
 	}
-	for _, header := range []*types.Header{s.checkpoint, s.validated} {
+	for _, header := range []*types.Header{s.checkpoint, s.validated, s.badBlock} {
 		if hash != nil && header != nil && *hash == header.Hash() {
 			return header, nil
 		}
@@ -239,6 +243,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		validated  *types.Header
 		validLater *types.Header
 		rejected   *types.Header
+		badBlock   *types.Header
 		fromCache  bool
 		requestTip bool
 		lookupErr  error
@@ -249,6 +254,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "parent validated after execution rejected an ancestor", parentHash: posHash, badBlock: posParent, checkpoint: powParent, validLater: older},
 		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, fromCache: true, wantLatest: new(older.Hash())},
 		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, fromCache: true, validLater: older},
 		{name: "batch tip's parent validated after purge", parentHash: posHash, rejected: batchTip, fromCache: true, validLater: posParent},
@@ -274,6 +280,10 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 				requested = block.Hash()
 			}
 			badHashes := []common.Hash{requested, block.Hash()}
+			if tc.badBlock != nil {
+				exec.badBlock = tc.badBlock
+				badHashes = append(badHashes, tc.badBlock.Hash())
+			}
 			if tc.rejected != nil {
 				failedHash := tc.rejected.Hash()
 				var reportedHashes []common.Hash

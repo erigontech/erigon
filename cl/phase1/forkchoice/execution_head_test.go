@@ -28,9 +28,12 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/engineapi"
+	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type executionHeadGraph struct {
@@ -200,6 +203,12 @@ func TestRecordExecutionHead(t *testing.T) {
 }
 
 func TestEmbeddedGloasHeadRejectionInvalidatesBothChildrenOfFailedBlock(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testGloasHeadRejection(t, false) })
+	t.Run("Engine API", func(t *testing.T) { testGloasHeadRejection(t, true) })
+}
+
+func testGloasHeadRejection(t *testing.T, viaEngineAPI bool) {
+	t.Helper()
 	ctx := t.Context()
 	module := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
 	blocks, err := module.GenerateChain(3, nil)
@@ -218,7 +227,14 @@ func TestEmbeddedGloasHeadRejectionInvalidatesBothChildrenOfFailedBlock(t *testi
 
 	reader := chainreader.NewChainReaderEth1(module.ChainConfig, module.ExecModule, 0)
 	require.NoError(t, reader.InsertBlocks(ctx, []*types.Block{rejected, head}))
-	client, err := execution_client.NewExecutionClientDirect(reader, nil)
+	var client execution_client.ExecutionEngine
+	if viaEngineAPI {
+		downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, module.Log, module.ExecModule, nil, nil, module.ChainConfig, ethconfig.Sync{}, nil)
+		server := engineapi.NewEngineServer(module.Log, module.ChainConfig, module.ExecModule, downloader, false, false, false, true, nil, nil, 0, 0)
+		client, err = execution_client.NewExecutionClientEngineLocal(server, reader, nil, &clparams.MainnetBeaconConfig)
+	} else {
+		client, err = execution_client.NewExecutionClientDirect(reader, nil)
+	}
 	require.NoError(t, err)
 	store := newGloasPayloadTestStore(t)
 	graph := newOptimisticTestGraph(store)
