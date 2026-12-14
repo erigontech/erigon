@@ -123,7 +123,6 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	}
 
 	dst.validatorPQPositions = nil
-	dst.validatorPQLinearScanned = 0
 	if b.version.IsHezeLineage() {
 		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
 		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()

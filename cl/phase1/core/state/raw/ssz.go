@@ -238,7 +238,6 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
 	b.validatorPQPositions = nil
-	b.validatorPQLinearScanned = 0
 	if b.version.IsHezeLineage() {
 		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
 		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)

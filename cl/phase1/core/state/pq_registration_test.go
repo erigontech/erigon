@@ -31,6 +31,7 @@ import (
 func TestRemovePQRegistrationMissKeepsList(t *testing.T) {
 	s := New(&clparams.MainnetBeaconConfig)
 	s.SetVersion(clparams.HezeVersion)
+	addValidators(s, 10)
 	s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
 	s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{1}})
 	validators := s.GetValidatorPQRegistrations()
@@ -50,6 +51,7 @@ func TestRemovePQRegistrationMissKeepsList(t *testing.T) {
 func TestRemovePQRegistrationSwapsInTheLastEntryAndLeavesCopiesUntouched(t *testing.T) {
 	s := New(&clparams.MainnetBeaconConfig)
 	s.SetVersion(clparams.HezeVersion)
+	addValidators(s, 10)
 	for i := uint64(1); i <= 4; i++ {
 		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
 		s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
@@ -97,6 +99,7 @@ func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
 			cfg := &clparams.MainnetBeaconConfig
 			s := New(cfg)
 			s.SetVersion(clparams.HezeVersion)
+			addValidators(s, 10)
 			for i := uint64(1); i <= 4; i++ {
 				s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
 				s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
@@ -123,6 +126,7 @@ func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
 func TestRemoveLastPQRegistrationKeepsTheOrderOfTheRest(t *testing.T) {
 	s := New(&clparams.MainnetBeaconConfig)
 	s.SetVersion(clparams.HezeVersion)
+	addValidators(s, 10)
 	for i := uint64(1); i <= 4; i++ {
 		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
 		s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
@@ -207,7 +211,7 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 				_, err := m.state.HashSSZ()
 				require.NoError(t, err)
 			default:
-				exhaustPQLinearBudget(m.state)
+				m.state.RemoveValidatorPQRegistration(validators)
 			}
 			for _, model := range models {
 				require.Equal(t, model.spec, validatorPQRegistrationsOf(model.state), "seed %d step %d", seed, step)
@@ -255,14 +259,6 @@ func addValidators(s *CachingBeaconState, n int) {
 	}
 }
 
-// exhaustPQLinearBudget removes an absent validator until the linear scans cover the validator
-// registry, so the next removal builds the position index.
-func exhaustPQLinearBudget(s *CachingBeaconState) {
-	for range s.ValidatorLength() {
-		s.RemoveValidatorPQRegistration(99)
-	}
-}
-
 func indicesOf(s *CachingBeaconState) []uint64 {
 	out := []uint64{}
 	for _, r := range validatorPQRegistrationsOf(s) {
@@ -282,11 +278,13 @@ func TestRemoveValidatorPQRegistrationRemovesFirstDuplicate(t *testing.T) {
 	require.Equal(t, uint64(1), got[0].ValidatorIndex)
 	require.Equal(t, byte(0xb), got[0].PQData[0])
 	require.Equal(t, uint64(2), got[1].ValidatorIndex)
+	s.RemoveValidatorPQRegistration(1)
+	require.Equal(t, []uint64{2}, indicesOf(s))
 }
 
 func TestRemoveValidatorPQRegistrationAfterSetRegistrations(t *testing.T) {
 	s := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(s)
+	s.RemoveValidatorPQRegistration(99)
 	s.SetValidatorPQRegistrations(hezeStateWithPQRegistrations(3, 2, 1).GetValidatorPQRegistrations())
 	s.RemoveValidatorPQRegistration(1)
 	require.Equal(t, []uint64{3, 2}, indicesOf(s))
@@ -294,7 +292,7 @@ func TestRemoveValidatorPQRegistrationAfterSetRegistrations(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationAfterCopyIntoReusedState(t *testing.T) {
 	dst := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(dst)
+	dst.RemoveValidatorPQRegistration(99)
 	src := hezeStateWithPQRegistrations(3, 2, 1)
 	require.NoError(t, src.CopyInto(dst))
 	dst.RemoveValidatorPQRegistration(1)
@@ -303,7 +301,7 @@ func TestRemoveValidatorPQRegistrationAfterCopyIntoReusedState(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationAfterDecodeIntoReusedState(t *testing.T) {
 	dst := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(dst)
+	dst.RemoveValidatorPQRegistration(99)
 	encoded, err := hezeStateWithPQRegistrations(3, 2, 1).EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.NoError(t, dst.DecodeSSZ(encoded, int(clparams.HezeVersion)))
@@ -313,7 +311,6 @@ func TestRemoveValidatorPQRegistrationAfterDecodeIntoReusedState(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationIndexAfterSecondRemoval(t *testing.T) {
 	s := hezeStateWithPQRegistrations(1, 2, 3, 4, 2)
-	exhaustPQLinearBudget(s)
 	s.RemoveValidatorPQRegistration(99)
 	s.RemoveValidatorPQRegistration(98)
 	s.RemoveValidatorPQRegistration(1)
@@ -324,46 +321,36 @@ func TestRemoveValidatorPQRegistrationIndexAfterSecondRemoval(t *testing.T) {
 	require.Equal(t, []uint64{2, 2}, indicesOf(s))
 }
 
-func TestRemoveValidatorPQRegistrationIndexedStaleAfterReplace(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(s)
-	s.SetValidatorPQRegistrations(hezeStateWithPQRegistrations(3, 2, 1).GetValidatorPQRegistrations())
-	exhaustPQLinearBudget(s)
-	s.RemoveValidatorPQRegistration(1)
-	require.Equal(t, []uint64{3, 2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationIndexedRemovesFirstDuplicate(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 1)
-	registrations := s.GetValidatorPQRegistrations()
-	registrations.Get(0).PQData[0] = 0xa
-	registrations.Get(2).PQData[0] = 0xb
-	exhaustPQLinearBudget(s)
-	s.RemoveValidatorPQRegistration(1)
-	got := validatorPQRegistrationsOf(s)
-	require.Len(t, got, 2)
-	require.Equal(t, uint64(1), got[0].ValidatorIndex)
-	require.Equal(t, byte(0xb), got[0].PQData[0])
-	require.Equal(t, uint64(2), got[1].ValidatorIndex)
-	s.RemoveValidatorPQRegistration(1)
-	require.Equal(t, []uint64{2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationIndexOutsideRegistry(t *testing.T) {
+func TestRemoveValidatorPQRegistrationIgnoresRegistrationOutsideRegistry(t *testing.T) {
 	const outside = uint64(1) << 40
 	s := hezeStateWithPQRegistrations(1, outside, 2, 3)
-	exhaustPQLinearBudget(s)
 	s.RemoveValidatorPQRegistration(2)
 	require.Equal(t, []uint64{1, outside, 3}, indicesOf(s))
 	s.RemoveValidatorPQRegistration(outside)
-	require.Equal(t, []uint64{1, 3}, indicesOf(s))
+	require.Equal(t, []uint64{1, outside, 3}, indicesOf(s))
 	s.RemoveValidatorPQRegistration(1)
-	require.Equal(t, []uint64{3}, indicesOf(s))
+	require.Equal(t, []uint64{3, outside}, indicesOf(s))
+	s.RemoveValidatorPQRegistration(3)
+	require.Equal(t, []uint64{outside}, indicesOf(s))
+
+	moved := hezeStateWithPQRegistrations(1, 2, outside)
+	moved.RemoveValidatorPQRegistration(1)
+	require.Equal(t, []uint64{outside, 2}, indicesOf(moved))
+	moved.RemoveValidatorPQRegistration(2)
+	require.Equal(t, []uint64{outside}, indicesOf(moved))
+}
+
+func TestRemoveValidatorPQRegistrationAfterRegistryGrowsToCoverIt(t *testing.T) {
+	s := hezeStateWithPQRegistrations(1, 100, 2)
+	require.Equal(t, 100, s.ValidatorLength())
+	s.RemoveValidatorPQRegistration(1)
+	addValidators(s, 1)
+	s.RemoveValidatorPQRegistration(100)
+	require.Equal(t, []uint64{2}, indicesOf(s))
 }
 
 func TestRemoveValidatorPQRegistrationIndexRemovesLastTwice(t *testing.T) {
 	s := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(s)
 	s.RemoveValidatorPQRegistration(3)
 	s.RemoveValidatorPQRegistration(3)
 	require.Equal(t, []uint64{1, 2}, indicesOf(s))
@@ -371,11 +358,9 @@ func TestRemoveValidatorPQRegistrationIndexRemovesLastTwice(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationIndexNotSharedWithCopy(t *testing.T) {
 	src := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(src)
 	src.RemoveValidatorPQRegistration(98)
 	dst, err := src.Copy()
 	require.NoError(t, err)
-	exhaustPQLinearBudget(dst)
 	dst.RemoveValidatorPQRegistration(2)
 	src.RemoveValidatorPQRegistration(2)
 	require.Equal(t, []uint64{1, 3}, indicesOf(dst))
@@ -384,65 +369,8 @@ func TestRemoveValidatorPQRegistrationIndexNotSharedWithCopy(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationIndexSwapFixUp(t *testing.T) {
 	s := hezeStateWithPQRegistrations(1, 2, 3, 4)
-	exhaustPQLinearBudget(s)
 	s.RemoveValidatorPQRegistration(1)
 	require.Equal(t, []uint64{4, 2, 3}, indicesOf(s))
 	s.RemoveValidatorPQRegistration(4)
 	require.Equal(t, []uint64{3, 2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationLinearRemovalDropsIndex(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 3)
-	exhaustPQLinearBudget(s)
-	s.RemoveValidatorPQRegistration(97)
-	s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 4})
-	addValidators(s, 1000)
-	s.RemoveValidatorPQRegistration(1)
-	s.RemoveValidatorPQRegistration(4)
-	require.Equal(t, []uint64{3, 2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationIndexBuiltOnlyAfterLinearBudget(t *testing.T) {
-	const runs = 1
-	fresh := make([]*CachingBeaconState, runs+1)
-	for i := range fresh {
-		fresh[i] = hezeStateWithPQRegistrations(1, 2, 3)
-		addValidators(fresh[i], 1000)
-	}
-	next := 0
-	require.Zero(t, testing.AllocsPerRun(runs, func() {
-		fresh[next].RemoveValidatorPQRegistration(999)
-		next++
-	}))
-
-	exhausted := make([]*CachingBeaconState, runs+1)
-	for i := range exhausted {
-		exhausted[i] = hezeStateWithPQRegistrations(1, 2, 3)
-	}
-	next = 0
-	require.Positive(t, testing.AllocsPerRun(runs, func() {
-		exhaustPQLinearBudget(exhausted[next])
-		next++
-	}))
-}
-
-func TestRemoveValidatorPQRegistrationHitChargesOnlyExaminedEntries(t *testing.T) {
-	const n = 1000
-	s := New(&clparams.MainnetBeaconConfig)
-	s.SetVersion(clparams.HezeVersion)
-	addValidators(s, n)
-	for i := range n {
-		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i)})
-	}
-	s.RemoveValidatorPQRegistration(0)
-	skipped := false
-	allocs := testing.AllocsPerRun(1, func() {
-		if !skipped {
-			skipped = true
-			return
-		}
-		s.RemoveValidatorPQRegistration(n - 1)
-	})
-	require.Zero(t, allocs)
-	require.Len(t, validatorPQRegistrationsOf(s), n-2)
 }

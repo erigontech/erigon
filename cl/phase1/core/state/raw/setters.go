@@ -759,26 +759,18 @@ func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*
 func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
 	b.validatorPQRegistrations = registrations
 	b.validatorPQPositions = nil
-	b.validatorPQLinearScanned = 0
 	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
 }
 
 // RemoveValidatorPQRegistration drops the PQ registration of the validator, if any, by moving the
 // last entry into its place.
 func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
-	if !b.version.IsHezeLineage() {
+	registrations := b.validatorPQRegistrations
+	if !b.version.IsHezeLineage() || registrations.Len() == 0 {
 		return
 	}
-	registrations := b.validatorPQRegistrations
 	if b.validatorPQPositions == nil || b.validatorPQIndexed != registrations.Len() {
-		if b.validatorPQLinearScanned < b.ValidatorLength() {
-			b.validatorPQLinearScanned += b.removeValidatorPQRegistrationLinear(validatorIndex)
-			return
-		}
-		if !b.buildValidatorPQPositions() {
-			b.removeValidatorPQRegistrationLinear(validatorIndex)
-			return
-		}
+		b.buildValidatorPQPositions()
 	}
 	if validatorIndex >= uint64(len(b.validatorPQPositions)) || b.validatorPQPositions[validatorIndex] < 0 {
 		return
@@ -786,64 +778,33 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 	i := int(b.validatorPQPositions[validatorIndex])
 	b.validatorPQPositions[validatorIndex] = -1
 	b.validatorPQIndexed--
-	moved := b.removeValidatorPQRegistrationAt(i)
-	if b.validatorPQPositions[moved] == int32(registrations.Len()) {
-		b.validatorPQPositions[moved] = int32(i)
-	}
-}
-
-// removeValidatorPQRegistrationAt moves the last entry into position i and returns its validator
-// index.
-func (b *BeaconState) removeValidatorPQRegistrationAt(i int) uint64 {
-	registrations := b.validatorPQRegistrations
 	last := registrations.Len() - 1
 	moved := registrations.Get(last)
 	registrations.Set(i, moved)
 	registrations.Truncate(last)
 	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
-	return moved.ValidatorIndex
-}
-
-// removeValidatorPQRegistrationLinear returns the number of entries it examined.
-func (b *BeaconState) removeValidatorPQRegistrationLinear(validatorIndex uint64) int {
-	b.validatorPQPositions = nil
-	registrations := b.validatorPQRegistrations
-	for i := 0; i < registrations.Len(); i++ {
-		if registrations.Get(i).ValidatorIndex == validatorIndex {
-			b.removeValidatorPQRegistrationAt(i)
-			return i + 1
-		}
+	if moved.ValidatorIndex < uint64(len(b.validatorPQPositions)) && b.validatorPQPositions[moved.ValidatorIndex] == int32(last) {
+		b.validatorPQPositions[moved.ValidatorIndex] = int32(i)
 	}
-	return registrations.Len()
 }
 
 // buildValidatorPQPositions indexes the list by validator index, sized by the validator registry.
-// It returns false, leaving no index, if a registration names a validator outside the registry.
-func (b *BeaconState) buildValidatorPQPositions() bool {
-	registrations := b.validatorPQRegistrations
+// Registrations that name a validator outside the registry are not indexed.
+func (b *BeaconState) buildValidatorPQPositions() {
 	positions := make([]int32, b.ValidatorLength())
 	for i := range positions {
 		positions[i] = -1
 	}
 	indexed := 0
-	inRegistry := true
-	registrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
-		if r.ValidatorIndex >= uint64(len(positions)) {
-			inRegistry = false
-			return false
-		}
-		if positions[r.ValidatorIndex] < 0 {
+	b.validatorPQRegistrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
+		if r.ValidatorIndex < uint64(len(positions)) && positions[r.ValidatorIndex] < 0 {
 			positions[r.ValidatorIndex] = int32(i)
 			indexed++
 		}
 		return true
 	})
-	if !inRegistry {
-		return false
-	}
 	b.validatorPQIndexed = indexed
 	b.validatorPQPositions = positions
-	return true
 }
 
 func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
