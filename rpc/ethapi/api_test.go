@@ -266,17 +266,36 @@ func TestToMessageGasPriceWithDynamicFee(t *testing.T) {
 	require.ErrorContains(t, err, "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 }
 
-// The gas price is capped by maxFeePerGas even when the tip plus the base fee
-// exceeds 2^256 - 1.
-func TestToMessageGasPriceTipPlusBaseFeeOverflow(t *testing.T) {
-	maxFee := hexutil.U256(*uint256.NewInt(1_000_000_000))
-	tip := hexutil.U256(*uint256.NewInt(1))
-	args := CallArgs{MaxFeePerGas: &maxFee, MaxPriorityFeePerGas: &tip}
-	baseFee := new(uint256.Int).SetAllOne()
+// The gas price is min(tip + baseFee, maxFeePerGas). When tip + baseFee
+// exceeds 2^256 - 1 the sum is above any fee cap, so the fee cap applies.
+func TestToMessageGasPriceFeeCapClamp(t *testing.T) {
+	maxU256 := new(uint256.Int).SetAllOne()
+	maxU256Minus1 := new(uint256.Int).SubUint64(maxU256, 1)
+	gwei := uint256.NewInt(1_000_000_000)
 
-	msg, err := args.ToMessage(50_000_000, baseFee)
-	require.NoError(t, err)
-	require.Equal(t, uint256.NewInt(1_000_000_000), msg.GasPrice())
+	tests := []struct {
+		name    string
+		baseFee *uint256.Int
+		tip     *uint256.Int
+		feeCap  *uint256.Int
+		want    *uint256.Int
+	}{
+		{"overflow, fee cap applies", maxU256, uint256.NewInt(1), gwei, gwei},
+		{"overflow, fee cap equals base fee", maxU256, uint256.NewInt(1), maxU256, maxU256},
+		{"no overflow, fee cap applies", maxU256Minus1, uint256.NewInt(1), gwei, gwei},
+		{"no overflow, sum applies", uint256.NewInt(10), uint256.NewInt(2), uint256.NewInt(100), uint256.NewInt(12)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			feeCap := hexutil.U256(*tt.feeCap)
+			tip := hexutil.U256(*tt.tip)
+			args := CallArgs{MaxFeePerGas: &feeCap, MaxPriorityFeePerGas: &tip}
+
+			msg, err := args.ToMessage(50_000_000, tt.baseFee)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, msg.GasPrice())
+		})
+	}
 }
 
 // RPCMarshalHeader aliases the header it is given: the U256 quantities, the
