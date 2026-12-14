@@ -406,17 +406,16 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 	overflowCnt := 0
 	for len(transactions) > 0 && missedTxs != len(transactions) {
 		transaction := transactions[0]
+		transactions = transactions[1:]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
 		usesLegacyNonce := !isFrame || frame.UsesLegacyNonce()
 		transactionChainId := transaction.GetChainID()
 		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
-			transactions = transactions[1:]
 			badChainId++
 			continue
 		}
 		senderAddress, ok := transaction.GetSender()
 		if !ok {
-			transactions = transactions[1:]
 			noSenderCnt++
 			continue
 		}
@@ -427,7 +426,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				return nil, nil, err
 			}
 			if current == nil && !isFrame {
-				transactions = transactions[1:]
 				noAccountCnt++
 				continue
 			}
@@ -438,13 +436,12 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		// Execution validates keyed nonces against nonce-manager storage.
 		if usesLegacyNonce {
 			if account.Nonce > transaction.GetNonce() {
-				transactions = transactions[1:]
 				nonceTooLowCnt++
 				continue
 			}
 			if account.Nonce < transaction.GetNonce() {
 				missedTxs++
-				transactions = append(transactions[1:], transaction)
+				transactions = append(transactions, transaction)
 				continue
 			}
 		}
@@ -464,7 +461,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 
 			if !isEoaCodeAllowed {
-				transactions = transactions[1:]
 				notEOACnt++
 				continue
 			}
@@ -487,7 +483,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				feeErr = protocol.CheckEip1559TxGasFeeCap(senderAddress, transaction.GetFeeCap(), transaction.GetTipCap(), baseFee256, false /* isFree */)
 			}
 			if feeErr != nil {
-				transactions = transactions[1:]
 				feeTooLowCnt++
 				continue
 			}
@@ -496,18 +491,15 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			want := uint256.NewInt(transaction.GetGasLimit())
 			want, overflow := want.MulOverflow(want, transaction.GetFeeCap())
 			if overflow {
-				transactions = transactions[1:]
 				overflowCnt++
 				continue
 			}
 			want, overflow = want.AddOverflow(want, transaction.GetValue())
 			if overflow {
-				transactions = transactions[1:]
 				overflowCnt++
 				continue
 			}
 			if account.Balance.Cmp(want) < 0 {
-				transactions = transactions[1:]
 				balanceTooLowCnt++
 				continue
 			}
@@ -518,7 +510,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			senders[senderAddress] = account
 		}
 		filtered = append(filtered, transaction)
-		transactions = transactions[1:]
 	}
 	logger.Debug("Filtration", "initial", initialCnt, "noSender", noSenderCnt, "noAccount", noAccountCnt, "nonceTooLow", nonceTooLowCnt, "nonceTooHigh", missedTxs, "senderNotEOA", notEOACnt, "feeTooLow", feeTooLowCnt, "overflow", overflowCnt, "balanceTooLow", balanceTooLowCnt, "badChainID", badChainId, "filtered", len(filtered))
 	if stats != nil {

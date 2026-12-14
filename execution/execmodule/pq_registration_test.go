@@ -56,6 +56,17 @@ func pqRegistrationGenesis(head, tail int64, alloc types.GenesisAlloc) *types.Ge
 	return &types.Genesis{Config: cfg, GasLimit: 20_000_000, Alloc: alloc}
 }
 
+func pqBlockParams(m *execmoduletester.ExecModuleTester, txns []types.Transaction) *builder.Parameters {
+	return &builder.Parameters{
+		ParentHash:            m.Genesis.Hash(),
+		Timestamp:             *m.ChainConfig.BogotaTime,
+		Withdrawals:           []*types.Withdrawal{},
+		ParentBeaconBlockRoot: &common.Hash{},
+		SlotNumber:            syntheticSlotNumber(m.Genesis),
+		CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
+	}
+}
+
 func TestPQRegistrationBacklogBAL(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -101,14 +112,7 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 			require.NoError(t, err)
 			last.SetSender(accounts.InternAddress(other))
 			txns = append(txns, last)
-			params := &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *genesis.Config.BogotaTime,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}
+			params := pqBlockParams(m, txns)
 			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), tc.wantTxns)
@@ -175,14 +179,7 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *genesis.Config.BogotaTime,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}, tc.interrupt)
+			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), 1)
 			require.Equal(t, txns[1].Hash(), built.Block.Transactions()[0].Hash())
@@ -231,18 +228,12 @@ func TestPQRegistrationBALOverlap(t *testing.T) {
 				signed.SetSender(accounts.InternAddress(sender))
 				txns[nonce] = signed
 			}
-			withdrawals := make([]*types.Withdrawal, len(tc.recipients))
+			params := pqBlockParams(m, txns)
+			params.Withdrawals = make([]*types.Withdrawal, len(tc.recipients))
 			for i, addr := range tc.recipients {
-				withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Validator: hexutil.Uint64(i), Address: addr, Amount: 1}
+				params.Withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Validator: hexutil.Uint64(i), Address: addr, Amount: 1}
 			}
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *genesis.Config.BogotaTime,
-				Withdrawals:           withdrawals,
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}, nil)
+			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), tc.wantTxns)
 			for _, receipt := range built.Receipts {
@@ -304,14 +295,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 				signed.SetSender(accounts.InternAddress(m.Address))
 				txns = append(txns, signed)
 			}
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *cfg.BogotaTime,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}, nil)
+			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
 			require.NoError(t, err)
 			require.Len(t, built.Receipts, 2)
 			require.Equal(t, types.ReceiptStatusFailed, built.Receipts[0].Status, "corrupted proof")

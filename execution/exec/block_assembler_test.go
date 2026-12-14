@@ -224,7 +224,6 @@ func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
 			require.NoError(t, err)
 			ba.balBuilder = state.NewBlockAccessListBuilder()
 			ba.recordPhase(ts, writes)
-			ts.FlushWritesToVersionMap(writes)
 			leaveBALItems(ba, tc.items)
 			if tc.reserveSender {
 				ba.balBuilder.Reserve(senderAcc, uint256.Int{}, 0)

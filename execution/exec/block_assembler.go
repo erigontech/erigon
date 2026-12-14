@@ -150,6 +150,9 @@ func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.
 	if ba.balBuilder != nil {
 		ba.balBuilder.Add(ts.TxnIndex(), ts.Reads(), writes)
 	}
+	// Keep the version map current even when finalization updates an account
+	// that an earlier transaction already wrote.
+	ts.FlushWritesToVersionMap(writes)
 }
 
 // The reservation assumes the standard queue layouts and dequeue limits even
@@ -224,8 +227,6 @@ func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalT
 		}
 	}
 	ba.recordPhase(cur, writes)
-	// Publish block-init writes (EIP-4788, etc.) to the versionMap so the first tx observes them.
-	cur.FlushWritesToVersionMap(writes)
 	return nil
 }
 
@@ -259,12 +260,8 @@ func (ba *BlockAssembler) AddTransactions(
 	logPrefix string,
 	logger log.Logger,
 ) (types.Logs, bool, error) {
-	// Number transactions by their included-count position so the BAL access index
-	// is gap-free (a rejected tx advances nothing), matching the validator's parallel
-	// executor, which assigns txIndex from position in the block's transaction list.
-	txnIdx := len(ba.Txns)
 	inclusionError := func(txn types.Transaction, err error) error {
-		return fmt.Errorf("transaction %d (%s): %w", txnIdx, txn.Hash(), err)
+		return fmt.Errorf("transaction %d (%s): %w", len(ba.Txns), txn.Hash(), err)
 	}
 	header := ba.AssembledBlock.Header
 	maxItems := header.GasLimit / types.BalItemCost
@@ -343,8 +340,9 @@ func (ba *BlockAssembler) AddTransactions(
 			continue
 		}
 
-		// Keep writes and cumulative gas local until the candidate fits.
-		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), txnIdx)
+		// Only included transactions advance the BAL index. Keep writes and
+		// cumulative gas local until the candidate fits.
+		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), len(ba.Txns))
 		gasUsed := ba.gasUsed
 		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
 			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasUsed, *vmConfig)
@@ -390,7 +388,6 @@ func (ba *BlockAssembler) AddTransactions(
 			continue
 		}
 		ba.recordPhase(cur, writes)
-		cur.FlushWritesToVersionMap(writes)
 		state.ReleaseExec(cur)
 		ba.gasUsed = gasUsed
 		protocol.SetGasUsed(header, &ba.gasUsed)
@@ -398,7 +395,6 @@ func (ba *BlockAssembler) AddTransactions(
 		ba.Receipts = append(ba.Receipts, receipt)
 		logger.Trace(fmt.Sprintf("[%s] Added transaction", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "payload", ba.PayloadId)
 		coalescedLogs = append(coalescedLogs, receipt.Logs...)
-		txnIdx++
 	}
 
 	return coalescedLogs, ba.interruptGraceExpired(), nil
@@ -429,14 +425,7 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 	if err != nil {
 		return nil, err
 	}
-	// Record finalize system call I/O (EIP-7002, EIP-7251, etc.)
 	ba.recordPhase(cur, writes)
-	// Publish finalize-phase writes to the versionMap, mirroring the init and
-	// per-tx phases: the versioned commit loop normalizes each phase against the
-	// map and prefers the map value, so a finalize update to an address already
-	// written earlier in the block (fee recipient, withdrawal target) must be
-	// visible there or the commit reuses the stale pre-finalize value.
-	cur.FlushWritesToVersionMap(writes)
 	if ba.balBuilder != nil {
 		ba.BlockAccessList = ba.balBuilder.Build()
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {
