@@ -808,7 +808,7 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) GetNonce(addr accounts.Address) (uint64, error) {
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetNonce %x: %d\n", ts.blockNum, ts.txIndex, ts.version, addr, nonce)
@@ -1155,7 +1155,7 @@ func (ts *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*acc
 	if err != nil {
 		return nil, err
 	}
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 	if err != nil {
 		return nil, err
 	}
