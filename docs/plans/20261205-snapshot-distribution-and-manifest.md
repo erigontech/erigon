@@ -622,39 +622,103 @@ ranges that are checked against the piece layer of the same root.
    independent of SHA-1 (G2).
 8. Extension to cocoon data (§8.5, §8.6): anchors per component, small and empty objects,
    and the CID form of a root.
-9. Auxiliary data and the standard set. The `auxiliary` section bundled two independent
-   properties: what a file is *for*, and how its authenticity is *established*.
-   `chainTomlV2ToItems` skips the section, so an auxiliary entry reaches no items view and
-   therefore never gets a vote — a consumer has only the deriver's word for it, which sits
-   badly against "a visible file is a verified file".
+9. Auxiliary data and the standard set — **resolved, see § 12.** The `auxiliary` section
+   bundled two independent properties: what a file is *for*, and how its authenticity is
+   *established*. Separating them replaced both "auxiliary" and "the standard set" with one
+   capability-extension model, in which the chain's root is a legal value of an extension's root.
 
-   The state files that serve RPC — `logaddrs`, `logtopics`, `tracesfrom`, `tracesto` and the
-   `rcache` fat receipts — are auxiliary in this section's exact sense: derived, not chain data,
-   not needed to validate the chain. They exist to answer queries. But they are part of the
-   **standard set** this producer emits, which `statecfg.SchemeMinSupportedVersions` enumerates
-   alongside the domains and block types, and **a standard-set file's root of trust is the
-   chain's, the same as a domain's**. The ordinary quorum vouches for them; nothing about
-   serving RPC rather than consensus changes who is trusted to produce them.
+---
 
-   A root of trust per file is what derived data *outside* the standard set needs — an analytics
-   extract from a tool we do not run, where `Provenance` names a deriver the consumer decides
-   about separately. That is what this section is for, and it is why the section exists apart
-   from a flag on an existing entry.
+## 12. Capability extensions
 
-   The two axes are therefore:
+**Release 1 scope.** This replaces § 11 item 9's two-set reading. There are not two kinds of
+distributed data with two trust models; there is one namespace, and core is the grant at the top
+of it.
 
-   - **Trust** — the chain's root for the standard set, a per-file root for anything outside it.
-   - **Need** — whether this node downloads the file at all, which is **local config**. A node
-     that does not answer `eth_getLogs` has no use for `logaddrs`, and that is its own decision,
-     not the producer's and not the offer's.
+### 12.1 The line
 
-   Open: the need declaration. `kvcfg.PersistReceipts` is the pattern — persisted in the datadir,
-   `EnsureNotChanged` refusing a silent change, because the files are already on disk. It covers
-   `rcache`. The four indices have no equivalent: `Enabled: true` is hard-coded in the schema with
-   no flag and no prune mode, so making them node-local-optional is a new capability rather than a
-   gate fix. Until it exists the phase-1 gate follows the peer's offer, which is wrong in both
-   directions — it waits for files this node will never query, and raises no gate at all for a
-   role this node does need but no peer offered.
+A role is **core** when the node processes it to follow and validate the chain. It is an
+**extension** when the node holds it only because something else will process it — a query, an
+analytics run, an extraction. The node's own RPC sits on the extension side: the direction of
+travel is that in-node RPC becomes an embedded Otto instance, so an RPC consumer is a component
+with the same standing as a standalone one, not a privileged part of the node.
+
+The step-alignment rules already draw this line. `Unalign` panics for accounts, storage and code
+because they hold the state a rebuild reads; `mayLagAlignedEnd` already permits only `rcache` to
+lag the shared ceiling; the standalone indices have their own lever in `UnalignIdx`. An
+extension's files sit outside the ceiling by the same mechanism, so this needs no parallel
+machinery.
+
+As of now:
+
+| | Roles |
+|---|---|
+| **Core** | accounts, storage, code, commitment, receipt, headers, bodies, transactions, transaction-to-block |
+| **Extension** | `rcache` (fat receipts); `logaddrs`, `logtopics`, `tracesfrom`, `tracesto` |
+
+`receipt` is core because `kv` marks the tiny receipts required for node-operations: the node
+processes them for itself. `rcache` carries the logs a query wants, so it is an extension
+alongside the indices it is read with.
+
+### 12.2 One namespace, narrowed
+
+Capability commands already narrow along their path — holding `/snapshot` confers
+`/snapshot/advertise`. An extension is a segment:
+
+- `/snapshot/advertise/<ext>` — may offer this extension's files
+- `/snapshot/attest/<ext>` — may vouch for them
+
+A root granted the unnarrowed `/snapshot/advertise` covers every extension, which is the case
+where the chain's root vouches for the RPC-support extensions this producer ships. So "a
+standard-set file is trusted like a domain" and "an auxiliary file declares its own root" are the
+same rule read at two depths of one path, rather than two schemes.
+
+### 12.3 Carriage and discovery
+
+One manifest document per extension; the core manifest carries core only. A core node therefore
+never parses an extension's entries — which matters because `ParseV2` sets
+`DisallowUnknownFields`, so a reader that does not carry a section's schema rejects the whole
+manifest rather than skipping the section. `auxiliary` must not ship as a section in v2 for this
+reason; extensions are documents named by a capability segment, not a list inside somebody else's
+file. Removing it is free while v2 has not shipped and needs the absent breaking-format quorum
+afterwards (§ MAPPING.md).
+
+Discovery is the grant: a peer's grant set is the list of extensions it can serve, and the
+consumer gate already walks a bundle addressed to the peer's DID. No root index to publish and
+keep fresh, no speculative fetch, and an unknown extension is declined without being parsed.
+
+### 12.4 Need
+
+Need is **node-local, runtime and mutable**, and it is a third axis — not trust, not membership.
+A config change is detected and turned into work: the delta is a gap to close, which
+`onPeerManifestReceived` already computes on every peer manifest rather than only at bootstrap.
+Nothing about adding an extension later requires a fresh datadir, because a missing value is
+loaded.
+
+Managing need is Otto's product area; this plan provides the interface and one worked example.
+The interface must therefore be callable by an embedded consumer while the node runs. A
+launch-time flag pinned in the datadir does not satisfy that: `kvcfg.PersistReceipts` is the
+example of the declaration, not the shape of the mechanism.
+
+### 12.5 The precondition
+
+A role the node does not hold must read as **unreadable**, never **absent**. Today it does the
+opposite: with `Enabled: false`, `DomainRoTx.GetLatest`, `GetAsOf` and `GetLatestValSize` return
+`found=false` with a nil error, so a node that does not hold a domain reports that the value does
+not exist. That is the `unreadable`-into-`absent` conversion `Lookup.unreachability_never_answers_absent`
+forbids, and it is why the existing flag has to be hard — a node whose files have not arrived is
+indistinguishable from a chain where the value never existed. Need cannot safely be mutable until
+this answer changes.
+
+### 12.6 Open
+
+- The `<ext>` vocabulary and the extension → roles mapping. File names carry the role token, not
+  the extension, so the extension name must never be required in order to classify a file.
+- Whether a grant may narrow below an extension to individual roles. Proposed: no — the extension
+  is the smallest grantable unit, or a publisher could serve half of one and every consumer would
+  have to reason about partial sets.
+- Caveats finer than path narrowing must fit `EvaluatePolicy`, which understands only equality
+  against a named argument.
 
 ---
 
@@ -666,8 +730,8 @@ work starts now and lands on the branch while the soak continues on v1. Only a f
 behaviour the soak already covers; those are listed separately and gated.
 
 Release 1 (3.11 or 3.12) is then a cut of whatever has soaked by that time. The one hard rule for
-the cut: anything that would be a migration later must be in it (the root as identity, and the
-versioning rule below).
+the cut: anything that would be a migration later must be in it (the root as identity, the
+versioning rule below, and the extension carriage of § 12).
 
 Behaviour changes follow TDD (see `CLAUDE.md`).
 
@@ -772,6 +836,30 @@ job, and waits on the segment-proof scheme (N6).
   time for a representative 4 GiB file at candidate `k`, `m` and field. A STARK over the codeword
   and FRI on the committed codeword are both candidates.
 - Its result decides whether E1 below goes ahead.
+
+### N7 — Capability extensions in the cut
+
+§ 12 is release-1 scope, but only its **format and namespace decisions** have to be in the cut;
+the consumers do not.
+
+Must be in release 1, because each is a migration afterwards:
+
+- `auxiliary` does not ship as a section of `ChainTomlV2`. Under strict parsing its presence
+  forces every core reader to carry the schema, and removing it later is a breaking format change
+  with no quorum to authorise it.
+- An extension's files are carried in their own manifest document, named by the capability
+  segment that grants them.
+- `/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` are reserved as narrowings, so a grant
+  written now does not have to be reissued to mean what it will mean later.
+
+Can follow the cut:
+
+- The need interface itself, and the two worked examples (`rcache`, the log/trace indices).
+- Pointing the phase-1 gate at declared need rather than at the peer's offer.
+
+Blocked on, and not by itself a format question: the read answer of § 12.5. Until a role the node
+does not hold reads `unreadable` rather than `absent`, need cannot be mutable at runtime, so the
+examples cannot be wired even though the format is settled.
 
 ### Owned by other tracks
 
