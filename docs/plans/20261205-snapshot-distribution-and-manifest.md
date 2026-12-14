@@ -700,6 +700,40 @@ The interface must therefore be callable by an embedded consumer while the node 
 launch-time flag pinned in the datadir does not satisfy that: `kvcfg.PersistReceipts` is the
 example of the declaration, not the shape of the mechanism.
 
+### 12.4a Adding an extension is an operation, not a setting
+
+The closest existing thing is online DDL. Adding an index costs something the first time — a
+download, a build, a catch-up — and has to be observable while it runs, but it is not performed
+by bouncing the database. Adding a *table* does not require a restart either. Removing one is
+`DROP`, equally online, and on this side it is a retention action: withdraw before release.
+
+Our two worked examples are those two shapes. The log and trace indices are `CREATE INDEX` —
+derived from data the node already holds, so a node could in principle build them instead of
+fetching them. `rcache` is closer to `CREATE TABLE`: values that are not a reordering of
+something already present.
+
+Four things follow.
+
+An extension has **progress state**, not a boolean: requested, backfilling, caught up, serving.
+The consumer that asked for it has to be able to tell which, because "not yet" and "not wanted"
+lead to different behaviour in the thing issuing queries.
+
+A backfill must not read as a stall. The first run is slow by construction, so whatever watches
+it needs a bound derived from the work outstanding rather than a fixed deadline.
+
+Nothing refuses to start over a changed extension set. A database does not decline to open
+because its indexes differ from last boot, and `EnsureNotChanged` is that refusal. Detecting the
+difference is right; making it fatal is what the operation framing removes.
+
+**Adding an extension must not require a new build.** A server does not need a new binary to hold
+a new table, and `statecfg.SchemeMinSupportedVersions` is a compiled table — if a new extension
+needs an entry in it, "extension" is only a compile-time partition with extra steps. This forces a
+split the scheme has to make explicit: **holding, verifying and serving an extension needs only
+its name, root and hashes; interpreting its contents needs code.** A node can carry and serve an
+extension it cannot read. Only a processing consumer — the embedded Otto, or a standalone one —
+needs to understand the format. The carrier mode of N5 is the same property taken further: hold
+and serve pieces without running the chain at all.
+
 ### 12.5 The precondition
 
 A role the node does not hold must read as **unreadable**, never **absent**. Today it does the
@@ -851,6 +885,8 @@ Must be in release 1, because each is a migration afterwards:
   segment that grants them.
 - `/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` are reserved as narrowings, so a grant
   written now does not have to be reissued to mean what it will mean later.
+- An extension is carried, verified and served from its name, root and hashes alone (§ 12.4a), so
+  a later extension needs no entry in a compiled table and no new binary.
 
 Can follow the cut:
 
