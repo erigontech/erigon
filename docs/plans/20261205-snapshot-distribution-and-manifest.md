@@ -997,6 +997,32 @@ In dependency order:
    rather than empty on a node that is not. That is the acceptance test for the whole chain
    above; the format decisions alone cannot demonstrate it.
 
+**Where the code stands today**, surveyed for the five extension roles. The spec names four
+decisions (`LOOKUP.md` § Extension disposition); the code makes two of them, in subsystems that do
+not consult each other.
+
+| Decision | Where it is made now | Matches |
+|---|---|---|
+| produce | `Domain.Enabled`, `Hist.IiCfg.Enabled`, `InvIdxCfg.Enabled` in `statecfg` | partly |
+| hold | the flow orchestrator's gap requests, driven by the peer's offer | no |
+| advertise | `GenerateV2` emits every inventory file carrying a torrent hash | no |
+| read answer | `Enabled: false` returns `found=false` with a nil error | no |
+
+- **Produce is invisible outside `db/state`.** Nothing in `node/`, `execution/` or `rpc/` reads
+  `Domain.Enabled`, so the rest of the system cannot tell whether a role is being built. `rcache`
+  is the sharper case: its domain block carries no `Enabled` field at all, so the domain defaults
+  to false from the zero value, and `EnableHistoricalRCache` only flips the history flags — the
+  domain itself is turned on solely by `EnableDomain`, from the custom-trace stage.
+- **Advertise has no per-role gate and no grant check.** `GenerateV2` walks the inventory and
+  emits whatever has a torrent hash; the only filter is the per-file `LifecycleAdvertisable`
+  state, which answers "did this file pass validation", not "may this node offer this role".
+- **Hold follows the offer rather than a declaration**, which is wrong in both directions: a node
+  fetches and indexes roles it will never query, and raises no gate for a role it needs that no
+  peer offered.
+- **The read answer is the live defect.** Because `rcache`'s domain is off by default, every
+  `GetLatest` and `GetAsOf` against it on an ordinary node already reports that the value does not
+  exist. This is not a hazard introduced by making need mutable; it ships today.
+
 Otto consumes this rather than contributing it, so the interface has to land on the reference
 branch before Otto can exercise it. The § 12.7 window is not exercised by these two examples —
 their supplier set is the publisher population and they have no expiry — so bounded availability
