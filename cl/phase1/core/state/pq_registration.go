@@ -18,14 +18,13 @@ package state
 
 import (
 	"github.com/erigontech/erigon/cl/abstract"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 )
 
 // RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
 // last entry into its place.
 func RemoveBuilderPQRegistration(s abstract.BeaconState, builderPubkey common.Bytes48) {
-	if s.Version() < clparams.HezeVersion {
+	if !s.Version().IsHezeLineage() {
 		return
 	}
 	registrations := s.GetBuilderPQRegistrations()

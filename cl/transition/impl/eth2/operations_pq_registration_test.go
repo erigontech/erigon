@@ -278,9 +278,19 @@ func TestProcessBuilderPQRegistrations(t *testing.T) {
 
 func TestPQRegistrationRequestsRejectNil(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	s := state.New(&cfg)
-	require.Error(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, nil)))
-	require.Error(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, nil)))
+	validators := hezeStateWith(t, &cfg, solid.NewValidatorFromParameters([48]byte{1}, compoundingCredentials(&cfg, 0xaa), 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch))
+	builder := &cltypes.Builder{Pubkey: common.Bytes48{1}, Balance: 100, WithdrawableEpoch: cfg.FarFutureEpoch}
+	builder.ExecutionAddress[0] = 0xaa
+	builders := hezeStateWithBuilder(t, &cfg, builder)
+
+	validatorErr := "ProcessValidatorPQRegistrations: nil request"
+	require.ErrorContains(t, ProcessValidatorPQRegistrations(validators, validatorPQBatch(&cfg, nil)), validatorErr)
+	require.ErrorContains(t, ProcessValidatorPQRegistrations(validators, validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 1, 1), nil)), validatorErr)
+	builderErr := "ProcessBuilderPQRegistrations: nil request"
+	require.ErrorContains(t, ProcessBuilderPQRegistrations(builders, builderPQBatch(&cfg, nil)), builderErr)
+	require.ErrorContains(t, ProcessBuilderPQRegistrations(builders, builderPQBatch(&cfg, builderPQRequest(1, 0xaa, 1), nil)), builderErr)
+	require.Empty(t, validatorRegistrations(validators))
+	require.Empty(t, builderRegistrations(builders))
 }
 
 func TestValidatorExitRemovesPQRegistration(t *testing.T) {

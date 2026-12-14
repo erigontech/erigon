@@ -377,7 +377,7 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
 	}
 
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}

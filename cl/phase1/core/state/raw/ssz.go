@@ -202,7 +202,7 @@ func (b *BeaconState) getSchema() []any {
 	if b.version >= clparams.GloasVersion {
 		s = append(s, b.builders, &b.nextWithdrawalBuilderIndex, b.executionPayloadAvailability, b.builderPendingPayments, b.builderPendingWithdrawals, b.latestExecutionPayloadBid, b.payloadExpectedWithdrawals, b.ptcWindow)
 	}
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
 	}
 	return s
@@ -239,7 +239,7 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 	}
 	b.validatorPQPositions = nil
 	b.validatorPQLinearScanned = 0
-	if version >= int(clparams.HezeVersion) {
+	if b.version.IsHezeLineage() {
 		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
 		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
 	}
@@ -325,7 +325,7 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.latestExecutionPayloadBid.EncodingSizeSSZ()
 		size += b.payloadExpectedWithdrawals.EncodingSizeSSZ()
 	}
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		size += b.validatorPQRegistrations.EncodingSizeSSZ()
 		size += b.builderPQRegistrations.EncodingSizeSSZ()
 	}

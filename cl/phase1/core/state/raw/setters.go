@@ -766,7 +766,7 @@ func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*
 // RemoveValidatorPQRegistration drops the PQ registration of the validator, if any, by moving the
 // last entry into its place.
 func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
-	if b.version < clparams.HezeVersion {
+	if !b.version.IsHezeLineage() {
 		return
 	}
 	registrations := b.validatorPQRegistrations

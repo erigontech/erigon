@@ -154,7 +154,7 @@ func (r *Rebuilder) prepareChild(prepared *PreparedRebuild, block *cltypes.Signe
 		r.unavailable(prepared.blockRoot, "parent execution requests are unavailable")
 		return nil
 	}
-	if prepared.version < clparams.HezeVersion {
+	if !prepared.version.IsHezeLineage() {
 		executionRequests = executionRequests.ToGloas()
 	}
 	prepared.executionRequests = executionRequests

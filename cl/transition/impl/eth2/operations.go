@@ -703,7 +703,7 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderExitRequest: %w", err)
 		}
 	}
-	if s.Version() >= clparams.HezeVersion {
+	if s.Version().IsHezeLineage() {
 		if requests.ValidatorPQRegistrations != nil {
 			if err := ProcessValidatorPQRegistrations(s, requests.ValidatorPQRegistrations); err != nil {
 				return fmt.Errorf("ApplyParentExecutionPayload: ProcessValidatorPQRegistrations: %w", err)
@@ -752,11 +752,11 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	if isParentBlockEmpty {
 		// Parent was EMPTY or genesis: assert no requests
 		if parentExecutionRequests != nil {
-			if (parentExecutionRequests.Deposits != nil && parentExecutionRequests.Deposits.Len() > 0) ||
-				(parentExecutionRequests.Withdrawals != nil && parentExecutionRequests.Withdrawals.Len() > 0) ||
-				(parentExecutionRequests.Consolidations != nil && parentExecutionRequests.Consolidations.Len() > 0) ||
-				(parentExecutionRequests.BuilderDeposits != nil && parentExecutionRequests.BuilderDeposits.Len() > 0) ||
-				(parentExecutionRequests.BuilderExits != nil && parentExecutionRequests.BuilderExits.Len() > 0) ||
+			if nilSafeLen(parentExecutionRequests.Deposits) > 0 ||
+				nilSafeLen(parentExecutionRequests.Withdrawals) > 0 ||
+				nilSafeLen(parentExecutionRequests.Consolidations) > 0 ||
+				nilSafeLen(parentExecutionRequests.BuilderDeposits) > 0 ||
+				nilSafeLen(parentExecutionRequests.BuilderExits) > 0 ||
 				parentExecutionRequests.HasPQRegistrations() {
 				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
 			}
@@ -769,7 +769,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 		return errors.New("ProcessParentExecutionPayload: parent was full but parent_execution_requests is nil")
 	}
 	committedRequests := parentExecutionRequests
-	if s.Version() >= clparams.HezeVersion && parentBid.Slot/s.BeaconConfig().SlotsPerEpoch < s.BeaconConfig().HezeForkEpoch {
+	if s.Version().IsHezeLineage() && parentBid.Slot/s.BeaconConfig().SlotsPerEpoch < s.BeaconConfig().HezeForkEpoch {
 		if parentExecutionRequests.HasPQRegistrations() {
 			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry PQ registration requests")
 		}
@@ -1832,35 +1832,32 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 	}
 	cfg := s.BeaconConfig()
 	named := make(map[uint64]struct{}, requests.Len())
-	namedPrefixes := make(map[[36]byte]struct{}, requests.Len())
-	pending := false
+	namedPrefixes := make(map[common.Bytes36]struct{}, requests.Len())
 	if err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
 		if req == nil {
-			pending = true
-			return nil
+			return errors.New("ProcessValidatorPQRegistrations: nil request")
 		}
 		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
 		if err != nil || !ok {
 			return err
 		}
-		pending = true
 		named[validatorIndex] = struct{}{}
-		namedPrefixes[[36]byte(req.PQData[:36])] = struct{}{}
+		namedPrefixes[common.Bytes36(req.PQData[:36])] = struct{}{}
 		return nil
 	}); err != nil {
 		return err
 	}
-	if !pending {
+	if len(named) == 0 {
 		return nil
 	}
 	registrations := s.GetValidatorPQRegistrations()
 	position := make(map[uint64]int, len(named))
-	prefixOwner := make(map[[36]byte]uint64, len(namedPrefixes))
+	prefixOwner := make(map[common.Bytes36]uint64, len(namedPrefixes))
 	registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
 		if _, ok := named[registration.ValidatorIndex]; ok {
 			position[registration.ValidatorIndex] = i
 		}
-		prefix := [36]byte(registration.PQData[:36])
+		prefix := common.Bytes36(registration.PQData[:36])
 		if _, ok := namedPrefixes[prefix]; ok {
 			prefixOwner[prefix] = registration.ValidatorIndex
 		}
@@ -1869,20 +1866,17 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 
 	changed := false
 	err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
-		if req == nil {
-			return errors.New("ProcessValidatorPQRegistrations: nil request")
-		}
 		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
 		if err != nil || !ok {
 			return err
 		}
-		prefix := [36]byte(req.PQData[:36])
+		prefix := common.Bytes36(req.PQData[:36])
 		if owner, taken := prefixOwner[prefix]; taken && owner != validatorIndex {
 			return nil
 		}
 		registration := &solid.ValidatorPQRegistration{ValidatorIndex: validatorIndex, PQData: req.PQData}
 		if overwrite, ok := position[validatorIndex]; ok {
-			delete(prefixOwner, [36]byte(registrations.Get(overwrite).PQData[:36]))
+			delete(prefixOwner, common.Bytes36(registrations.Get(overwrite).PQData[:36]))
 			registrations.Set(overwrite, registration)
 		} else {
 			position[validatorIndex] = registrations.Len()
@@ -1923,12 +1917,15 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		return nil
 	}
 	requested := make(map[common.Bytes48]struct{}, requests.Len())
-	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
-		if req != nil {
-			requested[req.BuilderPubkey] = struct{}{}
+	if err := solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
+		if req == nil {
+			return errors.New("ProcessBuilderPQRegistrations: nil request")
 		}
-		return true
-	})
+		requested[req.BuilderPubkey] = struct{}{}
+		return nil
+	}); err != nil {
+		return err
+	}
 	builders := s.GetBuilders()
 	builderIndex := make(map[common.Bytes48]int, len(requested))
 	if builders != nil {
@@ -1954,18 +1951,14 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 	}
 	namedPubkeys := make(map[common.Bytes48]struct{}, requests.Len())
 	namedData := make(map[common.Bytes36]struct{}, requests.Len())
-	pending := false
 	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
-		if req == nil {
-			pending = true
-		} else if eligible(req) {
-			pending = true
+		if eligible(req) {
 			namedPubkeys[req.BuilderPubkey] = struct{}{}
 			namedData[req.PQData] = struct{}{}
 		}
 		return true
 	})
-	if !pending {
+	if len(namedPubkeys) == 0 {
 		return nil
 	}
 	registrations := s.GetBuilderPQRegistrations()
@@ -1983,9 +1976,6 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 
 	changed := false
 	err := solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
-		if req == nil {
-			return errors.New("ProcessBuilderPQRegistrations: nil request")
-		}
 		if !eligible(req) {
 			return nil
 		}

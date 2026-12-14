@@ -64,7 +64,7 @@ func (e *ExecutionRequests) Version() clparams.StateVersion {
 }
 
 func (e *ExecutionRequests) isHeze() bool {
-	return e.effectiveVersion() >= clparams.HezeVersion
+	return e.effectiveVersion().IsHezeLineage()
 }
 
 func (e *ExecutionRequests) ensureLists() {
@@ -186,7 +186,7 @@ func (e *ExecutionRequests) initializeDecodeLists(version int) {
 		e.BuilderDeposits = nil
 		e.BuilderExits = nil
 	}
-	if e.isHeze() != (decodedVersion >= clparams.HezeVersion) {
+	if e.isHeze() != decodedVersion.IsHezeLineage() {
 		e.ValidatorPQRegistrations = nil
 		e.BuilderPQRegistrations = nil
 	}
@@ -221,7 +221,7 @@ func (e *ExecutionRequests) withVersion(version clparams.StateVersion) *Executio
 		cfg:             e.cfg,
 		version:         version,
 	}
-	if version >= clparams.HezeVersion {
+	if version.IsHezeLineage() {
 		out.ValidatorPQRegistrations = e.ValidatorPQRegistrations
 		out.BuilderPQRegistrations = e.BuilderPQRegistrations
 	}
@@ -540,22 +540,6 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	}); err != nil {
 		return err
 	}
-	if err := solid.RangeErr(c.ValidatorPQRegistrations, func(i int, request *solid.ValidatorPQRegistrationRequest, _ int) error {
-		if request == nil {
-			return fmt.Errorf("validator pq registration request %d is null", i)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	if err := solid.RangeErr(c.BuilderPQRegistrations, func(i int, request *solid.BuilderPQRegistrationRequest, _ int) error {
-		if request == nil {
-			return fmt.Errorf("builder pq registration request %d is null", i)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 
 	e.Deposits = c.Deposits
 	e.Withdrawals = c.Withdrawals
@@ -656,14 +640,14 @@ func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hex
 				return nil, err
 			}
 		case byte(cfg.ValidatorPQRegistrationRequestType):
-			if version < clparams.HezeVersion {
+			if !version.IsHezeLineage() {
 				return nil, errors.New("validator pq registration request before heze")
 			}
 			if err := out.ValidatorPQRegistrations.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
 		case byte(cfg.BuilderPQRegistrationRequestType):
-			if version < clparams.HezeVersion {
+			if !version.IsHezeLineage() {
 				return nil, errors.New("builder pq registration request before heze")
 			}
 			if err := out.BuilderPQRegistrations.DecodeSSZ(data, int(version)); err != nil {

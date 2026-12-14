@@ -181,3 +181,21 @@ func TestHezeExecutionRequestsList(t *testing.T) {
 		require.ErrorContains(t, err, "before heze")
 	}
 }
+
+func TestHezeExecutionRequestsJSONRejectsNullPQRegistration(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	filled, err := json.Marshal(newFilledRequests(t, clparams.HezeVersion))
+	require.NoError(t, err)
+	for _, field := range []string{"validator_pq_registrations", "builder_pq_registrations"} {
+		t.Run(field, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(filled, &fields))
+			require.Contains(t, fields, field)
+			fields[field] = json.RawMessage(`[null]`)
+			body, err := json.Marshal(fields)
+			require.NoError(t, err)
+			decoded := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
+			require.ErrorContains(t, json.Unmarshal(body, decoded), "null list element")
+		})
+	}
+}

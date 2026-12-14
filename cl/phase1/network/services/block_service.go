@@ -1203,7 +1203,7 @@ func validateExecutionRequestsLimits(cfg *clparams.BeaconChainConfig, requests *
 		{"builder deposit requests", requests.BuilderDeposits.Len(), cfg.MaxBuilderDepositRequestsPerPayload},
 		{"builder exit requests", requests.BuilderExits.Len(), cfg.MaxBuilderExitRequestsPerPayload},
 	}
-	if requests.Version() >= clparams.HezeVersion {
+	if requests.Version().IsHezeLineage() {
 		if requests.ValidatorPQRegistrations == nil || requests.BuilderPQRegistrations == nil {
 			return errors.New("missing execution request list")
 		}
