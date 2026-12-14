@@ -5032,14 +5032,8 @@ func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T
 						body, err = payload.(interface{ EncodeSSZ([]byte) ([]byte, error) }).EncodeSSZ(nil)
 					}
 					require.NoError(t, err)
-					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes", bytes.NewReader(body))
-					request.Header.Set("Content-Type", contentType)
-					request.Header.Set("Eth-Consensus-Version", version.String())
 
-					requestVersion, requestBody, err := handler.executionPayloadEnvelopeRequestVersion(httptest.NewRecorder(), request, contentType)
-					require.NoError(t, err)
-					require.Equal(t, version, requestVersion)
-					got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, requestBody, blobData, requestVersion)
+					got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobData, version)
 					require.NoError(t, err)
 
 					require.Equal(t, version, got.Message.ExecutionRequests.Version())
@@ -5054,16 +5048,16 @@ func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T
 	}
 
 	t.Run("legacy without header uses the current slot fork", func(t *testing.T) {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", nil)
-		version, _, err := handler.executionPayloadEnvelopeRequestVersion(httptest.NewRecorder(), request, "application/json")
-		require.NoError(t, err)
-		require.Equal(t, clparams.HezeVersion, version)
+		require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/json", nil))
 	})
 	t.Run("header before Gloas is rejected", func(t *testing.T) {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes", nil)
+		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("Eth-Consensus-Version", "fulu")
-		_, _, err := handler.executionPayloadEnvelopeRequestVersion(httptest.NewRecorder(), request, "application/json")
-		require.Error(t, err)
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+		require.Contains(t, recorder.Body.String(), "predates Gloas")
 	})
 }
 
@@ -5106,13 +5100,10 @@ func TestLegacyEnvelopeRequestUsesTheForkOfItsBlock(t *testing.T) {
 					body, err = tc.envelope.EncodeSSZ(nil)
 				}
 				require.NoError(t, err)
-				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
-				request.Header.Set("Content-Type", contentType)
 
-				version, requestBody, err := handler.executionPayloadEnvelopeRequestVersion(httptest.NewRecorder(), request, contentType)
-				require.NoError(t, err)
+				version := handler.unversionedEnvelopeVersion(contentType, body)
 				require.Equal(t, tc.want, version)
-				got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, requestBody, false, version)
+				got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, body, false, version)
 				require.NoError(t, err)
 				require.Equal(t, tc.envelope.Message.BeaconBlockRoot, got.Message.BeaconBlockRoot)
 			})
@@ -5126,9 +5117,10 @@ func TestLegacyEnvelopeRequestRejectsOversizedBody(t *testing.T) {
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
 	request.Header.Set("Content-Type", "application/octet-stream")
 
-	_, _, err := handler.executionPayloadEnvelopeRequestVersion(httptest.NewRecorder(), request, "application/octet-stream")
-	var tooLarge *http.MaxBytesError
-	require.ErrorAs(t, err, &tooLarge)
+	recorder := httptest.NewRecorder()
+	handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "request body too large")
 }
 
 func TestPostExecutionPayloadEnvelopePublishesOnTheEnvelopeSlotFork(t *testing.T) {
@@ -5161,6 +5153,49 @@ func TestPostExecutionPayloadEnvelopePublishesOnTheEnvelopeSlotFork(t *testing.T
 	handler.ServeHTTP(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestPostExecutionPayloadEnvelopeDecodesTheRequestFork(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	handler.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).AnyTimes()
+	handler.gossipManager = gossipManager
+	handler.sentinel = &nonNilSentinelClient{}
+
+	for _, tc := range []struct {
+		name      string
+		blockSlot uint64
+		header    string
+	}{
+		{"no header uses the block fork", cfg.SlotsPerEpoch, ""},
+		{"header wins over the block fork", cfg.SlotsPerEpoch - 1, "heze"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := common.Hash{byte(tc.blockSlot)}
+			fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: tc.blockSlot, Body: cltypes.NewBeaconBody(cfg, clparams.GloasVersion)}}
+			message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			message.Payload = validTestSignedExecutionPayloadEnvelope(cfg).Message.Payload
+			message.Payload.SlotNumber = tc.blockSlot
+			message.BeaconBlockRoot = root
+			message.ExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+			body, err := (&cltypes.SignedExecutionPayloadEnvelope{Message: message}).EncodeSSZ(nil)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/octet-stream")
+			if tc.header != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.header)
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		})
+	}
 }
 
 type readFailsBody struct{ t *testing.T }

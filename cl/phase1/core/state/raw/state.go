@@ -107,12 +107,10 @@ type BeaconState struct {
 	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]
 	builderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistration]   // ProgressiveList[BuilderPQRegistration]
 
-	// Position of each validator in validatorPQRegistrations (-1 if absent), built on the first
-	// removal. validatorPQIndexed counts the indexed entries; the index is valid only while it
-	// equals the list length. It survives appends (detected by length) and overwrites of an entry
-	// with the same validator; any other change must go through SetValidatorPQRegistrations.
+	// Position of each validator in validatorPQRegistrations (-1 if absent); nil until the first
+	// removal. Every change of the list other than RemoveValidatorPQRegistration must be followed
+	// by SetValidatorPQRegistrations, which drops the index.
 	validatorPQPositions []int32
-	validatorPQIndexed   int
 
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.

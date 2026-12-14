@@ -769,7 +769,7 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 	if !b.version.IsHezeLineage() || registrations.Len() == 0 {
 		return
 	}
-	if b.validatorPQPositions == nil || b.validatorPQIndexed != registrations.Len() {
+	if b.validatorPQPositions == nil {
 		b.buildValidatorPQPositions()
 	}
 	if validatorIndex >= uint64(len(b.validatorPQPositions)) || b.validatorPQPositions[validatorIndex] < 0 {
@@ -777,7 +777,6 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 	}
 	i := int(b.validatorPQPositions[validatorIndex])
 	b.validatorPQPositions[validatorIndex] = -1
-	b.validatorPQIndexed--
 	last := registrations.Len() - 1
 	moved := registrations.Get(last)
 	registrations.Set(i, moved)
@@ -795,15 +794,12 @@ func (b *BeaconState) buildValidatorPQPositions() {
 	for i := range positions {
 		positions[i] = -1
 	}
-	indexed := 0
 	b.validatorPQRegistrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
-		if r.ValidatorIndex < uint64(len(positions)) && positions[r.ValidatorIndex] < 0 {
+		if r.ValidatorIndex < uint64(len(positions)) {
 			positions[r.ValidatorIndex] = int32(i)
-			indexed++
 		}
 		return true
 	})
-	b.validatorPQIndexed = indexed
 	b.validatorPQPositions = positions
 }
 

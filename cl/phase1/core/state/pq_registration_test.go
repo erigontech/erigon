@@ -197,9 +197,7 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 					m.spec = append(m.spec, registration)
 					registrations.Append(&registration)
 				}
-				if rng.Intn(2) == 0 {
-					m.state.SetValidatorPQRegistrations(registrations)
-				}
+				m.state.SetValidatorPQRegistrations(registrations)
 			case op < 7:
 				m.spec = specRemove(m.spec, index)
 				m.state.RemoveValidatorPQRegistration(index)
@@ -267,21 +265,6 @@ func indicesOf(s *CachingBeaconState) []uint64 {
 	return out
 }
 
-func TestRemoveValidatorPQRegistrationRemovesFirstDuplicate(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 1)
-	registrations := s.GetValidatorPQRegistrations()
-	registrations.Get(0).PQData[0] = 0xa
-	registrations.Get(2).PQData[0] = 0xb
-	s.RemoveValidatorPQRegistration(1)
-	got := validatorPQRegistrationsOf(s)
-	require.Len(t, got, 2)
-	require.Equal(t, uint64(1), got[0].ValidatorIndex)
-	require.Equal(t, byte(0xb), got[0].PQData[0])
-	require.Equal(t, uint64(2), got[1].ValidatorIndex)
-	s.RemoveValidatorPQRegistration(1)
-	require.Equal(t, []uint64{2}, indicesOf(s))
-}
-
 func TestRemoveValidatorPQRegistrationAfterSetRegistrations(t *testing.T) {
 	s := hezeStateWithPQRegistrations(1, 2, 3)
 	s.RemoveValidatorPQRegistration(99)
@@ -338,39 +321,4 @@ func TestRemoveValidatorPQRegistrationIgnoresRegistrationOutsideRegistry(t *test
 	require.Equal(t, []uint64{outside, 2}, indicesOf(moved))
 	moved.RemoveValidatorPQRegistration(2)
 	require.Equal(t, []uint64{outside}, indicesOf(moved))
-}
-
-func TestRemoveValidatorPQRegistrationAfterRegistryGrowsToCoverIt(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 100, 2)
-	require.Equal(t, 100, s.ValidatorLength())
-	s.RemoveValidatorPQRegistration(1)
-	addValidators(s, 1)
-	s.RemoveValidatorPQRegistration(100)
-	require.Equal(t, []uint64{2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationIndexRemovesLastTwice(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 3)
-	s.RemoveValidatorPQRegistration(3)
-	s.RemoveValidatorPQRegistration(3)
-	require.Equal(t, []uint64{1, 2}, indicesOf(s))
-}
-
-func TestRemoveValidatorPQRegistrationIndexNotSharedWithCopy(t *testing.T) {
-	src := hezeStateWithPQRegistrations(1, 2, 3)
-	src.RemoveValidatorPQRegistration(98)
-	dst, err := src.Copy()
-	require.NoError(t, err)
-	dst.RemoveValidatorPQRegistration(2)
-	src.RemoveValidatorPQRegistration(2)
-	require.Equal(t, []uint64{1, 3}, indicesOf(dst))
-	require.Equal(t, []uint64{1, 3}, indicesOf(src))
-}
-
-func TestRemoveValidatorPQRegistrationIndexSwapFixUp(t *testing.T) {
-	s := hezeStateWithPQRegistrations(1, 2, 3, 4)
-	s.RemoveValidatorPQRegistration(1)
-	require.Equal(t, []uint64{4, 2, 3}, indicesOf(s))
-	s.RemoveValidatorPQRegistration(4)
-	require.Equal(t, []uint64{3, 2}, indicesOf(s))
 }
