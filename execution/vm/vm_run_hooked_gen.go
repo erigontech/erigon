@@ -751,6 +751,13 @@ run:
 						pc++
 						continue run
 					}
+				case SLOTNUM:
+					if jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+						gasLeft -= GasQuickStep
+						callContext.Stack.pushRef().SetUint64(evm.Context.SlotNumber)
+						pc++
+						continue run
+					}
 				case PC:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
@@ -1053,4 +1060,4 @@ run:
 
 // fastPathMask holds the ops runHooked runs without the opcode hook: the fast-path
 // ops and the STOP past the end of the code.
-var fastPathMask = tracing.NewOpcodeMask(byte(STOP), byte(PUSH1), byte(PUSH2), byte(ADD), byte(POP), byte(JUMPDEST), byte(JUMP), byte(JUMPI), byte(SUB), byte(MUL), byte(DIV), byte(LT), byte(GT), byte(EQ), byte(AND), byte(ISZERO), byte(CALLVALUE), byte(MLOAD), byte(MSTORE), byte(PUSH0), byte(MCOPY), byte(PUSH3), byte(PUSH4), byte(PUSH5), byte(PUSH6), byte(PUSH7), byte(PUSH8), byte(PUSH9), byte(PUSH10), byte(PUSH11), byte(PUSH12), byte(PUSH13), byte(PUSH14), byte(PUSH15), byte(PUSH16), byte(PUSH17), byte(PUSH18), byte(PUSH19), byte(PUSH20), byte(PUSH21), byte(PUSH22), byte(PUSH23), byte(PUSH24), byte(PUSH25), byte(PUSH26), byte(PUSH27), byte(PUSH28), byte(PUSH29), byte(PUSH30), byte(PUSH31), byte(PUSH32), byte(DUP1), byte(DUP2), byte(DUP3), byte(DUP4), byte(DUP5), byte(DUP6), byte(DUP7), byte(DUP8), byte(SWAP1), byte(SWAP2), byte(SWAP3), byte(SWAP4), byte(SWAP5), byte(SWAP6), byte(SWAP7), byte(SWAP8), byte(SWAP9), byte(SWAP10), byte(SWAP11), byte(SWAP12), byte(SWAP13), byte(SWAP14), byte(SWAP15), byte(SWAP16), byte(SIGNEXTEND), byte(SLT), byte(SGT), byte(OR), byte(XOR), byte(NOT), byte(BYTE), byte(SHL), byte(SHR), byte(SAR), byte(ADDRESS), byte(ORIGIN), byte(CALLER), byte(CALLDATASIZE), byte(CALLDATALOAD), byte(CODESIZE), byte(GASPRICE), byte(RETURNDATASIZE), byte(COINBASE), byte(TIMESTAMP), byte(NUMBER), byte(DIFFICULTY), byte(GASLIMIT), byte(CHAINID), byte(BASEFEE), byte(BLOBBASEFEE), byte(PC), byte(MSIZE), byte(MSTORE8), byte(GAS), byte(CALLDATACOPY), byte(CODECOPY), byte(RETURNDATACOPY), byte(BLOBHASH), byte(CLZ), byte(DUPN), byte(SWAPN), byte(EXCHANGE), byte(DUP9), byte(DUP10), byte(DUP11), byte(DUP12), byte(DUP13), byte(DUP14), byte(DUP15), byte(DUP16))
+var fastPathMask = tracing.NewOpcodeMask(byte(STOP), byte(PUSH1), byte(PUSH2), byte(ADD), byte(POP), byte(JUMPDEST), byte(JUMP), byte(JUMPI), byte(SUB), byte(MUL), byte(DIV), byte(LT), byte(GT), byte(EQ), byte(AND), byte(ISZERO), byte(CALLVALUE), byte(MLOAD), byte(MSTORE), byte(PUSH0), byte(MCOPY), byte(PUSH3), byte(PUSH4), byte(PUSH5), byte(PUSH6), byte(PUSH7), byte(PUSH8), byte(PUSH9), byte(PUSH10), byte(PUSH11), byte(PUSH12), byte(PUSH13), byte(PUSH14), byte(PUSH15), byte(PUSH16), byte(PUSH17), byte(PUSH18), byte(PUSH19), byte(PUSH20), byte(PUSH21), byte(PUSH22), byte(PUSH23), byte(PUSH24), byte(PUSH25), byte(PUSH26), byte(PUSH27), byte(PUSH28), byte(PUSH29), byte(PUSH30), byte(PUSH31), byte(PUSH32), byte(DUP1), byte(DUP2), byte(DUP3), byte(DUP4), byte(DUP5), byte(DUP6), byte(DUP7), byte(DUP8), byte(SWAP1), byte(SWAP2), byte(SWAP3), byte(SWAP4), byte(SWAP5), byte(SWAP6), byte(SWAP7), byte(SWAP8), byte(SWAP9), byte(SWAP10), byte(SWAP11), byte(SWAP12), byte(SWAP13), byte(SWAP14), byte(SWAP15), byte(SWAP16), byte(SIGNEXTEND), byte(SLT), byte(SGT), byte(OR), byte(XOR), byte(NOT), byte(BYTE), byte(SHL), byte(SHR), byte(SAR), byte(ADDRESS), byte(ORIGIN), byte(CALLER), byte(CALLDATASIZE), byte(CALLDATALOAD), byte(CODESIZE), byte(GASPRICE), byte(RETURNDATASIZE), byte(COINBASE), byte(TIMESTAMP), byte(NUMBER), byte(DIFFICULTY), byte(GASLIMIT), byte(CHAINID), byte(BASEFEE), byte(BLOBBASEFEE), byte(SLOTNUM), byte(PC), byte(MSIZE), byte(MSTORE8), byte(GAS), byte(CALLDATACOPY), byte(CODECOPY), byte(RETURNDATACOPY), byte(BLOBHASH), byte(CLZ), byte(DUPN), byte(SWAPN), byte(EXCHANGE), byte(DUP9), byte(DUP10), byte(DUP11), byte(DUP12), byte(DUP13), byte(DUP14), byte(DUP15), byte(DUP16))
