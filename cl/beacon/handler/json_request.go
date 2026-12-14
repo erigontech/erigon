@@ -39,7 +39,7 @@ const (
 
 // readJSONBody reads the body to EOF before decoding, so data after the JSON value counts against limit too.
 func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
-	body, err := io.ReadAll(limitedRequestBody(w, r, limit))
+	body, err := readChunked(limitedRequestBody(w, r, limit))
 	if err != nil {
 		return err
 	}

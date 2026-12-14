@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gammazero/workerpool"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/status"
@@ -35,6 +36,7 @@ import (
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -56,7 +58,6 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/app/workerpool"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -225,6 +226,7 @@ type ExecModule struct {
 	semaphore        *semaphore.Weighted
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
+	rejectedHeaders  lru.BasicLRU[common.Hash, headerRejection]
 
 	badBlockPurges struct {
 		mu      sync.Mutex
@@ -314,6 +316,7 @@ func NewExecModule(
 		db:                      db,
 		logger:                  logger,
 		forkValidator:           forkValidator,
+		rejectedHeaders:         lru.NewBasicLRU[common.Hash, headerRejection](BadHeaderCacheSize),
 		pipelineExecutor:        pipelineExecutor,
 		builders:                make(map[uint64]*builderEntry),
 		buildersByTimestamp:     make(map[uint64]uint64),

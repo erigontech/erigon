@@ -1131,6 +1131,9 @@ func TestTraceBlockErrorBeforeWrite(t *testing.T) {
 		require.Contains(t, obj, "txHash", "tx entry %d missing txHash", i)
 		require.Contains(t, obj, "error", "tx entry %d: error must be inside the tx object, not at array level", i)
 		require.NotContains(t, obj, "result", "tx entry %d: result must not be written when error occurs before any write", i)
+		var reason string
+		require.NoError(t, json.Unmarshal(obj["error"], &reason), "tx entry %d: error must be a string, not an RPC error object: %s", i, obj["error"])
+		require.Contains(t, reason, "garbage", "tx entry %d", i)
 	}
 }
 
@@ -1145,13 +1148,14 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	s.WriteObjectStart()
 	s.Field("txHash")
 	s.WriteString("0xdeadbeef")
-	err := rpc.WriteFieldOrError(s, "result", func(*jsonstream.Stream) error {
+	err := rpc.WriteFieldOrRewind(s, "result", func(*jsonstream.Stream) error {
 		s.WriteObjectStart()
 		s.Field("from")
 		s.WriteString("0xabcd")
 		return errors.New("partial write error")
 	})
 	require.Error(t, err)
+	s.Field("error").WriteString(err.Error())
 	s.WriteObjectEnd()
 
 	s.WriteArrayEnd()
@@ -1165,6 +1169,9 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	require.Contains(t, obj, "txHash")
 	require.Contains(t, obj, "result", "a result the tracer started must be kept")
 	require.Contains(t, obj, "error", "error must be inside the tx object, not at array level")
+	var reason string
+	require.NoError(t, json.Unmarshal(obj["error"], &reason), "error must be a string: %s", obj["error"])
+	require.Equal(t, "partial write error", reason)
 	var resultObj map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(obj["result"], &resultObj), "result must be valid JSON: %s", obj["result"])
 }
@@ -3069,11 +3076,11 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 }
 
 // intermediateRootsTransferChain returns a chain of two blocks with two transfers each, with commitment history.
-func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func intermediateRootsTransferChain(t *testing.T, config *chain.Config) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
-	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), Alloc: types.GenesisAlloc{
+	gspec := &types.Genesis{Config: config, Alloc: types.GenesisAlloc{
 		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
@@ -3094,7 +3101,7 @@ func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleT
 }
 
 func TestIntermediateRootsRejectsTxNumBoundsNotMatchingBody(t *testing.T) {
-	m, chain := intermediateRootsTransferChain(t)
+	m, chain := intermediateRootsTransferChain(t, chain.TestChainOsakaConfig.Copy())
 	block := chain.Blocks[1]
 	// Moving the parent's last txNum by one moves this block's first txNum, so the bounds hold one transaction less.
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {

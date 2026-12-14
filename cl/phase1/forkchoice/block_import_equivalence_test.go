@@ -224,9 +224,7 @@ func captureBlockImportSnapshot(store *ForkChoiceStore, roots []common.Hash, epo
 		snapshot.CurrentStateRoot = &stateRoot
 	}
 
-	store.latestMessages.mu.RLock()
-	latestMessages := slices.Clone(store.latestMessages.latestMessages)
-	store.latestMessages.mu.RUnlock()
+	latestMessages := snapshotLatestMessages(store.latestMessages)
 	latestMessagesJSON, err := json.Marshal(latestMessages)
 	if err != nil {
 		return blockImportSnapshot{}, err

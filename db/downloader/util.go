@@ -157,10 +157,10 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 // BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
 // and v2) when dbg.DownloaderHybridTorrents is set.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
-	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents, metainfo.Hash{})
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
 }
 
-func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool, published metainfo.Hash) (ok bool, err error) {
+func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -179,22 +179,9 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	fPath := filepath.Join(root, fName)
-	mi, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.PieceSize)
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, hybrid, downloadercfg.PieceSize)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-	}
-	if published != (metainfo.Hash{}) && mi.HashInfoBytes() != published && downloadercfg.PieceSize != downloadercfg.LegacyPieceSize {
-		if ctx.Err() != nil {
-			return false, context.Cause(ctx)
-		}
-		legacy, err := newMetaInfoFromFile(fPath, fName, hybrid, downloadercfg.LegacyPieceSize)
-		if err != nil {
-			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-		}
-		if legacy.HashInfoBytes() == published {
-			mi = legacy
-		}
 	}
 	return torrentFiles.Create(fName, mi)
 }
