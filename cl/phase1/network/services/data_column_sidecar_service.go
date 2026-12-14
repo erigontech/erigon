@@ -629,7 +629,7 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 	}
 
 	if deferred {
-		if s.verificationsLeft <= 0 {
+		if s.verificationsLeft <= 0 || s.pendingGloasRelays.count.Load() >= s.pendingGloasRelays.capacity {
 			return errGloasVerificationBudget
 		}
 		s.verificationsLeft--
@@ -825,10 +825,7 @@ func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataCol
 	if s.tryProcessPendingGloasRelay(s.ctx, key, relay) == pendingJobRemove {
 		return
 	}
-	if _, err := s.pendingGloasRelays.enqueueLazy(relay, func() (seenGloasSidecarKey, error) { return key, nil }); err != nil {
-		log.Trace("[dataColumnSidecarService] pending GLOAS sidecar relays at capacity, dropping",
-			"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
-	}
+	_, _ = s.pendingGloasRelays.enqueueLazy(relay, func() (seenGloasSidecarKey, error) { return key, nil })
 }
 
 func (s *dataColumnSidecarService) tryProcessPendingGloasRelay(_ context.Context, key seenGloasSidecarKey, relay pendingGloasRelay) pendingJobDecision {
