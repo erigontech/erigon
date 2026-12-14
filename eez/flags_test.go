@@ -780,7 +780,7 @@ func TestComposerProcessFlags(t *testing.T) {
 	cfg, err := parse(t, process...)
 	require.NoError(t, err)
 	require.Nil(t, cfg.Sequencer)
-	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", L1: "http://l1:8545", MaxGas: composer.MaxPostBatchGas}, cfg.Composer)
+	require.Equal(t, &ComposerProcessConfig{Sequencer: "http://127.0.0.1:9550", Fronts: Fronts{L1: "http://l1:8545"}, MaxGas: composer.MaxPostBatchGas}, cfg.Composer)
 	require.Equal(t, common.HexToAddress(signer), *cfg.SequencerAddress)
 
 	cfg, err = parse(t, append(slices.Clone(process), "--eez.composer.name= east ", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000",
@@ -789,7 +789,7 @@ func TestComposerProcessFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &ComposerProcessConfig{
 		Sequencer: "http://127.0.0.1:9550", Name: "east", FeeRecipient: common.HexToAddress("0xfee0000000000000000000000000000000000000"),
-		L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545", MaxGas: 4_000_000,
+		Fronts: Fronts{L1: "http://l1:8545", L1Front: "127.0.0.1:8601", L2Front: "127.0.0.1:8602", L2RPC: "http://127.0.0.1:8545"}, MaxGas: 4_000_000,
 	}, cfg.Composer)
 
 	without := func(flag string) []string {
@@ -811,6 +811,7 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"beside its L1", append(slices.Clone(process), "--eez.chain=chiado-699169")},
 		{"over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
 		{"no port", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1")},
+		{"a path", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1:9550/x")},
 		{"an L2 front without its RPC", append(slices.Clone(process), "--eez.composer.l2front=127.0.0.1:8602")},
 		{"a batch gas limit out of range", append(slices.Clone(process), "--eez.batch.maxgas=1000")},
 		{"a name without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.name=east"}},
@@ -829,7 +830,7 @@ func TestComposerProcessFlags(t *testing.T) {
 func TestCheckChainRefusesComposerProcess(t *testing.T) {
 	for _, process := range []*Config{
 		{Composer: &ComposerProcessConfig{}},
-		{Composer: &ComposerProcessConfig{L2Front: "127.0.0.1:8602"}},
+		{Composer: &ComposerProcessConfig{Fronts: Fronts{L2Front: "127.0.0.1:8602"}}},
 	} {
 		require.NoError(t, process.checkRuleSet(config.Rollup0))
 		for _, rs := range []uint64{config.RollupX, config.RollupXV01, config.SpecProduction} {

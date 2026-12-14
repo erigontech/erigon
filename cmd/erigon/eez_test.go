@@ -319,7 +319,7 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	eez.Register()
 	cfg := &eez.SequencerConfig{
 		ProofTime: 5 * time.Second, SubmissionSlack: 900 * time.Millisecond,
-		Composer: &eez.ComposerConfig{L1: "http://127.0.0.1:1", L1Front: "127.0.0.1:0"},
+		Composer: &eez.ComposerConfig{Fronts: eez.Fronts{L1: "http://127.0.0.1:1", L1Front: "127.0.0.1:0"}},
 	}
 	_, _, err := newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, eez.ErrConfig)

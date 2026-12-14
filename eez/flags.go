@@ -100,7 +100,7 @@ var (
 	}
 	SequencerAddressFlag = cli.StringFlag{
 		Name:  "eez.sequencer.address",
-		Usage: "Address of the sequencer, whose signed heads the overlay accepts; on the sequencer, the address of --eez.sequencer.keyfile",
+		Usage: "Address of the sequencer, whose signed heads the overlay or a composer process accepts; on the sequencer, the address of --eez.sequencer.keyfile",
 	}
 	ChainFlag = cli.StringFlag{
 		Name:  "eez.chain",
@@ -348,8 +348,8 @@ type SequencerConfig struct {
 
 // ComposerConfig is the configuration of a sequencer's composer.
 type ComposerConfig struct {
-	// L1 is the URL of the L1 node the composer reads and posts through.
-	L1        string
+	// Fronts' L1 node is also the one the composer posts through.
+	Fronts
 	PosterKey *ecdsa.PrivateKey
 	// Attesters attest the batches, each for its proof system.
 	Attesters []Attester
@@ -360,11 +360,6 @@ type ComposerConfig struct {
 	PriorityFee uint64
 	MaxBlocks   uint64
 	MaxGas      uint64
-	// L1Front, when set, is where the L1 front listens.
-	L1Front string
-	// L2Front, when set, is where the L2 front listens; it reads and
-	// forwards to the chain's JSON-RPC at L2RPC.
-	L2Front, L2RPC string
 	// ExpectExternal reports settlements from other posters as expected.
 	ExpectExternal bool
 	// MaxTxs bounds the held transactions one Sync block takes.
@@ -373,6 +368,22 @@ type ComposerConfig struct {
 	// compose.v1; TicketTimeout bounds the wait for a block's answers.
 	ComposeListen string
 	TicketTimeout time.Duration
+}
+
+// Fronts is where a composer reads L1 and takes cross-chain transactions.
+type Fronts struct {
+	// L1 is the URL of the L1 node the composer reads.
+	L1 string
+	// L1Front, when set, is where the L1 front listens.
+	L1Front string
+	// L2Front, when set, is where the L2 front listens; it reads and
+	// forwards to the chain's JSON-RPC at L2RPC.
+	L2Front, L2RPC string
+}
+
+// fronts reads the fronts' flags, reading L1 at node.
+func fronts(cmd *cli.Command, node string) Fronts {
+	return Fronts{L1: node, L1Front: cmd.String(ComposerL1FrontFlag.Name), L2Front: cmd.String(ComposerL2FrontFlag.Name), L2RPC: cmd.String(ComposerL2RPCFlag.Name)}
 }
 
 // ComposerProcessConfig is the configuration of a composer process, which
@@ -385,10 +396,7 @@ type ComposerProcessConfig struct {
 	// FeeRecipient is the beneficiary of the blocks; zero selects the
 	// chain's fee collector.
 	FeeRecipient common.Address
-	// L1, L1Front, L2Front and L2RPC are ComposerConfig's.
-	L1               string
-	L1Front, L2Front string
-	L2RPC            string
+	Fronts
 	// MaxGas is the sequencer's --eez.batch.maxgas, which sizes a block.
 	MaxGas uint64
 }
@@ -697,14 +705,11 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		return nil, fmt.Errorf("%w: --%s posts through the L1 node of --%s", ErrConfig, ComposerFlag.Name, L1RPCFlag.Name)
 	}
 	c := &ComposerConfig{
-		L1:          node,
+		Fronts:      fronts(cmd, node),
 		Builder:     cmd.String(L1BuilderFlag.Name),
 		PriorityFee: cmd.Uint64(L1PriorityFeeFlag.Name),
 		MaxBlocks:   cmd.Uint64(BatchMaxBlocksFlag.Name),
 		MaxTxs:      int(cmd.Int(BatchMaxTxsFlag.Name)),
-		L1Front:     cmd.String(ComposerL1FrontFlag.Name),
-		L2Front:     cmd.String(ComposerL2FrontFlag.Name),
-		L2RPC:       cmd.String(ComposerL2RPCFlag.Name),
 
 		ExpectExternal: cmd.Bool(ComposerExpectExternalFlag.Name),
 		ComposeListen:  cmd.String(ComposeListenFlag.Name),
@@ -713,7 +718,7 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 	if _, _, err := net.SplitHostPort(c.ComposeListen); c.ComposeListen != "" && err != nil {
 		return nil, fmt.Errorf("%w: --%s %q is not host:port", ErrConfig, ComposeListenFlag.Name, c.ComposeListen)
 	}
-	if err := checkFronts(node, c.L1Front, c.L2Front, c.L2RPC); err != nil {
+	if err := c.Fronts.check(); err != nil {
 		return nil, err
 	}
 	switch {
@@ -766,27 +771,27 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 	return c, nil
 }
 
-// checkFronts checks the fronts' addresses and upstreams: the L1 front
-// forwards to node, the L2 front reads and forwards to l2RPC.
-func checkFronts(node, l1Front, l2Front, l2RPC string) error {
-	for _, f := range []struct {
+// check checks the fronts' addresses and upstreams: the L1 front forwards
+// to L1, the L2 front reads and forwards to L2RPC.
+func (f Fronts) check() error {
+	for _, a := range []struct {
 		flag *cli.StringFlag
 		addr string
-	}{{&ComposerL1FrontFlag, l1Front}, {&ComposerL2FrontFlag, l2Front}} {
-		if _, _, err := net.SplitHostPort(f.addr); f.addr != "" && err != nil {
-			return fmt.Errorf("%w: --%s %q is not host:port", ErrConfig, f.flag.Name, f.addr)
+	}{{&ComposerL1FrontFlag, f.L1Front}, {&ComposerL2FrontFlag, f.L2Front}} {
+		if _, _, err := net.SplitHostPort(a.addr); a.addr != "" && err != nil {
+			return fmt.Errorf("%w: --%s %q is not host:port", ErrConfig, a.flag.Name, a.addr)
 		}
 	}
 	switch {
-	case l2Front != "" && l2RPC == "":
+	case f.L2Front != "" && f.L2RPC == "":
 		return fmt.Errorf("%w: --%s reads the chain through --%s", ErrConfig, ComposerL2FrontFlag.Name, ComposerL2RPCFlag.Name)
-	case l2RPC != "" && l2Front == "":
+	case f.L2RPC != "" && f.L2Front == "":
 		return fmt.Errorf("%w: --%s serves --%s", ErrConfig, ComposerL2RPCFlag.Name, ComposerL2FrontFlag.Name)
-	case l2RPC != "" && !isHTTP(l2RPC):
-		return fmt.Errorf("%w: --%s %q is not an http(s) URL", ErrConfig, ComposerL2RPCFlag.Name, l1.RedactURL(l2RPC))
-	case l1Front != "" && !isHTTP(node):
+	case f.L2RPC != "" && !isHTTP(f.L2RPC):
+		return fmt.Errorf("%w: --%s %q is not an http(s) URL", ErrConfig, ComposerL2RPCFlag.Name, l1.RedactURL(f.L2RPC))
+	case f.L1Front != "" && !isHTTP(f.L1):
 		// The front forwards over HTTP.
-		return fmt.Errorf("%w: --%s forwards to --%s over http(s), not %s", ErrConfig, ComposerL1FrontFlag.Name, L1RPCFlag.Name, l1.RedactURL(node))
+		return fmt.Errorf("%w: --%s forwards to --%s over http(s), not %s", ErrConfig, ComposerL1FrontFlag.Name, L1RPCFlag.Name, l1.RedactURL(f.L1))
 	}
 	return nil
 }
@@ -827,12 +832,9 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 	c := &ComposerProcessConfig{
 		Sequencer: cmd.String(ComposerSequencerFlag.Name),
 		Name:      strings.TrimSpace(cmd.String(ComposerNameFlag.Name)),
-		L1:        node,
-		L1Front:   cmd.String(ComposerL1FrontFlag.Name),
-		L2Front:   cmd.String(ComposerL2FrontFlag.Name),
-		L2RPC:     cmd.String(ComposerL2RPCFlag.Name),
+		Fronts:    fronts(cmd, node),
 	}
-	if u, err := url.Parse(c.Sequencer); err != nil || u.Scheme != "http" || u.Port() == "" {
+	if _, secure, err := prove.Target(c.Sequencer); err != nil || secure {
 		return nil, fmt.Errorf("%w: --%s %q is not http://host:port; compose.v1 runs in plaintext until mutual TLS is supported", ErrConfig, ComposerSequencerFlag.Name, c.Sequencer)
 	}
 	if cmd.String(ComposerFeeRecipientFlag.Name) != "" {
@@ -841,7 +843,7 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 			return nil, err
 		}
 	}
-	if err := checkFronts(node, c.L1Front, c.L2Front, c.L2RPC); err != nil {
+	if err := c.Fronts.check(); err != nil {
 		return nil, err
 	}
 	var ok bool
@@ -866,11 +868,10 @@ func L2FlagsFromCLI(cmd *cli.Command) (*L2Flags, error) {
 	l2.RegistryDeployBlock = uintFlag(&RegistryDeployBlockFlag)
 	l2.RollupID = uintFlag(&RollupIDFlag)
 	if cmd.IsSet(RegistryFlag.Name) {
-		s := cmd.String(RegistryFlag.Name)
-		if !common.IsHexAddress(s) {
-			return nil, fmt.Errorf("%w: --%s %q is not an address", ErrConfig, RegistryFlag.Name, s)
+		a, err := addressFlag(cmd, &RegistryFlag)
+		if err != nil {
+			return nil, err
 		}
-		a := common.HexToAddress(s)
 		l2.Registry = &a
 	}
 	for _, d := range []struct {

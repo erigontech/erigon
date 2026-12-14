@@ -527,22 +527,15 @@ func (s *composeServer) Stop() error {
 	return nil
 }
 
-// composing is where a composer reads L1, the node at l1, and takes
-// cross-chain transactions: the L1 front at l1Front, and the L2 front at
-// l2Front, which reads and forwards to l2RPC.
-type composing struct {
-	l1, l1Front, l2Front, l2RPC string
-}
-
 // newComposer returns the composer of the transactions pool holds on the
 // Sync blocks of the header inputs inputs gives, under the rollup's engine,
 // and the fronts of c taking them: the L1 front, whose transactions call
 // into the chain, and the L2 front, whose call L1. stop releases its L1 node
 // once nothing composes any more.
-func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c composing, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
+func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
 	l2 := chainConfig.L2.(*config.L2Config)
 	l1Config := l1.ChainConfig(l2.L1ChainID)
-	node, err := l1.DialRPC(ctx, c.l1, logger)
+	node, err := l1.DialRPC(ctx, c.L1, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -584,19 +577,19 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if c.l1Front != "" {
-		fronts = append(fronts, front{name: "L1", addr: c.l1Front, Front: &ingress.Front{
-			Direction: composer.Inbound, ChainID: l2.L1ChainID, Pool: pool, Source: node, Upstream: c.l1, Info: info, Logger: logger,
+	if c.L1Front != "" {
+		fronts = append(fronts, front{name: "L1", addr: c.L1Front, Front: &ingress.Front{
+			Direction: composer.Inbound, ChainID: l2.L1ChainID, Pool: pool, Source: node, Upstream: c.L1, Info: info, Logger: logger,
 			GasCap: gasCap(ctx, node, l1Config),
 		}})
 	}
-	if c.l2Front != "" {
-		l2rpc, err := l1.DialRPC(ctx, c.l2RPC, logger)
+	if c.L2Front != "" {
+		l2rpc, err := l1.DialRPC(ctx, c.L2RPC, logger)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		fronts = append(fronts, front{name: "L2", addr: c.l2Front, close: l2rpc.Close, Front: &ingress.Front{
-			Direction: composer.Outbound, ChainID: chainConfig.ChainID.Uint64(), Pool: pool, Source: l2rpc, Upstream: c.l2RPC, Info: info, Logger: logger,
+		fronts = append(fronts, front{name: "L2", addr: c.L2Front, close: l2rpc.Close, Front: &ingress.Front{
+			Direction: composer.Outbound, ChainID: chainConfig.ChainID.Uint64(), Pool: pool, Source: l2rpc, Upstream: c.L2RPC, Info: info, Logger: logger,
 			GasCap: gasCap(ctx, l2rpc, chainConfig),
 		}})
 	}
@@ -912,7 +905,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				pool := composer.NewHeldPool()
 				held = pool.Holds
 				cross = func(seq *sequencer.Sequencer) ([]front, error) {
-					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, composing{c.L1, c.L1Front, c.L2Front, c.L2RPC}, seq.Inputs, f, chain, pool, logger)
+					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, seq.Inputs, f, chain, pool, logger)
 					if err != nil {
 						return nil, err
 					}

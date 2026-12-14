@@ -111,7 +111,7 @@ func (p *composerProcess) build(ctx context.Context, chainConfig *chain.Config, 
 	// The node has yet to start the pool, so the limit applies to the
 	// transactions it reloads too.
 	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
-	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, composing{c.L1, c.L1Front, c.L2Front, c.L2RPC}, proposer.Inputs, f, chain, held, p.logger)
+	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, p.logger)
 	if err != nil {
 		return nil, err
 	}
