@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -133,22 +135,28 @@ func TestEngineApiPortOpensBeforeRpcPort(t *testing.T) {
 	genesis, _, err := DefaultEngineApiTesterGenesis()
 	require.NoError(t, err)
 	// A single start can open the ports in the right order by chance.
-	for range 10 {
-		handler := &endpointOrderHandler{}
-		logger := log.New()
-		logger.SetHandler(handler)
-		tester, err := InitialiseEngineApiTester(t.Context(), EngineApiTesterInitArgs{
-			Logger:        logger,
-			DataDir:       t.TempDir(),
-			Genesis:       genesis,
-			NoEmptyBlock1: true,
-			DisableTxPool: true,
-			DisableSentry: true,
+	for i := range 10 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			handler := &endpointOrderHandler{}
+			logger := log.New()
+			logger.SetHandler(handler)
+			tester, err := InitialiseEngineApiTester(t.Context(), EngineApiTesterInitArgs{
+				Logger:        logger,
+				DataDir:       t.TempDir(),
+				Genesis:       genesis,
+				NoEmptyBlock1: true,
+				DisableTxPool: true,
+				DisableSentry: true,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, tester.Close()) })
+			msgs := func() []string {
+				handler.mu.Lock()
+				defer handler.mu.Unlock()
+				return slices.Clone(handler.msgs)
+			}
+			require.Eventually(t, func() bool { return len(msgs()) == 2 }, 10*time.Second, time.Millisecond)
+			require.Equal(t, []string{"HTTP endpoint opened for Engine API", "[rpc] endpoint opened"}, msgs())
 		})
-		require.NoError(t, err)
-		require.NoError(t, tester.Close())
-		handler.mu.Lock()
-		require.Equal(t, []string{"HTTP endpoint opened for Engine API", "[rpc] endpoint opened"}, handler.msgs)
-		handler.mu.Unlock()
 	}
 }
