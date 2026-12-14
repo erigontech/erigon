@@ -251,11 +251,7 @@ func New(cc *chain.Config, cfg Config, committer Committer, pool txnprovider.Txn
 	if cfg.DABudget == 0 {
 		cfg.DABudget = DABudget(cfg.Timing.K(), MaxBatchGas)
 	}
-	beneficiary := cfg.FeeRecipient
-	if beneficiary == (common.Address{}) && cc.FeeCollector != nil {
-		beneficiary = *cc.FeeCollector
-	}
-	return &Sequencer{cfg: cfg, l2: l2, beneficiary: beneficiary, committer: committer, pool: pool, logger: logger, now: time.Now}, nil
+	return &Sequencer{cfg: cfg, l2: l2, beneficiary: beneficiaryOf(cc, cfg.FeeRecipient), committer: committer, pool: pool, logger: logger, now: time.Now}, nil
 }
 
 // Status returns the sequencer's production so far. It is safe to call
