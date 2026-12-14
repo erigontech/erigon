@@ -33,9 +33,13 @@ For state roles no conversion is needed: their names carry step ranges and a ste
 horizon comparison at those edges is not a pure predicate, and **it can fail**: `MinExact` and
 `MaxExact` return a found flag because the txnum index is itself prunable.
 
-So a horizon that cannot be converted is **not** a horizon of zero. It is unreadable, and it has to
-be reported as such rather than collapsing to "offer nothing" or "hold nothing" - the same rule as
-everywhere else, on the coordinate axis.
+**Blocks are translatable wherever the core files are available**, and the txnum index is a core
+file, so the failure is not a new path to design around: translation works exactly over the range
+core covers. Asking about a block outside that range *is* the horizon question, and the model
+already answers it - `unreadable`, not a horizon of zero.
+
+A carrier is the one actor that cannot translate, because it holds and serves by name without
+running the chain. It does not need to: it is not evaluating a block-expressed horizon.
 
 ## Steps
 
@@ -89,8 +93,8 @@ publish half checks the grant.
 change in either direction, so the mutable-horizon behaviour comes for free on this axis.
 
 This is where the unit conversion lands, since `prune` is expressed in blocks and the record holds
-txNum. The conversion needs a `kv.Tx` and can fail, so this step also has to decide what a node
-does when its own configured horizon cannot be resolved.
+txNum. The conversion needs a `kv.Tx` and is available over the range the core files cover, which
+is the range a node configuring a block-expressed horizon has by construction.
 
 - **Claims**: `produceWithinHold`, `produce_and_advertise_do_not_bound_each_other`,
   `a_rising_floor_does_not_unhold`.
