@@ -1726,7 +1726,15 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 		return
 	}
 	anchorRoot := cfg.forkChoice.AnchorRoot()
-	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) || !cfg.forkChoice.HasEnvelope(anchorRoot) {
+	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) {
+		return
+	}
+	if !cfg.forkChoice.HasEnvelope(anchorRoot) {
+		if anchorEnvelopeMatches(cfg.gloasHeldAnchorEnvelope, anchorRoot) {
+			if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+				log.Warn("[chainTipSync] held anchor envelope not resolved", "anchorRoot", anchorRoot, "err", err)
+			}
+		}
 		return
 	}
 	if status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(anchorRoot); ok && status == execution_client.PayloadStatusInvalidated {

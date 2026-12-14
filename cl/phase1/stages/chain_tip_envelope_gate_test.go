@@ -505,6 +505,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
+	anchorBlock := graph.parents[anchorRoot]
 	delete(graph.parents, anchorRoot)
 	delete(graph.envelopes, anchorRoot)
 	var err error
@@ -520,7 +521,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
 	cfg.chainTipRejections.lastLog = time.Now()
-	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, full: child, envelope: envelope, key: testProposerKey(t)}
+	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
 	return f, store, engine
 }

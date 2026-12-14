@@ -96,7 +96,7 @@ func processDownloadedBlockBatches(
 		}
 
 		if block.Version() >= clparams.GloasVersion {
-			if env, ok := envelopes[blockRoot]; ok {
+			if env, ok := envelopes[blockRoot]; ok && !anchorEnvelopeAwaitsVerdict(cfg.forkChoice, blockRoot) {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
 					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
@@ -202,12 +202,11 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	finalizedSlot := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
 	startSlot = max(startSlot, finalizedSlot, cfg.forkChoice.AnchorSlot()) // we cap how low we go with the finalized slot and anchor slot
 
-	// [New in Gloas:EIP7732] Before starting forward sync, ensure the anchor's envelope
-	// is on disk if the anchor was a FULL block. This must happen before any blocks are
-	// processed (via forward sync OR gossip), because blocks built on a FULL parent need
-	// the parent's envelope on disk so ProcessParentExecutionPayload can resolve it.
+	// [New in Gloas:EIP7732] Before starting forward sync, try to put the anchor's envelope
+	// on disk if the anchor was a FULL block. Children built on a FULL parent need it for
+	// ProcessParentExecutionPayload; with an external EL that has not answered, they wait.
 	if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
-		logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
+		logger.Warn("[Caplin] Anchor envelope is not available yet (will retry)", "err", err)
 	}
 
 	// Set HTTP fallback URL for when P2P blocks_by_range fails.
@@ -379,8 +378,19 @@ func anchorEnvelopeMatches(env *cltypes.SignedExecutionPayloadEnvelope, anchorRo
 	return env != nil && env.Message != nil && env.Message.BeaconBlockRoot == anchorRoot
 }
 
+// anchorEnvelopeAwaitsVerdict reports whether root is the anchor whose envelope is neither
+// stored nor judged by the EL yet.
+func anchorEnvelopeAwaitsVerdict(store *forkchoice.ForkChoiceStore, root common.Hash) bool {
+	if root != store.AnchorRoot() || store.HasEnvelope(root) || store.IsEnvelopeRejected(root) {
+		return false
+	}
+	_, judged := store.GetRecentExecutionPayloadStatusByRoot(root)
+	return !judged
+}
+
 // ensureAnchorEnvelopeOnce recovers and validates the checkpoint anchor's envelope.
-// It reuses a stored envelope or fetches one through HTTP with P2P fallback.
+// It uses a stored or held envelope, or fetches one through HTTP with P2P fallback.
+// With an external EL, a new envelope is stored only after the EL answers; until then it is held.
 // Calls may be repeated; verified, rejected, or invalidated payloads return early.
 func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.SignedBeaconBlock) error {
 	anchorSlot := cfg.forkChoice.AnchorSlot()
@@ -431,16 +441,21 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		return err
 	}
 
-	log.Info("[Caplin] Proactively fetching anchor envelope for GLOAS checkpoint sync",
-		"anchorSlot", anchorSlot, "anchorRoot", common.Hash(anchorRoot),
-		"bidBlockHash", bid.BlockHash)
-
 	env, err := cfg.forkChoice.ReadEnvelopeFromDisk(anchorRoot)
 	if err != nil {
 		log.Debug("[Caplin] Stored anchor envelope unavailable, fetching from network", "anchorRoot", anchorRoot, "err", err)
 		env = nil
 	}
+	fromDisk := env != nil
+	if fromDisk {
+		cfg.gloasHeldAnchorEnvelope = nil
+	} else if anchorEnvelopeMatches(cfg.gloasHeldAnchorEnvelope, anchorRoot) {
+		env = cfg.gloasHeldAnchorEnvelope
+	}
 	if env == nil {
+		log.Info("[Caplin] Proactively fetching anchor envelope for GLOAS checkpoint sync",
+			"anchorSlot", anchorSlot, "anchorRoot", common.Hash(anchorRoot),
+			"bidBlockHash", bid.BlockHash)
 		if child != nil {
 			if ok, err := childProposerSignature(cfg.beaconCfg, anchorState, child)(); ok && err != nil {
 				return err
@@ -478,7 +493,10 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 
 	// Ordinary envelope import needs the block body. Checking the envelope against the
 	// checkpoint state's bid lets us store it for children that build on the anchor
-	// payload, even when the EL has yet to validate it.
+	// payload. With an external EL, a held or fetched envelope is stored only after it answers.
+	if !fromDisk && canValidateGloasPayloads(cfg) && !cfg.executionClient.SupportInsertion() {
+		return storeAnchorEnvelopeAfterEngineVerdict(ctx, cfg, anchorRoot, bid, env)
+	}
 	if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
 		return fmt.Errorf("failed to store anchor envelope: %w", err)
 	}
@@ -499,6 +517,28 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 	if errors.Is(err, forkchoice.ErrPayloadValidationInterrupted) {
 		return nil // not an EL verdict
 	}
+	return recordAnchorPayloadResult(cfg, anchorRoot, env, status, err)
+}
+
+// storeAnchorEnvelopeAfterEngineVerdict persists a new anchor envelope only once the EL gave a
+// usable answer. Without one, the envelope stays in memory and a later call asks again.
+func storeAnchorEnvelopeAfterEngineVerdict(ctx context.Context, cfg *Cfg, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) error {
+	status, err := validateAnchorPayloadWithEL(ctx, cfg, bid, env)
+	if status == execution_client.PayloadStatusNone || (err != nil && status != execution_client.PayloadStatusInvalidated) {
+		cfg.gloasHeldAnchorEnvelope = env
+		return fmt.Errorf("anchor envelope: %w", errors.Join(forkchoice.ErrNewPayloadNoStatus, err))
+	}
+	if status != execution_client.PayloadStatusInvalidated {
+		if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
+			cfg.gloasHeldAnchorEnvelope = env
+			return fmt.Errorf("failed to store anchor envelope: %w", err)
+		}
+	}
+	cfg.gloasHeldAnchorEnvelope = nil
+	return recordAnchorPayloadResult(cfg, anchorRoot, env, status, err)
+}
+
+func recordAnchorPayloadResult(cfg *Cfg, anchorRoot common.Hash, env *cltypes.SignedExecutionPayloadEnvelope, status execution_client.PayloadStatus, err error) error {
 	if err != nil {
 		log.Warn("[Caplin] Anchor envelope EL validation failed", "anchorRoot", anchorRoot, "status", status, "err", err)
 	}

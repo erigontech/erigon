@@ -88,6 +88,7 @@ type Cfg struct {
 	gloasVerificationHead        common.Hash
 	gloasSkippedValidation       map[common.Hash]skippedValidation // roots the EL answered NotValidated below its validation depth
 	gloasSkippedAnchorValidation skippedAnchorValidation
+	gloasHeldAnchorEnvelope      *cltypes.SignedExecutionPayloadEnvelope
 	sleepForSlotLastWake         sleepForSlotWake
 	sleepForSlotHeadChanged      bool
 	safeUpdatePending            bool
