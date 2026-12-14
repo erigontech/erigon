@@ -561,3 +561,124 @@ func TestAuthorizationRecoveryIsCached(t *testing.T) {
 		})
 	}
 }
+
+var testRetiredKeyCode = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42}))
+
+func announceAccountState(t *testing.T, pool *TxPool, height byte, direction remoteproto.Direction, addr common.Address, nonce uint64, code []byte) {
+	t.Helper()
+	change := newBlockChangeForAccounts(common.Hash{height}, nonce, addr)
+	change.ChangeBatch[0].BlockHeight = uint64(height)
+	change.ChangeBatch[0].Direction = direction
+	if len(code) > 0 {
+		account := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.NewCode(code).Hash}
+		announced := change.ChangeBatch[0].Changes[0]
+		announced.Action = remoteproto.Action_UPSERT_CODE
+		announced.Data = accounts.SerialiseV3(&account)
+		announced.Code = code
+	}
+	require.NoError(t, pool.OnNewBlock(t.Context(), change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+}
+
+func newTestAuthorization(t *testing.T, pool *TxPool, nonce uint64) (types.Authorization, common.Address) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	auth, err := types.SignAuthorization(key, pool.chainID, common.Address{2}, nonce)
+	require.NoError(t, err)
+	return auth, crypto.PubkeyToAddress(key.PublicKey)
+}
+
+func submitSetCode(t *testing.T, pool *TxPool, sender common.Address, tip uint64, auths ...types.Authorization) []txpoolcfg.DiscardReason {
+	t.Helper()
+	txn := newTestSetCodeTxnSlot(0, 0, tip, tip+1, 200_000)
+	txn.Txn.(*types.SetCodeTransaction).Authorizations = auths
+	return submitRemoteTxns(t, pool, sender, encodeRemoteTxn(t, txn))
+}
+
+func submitFrame(t *testing.T, pool *TxPool, sender common.Address, tip uint64) []txpoolcfg.DiscardReason {
+	t.Helper()
+	var txns TxnSlots
+	txns.Append(framePoolSlot(t, sender, tip, tip+1), sender[:], true)
+	reasons, err := pool.AddLocalTxns(t.Context(), txns)
+	require.NoError(t, err)
+	return reasons
+}
+
+func TestSkippedAuthorizationDoesNotReserveNonce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nonce uint64
+		code  []byte
+	}{
+		{name: "retired key", code: testRetiredKeyCode},
+		{name: "contract code", code: []byte{0x60, 0x00}},
+		{name: "spent nonce", nonce: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pool, sender := framePoolEnv(t)
+			other := common.Address{3}
+			announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
+			auth, authority := newTestAuthorization(t, pool, 0)
+			announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, authority, tc.nonce, tc.code)
+
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, other, 2, auth),
+				"an authorization that execution skips must not block another transaction")
+		})
+	}
+}
+
+func TestRetiredAuthorityFrameIsAdmittedAtAuthorizedNonce(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testRetiredKeyCode)
+
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitFrame(t, pool, authority, 1))
+}
+
+func TestOnlyApplicableAuthorizationReservesNonce(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	retiredAuth, retired := newTestAuthorization(t, pool, 0)
+	activeAuth, active := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, retired, 0, testRetiredKeyCode)
+
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, retiredAuth, activeAuth))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitFrame(t, pool, retired, 1))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, active, 1))
+}
+
+func TestAuthorityReservationFollowsKeyRetirement(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, authority, 1))
+
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testRetiredKeyCode)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitFrame(t, pool, authority, 1))
+}
+
+func TestAuthorityReservationFollowsReorgOfKeyRetirement(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testRetiredKeyCode)
+	announceAccountState(t, pool, 0, remoteproto.Direction_UNWIND, authority, 0, nil)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, authority, 1))
+}
+
+func TestDiscardKeepsAuthorizationOfAnotherTransaction(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	other := common.Address{3}
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, authority, 0, testRetiredKeyCode)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, other, 2, auth))
+
+	replacementAuth, _ := newTestAuthorization(t, pool, 0)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 2, replacementAuth))
+	announceAccountState(t, pool, 1, remoteproto.Direction_UNWIND, authority, 0, nil)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, authority, 1))
+}
