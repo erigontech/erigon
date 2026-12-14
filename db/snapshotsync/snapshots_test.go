@@ -1151,6 +1151,43 @@ func TestRemoveOverlapsKeepsSecondIdxTheSurvivorResolvesTo(t *testing.T) {
 	require.Equal(t, oldToBlock, survivor.Index(snaptype2.Indexes.TxnHash2BlockNum).FilePath())
 }
 
+func TestReclaimKeepsIndexAdoptedBySameRangeSegment(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	from, to := uint64(0), uint64(500_000)
+	headers := snaptype2.Enums.Headers
+
+	createTestSegmentFile(t, from, to, headers, dir, version.V1_1, logger)
+	oldSeg := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, from, to, headers))
+	idx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, from, to, headers.String()))
+	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	pin := s.View()
+	defer pin.Close()
+	createTestSegmentOnlyFile(t, from, to, headers, dir, version.V1_2, logger)
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoError(t, s.OpenFolder())
+
+	var survivor *DirtySegment
+	s.WalkDirtySegments(headers, func(seg *DirtySegment) bool {
+		survivor = seg
+		return false
+	})
+	require.NotNil(t, survivor)
+	require.Equal(t, version.V1_2, survivor.Version())
+	require.Equal(t, idx, survivor.Index().FilePath())
+
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()

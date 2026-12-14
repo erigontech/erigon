@@ -1040,6 +1040,14 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() (toDelete retiredSegments) {
 		h.retired = nil
 		s.oldestVisible = h.next
 	}
+	for _, sn := range toDelete {
+		s.dirty[sn.Type().Enum()].Ascend(&DirtySegment{Range: sn.Range}, func(survivor *DirtySegment) bool {
+			if survivor.Range == sn.Range {
+				sn.keepIdxFiles.Store(true)
+			}
+			return false
+		})
+	}
 	return toDelete
 }
 
