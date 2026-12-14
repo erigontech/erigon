@@ -1266,9 +1266,13 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	}
 
 	if sd.branchCache == nil && sd.stateCache == nil {
+		mark := dbg.Exec0Now()
 		if err := sd.flushMem(ctx, tx); err != nil {
 			return err
 		}
+		dbg.Exec0Log("flush", mark)
+		mark = dbg.Exec0Now()
+		defer func() { dbg.Exec0Log("mdbxcommit", mark) }()
 		if err := runValidate(); err != nil {
 			return err
 		}
