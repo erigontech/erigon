@@ -3147,6 +3147,50 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 	require.Zero(t, recorder.copiedInstalls)
 }
 
+type publicationVerdictStore struct {
+	forkchoice.ForkChoiceStorage
+	rejected common.Hash
+}
+
+func (s *publicationVerdictStore) ApplyGloasHeadVerdict(head common.Hash, valid bool, err error) bool {
+	if !valid && errors.Is(err, execution_client.ErrInvalidEnvelope) {
+		s.rejected = head
+		return true
+	}
+	return false
+}
+
+func TestPublicationRejectsFuluHeadAfterGloas(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.InitializeForkSchedule()
+	fcu.SlotVal = cfg.GloasForkEpoch * cfg.SlotsPerEpoch
+	fcu.OnTickFn = func(uint64) {}
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+	block.Block.Slot = fcu.SlotVal - 1
+	hash := common.Hash{0xab}
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.Blocks[root] = block
+	postState := state.New(cfg)
+	postState.SetVersion(clparams.FuluVersion)
+	require.NoError(t, postState.SetSlot(block.Block.Slot))
+	fcu.StateAtBlockRootVal[root] = postState
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.Eth1Hashes[root] = hash
+	store := &publicationVerdictStore{ForkChoiceStorage: fcu}
+	handler.forkchoiceStore = store
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), hash, nil, clparams.FuluVersion).Return(nil, false, execution_client.ErrInvalidEnvelope)
+	handler.engine = engine
+
+	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
+	require.Equal(t, hash, store.rejected)
+}
+
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	stored := blocks[1]

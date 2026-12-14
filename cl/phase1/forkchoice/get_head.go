@@ -145,6 +145,12 @@ func voteSampleBounds(count int, probabilistic bool, gen *rand.Rand) (int, int) 
 	return gen.Intn(startLimit), sampleBasis + gen.Intn(sampleFactor)
 }
 
+// GloasActive reports whether the store uses Gloas fork choice. After missed
+// slots the head can still be pre-Gloas and require an older Engine API version.
+func GloasActive(cfg *clparams.BeaconChainConfig, store ForkChoiceStorageReader) bool {
+	return cfg.GetCurrentStateVersion(store.Slot()/cfg.SlotsPerEpoch) >= clparams.GloasVersion
+}
+
 // GetHead returns the head of the fork choice store.
 // Dispatches to GLOAS or pre-GLOAS implementation based on current epoch.
 func (f *ForkChoiceStore) GetHead(auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error) {
@@ -203,8 +209,7 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 		}
 	}
 
-	currentEpoch := f.computeEpochAtSlot(f.Slot())
-	if f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.GloasVersion {
+	if GloasActive(f.beaconCfg, f) {
 		return f.getHeadGloas(try)
 	}
 	if f.fastConfirmation != nil {

@@ -139,7 +139,8 @@ func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUp
 
 // sendHeadForkChoiceUpdate resolves the head's FCU and sends it, under the execution head lock from Gloas.
 func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion) (sentHead forkchoice.ForkChoiceNode, update forkChoiceUpdate, fcuErr, err error) {
-	if headVersion >= clparams.GloasVersion {
+	gloasActive := forkchoice.GloasActive(cfg.beaconCfg, cfg.forkChoice)
+	if gloasActive {
 		unlock, err := cfg.forkChoice.LockExecutionHead(ctx)
 		if err != nil {
 			return head, update, nil, fmt.Errorf("failed to lock the execution head: %w", err)
@@ -159,12 +160,13 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		logger.Debug("Caplin is sending forkchoice")
 		var engineReportedValid bool
 		_, engineReportedValid, fcuErr = engine.ForkChoiceUpdate(ctx, update.finalized, update.safe, update.executionHead, nil, headVersion)
-		if headVersion >= clparams.GloasVersion {
+		if gloasActive {
 			discardHead := cfg.forkChoice.ApplyGloasHeadVerdict(update.executionHead, engineReportedValid, fcuErr)
 			if discardHead {
 				return head, update, fcuErr, cfg.retryAfterHeadRejection(update, fcuErr)
 			}
-		} else if engineReportedValid {
+		}
+		if engineReportedValid && headVersion < clparams.GloasVersion {
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.executionHead)
 		}
 	}
@@ -643,7 +645,7 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 	cfg.forkChoice.SetSynced(true) // Now we are synced
 	if headState != nil {
 		// Update the head state with the new head state
-		if err := installHeadState(cfg, headState, headSlot, headRoot); err != nil {
+		if err := installHeadState(cfg, headState, headRoot); err != nil {
 			return fmt.Errorf("failed to set head state: %w", err)
 		}
 	}
@@ -672,8 +674,8 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 // installHeadState publishes the head state. From Gloas it installs under the execution head lock and returns
 // errHeadSuperseded when the lock is held or the fork choice head is no longer headRoot. It does not wait for the
 // lock because the caller holds the indices write transaction; the rerun of a superseded pass installs the head.
-func installHeadState(cfg *Cfg, headState *state.CachingBeaconState, headSlot uint64, headRoot common.Hash) error {
-	if cfg.beaconCfg.GetCurrentStateVersion(headSlot/cfg.beaconCfg.SlotsPerEpoch) < clparams.GloasVersion {
+func installHeadState(cfg *Cfg, headState *state.CachingBeaconState, headRoot common.Hash) error {
+	if !forkchoice.GloasActive(cfg.beaconCfg, cfg.forkChoice) {
 		return cfg.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot)
 	}
 	unlock, ok := cfg.forkChoice.TryLockExecutionHead()
@@ -716,7 +718,7 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	}
 	headRoot := head.Root
 	waitNotified := func() error { return nil }
-	if publishHeadBeforeExecution(cfg.beaconCfg, cfg.forkChoice, headRoot, headSlot) {
+	if publishHeadBeforeExecution(cfg.beaconCfg, cfg.forkChoice, headRoot) {
 		done := make(chan error, 1)
 		go func() {
 			_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
@@ -781,11 +783,10 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	return nil
 }
 
-// publishHeadBeforeExecution reports whether the head can be served while the execution layer applies it: only when
-// newPayload already returned VALID for its payload, so the update just moves the execution head. A head imported
-// without newPayload, or not yet validated, waits for the update, which is then its first execution check.
-func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, headRoot common.Hash, headSlot uint64) bool {
-	if beaconCfg.GetCurrentStateVersion(headSlot/beaconCfg.SlotsPerEpoch) >= clparams.GloasVersion {
+// Before Gloas a validated head can be served while the execution layer applies it.
+// From Gloas the verdict can cause fork choice to discard the head update.
+func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store forkchoice.ForkChoiceStorageReader, headRoot common.Hash) bool {
+	if forkchoice.GloasActive(beaconCfg, store) {
 		return false
 	}
 	status, ok := store.GetRecentExecutionPayloadStatusByRoot(headRoot)

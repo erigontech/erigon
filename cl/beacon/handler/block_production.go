@@ -3530,8 +3530,8 @@ func (a *ApiHandler) storeBlockAndBlobs(
 		return err
 	}
 	headVersion := a.beaconChainCfg.GetCurrentStateVersion(headSlot / a.beaconChainCfg.SlotsPerEpoch)
-	isGloas := headVersion >= clparams.GloasVersion
-	if isGloas {
+	gloasActive := forkchoice.GloasActive(a.beaconChainCfg, a.forkchoiceStore)
+	if gloasActive {
 		unlock, ok := a.forkchoiceStore.TryLockExecutionHead()
 		if !ok {
 			log.Debug("BlockProduction: the execution head lock is held, skipping the head update", "root", headRoot)
@@ -3542,7 +3542,7 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	finalizedHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.FinalizedCheckpoint().Root)
 	safeHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.JustifiedCheckpoint().Root)
 	var executionHead common.Hash
-	if isGloas {
+	if gloasActive {
 		// A moved head is left to the canonical stage, so publication never sends an older payload status.
 		current, _, headErr := a.forkchoiceStore.GetHeadNode()
 		if headErr != nil {
@@ -3557,7 +3557,7 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	}
 	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
 	_, engineReportedValid, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
-	if isGloas {
+	if gloasActive {
 		discardHead := a.forkchoiceStore.ApplyGloasHeadVerdict(executionHead, engineReportedValid, err)
 		if discardHead {
 			// The block is stored. Canonical fork choice owns the next execution head update.

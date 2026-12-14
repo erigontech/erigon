@@ -34,14 +34,14 @@ const (
 	PayloadStatusValidated
 )
 
-// ErrInvalidEnvelope signals a Gloas INVALID verdict for which the execution client has no
-// latestValidHash to report. On initial import, fork choice rejects only the envelope.
-// On a head update or a recheck of an optimistically imported envelope, it invalidates
-// the execution payload and its tracked optimistic descendants.
+// ErrInvalidEnvelope signals an INVALID forkchoiceUpdated or Gloas newPayload
+// verdict without a latestValidHash. Gloas fork choice rejects only the envelope
+// on initial import. On a head update or a recheck of an optimistic envelope,
+// it invalidates the execution payload and its tracked optimistic descendants.
 var ErrInvalidEnvelope = errors.New("execution engine returned INVALID without a latest valid hash")
 
-// InvalidPayloadError carries the latestValidHash from an INVALID verdict. In Gloas,
-// an explicit zero hash in an Engine API response counts as a supplied hash.
+// InvalidPayloadError carries the latestValidHash from an INVALID verdict.
+// For forkchoiceUpdated and Gloas newPayload, this includes an explicit zero hash.
 type InvalidPayloadError struct {
 	LatestValidHash common.Hash
 	Err             error
@@ -56,14 +56,18 @@ func (e *InvalidPayloadError) Error() string {
 
 func (e *InvalidPayloadError) Unwrap() error { return e.Err }
 
-func invalidPayloadError(version clparams.StateVersion, latestValidHash *common.Hash, err error) error {
-	if latestValidHash != nil && (version >= clparams.GloasVersion || *latestValidHash != (common.Hash{})) {
-		return &InvalidPayloadError{LatestValidHash: *latestValidHash, Err: err}
+func newPayloadRejection(version clparams.StateVersion, latestValidHash *common.Hash, err error) error {
+	if version < clparams.GloasVersion && (latestValidHash == nil || *latestValidHash == (common.Hash{})) {
+		return err
 	}
-	if version >= clparams.GloasVersion {
+	return invalidPayloadError(latestValidHash, err)
+}
+
+func invalidPayloadError(latestValidHash *common.Hash, err error) error {
+	if latestValidHash == nil {
 		return errors.Join(ErrInvalidEnvelope, err)
 	}
-	return err
+	return &InvalidPayloadError{LatestValidHash: *latestValidHash, Err: err}
 }
 
 // ValidationInterrupted reports a NewPayload call that ended with the context instead of an EL

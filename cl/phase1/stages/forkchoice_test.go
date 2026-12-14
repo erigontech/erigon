@@ -201,7 +201,6 @@ func newLockOrderFixture(t *testing.T, slot uint64) lockOrderFixture {
 func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_client.ExecutionEngine, executionHash common.Hash, gloas bool, wrapGraph func(fork_graph.ForkGraph) fork_graph.ForkGraph) lockOrderFixture {
 	t.Helper()
 	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if gloas {
 		beaconCfg.AltairForkEpoch = 0
 		beaconCfg.BellatrixForkEpoch = 0
@@ -210,8 +209,10 @@ func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_c
 		beaconCfg.ElectraForkEpoch = 0
 		beaconCfg.FuluForkEpoch = 0
 		beaconCfg.GloasForkEpoch = 0
-		beaconCfg.InitializeForkSchedule()
+	} else {
+		beaconCfg.GloasForkEpoch = beaconCfg.FuluForkEpoch + 1
 	}
+	beaconCfg.InitializeForkSchedule()
 	genesisTime := uint64(time.Now().Unix()) - slot*beaconCfg.SecondsPerSlot
 	clock := eth_clock.NewEthereumClock(genesisTime, common.Hash{}, &beaconCfg)
 	headState := state.New(&beaconCfg)
@@ -653,6 +654,62 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 
 	require.NoError(t, notifyServicesOfHeadErr(ctx, log.New(), fixture.cfg, head, headSlot))
 	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
+}
+
+func TestGloasForkChoiceWithFuluHead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		valid bool
+	}{
+		{name: "reject optimistic head"},
+		{name: "validate optimistic head", valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, graph, block, engine := newForwardSyncPersistenceFixture(t)
+			store := cfg.forkChoice
+			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			hash := block.Block.Body.ExecutionPayload.BlockHash
+			store.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNotValidated)
+			firstGloasSlot := cfg.beaconCfg.GloasForkEpoch * cfg.beaconCfg.SlotsPerEpoch
+			store.OnTick(utils.SecondsToMilliseconds(store.GenesisTime() + firstGloasSlot*cfg.beaconCfg.SecondsPerSlot))
+			head, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, block.Block.Slot, slot)
+			require.Equal(t, firstGloasSlot, store.Slot())
+			engine.forkChoiceFn = func(_ context.Context, _, _, sent common.Hash, _ *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
+				require.Equal(t, clparams.FuluVersion, version)
+				require.Equal(t, hash, sent)
+				if unlock, ok := store.TryLockExecutionHead(); ok {
+					unlock()
+					t.Error("forkchoice update did not hold the execution head lock")
+				}
+				if tc.valid {
+					return nil, true, nil
+				}
+				return nil, false, execution_client.ErrInvalidEnvelope
+			}
+
+			err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, hash, store.LastExecutionHead())
+				status, found := store.GetRecentExecutionPayloadStatusByRoot(head.Root)
+				require.True(t, found)
+				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+				require.False(t, publishHeadBeforeExecution(cfg.beaconCfg, store, head.Root))
+				unlock, err := store.LockExecutionHead(t.Context())
+				require.NoError(t, err)
+				defer unlock()
+				require.ErrorIs(t, installHeadState(cfg, graph.parentState, head.Root), errHeadSuperseded)
+			} else {
+				require.ErrorIs(t, err, errHeadSuperseded)
+				require.True(t, store.IsBlockInvalid(head.Root))
+				require.NotEqual(t, hash, store.LastExecutionHead())
+			}
+		})
+	}
 }
 
 func newGloasCanonicalForkChoiceFixture(t *testing.T, full bool) (*Cfg, *chainTipBatchForkGraph, common.Hash, *cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope, *testExecutionEngine) {

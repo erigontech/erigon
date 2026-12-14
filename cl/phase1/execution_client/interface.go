@@ -70,9 +70,8 @@ func isDeadlineExceeded(err error) bool {
 type ExecutionEngine interface {
 	NewPayload(ctx context.Context, payload *cltypes.Eth1Block, beaconParentRoot *common.Hash, versionedHashes []common.Hash, executionRequestsList []hexutil.Bytes) (PayloadStatus, error)
 	// ForkChoiceUpdate reports whether the EL validated the head, even if the requested payload build fails.
-	// Nil attributes request a head update only. From Gloas, the error for INVALID carries
-	// the latestValidHash in [InvalidPayloadError] if the client can report one.
-	// Otherwise the error wraps [ErrInvalidEnvelope].
+	// Nil attributes request a head update only. All versions report INVALID with
+	// [InvalidPayloadError] when latestValidHash is known and [ErrInvalidEnvelope] otherwise.
 	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) (payloadID []byte, headValid bool, err error)
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error

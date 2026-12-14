@@ -51,6 +51,10 @@ func (s *payloadBuildModuleStub) GetForkChoice(context.Context) (execmodule.Fork
 	return s.forkChoice, nil
 }
 
+func (s *payloadBuildModuleStub) GetHeader(context.Context, *common.Hash, *uint64) (*types.Header, error) {
+	return nil, nil
+}
+
 func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	s.forkChoiceCalls++
 	return s.forkChoiceResult, nil

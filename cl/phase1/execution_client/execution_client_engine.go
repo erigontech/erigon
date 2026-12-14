@@ -159,7 +159,7 @@ func (cc *ExecutionClientEngine) NewPayload(
 		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
 	}
 	if payloadStatus.Status == engine_types.InvalidStatus {
-		err = invalidPayloadError(payload.Version(), payloadStatus.LatestValidHash, err)
+		err = newPayloadRejection(payload.Version(), payloadStatus.LatestValidHash, err)
 	}
 	return status, err
 }
@@ -184,7 +184,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	if resp == nil {
 		return nil, false, ErrForkChoiceUpdateNoPayloadID
 	}
-	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus, version)
+	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus)
 	if resp.PayloadId != nil {
 		return *resp.PayloadId, valid, err
 	}
@@ -194,13 +194,13 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	return nil, valid, err
 }
 
-func forkChoiceHeadVerdict(status *engine_types.PayloadStatus, version clparams.StateVersion) (bool, error) {
+func forkChoiceHeadVerdict(status *engine_types.PayloadStatus) (bool, error) {
 	if status == nil {
 		return false, nil
 	}
 	err := checkPayloadStatus(status)
-	if version >= clparams.GloasVersion && status.Status == engine_types.InvalidStatus {
-		return false, invalidPayloadError(version, status.LatestValidHash, err)
+	if status.Status == engine_types.InvalidStatus {
+		return false, invalidPayloadError(status.LatestValidHash, err)
 	}
 	return status.Status == engine_types.ValidStatus && err == nil, err
 }
@@ -216,7 +216,7 @@ func (cc *ExecutionClientEngine) forkChoiceUpdateHead(ctx context.Context, final
 		}
 		return false, nil
 	}
-	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus, version)
+	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus)
 	if err != nil {
 		return false, err
 	}

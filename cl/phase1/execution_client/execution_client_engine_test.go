@@ -350,6 +350,9 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 					cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
 					id, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 					switch {
+					case status == engine_types.InvalidStatus:
+						require.ErrorIs(t, err, ErrInvalidEnvelope)
+						require.Empty(t, id)
 					case !enabled || status == engine_types.ValidStatus && !withID:
 						require.NoError(t, err)
 						require.Empty(t, id)
@@ -596,7 +599,7 @@ func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
 	}
 }
 
-func TestGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
+func TestForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 	for name, tc := range map[string]struct {
 		latestValidHash *common.Hash
 		validationError *engine_types.StringifiedError
@@ -618,25 +621,27 @@ func TestGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 			LatestValidHash: tc.latestValidHash,
 			ValidationError: tc.validationError,
 		}
-		for _, fastConfirmation := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/fastConfirmation=%t", name, fastConfirmation), func(t *testing.T) {
-				client := &ExecutionClientEngine{EnableFastConfirmation: fastConfirmation, engine: &fcuEngineStub{
-					response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status, PayloadId: tc.payloadID},
-				}}
-				id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, clparams.GloasVersion)
-				require.Empty(t, id)
-				require.False(t, valid)
-				if status.LatestValidHash == nil {
-					require.ErrorIs(t, err, ErrInvalidEnvelope)
-				} else {
-					var invalid *InvalidPayloadError
-					require.ErrorAs(t, err, &invalid)
-					require.Equal(t, *status.LatestValidHash, invalid.LatestValidHash)
-				}
-				if status.ValidationError != nil {
-					require.ErrorContains(t, err, "invalid state root")
-				}
-			})
+		for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+			for _, fastConfirmation := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/fastConfirmation=%t", version, name, fastConfirmation), func(t *testing.T) {
+					client := &ExecutionClientEngine{EnableFastConfirmation: fastConfirmation, engine: &fcuEngineStub{
+						response: &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status, PayloadId: tc.payloadID},
+					}}
+					id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, version)
+					require.Empty(t, id)
+					require.False(t, valid)
+					if status.LatestValidHash == nil {
+						require.ErrorIs(t, err, ErrInvalidEnvelope)
+					} else {
+						var invalid *InvalidPayloadError
+						require.ErrorAs(t, err, &invalid)
+						require.Equal(t, *status.LatestValidHash, invalid.LatestValidHash)
+					}
+					if status.ValidationError != nil {
+						require.ErrorContains(t, err, "invalid state root")
+					}
+				})
+			}
 		}
 	}
 }
@@ -657,7 +662,7 @@ func TestForkChoiceUpdateHeadReportsValidOnlyForValidStatus(t *testing.T) {
 		{name: "invalid", status: &engine_types.PayloadStatus{
 			Status:          engine_types.InvalidStatus,
 			ValidationError: engine_types.NewStringifiedErrorFromString("bad block"),
-		}, wantErr: errors.New("engine payload status error: bad block")},
+		}, wantErr: errors.Join(ErrInvalidEnvelope, errors.New("engine payload status error: bad block"))},
 		{name: "timeout", err: context.DeadlineExceeded, wantErr: ErrForkChoiceUpdateTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -108,7 +108,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 			if lookupErr != nil {
 				return PayloadStatusNone, lookupErr
 			}
-			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
+			return PayloadStatusInvalidated, newPayloadRejection(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
@@ -153,7 +153,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 				return PayloadStatusNone, err
 			}
 		}
-		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
+		return PayloadStatusInvalidated, newPayloadRejection(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
@@ -162,12 +162,12 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 	if attr == nil {
-		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		valid, err := cc.forkChoiceUpdateHead(ctx, finalized, safe, head)
 		return nil, valid, err
 	}
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
 	if err != nil {
 		return nil, false, err
 	}
@@ -186,8 +186,8 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 // forkChoiceUpdateHead reports whether the execution layer has validated the chain
 // through the requested block. It can confirm a canonical block below the finalized
 // height without moving the current head.
-func (cc *ExecutionClientDirect) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
+func (cc *ExecutionClientDirect) forkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash) (bool, error) {
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
 	if err != nil {
 		return false, err
 	}
@@ -210,7 +210,7 @@ func (cc *ExecutionClientDirect) forkChoiceUpdateHead(ctx context.Context, final
 	}
 }
 
-func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (execmodule.ForkChoiceResult, error) {
+func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
 	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
 	if err != nil {
 		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
@@ -219,9 +219,6 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		if version < clparams.GloasVersion {
-			return result, errors.New("bad block as forkchoice")
-		}
 		latest, err := cc.latestValidForkChoiceHash(ctx, head, result)
 		if err != nil {
 			return result, err
@@ -230,7 +227,7 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 		if result.ValidationError != "" {
 			reason = errors.New(result.ValidationError)
 		}
-		return result, invalidPayloadError(version, latest, reason)
+		return result, invalidPayloadError(latest, reason)
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}

@@ -178,6 +178,15 @@ func (g *chainTipBatchForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeac
 	return g.ForkGraph.GetBlock(root)
 }
 
+func (g *chainTipBatchForkGraph) RangeRetainedBlocks(yield func(common.Hash, *cltypes.BeaconBlock) bool) {
+	for root, block := range g.parents {
+		if !yield(root, block.Block) {
+			return
+		}
+	}
+	g.ForkGraph.RangeRetainedBlocks(yield)
+}
+
 func (g *chainTipBatchForkGraph) ReplayState(root common.Hash) (*state2.CachingBeaconState, error) {
 	if _, ok := g.parents[root]; ok {
 		return g.parentState.Copy()

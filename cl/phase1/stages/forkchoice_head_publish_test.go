@@ -149,10 +149,11 @@ func TestPublishHeadBeforeExecutionOnlyForValidatedPreGloasHeads(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := mock_services.NewForkChoiceStorageMock(t)
+			store.SlotVal = tc.slot
 			if tc.verdict {
 				store.PayloadStatusByRootMap[common.Hash{1}] = tc.status
 			}
-			require.Equal(t, tc.want, publishHeadBeforeExecution(&beaconCfg, store, common.Hash{1}, tc.slot))
+			require.Equal(t, tc.want, publishHeadBeforeExecution(&beaconCfg, store, common.Hash{1}))
 		})
 	}
 }
@@ -485,7 +486,7 @@ func (s *publishingOnInstall) OnOwnedHeadStateWithBlockRoot(newState *state.Cach
 }
 
 func TestInstallHeadStateIsOrderedWithGloasPublication(t *testing.T) {
-	cfg, _, headRoot, headBlock, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
+	cfg, _, headRoot, _, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
 	headState, err := cfg.forkChoice.GetStateAtBlockRoot(headRoot)
 	require.NoError(t, err)
 	manager := synced_data.NewSyncedDataManager(cfg.beaconCfg, true)
@@ -495,7 +496,7 @@ func TestInstallHeadStateIsOrderedWithGloasPublication(t *testing.T) {
 		publicationSkipped = !ok
 	}}
 
-	require.NoError(t, installHeadState(cfg, headState, headBlock.Block.Slot, headRoot))
+	require.NoError(t, installHeadState(cfg, headState, headRoot))
 
 	require.True(t, publicationSkipped, "publication must find the execution head lock held while the stage installs")
 	root, _, ok := manager.StateHead()
