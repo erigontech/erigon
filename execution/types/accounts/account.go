@@ -608,9 +608,27 @@ func (a *Account) Equals(acc *Account) bool {
 		a.Incarnation == acc.Incarnation
 }
 
+func validateV3(enc []byte) error {
+	end := 0
+	for range 4 {
+		if end >= len(enc) {
+			return fmt.Errorf("invalid account encoding at byte %d", end)
+		}
+		fieldLen := int(enc[end])
+		end += 1 + fieldLen
+		if end > len(enc) {
+			return fmt.Errorf("invalid account encoding at byte %d", len(enc))
+		}
+	}
+	return nil
+}
+
 // DeserialiseV3 - method to deserialize accounts in Erigon22 history
 func DeserialiseV3(a *Account, enc []byte) error {
 	a.Reset()
+	if err := validateV3(enc); err != nil {
+		return err
+	}
 	//if len(enc) == 0 {
 	//	return nil
 	//}
@@ -634,9 +652,6 @@ func DeserialiseV3(a *Account, enc []byte) error {
 		copy(codeHashValue[:], enc[pos:pos+codeHashBytes])
 		a.CodeHash = InternCodeHash(codeHashValue)
 		pos += codeHashBytes
-	}
-	if pos >= len(enc) {
-		return fmt.Errorf("deserialse2: %d >= %d ", pos, len(enc))
 	}
 	incBytes := int(enc[pos])
 	pos++

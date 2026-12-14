@@ -18,6 +18,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -159,4 +160,80 @@ func TestHistoryReaderV3SetTxRebindsTheAsOfRead(t *testing.T) {
 	_, err = r.ReadAccountData(accounts.InternAddress(common.Address{0xee}))
 	require.ErrorIs(t, err, second.err)
 	require.Equal(t, 2, second.reads, "a tx read error must not be retried")
+}
+
+func TestHistoryReaderV3ReadAccountIncarnation(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	b := 1 * datasize.MB
+	stateCache := cache.NewStateCache(b, b, b, b)
+	t.Cleanup(stateCache.Close)
+	addr := common.Address{0xcc}
+	old := accounts.SerialiseV3(&accounts.Account{Incarnation: 2})
+	currentAccount := accounts.Account{Nonce: 1, Incarnation: 3}
+	currentAccount.Balance.SetUint64(9)
+	current := accounts.SerialiseV3(&currentAccount)
+
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	writer, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer writer.Close()
+	writer.BindStateCache(stateCache)
+	writer.SetTxNum(5)
+	require.NoError(t, writer.DomainPut(kv.AccountsDomain, rwTx, addr[:], old, 5, nil))
+	writer.SetTxNum(8)
+	require.NoError(t, writer.DomainPut(kv.AccountsDomain, rwTx, addr[:], current, 8, old))
+	zeroAddr := common.Address{0xdd}
+	require.NoError(t, writer.DomainPut(kv.AccountsDomain, rwTx, zeroAddr[:], accounts.SerialiseV3(&accounts.Account{}), 8, nil))
+	require.NoError(t, writer.Commit(ctx, rwTx))
+	require.NoError(t, rwTx.Commit())
+
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(stateCache)
+
+	t.Run("cache", func(t *testing.T) {
+		tx := &countingAsOfTx{TemporalTx: roTx}
+		got, err := NewHistoryReaderV3WithSharedDomains(tx, sd, 10).ReadAccountIncarnation(accounts.InternAddress(addr))
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), got)
+		require.Zero(t, tx.reads)
+	})
+	t.Run("zero", func(t *testing.T) {
+		got, err := NewHistoryReaderV3(roTx, 10).ReadAccountIncarnation(accounts.InternAddress(zeroAddr))
+		require.NoError(t, err)
+		require.Zero(t, got)
+	})
+	t.Run("history", func(t *testing.T) {
+		got, err := NewHistoryReaderV3(roTx, 7).ReadAccountIncarnation(accounts.InternAddress(addr))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), got)
+	})
+}
+
+type accountBytesTx struct {
+	kv.TemporalTx
+	enc []byte
+}
+
+func (tx accountBytesTx) GetAsOf(kv.Domain, []byte, uint64) ([]byte, bool, error) {
+	return tx.enc, true, nil
+}
+
+func TestHistoryReaderV3ReadAccountIncarnationTruncated(t *testing.T) {
+	for _, enc := range [][]byte{{1, 1}, {0}, {1}, {0, 1}, {0, 0}, {0, 0, 1}, {0, 0, 0}, {0, 0, 0, 1}} {
+		t.Run(fmt.Sprintf("%x", enc), func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() {
+				_, err = NewHistoryReaderV3(accountBytesTx{enc: enc}, 10).ReadAccountIncarnation(accounts.InternAddress(common.Address{1}))
+			})
+			require.ErrorContains(t, err, "read account incarnation")
+		})
+	}
 }

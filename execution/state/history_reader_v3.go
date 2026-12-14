@@ -223,7 +223,7 @@ func (hr *HistoryReaderV3) ReadAccountIncarnation(address accounts.Address) (uin
 		return 0, err
 	}
 	var a accounts.Account
-	if err := a.DecodeForStorage(enc); err != nil {
+	if err := accounts.DeserialiseV3(&a, enc); err != nil {
 		return 0, fmt.Errorf("%sread account incarnation (hist)[%x]: %w", hr.tracePrefix, address, err)
 	}
 	if a.Incarnation == 0 {
