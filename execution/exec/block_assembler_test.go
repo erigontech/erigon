@@ -19,6 +19,7 @@ package exec
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -279,14 +280,16 @@ func TestBlockAssemblerExplicitListLimits(t *testing.T) {
 func TestBlockAssemblerInterrupt(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		batchSize   int
 		requireAll  bool
 		cancel      bool
 		wantPacked  int
 		wantStopped bool
 	}{
-		{name: "explicit list finishes", requireAll: true, wantPacked: 2},
-		{name: "explicit list honors cancellation", requireAll: true, cancel: true, wantPacked: 1, wantStopped: true},
-		{name: "pool selection honors stop", wantPacked: 1, wantStopped: true},
+		{name: "explicit list finishes", batchSize: 3, requireAll: true, wantPacked: 3},
+		{name: "explicit list honors cancellation", batchSize: 3, requireAll: true, cancel: true, wantPacked: 1, wantStopped: true},
+		{name: "pool selection honors stop", batchSize: 3, wantPacked: 2, wantStopped: true},
+		{name: "pool selection honors stop across batches", batchSize: 1, wantPacked: 2, wantStopped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -306,7 +309,7 @@ func TestBlockAssemblerInterrupt(t *testing.T) {
 				defer ts.Close()
 				require.NoError(t, ts.AddBalance(accounts.InternAddress(sender), *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
 				signer := types.MakeSigner(config, header.Number.Uint64(), header.Time)
-				txns := make(types.Transactions, 2)
+				txns := make(types.Transactions, 3)
 				for i := range txns {
 					txns[i], err = types.SignTx(types.NewTransaction(uint64(i), sender, uint256.NewInt(0), params.TxGas, uint256.NewInt(0), nil), *signer, key)
 					require.NoError(t, err)
@@ -314,7 +317,7 @@ func TestBlockAssemblerInterrupt(t *testing.T) {
 				vmConfig := &vm.Config{NoBaseFee: true, Tracer: &tracing.Hooks{
 					OnTxEnd: func(_ *types.Receipt, err error) {
 						require.NoError(t, err)
-						time.Sleep(time.Second)
+						time.Sleep(250 * time.Millisecond)
 						if tc.cancel {
 							cancel()
 						}
@@ -322,7 +325,13 @@ func TestBlockAssemblerInterrupt(t *testing.T) {
 				}}
 				var interrupt atomic.Bool
 				interrupt.Store(true)
-				_, stopped, err := ba.AddTransactions(ctx, nil, txns, accounts.NilAddress, vmConfig, ts, &interrupt, "test", log.New())
+				var stopped bool
+				for batch := range slices.Chunk(txns, tc.batchSize) {
+					_, stopped, err = ba.AddTransactions(ctx, nil, batch, accounts.NilAddress, vmConfig, ts, &interrupt, "test", log.New())
+					if err != nil || stopped {
+						break
+					}
+				}
 				if tc.cancel {
 					require.ErrorIs(t, err, common.ErrStopped)
 				} else {

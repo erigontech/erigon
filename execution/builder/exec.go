@@ -182,6 +182,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		}
 
 		if len(txns) > 0 {
+			rejectedGasBefore := ba.BALRejectedGas()
 			logs, stop, err := ba.AddTransactions(ctx, getHeader, txns, coinbase, cfg.vmConfig, ts, interrupt, logPrefix, logger)
 			if err != nil {
 				return err
@@ -194,7 +195,9 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if err != nil {
 				return err
 			}
-			if retry {
+			// The pool deducts gas and block space before execution. A BAL rejection
+			// can free room for another transaction even after a short batch.
+			if retry || ba.BALRejectedGas() != rejectedGasBefore {
 				continue
 			}
 		}

@@ -1354,9 +1354,10 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 		if len(out) == o.Amount {
 			break
 		}
-		if o.TxnIdsFilter.Contains(txn.Hash()) {
+		if o.TxnIdsFilter.Contains(txn.Hash()) || txn.GetBlobGas() > o.GasTarget.Blob {
 			continue
 		}
+		o.GasTarget.Blob -= txn.GetBlobGas()
 		out = append(out, txn)
 		o.TxnIdsFilter.Add(txn.Hash())
 		if txn == p.want {

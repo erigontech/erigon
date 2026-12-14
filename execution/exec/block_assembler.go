@@ -117,12 +117,15 @@ type BlockAssembler struct {
 	cfg            AssemblerCfg
 	balBuilder     *state.BlockAccessListBuilder
 	balRejectedGas uint64
+	interruptedAt  time.Time
 	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
 	blockRules     *chain.Rules
 	gasUsed        protocol.GasUsed // EIP-8037: cumulative per-dimension gas across AddTransactions calls
 }
 
 func (ba *BlockAssembler) CumulativeGasUsed() protocol.GasUsed { return ba.gasUsed }
+
+func (ba *BlockAssembler) BALRejectedGas() uint64 { return ba.balRejectedGas }
 
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
@@ -241,6 +244,10 @@ func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	)
 }
 
+func (ba *BlockAssembler) interruptGraceExpired() bool {
+	return !ba.interruptedAt.IsZero() && time.Since(ba.interruptedAt) >= 500*time.Millisecond
+}
+
 func (ba *BlockAssembler) AddTransactions(
 	ctx context.Context,
 	getHeader func(hash common.Hash, number uint64) (*types.Header, error),
@@ -276,40 +283,20 @@ func (ba *BlockAssembler) AddTransactions(
 	signer := types.MakeSigner(ba.cfg.ChainConfig, header.Number.Uint64(), header.Time)
 
 	var coalescedLogs types.Logs
-
-	var stopped *time.Ticker
-	defer func() {
-		if stopped != nil {
-			stopped.Stop()
-		}
-	}()
-
 	minTxGas := mdgas.MinTxGas(ba.cfg.ChainConfig.IsAmsterdam(header.Time))
-
-	done := false
-
-LOOP:
 	for _, txn := range txns {
-		// see if we need to stop now
-		if stopped != nil {
-			select {
-			case <-stopped.C:
-				done = true
-				break LOOP
-			default:
-			}
-		}
-
 		if err := common.Stopped(ctx.Done()); err != nil {
 			return nil, true, err
 		}
 
-		// Explicit lists must finish before a result can be returned. Their build
-		// context still handles cancellation and the build timeout.
-		if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() && stopped == nil {
+		// All batches share one grace period after getPayload. Explicit lists
+		// must finish unless the build context is cancelled.
+		if ba.interruptGraceExpired() {
+			return coalescedLogs, true, nil
+		}
+		if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() && ba.interruptedAt.IsZero() {
 			logger.Debug("Transaction adding was requested to stop", "payload", ba.PayloadId)
-			// ensure we run for at least 500ms after the request to stop comes in from GetPayload
-			stopped = time.NewTicker(500 * time.Millisecond)
+			ba.interruptedAt = time.Now()
 		}
 		// Transactions can have a zero state gas limit, so only the execution
 		// pool bounds this early exit.
@@ -318,8 +305,7 @@ LOOP:
 				return coalescedLogs, true, inclusionError(txn, protocol.ErrGasLimitReached)
 			}
 			logger.Debug(fmt.Sprintf("[%s] Not enough gas for further transactions", logPrefix), "have", gasPool, "want", minTxGas)
-			done = true
-			break
+			return coalescedLogs, true, nil
 		}
 
 		rlpSpacePostTxn := ba.AvailableRlpSpace(ba.cfg.ChainConfig, txn)
@@ -398,8 +384,7 @@ LOOP:
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
 			state.ReleaseExec(cur)
 			if ba.balRejectedGas >= header.GasLimit {
-				done = true
-				break
+				return coalescedLogs, true, nil
 			}
 			gasPool = ba.remainingGasPool()
 			continue
@@ -416,7 +401,7 @@ LOOP:
 		txnIdx++
 	}
 
-	return coalescedLogs, done, nil
+	return coalescedLogs, ba.interruptGraceExpired(), nil
 }
 
 func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {

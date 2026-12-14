@@ -19,6 +19,7 @@ package execmodule_test
 import (
 	"math/big"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -120,6 +122,66 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 				_, err = m.BlockBuilder.Build(t.Context(), params, nil)
 				require.ErrorContains(t, err, "block access list too large")
 			}
+			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
+		})
+	}
+}
+
+func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
+	// Full queues leave 752 BAL items. The first transaction reads 800 slots
+	// and takes the only blob slot in the provider's first batch.
+	reader := program.New()
+	for i := range 800 {
+		reader.Push(i).Op(vm.SLOAD, vm.POP)
+	}
+	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{{1}: {Code: reader.Bytes()}})
+	genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
+		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
+	}
+	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
+	var txns []types.Transaction
+	for i, to := range []common.Address{{1}, {2}} {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		sender := crypto.PubkeyToAddress(key.PublicKey)
+		genesis.Alloc[sender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
+			DynamicFeeTransaction: types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
+				ChainID:  *genesis.Config.ChainID,
+				TipCap:   *uint256.NewInt(1),
+				FeeCap:   *uint256.NewInt(2_000_000_000),
+			},
+			MaxFeePerBlobGas:    *uint256.NewInt(1),
+			BlobVersionedHashes: []common.Hash{{1, byte(i)}},
+		})
+		require.NoError(t, err)
+		tx.SetSender(accounts.InternAddress(sender))
+		txns = append(txns, tx)
+	}
+
+	var interrupted atomic.Bool
+	interrupted.Store(true)
+	for _, tc := range []struct {
+		name      string
+		interrupt *atomic.Bool
+	}{
+		{"no interrupt", nil},
+		{"interrupted", &interrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
+				ParentHash:            m.Genesis.Hash(),
+				Timestamp:             *genesis.Config.BogotaTime,
+				Withdrawals:           []*types.Withdrawal{},
+				ParentBeaconBlockRoot: &common.Hash{},
+				SlotNumber:            syntheticSlotNumber(m.Genesis),
+				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
+			}, tc.interrupt)
+			require.NoError(t, err)
+			require.Len(t, built.Block.Transactions(), 1)
+			require.Equal(t, txns[1].Hash(), built.Block.Transactions()[0].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
 		})
 	}
