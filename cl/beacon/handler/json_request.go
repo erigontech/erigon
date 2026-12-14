@@ -37,6 +37,8 @@ const (
 	maxValidatorRegistrationRequestSize = 64 << 20
 )
 
+var errUnexpectedJSONEnd = errors.New("unexpected end of JSON input")
+
 // readJSONBody reads the body to EOF before decoding, so data after the JSON value counts against limit too.
 func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
 	body, err := readChunked(limitedRequestBody(w, r, limit))
@@ -55,7 +57,7 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	dec := json.NewDecoder(body)
 	first, err := dec.Token()
 	if errors.Is(err, io.EOF) {
-		return nil, errors.New("unexpected end of JSON input")
+		return nil, errUnexpectedJSONEnd
 	}
 	if err != nil {
 		return nil, err
@@ -99,6 +101,9 @@ func jsonListErrorAtLimit(dec *json.Decoder, body io.Reader, maxItems uint64, ex
 
 	// More can return true on a syntax or read error. Check where the next value starts without decoding it.
 	c, err := firstRemainingJSONByte(dec, body, expectComma)
+	if errors.Is(err, io.EOF) {
+		return errUnexpectedJSONEnd
+	}
 	if err != nil {
 		return err
 	}

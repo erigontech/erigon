@@ -791,6 +791,50 @@ func TestAggregateJSONListCount(t *testing.T) {
 	}
 }
 
+func TestPostPoolBatchItemLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.MaxValidatorsPerCommittee = 3
+	cfg.SyncCommitteeSize = 32
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+
+	attestation := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, int(cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{},
+	}
+	single := &solid.SingleAttestation{Data: &solid.AttestationData{}}
+	change := &cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}}
+	contribution := &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{
+		Contribution: &cltypes.Contribution{AggregationBits: make([]byte, cfg.SyncCommitteeAggregationBitsSize())},
+	}}
+
+	for _, tc := range []struct {
+		name, version string
+		item          any
+		maxItems      int
+		post          http.HandlerFunc
+	}{
+		{"v1 attestations", "", attestation, 6, handler.PostEthV1BeaconPoolAttestations},
+		{"v2 attestations", "electra", single, 6, handler.PostEthV2BeaconPoolAttestations},
+		{"bls to execution changes", "", change, maxBLSToExecutionChangesPerRequest, handler.PostEthV1BeaconPoolBlsToExecutionChanges},
+		{"sync committee messages", "", &cltypes.SyncCommitteeMessage{}, 32, handler.PostEthV1BeaconPoolSyncCommittees},
+		{"contributions and proofs", "", contribution, 32, handler.PostEthV1ValidatorContributionsAndProofs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item, err := json.Marshal(tc.item)
+			require.NoError(t, err)
+			// The decoder must check the count before parsing the malformed extra item.
+			body := "[" + strings.Repeat(string(item)+",", tc.maxItems) + "{]"
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set("Eth-Consensus-Version", tc.version)
+			resp := httptest.NewRecorder()
+			tc.post(resp, req)
+			require.Equal(t, http.StatusBadRequest, resp.Code)
+			require.Contains(t, resp.Body.String(), fmt.Sprintf("request allows at most %d items", tc.maxItems))
+		})
+	}
+}
+
 func TestDecodeJSONListFraming(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -834,6 +878,7 @@ func TestDecodeJSONListErrors(t *testing.T) {
 		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
 		{"byte limit after separator", "[1,2," + strings.Repeat(" ", 16) + "3]", "request body too large"},
 		{"extra item", `[1,2,"`, "request allows at most 2 items"},
+		{"truncated at item cap", "[1,2", "unexpected end of JSON input"},
 		{"null item", "[1,null]", "element at index 1 is null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
