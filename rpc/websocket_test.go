@@ -128,7 +128,8 @@ func TestWebsocketLargeCall(t *testing.T) {
 	defer srv.Stop()
 	defer httpsrv.Close()
 
-	client, clientErr := DialWebsocket(context.Background(), wsURL, "", logger)
+	// Without its own limit the client accepts any echo, so only the server can reject a call.
+	client, clientErr := DialOptions(context.Background(), wsURL, logger, WithWebsocketMessageSizeLimit(0))
 	if clientErr != nil {
 		t.Fatalf("can't dial: %v", clientErr)
 	}
