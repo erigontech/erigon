@@ -997,6 +997,27 @@ In dependency order:
    rather than empty on a node that is not. That is the acceptance test for the whole chain
    above; the format decisions alone cannot demonstrate it.
 
+**This fits the lifecycle we already have.** For core files `produce` is implicit — the node always
+builds them — and `hold` is `prune`. An extension is the same lifecycle with those two made
+explicit, not a parallel subsystem.
+
+`prune.Mode` is already the right shape for `hold`. Its axes (`History`, `Blocks`,
+`CommitmentHistory`, `Receipts`) are `BlockAmount` distances rather than booleans, so it is already
+a horizon in the sense of § 12.6. And `prune.EnsureNotChanged` already *accepts* a retention-window
+change in either direction, rewriting the persisted value and logging the transition rather than
+refusing — only narrowing from `KeepAllBlocks` stays rejected. So the "detect a config change and
+turn it into work" behaviour exists on this axis already; `kvcfg.PersistReceipts` was the wrong
+precedent to reach for. Under the archive model even prune's remaining caveat, that widening cannot
+bring back already-pruned state, lapses: a missing value is fetched.
+
+What is missing is narrower than it looked:
+
+- `prune.Mode` names `Receipts` but has **no axis for the four log and trace indices**, so there is
+  no horizon to declare for them.
+- `produce` has to become legible outside `db/state`.
+- `advertise` needs a per-role gate and a grant check.
+- the read answer has to stop saying `absent`.
+
 **Where the code stands today**, surveyed for the five extension roles. The spec names four
 decisions (`LOOKUP.md` § Extension disposition); the code makes two of them, in subsystems that do
 not consult each other.
@@ -1016,9 +1037,10 @@ not consult each other.
 - **Advertise has no per-role gate and no grant check.** `GenerateV2` walks the inventory and
   emits whatever has a torrent hash; the only filter is the per-file `LifecycleAdvertisable`
   state, which answers "did this file pass validation", not "may this node offer this role".
-- **Hold follows the offer rather than a declaration**, which is wrong in both directions: a node
-  fetches and indexes roles it will never query, and raises no gate for a role it needs that no
-  peer offered.
+- **Hold follows the offer rather than a declaration** for extensions, which is wrong in both
+  directions: a node fetches and indexes roles it will never query, and raises no gate for a role
+  it needs that no peer offered. For core files hold is already `prune`, and that is the precedent
+  to extend rather than a new mechanism — see below.
 - **The read answer is the live defect.** Because `rcache`'s domain is off by default, every
   `GetLatest` and `GetAsOf` against it on an ordinary node already reports that the value does not
   exist. This is not a hazard introduced by making need mutable; it ships today.
