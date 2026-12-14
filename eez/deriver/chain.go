@@ -123,42 +123,42 @@ func NewExecChain(exec *execmodule.ExecModule, db kv.TemporalRoDB, reader dbserv
 // choices dropped, which no block may carry within their windows.
 func (c *ExecChain) Refusals() *Refusals { return c.refused }
 
-// refuseDropped refuses the cross-chain user transactions of the canonical
-// blocks above head's highest canonical ancestor, which a fork choice of
-// head drops. A head above the current one extends it.
-func (c *ExecChain) refuseDropped(ctx context.Context, head common.Hash) error {
+// dropped returns the cross-chain user transactions of the canonical blocks
+// above head's highest canonical ancestor, which a fork choice of head
+// drops, and the highest of those blocks. A head above the current one
+// extends it.
+func (c *ExecChain) dropped(ctx context.Context, head common.Hash) ([]common.Hash, uint64, error) {
 	cur, err := c.Head(ctx)
 	if err != nil || cur.Hash() == head {
-		return err
+		return nil, 0, err
 	}
 	h, err := c.HeaderByHash(ctx, head)
 	if err != nil || h == nil || h.Number.Uint64() > cur.Number.Uint64() {
-		return err
+		return nil, 0, err
 	}
 	for {
 		hash, ok, err := c.CanonicalHash(ctx, h.Number.Uint64())
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		if ok && hash == h.Hash() {
 			break
 		}
 		if h, err = c.HeaderByHash(ctx, h.ParentHash); err != nil || h == nil {
-			return err
+			return nil, 0, err
 		}
 	}
 	var refused []common.Hash
 	for n := h.Number.Uint64() + 1; n <= cur.Number.Uint64(); n++ {
 		b, err := c.BlockByNumber(ctx, n)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		if b != nil {
 			refused = append(refused, CrossChainUserTxs(b.Transactions())...)
 		}
 	}
-	c.refused.Refuse(refused, cur.Number.Uint64())
-	return nil
+	return refused, cur.Number.Uint64(), nil
 }
 
 func (c *ExecChain) CanonicalHash(ctx context.Context, number uint64) (hash common.Hash, ok bool, err error) {
@@ -546,7 +546,9 @@ func (c *ExecChain) Import(ctx context.Context, block *types.Block, view execmod
 }
 
 func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error {
-	if err := c.refuseDropped(ctx, head); err != nil {
+	// Read while the blocks a successful fork choice drops are canonical.
+	dropped, last, err := c.dropped(ctx, head)
+	if err != nil {
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
@@ -562,6 +564,9 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
 	default:
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
+	}
+	if len(dropped) > 0 {
+		c.refused.Refuse(dropped, last)
 	}
 	// The module commits after it answers; reads go to the database.
 	c.exec.WaitIdle(ctx)

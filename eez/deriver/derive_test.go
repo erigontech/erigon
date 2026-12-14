@@ -349,6 +349,32 @@ func TestDroppedSyncBlockRefusesItsCrossChainTxs(t *testing.T) {
 	require.False(t, refused.Refuses(cross[0], last+deriver.RefusedBlocks))
 }
 
+// TestRefusedForkChoiceRefusesNothing: a fork choice the execution module
+// refuses drops no block, so it refuses none of the cross-chain user
+// transactions of the blocks it would have dropped.
+func TestRefusedForkChoiceRefusesNothing(t *testing.T) {
+	local := derivertest.NewComposer(t)
+	tail := local.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
+		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 2)}},
+	)
+	sync := tail.Blocks[len(tail.Blocks)-1]
+	cross := deriver.CrossChainUserTxs(sync.Transactions())
+	require.Len(t, cross, 1)
+	rival := derivertest.NewComposer(t)
+	b := rival.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{rival.Transfer(bob, 1)}}).Blocks[0]
+	h := b.Header()
+	h.Root = common.Hash{0xba, 0xd}
+	bad := types.NewBlockFromStorage(h.Hash(), h, b.Transactions(), nil, b.Withdrawals(), nil)
+	ctx := t.Context()
+	require.NoError(t, local.Chain.Insert(ctx, []*types.Block{bad}))
+	require.Error(t, local.Chain.ForkChoice(ctx, bad.Hash(), common.Hash{}, common.Hash{}))
+	head, err := local.Chain.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sync.Hash(), head.Hash(), "the local tail stays canonical")
+	require.False(t, local.Chain.Refusals().Refuses(cross[0], sync.NumberU64()), "refused though still canonical")
+}
+
 // TestShorterWindowLandsFirst: a follower holding a longer window's blocks
 // settles a shorter window from the same block, which L1 applied first and
 // so reverted the longer one, then follows the next settlement off the
