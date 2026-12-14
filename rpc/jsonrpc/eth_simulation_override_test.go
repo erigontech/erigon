@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -235,12 +236,21 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 		for _, base := range simulateBases {
-			for name, blocks := range map[string][]SimulatedBlock{
-				"stored slots":  {replace(contract, nil), replace(contract, nil)},
-				"written slots": {replace(empty, storage), replace(empty, nil), replace(empty, nil)},
+			for _, tc := range []struct {
+				name    string
+				blocks  []SimulatedBlock
+				limited bool
+			}{
+				{"stored slots", []SimulatedBlock{replace(contract, nil), replace(contract, nil)}, false},
+				{"written slots", []SimulatedBlock{replace(empty, storage), replace(empty, nil), replace(empty, nil)}, false},
+				{"written slots, then stored slots", []SimulatedBlock{replace(empty, storage), replace(empty, nil), replace(contract, nil)}, true},
 			} {
-				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, base.base)
-				require.NoError(t, err, "%s, %s", name, base.name)
+				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: tc.blocks}, base.base)
+				if tc.limited {
+					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots), "%s, %s", tc.name, base.name)
+					continue
+				}
+				require.NoError(t, err, "%s, %s", tc.name, base.name)
 			}
 		}
 	})
@@ -283,6 +293,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 	}
 	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
 	zeroed := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{{31: 1}: {}, {31: 2}: {31: 9}}}}}
+	unusedReplaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(common.HexToAddress("0xe0")): {State: &map[common.Hash]common.Hash{}}}}
 	kept := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {StateDiff: &map[common.Hash]common.Hash{{31: 1}: {31: 1}}}}}
 	scenarios := []struct {
 		name   string
@@ -298,6 +309,16 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		{"removed twice", []SimulatedBlock{replaced, run(sstore(2, 7)), deleted, read(2)}, 0},
 		{"state override zeroes a base slot", []SimulatedBlock{zeroed, read(1)}, 0},
 		{"base value kept, then removed", []SimulatedBlock{kept, deleted, read(1)}, 0},
+		{"base value restored, then removed", []SimulatedBlock{run(sstore(1, 5)), run(sstore(1, 1)), deleted, read(1)}, 0},
+		{"state override of an unused address", []SimulatedBlock{unusedReplaced, read(1)}, 1},
+	}
+	// SimulateV1 fills in missing call fields in place.
+	freshCalls := func(blocks []SimulatedBlock) []SimulatedBlock {
+		blocks = slices.Clone(blocks)
+		for i := range blocks {
+			blocks[i].Calls = slices.Clone(blocks[i].Calls)
+		}
+		return blocks
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}}
 	results := map[bool]map[string]SimulationResult{}
@@ -315,7 +336,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 				for _, sc := range scenarios {
 					for _, base := range simulateBases {
 						name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
-						result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+						result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: freshCalls(sc.blocks)}, base.base)
 						require.NoError(t, err, "%s v3=%v", name, v3)
 						results[v3][name] = result
 					}

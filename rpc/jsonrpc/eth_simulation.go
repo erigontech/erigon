@@ -261,20 +261,11 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		return nil, err
 	}
 
-	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger)
+	sharedDomains, err := newSimulationDomains(ctx, tx, api.logger)
 	if err != nil {
 		return nil, err
 	}
 	defer sharedDomains.Close()
-	// Meter this request's state reads under the rpc source (flushed at Close).
-	// SimulateV1 owns this SharedDomains on a single goroutine.
-	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
-	sharedDomains.SetDeferCommitmentUpdates(false)
-	if inMemStorageWipesSupported(sharedDomains) {
-		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
-			return nil, err
-		}
-	}
 
 	// Iterate over each given SimulatedBlock
 	parent := sim.base
@@ -291,6 +282,24 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	return simulatedBlockResults, nil
+}
+
+func newSimulationDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger) (*execctx.SharedDomains, error) {
+	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, logger)
+	if err != nil {
+		return nil, err
+	}
+	// Meter this request's state reads under the rpc source (flushed at Close).
+	// SimulateV1 owns this SharedDomains on a single goroutine.
+	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
+	sharedDomains.SetDeferCommitmentUpdates(false)
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
+			sharedDomains.Close()
+			return nil, err
+		}
+	}
+	return sharedDomains, nil
 }
 
 func validateSimulationRequest(blocks []SimulatedBlock) error {

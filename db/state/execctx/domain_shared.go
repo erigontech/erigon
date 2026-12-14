@@ -1169,7 +1169,7 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 }
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
-	if len(sd.wipedStorage) > 0 {
+	if sd.wipedStorage != nil {
 		return errWipedStorage
 	}
 	defer sd.visibleEnds.reset()
@@ -1395,23 +1395,29 @@ func servableUnderBound(cStep, maxStep kv.Step) bool {
 	return cStep <= maxStep
 }
 
+// latestFromOwnMem reads the memory of sd only, not of its parent. A slot wiped in memory is a hit without a value.
+func (sd *SharedDomains) latestFromOwnMem(domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
+	v, step, ok = sd.mem.GetLatest(domain, key)
+	if !ok && domain == kv.StorageDomain && sd.StorageWiped(key) {
+		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), true
+	}
+	return v, step, ok
+}
+
 // latestFromMem carries a child's staged-unwind bound into its parent lookup.
 // A parent value above that bound belongs to the discarded fork and is skipped.
 func (sd *SharedDomains) latestFromMem(domain kv.Domain, key []byte) (v []byte, step, maxStep kv.Step, ok bool) {
 	maxStep = kv.NoStepBound
-	v, step, ok = sd.mem.GetLatest(domain, key)
+	v, step, ok = sd.latestFromOwnMem(domain, key)
 	if ok {
 		return v, step, maxStep, true
-	}
-	if domain == kv.StorageDomain && sd.StorageWiped(key) {
-		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), maxStep, true
 	}
 	maxStep = min(maxStep, step)
 
 	if sd.parent == nil {
 		return nil, 0, maxStep, false
 	}
-	v, step, ok = sd.parent.mem.GetLatest(domain, key)
+	v, step, ok = sd.parent.latestFromOwnMem(domain, key)
 	if ok {
 		if servableUnderBound(step, maxStep) {
 			return v, step, maxStep, true
@@ -1926,7 +1932,6 @@ func (sd *SharedDomains) HistorySeek(domain kv.Domain, key []byte, ts uint64) (v
 // Optimizations:
 //   - user can provide `prevVal != nil` - then it will not read prev value from storage
 //   - user can append k2 into k1, then underlying methods will not preform append
-//   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte) error {
 	return sd.domainPut(domain, roTx, k, v, txNum, prevVal, sd.mem.DomainPut)
 }
@@ -1945,7 +1950,9 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 	if err != nil {
 		return err
 	}
-	if domain != kv.RCacheDomain && bytes.Equal(prevVal, v) {
+	// A later in-memory wipe removes only the slots it finds in memory, so there an equal storage value is kept too.
+	wipable := sd.wipedStorage != nil && domain == kv.StorageDomain
+	if domain != kv.RCacheDomain && !wipable && bytes.Equal(prevVal, v) {
 		return nil
 	}
 
@@ -1956,7 +1963,7 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 	return put(domain, ks, v, txNum, prevVal)
 }
 
-// resolvePrevVal runs DomainPut's shared prologue: touches ks for the
+// resolvePrevVal runs the shared prologue of DomainPut and DomainDel: touches ks for the
 // commitment fold, and resolves prevVal via GetLatest when the caller didn't
 // supply it.
 func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k []byte, ks string, v, prevVal []byte) ([]byte, error) {
@@ -1977,7 +1984,6 @@ func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k 
 // Optimizations:
 //   - user can prvide `prevVal != nil` - then it will not read prev value from storage
 //   - user can append k2 into k1, then underlying methods will not preform append
-//   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
 	return sd.domainDel(domain, tx, k, txNum, prevVal, true)
 }
@@ -1989,16 +1995,9 @@ func (sd *SharedDomains) DeleteAccountNoCascade(tx kv.TemporalTx, k []byte, txNu
 
 func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte, cascade bool) error {
 	ks := string(k)
-	if !sd.disableInlineTouchKey {
-		sd.sdCtx.TouchKey(domain, ks, nil)
-	}
-
-	if prevVal == nil {
-		var err error
-		prevVal, _, err = sd.GetLatest(domain, tx, k)
-		if err != nil {
-			return err
-		}
+	prevVal, err := sd.resolvePrevVal(domain, tx, k, ks, nil, prevVal)
+	if err != nil {
+		return err
 	}
 
 	// Deleting an account cascades to its storage and code — run before the
@@ -2056,7 +2055,8 @@ func (sd *SharedDomains) StorageWiped(k []byte) bool {
 
 var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
 
-// DeleteStorageSubtree makes the next commitment drop the storage subtree of address.
+// DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only commitment that collects
+// updates (commitment.ModeCollect) does this; in other modes the storage subtree stays.
 func (sd *SharedDomains) DeleteStorageSubtree(address []byte) {
 	sd.sdCtx.GetUpdates().TouchPlainKey(string(address), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 }
