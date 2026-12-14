@@ -188,7 +188,7 @@ boolean has been answering all of them at once.
 
 | Question | What it decides |
 |---|---|
-| **produce** | build the files during execution |
+| **produce** | build the files here rather than fetch them |
 | **hold** | keep them, whether built here or fetched |
 | **advertise** | offer them to peers |
 | **read answer** | what a query gets when the role is not held |
@@ -226,6 +226,23 @@ Raising the offer window is the same online operation as raising the holding
 one, and nothing about a role being private is compiled in. Raising it past the
 holding is a request to hold that depth, not an error: under the archive model
 a coordinate the node does not have is fetched.
+
+**Produce is a window too.** An initializer builds deep history and a tip
+maintainer builds barely any, and both are correct, so `produce` sits with the
+other two rather than being a flag. What you build you hold, so `produce` is
+inside `hold`; but `produce` and `advertise` do not bound each other in either
+direction - a node may offer depth it fetched rather than built, which is the
+carrier, and build depth it offers to nobody, which is the private initializer.
+
+**Progress belongs to the role, not the file.** A per-file state says where one
+file is in its import; how far a role has got toward the depth asked of it is a
+different question, and counting files cannot answer it. A role nobody wants and
+a role whose fill has delivered nothing yet both hold zero files, so a consumer
+asking "is this usable yet" gets the same answer from both. And a role filled as
+far as any supplier offers has stopped short of the depth asked without being
+caught up - a consumer that cannot tell those apart waits forever for a depth
+nobody holds. So the states are `idle`, `backfilling`, `caughtUp` and
+`boundedBy`, recorded for the role.
 
 > **A node's own disposition is never evidence about the chain.**
 

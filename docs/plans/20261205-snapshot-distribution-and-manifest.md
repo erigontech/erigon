@@ -834,7 +834,60 @@ has aged past its suppliers' window has not been shown never to have existed, an
 reads it as absent will conclude the chain says something it does not. A bounded guarantee makes
 that failure the normal case rather than an edge case.
 
-### 12.9 The precondition
+### 12.9 Is the model complete? The cases, and where the state runs out
+
+Enumerated from what we know, rather than from what the mechanism happens to support. Each row
+asks whether the model gives a defined outcome, and whether the *state* can represent it.
+
+| Case | Disposition | Covered |
+|---|---|---|
+| Core validating node | produce all, hold = prune, advertise = hold | yes, today's behaviour |
+| Archive publisher | produce all, hold all, advertise all | yes |
+| RPC node reading the index extension | hold + read, advertise maybe 0 | model yes, **state no** |
+| Private processor | hold, advertise 0 | model yes, **state no** |
+| Carrier (N5) | hold + advertise, no produce, cannot interpret | model yes, **validation undefined** |
+| Extension initializer (map-reduce over history) | produce deep, hold, advertise | **produce horizon missing** |
+| Tip maintainer | produce at tip only | **produce horizon missing** |
+| Windowed app-extension supplier | produce + hold + advertise, all expiring | model yes, **state no** |
+| Windowed app-extension consumer | hold a window, read | model yes, **state no** |
+| Unwinding node | a deeper read class | decided, unwired |
+| Embedded Otto / standalone Otto | consume; need declared at runtime | model yes, interface absent |
+
+Four gaps follow, and the first two are the ones that widen the model rather than the code.
+
+**Produce is a horizon, not a boolean.** The production model is a map-reduce that initializes
+history *if history is required*, then maintenance at the tip. Those are two different produce
+depths, so `produce` belongs with `hold` and `advertise` as a window and not a flag — an
+initializer produces deep and a tip maintainer produces shallow, and both are correct. The
+containment is then `advertise ⊆ hold` and `produce ⊆ hold`, with no relation between `produce`
+and `advertise`: a node may advertise depth it fetched rather than produced, which is the carrier,
+and produce depth it does not advertise, which is the private initializer.
+
+**The state is per file; the disposition is per role.** The seven lifecycle states — Declared,
+Downloading, Downloaded, Indexing, Indexed, Validating, Advertisable — describe one file's import.
+Progress toward a horizon (backfilling, caught up, cannot be satisfied past here) is a statement
+about a *role*, and there is nowhere to put it. A consumer asking "is the log index usable yet"
+is asking a role-level question that no per-file state answers, and rolling it up from the files
+cannot distinguish "no files yet because nothing is held" from "no files yet because the backfill
+has not started". **This is the state that has to widen**: a role-level disposition and progress
+record that the per-file machine reports into.
+
+**`Advertisable` cannot express "held but not offered".** It is one terminal state meaning
+readable-here and publishable-at-once, so there is no representation for a file that is readable
+and withheld. Every row above marked *state no* is this gap.
+
+**Validation of a type the node cannot interpret is undefined.** `holding_need_not_produce` allows
+a node to carry and serve an extension whose contents it cannot read, but the validation chain
+that gates `Advertisable` presupposes interpretation. A carrier can check a name, a size and a
+root; it cannot check what the bytes mean. So either validation splits into an
+integrity half and an interpretation half, or a carrier can never reach a publishable state.
+
+Two smaller ones, recorded and not resolved: a grant **revoked** while a role is held and
+advertised has no defined outcome (stop offering is clear, what happens to the holding is not),
+and a window that **moves while a consumer backfills** turns "cannot be satisfied past here" into
+a floor that rises during the operation.
+
+### 12.10 The precondition
 
 A role the node does not hold must read as **unreadable**, never **absent**. Today it does the
 opposite: with `Enabled: false`, `DomainRoTx.GetLatest`, `GetAsOf` and `GetLatestValSize` return
@@ -844,7 +897,7 @@ forbids, and it is why the existing flag has to be hard — a node whose files h
 indistinguishable from a chain where the value never existed. Need cannot safely be mutable until
 this answer changes.
 
-### 12.10 Open
+### 12.11 Open
 
 - The `<ext>` vocabulary and the extension → roles mapping. File names carry the role token, not
   the extension, so the extension name must never be required in order to classify a file.

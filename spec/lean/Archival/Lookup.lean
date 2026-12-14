@@ -413,6 +413,9 @@ structure Windows where
   hold : Nat
   /-- Offered to peers. -/
   advertise : Nat
+  /-- Built here, rather than fetched. An initializer reaches deep and a tip
+      maintainer reaches barely at all, so this is a window like the others. -/
+  produce : Nat
 
 /-- A coordinate at depth `d` is inside a window of depth `w`. A window of `w`
     covers the `w` coordinates nearest the tip, so `0` covers none of them -
@@ -425,18 +428,23 @@ def within (w d : Nat) : Bool := d < w
     coordinates no read of this node can answer. -/
 def advertiseWithinHold (w : Windows) : Prop := w.advertise <= w.hold
 
+/-- **What you build, you hold.** Producing a depth and not keeping it would
+    discard the work before anything could read or fetch it; releasing it later
+    is retention's decision and not this one. -/
+def produceWithinHold (w : Windows) : Prop := w.produce <= w.hold
+
 /-- **Holding more than you offer is the point.** Depth kept for local
     processing need not be depth promised to peers, so the two windows differ
     on a node that is behaving correctly rather than only on a broken one. -/
 theorem a_node_may_hold_past_what_it_offers :
     ∃ w : Windows, advertiseWithinHold w ∧ w.advertise < w.hold :=
-  ⟨{ hold := 2, advertise := 1 }, Nat.le_of_lt (by decide), by decide⟩
+  ⟨{ hold := 2, advertise := 1, produce := 0 }, Nat.le_of_lt (by decide), by decide⟩
 
 /-- **One window is the degenerate case.** Deriving the offer from the holding
     is a legal disposition, so code that cannot tell them apart is not wrong
     about any coordinate - it is only unable to express the case above. -/
 theorem one_window_is_a_legal_disposition (n : Nat) :
-    advertiseWithinHold { hold := n, advertise := n } := Nat.le_refl n
+    advertiseWithinHold { hold := n, advertise := n, produce := n } := Nat.le_refl n
 
 /-- **An offer past the holding cannot be met.** There is then a depth this
     node advertises and does not hold, which by the disposition rule reads
@@ -453,7 +461,7 @@ theorem an_offer_past_the_holding_has_an_unsatisfiable_depth (w : Windows)
     it is the least value the offer window can take, and it is within any
     holding. -/
 theorem a_private_holding_is_an_advertise_horizon_of_zero (h : Nat) :
-    advertiseWithinHold { hold := h, advertise := 0 } ∧
+    advertiseWithinHold { hold := h, advertise := 0, produce := 0 } ∧
     ∀ d, within 0 d = false := by
   refine ⟨Nat.zero_le h, ?_⟩
   intro d
@@ -465,5 +473,58 @@ theorem a_private_holding_is_an_advertise_horizon_of_zero (h : Nat) :
 theorem a_private_holding_still_reads :
     readAnswer { produce := true, hold := true, advertise := false } =
       Answer.value := rfl
+
+/-- **Producing and offering are unrelated.** Neither window bounds the other:
+    a node may offer depth it fetched rather than built, which is the carrier,
+    and build depth it offers to nobody, which is the private initializer. -/
+theorem produce_and_advertise_do_not_bound_each_other :
+    (∃ w : Windows, advertiseWithinHold w ∧ produceWithinHold w ∧ w.produce < w.advertise) ∧
+    (∃ w : Windows, advertiseWithinHold w ∧ produceWithinHold w ∧ w.advertise < w.produce) := by
+  constructor
+  · exact ⟨{ hold := 2, advertise := 2, produce := 0 }, Nat.le_refl 2, Nat.zero_le 2, by decide⟩
+  · exact ⟨{ hold := 2, advertise := 0, produce := 2 }, Nat.zero_le 2, Nat.le_refl 2, by decide⟩
+
+/-! ### Progress is about a role, not a file
+
+    A per-file state says where one file is in its import. How far a role has
+    got toward its horizon is a different question, and the file states cannot
+    answer it. -/
+
+/-- How far a role has got toward the depth asked of it. -/
+inductive Progress where
+  /-- Nothing is wanted of this role. -/
+  | idle
+  /-- Wanted, and the depth is still being filled. -/
+  | backfilling
+  /-- Filled to the depth asked. -/
+  | caughtUp
+  /-- Filled as far as any supplier offers, which is short of the depth asked. -/
+  | boundedBy (d : Nat)
+  deriving DecidableEq
+
+/-- What a count of held files can see. -/
+def rollup : Progress -> Nat
+  | .idle => 0
+  | .backfilling => 0
+  | .caughtUp => 1
+  | .boundedBy _ => 1
+
+/-- **A count of files cannot tell idle from backfilling.** Both hold nothing,
+    so a consumer asking whether a role is usable yet gets the same answer from
+    a role nobody wants and a role whose fill has not delivered a file - which
+    is why progress has to be recorded for the role rather than derived from
+    its files. -/
+theorem a_file_count_cannot_tell_idle_from_backfilling :
+    rollup Progress.idle = rollup Progress.backfilling ∧
+    Progress.idle ≠ Progress.backfilling := ⟨rfl, by decide⟩
+
+/-- **`boundedBy` is not `caughtUp`.** A role filled as far as anyone offers has
+    stopped making progress without having reached the depth asked, so a
+    consumer that cannot tell the two apart waits forever for a depth no
+    supplier holds. -/
+theorem bounded_is_not_caught_up (d : Nat) :
+    Progress.boundedBy d ≠ Progress.caughtUp := by
+  intro h
+  exact Progress.noConfusion h
 
 end Archival
