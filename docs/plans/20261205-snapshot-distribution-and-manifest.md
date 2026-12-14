@@ -1021,6 +1021,18 @@ What is missing is narrower than it looked:
   `hold` a distance per axis and advertisement then follows the inventory, so today the two are
   forced equal by construction. A node that keeps depth for local processing and offers only a
   recent part of it cannot be expressed at all.
+
+  The conflation is declared rather than incidental. `LifecycleAdvertisable` is documented as
+  "the single Ready gate: file is usable for internal reads AND eligible for external
+  publication" — one terminal state answering both questions. For core files that is correct,
+  because the two answers coincide there.
+
+  **So the state machine stays common and gains a specialization, rather than forking.** The
+  terminal state's two meanings separate: readable-here and publishable-to-peers. A core role
+  collapses them, which is today's behaviour and remains legal
+  (`Lookup.one_window_is_a_legal_disposition`); an extension may hold past what it offers. No new
+  machine, no second lifecycle — the role's disposition parameterises the one that exists, the
+  way the kind dispatch already parameterises its grouping.
 - the read answer has to stop saying `absent`.
 
 **Where the code stands today**, surveyed for the five extension roles. The spec names four
