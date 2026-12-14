@@ -269,18 +269,6 @@ test-reorg-schedules: override GO_FLAGS := -timeout=25m -count=1 -run '^TestEngi
 test-reorg-schedules:
 	$(GOTEST)
 
-.PHONY: test-reorg-devnet-driver
-test-reorg-devnet-driver:
-	python3 -m unittest tools/test_reorg_devnet_test.py
-
-## test-reorg-devnet:                  move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
-.PHONY: test-reorg-devnet
-test-reorg-devnet: export KURTOSIS ?= kurtosis
-test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
-test-reorg-devnet:
-	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
-	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
-
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
 test-fixtures: test-fixtures-cl

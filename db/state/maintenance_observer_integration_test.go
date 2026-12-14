@@ -100,7 +100,7 @@ func TestMaintenanceObserverMergePublication(t *testing.T) {
 		}
 	})
 	require.NoError(t, agg.MergeLoop(t.Context()))
-	require.Positive(t, reclaimed, "unpinning must reclaim inputs whose file dependencies are also merged")
+	require.Positive(t, reclaimed, "closing the reader must reclaim merge inputs once their dependencies have also merged")
 	require.NotEmpty(t, points)
 	require.Zero(t, len(points)%3)
 	for i := 0; i < len(points); i += 3 {

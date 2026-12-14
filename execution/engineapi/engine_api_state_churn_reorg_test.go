@@ -265,7 +265,7 @@ func newChurnTransactOpts(t *testing.T, eat engineapitester.EngineApiTester) *bi
 	require.NoError(t, err)
 	opts.GasLimit = params.MaxTxnGasLimit
 	// These small blocks lower the base fee. Price against genesis so re-added
-	// transactions stay mineable when a reorg returns to an earlier, higher fee.
+	// transactions stay valid when a reorg restores a higher base fee.
 	opts.GasPrice = new(big.Int).Mul(eat.GenesisBlock.BaseFee().ToBig(), big.NewInt(2))
 	return opts
 }

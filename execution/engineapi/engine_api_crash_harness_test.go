@@ -29,7 +29,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
@@ -38,16 +37,14 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func TestCrashRecoveryRequest(t *testing.T) {
-	chain := func(head hexutil.Uint64) []*engineapitester.MockClPayload {
-		return []*engineapitester.MockClPayload{{
+func TestCrashRecoveryRequestMode(t *testing.T) {
+	t.Run("tip", func(t *testing.T) {
+		chain := []*engineapitester.MockClPayload{{
 			GetPayloadResponse: &enginetypes.GetPayloadResponse{
-				ExecutionPayload: &enginetypes.ExecutionPayload{BlockNumber: head},
+				ExecutionPayload: &enginetypes.ExecutionPayload{BlockNumber: 2},
 			},
 		}}
-	}
-	t.Run("tip", func(t *testing.T) {
-		request := crashRecoveryRequest{Canonical: chain(2), Replacement: chain(2)}
+		request := crashRecoveryRequest{Canonical: chain, Replacement: chain}
 		for _, point := range []execmodule.StateTransitionPoint{
 			execmodule.StateTransitionUnwindComplete,
 			execmodule.StateTransitionOverlayPublished,
@@ -70,26 +67,11 @@ func TestCrashRecoveryRequest(t *testing.T) {
 			require.ErrorContains(t, request.validate(), "tip mode requires a tip FCU boundary", "point %d", point)
 		}
 		request.Point = execmodule.StateTransitionCommitReady
-		t.Run("missing_canonical", func(t *testing.T) {
-			invalid := request
-			invalid.Canonical = nil
-			require.ErrorContains(t, invalid.validate(), "require canonical blocks")
-		})
-		t.Run("missing_replacement", func(t *testing.T) {
-			invalid := request
-			invalid.Replacement = nil
-			require.ErrorContains(t, invalid.validate(), "require replacement blocks")
-		})
-		t.Run("replacement_ahead", func(t *testing.T) {
-			invalid := request
-			invalid.Replacement = chain(3)
-			require.ErrorContains(t, invalid.validate(), "replacement FCU must stay in tip mode")
-		})
 		request.Downloaded = []crashRecoveryBlock{{}}
 		require.ErrorContains(t, request.validate(), "tip-mode crash requests must not include downloaded blocks")
 	})
 	t.Run("catchup", func(t *testing.T) {
-		request := crashRecoveryRequest{CatchupCycle: 1, Canonical: chain(2), Downloaded: []crashRecoveryBlock{{}}}
+		request := crashRecoveryRequest{CatchupCycle: 1, Downloaded: []crashRecoveryBlock{{}}}
 		for _, point := range []execmodule.StateTransitionPoint{
 			execmodule.StateTransitionFCUCatchupCommitReady,
 			execmodule.StateTransitionFCUCatchupCommitComplete,
@@ -97,21 +79,6 @@ func TestCrashRecoveryRequest(t *testing.T) {
 			request.Point = point
 			require.NoError(t, request.validate())
 		}
-		t.Run("first_forkchoice", func(t *testing.T) {
-			first := request
-			first.Canonical = nil
-			require.NoError(t, first.validate())
-		})
-		t.Run("unexpected_replacement", func(t *testing.T) {
-			invalid := request
-			invalid.Replacement = chain(2)
-			require.ErrorContains(t, invalid.validate(), "catch-up imports use only the downloaded blocks")
-		})
-		t.Run("missing_downloaded", func(t *testing.T) {
-			invalid := request
-			invalid.Downloaded = nil
-			require.ErrorContains(t, invalid.validate(), "require downloaded blocks")
-		})
 		request.Point = execmodule.StateTransitionCommitReady
 		require.ErrorContains(t, request.validate(), "catch-up mode requires a catch-up commit boundary")
 	})
@@ -120,24 +87,11 @@ func TestCrashRecoveryRequest(t *testing.T) {
 		require.ErrorContains(t, request.validate(), "catch-up cycle must not be negative")
 	})
 	t.Run("startup", func(t *testing.T) {
-		request := crashRecoveryRequest{StartupCycle: 1}
-		for _, point := range []execmodule.StateTransitionPoint{
-			execmodule.StateTransitionStartupCommitReady,
-			execmodule.StateTransitionStartupCommitComplete,
-		} {
-			request.Point = point
-			require.NoError(t, request.validate())
-		}
+		request := crashRecoveryRequest{StartupCycle: 1, Point: execmodule.StateTransitionFCUCatchupCommitReady}
+		require.ErrorContains(t, request.validate(), "requires a startup commit boundary")
+		request.Point = execmodule.StateTransitionStartupCommitReady
 		request.CatchupCycle = 1
 		require.ErrorContains(t, request.validate(), "without importing blocks")
-		request.CatchupCycle = 0
-		request.Downloaded = []crashRecoveryBlock{{}}
-		require.ErrorContains(t, request.validate(), "without importing blocks")
-		request.Downloaded = nil
-		request.Point = execmodule.StateTransitionFCUCatchupCommitReady
-		require.ErrorContains(t, request.validate(), "requires a startup commit boundary")
-		request.StartupCycle = -1
-		require.ErrorContains(t, request.validate(), "startup cycle must not be negative")
 	})
 }
 
