@@ -836,7 +836,6 @@ func (f *ForkChoiceStore) getUnrealizedJustification(blockRoot common.Hash) (sol
 	return obj.(solid.Checkpoint), true
 }
 
-// FinalizedCheckpoint returns finalized checkpoint
 func (f *ForkChoiceStore) FinalizedCheckpoint() solid.Checkpoint {
 	return f.finalizedCheckpoint.Load().(solid.Checkpoint)
 }
