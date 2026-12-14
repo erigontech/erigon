@@ -230,9 +230,13 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 		return nil
 	}
 	if cfg.KeepExecutionProofs != isCommitmentHistoryEnabled {
+		distanceHint := ""
+		if !isCommitmentHistoryEnabled {
+			distanceHint = " and without --prune.commitment-history.distance"
+		}
 		return fmt.Errorf(
-			"flag '--prune.include-commitment-history' mismatch: db: %v; config: %v. restart Erigon with --prune.include-commitment-history=%v or delete the chaindata folder: %s",
-			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, isCommitmentHistoryEnabled, dirs.Chaindata,
+			"flag '--prune.include-commitment-history' mismatch: db: %v; config: %v. restart Erigon with --prune.include-commitment-history=%v%s or delete the chaindata folder: %s",
+			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, isCommitmentHistoryEnabled, distanceHint, dirs.Chaindata,
 		)
 	}
 	if err := rawdb.WriteDBCommitmentHistoryEnabled(tx, cfg.KeepExecutionProofs); err != nil {

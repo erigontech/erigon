@@ -192,6 +192,11 @@ func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
 			require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
 			err := checkAndSetCommitmentHistoryFlag(tx, datadir.Dirs{}, &ethconfig.Config{KeepExecutionProofs: !stored})
 			require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
+			if stored {
+				require.NotContains(t, err.Error(), "--prune.commitment-history.distance")
+			} else {
+				require.ErrorContains(t, err, "without --prune.commitment-history.distance")
+			}
 		})
 	}
 }
